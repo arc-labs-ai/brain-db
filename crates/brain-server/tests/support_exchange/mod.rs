@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use brain_core::nodes::source_context::SourceContext;
-use brain_core::time::{SourceTime, TimePrecision};
+use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+use brain_core::time::{TimePoint, TimePrecision};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_protocol::{EncodeRequest, MemoryResult, RecallRequest, RequestBody, ResponseBody};
 use redb::ReadableTable;
@@ -34,19 +34,29 @@ pub async fn encode(
     said_at_nanos: Option<u64>,
 ) -> u128 {
     let source_context = said_at_nanos.map(|nanos| {
-        SourceContext::new(
-            Some(SourceTime::Instant {
-                nanos: i128::from(nanos),
-                precision: TimePrecision::Nanos,
-                zone: None,
-            }),
-            None,
-            None,
-            None,
-            None,
-            Vec::new(),
+        let context = SourceContext::new(
+            SourceContextParts {
+                created_at: Some(
+                    CreatedAt::new(
+                        TimePoint::Instant(i128::from(nanos)),
+                        TimePrecision::Nanos,
+                        None,
+                    )
+                    .unwrap(),
+                ),
+                creator: None,
+                submitter: None,
+                audience: Vec::new(),
+                source: None,
+                attachments: Vec::new(),
+                lang: None,
+                region: None,
+                segments: Vec::new(),
+            },
+            text,
         )
-        .expect("valid fixture source context")
+        .unwrap();
+        (&context).into()
     });
     let (_, response) = client
         .call(RequestBody::Encode(EncodeRequest {

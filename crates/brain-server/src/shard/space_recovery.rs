@@ -468,7 +468,7 @@ impl WithdrawalCandidate {
                 _ => return false,
             };
             self.source.as_ref().is_none_or(|row| {
-                row.tombstoned_at_unix_nanos == Some(member.created_at_unix_nanos())
+                row.tombstoned_at_unix_nanos == Some(member.timestamp_ns())
                     && (mode != ForgetMode::Hard || row.is_hard_forgotten())
             })
         })
@@ -1296,14 +1296,34 @@ impl ReplayGeneration {
         let keys = &*self.entity_keys.insert(keys);
         let mut derivations = Vec::with_capacity(record.entries().len());
         let mut erased = 0;
-        let proof = if withdrawn.is_some() {
-            Some(self.db.read_txn().map_err(unavailable)?)
-        } else {
-            None
-        };
+        let proof = self.db.read_txn().map_err(unavailable)?;
         for (index, entry) in record.entries().iter().enumerate() {
             let subject = entry.subject().map(SubjectId::from_bytes);
+            if withdrawn.as_ref().is_some_and(|withdrawn| withdrawn[index])
+                && matches!(entry.body(), SpaceDerivationBody::AssertionSet(_))
+            {
+                match SpaceDerivation::verify_withdrawn_wal_entry(
+                    &proof,
+                    identity,
+                    self.namespace,
+                    record.derived_at_unix_nanos(),
+                    entry,
+                    keys,
+                    lsn,
+                ) {
+                    Ok(true) => continue,
+                    Ok(false) => return Err(unproven_derivation(identity, lsn)),
+                    Err(SpaceDerivationError::Seal(MentionKeyError::NoSubjectKey))
+                        if subject_erased(keys, subject) =>
+                    {
+                        erased += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(refused(error)),
+                }
+            }
             let opened = SpaceDerivation::open_wal_entry(
+                &proof,
                 identity,
                 self.namespace,
                 record.derived_at_unix_nanos(),
@@ -1312,7 +1332,7 @@ impl ReplayGeneration {
             );
             match opened {
                 Ok(derivation) => {
-                    if let (Some(withdrawn), Some(proof)) = (&withdrawn, &proof) {
+                    if let Some(withdrawn) = &withdrawn {
                         if withdrawn[index] {
                             let DerivationOrigin::Extraction { memory_id } = derivation.origin()
                             else {
@@ -1330,15 +1350,8 @@ impl ReplayGeneration {
                             {
                                 return Err(unproven_derivation(identity, lsn));
                             }
-                            if matches!(entry.body(), SpaceDerivationBody::AssertionSet(_))
-                                && !derivation
-                                    .verify_assertion_receipt(proof, lsn, keys)
-                                    .map_err(refused)?
-                            {
-                                return Err(unproven_derivation(identity, lsn));
-                            }
                         } else if !derivation_committed(
-                            proof,
+                            &proof,
                             identity,
                             derivation.origin(),
                             lsn,
@@ -1357,6 +1370,7 @@ impl ReplayGeneration {
                 Err(error) => return Err(refused(error)),
             }
         }
+        drop(proof);
         if erased > 0 {
             debug!(
                 wal_lsn = lsn.raw(),
@@ -2008,7 +2022,7 @@ impl ReplayGeneration {
                 && row.slot_id == body.memory_id.slot()
                 && row.slot_version == body.memory_id.version()
                 && row.encoded_at_lsn == lsn.raw()
-                && row.created_at_unix_nanos == body.created_at_unix_nanos
+                && row.ingested_at == body.created_at_unix_nanos
                 && row.sealed_source_context() == body.sealed_source_context
                 && row.subject_bytes == body.subject
                 && row.embedding_model_fp == body.embedding_model_fp
@@ -5670,7 +5684,7 @@ mod tests {
                         space_timeline_key(
                             row.namespace_id,
                             row.space_id_bytes,
-                            row.created_at_unix_nanos,
+                            row.ingested_at,
                             session,
                             row.memory_id_bytes,
                         )
@@ -5690,7 +5704,7 @@ mod tests {
                         let key = space_timeline_key(
                             row.namespace_id,
                             row.space_id_bytes,
-                            row.created_at_unix_nanos,
+                            row.ingested_at,
                             row.session_id,
                             row.memory_id_bytes,
                         );
@@ -5807,7 +5821,7 @@ mod tests {
             .unwrap()
             .insert(
                 &key,
-                FingerprintEntry::new(row.memory_id(), row.created_at_unix_nanos)
+                FingerprintEntry::new(row.memory_id(), row.ingested_at)
             )
             .unwrap()
             .is_none());

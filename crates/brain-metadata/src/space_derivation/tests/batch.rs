@@ -252,7 +252,10 @@ fn folded_derivation_round_trip_queues_one_vector_per_write() {
             entry.origin(),
             entry.subject(),
             AT,
-            &sealed,
+            DerivationSeal {
+                bytes: &sealed,
+                source_text: None,
+            },
             &keys,
         )
         .unwrap()
@@ -312,7 +315,7 @@ proptest::proptest! {
             entry.origin(),
             entry.subject(),
             AT,
-            &sealed,
+            DerivationSeal { bytes: &sealed, source_text: None },
             &keys,
         ).unwrap();
         proptest::prop_assert_eq!(opened, entry);

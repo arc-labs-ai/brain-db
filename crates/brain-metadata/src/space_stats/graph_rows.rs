@@ -1,6 +1,8 @@
-use redb::{StorageError, Table, Value, WriteTransaction};
+use brain_core::{nodes::relation::GenericRelation, EntityId};
+use redb::{ReadTransaction, StorageError, Table, Value, WriteTransaction};
 
 use super::{record_graph_transition, GraphCensus, SpaceStatsError};
+use crate::relation::ops::{GenericGraphRead, RelationOpError, SpaceRelation, DEFAULT_LIST_LIMIT};
 use crate::tables::{
     entity::EntityMetadata, relation::RelationMetadata, scope::RowScope,
     statement::StatementMetadata,
@@ -32,6 +34,31 @@ trait RawGraphRow: GraphRow {}
 
 impl RawGraphRow for EntityMetadata {}
 impl RawGraphRow for RelationMetadata {}
+
+impl SpaceRelation {
+    /// Return directed, sense-labelled edges in the requested exact-space read scope.
+    pub fn generic_graph_rows(
+        &self,
+        txn: &ReadTransaction,
+        entity: EntityId,
+        outgoing: bool,
+        read: GenericGraphRead,
+        limit: usize,
+    ) -> Result<Vec<GenericRelation>, RelationOpError> {
+        let cap = limit.min(DEFAULT_LIST_LIMIT);
+        let mut rows = Vec::new();
+        if cap == 0 {
+            return Ok(rows);
+        }
+        self.visit_generic(txn, entity, outgoing, |row| {
+            if read == GenericGraphRead::Graph || row.qualification.is_default_traversable() {
+                rows.push(row);
+            }
+            rows.len() < cap
+        })?;
+        Ok(rows)
+    }
+}
 
 pub trait GraphRowTable<Row> {
     fn put_graph_row(

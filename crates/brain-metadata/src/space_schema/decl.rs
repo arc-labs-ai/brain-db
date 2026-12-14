@@ -5,10 +5,13 @@ use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use brain_core::nodes::assertion::SlotRole;
+use brain_core::nodes::assertion_derivation::{AssertionRoleBinding, DerivationError};
 use brain_core::StatementKind;
 use brain_protocol::schema::ast::{
     AttributeDecl, CardinalityAst, DetectionLabelGroup, EntityTypeDef, LiteralValue,
-    ObjectTypeDecl, PredicateDef, RelationTypeDef, Schema, SchemaItem, StatementKindAst,
+    ObjectTypeDecl, PredicateDef, PredicateRoleDef, RelationTypeDef, Schema, SchemaItem,
+    StatementKindAst,
 };
 use brain_protocol::schema::validator::{
     validate_predicate_name, validate_relation_type_name, ValidatedSchema,
@@ -146,6 +149,39 @@ impl PredicateDecl {
     #[must_use]
     pub fn definition(&self) -> &PredicateDef {
         &self.definition
+    }
+
+    /// Relation endpoints, inverses and quantity subjects use declared role order.
+    pub fn role_ordinal(
+        definition: &PredicateDef,
+        name: &str,
+    ) -> Result<SlotRole, DerivationError> {
+        let position = if definition.roles.is_empty() {
+            ["subject", "object"].iter().position(|role| *role == name)
+        } else {
+            definition.roles.iter().position(|role| role.name == name)
+        }
+        .ok_or(DerivationError::SchemaShape)?;
+        Ok(SlotRole::new(
+            u16::try_from(position).map_err(|_| DerivationError::SchemaLimit)?,
+        ))
+    }
+
+    /// An unbound role belongs to qualifiers, and a quantity can name the role it measures.
+    pub fn role_binding(
+        definition: &PredicateDef,
+        role: &PredicateRoleDef,
+    ) -> Result<Option<AssertionRoleBinding>, DerivationError> {
+        match (role.slot, role.quantity_of.as_deref()) {
+            (Some(slot), of) => Ok(Some(AssertionRoleBinding {
+                slot,
+                quantity_of: of
+                    .map(|name| Self::role_ordinal(definition, name))
+                    .transpose()?,
+            })),
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err(DerivationError::SchemaShape),
+        }
     }
 
     #[must_use]

@@ -188,8 +188,8 @@ impl WriteAck {
 mod tests {
     use super::*;
     use crate::write::phase::Phase;
-    use brain_core::nodes::source_context::SourceContext;
-    use brain_core::time::{CivilDateTime, SourceTime, TimePrecision};
+    use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+    use brain_core::time::{CivilDateTime, TimePoint, TimePrecision};
     use brain_core::{MemoryId, MemoryKind, Salience, SessionId};
     use brain_embed::VECTOR_DIM;
 
@@ -197,15 +197,27 @@ mod tests {
         Phase::UpsertMemory {
             source_context: Some(
                 SourceContext::new(
-                    Some(SourceTime::Civil {
-                        dt: CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
-                        precision: TimePrecision::Minute,
-                    }),
-                    None,
-                    None,
-                    None,
-                    None,
-                    Vec::new(),
+                    SourceContextParts {
+                        created_at: Some(
+                            CreatedAt::new(
+                                TimePoint::Civil(
+                                    CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
+                                ),
+                                TimePrecision::Minute,
+                                None,
+                            )
+                            .unwrap(),
+                        ),
+                        creator: None,
+                        submitter: None,
+                        audience: Vec::new(),
+                        source: None,
+                        attachments: Vec::new(),
+                        lang: None,
+                        region: None,
+                        segments: Vec::new(),
+                    },
+                    "test",
                 )
                 .unwrap(),
             ),

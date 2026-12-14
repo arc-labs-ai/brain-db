@@ -7,8 +7,7 @@ use brain_metadata::select_active_space;
 use brain_planner::executor::{ResidentSpaceRecords, ResidentSpaceUse};
 use brain_workers::workers::{SpaceDerivationInput, SpaceDerivationTarget};
 
-use brain_core::nodes::source_context::SourceContext;
-use brain_core::time::{SourceTime, TimePrecision};
+use brain_core::time::TimePrecision;
 use brain_core::{MemoryKind, RequestId, Salience, SessionId};
 use brain_metadata::{
     tables::memory::{MemoryMetadata, MemorySubject},
@@ -54,20 +53,31 @@ const FOREIGN_NAMESPACE: &str = "foreign-fixture";
 const TEXT: &str = "Exact generation retained this café memory. Acme Corporation end Springfield. Acme Corporation end Shelbyville. Priya Nair affect Google.";
 const VECTOR: [f32; brain_core::VECTOR_DIM] = [0.25; brain_core::VECTOR_DIM];
 
-fn source_context_at(nanos: i128) -> SourceContext {
-    SourceContext::new(
-        Some(SourceTime::Instant {
-            nanos,
-            precision: TimePrecision::Nanos,
-            zone: None,
-        }),
-        None,
-        None,
-        None,
-        None,
-        Vec::new(),
+fn source_context_at(nanos: i128) -> brain_protocol::ops::assertion_read::SourceContextView {
+    use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+    let context = SourceContext::new(
+        SourceContextParts {
+            created_at: Some(
+                CreatedAt::new(
+                    brain_core::time::TimePoint::Instant(nanos),
+                    TimePrecision::Nanos,
+                    None,
+                )
+                .unwrap(),
+            ),
+            creator: None,
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        "",
     )
-    .unwrap()
+    .unwrap();
+    (&context).into()
 }
 
 struct Fixture {
@@ -299,7 +309,7 @@ struct AssertionFixture {
     label: &'static str,
     predicate: &'static str,
     object: &'static str,
-    kind: brain_core::nodes::assertion::FactType,
+    kind: brain_core::nodes::AssertionKind,
 }
 
 impl AssertionFixture {
@@ -308,7 +318,7 @@ impl AssertionFixture {
         label: "organization",
         predicate: "end",
         object: "Springfield",
-        kind: brain_core::nodes::assertion::FactType::Event,
+        kind: brain_core::nodes::AssertionKind::Event,
     };
 
     const PERSON: Self = Self {
@@ -316,7 +326,7 @@ impl AssertionFixture {
         label: "person",
         predicate: "affect",
         object: "Google",
-        kind: brain_core::nodes::assertion::FactType::State,
+        kind: brain_core::nodes::AssertionKind::State,
     };
 
     async fn load(
@@ -336,10 +346,15 @@ impl AssertionFixture {
     }
 
     fn member(self, input: &SpaceDerivationInput) -> brain_workers::workers::SpaceDerivationMember {
-        use brain_core::nodes::assertion::{AssertionLiteral, Modality, Polarity, SlotRole};
         use brain_core::nodes::assertion_derivation::{
             AssertionCandidate, CandidateOutcome, CandidatePredicate, CandidateRole, CandidateSlot,
             CitationRef, ComposeLimits, ComposedCandidate, DetectedMatch, SpanId,
+        };
+        use brain_core::nodes::assertion_derivation::{
+            AssertionCandidateParts, CandidateCitation, CandidateEntity, CandidateEntityRef,
+        };
+        use brain_core::nodes::{
+            AssertionPredicate, Modality, Polarity, PredicateResolution, Recurrence, StructuralSlot,
         };
         use brain_core::time::Span;
         use brain_extractors::framework::assertion_stages::{
@@ -393,36 +408,50 @@ impl AssertionFixture {
         .unwrap();
         let object = CitationRef::Text(quote(self.object));
         let surface = quote(self.predicate);
-        let candidate = AssertionCandidate::new(
-            vec![
-                CitationRef::Finding(SpanId(0)),
-                CitationRef::Text(surface),
-                object,
-            ],
-            None,
-            CandidatePredicate::Declared {
-                id: predicate,
-                surface,
-            },
-            self.kind,
-            vec![
-                CandidateRole {
-                    role: SlotRole::new(0),
-                    value: CandidateSlot::SpanId(SpanId(0)),
+        let candidate = AssertionCandidate::new(AssertionCandidateParts {
+            id: 1,
+            text: text.as_ref().into(),
+            span: CitationRef::Text(Span::new(0, text.len() as u32).unwrap()),
+            predicate: Some(CandidatePredicate {
+                sense: AssertionPredicate::new(
+                    self.predicate.into(),
+                    "describes the cited proposition".into(),
+                    Some(self.predicate.into()),
+                    Some(surface),
+                    "en".into(),
+                    PredicateResolution::Declared(predicate),
+                    text,
+                )
+                .unwrap(),
+                citation: Some(CitationRef::Text(surface)),
+            }),
+            kind: self.kind,
+            roles: vec![
+                CandidateRole::Slot {
+                    slot: StructuralSlot::Subject,
+                    value: CandidateSlot::Entity(CandidateEntity {
+                        reference: CandidateEntityRef::Finding(SpanId(0)),
+                        proposed_type: None,
+                        unnamed: false,
+                    }),
                 },
-                CandidateRole {
-                    role: SlotRole::new(1),
+                CandidateRole::Slot {
+                    slot: StructuralSlot::Object,
                     value: CandidateSlot::Literal {
-                        citation: object,
-                        value: AssertionLiteral::Text,
+                        text: self.object.into(),
+                        citation: CandidateCitation::Quote(object),
                     },
                 },
             ],
-            Vec::new(),
-            Polarity::Affirmed,
-            Modality::Actual,
-            Vec::new(),
-        )
+            circumstances: Vec::new(),
+            polarity: Polarity::Positive,
+            modality: Modality::Actual,
+            recurrence: Recurrence::Single,
+            attribution: Vec::new(),
+            links: Vec::new(),
+            nested: false,
+            schema_generation: schema.schema_generation_id(),
+        })
         .unwrap();
         let composed = ComposeInput::new(
             text,
@@ -1741,9 +1770,9 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
                     let body = encoded.body_for(fixture.first, fixture.namespace).unwrap();
                     assert!(body.sealed_source_context.is_empty());
                 }
-                (2, WalOperation::Link(_)) => assert_eq!(member.created_at_unix_nanos(), 102),
-                (3, WalOperation::Unlink(_)) => assert_eq!(member.created_at_unix_nanos(), 103),
-                (4, WalOperation::Forget(_)) => assert_eq!(member.created_at_unix_nanos(), 104),
+                (2, WalOperation::Link(_)) => assert_eq!(member.timestamp_ns(), 102),
+                (3, WalOperation::Unlink(_)) => assert_eq!(member.timestamp_ns(), 103),
+                (4, WalOperation::Forget(_)) => assert_eq!(member.timestamp_ns(), 104),
                 (
                     _,
                     WalOperation::Encode(_)
@@ -3699,7 +3728,7 @@ fn shared_resident_admission_commits_both_payload_keys_and_reopens_receipts() {
             assert_eq!(receipt.lsn(), lsn);
             assert_eq!(receipt.request_id(), request);
             assert_eq!(receipt.memory_id(), fixture.memory(slot));
-            assert_eq!(receipt.operation_time_unix_nanos(), 100);
+            assert_eq!(receipt.ingested_at(), 100);
             assert_eq!(owner.watermark.load(), lsn.raw());
         }
         owner.close().await;
@@ -4236,7 +4265,6 @@ mod derivation {
                         input.session_id(),
                         input.kind(),
                         input.subject(),
-                        input.created_at_unix_nanos(),
                     )
                 } else {
                     input

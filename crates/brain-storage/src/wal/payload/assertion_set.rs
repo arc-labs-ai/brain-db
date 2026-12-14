@@ -1,23 +1,25 @@
-use brain_core::nodes::assertion::{Assertion, SlotRole};
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, AdmitFailure, AdmitReceiptRow, AdmitRows,
-    AssertionSetRows, ComposeDisposition, ComposeFailure, ComposeReason, ComposeReceiptRow,
-    ComposeRows, ComposeWindowFailure, DerivationError, DerivationGeneration, DerivationKey,
-    DerivationReceipt, DetectFailure, DetectFindings, DetectedSpan, DetectionLabelId,
-    DowngradeReason, SchemaGenerationId, SlotDowngrade, SpanId, StageState, TimeRejectionPath,
-    MAX_COMPOSE_WINDOWS, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
+    AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason,
+    AdmitFailure, AdmitReceiptRow, AdmitRows, AssertionId, AssertionSetRows, ComposeDisposition,
+    ComposeFailure, ComposeReason, ComposeReceiptRow, ComposeRows, ComposeWindowFailure,
+    DerivationError, DerivationGeneration, DerivationKey, DerivationReceipt, DetectFailure,
+    DetectFindings, DetectedSpan, DetectionLabelId, DowngradeReason, SchemaGenerationId,
+    SlotDowngrade, SpanId, StageState, TimeRejectionPath, MAX_COMPOSE_WINDOWS,
+    MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
+};
+use brain_core::nodes::{
+    Assertion, AssertionError, AssertionTimeError, SourceContextError, StructuralSlot, Value,
+    ValueError,
 };
 use brain_core::time::{Span, SpanError};
 
 use super::{is_tenant_memory, Reader, WalPayloadError, MAX_DERIVATION_RECORD_BYTES};
 
-// The four-byte prefix is the reserved system namespace, which cannot
-// begin an unversioned assertion set keyed by a tenant memory.
-const ASSERTION_SET_FORMAT: [u8; 5] = [0, 0, 0, 0, 1];
+const ASSERTION_SET_FORMAT: &[u8] = b"canonical-assertion-set\0";
 
 const MAX_RECEIPT_ROWS: usize = 2 * MAX_DETECTED_SPANS
     + 2 * MAX_DERIVATION_CANDIDATES
-    + MAX_SLOT_DOWNGRADES
+    + 2 * MAX_SLOT_DOWNGRADES
     + MAX_COMPOSE_WINDOWS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,12 +61,26 @@ pub enum AssertionSetCodecError {
     TrailingBytes(&'static str),
     #[error("invalid assertion set bytes: {0}")]
     Read(#[from] WalPayloadError),
-    #[error("invalid finding span: {0}")]
+    #[error("invalid source span: {0}")]
     Span(#[from] SpanError),
     #[error("invalid assertion set domain data: {0}")]
     Domain(#[from] DerivationError),
+    #[error("assertion {ordinal} references invalid assertion {target:?}")]
+    Reference { ordinal: u32, target: AssertionId },
     #[error("invalid assertion row: {0}")]
-    Row(String),
+    Row(#[from] AssertionError),
+    #[error("invalid assertion value: {0}")]
+    Value(#[from] ValueError),
+    #[error("invalid assertion time: {0}")]
+    Time(#[from] AssertionTimeError),
+    #[error("invalid assertion source time: {0}")]
+    CreatedAt(#[from] SourceContextError),
+    #[error("invalid temporal value: {0}")]
+    Temporal(#[from] brain_core::time::TimeError),
+    #[error("assertion field is not valid UTF-8: {0}")]
+    Text(#[from] std::str::Utf8Error),
+    #[error("invalid {0} in assertion row")]
+    InvalidField(&'static str),
 }
 
 type CodecResult<T> = Result<T, AssertionSetCodecError>;
@@ -80,13 +96,14 @@ pub fn encode_assertion_set_rows(
     }
     let assertions = rows.assertions();
     check_count("assertions", assertions.len(), limits.max_assertions)?;
+    check_references(key, assertions)?;
     let receipt = ReceiptRows::new(rows.receipt(), limits.max_receipt_rows)?;
 
     let mut out = Writer {
         bytes: Vec::new(),
         max: limits.max_bytes,
     };
-    out.put(&ASSERTION_SET_FORMAT)?;
+    out.put(ASSERTION_SET_FORMAT)?;
     out.put(&key.memory_id().to_be_bytes())?;
     out.put(&key.generation().get().to_le_bytes())?;
     out.put(&rows.source_revision().to_le_bytes())?;
@@ -99,9 +116,11 @@ pub fn encode_assertion_set_rows(
     Ok(out.bytes)
 }
 
+/// Decode rows against the utterance for the recorded source revision.
 pub fn decode_assertion_set_rows(
     bytes: &[u8],
     limits: AssertionSetCodecLimits,
+    memory_text: &str,
 ) -> Result<AssertionSetRows, AssertionSetCodecError> {
     let limits = limits.capped();
     if bytes.len() > limits.max_bytes {
@@ -123,10 +142,19 @@ pub fn decode_assertion_set_rows(
     }
     let schema = SchemaGenerationId::from_bytes(r.array32()?);
     let assertions = read_rows(&mut r, "assertions", limits.max_assertions, 4, |r| {
-        row::decode(read_section(r)?)
+        row::decode(read_section(r)?, memory_text)
     })?;
-    check_order("assertions", &assertions, Assertion::local_id)?;
+    check_order("assertions", &assertions, Assertion::id)?;
+    check_references(key, &assertions)?;
     let receipt = decode_receipt(read_section(&mut r)?, key, limits.max_receipt_rows)?;
+    if let StageState::Completed(findings) = receipt.detect() {
+        for finding in findings.as_slice() {
+            finding.span.slice(memory_text)?;
+        }
+    }
+    for failure in receipt.compose_window_failures() {
+        failure.span.slice(memory_text)?;
+    }
     if !r.is_at_end() {
         return Err(AssertionSetCodecError::TrailingBytes("body"));
     }
@@ -137,6 +165,36 @@ pub fn decode_assertion_set_rows(
         assertions,
         receipt,
     )?)
+}
+
+fn check_references(key: DerivationKey, assertions: &[Assertion]) -> CodecResult<()> {
+    for assertion in assertions {
+        let fillers = assertion
+            .roles()
+            .iter()
+            .map(|role| role.filler())
+            .chain(assertion.circumstances().iter().map(|row| row.filler()));
+        let targets = fillers.filter_map(|filler| match &filler.value {
+            Value::Assertion(target) => Some(*target),
+            Value::Time(time) => time.anchor().map(|anchor| anchor.target()),
+            Value::Quantity(quantity) => quantity.subset_of().map(|reference| reference.assertion),
+            _ => None,
+        });
+        for target in targets.chain(assertion.links().iter().map(|link| link.target)) {
+            if target.key() != key
+                || target.ordinal() == assertion.id()
+                || assertions
+                    .binary_search_by_key(&target.ordinal(), Assertion::id)
+                    .is_err()
+            {
+                return Err(AssertionSetCodecError::Reference {
+                    ordinal: assertion.id(),
+                    target,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Writer {
@@ -235,7 +293,8 @@ impl<'a> ReceiptRows<'a> {
             + compose.outcomes().len()
             + compose.window_failures().len()
             + admit.outcomes().len()
-            + admit.downgrades().len();
+            + admit.downgrades().len()
+            + admit.diagnostics().len();
         check_count("receipt rows", count, limit)?;
         Ok(Self {
             findings,
@@ -264,8 +323,14 @@ impl<'a> ReceiptRows<'a> {
         out.count(self.admit.downgrades().len())?;
         for row in self.admit.downgrades() {
             out.put(&row.ordinal.to_le_bytes())?;
-            out.put(&row.role.ordinal().to_le_bytes())?;
+            out.byte(slot_tag(row.slot))?;
+            out.put(&row.filler.to_le_bytes())?;
             out.byte(downgrade_tag(row.reason))?;
+        }
+        out.count(self.admit.diagnostics().len())?;
+        for row in self.admit.diagnostics() {
+            out.put(&row.ordinal.to_le_bytes())?;
+            out.byte(diagnostic_tag(row.kind))?;
         }
         encode_window_failures(self.compose.window_failures(), out)
     }
@@ -305,14 +370,12 @@ fn encode_compose(compose: &ComposeRows, out: &mut Writer) -> CodecResult<()> {
 }
 
 fn encode_window_failures(failures: &[ComposeWindowFailure], out: &mut Writer) -> CodecResult<()> {
-    if !failures.is_empty() {
-        out.count(failures.len())?;
-        for failure in failures {
-            out.put(&failure.window.to_le_bytes())?;
-            out.put(&failure.span.start().to_le_bytes())?;
-            out.put(&failure.span.end().to_le_bytes())?;
-            out.byte(compose_failure_tag(failure.reason))?;
-        }
+    out.count(failures.len())?;
+    for failure in failures {
+        out.put(&failure.window.to_le_bytes())?;
+        out.put(&failure.span.start().to_le_bytes())?;
+        out.put(&failure.span.end().to_le_bytes())?;
+        out.byte(compose_failure_tag(failure.reason))?;
     }
     Ok(())
 }
@@ -324,9 +387,6 @@ struct ReceiptReader<'a> {
 
 impl ReceiptReader<'_> {
     fn window_failures(&mut self) -> CodecResult<Box<[ComposeWindowFailure]>> {
-        if self.bytes.is_at_end() {
-            return Ok(Box::default());
-        }
         let failures = self.rows("compose window failures", MAX_COMPOSE_WINDOWS, 13, |r| {
             Ok(ComposeWindowFailure {
                 window: r.u32_le()?,
@@ -334,9 +394,6 @@ impl ReceiptReader<'_> {
                 reason: read_compose_failure(r)?,
             })
         })?;
-        if failures.is_empty() {
-            return Err(AssertionSetCodecError::TrailingBytes("receipt"));
-        }
         Ok(failures.into_boxed_slice())
     }
 
@@ -387,11 +444,18 @@ fn decode_receipt(
             disposition,
         })
     })?;
-    let downgrades = r.rows("slot downgrades", MAX_SLOT_DOWNGRADES, 7, |r| {
+    let downgrades = r.rows("slot downgrades", MAX_SLOT_DOWNGRADES, 8, |r| {
         Ok(SlotDowngrade {
             ordinal: r.u32_le()?,
-            role: SlotRole::new(r.u16_le()?),
+            slot: read_slot(r)?,
+            filler: r.u16_le()?,
             reason: read_downgrade_reason(r)?,
+        })
+    })?;
+    let diagnostics = r.rows("admission diagnostics", MAX_SLOT_DOWNGRADES, 5, |r| {
+        Ok(AdmissionDiagnostic {
+            ordinal: r.u32_le()?,
+            kind: read_diagnostic(r)?,
         })
     })?;
     let compose = compose.with_window_failures(r.window_failures()?)?;
@@ -400,12 +464,15 @@ fn decode_receipt(
     }
     check_order("admit outcomes", &admitted, |row| row.ordinal)?;
     check_order("slot downgrades", &downgrades, |row| {
-        (row.ordinal, row.role)
+        (row.ordinal, row.filler)
+    })?;
+    check_order("admission diagnostics", &diagnostics, |row| {
+        (row.ordinal, row.kind)
     })?;
     Ok(DerivationReceipt::new(
         StageState::Completed(findings),
         StageState::Completed(compose),
-        StageState::Completed(AdmitRows::new(admitted, downgrades)?),
+        StageState::Completed(AdmitRows::new(admitted, downgrades, diagnostics)?),
     )?)
 }
 
@@ -577,6 +644,15 @@ reason_tags!(compose_failure_tag, read_compose_failure, ComposeFailure, "compose
 reason_tags!(admit_failure_tag, read_admit_failure, AdmitFailure, "admit failure";
     0 => Deferred, 1 => Deadline, 2 => StaleAttempt, 3 => OwnerRefused,
 );
+reason_tags!(slot_tag, read_slot, StructuralSlot, "structural slot";
+    0 => Subject, 1 => Object, 2 => Recipient, 3 => Participant, 4 => Content,
+    5 => Origin, 6 => Destination, 7 => Qualifiers, 8 => About, 9 => Location,
+    10 => Time, 11 => Reason, 12 => Manner, 13 => Condition, 14 => Quantity,
+);
+reason_tags!(diagnostic_tag, read_diagnostic, AdmissionDiagnosticKind, "admission diagnostic";
+    0 => DeclaredRoleMismatch, 1 => DeclaredValueMismatch, 2 => MissingTimeAnchor,
+    3 => UnresolvedTimeAnchor,
+);
 
 fn write_compose_reason(out: &mut Writer, reason: ComposeReason) -> CodecResult<()> {
     let tag = match reason {
@@ -587,8 +663,12 @@ fn write_compose_reason(out: &mut Writer, reason: ComposeReason) -> CodecResult<
         ComposeReason::LimitExceeded => 4,
         ComposeReason::MalformedTimeAt(path) => {
             out.byte(5)?;
-            return out.put(&path.to_bytes());
+            return out.byte(path.to_byte());
         }
+        ComposeReason::SchemaMismatch => 6,
+        ComposeReason::InvalidSlot => 7,
+        ComposeReason::InvalidReference => 8,
+        ComposeReason::DuplicateIdentity => 9,
     };
     out.byte(tag)
 }
@@ -601,15 +681,17 @@ fn read_compose_reason(r: &mut Reader<'_>) -> CodecResult<ComposeReason> {
         3 => ComposeReason::MalformedQuantity,
         4 => ComposeReason::LimitExceeded,
         5 => {
-            let row = r.u8()?;
             let field = r.u8()?;
-            let path =
-                TimeRejectionPath::from_bytes([row, field]).ok_or(AssertionSetCodecError::Tag {
-                    section: "malformed time field path",
-                    tag: field,
-                })?;
+            let path = TimeRejectionPath::from_byte(field).ok_or(AssertionSetCodecError::Tag {
+                section: "malformed time field path",
+                tag: field,
+            })?;
             ComposeReason::MalformedTimeAt(path)
         }
+        6 => ComposeReason::SchemaMismatch,
+        7 => ComposeReason::InvalidSlot,
+        8 => ComposeReason::InvalidReference,
+        9 => ComposeReason::DuplicateIdentity,
         tag => {
             return Err(AssertionSetCodecError::Tag {
                 section: "compose reason",
@@ -635,6 +717,12 @@ fn admission_tag(reason: AdmissionReason) -> u8 {
         AdmissionReason::InvalidRoleShape => 4,
         AdmissionReason::IncompatibleValue => 5,
         AdmissionReason::InvalidAssertion => 6,
+        AdmissionReason::DuplicateIdentity => 7,
+        AdmissionReason::OutOfScopeReference => 8,
+        AdmissionReason::StaleReference => 9,
+        AdmissionReason::InvalidLink => 10,
+        AdmissionReason::InvalidTimeAnchor => 11,
+        AdmissionReason::InvalidQuantityReference => 12,
     }
 }
 
@@ -647,6 +735,12 @@ fn read_admission_reason(r: &mut Reader<'_>) -> CodecResult<AdmissionReason> {
         4 => Ok(AdmissionReason::InvalidRoleShape),
         5 => Ok(AdmissionReason::IncompatibleValue),
         6 => Ok(AdmissionReason::InvalidAssertion),
+        7 => Ok(AdmissionReason::DuplicateIdentity),
+        8 => Ok(AdmissionReason::OutOfScopeReference),
+        9 => Ok(AdmissionReason::StaleReference),
+        10 => Ok(AdmissionReason::InvalidLink),
+        11 => Ok(AdmissionReason::InvalidTimeAnchor),
+        12 => Ok(AdmissionReason::InvalidQuantityReference),
         tag => Err(AssertionSetCodecError::Tag {
             section: "admit reason",
             tag,
@@ -655,436 +749,649 @@ fn read_admission_reason(r: &mut Reader<'_>) -> CodecResult<AdmissionReason> {
 }
 
 mod row {
-    use serde::de::{self, DeserializeSeed, EnumAccess, SeqAccess, VariantAccess, Visitor};
-    use serde::ser::{
-        self, Impossible, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
+    use brain_core::ids::EntityId;
+    use brain_core::nodes::assertion::{
+        MAX_PREDICATE_GLOSS_BYTES, MAX_PREDICATE_LEMMA_BYTES, MAX_PREDICATE_SPAN_BYTES,
+        MAX_QUANTITY_UNIT_BYTES, MAX_SLOT_SPAN_BYTES,
     };
-    use serde::{Deserialize, Serialize};
+    use brain_core::nodes::{
+        AnchorOffset, AnchorRelation, AssertionKind, AssertionParts, AssertionPredicate,
+        AssertionTime, Attribution, AttributionAgent, AttributionBasis, Circumstance, Citation,
+        CitedValue, CreatedAt, Fallback, Link, LinkKind, Modality, Polarity, PredicateResolution,
+        Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit,
+        QuantityValue, Question, Recurrence, Role, TimeAnchor, Zone,
+    };
+    use brain_core::time::{CivilDateTime, TimePoint, TimePrecision, ZoneOffset};
 
-    use super::{Assertion, AssertionSetCodecError as Error, CodecResult, Reader, Writer};
+    use super::{
+        check_count, read_slot, slot_tag, Assertion, AssertionId, AssertionSetCodecError,
+        CodecResult, DerivationGeneration, DerivationKey, Reader, SchemaGenerationId, Span,
+        StructuralSlot, Value, Writer,
+    };
 
-    impl ser::Error for Error {
-        fn custom<T: std::fmt::Display>(msg: T) -> Self {
-            Self::Row(msg.to_string())
-        }
-    }
+    const MAX_FILLERS: usize = 4096;
+    const MAX_ATTRIBUTION: usize = 16;
+    const MAX_LINKS: usize = 32;
+    const MAX_ZONE_BYTES: usize = 255;
 
-    impl de::Error for Error {
-        fn custom<T: std::fmt::Display>(msg: T) -> Self {
-            Self::Row(msg.to_string())
-        }
-    }
+    reason_tags!(kind_tag, read_kind, AssertionKind, "assertion kind";
+        0 => Event, 1 => State,
+    );
+    reason_tags!(polarity_tag, read_polarity, Polarity, "polarity";
+        0 => Positive, 1 => Negative,
+    );
+    reason_tags!(modality_tag, read_modality, Modality, "modality";
+        0 => Actual, 1 => Possible, 2 => Expected, 3 => Intended, 4 => Scheduled,
+        5 => Desired, 6 => Required, 7 => Permitted, 8 => Counterfactual,
+    );
+    reason_tags!(recurrence_tag, read_recurrence, Recurrence, "recurrence";
+        0 => Single, 1 => Recurring,
+    );
+    reason_tags!(link_tag, read_link_kind, LinkKind, "assertion link";
+        0 => Corrects, 1 => ExceptionTo, 2 => InsteadOf, 3 => PartOf, 4 => Supports,
+    );
+    reason_tags!(basis_tag, read_basis, AttributionBasis, "attribution basis";
+        0 => Observed, 1 => Reported, 2 => Recorded, 3 => Inferred,
+    );
+    reason_tags!(precision_tag, read_precision, TimePrecision, "time precision";
+        0 => Year, 1 => Season, 2 => Month, 3 => Week, 4 => Day, 5 => PartOfDay,
+        6 => Hour, 7 => Minute, 8 => Second, 9 => Nanos,
+    );
+    reason_tags!(anchor_tag, read_anchor_relation, AnchorRelation, "time anchor relation";
+        0 => Before, 1 => After, 2 => During, 3 => Starts, 4 => Ends, 5 => Until,
+    );
 
     pub fn encode(row: &Assertion, out: &mut Writer) -> CodecResult<()> {
-        row.serialize(Encoder(out))
-    }
-
-    pub fn decode(bytes: &[u8]) -> CodecResult<Assertion> {
-        let mut input = Reader::new(bytes);
-        let row = Assertion::deserialize(Decoder(&mut input))?;
-        if !input.is_at_end() {
-            return Err(Error::TrailingBytes("row"));
+        out.put(&row.id().to_le_bytes())?;
+        out.text(row.text())?;
+        out.span(row.span())?;
+        out.byte(kind_tag(row.kind()))?;
+        out.optional(row.predicate(), write_predicate)?;
+        out.count(row.roles().len())?;
+        for role in row.roles() {
+            out.byte(slot_tag(role.slot()))?;
+            out.filler(role.filler())?;
+            match role {
+                Role::Content { question, .. } => out.optional(*question, write_question)?,
+                Role::Qualifier { label, .. } => out.text(label)?,
+                _ => {}
+            }
         }
-        Ok(row)
-    }
-
-    fn unsupported() -> Error {
-        Error::Row("unsupported field shape".into())
-    }
-
-    struct Encoder<'a>(&'a mut Writer);
-
-    impl Encoder<'_> {
-        fn variant(&mut self, index: u32) -> CodecResult<()> {
-            self.0.byte(u8::try_from(index).map_err(|_| unsupported())?)
+        out.count(row.circumstances().len())?;
+        for circumstance in row.circumstances() {
+            out.byte(slot_tag(circumstance.slot()))?;
+            out.filler(circumstance.filler())?;
+            if let Circumstance::Reason { purpose, .. } = circumstance {
+                out.optional(*purpose, Writer::boolean)?;
+            }
+        }
+        out.byte(polarity_tag(row.polarity()))?;
+        out.byte(modality_tag(row.modality()))?;
+        out.byte(recurrence_tag(row.recurrence()))?;
+        out.count(row.attribution().len())?;
+        for attribution in row.attribution() {
+            write_attribution(out, attribution)?;
+        }
+        out.count(row.links().len())?;
+        for link in row.links() {
+            out.byte(link_tag(link.kind))?;
+            out.assertion_id(link.target)?;
+        }
+        out.boolean(row.nested())?;
+        out.put(row.schema_generation().as_bytes())?;
+        match row.fallback() {
+            Fallback::Declared => out.byte(0),
+            Fallback::Open => out.byte(1),
+            Fallback::Unstructured { created_at } => {
+                out.byte(2)?;
+                out.optional(created_at.as_ref(), write_created_at)
+            }
         }
     }
 
-    macro_rules! write_scalars {
-        ($( $method:ident : $ty:ty => $bytes:ident ),+ $(,)?) => {
-            $(
-                fn $method(self, value: $ty) -> CodecResult<()> {
-                    self.0.put(&value.$bytes())
-                }
-            )+
+    pub fn decode(bytes: &[u8], memory_text: &str) -> CodecResult<Assertion> {
+        let mut input = Decoder {
+            bytes: Reader::new(bytes),
+            memory_text,
         };
-    }
-
-    // Row fields are positional. Sequence lengths are u32, tags are u8, and UUIDs and
-    // memory IDs retain their byte order. All other scalars are little-endian.
-    impl ser::Serializer for Encoder<'_> {
-        type Ok = ();
-        type Error = Error;
-        type SerializeSeq = Self;
-        type SerializeTuple = Self;
-        type SerializeTupleStruct = Impossible<(), Error>;
-        type SerializeTupleVariant = Impossible<(), Error>;
-        type SerializeMap = Impossible<(), Error>;
-        type SerializeStruct = Self;
-        type SerializeStructVariant = Self;
-
-        write_scalars!(
-            serialize_i8: i8 => to_le_bytes,
-            serialize_i16: i16 => to_le_bytes,
-            serialize_i32: i32 => to_le_bytes,
-            serialize_i64: i64 => to_le_bytes,
-            serialize_i128: i128 => to_le_bytes,
-            serialize_u8: u8 => to_le_bytes,
-            serialize_u16: u16 => to_le_bytes,
-            serialize_u32: u32 => to_le_bytes,
-            serialize_u64: u64 => to_le_bytes,
-            serialize_u128: u128 => to_be_bytes,
-            serialize_f32: f32 => to_le_bytes,
-            serialize_f64: f64 => to_le_bytes,
-        );
-
-        fn is_human_readable(&self) -> bool {
-            false
-        }
-
-        fn serialize_bool(self, value: bool) -> CodecResult<()> {
-            self.0.byte(u8::from(value))
-        }
-
-        fn serialize_none(self) -> CodecResult<()> {
-            self.0.byte(0)
-        }
-
-        fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> CodecResult<()> {
-            self.0.byte(1)?;
-            value.serialize(self)
-        }
-
-        fn serialize_unit_variant(
-            mut self,
-            _: &'static str,
-            index: u32,
-            _: &'static str,
-        ) -> CodecResult<()> {
-            self.variant(index)
-        }
-
-        fn serialize_newtype_struct<T: Serialize + ?Sized>(
-            self,
-            _: &'static str,
-            value: &T,
-        ) -> CodecResult<()> {
-            value.serialize(self)
-        }
-
-        fn serialize_newtype_variant<T: Serialize + ?Sized>(
-            mut self,
-            _: &'static str,
-            index: u32,
-            _: &'static str,
-            value: &T,
-        ) -> CodecResult<()> {
-            self.variant(index)?;
-            value.serialize(self)
-        }
-
-        fn serialize_seq(self, len: Option<usize>) -> CodecResult<Self> {
-            self.0.count(len.ok_or_else(unsupported)?)?;
-            Ok(self)
-        }
-
-        fn serialize_tuple(self, _: usize) -> CodecResult<Self> {
-            Ok(self)
-        }
-
-        fn serialize_struct(self, _: &'static str, _: usize) -> CodecResult<Self> {
-            Ok(self)
-        }
-
-        fn serialize_struct_variant(
-            mut self,
-            _: &'static str,
-            index: u32,
-            _: &'static str,
-            _: usize,
-        ) -> CodecResult<Self> {
-            self.variant(index)?;
-            Ok(self)
-        }
-
-        fn serialize_bytes(self, value: &[u8]) -> CodecResult<()> {
-            if value.len() != 16 {
-                return Err(unsupported());
-            }
-            self.0.put(value)
-        }
-
-        fn serialize_unit(self) -> CodecResult<()> {
-            Ok(())
-        }
-
-        fn serialize_str(self, value: &str) -> CodecResult<()> {
-            self.0.count(value.len())?;
-            self.0.put(value.as_bytes())
-        }
-
-        fn serialize_char(self, _: char) -> CodecResult<()> {
-            Err(unsupported())
-        }
-
-        fn serialize_unit_struct(self, _: &'static str) -> CodecResult<()> {
-            Err(unsupported())
-        }
-
-        fn serialize_tuple_struct(
-            self,
-            _: &'static str,
-            _: usize,
-        ) -> CodecResult<Self::SerializeTupleStruct> {
-            Err(unsupported())
-        }
-
-        fn serialize_tuple_variant(
-            self,
-            _: &'static str,
-            _: u32,
-            _: &'static str,
-            _: usize,
-        ) -> CodecResult<Self::SerializeTupleVariant> {
-            Err(unsupported())
-        }
-
-        fn serialize_map(self, _: Option<usize>) -> CodecResult<Self::SerializeMap> {
-            Err(unsupported())
-        }
-    }
-
-    macro_rules! encode_members {
-        ($kind:ident, $method:ident $(, $key:ident)?) => {
-            impl $kind for Encoder<'_> {
-                type Ok = ();
-                type Error = Error;
-
-                fn $method<T: Serialize + ?Sized>(
-                    &mut self, $( $key: &'static str, )? value: &T,
-                ) -> CodecResult<()> {
-                    value.serialize(Encoder(self.0))
-                }
-
-                fn end(self) -> CodecResult<()> {
-                    Ok(())
-                }
-            }
+        let id = input.bytes.u32_le()?;
+        let text = input.text(4096)?;
+        let span = input.span()?;
+        let kind = read_kind(&mut input.bytes)?;
+        let predicate = input.optional(Decoder::predicate)?;
+        let roles = input.rows("roles", MAX_FILLERS, 3, Decoder::role)?;
+        let circumstances = input.rows(
+            "circumstances",
+            MAX_FILLERS - roles.len(),
+            3,
+            Decoder::circumstance,
+        )?;
+        let polarity = read_polarity(&mut input.bytes)?;
+        let modality = read_modality(&mut input.bytes)?;
+        let recurrence = read_recurrence(&mut input.bytes)?;
+        let attribution = input.rows("attribution", MAX_ATTRIBUTION, 3, Decoder::attribution)?;
+        let links = input.rows("links", MAX_LINKS, 29, |input| {
+            Ok(Link {
+                kind: read_link_kind(&mut input.bytes)?,
+                target: input.assertion_id()?,
+            })
+        })?;
+        let nested = input.boolean()?;
+        let schema_generation = SchemaGenerationId::from_bytes(input.bytes.array32()?);
+        let fallback = match input.bytes.u8()? {
+            0 => Fallback::Declared,
+            1 => Fallback::Open,
+            2 => Fallback::Unstructured {
+                created_at: input.optional(Decoder::created_at)?,
+            },
+            tag => return Err(invalid_tag("fallback", tag)),
         };
+        if !input.bytes.is_at_end() {
+            return Err(AssertionSetCodecError::TrailingBytes("row"));
+        }
+        Ok(Assertion::new(
+            AssertionParts {
+                id,
+                text,
+                span,
+                kind,
+                predicate,
+                roles,
+                circumstances,
+                polarity,
+                modality,
+                recurrence,
+                attribution,
+                links,
+                nested,
+                schema_generation,
+                fallback,
+            },
+            memory_text,
+        )?)
     }
 
-    encode_members!(SerializeSeq, serialize_element);
-    encode_members!(SerializeTuple, serialize_element);
-    encode_members!(SerializeStruct, serialize_field, _key);
-    encode_members!(SerializeStructVariant, serialize_field, _key);
-
-    struct Decoder<'a, 'de>(&'a mut Reader<'de>);
-
-    macro_rules! read_scalars {
-        ($( $method:ident => $visit:ident : $ty:ty, $bytes:ident ),+ $(,)?) => {
-            $(
-                fn $method<V: Visitor<'de>>(self, visitor: V) -> CodecResult<V::Value> {
-                    let bytes = self.0.take(std::mem::size_of::<$ty>())?;
-                    let value = <$ty>::$bytes(bytes.try_into().expect("scalar width checked"));
-                    visitor.$visit(value)
-                }
-            )+
-        };
-    }
-
-    impl<'de> de::Deserializer<'de> for Decoder<'_, 'de> {
-        type Error = Error;
-
-        read_scalars!(
-            deserialize_i8 => visit_i8: i8, from_le_bytes,
-            deserialize_i16 => visit_i16: i16, from_le_bytes,
-            deserialize_i32 => visit_i32: i32, from_le_bytes,
-            deserialize_i64 => visit_i64: i64, from_le_bytes,
-            deserialize_i128 => visit_i128: i128, from_le_bytes,
-            deserialize_u8 => visit_u8: u8, from_le_bytes,
-            deserialize_u16 => visit_u16: u16, from_le_bytes,
-            deserialize_u32 => visit_u32: u32, from_le_bytes,
-            deserialize_u64 => visit_u64: u64, from_le_bytes,
-            deserialize_u128 => visit_u128: u128, from_be_bytes,
-            deserialize_f32 => visit_f32: f32, from_le_bytes,
-            deserialize_f64 => visit_f64: f64, from_le_bytes,
-        );
-
-        fn is_human_readable(&self) -> bool {
-            false
+    impl Writer {
+        fn boolean(&mut self, value: bool) -> CodecResult<()> {
+            self.byte(u8::from(value))
         }
 
-        fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> CodecResult<V::Value> {
-            match self.0.u8()? {
-                0 => visitor.visit_bool(false),
-                1 => visitor.visit_bool(true),
-                tag => Err(Error::Tag {
-                    section: "row boolean",
-                    tag,
-                }),
-            }
+        fn text(&mut self, text: &str) -> CodecResult<()> {
+            self.count(text.len())?;
+            self.put(text.as_bytes())
         }
 
-        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> CodecResult<V::Value> {
-            match self.0.u8()? {
-                0 => visitor.visit_none(),
-                1 => visitor.visit_some(self),
-                tag => Err(Error::Tag {
-                    section: "row option",
-                    tag,
-                }),
-            }
+        fn span(&mut self, span: Span) -> CodecResult<()> {
+            self.put(&span.start().to_le_bytes())?;
+            self.put(&span.end().to_le_bytes())
         }
 
-        fn deserialize_newtype_struct<V: Visitor<'de>>(
-            self,
-            _: &'static str,
-            visitor: V,
-        ) -> CodecResult<V::Value> {
-            visitor.visit_newtype_struct(self)
+        fn assertion_id(&mut self, id: AssertionId) -> CodecResult<()> {
+            self.put(&id.memory_id().to_be_bytes())?;
+            self.put(&id.generation().get().to_le_bytes())?;
+            self.put(&id.ordinal().to_le_bytes())
         }
 
-        fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> CodecResult<V::Value> {
-            let count = self.0.u32_le()? as usize;
-            super::check_count("row members", count, self.0.remaining())?;
-            self.deserialize_tuple(count, visitor)
-        }
-
-        fn deserialize_tuple<V: Visitor<'de>>(
-            self,
-            len: usize,
-            visitor: V,
-        ) -> CodecResult<V::Value> {
-            let mut seq = Members {
-                reader: self.0,
-                remaining: len,
-            };
-            let value = visitor.visit_seq(&mut seq)?;
-            if seq.remaining != 0 {
-                return Err(Error::Row("unconsumed row members".into()));
-            }
-            Ok(value)
-        }
-
-        fn deserialize_struct<V: Visitor<'de>>(
-            self,
-            _: &'static str,
-            fields: &'static [&'static str],
-            visitor: V,
-        ) -> CodecResult<V::Value> {
-            self.deserialize_tuple(fields.len(), visitor)
-        }
-
-        fn deserialize_enum<V: Visitor<'de>>(
-            self,
-            _: &'static str,
-            variants: &'static [&'static str],
-            visitor: V,
-        ) -> CodecResult<V::Value> {
-            let tag = self.0.u8()?;
-            if usize::from(tag) >= variants.len() {
-                return Err(Error::Tag {
-                    section: "row variant",
-                    tag,
-                });
-            }
-            visitor.visit_enum(Tagged { tag, decoder: self })
-        }
-
-        fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> CodecResult<V::Value> {
-            visitor.visit_borrowed_bytes(self.0.take(16)?)
-        }
-
-        fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> CodecResult<V::Value> {
-            let len = self.0.u32_le()? as usize;
-            let text = std::str::from_utf8(self.0.take(len)?)
-                .map_err(|err| Error::Row(err.to_string()))?;
-            visitor.visit_borrowed_str(text)
-        }
-
-        fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> CodecResult<V::Value> {
-            self.deserialize_str(visitor)
-        }
-
-        fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> CodecResult<V::Value> {
-            visitor.visit_unit()
-        }
-
-        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> CodecResult<V::Value> {
-            Err(unsupported())
-        }
-
-        serde::forward_to_deserialize_any! {
-            char byte_buf unit_struct tuple_struct map identifier ignored_any
-        }
-    }
-
-    struct Members<'a, 'de> {
-        reader: &'a mut Reader<'de>,
-        remaining: usize,
-    }
-
-    impl<'de> SeqAccess<'de> for Members<'_, 'de> {
-        type Error = Error;
-
-        fn size_hint(&self) -> Option<usize> {
-            Some(self.remaining)
-        }
-
-        fn next_element_seed<T: DeserializeSeed<'de>>(
+        fn optional<T>(
             &mut self,
-            seed: T,
-        ) -> CodecResult<Option<T::Value>> {
-            if self.remaining == 0 {
-                return Ok(None);
+            value: Option<T>,
+            encode: impl FnOnce(&mut Self, T) -> CodecResult<()>,
+        ) -> CodecResult<()> {
+            self.boolean(value.is_some())?;
+            if let Some(value) = value {
+                encode(self, value)?;
             }
-            self.remaining -= 1;
-            seed.deserialize(Decoder(self.reader)).map(Some)
-        }
-    }
-
-    struct Tagged<'a, 'de> {
-        tag: u8,
-        decoder: Decoder<'a, 'de>,
-    }
-
-    impl<'a, 'de> EnumAccess<'de> for Tagged<'a, 'de> {
-        type Error = Error;
-        type Variant = Decoder<'a, 'de>;
-
-        fn variant_seed<T: DeserializeSeed<'de>>(
-            self,
-            seed: T,
-        ) -> CodecResult<(T::Value, Self::Variant)> {
-            let tag = seed.deserialize(de::value::U32Deserializer::<Error>::new(u32::from(
-                self.tag,
-            )))?;
-            Ok((tag, self.decoder))
-        }
-    }
-
-    impl<'de> VariantAccess<'de> for Decoder<'_, 'de> {
-        type Error = Error;
-
-        fn unit_variant(self) -> CodecResult<()> {
             Ok(())
         }
 
-        fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> CodecResult<T::Value> {
-            seed.deserialize(self)
+        fn filler(&mut self, filler: &CitedValue) -> CodecResult<()> {
+            match filler.citation {
+                Citation::Span(span) => {
+                    self.byte(0)?;
+                    self.span(span)?;
+                }
+                Citation::Creator => self.byte(1)?,
+                Citation::PrimaryAudience => self.byte(2)?,
+                Citation::Inferred => self.byte(3)?,
+            }
+            self.optional(filler.schema_role.as_deref(), Self::text)?;
+            match &filler.value {
+                Value::Entity { id, text } => {
+                    self.byte(0)?;
+                    self.put(&id.to_bytes())?;
+                    self.optional(text.as_deref(), Self::text)
+                }
+                Value::Literal(text) => {
+                    self.byte(1)?;
+                    self.text(text)
+                }
+                Value::Quantity(quantity) => {
+                    self.byte(2)?;
+                    write_quantity(self, quantity)
+                }
+                Value::Time(time) => {
+                    self.byte(3)?;
+                    write_time(self, time)
+                }
+                Value::Assertion(id) => {
+                    self.byte(4)?;
+                    self.assertion_id(*id)
+                }
+            }
+        }
+    }
+
+    fn write_predicate(out: &mut Writer, predicate: &AssertionPredicate) -> CodecResult<()> {
+        out.text(predicate.base_form())?;
+        out.text(predicate.definition())?;
+        out.optional(predicate.text(), Writer::text)?;
+        out.optional(predicate.span(), Writer::span)?;
+        out.text(predicate.lang())?;
+        match predicate.resolution() {
+            PredicateResolution::Open => out.byte(0),
+            PredicateResolution::Declared(id) => {
+                out.byte(1)?;
+                out.put(&id.raw().to_le_bytes())
+            }
+        }
+    }
+
+    fn write_question(out: &mut Writer, question: Question) -> CodecResult<()> {
+        match question {
+            Question::Whether => out.byte(0),
+            Question::Which(slot) => out.put(&[1, slot_tag(slot)]),
+        }
+    }
+
+    fn write_attribution(out: &mut Writer, attribution: &Attribution) -> CodecResult<()> {
+        match &attribution.agent {
+            AttributionAgent::Entity(id) => {
+                out.byte(0)?;
+                out.put(&id.to_bytes())?;
+            }
+            AttributionAgent::Literal(text) => {
+                out.byte(1)?;
+                out.text(text)?;
+            }
+            AttributionAgent::Creator => out.byte(2)?,
+            AttributionAgent::Audience => out.byte(3)?,
+            AttributionAgent::Source => out.byte(4)?,
+            AttributionAgent::SegmentCreator => out.byte(5)?,
+        }
+        out.byte(basis_tag(attribution.basis))?;
+        out.optional(attribution.span, Writer::span)
+    }
+
+    fn write_quantity(out: &mut Writer, quantity: &Quantity) -> CodecResult<()> {
+        match quantity.value() {
+            QuantityValue::Value(value) => {
+                out.byte(0)?;
+                out.text(value)?;
+            }
+            QuantityValue::Range { low, high } => {
+                out.byte(1)?;
+                out.text(low)?;
+                out.text(high)?;
+            }
+        }
+        out.text(&quantity.unit().text)?;
+        out.optional(quantity.unit().code.as_deref(), Writer::text)?;
+        out.text(quantity.property())?;
+        out.optional(quantity.of(), |out, of| match of {
+            QuantityOf::Entity(id) => {
+                out.byte(0)?;
+                out.put(&id.to_bytes())
+            }
+            QuantityOf::Role(role) => {
+                out.byte(1)?;
+                out.text(role)
+            }
+        })?;
+        out.boolean(quantity.approximate())?;
+        out.optional(quantity.subset_of(), |out, reference| {
+            out.assertion_id(reference.assertion)?;
+            out.put(&reference.ordinal.to_le_bytes())
+        })?;
+        out.boolean(quantity.inferred())?;
+        out.boolean(quantity.derived())?;
+        let spans = quantity.spans();
+        out.optional(spans.value, Writer::span)?;
+        out.optional(spans.unit, Writer::span)?;
+        out.optional(spans.of, Writer::span)
+    }
+
+    fn write_time(out: &mut Writer, time: &AssertionTime) -> CodecResult<()> {
+        out.optional(time.text(), Writer::text)?;
+        out.optional(time.span(), Writer::span)?;
+        out.optional(time.value(), Writer::text)?;
+        out.byte(precision_tag(time.precision()))?;
+        write_zone(out, time.zone())?;
+        out.boolean(time.approximate())?;
+        out.optional(time.anchor(), |out, anchor| {
+            out.assertion_id(anchor.target())?;
+            out.byte(anchor_tag(anchor.relation()))?;
+            out.optional(anchor.offset(), |out, offset| match offset {
+                AnchorOffset::Exact(duration) => {
+                    out.byte(0)?;
+                    out.text(duration)
+                }
+                AnchorOffset::AtMost(duration) => {
+                    out.byte(1)?;
+                    out.text(duration)
+                }
+            })
+        })
+    }
+
+    fn write_zone(out: &mut Writer, zone: &Zone) -> CodecResult<()> {
+        match zone {
+            Zone::Floating => out.byte(0),
+            Zone::Iana(name) => {
+                out.byte(1)?;
+                out.text(name)
+            }
+            Zone::Offset(offset) => {
+                out.byte(2)?;
+                out.put(&offset.seconds_east().to_le_bytes())
+            }
+        }
+    }
+
+    fn write_created_at(out: &mut Writer, created_at: &CreatedAt) -> CodecResult<()> {
+        match created_at.value() {
+            TimePoint::Instant(nanos) => {
+                out.byte(0)?;
+                out.put(&nanos.to_le_bytes())?;
+            }
+            TimePoint::Civil(civil) => {
+                out.byte(1)?;
+                let (year, month, day) = civil.date();
+                let (hour, minute, second, nanos) = civil.clock();
+                out.put(&year.to_le_bytes())?;
+                out.put(&[month, day, hour, minute, second])?;
+                out.put(&nanos.to_le_bytes())?;
+            }
+        }
+        out.byte(precision_tag(created_at.precision()))?;
+        out.optional(created_at.zone(), write_zone)
+    }
+
+    struct Decoder<'a, 'text> {
+        bytes: Reader<'a>,
+        memory_text: &'text str,
+    }
+
+    impl Decoder<'_, '_> {
+        fn optional<T>(
+            &mut self,
+            decode: impl FnOnce(&mut Self) -> CodecResult<T>,
+        ) -> CodecResult<Option<T>> {
+            if self.boolean()? {
+                Ok(Some(decode(self)?))
+            } else {
+                Ok(None)
+            }
         }
 
-        fn tuple_variant<V: Visitor<'de>>(self, _: usize, _: V) -> CodecResult<V::Value> {
-            Err(unsupported())
+        fn rows<T>(
+            &mut self,
+            section: &'static str,
+            limit: usize,
+            min_width: usize,
+            mut read: impl FnMut(&mut Self) -> CodecResult<T>,
+        ) -> CodecResult<Vec<T>> {
+            let count = self.bytes.u32_le()? as usize;
+            check_count(
+                section,
+                count,
+                limit.min(self.bytes.remaining() / min_width),
+            )?;
+            (0..count).map(|_| read(self)).collect()
         }
 
-        fn struct_variant<V: Visitor<'de>>(
-            self,
-            fields: &'static [&'static str],
-            visitor: V,
-        ) -> CodecResult<V::Value> {
-            de::Deserializer::deserialize_tuple(self, fields.len(), visitor)
+        fn boolean(&mut self) -> CodecResult<bool> {
+            match self.bytes.u8()? {
+                0 => Ok(false),
+                1 => Ok(true),
+                tag => Err(invalid_tag("boolean", tag)),
+            }
         }
+
+        fn text(&mut self, limit: usize) -> CodecResult<Box<str>> {
+            let count = self.bytes.u32_le()? as usize;
+            check_count("text bytes", count, limit)?;
+            Ok(std::str::from_utf8(self.bytes.take(count)?)?.into())
+        }
+
+        fn span(&mut self) -> CodecResult<Span> {
+            Ok(Span::new(self.bytes.u32_le()?, self.bytes.u32_le()?)?)
+        }
+
+        fn assertion_id(&mut self) -> CodecResult<AssertionId> {
+            let memory = self.bytes.memory_id()?;
+            let generation = DerivationGeneration::new(self.bytes.u64_le()?)?;
+            Ok(DerivationKey::new(memory, generation)?.assertion_id(self.bytes.u32_le()?))
+        }
+
+        fn predicate(&mut self) -> CodecResult<AssertionPredicate> {
+            let base_form = self.text(MAX_PREDICATE_LEMMA_BYTES)?;
+            let definition = self.text(MAX_PREDICATE_GLOSS_BYTES)?;
+            let text = self.optional(|input| input.text(MAX_PREDICATE_SPAN_BYTES))?;
+            let span = self.optional(Self::span)?;
+            let lang = self.text(256)?;
+            let resolution = match self.bytes.u8()? {
+                0 => PredicateResolution::Open,
+                1 => PredicateResolution::Declared(self.bytes.u32_le()?.into()),
+                tag => return Err(invalid_tag("predicate resolution", tag)),
+            };
+            Ok(AssertionPredicate::new(
+                base_form,
+                definition,
+                text,
+                span,
+                lang,
+                resolution,
+                self.memory_text,
+            )?)
+        }
+
+        fn role(&mut self) -> CodecResult<Role> {
+            let slot = read_slot(&mut self.bytes)?;
+            let value = self.filler()?;
+            Ok(match slot {
+                StructuralSlot::Subject => Role::Subject(value),
+                StructuralSlot::Object => Role::Object(value),
+                StructuralSlot::Recipient => Role::Recipient(value),
+                StructuralSlot::Participant => Role::Participant(value),
+                StructuralSlot::Content => Role::Content {
+                    value,
+                    question: self.optional(Self::question)?,
+                },
+                StructuralSlot::Origin => Role::Origin(value),
+                StructuralSlot::Destination => Role::Destination(value),
+                StructuralSlot::Qualifiers => Role::Qualifier {
+                    label: self.text(256)?,
+                    value,
+                },
+                StructuralSlot::About => Role::About(value),
+                _ => return Err(AssertionSetCodecError::InvalidField("role slot")),
+            })
+        }
+
+        fn circumstance(&mut self) -> CodecResult<Circumstance> {
+            let slot = read_slot(&mut self.bytes)?;
+            let value = self.filler()?;
+            Ok(match slot {
+                StructuralSlot::Location => Circumstance::Location(value),
+                StructuralSlot::Time => Circumstance::Time(value),
+                StructuralSlot::Reason => Circumstance::Reason {
+                    value,
+                    purpose: self.optional(Self::boolean)?,
+                },
+                StructuralSlot::Manner => Circumstance::Manner(value),
+                StructuralSlot::Condition => Circumstance::Condition(value),
+                StructuralSlot::Quantity => Circumstance::Quantity(value),
+                _ => return Err(AssertionSetCodecError::InvalidField("circumstance slot")),
+            })
+        }
+
+        fn question(&mut self) -> CodecResult<Question> {
+            match self.bytes.u8()? {
+                0 => Ok(Question::Whether),
+                1 => Ok(Question::Which(read_slot(&mut self.bytes)?)),
+                tag => Err(invalid_tag("question", tag)),
+            }
+        }
+
+        fn filler(&mut self) -> CodecResult<CitedValue> {
+            let citation = match self.bytes.u8()? {
+                0 => Citation::Span(self.span()?),
+                1 => Citation::Creator,
+                2 => Citation::PrimaryAudience,
+                3 => Citation::Inferred,
+                tag => return Err(invalid_tag("citation", tag)),
+            };
+            let schema_role = self.optional(|input| input.text(MAX_PREDICATE_LEMMA_BYTES))?;
+            let value = match self.bytes.u8()? {
+                0 => Value::Entity {
+                    id: EntityId::from_bytes(self.bytes.array16()?),
+                    text: self.optional(|input| input.text(MAX_SLOT_SPAN_BYTES))?,
+                },
+                1 => Value::Literal(self.text(MAX_SLOT_SPAN_BYTES)?),
+                2 => Value::Quantity(Box::new(self.quantity()?)),
+                3 => Value::Time(Box::new(self.time()?)),
+                4 => Value::Assertion(self.assertion_id()?),
+                tag => return Err(invalid_tag("filler value", tag)),
+            };
+            Ok(CitedValue {
+                value,
+                citation,
+                schema_role,
+            })
+        }
+
+        fn attribution(&mut self) -> CodecResult<Attribution> {
+            let agent = match self.bytes.u8()? {
+                0 => AttributionAgent::Entity(EntityId::from_bytes(self.bytes.array16()?)),
+                1 => AttributionAgent::Literal(self.text(4096)?),
+                2 => AttributionAgent::Creator,
+                3 => AttributionAgent::Audience,
+                4 => AttributionAgent::Source,
+                5 => AttributionAgent::SegmentCreator,
+                tag => return Err(invalid_tag("attribution agent", tag)),
+            };
+            Ok(Attribution {
+                agent,
+                basis: read_basis(&mut self.bytes)?,
+                span: self.optional(Self::span)?,
+            })
+        }
+
+        fn quantity(&mut self) -> CodecResult<Quantity> {
+            let value = match self.bytes.u8()? {
+                0 => QuantityValue::Value(self.text(64)?),
+                1 => QuantityValue::Range {
+                    low: self.text(64)?,
+                    high: self.text(64)?,
+                },
+                tag => return Err(invalid_tag("quantity value", tag)),
+            };
+            let parts = QuantityParts {
+                value,
+                unit: QuantityUnit {
+                    text: self.text(MAX_QUANTITY_UNIT_BYTES)?,
+                    code: self.optional(|input| input.text(MAX_QUANTITY_UNIT_BYTES))?,
+                },
+                property: self.text(MAX_SLOT_SPAN_BYTES)?,
+                of: self.optional(|input| match input.bytes.u8()? {
+                    0 => Ok(QuantityOf::Entity(EntityId::from_bytes(
+                        input.bytes.array16()?,
+                    ))),
+                    1 => Ok(QuantityOf::Role(input.text(MAX_PREDICATE_LEMMA_BYTES)?)),
+                    tag => Err(invalid_tag("quantity referent", tag)),
+                })?,
+                approximate: self.boolean()?,
+                subset_of: self.optional(|input| {
+                    Ok(QuantityRef {
+                        assertion: input.assertion_id()?,
+                        ordinal: input.bytes.u16_le()?,
+                    })
+                })?,
+                inferred: self.boolean()?,
+                derived: self.boolean()?,
+                spans: QuantitySpans {
+                    value: self.optional(Self::span)?,
+                    unit: self.optional(Self::span)?,
+                    of: self.optional(Self::span)?,
+                },
+            };
+            Ok(Quantity::new(parts, self.memory_text)?)
+        }
+
+        fn time(&mut self) -> CodecResult<AssertionTime> {
+            let text = self.optional(|input| input.text(MAX_SLOT_SPAN_BYTES))?;
+            let span = self.optional(Self::span)?;
+            let value = self.optional(|input| input.text(MAX_SLOT_SPAN_BYTES))?;
+            let precision = read_precision(&mut self.bytes)?;
+            let zone = self.zone()?;
+            let approximate = self.boolean()?;
+            let anchor = self.optional(Self::time_anchor)?;
+            let time = AssertionTime::new(text, span, value, precision, zone, approximate, anchor)?;
+            if time.approximate() != approximate {
+                return Err(AssertionSetCodecError::InvalidField("time approximation"));
+            }
+            Ok(time)
+        }
+
+        fn time_anchor(&mut self) -> CodecResult<TimeAnchor> {
+            let target = self.assertion_id()?;
+            let relation = read_anchor_relation(&mut self.bytes)?;
+            let offset = self.optional(|input| match input.bytes.u8()? {
+                0 => Ok(AnchorOffset::Exact(input.text(MAX_SLOT_SPAN_BYTES)?)),
+                1 => Ok(AnchorOffset::AtMost(input.text(MAX_SLOT_SPAN_BYTES)?)),
+                tag => Err(invalid_tag("anchor offset", tag)),
+            })?;
+            Ok(TimeAnchor::new(target, relation, offset)?)
+        }
+
+        fn zone(&mut self) -> CodecResult<Zone> {
+            match self.bytes.u8()? {
+                0 => Ok(Zone::Floating),
+                1 => Ok(Zone::Iana(self.text(MAX_ZONE_BYTES)?)),
+                2 => Ok(Zone::Offset(ZoneOffset::from_seconds(
+                    self.bytes.u32_le()? as i32,
+                )?)),
+                tag => Err(invalid_tag("zone", tag)),
+            }
+        }
+
+        fn created_at(&mut self) -> CodecResult<CreatedAt> {
+            let value = match self.bytes.u8()? {
+                0 => TimePoint::Instant(i128::from_le_bytes(
+                    self.bytes
+                        .take(16)?
+                        .try_into()
+                        .expect("instant width checked"),
+                )),
+                1 => TimePoint::Civil(CivilDateTime::new(
+                    self.bytes.u32_le()? as i32,
+                    self.bytes.u8()?,
+                    self.bytes.u8()?,
+                    self.bytes.u8()?,
+                    self.bytes.u8()?,
+                    self.bytes.u8()?,
+                    self.bytes.u32_le()?,
+                )?),
+                tag => return Err(invalid_tag("created_at value", tag)),
+            };
+            let precision = read_precision(&mut self.bytes)?;
+            let zone = self.optional(Self::zone)?;
+            Ok(CreatedAt::new(value, precision, zone)?)
+        }
+    }
+
+    fn invalid_tag(section: &'static str, tag: u8) -> AssertionSetCodecError {
+        AssertionSetCodecError::Tag { section, tag }
     }
 }
 
@@ -1094,19 +1401,18 @@ mod tests {
 
     #[test]
     fn compose_time_rejection_path_roundtrips_and_rejects_invalid_codes() {
-        let path = TimeRejectionPath::for_proposal(2, "relative.span.duration.amount");
+        let path = TimeRejectionPath::for_field("anchor.offset");
         let reason = ComposeReason::MalformedTimeAt(path);
         let mut out = Writer {
             bytes: Vec::new(),
-            max: 3,
+            max: 2,
         };
         write_compose_reason(&mut out, reason).unwrap();
         assert_eq!(
             read_compose_reason(&mut Reader::new(&out.bytes)).unwrap(),
             reason
         );
-        assert!(read_compose_reason(&mut Reader::new(&[5, 4, 0])).is_err());
-        assert!(read_compose_reason(&mut Reader::new(&[5, 1, u8::MAX])).is_err());
-        assert!(read_compose_reason(&mut Reader::new(&out.bytes[..2])).is_err());
+        assert!(read_compose_reason(&mut Reader::new(&[5, u8::MAX])).is_err());
+        assert!(read_compose_reason(&mut Reader::new(&out.bytes[..1])).is_err());
     }
 }

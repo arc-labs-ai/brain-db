@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use brain_core::bounds::SlotStoreBounds;
 use brain_core::nodes::assertion_derivation::SchemaGenerationId;
+use brain_core::nodes::SourceContext;
 use brain_core::{
     CacheGrant, EdgeKind, EdgeKindRef, EntityId, MemoryId, NamespaceId, NodeRef, RelationId,
     RequestId, SessionId, SlotIndex, SpaceId, TxnId, MAX_SLOT_INDEX, VECTOR_DIM,
@@ -62,12 +63,13 @@ use brain_metadata::{
     tables::slot_version::{version_for_next_occupant, SlotVersionError},
     tables::space::SpaceMetadata,
     ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader, ContentHitRequest, EntityKeys,
-    ExtractionQueueError, GenerationKeyError, LexicalIndexing, LexicalPostingsError,
-    MemoryPayloadError, MetadataDb, MetadataDbError, PublishedSpaceRecords, RowScope, SpaceClaim,
-    SpaceClaimError, SpaceClaimReceipt, SpaceDerivation, SpaceDerivationApplied,
-    SpaceDerivationBatchCheck, SpaceDerivationCorruption, SpaceDerivationError, SpaceEncodeReceipt,
-    SpaceEncodeReceiptError, SpacePlacement, SpaceRecordsError, SpaceRegistrationError,
-    SpaceTxnReceipt, SpaceTxnReceiptError, SubjectDataKeys, SubjectId, TextReader,
+    ExtractionQueueError, GenerationKeyError, GenerationReadKeys, LexicalIndexing,
+    LexicalPostingsError, MemoryPayloadError, MetadataDb, MetadataDbError, PublishedSpaceRecords,
+    RowScope, SpaceClaim, SpaceClaimError, SpaceClaimReceipt, SpaceDerivation,
+    SpaceDerivationApplied, SpaceDerivationBatchCheck, SpaceDerivationCorruption,
+    SpaceDerivationError, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpacePlacement,
+    SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt, SpaceTxnReceiptError,
+    SubjectDataKeys, SubjectId, TextReader,
 };
 use brain_metadata::{ConsolidationCommitted, SpaceConsolidation};
 use brain_storage::frames::SegmentHandles;
@@ -95,6 +97,9 @@ use super::{
 
 /// Owned metadata, optional text, and optional vector from one resident snapshot.
 pub type ResidentMemoryContent = (MemoryMetadata, Option<String>, Option<[f32; VECTOR_DIM]>);
+
+/// Utterance, validated source context and Brain ingestion time in Unix nanoseconds.
+pub type ResidentMemorySource = (String, Option<SourceContext>, u64);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResidentMemoryLifecycle {
@@ -1513,7 +1518,7 @@ impl ResidentSpaceUse {
             keys,
             vocabulary,
             input,
-            &|role| vocabulary.source_type(role),
+            &|_| None,
         )?)
     }
 
@@ -2158,6 +2163,27 @@ impl ResidentSpaceRead {
         read: impl FnOnce(&redb::ReadTransaction, RowScope) -> Result<T, E>,
     ) -> Result<T, E> {
         self.resident.with_scoped_snapshot(map_error, read)
+    }
+
+    /// Read the source of an active row from the caller's scoped snapshot.
+    pub fn memory_source_from(
+        &self,
+        txn: &redb::ReadTransaction,
+        id: MemoryId,
+        row: &MemoryMetadata,
+        keys: &GenerationReadKeys,
+    ) -> Result<ResidentMemorySource, ResidentSpaceRecordsError> {
+        self.resident.check_search_row(id, row)?;
+        if !row.is_active() || keys.identity() != self.identity() {
+            return Err(MemoryPayloadError::Unreadable.into());
+        }
+        let key = keys.payload_key(row.subject())?;
+        let text = self
+            .resident
+            .read_text(txn, row, key.as_ref())?
+            .unwrap_or_default();
+        let source = row.open_source_context(Some(key.as_ref()), &text)?;
+        Ok((text, source, row.ingested_at))
     }
 
     /// Run `read` over the generation's held segment handles; see

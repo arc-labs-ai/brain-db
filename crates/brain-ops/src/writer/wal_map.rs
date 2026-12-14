@@ -921,10 +921,11 @@ fn edge_origin_from_byte(byte: u8) -> EdgeOrigin {
 mod tests {
     use super::*;
     use brain_core::nodes::assertion::{Modality, Polarity};
-    use brain_core::nodes::source_context::{
-        Locale, SourceAttachment, SourceContext, SourceDocument, SourceIdentity,
+    use brain_core::nodes::source_context::SourceIdentity;
+    use brain_core::nodes::{
+        Attachment, AudienceMember, CreatedAt, Source, SourceContext, SourceContextParts,
     };
-    use brain_core::time::{CivilDateTime, SourceTime, TimePrecision};
+    use brain_core::time::{CivilDateTime, TimePoint, TimePrecision};
     use brain_metadata::tables::memory::MemoryMetadata;
 
     /// The key source these tests compute name tags under. Fixed, not
@@ -976,15 +977,35 @@ mod tests {
         .unwrap();
         let request = brain_core::RequestId::from([5; 16]);
         let source_context = SourceContext::new(
-            Some(SourceTime::Civil {
-                dt: CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
-                precision: TimePrecision::Minute,
-            }),
-            Some(Locale::new("en-US".into()).unwrap()),
-            Some(SourceIdentity::new("Nate".into()).unwrap()),
-            Some(SourceIdentity::new("Joanna".into()).unwrap()),
-            Some(SourceDocument::new(Some("conv-42".into()), None).unwrap()),
-            vec![SourceAttachment::new("image".into(), Some("Beach".into())).unwrap()],
+            SourceContextParts {
+                created_at: Some(
+                    CreatedAt::new(
+                        TimePoint::Civil(CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap()),
+                        TimePrecision::Minute,
+                        None,
+                    )
+                    .unwrap(),
+                ),
+                creator: Some(SourceIdentity::new("Nate".into()).unwrap()),
+                submitter: None,
+                audience: vec![AudienceMember {
+                    agent: SourceIdentity::new("Joanna".into()).unwrap(),
+                    primary: true,
+                }],
+                source: Some(Source {
+                    id: Some("conv-42".into()),
+                    title: None,
+                    part_of: None,
+                }),
+                attachments: vec![Attachment {
+                    text: "Beach".into(),
+                    media_type: "image/png".into(),
+                }],
+                lang: Some("en-US".into()),
+                region: None,
+                segments: Vec::new(),
+            },
+            "",
         )
         .unwrap();
         let phase = Phase::UpsertMemory {
@@ -1045,12 +1066,16 @@ mod tests {
                 body.created_at_unix_nanos,
             )
             .with_sealed_source_context(body.sealed_source_context.clone());
-            let [Phase::UpsertMemory { source_context, .. }] = intent.write().phases.as_slice()
+            let [Phase::UpsertMemory {
+                source_context,
+                text,
+                ..
+            }] = intent.write().phases.as_slice()
             else {
                 panic!("expected a single memory upsert");
             };
             assert_eq!(
-                row.open_source_context(Some(&keys)).unwrap().as_ref(),
+                row.open_source_context(Some(&keys), text).unwrap().as_ref(),
                 source_context.as_ref(),
             );
             assert_eq!(body.content_hash, Some([3; 32]));

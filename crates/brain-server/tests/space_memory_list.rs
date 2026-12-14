@@ -309,7 +309,7 @@ async fn memory_list_pages_the_exact_generation() {
     assert!(all
         .items
         .windows(2)
-        .all(|pair| pair[0].created_at_unix_nanos >= pair[1].created_at_unix_nanos));
+        .all(|pair| pair[0].ingested_at >= pair[1].ingested_at));
     let oldest_first = list(&mut svc, 17, TARGET, MemoryListDirWire::Asc, 50, Vec::new()).await;
     assert_eq!(ids(&oldest_first.items), written);
 

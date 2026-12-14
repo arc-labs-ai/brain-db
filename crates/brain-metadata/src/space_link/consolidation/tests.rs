@@ -1,5 +1,5 @@
-use brain_core::nodes::source_context::SourceContext;
-use brain_core::time::{SourceTime, TimePrecision};
+use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+use brain_core::time::{TimePoint, TimePrecision};
 use brain_core::{MemoryKind, SessionId, SpaceId, TrustTier};
 use brain_storage::wal::payload::EncodePayload;
 use brain_storage::NamespaceUuid;
@@ -130,12 +130,28 @@ fn memory_payload_with(
 }
 
 fn dated_source_context() -> SourceContext {
-    let said_at = SourceTime::Instant {
-        nanos: i128::from(AT),
-        precision: TimePrecision::Nanos,
-        zone: None,
-    };
-    SourceContext::new(Some(said_at), None, None, None, None, Vec::new()).unwrap()
+    SourceContext::new(
+        SourceContextParts {
+            created_at: Some(
+                CreatedAt::new(
+                    TimePoint::Instant(i128::from(AT)),
+                    TimePrecision::Nanos,
+                    None,
+                )
+                .unwrap(),
+            ),
+            creator: None,
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        "original",
+    )
+    .unwrap()
 }
 
 fn seal_dated_source(keys: &MintingFixtureKeys, slot: u64, source: &SourceContext) -> Vec<u8> {
@@ -354,14 +370,19 @@ fn dated_consolidation_requires_the_summary_row_before_linking() {
         .unwrap()
         .unwrap()
         .value();
-    assert_eq!(summary.open_source_context(Some(&keys)).unwrap(), None);
+    assert_eq!(
+        summary.open_source_context(Some(&keys), "summary").unwrap(),
+        None
+    );
     let contributor = memories
         .get(&mem(2).to_be_bytes())
         .unwrap()
         .unwrap()
         .value();
     assert_eq!(
-        contributor.open_source_context(Some(&keys)).unwrap(),
+        contributor
+            .open_source_context(Some(&keys), "original")
+            .unwrap(),
         Some(source)
     );
 }

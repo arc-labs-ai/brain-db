@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use brain_core::nodes::source_context::SourceContext;
-use brain_core::time::SourceTime;
+use brain_core::nodes::assertion_derivation::AssertionId;
+use brain_core::nodes::{CreatedAt, SourceContext};
 use brain_core::{EntityId, MemoryKind, PredicateId, StatementId};
 use brain_index::tantivy_shard::{tokenizer::lexical_terms, SpeakerCue};
 use brain_index::{LexicalGenerationIdentity, LexicalRetriever, RankedItem, RankedItemId};
@@ -33,7 +33,7 @@ use brain_protocol::ops::memory::{
     RecallTraceRanks, RecallTraceSlot, RecallTraceSlotEntity, RecallTraceSlotResolution,
     RecallTraceStop, RecallTraceWork, TraceReadBackend, TraceTimeBounds, WantWire,
 };
-use brain_protocol::{ExchangeMember, MatchedStatement, ServerRequestId, MAX_EXCHANGE_TEXT_BYTES};
+use brain_protocol::{MatchedStatement, ServerRequestId, MAX_EXCHANGE_TEXT_BYTES};
 
 use crate::config::StatementCandidateLimit;
 use crate::executor::{
@@ -55,7 +55,7 @@ use crate::recall_limits::{
     TEXT_BYTES, TXN_OVERLAY_ENTRIES,
 };
 use crate::resolution::{read_cell, CellClaim, CellReading, DeclaredCell};
-use crate::retrieval::filters::read_said_at;
+use crate::retrieval::filters::read_created_at;
 use crate::retrieval::fusion::{
     fuse_recall_rrf, sort_by_fused_score, FusedItem, RetrieverContribution,
 };
@@ -110,7 +110,60 @@ const RECALL_FRAME_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 type RecallResult<T> = Result<T, QueryExecutionError>;
 type MemoryTable = redb::ReadOnlyTable<[u8; 16], MemoryMetadata>;
+type SourceTimeFilter<'a> = dyn Fn(Option<&CreatedAt>) -> bool + 'a;
 type QueryVector<'a> = ([u8; 16], &'a [f32; VECTOR_DIM]);
+
+#[derive(Clone, Copy)]
+pub struct PromotedAssertion {
+    id: AssertionId,
+    time: EventPostingTime,
+}
+
+impl PromotedAssertion {
+    pub const fn id(self) -> AssertionId {
+        self.id
+    }
+
+    pub const fn time(self) -> EventPostingTime {
+        self.time
+    }
+}
+
+pub struct ExchangeMember {
+    memory_id: MemoryId,
+    text: String,
+    created_at: Option<CreatedAt>,
+    ingested_at: u64,
+    assertion: Option<PromotedAssertion>,
+    speaker: Option<String>,
+    matched: bool,
+}
+
+impl ExchangeMember {
+    pub const fn memory_id(&self) -> MemoryId {
+        self.memory_id
+    }
+
+    pub const fn created_at(&self) -> Option<&CreatedAt> {
+        self.created_at.as_ref()
+    }
+
+    pub const fn ingested_at(&self) -> u64 {
+        self.ingested_at
+    }
+
+    pub const fn assertion(&self) -> Option<PromotedAssertion> {
+        self.assertion
+    }
+
+    pub const fn matched(&self) -> bool {
+        self.matched
+    }
+
+    pub fn into_text_and_speaker(self) -> (String, Option<String>) {
+        (self.text, self.speaker)
+    }
+}
 
 fn exchange_member(
     row: &MemoryMetadata,
@@ -122,11 +175,11 @@ fn exchange_member(
     let len = text.floor_char_boundary(text.len().min(*remaining));
     *remaining -= len;
     ExchangeMember {
-        memory_id: row.memory_id().raw(),
+        memory_id: row.memory_id(),
         text: text[..len].to_owned(),
-        said_at: None,
-        event_time: None,
-        created_at_unix_nanos: row.created_at_unix_nanos,
+        created_at: None,
+        ingested_at: row.ingested_at,
+        assertion: None,
         speaker,
         matched,
     }
@@ -154,7 +207,7 @@ pub struct ExactRecallInputs<'a> {
     salience_floor: f32,
     retrieval_end: Option<&'a mut Option<Instant>>,
     include_text: bool,
-    source_time_filter: Option<&'a dyn Fn(Option<SourceTime>) -> bool>,
+    source_time_filter: Option<&'a SourceTimeFilter<'a>>,
 }
 
 /// Limits resolved once per recall; a caller may only lower them.
@@ -239,7 +292,7 @@ impl<'a> ExactRecallInputs<'a> {
 
     pub fn with_source_time_filter(
         mut self,
-        filter: &'a dyn Fn(Option<SourceTime>) -> bool,
+        filter: &'a dyn Fn(Option<&CreatedAt>) -> bool,
     ) -> Self {
         self.source_time_filter = Some(filter);
         self
@@ -606,7 +659,7 @@ impl RecallTxnOverlay {
     fn pending_speaker(&self, id: MemoryId) -> Option<String> {
         self.encodes
             .get(&id)
-            .and_then(|pending| pending.source_context.as_ref()?.speaker())
+            .and_then(|pending| pending.source_context.as_ref()?.creator())
             .map(|speaker| speaker.name().to_owned())
     }
 
@@ -671,7 +724,7 @@ impl RecallTxnOverlay {
                 && pending
                     .source_context
                     .as_ref()
-                    .and_then(SourceContext::speaker)
+                    .and_then(SourceContext::creator)
                     .is_some_and(|speaker| speakers.is_some_and(|cue| cue.names(speaker.name())))
             {
                 score = 1.0;
@@ -765,8 +818,8 @@ fn overlay_refusal() -> QueryExecutionError {
 /// hit's [`RecallWeight::factor`]; a `Consolidated` hit ranks at the best such
 /// score among itself and the sources it replaced in the page.
 pub struct ResidentMemoryHit {
-    said_at: Option<SourceTime>,
-    assertion_time: Option<EventPostingTime>,
+    created_at: Option<CreatedAt>,
+    assertion: Option<PromotedAssertion>,
     speaker: Option<String>,
     matched_statements: Vec<MatchedStatement>,
     exchange: Vec<ExchangeMember>,
@@ -779,12 +832,16 @@ pub struct ResidentMemoryHit {
 }
 
 impl ResidentMemoryHit {
-    pub fn said_at(&self) -> Option<SourceTime> {
-        self.said_at
+    pub fn take_created_at(&mut self) -> Option<CreatedAt> {
+        self.created_at.take()
     }
 
-    pub fn assertion_time(&self) -> Option<EventPostingTime> {
-        self.assertion_time
+    pub const fn ingested_at(&self) -> u64 {
+        self.row.ingested_at
+    }
+
+    pub const fn assertion(&self) -> Option<PromotedAssertion> {
+        self.assertion
     }
     /// What the recall read about this hit beyond its fused rank.
     pub fn weight(&self) -> RecallWeight {
@@ -1022,7 +1079,7 @@ impl RecallWeigher {
             let salience_now = salience_now(
                 row.salience_initial,
                 kind,
-                row.created_at_unix_nanos,
+                row.ingested_at,
                 &usage,
                 self.read_at_unix_nanos,
             );
@@ -1580,13 +1637,23 @@ where
             .1)
     }
 
-    fn said_at(
+    fn created_at(
         &mut self,
         read: RecallRead<'_>,
         row: &MemoryMetadata,
-    ) -> RecallResult<Option<SourceTime>> {
+        text: Option<&str>,
+    ) -> RecallResult<Option<CreatedAt>> {
+        if row.sealed_source_context().is_empty() {
+            return Ok(None);
+        }
         let keys = self.for_subject(read.context, row.subject())?;
-        Ok(read_said_at(row, Some(keys)).map_err(ResidentSpaceRecordsError::from)?)
+        let created_at = match text.filter(|text| text.len() == row.text_size as usize) {
+            Some(text) => row
+                .open_source_context(Some(keys), text)
+                .map(|source| source.and_then(|context| context.created_at().cloned())),
+            None => read_created_at(read.snapshot.txn, row, Some(keys)),
+        };
+        Ok(created_at.map_err(ResidentSpaceRecordsError::from)?)
     }
 }
 
@@ -2443,6 +2510,7 @@ impl ResidentSpaceUse {
                             pipeline.graph_budget,
                         ),
                         &ranks,
+                        &by_memory,
                         &weigher,
                         &mut payload_keys,
                         trace.as_mut(),
@@ -2456,7 +2524,7 @@ impl ResidentSpaceUse {
                         ranks.retain(|item| matches!(item.id, RankedItemId::Memory(id) if promotions.contains_key(&id)));
                         by_memory.retain(|id, facts| {
                             let Some(promotion) = promotions.get(id) else { return false };
-                            facts.retain(|fact| *fact == promotion.fact());
+                            facts.retain(|fact| Some(*fact) == promotion.fact());
                             !facts.is_empty()
                         });
                     }
@@ -2475,12 +2543,12 @@ impl ResidentSpaceUse {
                                 row
                             };
                             if row.is_active() && visible(row) {
-                                let source_time = if let Some(pending) = inputs.overlay.as_ref().and_then(|overlay| overlay.encodes.get(&id)) {
-                                    pending.source_context.as_ref().and_then(SourceContext::said_at).copied()
+                                let created_at = if let Some(pending) = inputs.overlay.as_ref().and_then(|overlay| overlay.encodes.get(&id)) {
+                                    pending.source_context.as_ref().and_then(SourceContext::created_at).cloned()
                                 } else {
-                                    payload_keys.said_at(read, row)?
+                                    payload_keys.created_at(read, row, None)?
                                 };
-                                if filter(source_time) {
+                                if filter(created_at.as_ref()) {
                                     admitted_ranks.push(item);
                                 }
                             }
@@ -2999,26 +3067,29 @@ impl ResidentSpaceUse {
                 .get(&id)
                 .ok_or(QueryExecutionError::InvalidRecallPlan)?;
             let mut hit = hit.hydrate(edges, weight);
-            hit.assertion_time = promotions
+            hit.assertion = promotions
                 .get(&id)
-                .map(occurrences::AssertionPromotion::time);
-            hit.said_at =
+                .map(occurrences::AssertionPromotion::assertion);
+            hit.created_at =
                 if let Some(pending) = overlay.and_then(|overlay| overlay.encodes.get(&id)) {
                     pending
                         .source_context
                         .as_ref()
-                        .and_then(SourceContext::said_at)
-                        .copied()
+                        .and_then(SourceContext::created_at)
+                        .cloned()
                 } else {
-                    keys.said_at(read, &hit.row)?
+                    keys.created_at(read, &hit.row, Some(&hit.text))?
                 };
             for member in &mut hit.exchange {
-                let member_id = MemoryId::from_raw(member.memory_id);
+                let member_id = member.memory_id;
                 if member_id == id {
-                    member.said_at = hit.said_at;
+                    member.created_at = hit.created_at.clone();
                 } else if let Some(row) = self.read_memory_from(table, member_id)? {
-                    member.said_at = keys.said_at(read, &row)?;
+                    member.created_at = keys.created_at(read, &row, Some(&member.text))?;
                 }
+                member.assertion = promotions
+                    .get(&member_id)
+                    .map(occurrences::AssertionPromotion::assertion);
             }
             hits.push(hit);
         }

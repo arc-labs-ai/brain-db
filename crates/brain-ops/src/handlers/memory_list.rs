@@ -18,7 +18,7 @@
 //! rejected with a precise `InvalidRequest` rather than served by an
 //! O(N) full scan.
 
-use brain_core::time::SourceTime;
+use brain_core::nodes::CreatedAt;
 use brain_metadata::tables::memory::{
     memory_timeline_page, space_timeline_prefix_space, MemoryMetadata, MemoryTimelineFilter,
     SPACE_TIMELINE_KEY_LEN,
@@ -69,7 +69,7 @@ pub fn memory_list_in(
     rtxn: &redb::ReadTransaction,
     scope: RowScope,
     req: MemoryListRequest,
-    mut source_of: impl FnMut(&MemoryMetadata) -> Result<(String, Option<SourceTime>), OpError>,
+    mut source_of: impl FnMut(&MemoryMetadata) -> Result<(String, Option<CreatedAt>), OpError>,
 ) -> Result<MemoryListResponseFrame, OpError> {
     if req.limit == 0 || req.limit > MAX_LIMIT {
         return Err(OpError::InvalidRequest(format!(
@@ -247,14 +247,14 @@ fn build_filter(req: &MemoryListRequest) -> MemoryTimelineFilter {
         // the metadata layer stores, so the cast is the identity map.
         kinds: req.kinds.iter().map(|k| *k as u8).collect(),
         include_tombstoned: req.include_tombstoned,
-        created_from: (req.from_unix_nanos != 0).then_some(req.from_unix_nanos),
-        created_to: (req.to_unix_nanos != 0).then_some(req.to_unix_nanos),
+        ingested_from: (req.from_unix_nanos != 0).then_some(req.from_unix_nanos),
+        ingested_to: (req.to_unix_nanos != 0).then_some(req.to_unix_nanos),
         salience_min: req.salience_min,
         salience_max: req.salience_max,
     }
 }
 
-fn row_to_item(row: &MemoryMetadata, text: String, said_at: Option<SourceTime>) -> MemoryListItem {
+fn row_to_item(row: &MemoryMetadata, text: String, said_at: Option<CreatedAt>) -> MemoryListItem {
     MemoryListItem {
         memory_id: u128::from_be_bytes(row.memory_id_bytes),
         space_id: row.space_id_bytes,
@@ -262,8 +262,8 @@ fn row_to_item(row: &MemoryMetadata, text: String, said_at: Option<SourceTime>) 
         text,
         kind: row.kind,
         state: u8::from(!row.is_active()),
-        created_at_unix_nanos: row.created_at_unix_nanos,
-        said_at,
+        ingested_at: row.ingested_at,
+        created_at: said_at.as_ref().map(Into::into),
         last_accessed_at_unix_nanos: row.last_accessed_at_unix_nanos,
         salience: row.salience,
         access_count: row.access_count,

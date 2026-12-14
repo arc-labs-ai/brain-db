@@ -63,6 +63,16 @@ pub fn plan_encode_inner(
             text: req.text.clone(),
             cache_lookup: true,
         },
+        created_at: req
+            .source_context
+            .as_ref()
+            .and_then(|source| source.created_at.as_ref())
+            .map(|time| time.validate())
+            .transpose()
+            .map_err(|error| PlanError::InvalidParameters {
+                field: "source_context.created_at",
+                reason: error.to_string(),
+            })?,
         context_resolution: ContextResolutionStep::Explicit(SessionId::from(req.session_id)),
         allocation: SlotAllocationStep {
             arena_grow_if_needed: true,
@@ -175,7 +185,7 @@ pub fn validate_vector_direct(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_core::nodes::source_context::{Locale, SourceAttachment, SourceContext};
+    use brain_core::nodes::{Attachment, SourceContext, SourceContextParts};
 
     fn base_request() -> EncodeRequest {
         EncodeRequest {
@@ -192,17 +202,25 @@ mod tests {
     #[test]
     fn happy_path_plan_shape() {
         let mut request = base_request();
-        request.source_context = Some(
-            SourceContext::new(
-                None,
-                Some(Locale::new("en-US".into()).unwrap()),
-                None,
-                None,
-                None,
-                vec![SourceAttachment::new("image".into(), Some("source caption".into())).unwrap()],
-            )
-            .unwrap(),
-        );
+        let source = SourceContext::new(
+            SourceContextParts {
+                created_at: None,
+                creator: None,
+                submitter: None,
+                audience: Vec::new(),
+                source: None,
+                attachments: vec![Attachment {
+                    media_type: "image/png".into(),
+                    text: "source caption".into(),
+                }],
+                lang: Some("en-US".into()),
+                region: None,
+                segments: Vec::new(),
+            },
+            &request.text,
+        )
+        .unwrap();
+        request.source_context = Some((&source).into());
         let plan = plan_encode_inner(
             &request,
             RequestId::from([1u8; 16]),

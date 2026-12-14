@@ -835,8 +835,8 @@ mod space_encode_commit {
     use std::num::NonZeroU64;
     use std::sync::Arc;
 
-    use brain_core::nodes::source_context::SourceContext;
-    use brain_core::time::{SourceTime, TimePrecision};
+    use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+    use brain_core::time::{TimePoint, TimePrecision};
     use brain_core::{
         EdgeKind, EdgeKindRef, EdgeOrigin, MemoryId, MemoryKind, NodeRef, RequestId, SessionId,
         SpaceId, TxnId, VECTOR_DIM,
@@ -1002,16 +1002,21 @@ mod space_encode_commit {
             let sealed =
                 seal_encode_payloads(keys, scope, id, None, text, &[0.25; VECTOR_DIM]).unwrap();
             let source = SourceContext::new(
-                Some(SourceTime::Instant {
-                    nanos: 193,
-                    precision: TimePrecision::Nanos,
-                    zone: None,
-                }),
-                None,
-                None,
-                None,
-                None,
-                Vec::new(),
+                SourceContextParts {
+                    created_at: Some(
+                        CreatedAt::new(TimePoint::Instant(193), TimePrecision::Nanos, None)
+                            .unwrap(),
+                    ),
+                    creator: None,
+                    submitter: None,
+                    audience: Vec::new(),
+                    source: None,
+                    attachments: Vec::new(),
+                    lang: None,
+                    region: None,
+                    segments: Vec::new(),
+                },
+                text,
             )
             .unwrap();
             EncodePayload {
@@ -1271,7 +1276,7 @@ mod space_encode_commit {
         assert_eq!(receipt.source_lsn(), LSN);
         assert_eq!(receipt.session_id(), SessionId(99));
         assert_eq!(receipt.salience(), 0.5);
-        assert_eq!(receipt.operation_time_unix_nanos(), 0);
+        assert_eq!(receipt.ingested_at(), 0);
         assert!(receipt.has_active_schema());
         assert!(receipt.queued_stages().next().is_none());
         assert_eq!(content_snapshot(&fixture, body.memory_id), before);
@@ -1529,7 +1534,7 @@ mod space_encode_commit {
         let receipt = fixture.commit(body.clone()).unwrap();
         assert_eq!(receipt.request_id(), request());
         assert_eq!(receipt.lsn(), LSN);
-        assert_eq!(receipt.operation_time_unix_nanos(), CREATED);
+        assert_eq!(receipt.ingested_at(), CREATED);
         assert_eq!(receipt.memory_id(), id);
         assert_eq!(receipt.request_digest(), &body.request_hash);
         assert_eq!(
@@ -1555,7 +1560,7 @@ mod space_encode_commit {
             let rows = txn.open_table(MEMORIES_TABLE).unwrap();
             let row = rows.get(id.to_be_bytes()).unwrap().unwrap().value();
             assert_eq!(row.encoded_at_lsn, LSN.raw());
-            assert_eq!(row.created_at_unix_nanos, CREATED);
+            assert_eq!(row.ingested_at, CREATED);
             assert_eq!(
                 crate::memory_frames::read_generation_memory_frame(
                     fixture.pin.generation(),

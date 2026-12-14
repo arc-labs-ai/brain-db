@@ -448,6 +448,8 @@ pub struct SpaceForgetRevert {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceForgetCascadeError {
+    #[error("assertion projection cleanup: {0}")]
+    Assertion(#[from] crate::AssertionTableError),
     #[error("statement cascade: {0}")]
     Statement(#[from] StatementOpError),
     #[error("relation cascade: {0}")]
@@ -599,6 +601,7 @@ pub fn discard_source_assertions(
         .remove(memory.to_be_bytes())?;
     wtxn.open_table(SPACE_ASSERTION_FORGET_UNDO_TABLE)?
         .remove(assertion_undo_key(scope, memory))?;
+    crate::AssertionProjection::remove_for_source(wtxn, memory)?;
     AssertionProjectionSource::new(scope, memory).discard_ownership(wtxn)
 }
 

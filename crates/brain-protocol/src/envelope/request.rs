@@ -697,8 +697,8 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
 
 #[cfg(test)]
 mod tests {
-    use brain_core::nodes::source_context::{Locale, SourceContext};
-    use brain_core::time::{CivilDateTime, SourceTime, TimePrecision};
+    use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+    use brain_core::time::{CivilDateTime, TimePoint, TimePrecision};
 
     use super::*;
 
@@ -724,19 +724,26 @@ mod tests {
         ((7u128) << 72) | ((42u128) << 56) | 0x12_3456_u128
     }
 
-    fn sample_source_context() -> SourceContext {
-        SourceContext::new(
-            Some(SourceTime::Civil {
-                dt: CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
-                precision: TimePrecision::Minute,
-            }),
-            Some(Locale::new("en-AU".into()).unwrap()),
-            None,
-            None,
-            None,
-            Vec::new(),
+    fn sample_source_context() -> crate::ops::assertion_read::SourceContextView {
+        let dt = CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap();
+        let context = SourceContext::new(
+            SourceContextParts {
+                created_at: Some(
+                    CreatedAt::new(TimePoint::Civil(dt), TimePrecision::Minute, None).unwrap(),
+                ),
+                creator: None,
+                submitter: None,
+                audience: Vec::new(),
+                source: None,
+                attachments: Vec::new(),
+                lang: Some("en".into()),
+                region: Some("AU".into()),
+                segments: Vec::new(),
+            },
+            "hello",
         )
-        .unwrap()
+        .unwrap();
+        (&context).into()
     }
 
     #[test]

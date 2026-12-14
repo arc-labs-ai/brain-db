@@ -5,7 +5,9 @@
 //! keeps its receipt and is skipped: its derivation stays the one recorded.
 //! A memory already on the queue stays there once. Selection reads the
 //! generation as it stands, so the same requeue at the same LSN selects the
-//! same memories.
+//! same memories. A queue entry leaves the source revision and its memory and
+//! segment `created_at` values intact. Each attempt reads that source under
+//! the active schema.
 
 use std::num::NonZeroUsize;
 use std::ops::Bound::{Excluded, Included};
@@ -305,7 +307,7 @@ fn select(
             consider(&row)?;
         }
         DerivationRequeueSelector::CreatedSince { .. } | DerivationRequeueSelector::All => {
-            let since = match selector {
+            let ingested_since = match selector {
                 DerivationRequeueSelector::CreatedSince { unix_nanos } => unix_nanos,
                 _ => 0,
             };
@@ -319,7 +321,7 @@ fn select(
                 let Some(row) = memories.get(key.value().2)?.map(|guard| guard.value()) else {
                     continue;
                 };
-                if !owned_by(&row, scope) || row.created_at_unix_nanos < since {
+                if !owned_by(&row, scope) || row.ingested_at < ingested_since {
                     continue;
                 }
                 consider(&row)?;
@@ -342,7 +344,7 @@ mod tests {
         RowScope::from_bytes(7, [0xAB; 16])
     }
 
-    fn seed(db: &MetadataDb, slot: u64, created_at: u64, active: bool) -> MemoryId {
+    fn seed(db: &MetadataDb, slot: u64, ingested_at: u64, active: bool) -> MemoryId {
         let id = MemoryId::pack(7, slot, 1);
         let mut row = MemoryMetadata::new_active(
             id,
@@ -357,7 +359,7 @@ mod tests {
             [0; 16],
             0.5,
             0,
-            created_at,
+            ingested_at,
         );
         if !active {
             row.flags &= !flags::ACTIVE;

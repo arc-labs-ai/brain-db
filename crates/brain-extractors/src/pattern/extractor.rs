@@ -268,7 +268,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
             text: Some(text.to_string()),
-            created_at_unix_ms: 0,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             last_accessed_at_unix_ms: 0,
         }
     }

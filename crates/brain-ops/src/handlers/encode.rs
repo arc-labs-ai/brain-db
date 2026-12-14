@@ -68,7 +68,7 @@ fn normalize_speaker(speaker: &str) -> Result<String, OpError> {
         }
     }
     Err(OpError::InvalidField {
-        field: "source_context.speaker".into(),
+        field: "source_context.creator".into(),
         expected: Some(format!(
             "1 to {MAX_SPEAKER_BYTES} UTF-8 bytes without control characters"
         )),
@@ -79,6 +79,7 @@ fn normalize_speaker(speaker: &str) -> Result<String, OpError> {
 
 /// An owned ENCODE authorized for the effective caller's named space.
 pub struct ValidatedNativeEncode {
+    source_context: Option<brain_core::nodes::SourceContext>,
     request_id: [u8; 16],
     request: EncodeRequest,
     dedup_speaker: Option<String>,
@@ -110,15 +111,26 @@ impl ValidatedNativeEncode {
             });
         }
         validate_encode_request(&request, context)?;
-        let dedup_speaker = request
+        let source_context = request
             .source_context
             .as_ref()
-            .and_then(|source| source.speaker())
+            .map(|source| source.validate(&request.text))
+            .transpose()
+            .map_err(|error| OpError::InvalidField {
+                field: "source_context".into(),
+                expected: None,
+                actual: None,
+                reason: error.to_string(),
+            })?;
+        let dedup_speaker = source_context
+            .as_ref()
+            .and_then(brain_core::nodes::SourceContext::creator)
             .map(|speaker| normalize_speaker(speaker.name()))
             .transpose()?;
         Ok(Self {
             request_id: caller.operation_key()?,
             request,
+            source_context,
             dedup_speaker,
             namespace_name: caller.namespace.clone(),
             space: caller.space_id,
@@ -195,6 +207,7 @@ impl ValidatedNativeEncode {
         Ok(PreparedNativeEncode {
             request_id: self.request_id,
             request: self.request,
+            source_context: self.source_context,
             identity,
             namespace,
             subject,
@@ -209,6 +222,7 @@ impl ValidatedNativeEncode {
 
 /// Exact request facts retained through preflight, embedding and write assembly.
 pub struct PreparedNativeEncode {
+    source_context: Option<brain_core::nodes::SourceContext>,
     request_id: [u8; 16],
     request: EncodeRequest,
     identity: SpaceIdentity,
@@ -313,7 +327,7 @@ impl PreparedNativeEncode {
         let write_id = WriteId::from_request(self.request_id(), space);
         let deduplicate = self.deduplicate();
         let phase = Phase::UpsertMemory {
-            source_context: self.request.source_context,
+            source_context: self.source_context,
             id: memory_id,
             text: self.request.text,
             vector: Box::new(vector),
@@ -372,7 +386,7 @@ impl PreparedNativeEncode {
         );
 
         Ok(BufferedEncode {
-            source_context: self.request.source_context,
+            source_context: self.source_context,
             memory_id,
             metadata,
             text: self.request.text,
@@ -404,7 +418,7 @@ pub fn encode_ack(receipt: &SpaceEncodeReceipt) -> EncodeResponse {
         space_id: receipt.identity().space().into(),
         session_id: receipt.session_id().raw(),
         kind: receipt.kind().into(),
-        created_at_unix_nanos: receipt.operation_time_unix_nanos(),
+        created_at_unix_nanos: receipt.ingested_at(),
         edges_out_count: 0,
         embedding_model_fp: receipt.embedding_model_fp(),
         pending_stages: receipt
@@ -460,10 +474,11 @@ fn encode_request_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_core::nodes::source_context::{
-        Locale, SourceAttachment, SourceContext, SourceIdentity,
+    use brain_core::nodes::source_context::SourceIdentity;
+    use brain_core::nodes::{
+        Attachment, AudienceMember, CreatedAt, SourceContext, SourceContextParts,
     };
-    use brain_core::time::{CivilDateTime, SourceTime, TimePrecision};
+    use brain_core::time::{CivilDateTime, TimePoint, TimePrecision};
 
     fn digest_request() -> EncodeRequest {
         EncodeRequest {
@@ -479,15 +494,31 @@ mod tests {
 
     fn civil_source_context(speaker: Option<SourceIdentity>) -> SourceContext {
         SourceContext::new(
-            Some(SourceTime::Civil {
-                dt: CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
-                precision: TimePrecision::Minute,
-            }),
-            Some(Locale::new("en-US".into()).unwrap()),
-            speaker,
-            Some(SourceIdentity::new("Joanna".into()).unwrap()),
-            None,
-            vec![SourceAttachment::new("image".into(), Some("source caption".into())).unwrap()],
+            SourceContextParts {
+                created_at: Some(
+                    CreatedAt::new(
+                        TimePoint::Civil(CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap()),
+                        TimePrecision::Minute,
+                        None,
+                    )
+                    .unwrap(),
+                ),
+                creator: speaker,
+                submitter: None,
+                audience: vec![AudienceMember {
+                    agent: SourceIdentity::new("Joanna".into()).unwrap(),
+                    primary: true,
+                }],
+                source: None,
+                attachments: vec![Attachment {
+                    media_type: "image/png".into(),
+                    text: "source caption".into(),
+                }],
+                lang: Some("en-US".into()),
+                region: None,
+                segments: Vec::new(),
+            },
+            "",
         )
         .unwrap()
     }
@@ -634,7 +665,7 @@ mod tests {
             let caller = native_encode_caller(space, brain_metadata::api_keys::bits::ENCODE);
             let mut request = digest_request();
             request.text = "écriture originale".into();
-            request.source_context = Some(civil_source_context(None));
+            request.source_context = Some((&civil_source_context(None)).into());
             request.wait = WaitMode::Derived;
             request.txn_id = Some([9; 16]);
             let text_address = request.text.as_ptr() as usize;
@@ -728,9 +759,8 @@ mod tests {
         let caller = native_encode_caller(space, brain_metadata::api_keys::bits::ENCODE);
         let mut request = digest_request();
         request.text = "buffered exact-space text".into();
-        request.source_context = Some(civil_source_context(Some(
-            SourceIdentity::new("Nate".into()).unwrap(),
-        )));
+        request.source_context =
+            Some((&civil_source_context(Some(SourceIdentity::new("Nate".into()).unwrap()))).into());
         request.txn_id = Some([9; 16]);
         let selected_fp = [4; 16];
         let subject = MemorySubject::for_scope(namespace, space, caller.mention_subject()).unwrap();
@@ -761,7 +791,13 @@ mod tests {
         assert_eq!(buffered.request_id, caller.operation_key().unwrap());
         assert_eq!(buffered.request_hash, request_hash);
         assert_eq!(buffered.created_at_unix_nanos, 100);
-        assert_eq!(buffered.source_context, request.source_context);
+        assert_eq!(
+            buffered
+                .source_context
+                .as_ref()
+                .map(brain_protocol::ops::assertion_read::SourceContextView::from),
+            request.source_context
+        );
         assert_eq!(buffered.space_id, space);
         assert_eq!(buffered.subject, subject);
         assert_eq!(buffered.tier, caller.trust_tier());
@@ -866,21 +902,29 @@ mod tests {
         let mut times = std::collections::HashSet::from([original]);
         for time in [0, 1, u64::MAX] {
             changed = request.clone();
-            changed.source_context = Some(
-                SourceContext::new(
-                    Some(SourceTime::Instant {
-                        nanos: i128::from(time),
-                        precision: TimePrecision::Nanos,
-                        zone: None,
-                    }),
-                    None,
-                    None,
-                    None,
-                    None,
-                    Vec::new(),
-                )
-                .unwrap(),
-            );
+            let context = SourceContext::new(
+                SourceContextParts {
+                    created_at: Some(
+                        CreatedAt::new(
+                            TimePoint::Instant(i128::from(time)),
+                            TimePrecision::Nanos,
+                            None,
+                        )
+                        .unwrap(),
+                    ),
+                    creator: None,
+                    submitter: None,
+                    audience: Vec::new(),
+                    source: None,
+                    attachments: Vec::new(),
+                    lang: None,
+                    region: None,
+                    segments: Vec::new(),
+                },
+                &changed.text,
+            )
+            .unwrap();
+            changed.source_context = Some((&context).into());
             assert!(times.insert(request_digest(&changed)));
         }
         let mut texts = std::collections::HashSet::new();

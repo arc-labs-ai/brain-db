@@ -3,11 +3,10 @@
 use std::io::{self, Write};
 
 use brain_core::nodes::assertion::{Modality, Polarity};
-use brain_core::time::SourceTime;
 use serde::{Deserialize, Serialize};
 
 use super::{EdgeDirectionWire, WantWire};
-use crate::ops::assertion_read::PromotedEventTime;
+use crate::ops::assertion_read::{CreatedAtView, PromotedAssertionView};
 use crate::{ServerRequestId, WireMemoryId, WireSessionId, WireUuid};
 
 /// Encoded CBOR allowance for each diagnostic projection, including its sections.
@@ -456,9 +455,9 @@ pub struct InspectOccurrence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicate_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub said_at: Option<SourceTime>,
+    pub created_at: Option<CreatedAtView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_time: Option<PromotedEventTime>,
+    pub promoted_assertion: Option<PromotedAssertionView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mentions: Option<TraceSection<InspectMention>>,
 }

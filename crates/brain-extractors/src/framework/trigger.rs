@@ -166,7 +166,7 @@ fn memory_kind_str(kind: MemoryKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_core::nodes::source_context::{SourceAttachment, SourceContext};
+    use brain_core::nodes::{Attachment, SourceContext, SourceContextParts};
     use brain_core::{MemoryId, Salience, SessionId, SpaceId};
 
     fn mem_with(text: &str, kind: MemoryKind) -> Memory {
@@ -178,7 +178,7 @@ mod tests {
             kind,
             salience: Salience::default(),
             text: Some(text.to_string()),
-            created_at_unix_ms: 0,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             last_accessed_at_unix_ms: 0,
         }
     }
@@ -234,10 +234,27 @@ mod tests {
             ),
             TriggerDecision::Run
         );
-        let caption = SourceAttachment::new("image".into(), Some("Invoice".into())).unwrap();
+        let caption = Attachment {
+            media_type: "image/png".into(),
+            text: "Invoice".into(),
+        };
         let memory = Memory {
             source_context: Some(
-                SourceContext::new(None, None, None, None, None, vec![caption]).unwrap(),
+                SourceContext::new(
+                    SourceContextParts {
+                        created_at: None,
+                        creator: None,
+                        submitter: None,
+                        audience: Vec::new(),
+                        source: None,
+                        attachments: vec![caption],
+                        lang: None,
+                        region: None,
+                        segments: Vec::new(),
+                    },
+                    "nothing relevant",
+                )
+                .unwrap(),
             ),
             ..mem_with("nothing relevant", MemoryKind::Episodic)
         };

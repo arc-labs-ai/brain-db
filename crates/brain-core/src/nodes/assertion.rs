@@ -489,6 +489,10 @@ pub enum Modality {
     Hypothetical,
     Permitted,
     Desired,
+    Possible,
+    Expected,
+    Required,
+    Counterfactual,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

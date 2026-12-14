@@ -19,14 +19,17 @@
 
 use std::ops::Bound;
 
-use brain_core::nodes::source_context::SourceContext;
+use brain_core::nodes::SourceContext;
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+use brain_storage::wal::payload::SEALED_PAYLOAD_MAX;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::memory_kind_byte::{memory_kind_from_u8, memory_kind_to_u8};
 use crate::recovery::memory::decode_sealed_payload;
 use crate::tables::entity_mention::SubjectId;
-use crate::tables::memory_payload::{open_of_row, MemoryPayloadClass, MemoryPayloadError};
+use crate::tables::memory_payload::{
+    open_source_context, MemoryKeying, MemoryPayload, MemoryPayloadError,
+};
 use crate::tables::scope::RowScope;
 
 // ---------------------------------------------------------------------------
@@ -39,7 +42,7 @@ pub const MEMORIES_TABLE: TableDefinition<'static, [u8; 16], MemoryMetadata> =
     TableDefinition::new("memories");
 
 /// Secondary timeline index keyed `(namespace_id BE bytes, space_id_bytes,
-/// created_at_unix_nanos BE bytes, session_id BE bytes, memory_id BE
+/// ingested_at (unix nanos) BE bytes, session_id BE bytes, memory_id BE
 /// bytes)` → `()`.
 ///
 /// The TemporalEdgeWorker (`FollowedBy` auto-derivation) needs
@@ -63,27 +66,27 @@ pub const MEMORIES_BY_SPACE_TIMELINE_TABLE: TableDefinition<'static, &[u8], ()> 
     TableDefinition::new("memories_by_space_timeline");
 
 /// Encoded length:
-/// `namespace(4) + space(16) + created_at(8) + context(8) + memory_id(16)`.
+/// `namespace(4) + space(16) + ingested_at(8) + context(8) + memory_id(16)`.
 /// The leading `namespace_id` makes each tenant's timeline a contiguous
 /// keyspace, so a scan for one `(namespace, space)` never traverses
 /// another tenant's rows.
 pub const SPACE_TIMELINE_KEY_LEN: usize = 4 + 16 + 8 + 8 + 16;
 
 /// Pack the discriminators into the canonical key bytes.
-/// `created_at_unix_nanos` is encoded big-endian so a redb range
+/// `ingested_at` is encoded big-endian so a redb range
 /// scan in lexicographic order yields chronological order.
 #[must_use]
 pub fn space_timeline_key(
     namespace_id: u32,
     space_id_bytes: [u8; 16],
-    created_at_unix_nanos: u64,
+    ingested_at: u64,
     session_id: u64,
     memory_id_bytes: [u8; 16],
 ) -> [u8; SPACE_TIMELINE_KEY_LEN] {
     let mut k = [0u8; SPACE_TIMELINE_KEY_LEN];
     k[0..4].copy_from_slice(&namespace_id.to_be_bytes());
     k[4..20].copy_from_slice(&space_id_bytes);
-    k[20..28].copy_from_slice(&created_at_unix_nanos.to_be_bytes());
+    k[20..28].copy_from_slice(&ingested_at.to_be_bytes());
     k[28..36].copy_from_slice(&session_id.to_be_bytes());
     k[36..52].copy_from_slice(&memory_id_bytes);
     k
@@ -91,7 +94,7 @@ pub fn space_timeline_key(
 
 /// Prefix matching every row for a `(namespace, space)` — useful for
 /// cleanup and for the in-context worker scan that further narrows by
-/// `created_at`.
+/// `ingested_at`.
 #[must_use]
 pub fn space_timeline_prefix_space(namespace_id: u32, space_id_bytes: [u8; 16]) -> [u8; 20] {
     let mut p = [0u8; 20];
@@ -100,19 +103,19 @@ pub fn space_timeline_prefix_space(namespace_id: u32, space_id_bytes: [u8; 16]) 
     p
 }
 
-/// Prefix matching every row for (namespace, space, time) — useful for
+/// Prefix matching every row for (namespace, space, ingested_at) — useful for
 /// the worker's "what was the predecessor" probe (a backward range scan
 /// stops at the first key strictly less than the prefix).
 #[must_use]
 pub fn space_timeline_prefix_space_time(
     namespace_id: u32,
     space_id_bytes: [u8; 16],
-    created_at_unix_nanos: u64,
+    ingested_at: u64,
 ) -> [u8; 28] {
     let mut p = [0u8; 28];
     p[0..4].copy_from_slice(&namespace_id.to_be_bytes());
     p[4..20].copy_from_slice(&space_id_bytes);
-    p[20..28].copy_from_slice(&created_at_unix_nanos.to_be_bytes());
+    p[20..28].copy_from_slice(&ingested_at.to_be_bytes());
     p
 }
 
@@ -203,18 +206,17 @@ pub enum MemoryListError {
 }
 
 /// Row-level predicates applied during a [`memory_timeline_page`] scan.
-/// Time bounds are on the `created_at` axis (the axis the timeline index
-/// orders by).
+/// Time bounds use the ingestion clock that orders the timeline index.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryTimelineFilter {
     /// Empty = all kinds; otherwise only these raw kind bytes (0/1/2) pass.
     pub kinds: Vec<u8>,
     /// When false, tombstoned rows are skipped.
     pub include_tombstoned: bool,
-    /// Inclusive `created_at` lower bound (unix-nanos); `None` = no bound.
-    pub created_from: Option<u64>,
-    /// Inclusive `created_at` upper bound (unix-nanos); `None` = no bound.
-    pub created_to: Option<u64>,
+    /// Inclusive `ingested_at` lower bound (unix-nanos); `None` = no bound.
+    pub ingested_from: Option<u64>,
+    /// Inclusive `ingested_at` upper bound (unix-nanos); `None` = no bound.
+    pub ingested_to: Option<u64>,
     /// Inclusive salience floor.
     pub salience_min: f32,
     /// Inclusive salience ceiling.
@@ -230,13 +232,13 @@ impl MemoryTimelineFilter {
         if !self.kinds.is_empty() && !self.kinds.contains(&row.kind) {
             return false;
         }
-        if let Some(from) = self.created_from {
-            if row.created_at_unix_nanos < from {
+        if let Some(from) = self.ingested_from {
+            if row.ingested_at < from {
                 return false;
             }
         }
-        if let Some(to) = self.created_to {
-            if row.created_at_unix_nanos > to {
+        if let Some(to) = self.ingested_to {
+            if row.ingested_at > to {
                 return false;
             }
         }
@@ -284,7 +286,7 @@ fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
 /// Returns up to `limit` rows in scan order and a `has_more` flag (the
 /// scan peeks one row past the limit to set it). The trailing
 /// `memory_id` in the timeline key disambiguates rows written at the
-/// same nanosecond, so pagination is exact even under created-time ties.
+/// same nanosecond, so pagination is exact even under ingestion-time ties.
 pub fn memory_timeline_page(
     rtxn: &ReadTransaction,
     scope: RowScope,
@@ -619,10 +621,12 @@ pub struct MemoryMetadata {
     /// §12a's inheritance rule exists to stop.
     pub tier: u8,
     pub text_size: u32,
+    /// Sealed provenance, including any source or segment `created_at`.
     sealed_source_context: Vec<u8>,
 
     // -- Temporal (unix nanoseconds) --
-    pub created_at_unix_nanos: u64,
+    /// Brain-owned ingestion instant of the accepted write.
+    pub ingested_at: u64,
     pub last_accessed_at_unix_nanos: u64,
     pub forgot_at_unix_nanos: Option<u64>,
     pub tombstoned_at_unix_nanos: Option<u64>,
@@ -674,31 +678,40 @@ impl MemoryMetadata {
         &self.sealed_source_context
     }
 
-    /// Open the context of a row already admitted by the caller's read scope.
-    /// The seal binds the space, memory and contributing subject.
-    pub fn open_source_context(
-        &self,
-        keys: Option<&dyn super::entity_mention::SubjectDataKeys>,
-    ) -> Result<Option<SourceContext>, MemoryPayloadError> {
+    fn source_payload(&self) -> Result<Option<MemoryPayload>, MemoryPayloadError> {
         if self.sealed_source_context.is_empty() {
             return Ok(None);
         }
-        let sealed = decode_sealed_payload(&self.sealed_source_context)?;
-        let plaintext = open_of_row(keys, self, MemoryPayloadClass::Speaker, &sealed)?;
-        serde_json::from_slice(&plaintext)
-            .map(Some)
-            .map_err(|_| MemoryPayloadError::Unreadable)
+        decode_sealed_payload(&self.sealed_source_context).map(Some)
     }
 
-    pub fn open_speaker(
+    /// Open the source context against the utterance of an authorized row.
+    pub fn open_source_context(
         &self,
         keys: Option<&dyn super::entity_mention::SubjectDataKeys>,
+        text: &str,
+    ) -> Result<Option<SourceContext>, MemoryPayloadError> {
+        let Some(sealed) = self.source_payload()? else {
+            return Ok(None);
+        };
+        if text.len() != self.text_size as usize {
+            return Err(MemoryPayloadError::Unreadable);
+        }
+        let scope = RowScope::from_bytes(self.namespace_id, self.space_id_bytes);
+        let keying = MemoryKeying::of_row(scope, self)?;
+        open_source_context(keys, &keying, &sealed, text).map(Some)
+    }
+
+    pub fn open_creator(
+        &self,
+        keys: Option<&dyn super::entity_mention::SubjectDataKeys>,
+        text: &str,
     ) -> Result<Option<String>, MemoryPayloadError> {
-        let source = self.open_source_context(keys)?;
-        Ok(source
+        Ok(self
+            .open_source_context(keys, text)?
             .as_ref()
-            .and_then(SourceContext::speaker)
-            .map(|speaker| speaker.name().to_owned()))
+            .and_then(SourceContext::creator)
+            .map(|creator| creator.name().to_owned()))
     }
 
     #[must_use]
@@ -742,7 +755,7 @@ impl MemoryMetadata {
         embedding_model_fp: [u8; 16],
         salience_initial: f32,
         text_size: u32,
-        created_at_unix_nanos: u64,
+        ingested_at: u64,
     ) -> Self {
         Self {
             memory_id_bytes: memory_id.to_be_bytes(),
@@ -766,8 +779,8 @@ impl MemoryMetadata {
             kind: memory_kind_to_u8(kind),
             text_size,
             sealed_source_context: Vec::new(),
-            created_at_unix_nanos,
-            last_accessed_at_unix_nanos: created_at_unix_nanos,
+            ingested_at,
+            last_accessed_at_unix_nanos: ingested_at,
             forgot_at_unix_nanos: None,
             tombstoned_at_unix_nanos: None,
             consolidated_at_unix_nanos: None,
@@ -896,14 +909,25 @@ pub fn decode_memory_row(
     key: [u8; 16],
     bytes: &[u8],
 ) -> Result<MemoryMetadata, super::StoredRowDecodeError> {
-    decode_memory(bytes)
-        .map_err(|source| super::StoredRowDecodeError::new("memories", &key, source))
+    use rkyv::rancor::{Error, Source};
+
+    let at_row = |source| super::StoredRowDecodeError::new("memories", &key, source);
+    let row = decode_memory(bytes).map_err(at_row)?;
+    row.source_payload()
+        .map_err(|error| at_row(Error::new(error)))?;
+    Ok(row)
 }
 
 fn decode_memory(bytes: &[u8]) -> Result<MemoryMetadata, rkyv::rancor::Error> {
     let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
     aligned.extend_from_slice(bytes);
-    rkyv::from_bytes::<MemoryMetadata, rkyv::rancor::Error>(&aligned)
+    use rkyv::rancor::{Error, Source};
+
+    let archived = rkyv::access::<rkyv::Archived<MemoryMetadata>, Error>(&aligned)?;
+    if archived.sealed_source_context.len() > SEALED_PAYLOAD_MAX as usize {
+        return Err(Error::new(MemoryPayloadError::Unreadable));
+    }
+    rkyv::deserialize::<MemoryMetadata, Error>(archived)
 }
 
 impl redb::Value for MemoryMetadata {
@@ -1090,15 +1114,9 @@ mod tests {
             let mut mt = wtxn.open_table(MEMORIES_TABLE).unwrap();
             let mut tt = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
             for i in 0..N {
-                // Reproduce the real write-path hazard: the timeline index key
-                // and the memory row are stamped from SEPARATE `created_at`
-                // reads a few nanos apart, so the key's created_at is NOT the
-                // row's created_at. A resume cursor reconstructed from the
-                // row's fields would then miss the real key and the descending
-                // page would re-emit its boundary row. The key is built with
-                // `key_created`; the row stores `row_created` (offset by +37).
-                let key_created = BASE + i * 1_000;
-                let row_created = key_created + 37;
+                // Pagination resumes from the stored index key even when its stamp differs.
+                let key_ingested = BASE + i * 1_000;
+                let row_ingested = key_ingested + 37;
                 let m = MemoryMetadata::new_active(
                     MemoryId::pack(1, i, 1),
                     ns,
@@ -1112,13 +1130,13 @@ mod tests {
                     [0xAB; 16],
                     0.5,
                     42,
-                    row_created,
+                    row_ingested,
                 );
                 mt.insert(&m.memory_id_bytes, &m).unwrap();
                 let tk = space_timeline_key(
                     m.namespace_id,
                     m.space_id_bytes,
-                    key_created, // deliberately != m.created_at_unix_nanos
+                    key_ingested,
                     m.session_id,
                     m.memory_id_bytes,
                 );

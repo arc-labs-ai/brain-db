@@ -1587,7 +1587,7 @@ fn memory_row_passes(
         }
     }
     if let Some(range) = created_range {
-        let ms = row.created_at_unix_nanos / 1_000_000;
+        let ms = row.ingested_at / 1_000_000;
         if !range.contains(&ms) {
             return false;
         }

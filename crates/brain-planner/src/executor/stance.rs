@@ -1,60 +1,30 @@
-//! Stance classification and derived claims for the REASON executor.
-//!
-//! Two jobs, both read-only:
-//!
-//! 1. **Stance.** A `ByText` observation resolves its base set by ANN
-//!    similarity, and similarity is not agreement: "the OAuth blocker is
-//!    fixed" sits right next to "linear-sandbox is blocked by the OAuth
-//!    login flow" in embedding space while saying the opposite. Every
-//!    base hit counted as supporting evidence pins the aggregate
-//!    confidence at `1.0` and lists the refutation as support.
-//!    [`classify`] sorts each hit into supports / contradicts /
-//!    undetermined / unrelated from (a) topical overlap with the
-//!    observation and (b) the state polarity each text asserts (a
-//!    blocked/failing state vs. a fixed/ready state). Recency then
-//!    decides which side is stale: evidence older than the newest
-//!    opposing evidence is damped by [`STALE_FACTOR`].
-//!
-//! 2. **Derived claims.** Echoing the observation back is not an
-//!    inference. [`derive_claims`] draws claims outward from
-//!    the typed graph instead: the statements the stance-bearing memories
-//!    are evidence for, plus the current statements about those
-//!    statements' subject entities. Each claim carries its own evidence,
-//!    its own contradicting evidence (read-side Fact contradictions via
-//!    `brain_metadata::statement::statements_contesting`, newer
-//!    opposite-polarity memories, closed `valid_to` / superseded rows) and
-//!    its own confidence.
-//!
-//! The polarity cue lexicons are English. Text in any other language
-//! therefore reads as [`Polarity::Neutral`] — no state could be read,
-//! not "no state asserted" — and an observation whose own state could
-//! not be read supports nothing: every topical hit is
-//! [`Stance::Undetermined`], which counts towards neither side of the
-//! aggregate. Topicality is language-neutral: it windows unsegmented
-//! scripts into code-point bigrams rather than assuming whitespace
-//! delimits words.
+//! Stance and derived claims use qualified evidence in the pinned read snapshot.
 
 use redb::ReadableTable;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use brain_core::nodes::assertion::{Modality, Polarity as AssertionPolarity};
+use brain_core::nodes::{
+    relation::RelationQualification, Assertion, AssertionKind, Modality, Polarity,
+    PredicateResolution, Recurrence,
+};
 use brain_core::time::{CivilDateTime, TimePoint};
-use brain_core::{MemoryId, Relation, Statement, StatementId, StatementObject, SubjectRef};
+use brain_core::{MemoryId, Statement, StatementId, StatementObject, SubjectRef};
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::{
     read_evidence_ids, statement_list, statements_contesting, StatementListFilter,
 };
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{EntityKeys, RowScope, SubjectDataKeys};
-use brain_metadata::{MemoryPayloadError, TextReader};
+use brain_metadata::{MemoryPayloadError, SpaceAssertionTable, TextReader};
 
+use super::claim_text::{authored_fact_text, CitedClaim};
 use super::context::ExecutorContext;
 use super::evidence;
 use super::reasoning_read::{ReasoningContext, ReasoningRead};
 use super::ExecError;
 use crate::plan::common::SessionScope;
-use crate::retrieval::filters::{read_said_at, source_time_interval};
+use crate::retrieval::filters::read_created_at;
 use std::cell::RefCell;
 
 /// Multiplier applied to evidence that is older than the newest evidence
@@ -83,111 +53,50 @@ const OUTWARD_MAX_SUBJECTS: usize = 16;
 // Text analysis.
 // ---------------------------------------------------------------------------
 
-/// The state a text asserts about its topic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Polarity {
-    /// No blocked/fixed state could be read. The cue lexicons are
-    /// English, so this is every text in another language as well as
-    /// every English text that asserts no such state; a caller may not
-    /// conclude the text is state-free, only that no state was read.
-    Neutral,
-    /// A blocked / failing / not-ready state.
-    Negative,
-    /// A fixed / resolved / ready state.
-    Resolved,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PredicateSense {
+    Declared(brain_core::PredicateId),
+    Open {
+        base_form: Box<str>,
+        definition: Box<str>,
+    },
 }
 
-impl Polarity {
-    fn opposes(self, other: Polarity) -> bool {
-        matches!(
-            (self, other),
-            (Polarity::Negative, Polarity::Resolved) | (Polarity::Resolved, Polarity::Negative)
-        )
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AssertedStance {
+    predicate: PredicateSense,
+    kind: AssertionKind,
+    polarity: Polarity,
+    recurrence: Recurrence,
 }
 
-const RESOLUTION_WORDS: &[&str] = &[
-    "fixed",
-    "resolved",
-    "unblocked",
-    "solved",
-    "restored",
-    "ready",
-    "completed",
-    "finished",
-    "shipped",
-];
-
-const NEGATIVE_WORDS: &[&str] = &[
-    "blocked", "blocker", "blockers", "blocking", "broken", "failing", "fails", "failed", "stuck",
-    "cannot", "can't", "cant", "unable",
-];
-
-/// Words that follow "still" to assert an unfinished / failing state.
-const STILL_NEGATIVE: &[&str] = &[
-    "building", "broken", "blocked", "failing", "pending", "waiting", "stuck",
-];
-
-const NEGATORS: &[&str] = &[
-    "not", "never", "isn't", "wasn't", "hasn't", "aren't", "weren't", "haven't", "no",
-];
-
-/// Lowercased word tokens, apostrophes kept (so "can't" survives).
-fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !(c.is_alphanumeric() || c == '\''))
-        .map(|w| w.trim_matches('\'').to_lowercase())
-        .filter(|w| !w.is_empty())
-        .collect()
-}
-
-/// State polarity of `text`, read from the English cue lexicons. When a
-/// text carries both kinds of cue the LAST one wins: "the OAuth blocker
-/// is fixed and it is now ready" is a resolution, "we fixed the reward;
-/// still blocked by OAuth" is not. A negated cue flips ("not ready", "no
-/// longer blocked"). Text the lexicons cannot read — any other language
-/// — yields [`Polarity::Neutral`].
-#[must_use]
-pub fn text_polarity(text: &str) -> Polarity {
-    let toks = words(text);
-    let mut last = Polarity::Neutral;
-    for (i, tok) in toks.iter().enumerate() {
-        let prev = i.checked_sub(1).map(|j| toks[j].as_str());
-        let negated = prev.is_some_and(|p| NEGATORS.contains(&p))
-            || (prev == Some("longer") && i >= 2 && toks[i - 2] == "no")
-            || (prev == Some("yet") && i >= 2 && NEGATORS.contains(&toks[i - 2].as_str()));
-        if RESOLUTION_WORDS.contains(&tok.as_str()) {
-            last = if negated {
-                Polarity::Negative
-            } else {
-                Polarity::Resolved
-            };
-        } else if NEGATIVE_WORDS.contains(&tok.as_str()) {
-            last = if negated {
-                Polarity::Resolved
-            } else {
-                Polarity::Negative
-            };
-        } else if tok == "still"
-            && toks
-                .get(i + 1)
-                .is_some_and(|n| STILL_NEGATIVE.contains(&n.as_str()))
-        {
-            last = Polarity::Negative;
+impl AssertedStance {
+    fn from_assertion(assertion: &Assertion) -> Option<Self> {
+        if assertion.nested() || assertion.modality() != Modality::Actual {
+            return None;
         }
+        let predicate = assertion.predicate()?;
+        let predicate = match predicate.resolution() {
+            PredicateResolution::Declared(id) => PredicateSense::Declared(id),
+            PredicateResolution::Open => PredicateSense::Open {
+                base_form: predicate.base_form().into(),
+                definition: predicate.definition().into(),
+            },
+        };
+        Some(Self {
+            predicate,
+            kind: assertion.kind(),
+            polarity: assertion.polarity(),
+            recurrence: assertion.recurrence(),
+        })
     }
-    last
-}
 
-const STOPWORDS: &[&str] = &[
-    "the", "and", "for", "with", "that", "this", "from", "into", "over", "was", "were", "are",
-    "has", "have", "had", "its", "it's", "our", "you", "your", "they", "them", "their", "then",
-    "than", "but", "not", "now", "still", "yet", "which", "what", "when", "where", "who", "will",
-    "would", "should", "could", "can", "about", "also", "just", "very", "more", "much", "here",
-    "there", "been", "being", "does", "did", "doing", "done", "get", "got", "one", "all", "any",
-    "some", "only", "each", "per", "via", "out", "off", "again", "good", "news", "update",
-    "status", "actually", "instead", "called", "named", "want", "need", "don't", "we're", "i'm",
-    "longer", "never", "isn't", "wasn't", "hasn't", "aren't",
-];
+    fn comparable(&self, other: &Self) -> bool {
+        self.predicate == other.predicate
+            && self.kind == other.kind
+            && self.recurrence == other.recurrence
+    }
+}
 
 /// Code points of scripts written without word separators: Han,
 /// Hiragana, Katakana, Thai, Lao, Khmer, Myanmar and Tibetan. A run of
@@ -228,31 +137,14 @@ fn push_unsegmented(run: &[char], out: &mut HashSet<String>) {
     }
 }
 
-/// Topic token of one whitespace-delimited word: lowercased, kept only
-/// at three code points or longer and only when it is neither a stopword
-/// nor a polarity cue word (the cue is the stance, not the topic).
 fn push_word(word: &mut String, out: &mut HashSet<String>) {
-    if word.is_empty() {
-        return;
+    if word.chars().count() >= 3 {
+        out.insert(word.to_lowercase());
     }
-    let w = std::mem::take(word).to_lowercase();
-    if w.chars().count() >= 3
-        && !STOPWORDS.contains(&w.as_str())
-        && !RESOLUTION_WORDS.contains(&w.as_str())
-        && !NEGATIVE_WORDS.contains(&w.as_str())
-    {
-        out.insert(w);
-    }
+    word.clear();
 }
 
-/// Topic-bearing tokens, in any script. Every non-alphanumeric
-/// character is a boundary (so `linear-sandbox-8001` contributes
-/// `linear`, `sandbox`, `8001`), and so is the edge between a
-/// whitespace-delimited script and an unsegmented one (so
-/// `OAuthブロッカー` contributes `oauth` plus the katakana bigrams).
-/// Whitespace-delimited words keep the stopword and cue-word filters;
-/// unsegmented runs become code-point bigrams, which is what makes a
-/// text with no spaces in it yield more than one token.
+/// Topic tokens include bigrams for unsegmented text.
 #[must_use]
 pub fn salient_tokens(text: &str) -> HashSet<String> {
     let mut out: HashSet<String> = HashSet::new();
@@ -280,7 +172,7 @@ pub fn salient_tokens(text: &str) -> HashSet<String> {
 /// A pre-analysed observation (or claim) the candidates are compared to.
 #[derive(Clone, Debug)]
 pub struct Profile {
-    pub polarity: Polarity,
+    asserted: Option<AssertedStance>,
     pub tokens: HashSet<String>,
 }
 
@@ -288,8 +180,16 @@ impl Profile {
     #[must_use]
     pub fn of(text: &str) -> Self {
         Self {
-            polarity: text_polarity(text),
+            asserted: None,
             tokens: salient_tokens(text),
+        }
+    }
+
+    /// Creates an observation from an already authorized assertion.
+    pub fn of_assertion(assertion: &Assertion) -> Self {
+        Self {
+            asserted: AssertedStance::from_assertion(assertion),
+            tokens: salient_tokens(assertion.text()),
         }
     }
 
@@ -323,29 +223,21 @@ pub enum Stance {
     Unrelated,
 }
 
-/// Classify one candidate text against the observation profile. `sim` is
-/// the candidate's ANN cosine to the observation (`0.0` when unknown).
-///
-/// Support requires both texts to assert the same state and refutation
-/// requires them to assert opposing states, so a text whose state could
-/// not be read — any text in a language the cue lexicons do not cover —
-/// yields [`Stance::Undetermined`], never support.
-#[must_use]
-pub fn classify(observation: &Profile, candidate_text: &str, sim: f32) -> Stance {
-    let cand = Profile::of(candidate_text);
-    if !observation.topical(&cand.tokens, sim) {
+fn classify(observation: &Profile, candidate: &Profile, similarity: f32) -> Stance {
+    if !observation.topical(&candidate.tokens, similarity) {
         return Stance::Unrelated;
     }
-    match (observation.polarity, cand.polarity) {
-        (Polarity::Neutral, _) | (_, Polarity::Neutral) => Stance::Undetermined,
-        (obs, c) if obs == c => Stance::Supports,
-        _ => Stance::Contradicts,
+    match (&observation.asserted, &candidate.asserted) {
+        (Some(observed), Some(candidate)) if observed.comparable(candidate) => {
+            if observed.polarity == candidate.polarity {
+                Stance::Supports
+            } else {
+                Stance::Contradicts
+            }
+        }
+        _ => Stance::Undetermined,
     }
 }
-
-// ---------------------------------------------------------------------------
-// Store helpers (all read through the caller's one read txn).
-// ---------------------------------------------------------------------------
 
 /// One memory's text, opened under its own subject's data key.
 ///
@@ -359,10 +251,8 @@ pub fn memory_text(
     Ok(texts.get_string(id)?.filter(|s| !s.is_empty()))
 }
 
-pub fn default_graph_vote(qualifiers: Option<(AssertionPolarity, Modality)>) -> bool {
-    let (polarity, modality) =
-        qualifiers.unwrap_or((AssertionPolarity::Affirmed, Modality::Actual));
-    Relation::is_default_traversable(polarity, modality)
+pub fn default_graph_vote(qualification: Option<RelationQualification>) -> bool {
+    qualification.is_none_or(RelationQualification::is_default_traversable)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -370,13 +260,12 @@ pub struct SourceChronology(Option<TimePoint>);
 
 impl SourceChronology {
     fn open(
+        txn: &redb::ReadTransaction,
         row: &MemoryMetadata,
         keys: Option<&dyn SubjectDataKeys>,
     ) -> Result<Self, MemoryPayloadError> {
         Ok(Self(
-            read_said_at(row, keys)?
-                .and_then(source_time_interval)
-                .and_then(|interval| interval.start().point()),
+            read_created_at(txn, row, keys)?.map(|time| time.value()),
         ))
     }
 
@@ -436,7 +325,7 @@ pub fn memory_time(
     id: MemoryId,
 ) -> Option<SourceChronology> {
     let row = scoped_memory(rtxn, scope, id)?;
-    SourceChronology::open(&row, rtxn.subject_keys()).ok()
+    SourceChronology::open(rtxn, &row, rtxn.subject_keys()).ok()
 }
 
 enum Admission<'a> {
@@ -534,7 +423,7 @@ impl<'a> StanceRows<'a> {
     ) -> Result<Option<SourceChronology>, MemoryPayloadError> {
         if self.allows_memory(id) {
             return scoped_memory(self.rtxn, self.scope, id)
-                .map(|row| SourceChronology::open(&row, keys))
+                .map(|row| SourceChronology::open(self.rtxn, &row, keys))
                 .transpose();
         }
         Ok(None)
@@ -542,6 +431,80 @@ impl<'a> StanceRows<'a> {
 
     fn allows_statement(&self, id: StatementId) -> bool {
         evidence::statement_allowed(self.rtxn, self.scope, id, self.sessions())
+    }
+
+    fn assertion_table<'keys>(
+        &self,
+        read: &'keys ReasoningRead<'_>,
+    ) -> Option<SpaceAssertionTable<'keys>> {
+        let ReasoningRead::Exact(_, keys) = read else {
+            return None;
+        };
+        Some(SpaceAssertionTable::for_generation(
+            keys.identity(),
+            self.scope.namespace(),
+            *keys,
+        ))
+    }
+
+    fn source_stance(
+        &self,
+        memory: MemoryId,
+        text: &str,
+        observation: &Profile,
+        sim: f32,
+    ) -> (Profile, Stance) {
+        let fallback = || {
+            let profile = Profile::of(text);
+            let stance = classify(observation, &profile, sim);
+            (profile, stance)
+        };
+        let Some(ctx) = self.exact_context() else {
+            return fallback();
+        };
+        let Some(source) = scoped_memory(self.rtxn, self.scope, memory) else {
+            return fallback();
+        };
+        let result = (|| {
+            let read = ctx.read()?;
+            let Some(table) = self.assertion_table(&read) else {
+                return Ok(None);
+            };
+            table
+                .read(self.rtxn, memory, source.subject(), text)
+                .map_err(super::reasoning_read::read_error)
+        })();
+        let rows = match result {
+            Ok(Some((_, rows))) => rows,
+            Ok(None) => return fallback(),
+            Err(error) => {
+                self.failure.replace(Some(error));
+                return fallback();
+            }
+        };
+        let mut supporting = None;
+        let mut contradicting = None;
+        for assertion in rows.assertions() {
+            if assertion.nested() {
+                continue;
+            }
+            let profile = Profile::of_assertion(assertion);
+            match classify(observation, &profile, sim) {
+                Stance::Supports => {
+                    supporting.get_or_insert(profile);
+                }
+                Stance::Contradicts => {
+                    contradicting.get_or_insert(profile);
+                }
+                _ => {}
+            }
+        }
+        match (supporting, contradicting) {
+            (Some(profile), None) => (profile, Stance::Supports),
+            (None, Some(profile)) => (profile, Stance::Contradicts),
+            (Some(_), Some(_)) => (Profile::of(text), Stance::Undetermined),
+            _ => fallback(),
+        }
     }
 
     fn statements_for_memory(&self, memory: MemoryId) -> Vec<Statement> {
@@ -618,8 +581,27 @@ pub struct StancedItem {
     pub score: f32,
     pub stance: Stance,
     pub time: SourceChronology,
-    pub polarity: Polarity,
+    asserted: Option<AssertedStance>,
     pub tokens: HashSet<String>,
+}
+
+impl StancedItem {
+    pub fn new(
+        memory_id: MemoryId,
+        score: f32,
+        stance: Stance,
+        time: SourceChronology,
+        profile: Profile,
+    ) -> Self {
+        Self {
+            memory_id,
+            score,
+            stance,
+            time,
+            asserted: profile.asserted,
+            tokens: profile.tokens,
+        }
+    }
 }
 
 /// The base set after stance classification: the two sides that count
@@ -694,16 +676,14 @@ pub fn stance_pass_with(
         let Some(time) = rows.memory_time(id, keys)? else {
             continue;
         };
-        let profile = Profile::of(&text);
-        let stance = classify(observation, &text, sim);
-        items.push(StancedItem {
-            memory_id: id,
-            score: sim.clamp(0.0, 1.0),
+        let (profile, stance) = rows.source_stance(id, &text, observation, sim);
+        items.push(StancedItem::new(
+            id,
+            sim.clamp(0.0, 1.0),
             stance,
             time,
-            polarity: profile.polarity,
-            tokens: profile.tokens,
-        });
+            profile,
+        ));
     }
 
     // Statement-level contradiction: a supporting memory whose statement
@@ -735,7 +715,7 @@ pub fn stance_pass_with(
                         score: item.score * stmt.confidence.clamp(0.0, 1.0),
                         stance: Stance::Contradicts,
                         time: t,
-                        polarity: Polarity::Neutral,
+                        asserted: None,
                         tokens,
                     });
                 }
@@ -806,9 +786,71 @@ fn predicate_words(rtxn: &redb::ReadTransaction, stmt: &Statement) -> Option<Str
     Some(p.name.replace(['_', '-'], " "))
 }
 
-fn render_claim(rows: &StanceRows<'_>, keys: &dyn EntityKeys, stmt: &Statement) -> Option<String> {
-    // Memory / statement objects render as opaque ids — not a claim a
-    // reader can use.
+fn render_claim(
+    rows: &StanceRows<'_>,
+    keys: &dyn EntityKeys,
+    stmt: &Statement,
+    evidence: &[MemoryId],
+) -> Option<(String, Profile)> {
+    if let Some(ctx) = rows.exact_context() {
+        let result = (|| {
+            let read = ctx.read()?;
+            let Some(table) = rows.assertion_table(&read) else {
+                return Ok(None);
+            };
+            let texts = TextReader::open(rows.rtxn, read.subject_keys(), rows.scope)
+                .map_err(super::reasoning_read::read_error)?;
+            for &memory in evidence {
+                ctx.check()?;
+                let Some(source) = scoped_memory(rows.rtxn, rows.scope, memory) else {
+                    continue;
+                };
+                let Some(text) =
+                    memory_text(&texts, memory).map_err(super::reasoning_read::read_error)?
+                else {
+                    continue;
+                };
+                let Some((_, assertion, _)) = table
+                    .read_for_statement(rows.rtxn, &source, stmt.id, &text)
+                    .map_err(super::reasoning_read::read_error)?
+                else {
+                    continue;
+                };
+                let Some(claim) = CitedClaim::new(&assertion, memory, &text) else {
+                    return Ok(None);
+                };
+                if AssertedStance::from_assertion(&assertion).is_none() {
+                    return Ok(None);
+                }
+                return Ok(Some((
+                    claim.text().to_owned(),
+                    Profile::of_assertion(&assertion),
+                )));
+            }
+            let claim = render_authored_claim(rows, keys, stmt);
+            Ok(claim.map(|text| {
+                let profile = Profile::of(&text);
+                (text, profile)
+            }))
+        })();
+        return match result {
+            Ok(claim) => claim,
+            Err(error) => {
+                rows.failure.replace(Some(error));
+                None
+            }
+        };
+    }
+    let claim = render_authored_claim(rows, keys, stmt)?;
+    let profile = Profile::of(&claim);
+    Some((claim, profile))
+}
+
+fn render_authored_claim(
+    rows: &StanceRows<'_>,
+    keys: &dyn EntityKeys,
+    stmt: &Statement,
+) -> Option<String> {
     if matches!(
         stmt.object,
         StatementObject::Memory(_) | StatementObject::Statement(_)
@@ -818,7 +860,12 @@ fn render_claim(rows: &StanceRows<'_>, keys: &dyn EntityKeys, stmt: &Statement) 
     let subject = evidence::render_subject(rows.rtxn, keys, &stmt.subject, rows.sessions())?;
     let predicate = predicate_words(rows.rtxn, stmt)?;
     let object = evidence::render_object(rows.rtxn, keys, &stmt.object, rows.sessions())?;
-    Some(format!("{subject} {predicate} {object}"))
+    Some(authored_fact_text(
+        &subject,
+        &predicate,
+        &object,
+        stmt.polarity,
+    ))
 }
 
 /// Inputs for [`derive_claims`].
@@ -893,20 +940,19 @@ pub fn derive_claims_with(
     // 3. Render, score, merge duplicates.
     let mut by_claim: HashMap<String, DerivedClaim> = HashMap::new();
     for stmt in &statements {
-        let Some(claim) = render_claim(rows, keys, stmt) else {
+        let evidence = rows.evidence_memories(stmt);
+        if evidence.is_empty() {
+            continue;
+        }
+        let Some((claim, claim_profile)) = render_claim(rows, keys, stmt, &evidence) else {
             continue;
         };
-        let claim_profile = Profile::of(&claim);
         // Restating the observation is not an inference.
         if !claim_profile.tokens.is_empty() && claim_profile.tokens == src.observation.tokens {
             continue;
         }
         let relevance = src.observation.overlap(&claim_profile.tokens);
         if relevance == 0 {
-            continue;
-        }
-        let evidence = rows.evidence_memories(stmt);
-        if evidence.is_empty() {
             continue;
         }
         let newest_evidence = LatestSourceTime::from_times(
@@ -927,10 +973,12 @@ pub fn derive_claims_with(
             contradicting.push((rival, stmt.confidence));
         }
         // Opposite-state memories about the same topic.
-        if claim_profile.polarity != Polarity::Neutral {
+        if let Some(asserted) = &claim_profile.asserted {
             for item in src.stanced {
                 if evidence.contains(&item.memory_id)
-                    || !claim_profile.polarity.opposes(item.polarity)
+                    || !item.asserted.as_ref().is_some_and(|other| {
+                        asserted.comparable(other) && asserted.polarity != other.polarity
+                    })
                     || !claim_profile.topical(&item.tokens, 0.0)
                 {
                     continue;
@@ -995,88 +1043,43 @@ mod tests {
     use super::*;
 
     const OBS: &str = "linear-sandbox is blocked by the OAuth login flow";
-    const SUPPORT: &str = "Status update: linear-sandbox is still building; it's blocked by the \
-                           OAuth login flow, which the clone can't reproduce yet.";
-    const REFUTE: &str = "Good news: the OAuth blocker is fixed and linear-sandbox is now ready.";
     const CONTEXT: &str = "Actually, switch linear-sandbox over to Playwright instead of \
                            Gymnasium; the browser-native actions matter more than we thought.";
 
     #[test]
-    fn polarity_detects_blocked_and_resolved_states() {
-        assert_eq!(text_polarity(OBS), Polarity::Negative);
-        assert_eq!(text_polarity(SUPPORT), Polarity::Negative);
-        // "blocker" appears, but the last cue ("ready") is a resolution.
-        assert_eq!(text_polarity(REFUTE), Polarity::Resolved);
-        assert_eq!(text_polarity(CONTEXT), Polarity::Neutral);
-    }
+    fn classify_separates_qualified_stance_and_context() {
+        let mut observation = Profile::of(OBS);
+        observation.asserted = Some(AssertedStance {
+            predicate: PredicateSense::Declared(brain_core::PredicateId::from(1)),
+            kind: AssertionKind::State,
+            polarity: Polarity::Positive,
+            recurrence: Recurrence::Single,
+        });
+        assert_eq!(classify(&observation, &observation, 1.0), Stance::Supports);
 
-    #[test]
-    fn polarity_honours_negation_and_last_cue() {
-        assert_eq!(text_polarity("the build is not ready"), Polarity::Negative);
-        assert_eq!(text_polarity("it is no longer blocked"), Polarity::Resolved);
+        let mut candidate = observation.clone();
+        candidate.asserted = Some(AssertedStance {
+            predicate: PredicateSense::Declared(brain_core::PredicateId::from(1)),
+            kind: AssertionKind::State,
+            polarity: Polarity::Negative,
+            recurrence: Recurrence::Single,
+        });
+        assert_eq!(classify(&observation, &candidate, 1.0), Stance::Contradicts);
+
+        candidate.asserted = Some(AssertedStance {
+            predicate: PredicateSense::Declared(brain_core::PredicateId::from(1)),
+            kind: AssertionKind::State,
+            polarity: Polarity::Negative,
+            recurrence: Recurrence::Recurring,
+        });
         assert_eq!(
-            text_polarity("we fixed the reward bug; still blocked by OAuth"),
-            Polarity::Negative
+            classify(&observation, &candidate, 1.0),
+            Stance::Undetermined
         );
-    }
-
-    #[test]
-    fn salient_tokens_split_hyphenated_names_and_drop_cues() {
-        let t = salient_tokens(OBS);
-        for w in ["linear", "sandbox", "oauth", "login", "flow"] {
-            assert!(t.contains(w), "{w} missing from {t:?}");
-        }
-        assert!(!t.contains("blocked"), "cue words are stance, not topic");
-        assert!(!t.contains("the"));
-    }
-
-    #[test]
-    fn classify_separates_support_refutation_and_context() {
-        let obs = Profile::of(OBS);
-        assert_eq!(classify(&obs, SUPPORT, 0.8), Stance::Supports);
-        assert_eq!(classify(&obs, REFUTE, 0.8), Stance::Contradicts);
-        // On topic (linear-sandbox) but silent on the blocked state:
-        // undetermined, which the aggregate drops exactly as it drops an
-        // off-topic hit.
-        assert_eq!(classify(&obs, CONTEXT, 0.8), Stance::Undetermined);
         assert_eq!(
-            classify(
-                &obs,
-                "The billing team holds a retro every second Friday.",
-                0.3
-            ),
-            Stance::Unrelated
+            classify(&observation, &Profile::of(CONTEXT), 0.8),
+            Stance::Undetermined
         );
-    }
-
-    #[test]
-    fn neutral_observation_is_undetermined_not_support() {
-        // The observation asserts no readable state, so no candidate can
-        // agree with it: claiming support here is what pinned the
-        // aggregate at its ANN similarity.
-        let obs = Profile::of("linear-sandbox uses Playwright");
-        assert_eq!(classify(&obs, CONTEXT, 0.7), Stance::Undetermined);
-    }
-
-    // -----------------------------------------------------------------
-    // Non-English. The cue lexicons are English, so every text below has
-    // `Polarity::Neutral` and the stance must stay non-committal.
-    // -----------------------------------------------------------------
-
-    /// "linear-sandbox is blocked by the OAuth login flow."
-    const JA_OBS: &str = "linear-sandboxはOAuthログインフローでブロックされています。";
-    /// "The OAuth blocker is fixed and linear-sandbox is now ready." —
-    /// the direct refutation of `JA_OBS`.
-    const JA_REFUTE: &str = "OAuthのブロッカーは修正され、linear-sandboxは準備完了です。";
-
-    #[test]
-    fn non_english_contradiction_is_not_reported_as_support() {
-        let obs = Profile::of(JA_OBS);
-        assert_eq!(text_polarity(JA_OBS), Polarity::Neutral);
-        assert_eq!(text_polarity(JA_REFUTE), Polarity::Neutral);
-        let stance = classify(&obs, JA_REFUTE, 0.85);
-        assert_ne!(stance, Stance::Supports, "a refutation is not support");
-        assert_eq!(stance, Stance::Undetermined);
     }
 
     #[test]
@@ -1097,7 +1100,7 @@ mod tests {
             cand
         );
         assert_eq!(
-            classify(&obs, "東京の天気は雨です。", 0.0),
+            classify(&obs, &Profile::of("東京の天気は雨です。"), 0.0),
             Stance::Undetermined,
             "on topic, so not Unrelated"
         );
@@ -1124,15 +1127,18 @@ mod tests {
     }
 
     #[test]
-    fn english_tokenisation_is_unchanged_by_the_script_split() {
-        // Latin text takes the same path as before: every non-alphanumeric
-        // character splits, the ≥ 3 floor and both filters still apply.
-        let t = salient_tokens("linear-sandbox-8001: the OAuth login flow is blocked");
-        let expect: HashSet<String> = ["linear", "sandbox", "8001", "oauth", "login", "flow"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        assert_eq!(t, expect);
+    fn tokenisation_splits_words_at_punctuation() {
+        let tokens = salient_tokens("linear-sandbox-8001: the OAuth login flow is blocked");
+        let expected = [
+            "linear", "sandbox", "8001", "the", "oauth", "login", "flow", "blocked",
+        ];
+        assert_eq!(
+            tokens,
+            expected
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<HashSet<_>>()
+        );
     }
 
     // -----------------------------------------------------------------

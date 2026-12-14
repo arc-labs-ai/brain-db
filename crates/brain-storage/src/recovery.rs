@@ -1302,7 +1302,12 @@ fn replay_exact_space(
             }
             let payload = SpaceEncodePayload::decode(&record.payload)
                 .map_err(|source| RecoveryError::SpaceEncodeDecode { lsn, source })?;
-            if payload.space_id_lo64() != record.space_id_lo64 {
+            let body = payload
+                .body_for(payload.identity(), payload.local_namespace())
+                .map_err(|source| RecoveryError::SpaceEncodeDecode { lsn, source })?;
+            if payload.space_id_lo64() != record.space_id_lo64
+                || body.created_at_unix_nanos != record.timestamp_ns
+            {
                 return Err(RecoveryError::InvalidSpaceEncodeEnvelope { lsn });
             }
             sinks.apply_space_encode(record.lsn, &payload)
@@ -1315,7 +1320,9 @@ fn replay_exact_space(
             }
             let payload = SpaceTransactionPayload::decode(&record.payload)
                 .map_err(|source| RecoveryError::SpaceTransactionDecode { lsn, source })?;
-            if payload.identity().space().0.as_u128() as u64 != record.space_id_lo64 {
+            if payload.identity().space().0.as_u128() as u64 != record.space_id_lo64
+                || payload.committed_at_unix_nanos() != record.timestamp_ns
+            {
                 return Err(RecoveryError::InvalidSpaceTransactionEnvelope { lsn });
             }
             sinks.apply_space_transaction(record.lsn, &payload)
@@ -1341,7 +1348,9 @@ fn replay_exact_space(
             }
             let payload = SpaceDerivationPayload::decode(&record.payload)
                 .map_err(|source| RecoveryError::SpaceDerivationDecode { lsn, source })?;
-            if payload.identity().space().0.as_u128() as u64 != record.space_id_lo64 {
+            if payload.identity().space().0.as_u128() as u64 != record.space_id_lo64
+                || payload.derived_at_unix_nanos() != record.timestamp_ns
+            {
                 return Err(RecoveryError::InvalidSpaceDerivationEnvelope { lsn });
             }
             sinks.apply_space_derivation(record.lsn, &payload)
@@ -3069,6 +3078,11 @@ mod tests {
             {
                 let mut record = exact_transaction_record();
                 record.space_id_lo64 ^= 1;
+                record
+            },
+            {
+                let mut record = exact_transaction_record();
+                record.timestamp_ns ^= 1;
                 record
             },
         ] {

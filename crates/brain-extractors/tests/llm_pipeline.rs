@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use brain_core::nodes::source_context::SourceContext;
-use brain_core::time::{SourceTime, TimePrecision, ZoneOffset};
+use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts, Zone};
+use brain_core::time::{TimePoint, TimePrecision, ZoneOffset};
 use brain_core::{ExtractorId, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId};
 use brain_extractors::LlmCacheContext;
 use brain_extractors::{
@@ -115,7 +115,7 @@ fn memory(text: &str) -> Memory {
     memory_in(text, fixed_space(), None)
 }
 
-fn memory_in(text: &str, space: SpaceId, said_at: Option<SourceTime>) -> Memory {
+fn memory_in(text: &str, space: SpaceId, created_at: Option<TimePoint>) -> Memory {
     Memory {
         id: MemoryId::pack(0, 1, 0),
         space,
@@ -123,11 +123,31 @@ fn memory_in(text: &str, space: SpaceId, said_at: Option<SourceTime>) -> Memory 
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         text: Some(text.into()),
-        created_at_unix_ms: 0,
+        ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
         last_accessed_at_unix_ms: 0,
-        source_context: said_at.map(|time| {
-            SourceContext::new(Some(time), None, None, None, None, Vec::new())
-                .expect("fixture source context")
+        source_context: created_at.map(|time| {
+            SourceContext::new(
+                SourceContextParts {
+                    created_at: Some(
+                        CreatedAt::new(
+                            time,
+                            TimePrecision::Nanos,
+                            Some(Zone::Offset(ZoneOffset::UTC)),
+                        )
+                        .unwrap(),
+                    ),
+                    creator: None,
+                    submitter: None,
+                    audience: Vec::new(),
+                    source: None,
+                    attachments: Vec::new(),
+                    lang: None,
+                    region: None,
+                    segments: Vec::new(),
+                },
+                text,
+            )
+            .expect("fixture source context")
         }),
     }
 }
@@ -602,16 +622,8 @@ fn build_extractor_prompt(
     )
 }
 
-const ANCHOR_2020: SourceTime = SourceTime::Instant {
-    nanos: 1_600_000_000_000_000_000,
-    precision: TimePrecision::Nanos,
-    zone: Some(ZoneOffset::UTC),
-};
-const ANCHOR_2023: SourceTime = SourceTime::Instant {
-    nanos: 1_700_000_000_000_000_000,
-    precision: TimePrecision::Nanos,
-    zone: Some(ZoneOffset::UTC),
-};
+const ANCHOR_2020: TimePoint = TimePoint::Instant(1_600_000_000_000_000_000);
+const ANCHOR_2023: TimePoint = TimePoint::Instant(1_700_000_000_000_000_000);
 
 #[test]
 fn cache_key_is_stable_for_identical_context() {

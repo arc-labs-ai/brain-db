@@ -22,8 +22,8 @@
 
 use std::path::PathBuf;
 
-use brain_core::nodes::source_context::SourceContext;
-use brain_core::time::{SourceTime, TimePrecision};
+use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+use brain_core::time::{TimePoint, TimePrecision};
 use brain_core::{
     EdgeKind, EdgeOrigin, MemoryId, MemoryKind, RequestId, SessionId, SpaceId, TxnId,
 };
@@ -414,12 +414,27 @@ fn scenario_encode_replay_restores_derived_state() {
     let expected_vector: Vec<f32> = (0..brain_core::VECTOR_DIM)
         .map(|i| i as f32 * 0.001)
         .collect();
-    let said_at = SourceTime::Instant {
-        nanos: i128::from(T0 - 7),
-        precision: TimePrecision::Nanos,
-        zone: None,
-    };
-    let source = SourceContext::new(Some(said_at), None, None, None, None, Vec::new()).unwrap();
+    let created_at = CreatedAt::new(
+        TimePoint::Instant(i128::from(T0 - 7)),
+        TimePrecision::Nanos,
+        None,
+    )
+    .unwrap();
+    let source = SourceContext::new(
+        SourceContextParts {
+            created_at: Some(created_at.clone()),
+            creator: None,
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        REPLAY_TEXT,
+    )
+    .unwrap();
     let payload = EncodePayload {
         salience_initial: 0.875,
         kind: MemoryKind::Semantic,
@@ -438,9 +453,9 @@ fn scenario_encode_replay_restores_derived_state() {
         let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
         let mem = memories.get(&id.to_be_bytes()).unwrap().unwrap();
         let mem = mem.value();
-        assert_eq!(mem.created_at_unix_nanos, T_CREATED);
+        assert_eq!(mem.ingested_at, T_CREATED);
         assert_eq!(
-            mem.open_source_context(meta.subject_keys())
+            mem.open_source_context(meta.subject_keys(), REPLAY_TEXT)
                 .unwrap()
                 .as_ref(),
             Some(&source)
@@ -448,7 +463,7 @@ fn scenario_encode_replay_restores_derived_state() {
         let timeline_key = space_timeline_key(
             mem.namespace_id,
             mem.space_id_bytes,
-            mem.created_at_unix_nanos,
+            mem.ingested_at,
             mem.session_id,
             mem.memory_id_bytes,
         );
@@ -495,8 +510,8 @@ fn scenario_encode_replay_restores_derived_state() {
         assert_eq!(record.vector_dim, expected_vector.len() as u32);
         assert_eq!(record.kind, 1);
         assert_eq!(record.salience, payload.salience_initial);
-        assert_eq!(record.created_at_unix_nanos, T_CREATED);
-        assert_eq!(record.said_at, Some(said_at));
+        assert_eq!(record.ingested_at, T_CREATED);
+        assert_eq!(record.created_at, Some((&created_at).into()));
 
         // The stored ciphertext of the two COPIED classes, straight off their
         // tables with no key in the picture. Captured so the second replay can
@@ -535,7 +550,7 @@ fn scenario_encode_replay_restores_derived_state() {
         let timeline_key = space_timeline_key(
             mem.namespace_id,
             mem.space_id_bytes,
-            mem.created_at_unix_nanos,
+            mem.ingested_at,
             mem.session_id,
             mem.memory_id_bytes,
         );

@@ -175,10 +175,13 @@ impl NativeSpaceRead {
                         .map_err(|e| OpError::Internal(format!("text read: {e}")))?
                         .unwrap_or_default();
                     let source = row
-                        .open_source_context(Some(keys))
+                        .open_source_context(Some(keys), &text)
                         .map_err(|e| OpError::Internal(format!("source context read: {e}")))?;
-                    let said_at = source.as_ref().and_then(|source| source.said_at()).copied();
-                    Ok((text, said_at))
+                    let created_at = source
+                        .as_ref()
+                        .and_then(|source| source.created_at())
+                        .cloned();
+                    Ok((text, created_at))
                 })?)
             }
             SpaceRead::StatementGet(request) => {

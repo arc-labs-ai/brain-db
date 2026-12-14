@@ -6,18 +6,20 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use super::assertion::{Assertion, FactType, SlotRole};
-use super::source_context::SourceContext;
+use super::assertion::SlotRole;
+use super::{Assertion, AssertionKind, SourceContext, StructuralSlot};
 use crate::{EntityTypeId, MemoryId, PredicateId, RelationTypeId};
 
 pub use candidates::{
-    AssertionCandidate, CandidateOutcome, CandidatePredicate, CandidateQuantity, CandidateRole,
-    CandidateSlot, CitationError, CitationRef, ComposeLimits, ComposeReason, ComposedAssertions,
-    ComposedCandidate, DetectFindings, DetectedMatch, DetectedSpan, DetectedSpans, ProposedTime,
-    ProposedTimeUse, QuantityInputError, SpanId, VerifiedCitation,
+    AssertionCandidate, AssertionCandidateParts, CandidateAttribution, CandidateAttributionAgent,
+    CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateLink, CandidateOutcome,
+    CandidatePredicate, CandidateQuantity, CandidateQuantityOf, CandidateQuantityParts,
+    CandidateQuantityRef, CandidateQuantitySpans, CandidateRef, CandidateRole, CandidateSlot,
+    CandidateSourceRole, CitationError, CitationRef, ComposeLimits, ComposeReason,
+    ComposedAssertions, ComposedCandidate, DetectFindings, DetectedMatch, DetectedSpan,
+    DetectedSpans, ProposedTime, SpanId, VerifiedCitation,
 };
-
-pub use time_path::{TimeRejectionPath, MAX_TIME_PROPOSALS};
+pub use time_path::{ProposedTimeUse, TimeRejectionPath};
 
 pub const MAX_DERIVATION_CANDIDATES: usize = 512;
 pub const MAX_DETECTED_SPANS: usize = 4096;
@@ -192,6 +194,9 @@ pub enum RoleValueKind {
     Entity(EntityTypeId),
     Scalar(ScalarKind),
     Enum(Box<[Box<str>]>),
+    Quantity,
+    Time,
+    Assertion,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -205,6 +210,21 @@ pub struct AssertionRole {
     pub name: Box<str>,
     pub multiplicity: RoleMultiplicity,
     pub value_kinds: Box<[RoleValueKind]>,
+    pub binding: Option<AssertionRoleBinding>,
+}
+
+impl AssertionRole {
+    #[must_use]
+    pub fn structural_slot(&self) -> StructuralSlot {
+        self.binding
+            .map_or(StructuralSlot::Qualifiers, |binding| binding.slot)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AssertionRoleBinding {
+    pub slot: StructuralSlot,
+    pub quantity_of: Option<SlotRole>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -221,7 +241,7 @@ pub struct AssertionPredicateDef {
     pub description: Option<Box<str>>,
     pub aliases: Box<[Box<str>]>,
     pub roles: Box<[AssertionRole]>,
-    pub fact_types: Box<[FactType]>,
+    pub kinds: Box<[AssertionKind]>,
     pub relation: Option<RelationProjection>,
 }
 
@@ -330,6 +350,11 @@ impl AssertionSchema {
 }
 
 impl AssertionPredicateDef {
+    #[must_use]
+    pub fn role(&self, ordinal: SlotRole) -> Option<&AssertionRole> {
+        self.roles.get(usize::from(ordinal.ordinal()))
+    }
+
     fn check_view(&self, limits: &mut SchemaViewLimits) -> Result<(), DerivationError> {
         limits.charge_text(&self.key)?;
         if let Some(description) = &self.description {
@@ -340,11 +365,8 @@ impl AssertionPredicateDef {
             limits.charge_text(alias)?;
         }
         limits.charge_entries(self.roles.len())?;
-        limits.charge_entries(self.fact_types.len())?;
-        if self.roles.is_empty()
-            || self.roles.len() > usize::from(u16::MAX) + 1
-            || self.fact_types.is_empty()
-        {
+        limits.charge_entries(self.kinds.len())?;
+        if self.roles.is_empty() || self.roles.len() > usize::from(u16::MAX) + 1 {
             return Err(DerivationError::SchemaShape);
         }
         if let Some(relation) = self.relation {
@@ -355,10 +377,19 @@ impl AssertionPredicateDef {
                 return Err(DerivationError::SchemaShape);
             }
         }
-        for role in &self.roles {
+        for (index, role) in self.roles.iter().enumerate() {
             limits.charge_text(&role.name)?;
             limits.charge_entries(role.value_kinds.len())?;
-            if role.value_kinds.is_empty() {
+            if role.value_kinds.is_empty()
+                || role.binding.is_some_and(|binding| {
+                    binding.slot == StructuralSlot::About
+                        || binding.quantity_of.is_some_and(|of| {
+                            binding.slot != StructuralSlot::Quantity
+                                || usize::from(of.ordinal()) == index
+                                || self.role(of).is_none()
+                        })
+                })
+            {
                 return Err(DerivationError::SchemaShape);
             }
             for kind in &role.value_kinds {
@@ -471,10 +502,12 @@ pub enum DerivationError {
     CandidateDisposition(u32),
     #[error("admission does not account for every composed ordinal")]
     CandidateCount,
-    #[error("slot downgrade has no decoded candidate at ordinal {0} or repeats a role")]
+    #[error("slot downgrade has no decoded candidate at ordinal {0} or repeats a filler")]
     SlotDowngrade(u32),
     #[error("an assertion set requires three completed stages")]
     IncompleteReceipt,
+    #[error("admission diagnostic does not match an admitted candidate at ordinal {0}")]
+    AdmissionDiagnostic(u32),
     #[error("assertion rows do not match the admitted dispositions")]
     AssertionCount,
     #[error("assertion at ordinal {0} does not match its admitted ID and set scope")]
@@ -559,6 +592,26 @@ pub enum AdmissionReason {
     InvalidRoleShape,
     IncompatibleValue,
     InvalidAssertion,
+    DuplicateIdentity,
+    OutOfScopeReference,
+    StaleReference,
+    InvalidLink,
+    InvalidTimeAnchor,
+    InvalidQuantityReference,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum AdmissionDiagnosticKind {
+    DeclaredRoleMismatch,
+    DeclaredValueMismatch,
+    MissingTimeAnchor,
+    UnresolvedTimeAnchor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AdmissionDiagnostic {
+    pub ordinal: u32,
+    pub kind: AdmissionDiagnosticKind,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -571,7 +624,8 @@ pub enum DowngradeReason {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SlotDowngrade {
     pub ordinal: u32,
-    pub role: SlotRole,
+    pub slot: StructuralSlot,
+    pub filler: u16,
     pub reason: DowngradeReason,
 }
 
@@ -702,12 +756,14 @@ pub struct AdmitReceiptRow {
 pub struct AdmitRows {
     outcomes: Box<[AdmitReceiptRow]>,
     downgrades: Box<[SlotDowngrade]>,
+    diagnostics: Box<[AdmissionDiagnostic]>,
 }
 
 impl AdmitRows {
     pub fn new(
         mut outcomes: Vec<AdmitReceiptRow>,
         mut downgrades: Vec<SlotDowngrade>,
+        mut diagnostics: Vec<AdmissionDiagnostic>,
     ) -> Result<Self, DerivationError> {
         check_count(
             "admission outcomes",
@@ -716,9 +772,9 @@ impl AdmitRows {
         )?;
         check_count("slot downgrades", downgrades.len(), MAX_SLOT_DOWNGRADES)?;
         sort_ordinals(&mut outcomes, |row| row.ordinal)?;
-        downgrades.sort_unstable_by_key(|row| (row.ordinal, row.role));
+        downgrades.sort_unstable_by_key(|row| (row.ordinal, row.filler));
         for pair in downgrades.windows(2) {
-            if pair[0].ordinal == pair[1].ordinal && pair[0].role == pair[1].role {
+            if pair[0].ordinal == pair[1].ordinal && pair[0].filler == pair[1].filler {
                 return Err(DerivationError::SlotDowngrade(pair[0].ordinal));
             }
         }
@@ -729,9 +785,32 @@ impl AdmitRows {
                 }
             }
         }
+        check_count(
+            "admission diagnostics",
+            diagnostics.len(),
+            MAX_SLOT_DOWNGRADES,
+        )?;
+        diagnostics.sort_unstable_by_key(|row| (row.ordinal, row.kind));
+        for pair in diagnostics.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(DerivationError::AdmissionDiagnostic(pair[0].ordinal));
+            }
+        }
+        for row in &diagnostics {
+            let index = outcomes.binary_search_by_key(&row.ordinal, |outcome| outcome.ordinal);
+            if !index.is_ok_and(|index| {
+                matches!(
+                    outcomes[index].disposition,
+                    AdmissionDisposition::Admitted(_)
+                )
+            }) {
+                return Err(DerivationError::AdmissionDiagnostic(row.ordinal));
+            }
+        }
         Ok(Self {
             outcomes: outcomes.into_boxed_slice(),
             downgrades: downgrades.into_boxed_slice(),
+            diagnostics: diagnostics.into_boxed_slice(),
         })
     }
 
@@ -781,6 +860,11 @@ impl AdmitRows {
     #[must_use]
     pub fn downgrades(&self) -> &[SlotDowngrade] {
         &self.downgrades
+    }
+
+    #[must_use]
+    pub fn diagnostics(&self) -> &[AdmissionDiagnostic] {
+        &self.diagnostics
     }
 }
 
@@ -853,35 +937,24 @@ impl DerivationReceipt {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct AssertionSetRows {
-    key: DerivationKey,
-    source_revision: NonZeroU64,
-    schema_generation_id: SchemaGenerationId,
-    assertions: Box<[Assertion]>,
-    receipt: DerivationReceipt,
-}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdmittedAssertions(Box<[Assertion]>);
 
-impl AssertionSetRows {
-    pub fn new(
+impl AdmittedAssertions {
+    fn new(
         key: DerivationKey,
-        source_revision: u64,
         schema_generation_id: SchemaGenerationId,
         mut assertions: Vec<Assertion>,
-        receipt: DerivationReceipt,
+        admission: &AdmitRows,
     ) -> Result<Self, DerivationError> {
-        let source_revision = check_source_revision(source_revision)?;
         check_count("assertions", assertions.len(), MAX_DERIVATION_CANDIDATES)?;
-        let StageState::Completed(admission) = receipt.admit() else {
-            return Err(DerivationError::IncompleteReceipt);
-        };
-        sort_ordinals(&mut assertions, Assertion::local_id)?;
+        sort_ordinals(&mut assertions, Assertion::id)?;
         let mut expected = assertions.iter();
         for row in admission.outcomes() {
             if let AdmissionDisposition::Admitted(id) = row.disposition {
                 let assertion = expected.next().ok_or(DerivationError::AssertionCount)?;
-                if id != key.assertion_id(assertion.local_id())
-                    || assertion.memory_id() != key.memory_id()
+                if id != key.assertion_id(assertion.id())
+                    || assertion.schema_generation() != schema_generation_id
                 {
                     return Err(DerivationError::AssertionMembership(row.ordinal));
                 }
@@ -890,11 +963,42 @@ impl AssertionSetRows {
         if expected.next().is_some() {
             return Err(DerivationError::AssertionCount);
         }
+        Ok(Self(assertions.into_boxed_slice()))
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[Assertion] {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssertionSetRows {
+    key: DerivationKey,
+    source_revision: NonZeroU64,
+    schema_generation_id: SchemaGenerationId,
+    assertions: AdmittedAssertions,
+    receipt: DerivationReceipt,
+}
+
+impl AssertionSetRows {
+    pub fn new(
+        key: DerivationKey,
+        source_revision: u64,
+        schema_generation_id: SchemaGenerationId,
+        assertions: Vec<Assertion>,
+        receipt: DerivationReceipt,
+    ) -> Result<Self, DerivationError> {
+        let source_revision = check_source_revision(source_revision)?;
+        let StageState::Completed(admission) = receipt.admit() else {
+            return Err(DerivationError::IncompleteReceipt);
+        };
+        let assertions = AdmittedAssertions::new(key, schema_generation_id, assertions, admission)?;
         Ok(Self {
             key,
             source_revision,
             schema_generation_id,
-            assertions: assertions.into_boxed_slice(),
+            assertions,
             receipt,
         })
     }
@@ -916,12 +1020,12 @@ impl AssertionSetRows {
 
     #[must_use]
     pub fn assertions(&self) -> &[Assertion] {
-        &self.assertions
+        self.assertions.as_slice()
     }
 
     pub fn rows(&self) -> impl ExactSizeIterator<Item = AssertionRowRef<'_>> + '_ {
-        self.assertions.iter().map(|assertion| AssertionRowRef {
-            id: self.key.assertion_id(assertion.local_id()),
+        self.assertions().iter().map(|assertion| AssertionRowRef {
+            id: self.key.assertion_id(assertion.id()),
             schema_generation_id: self.schema_generation_id,
             assertion,
         })

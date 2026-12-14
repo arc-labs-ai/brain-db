@@ -614,14 +614,13 @@ fn derive_inferences(
             continue;
         };
         let profile = stance::Profile::of(&text);
-        stanced.push(stance::StancedItem {
-            memory_id: item.memory_id,
-            score: item.score,
-            stance: stance::Stance::Undetermined,
+        stanced.push(stance::StancedItem::new(
+            item.memory_id,
+            item.score,
+            stance::Stance::Undetermined,
             time,
-            polarity: profile.polarity,
-            tokens: profile.tokens,
-        });
+            profile,
+        ));
     }
     let sources = stance::ClaimSources {
         observation,

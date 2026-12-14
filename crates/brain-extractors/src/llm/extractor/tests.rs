@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use brain_core::nodes::assertion_derivation::{
     AssertionSchema, ComposeLimits, SchemaGenerationId, SchemaViewLimits,
 };
-use brain_core::nodes::source_context::SourceContext;
-use brain_core::time::{SourceTime, TimePrecision};
+use brain_core::nodes::{CreatedAt, IngestedAt, SourceContext, SourceContextParts};
+use brain_core::time::{TimePoint, TimePrecision};
 use brain_core::{
     ExtractorId, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId, Statement,
     StatementObject, StatementValue, SubjectRef,
@@ -109,7 +109,7 @@ fn memory(text: &str) -> Memory {
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         text: Some(text.into()),
-        created_at_unix_ms: 0,
+        ingested_at: IngestedAt::from_commit_clock(0),
         last_accessed_at_unix_ms: 0,
         source_context: None,
     }
@@ -616,11 +616,12 @@ fn build_request_anchor_date_empty_when_absent() {
 
 #[test]
 fn compose_message_includes_citable_finding_surfaces() {
-    use brain_core::nodes::assertion::FactType;
     use brain_core::nodes::assertion_derivation::{
-        AssertionPredicateDef, AssertionRole, DetectedMatch, DetectionLabel, DetectionLabelGroup,
-        DetectionLabelId, LabelGroupKind, RoleMultiplicity, RoleValueKind, ScalarKind,
+        AssertionPredicateDef, AssertionRole, AssertionRoleBinding, DetectedMatch, DetectionLabel,
+        DetectionLabelGroup, DetectionLabelId, LabelGroupKind, RoleMultiplicity, RoleValueKind,
+        ScalarKind,
     };
+    use brain_core::nodes::{AssertionKind, StructuralSlot};
     use brain_core::time::Span;
 
     let schema = AssertionSchema::new(
@@ -647,14 +648,22 @@ fn compose_message_includes_citable_finding_surfaces() {
                     value_kinds: Box::new([RoleValueKind::Entity(brain_core::EntityTypeId::from(
                         2_u32,
                     ))]),
+                    binding: Some(AssertionRoleBinding {
+                        slot: StructuralSlot::Object,
+                        quantity_of: None,
+                    }),
                 },
                 AssertionRole {
                     name: "destination".into(),
                     multiplicity: RoleMultiplicity::Optional,
                     value_kinds: Box::new([RoleValueKind::Scalar(ScalarKind::Text)]),
+                    binding: Some(AssertionRoleBinding {
+                        slot: StructuralSlot::Destination,
+                        quantity_of: None,
+                    }),
                 },
             ]),
-            fact_types: Box::new([FactType::Event]),
+            kinds: Box::new([AssertionKind::Event]),
             relation: None,
         }]),
         SchemaViewLimits {
@@ -711,11 +720,13 @@ fn compose_message_includes_citable_finding_surfaces() {
     assert_eq!(
         prompt["predicates"],
         serde_json::json!([{
-            "id": 7, "key": "fixture:dispatched", "description": "An item was dispatched.",
-            "aliases": ["sent out"], "fact_types": ["event"], "relation": null,
+            "id": 7, "key": "fixture:dispatched", "definition": "An item was dispatched.",
+            "aliases": ["sent out"], "kinds": ["event"], "relation": null,
             "roles": [
-                {"ordinal": 0, "name": "item", "required": true, "value_kinds": [{"entity_type": 2}]},
-                {"ordinal": 1, "name": "destination", "required": false, "value_kinds": [{"scalar": "Text"}]}
+                {"ordinal": 0, "name": "item", "slot": "object", "quantity_of": null,
+                    "required": true, "value_kinds": [{"entity_type": 2}]},
+                {"ordinal": 1, "name": "destination", "slot": "destination", "quantity_of": null,
+                    "required": false, "value_kinds": [{"scalar": "Text"}]}
             ]
         }])
     );
@@ -728,12 +739,217 @@ fn compose_message_includes_citable_finding_surfaces() {
 }
 
 #[test]
-fn compose_input_preserves_said_at_and_omission() {
-    let said_at = SourceTime::Instant {
-        nanos: 1_684_540_800_000_000_000,
-        precision: TimePrecision::Nanos,
-        zone: None,
+fn compose_response_preserves_declared_open_and_unstructured_proposals() {
+    use brain_core::nodes::assertion_derivation::{
+        AssertionPredicateDef, AssertionRole, CandidateOutcome, CandidateRef, CandidateRole,
+        ComposeReason, DetectedMatch, DetectionLabel, DetectionLabelGroup, DetectionLabelId,
+        LabelGroupKind, RoleMultiplicity, RoleValueKind, ScalarKind,
     };
+    use brain_core::nodes::{AssertionKind, PredicateResolution, Question, StructuralSlot};
+    use brain_core::time::Span;
+    use serde_json::json;
+
+    use crate::framework::item::composition;
+    use crate::llm::ResponseSchema;
+
+    let text = "Élan expédie 5 boîtes par coursier. Arrivée vendredi. Info dépôt.";
+    let span = |surface: &str| {
+        let start = text.find(surface).unwrap() as u32;
+        Span::new(start, start + surface.len() as u32).unwrap()
+    };
+    let entity_type = brain_core::EntityTypeId::from(2_u32);
+    let predicate_id = brain_core::PredicateId::from(7_u32);
+    let schema = AssertionSchema::new(
+        SchemaGenerationId::from_bytes([1; 32]),
+        Box::new([DetectionLabelGroup {
+            key: "entity".into(),
+            kind: LabelGroupKind::Entity,
+            labels: Box::new([DetectionLabel {
+                id: DetectionLabelId(0),
+                key: "fixture:dispatch_topic".into(),
+                prompt: "Identifiable logistics participant or facility".into(),
+                entity_type: Some(entity_type),
+            }]),
+        }]),
+        Box::new([AssertionPredicateDef {
+            id: predicate_id,
+            key: "fixture:dispatch".into(),
+            description: Some("Send items to another place".into()),
+            aliases: Box::new(["expédier".into()]),
+            roles: Box::new([AssertionRole {
+                name: "carrier".into(),
+                multiplicity: RoleMultiplicity::Optional,
+                value_kinds: Box::new([RoleValueKind::Scalar(ScalarKind::Text)]),
+                binding: None,
+            }]),
+            kinds: Box::new([AssertionKind::Event]),
+            relation: None,
+        }]),
+        SchemaViewLimits {
+            max_entries: 16,
+            max_text_bytes: 1024,
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let findings = DetectInput {
+        memory_id: memory(text).id,
+        text,
+        schema: &schema,
+        deadline,
+        limits: DetectLimits {
+            max_group_windows: 1,
+            max_findings: 2,
+        },
+    }
+    .complete(
+        ["Élan", "dépôt"]
+            .map(|surface| DetectedMatch {
+                label: DetectionLabelId(0),
+                span: span(surface),
+                score: 0.9,
+            })
+            .into(),
+    )
+    .unwrap();
+    let limits = ComposeStageLimits {
+        max_document_bytes: 4096,
+        candidates: ComposeLimits {
+            max_candidates: 3,
+            max_roles: 12,
+        },
+    };
+    let input = || ComposeInput::new(text, None, &findings, &schema, deadline, limits).unwrap();
+    let response_schema =
+        ResponseSchema::compile(super::compose_response_schema(&schema, limits.candidates))
+            .unwrap();
+    let generation = super::schema_generation(&schema);
+    let document = json!({"candidates": [
+        {
+            "id": 41, "text": "Élan expédie cinq boîtes par coursier.",
+            "span": span("Élan expédie 5 boîtes par coursier."), "kind": "event",
+            "predicate": {
+                "base_form": "expédier", "definition": "envoyer des objets",
+                "text": "expédie", "span": span("expédie"), "lang": "fr", "resolution": {"declared": 7}
+            },
+            "roles": [
+                {"slot": "subject", "value": {"entity": {"span_id": 0}}},
+                {"slot": "qualifiers", "label": "carrier", "value": {"literal": {
+                    "text": "coursier", "citation": span("coursier")
+                }}},
+                {"slot": "content", "question": {"which": "time"}, "value": {"assertion": {
+                    "id": 23, "citation": span("Arrivée vendredi.")
+                }}}
+            ],
+            "circumstances": [{"slot": "quantity", "value": {"quantity": {
+                "value": "5", "unit": {"text": "boîtes", "code": null}, "property": "nombre de boîtes",
+                "of": null, "approximate": false, "subset_of": null, "inferred": false, "derived": false,
+                "spans": {"value": span("5"), "unit": span("boîtes"), "of": null}, "citation": span("5 boîtes")
+            }}}],
+            "polarity": "positive", "modality": "actual", "recurrence": "single",
+            "attribution": [
+                {"agent": {"literal": "coursier"}, "basis": "observed", "span": span("coursier")},
+                {"agent": "creator", "basis": "reported", "span": null}
+            ],
+            "links": [{"kind": "supports", "target": 23}], "nested": false, "schema_generation": generation
+        },
+        {
+            "id": 23, "text": "Les boîtes arrivent vendredi.", "span": span("Arrivée vendredi."), "kind": "event",
+            "predicate": {
+                "base_form": "arriver", "definition": "atteindre une destination",
+                "text": "Arrivée", "span": span("Arrivée"), "lang": "fr", "resolution": "open"
+            },
+            "roles": [],
+            "circumstances": [{"slot": "time", "value": {"time": {
+                "text": "vendredi", "span": span("vendredi"), "value": null, "precision": "day",
+                "zone": "floating", "approximate": false,
+                "anchor": {"target": "created_at", "relation": "after", "offset": null}
+            }}}],
+            "polarity": "positive", "modality": "scheduled", "recurrence": "single",
+            "attribution": [], "links": [], "nested": true, "schema_generation": generation
+        },
+        {
+            "id": 99, "text": "Info dépôt.", "span": span("Info dépôt."), "kind": "state", "predicate": null,
+            "roles": [
+                {"slot": "about", "value": {"entity": {"span_id": 1}}},
+                {"slot": "content", "question": null, "value": {"literal": {
+                    "text": "Info dépôt.", "citation": span("Info dépôt.")
+                }}}
+            ],
+            "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
+            "attribution": [], "links": [], "nested": false, "schema_generation": generation
+        }
+    ]});
+    assert_eq!(
+        response_schema.validate(&document.to_string()).unwrap(),
+        document
+    );
+    let output = composition::decode(input(), &document.to_string()).unwrap();
+    let parts = |index: usize| match &output.value().as_slice()[index].outcome {
+        CandidateOutcome::Decoded(candidate) => candidate.parts(),
+        CandidateOutcome::Rejected(reason) => panic!("proposal {index} refused: {reason}"),
+    };
+    let declared = parts(0);
+    assert_eq!(declared.id, 41);
+    assert_eq!(
+        declared.predicate.as_ref().unwrap().sense.resolution(),
+        PredicateResolution::Declared(predicate_id)
+    );
+    assert!(
+        matches!(&declared.roles[1], CandidateRole::Qualifier { label, .. } if label.as_ref() == "carrier")
+    );
+    assert!(matches!(
+        &declared.roles[2],
+        CandidateRole::Content {
+            question: Some(Question::Which(StructuralSlot::Time)),
+            ..
+        }
+    ));
+    assert_eq!(declared.links[0].target, CandidateRef::Local(23));
+    assert_eq!(declared.attribution.len(), 2);
+    assert_eq!(parts(1).id, 23);
+    assert_eq!(
+        parts(1).predicate.as_ref().unwrap().sense.resolution(),
+        PredicateResolution::Open
+    );
+    assert!(parts(1).nested);
+    assert_eq!(parts(2).id, 99);
+    assert!(parts(2).predicate.is_none());
+
+    let mut invalid = document.clone();
+    invalid["candidates"][0]["span"]["start"] = json!(1);
+    invalid["candidates"][1]["polarity"] = json!("affirmed");
+    assert!(response_schema.validate(&invalid.to_string()).is_err());
+    let output = composition::decode(input(), &invalid.to_string()).unwrap();
+    let rows = output.value().as_slice();
+    assert!(matches!(
+        rows[0].outcome,
+        CandidateOutcome::Rejected(ComposeReason::MalformedCitation)
+    ));
+    assert!(matches!(
+        rows[1].outcome,
+        CandidateOutcome::Rejected(ComposeReason::MalformedCandidate)
+    ));
+    assert!(
+        matches!(&rows[2].outcome, CandidateOutcome::Decoded(candidate) if candidate.id() == 99)
+    );
+
+    let mut excess = document.clone();
+    excess["candidates"]
+        .as_array_mut()
+        .unwrap()
+        .push(document["candidates"][0].clone());
+    assert!(response_schema.validate(&excess.to_string()).is_err());
+}
+
+#[test]
+fn compose_input_preserves_created_at_and_omission() {
+    let created_at = CreatedAt::new(
+        TimePoint::Instant(1_684_540_800_000_000_000),
+        TimePrecision::Nanos,
+        None,
+    )
+    .unwrap();
     let schema = AssertionSchema::new(
         SchemaGenerationId::from_bytes([1; 32]),
         Box::new([]),
@@ -745,19 +961,33 @@ fn compose_input_preserves_said_at_and_omission() {
     )
     .unwrap();
     let dated = Memory {
-        created_at_unix_ms: 1_700_000_000_000,
+        ingested_at: IngestedAt::from_commit_clock(1_700_000_000_000),
         source_context: Some(
-            SourceContext::new(Some(said_at), None, None, None, None, Vec::new()).unwrap(),
+            SourceContext::new(
+                SourceContextParts {
+                    created_at: Some(created_at.clone()),
+                    creator: None,
+                    submitter: None,
+                    audience: Vec::new(),
+                    source: None,
+                    attachments: Vec::new(),
+                    lang: None,
+                    region: None,
+                    segments: Vec::new(),
+                },
+                "x",
+            )
+            .unwrap(),
         ),
         ..memory("x")
     };
     let recorded_only = Memory {
-        created_at_unix_ms: 1_684_540_800_000,
+        ingested_at: IngestedAt::from_commit_clock(1_684_540_800_000),
         ..memory("x")
     };
 
     for (memory, expected) in [
-        (dated, Some(&said_at)),
+        (dated, Some(&created_at)),
         (recorded_only, None),
         (memory("x"), None),
     ] {
@@ -791,7 +1021,7 @@ fn compose_input_preserves_said_at_and_omission() {
         )
         .unwrap();
         assert_eq!(input.text(), "x");
-        assert_eq!(input.source().and_then(SourceContext::said_at), expected);
+        assert_eq!(input.source().and_then(SourceContext::created_at), expected);
         assert_eq!(input.source().is_some(), expected.is_some());
     }
 }

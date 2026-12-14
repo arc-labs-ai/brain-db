@@ -114,7 +114,7 @@ fn recount(txn: &ReadTransaction, dimension: StatsDimension) -> RoaringTreemap {
             match dimension {
                 StatsDimension::Kind(kind) => row.kind == kind,
                 StatsDimension::Session(session) => row.session_id == session,
-                StatsDimension::Day(day) => row.created_at_unix_nanos / DAY == u64::from(day),
+                StatsDimension::Day(day) => row.ingested_at / DAY == u64::from(day),
                 StatsDimension::Tombstoned => false,
             }
         })

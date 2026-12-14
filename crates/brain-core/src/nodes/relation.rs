@@ -1,4 +1,4 @@
-//! `Relation` value types — typed edges between entities.
+//! Declared and generic edges between entities.
 //!
 //! Pure value types — no I/O, no async, no rkyv. The rkyv-archived
 //! storage shape lives in `brain-metadata::tables::relation`;
@@ -9,7 +9,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{EntityId, EntityTypeId, ExtractorId, RelationId, RelationTypeId, SubjectId};
 use crate::nodes::assertion::{Modality, Polarity};
+use crate::nodes::assertion_derivation::AssertionId;
 use crate::nodes::kinds::Cardinality;
+use crate::nodes::{
+    AssertionPredicate, Modality as AssertionModality, Polarity as AssertionPolarity,
+    PredicateResolution, Recurrence, StructuralSlot, ValueError,
+};
 use crate::MemoryId;
 
 // ---------------------------------------------------------------------------
@@ -123,6 +128,117 @@ pub struct Relation {
     pub is_symmetric: bool,
 }
 
+/// The structural destination of an edge projected from an open assertion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenericRelationSlot {
+    Object,
+    Recipient,
+    Participant,
+    Destination,
+    Location,
+}
+
+impl GenericRelationSlot {
+    #[must_use]
+    pub const fn from_structural_slot(slot: StructuralSlot) -> Option<Self> {
+        Some(match slot {
+            StructuralSlot::Object => Self::Object,
+            StructuralSlot::Recipient => Self::Recipient,
+            StructuralSlot::Participant => Self::Participant,
+            StructuralSlot::Destination => Self::Destination,
+            StructuralSlot::Location => Self::Location,
+            _ => return None,
+        })
+    }
+
+    #[must_use]
+    pub const fn structural_slot(self) -> StructuralSlot {
+        match self {
+            Self::Object => StructuralSlot::Object,
+            Self::Recipient => StructuralSlot::Recipient,
+            Self::Participant => StructuralSlot::Participant,
+            Self::Destination => StructuralSlot::Destination,
+            Self::Location => StructuralSlot::Location,
+        }
+    }
+}
+
+/// The label of an open edge consists of its structural slot and predicate sense.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenericRelationLabel {
+    slot: GenericRelationSlot,
+    sense: AssertionPredicate,
+}
+
+impl GenericRelationLabel {
+    pub fn new(
+        slot: GenericRelationSlot,
+        base_form: Box<str>,
+        definition: Box<str>,
+        lang: Box<str>,
+    ) -> Result<Self, ValueError> {
+        let sense = AssertionPredicate::new(
+            base_form,
+            definition,
+            None,
+            None,
+            lang,
+            PredicateResolution::Open,
+            "",
+        )?;
+        Ok(Self { slot, sense })
+    }
+
+    #[must_use]
+    pub const fn slot(&self) -> GenericRelationSlot {
+        self.slot
+    }
+
+    #[must_use]
+    pub fn base_form(&self) -> &str {
+        self.sense.base_form()
+    }
+
+    #[must_use]
+    pub fn definition(&self) -> &str {
+        self.sense.definition()
+    }
+
+    #[must_use]
+    pub fn lang(&self) -> &str {
+        self.sense.lang()
+    }
+}
+
+/// Assertion qualifiers remain visible on graph reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelationQualification {
+    pub polarity: AssertionPolarity,
+    pub modality: AssertionModality,
+    pub recurrence: Recurrence,
+}
+
+impl RelationQualification {
+    /// Default traversal follows positive actual assertions, including recurring ones.
+    #[must_use]
+    pub const fn is_default_traversable(self) -> bool {
+        matches!(self.polarity, AssertionPolarity::Positive)
+            && matches!(self.modality, AssertionModality::Actual)
+    }
+}
+
+/// The directed projection of an open assertion into the entity graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenericRelation {
+    pub origin: AssertionId,
+    pub ordinal: u32,
+    pub from: EntityId,
+    pub to: EntityId,
+    pub label: GenericRelationLabel,
+    pub qualification: RelationQualification,
+}
+
 /// Optional bounds of a relation's validity window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ValidityInterval {
@@ -159,6 +275,30 @@ impl ValidityInterval {
 }
 
 impl Relation {
+    pub fn with_assertion_qualification(mut self, qualification: RelationQualification) -> Self {
+        use super::{Modality as AssertionModality, Polarity as AssertionPolarity, Recurrence};
+
+        self.polarity = match qualification.polarity {
+            AssertionPolarity::Positive => Polarity::Affirmed,
+            AssertionPolarity::Negative => Polarity::Denied,
+        };
+        self.modality = match qualification.modality {
+            AssertionModality::Actual if qualification.recurrence == Recurrence::Recurring => {
+                Modality::Habitual
+            }
+            AssertionModality::Actual => Modality::Actual,
+            AssertionModality::Possible => Modality::Possible,
+            AssertionModality::Expected => Modality::Expected,
+            AssertionModality::Intended => Modality::Planned,
+            AssertionModality::Scheduled => Modality::Scheduled,
+            AssertionModality::Desired => Modality::Desired,
+            AssertionModality::Required => Modality::Required,
+            AssertionModality::Permitted => Modality::Permitted,
+            AssertionModality::Counterfactual => Modality::Counterfactual,
+        };
+        self
+    }
+
     /// Build an affirmed actual relation at the root of its chain. Sets:
     /// - `chain_root = id`
     /// - `version = 1`

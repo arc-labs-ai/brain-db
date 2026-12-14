@@ -372,14 +372,24 @@ impl SchemaValidationErrorWire {
 
 impl From<&ParseError> for SchemaValidationErrorWire {
     fn from(error: &ParseError) -> Self {
-        let (code, line, column) = match error {
-            ParseError::Syntax { line, col, .. } => ("Syntax", *line, *col),
-            ParseError::InvalidNumber { line, col, .. } => ("InvalidNumber", *line, *col),
-            ParseError::InvalidJson { line, col, .. } => ("InvalidJson", *line, *col),
-            ParseError::InvalidDuration { line, col, .. } => ("InvalidDuration", *line, *col),
-            ParseError::InvalidCost { line, col, .. } => ("InvalidCost", *line, *col),
-            ParseError::MissingField { line, col, .. } => ("MissingField", *line, *col),
-            ParseError::BudgetExceeded { line, col, .. } => ("SchemaBudgetExceeded", *line, *col),
+        let (code, line, column, length) = match error {
+            ParseError::Syntax { line, col, .. } => ("Syntax", *line, *col, 0),
+            ParseError::InvalidNumber { line, col, .. } => ("InvalidNumber", *line, *col, 0),
+            ParseError::InvalidJson { line, col, .. } => ("InvalidJson", *line, *col, 0),
+            ParseError::InvalidDuration { line, col, .. } => ("InvalidDuration", *line, *col, 0),
+            ParseError::InvalidCost { line, col, .. } => ("InvalidCost", *line, *col, 0),
+            ParseError::MissingField { line, col, .. } => ("MissingField", *line, *col, 0),
+            ParseError::BudgetExceeded { line, col, .. } => {
+                ("SchemaBudgetExceeded", *line, *col, 0)
+            }
+            ParseError::InvalidStructuralSlot {
+                line, col, value, ..
+            } => (
+                "InvalidRoleShape",
+                *line,
+                *col,
+                u32::try_from(value.chars().count()).unwrap_or(0),
+            ),
         };
         let span = u32::try_from(line)
             .ok()
@@ -387,7 +397,7 @@ impl From<&ParseError> for SchemaValidationErrorWire {
             .map(|(line, column)| SourceSpan {
                 line,
                 column,
-                length: 0,
+                length,
             });
         Self::new(code, &error.to_string(), span)
     }

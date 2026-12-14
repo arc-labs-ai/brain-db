@@ -2410,8 +2410,7 @@ mod tests {
     /// space-derived, which a table-level test cannot see.
     #[test]
     fn two_spaces_of_one_namespace_dispatch_to_the_same_shard() {
-        use brain_core::nodes::source_context::{Locale, SourceContext};
-        use brain_core::time::{CivilDateTime, SourceTime, TimePrecision};
+        use brain_core::time::{CivilDateTime, TimePrecision};
 
         const SHARDS: u16 = 8;
         let topo = test_topology_shards(SHARDS);
@@ -2458,18 +2457,32 @@ mod tests {
         }
         let (space_a, space_b) = pair.expect("two space selectors must hash apart across 8 shards");
 
-        let source_context = SourceContext::new(
-            Some(SourceTime::Civil {
-                dt: CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
-                precision: TimePrecision::Minute,
-            }),
-            Some(Locale::new("en-US".into()).unwrap()),
-            None,
-            None,
-            None,
-            Vec::new(),
+        let source_context = brain_core::nodes::SourceContext::new(
+            brain_core::nodes::SourceContextParts {
+                created_at: Some(
+                    brain_core::nodes::CreatedAt::new(
+                        brain_core::time::TimePoint::Civil(
+                            CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
+                        ),
+                        TimePrecision::Minute,
+                        None,
+                    )
+                    .unwrap(),
+                ),
+                creator: None,
+                submitter: None,
+                audience: Vec::new(),
+                source: None,
+                attachments: Vec::new(),
+                lang: Some("en-US".into()),
+                region: None,
+                segments: Vec::new(),
+            },
+            "hello",
         )
         .unwrap();
+        let source_context =
+            brain_protocol::ops::assertion_read::SourceContextView::from(&source_context);
 
         // Both spaces dispatch to the namespace's one shard.
         let mut shards_reached = std::collections::HashSet::new();

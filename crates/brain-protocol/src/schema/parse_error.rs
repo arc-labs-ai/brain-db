@@ -15,6 +15,14 @@ pub enum ParseError {
         message: String,
     },
 
+    #[error("invalid structural binding in predicate roles {field} at {line}:{col}: {value:?}")]
+    InvalidStructuralSlot {
+        line: usize,
+        col: usize,
+        field: &'static str,
+        value: String,
+    },
+
     #[error("schema budget exceeded at {line}:{col}: {message}")]
     BudgetExceeded {
         line: usize,

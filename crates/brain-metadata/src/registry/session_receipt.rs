@@ -200,7 +200,7 @@ pub fn record_session_delete(
             (2, [0; 16], forgotten)
         }
     };
-    let at = member.created_at_unix_nanos();
+    let at = member.timestamp_ns();
     let key = <[u8; 16]>::from(member.request_id());
     let mut table = txn.open_table(DELETES)?;
     let mut order = txn.open_table(DELETE_ORDER)?;

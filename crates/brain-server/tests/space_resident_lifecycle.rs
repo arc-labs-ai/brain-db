@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
-use brain_core::nodes::source_context::SourceContext;
-use brain_core::time::{SourceTime, TimePrecision};
+use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+use brain_core::time::TimePrecision;
 use brain_core::{
     EdgeKind, EdgeKindRef, EdgeOrigin, EntityId, MemoryId, MemoryKind, NamespaceId, NodeRef,
     RequestId, SessionId, SpaceId, TrustTier, MAX_SLOT_INDEX,
@@ -754,16 +754,25 @@ const RESIDENT_ENCODE_VECTOR: [f32; brain_core::VECTOR_DIM] = [0.25; brain_core:
 
 fn dated_source_context(nanos: i128) -> SourceContext {
     SourceContext::new(
-        Some(SourceTime::Instant {
-            nanos,
-            precision: TimePrecision::Nanos,
-            zone: None,
-        }),
-        None,
-        None,
-        None,
-        None,
-        Vec::new(),
+        SourceContextParts {
+            created_at: Some(
+                CreatedAt::new(
+                    brain_core::time::TimePoint::Instant(nanos),
+                    TimePrecision::Nanos,
+                    None,
+                )
+                .unwrap(),
+            ),
+            creator: None,
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        "",
     )
     .unwrap()
 }
@@ -854,7 +863,7 @@ fn resident_encode_commits_exact_row_and_reopens_original_receipt() {
     assert_eq!(receipt.memory_id(), memory);
     assert_eq!(receipt.request_id(), RESIDENT_ENCODE_REQUEST);
     assert_eq!(receipt.request_digest(), &[20; 32]);
-    assert_eq!(receipt.operation_time_unix_nanos(), 300);
+    assert_eq!(receipt.ingested_at(), 300);
     assert_eq!(receipt.lsn(), Lsn(11));
     assert_eq!(
         operation.encode_receipt(RESIDENT_ENCODE_REQUEST).unwrap(),
@@ -1962,13 +1971,21 @@ fn assert_symbolic_speaker_recall(fixture: &Fixture, published: &Published) {
         let txn = db.write_txn().unwrap();
         let keys = recall_keys(None).unwrap();
         let scope = brain_metadata::RowScope::new(authored.namespace(), identity.space());
-        let context = brain_core::nodes::source_context::SourceContext::new(
-            None,
-            None,
-            Some(brain_core::nodes::source_context::SourceIdentity::new(author.into()).unwrap()),
-            None,
-            None,
-            Vec::new(),
+        let context = SourceContext::new(
+            SourceContextParts {
+                created_at: None,
+                creator: Some(
+                    brain_core::nodes::source_context::SourceIdentity::new(author.into()).unwrap(),
+                ),
+                submitter: None,
+                audience: Vec::new(),
+                source: None,
+                attachments: Vec::new(),
+                lang: None,
+                region: None,
+                segments: Vec::new(),
+            },
+            "",
         )
         .unwrap();
         let sealed = brain_metadata::recovery::memory::seal_encode_source_context(
@@ -2074,16 +2091,24 @@ fn assert_symbolic_speaker_recall(fixture: &Fixture, published: &Published) {
                 recall_unit_vector(),
                 Vec::new(),
                 Some(
-                    brain_core::nodes::source_context::SourceContext::new(
-                        None,
-                        None,
-                        Some(
-                            brain_core::nodes::source_context::SourceIdentity::new(speaker.into())
+                    SourceContext::new(
+                        SourceContextParts {
+                            created_at: None,
+                            creator: Some(
+                                brain_core::nodes::source_context::SourceIdentity::new(
+                                    speaker.into(),
+                                )
                                 .unwrap(),
-                        ),
-                        None,
-                        None,
-                        Vec::new(),
+                            ),
+                            submitter: None,
+                            audience: Vec::new(),
+                            source: None,
+                            attachments: Vec::new(),
+                            lang: None,
+                            region: None,
+                            segments: Vec::new(),
+                        },
+                        "",
                     )
                     .unwrap(),
                 ),
@@ -7527,7 +7552,7 @@ mod stats_crash {
         )
         .with_operation_key(REQUEST);
         let request = RequestBody::Encode(EncodeRequest {
-            source_context: Some(dated_source_context(1)),
+            source_context: Some((&dated_source_context(1)).into()),
             text: "one durable memory across the stats crash".into(),
             session_id: 0,
             txn_id: None,
@@ -8045,7 +8070,7 @@ mod native_encode_owner {
     fn request(id: u8, text: &str, txn_id: Option<[u8; 16]>) -> (EncodeRequest, [u8; 16]) {
         (
             EncodeRequest {
-                source_context: Some(dated_source_context(1)),
+                source_context: Some((&dated_source_context(1)).into()),
                 text: text.into(),
                 session_id: 0,
                 txn_id,

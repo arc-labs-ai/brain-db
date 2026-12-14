@@ -32,22 +32,20 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use brain_core::nodes::assertion::{
-    Assertion, AssertionParts, AssertionTime, FactText, FactType, Modality, Polarity, Predicate,
-    Slots,
-};
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AdmitRows, AssertionSetRows,
     ComposeDisposition, ComposeReceiptRow, ComposeRows, DerivationGeneration, DerivationKey,
     DerivationReceipt, DetectFindings, SchemaGenerationId, StageState,
 };
-use brain_core::nodes::source_context::{
-    Locale, SourceAttachment, SourceContext, SourceDocument, SourceIdentity,
+use brain_core::nodes::source_context::SourceIdentity;
+use brain_core::nodes::{
+    Assertion, AssertionKind, AssertionParts, AssertionPredicate, AssertionTimeBound,
+    AssertionTimeBounds, CreatedAt, Fallback, Modality as AssertionModality,
+    Polarity as AssertionPolarity, PredicateResolution, Recurrence,
 };
-use brain_core::time::{
-    Bound, CivilDateTime, EventTime, SourceTime, Span, TimeAnchor, TimeInterval, TimePoint,
-    TimePrecision, ZoneOffset,
-};
+use brain_core::nodes::{Attachment, AudienceMember, Source, SourceContext, SourceContextParts};
+use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision, ZoneOffset};
 use brain_core::{nodes::EventInterval, EntityId, EntityTypeId, MemoryId, PredicateId};
 use ciborium::Value as Cbor;
 use serde::Serialize;
@@ -71,7 +69,7 @@ use brain_protocol::ops::admin::{
 use brain_protocol::ops::assertion_read::{
     AdmitReceiptRowView, AdmitReceiptView, AssertionInspectRow, AssertionInspectView,
     ComposeReceiptRowView, ComposeReceiptView, DerivationReceiptView, DetectReceiptView,
-    PromotedEventTime, ReceiptRows,
+    PromotedAssertionView, PromotedTimeView, ReceiptRows,
 };
 use brain_protocol::ops::capabilities::{
     Capabilities, GetCapabilitiesRequest, GetCapabilitiesResponse,
@@ -456,23 +454,38 @@ fn sample_welcome() -> WelcomePayload {
     }
 }
 
-fn civil_said_at() -> SourceTime {
-    SourceTime::Civil {
-        dt: CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
-        precision: TimePrecision::Minute,
-    }
+fn civil_created_at() -> brain_protocol::ops::assertion_read::CreatedAtView {
+    let dt = CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap();
+    (&CreatedAt::new(TimePoint::Civil(dt), TimePrecision::Minute, None).unwrap()).into()
 }
 
-fn sample_source_context() -> SourceContext {
-    SourceContext::new(
-        Some(civil_said_at()),
-        Some(Locale::new("en-US".into()).unwrap()),
-        Some(SourceIdentity::new("alice".into()).unwrap()),
-        Some(SourceIdentity::new("Bo".into()).unwrap()),
-        Some(SourceDocument::new(Some("note-42".into()), None).unwrap()),
-        vec![SourceAttachment::new("image".into(), Some("Observation".into())).unwrap()],
+fn sample_source_context() -> brain_protocol::ops::assertion_read::SourceContextView {
+    let source = SourceContext::new(
+        SourceContextParts {
+            created_at: Some(civil_created_at().validate().unwrap()),
+            creator: Some(SourceIdentity::new("alice".into()).unwrap()),
+            submitter: None,
+            audience: vec![AudienceMember {
+                agent: SourceIdentity::new("Bo".into()).unwrap(),
+                primary: true,
+            }],
+            source: Some(Source {
+                id: Some("note-42".into()),
+                title: None,
+                part_of: None,
+            }),
+            attachments: vec![Attachment {
+                media_type: "image/png".into(),
+                text: "Observation".into(),
+            }],
+            lang: Some("en".into()),
+            region: Some("US".into()),
+            segments: Vec::new(),
+        },
+        INSPECT_TEXT,
     )
-    .unwrap()
+    .unwrap();
+    (&source).into()
 }
 
 fn sample_encode() -> EncodeRequest {
@@ -582,8 +595,8 @@ fn sample_encode_response_trace() -> EncodeResponse {
                         memory_id: mid(),
                         kind: 0,
                         salience: 0.5,
-                        created_at_unix_nanos: 1_700_000_000_000_000_000,
-                        said_at: Some(civil_said_at()),
+                        ingested_at: 1_700_000_000_000_000_000,
+                        created_at: Some(civil_created_at()),
                         vector_dim: 384,
                         text_len: 42,
                         lsn: 42,
@@ -1045,17 +1058,17 @@ fn sample_memory_inspect_request() -> MemoryInspectRequest {
 fn sample_assertion_inspect(assertions: Vec<Assertion>) -> AssertionInspectView {
     let key = DerivationKey::new(INSPECT_MEMORY, DerivationGeneration::new(5).unwrap()).unwrap();
     let compose = assertions.iter().map(|assertion| ComposeReceiptRow {
-        ordinal: assertion.local_id(),
+        ordinal: assertion.id(),
         outcome: ComposeDisposition::Decoded,
     });
     let admit = assertions.iter().map(|assertion| AdmitReceiptRow {
-        ordinal: assertion.local_id(),
-        disposition: AdmissionDisposition::Admitted(key.assertion_id(assertion.local_id())),
+        ordinal: assertion.id(),
+        disposition: AdmissionDisposition::Admitted(key.assertion_id(assertion.id())),
     });
     let receipt = DerivationReceipt::new(
         StageState::Completed(DetectFindings::new(Vec::new()).unwrap()),
         StageState::Completed(ComposeRows::new(Vec::new(), Vec::new(), compose.collect()).unwrap()),
-        StageState::Completed(AdmitRows::new(admit.collect(), Vec::new()).unwrap()),
+        StageState::Completed(AdmitRows::new(admit.collect(), Vec::new(), Vec::new()).unwrap()),
     )
     .unwrap();
     let set = AssertionSetRows::new(key, 2, STORED_SCHEMA_GENERATION, assertions, receipt).unwrap();
@@ -1103,6 +1116,7 @@ fn sample_assertion_inspect(assertions: Vec<Assertion>) -> AssertionInspectView 
             )
             .unwrap(),
             downgrades: ReceiptRows::new(Vec::new(), 0).unwrap(),
+            diagnostics: ReceiptRows::new(Vec::new(), 0).unwrap(),
         },
     };
     AssertionInspectView::new(rows, Some(receipt), total).unwrap()
@@ -1111,21 +1125,32 @@ fn sample_assertion_inspect(assertions: Vec<Assertion>) -> AssertionInspectView 
 fn sample_memory_inspect_response() -> MemoryInspectResponse {
     let assertion = Assertion::new(
         AssertionParts {
-            memory_id: INSPECT_MEMORY,
-            local_id: 1,
-            fact_text: FactText::new(vec![Span::new(0, 20).unwrap()]).unwrap(),
-            reporter: None,
-            predicate: Predicate::open(
-                "observe",
-                "state an observation",
-                Span::new(6, 14).unwrap(),
-            )
-            .unwrap(),
-            fact_type: FactType::State,
-            slots: Slots::default(),
-            polarity: Polarity::Affirmed,
-            modality: Modality::Actual,
-            time: AssertionTime::new(EventTime::ObservedAt, None).unwrap(),
+            id: 1,
+            text: INSPECT_TEXT.into(),
+            span: Span::new(0, INSPECT_TEXT.len() as u32).unwrap(),
+            kind: AssertionKind::State,
+            predicate: Some(
+                AssertionPredicate::new(
+                    "work".into(),
+                    "perform work".into(),
+                    Some("works".into()),
+                    Some(Span::new(6, 11).unwrap()),
+                    "en".into(),
+                    PredicateResolution::Open,
+                    INSPECT_TEXT,
+                )
+                .unwrap(),
+            ),
+            roles: Vec::new(),
+            circumstances: Vec::new(),
+            polarity: AssertionPolarity::Positive,
+            modality: AssertionModality::Actual,
+            recurrence: Recurrence::Single,
+            attribution: Vec::new(),
+            links: Vec::new(),
+            nested: false,
+            schema_generation: STORED_SCHEMA_GENERATION,
+            fallback: Fallback::Open,
         },
         INSPECT_TEXT,
     )
@@ -1143,8 +1168,8 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
                 memory_id: INSPECT_MEMORY.raw(),
                 kind: 0,
                 salience: 0.5,
-                created_at_unix_nanos: 1_700_000_000_000_000_000,
-                said_at: Some(civil_said_at()),
+                ingested_at: 1_700_000_000_000_000_000,
+                created_at: Some(civil_created_at()),
                 vector_dim: 384,
                 text_len: 20,
                 lsn: 42,
@@ -1236,8 +1261,8 @@ fn sample_memory_list_response() -> MemoryListResponseFrame {
             text: "the sky is blue".into(),
             kind: 0,
             state: 0,
-            created_at_unix_nanos: 1_700_000_000_000_000_000,
-            said_at: Some(civil_said_at()),
+            ingested_at: 1_700_000_000_000_000_000,
+            created_at: Some(civil_created_at()),
             last_accessed_at_unix_nanos: 1_700_000_001_000_000_000,
             salience: 0.5,
             access_count: 3,
@@ -1851,26 +1876,30 @@ define predicate calibrated {
     // Ordinary PASSAGES recall with one statement-sourced memory.
     let recalled_memory = MemoryId::pack(7, 43, 2);
     let recalled_text = "Ana likes coffee since yesterday";
-    let promoted_event = PromotedEventTime::new(
-        DerivationKey::new(recalled_memory, DerivationGeneration::new(3).unwrap())
+    let promoted_event = PromotedAssertionView {
+        assertion_id: DerivationKey::new(recalled_memory, DerivationGeneration::new(3).unwrap())
             .unwrap()
             .assertion_id(2),
-        TimeInterval::new(
-            Bound::Closed(TimePoint::Civil(
-                CivilDateTime::new(2022, 11, 10, 0, 0, 0, 0).unwrap(),
-            )),
-            Bound::Closed(TimePoint::Civil(
-                CivilDateTime::new(2022, 11, 11, 0, 0, 0, 0).unwrap(),
-            )),
-        )
-        .unwrap(),
-        TimePrecision::Day,
-        false,
-        Span::new(23, 32).unwrap(),
-        TimeAnchor::SaidAt,
-        Some(recalled_text),
-    )
-    .unwrap();
+        time: Some(
+            PromotedTimeView::new(
+                AssertionTimeBounds::new(
+                    AssertionTimeBound::Known(TimePoint::Civil(
+                        CivilDateTime::new(2022, 11, 10, 0, 0, 0, 0).unwrap(),
+                    )),
+                    AssertionTimeBound::Known(TimePoint::Civil(
+                        CivilDateTime::new(2022, 11, 11, 0, 0, 0, 0).unwrap(),
+                    )),
+                )
+                .unwrap(),
+                TimePrecision::Day,
+                false,
+                Some(Span::new(23, 32).unwrap()),
+                None,
+                Some(recalled_text),
+            )
+            .unwrap(),
+        ),
+    };
     let recall_resp = RecallResponseFrame {
         event_result: None,
         trace: None,
@@ -1892,7 +1921,7 @@ define predicate calibrated {
             kind: MemoryKindWire::Episodic,
             space_id: SPACE,
             session_id: 1,
-            created_at_unix_nanos: 0,
+            ingested_at: 0,
             last_accessed_at_unix_nanos: 0,
             edges: None,
             contributing_retrievers: vec![RetrieverNameWire::Statement],
@@ -1900,22 +1929,26 @@ define predicate calibrated {
                 brain_protocol::ExchangeMember {
                     memory_id: MemoryId::pack(7, 42, 2).raw(),
                     text: "What does Ana like?".into(),
-                    said_at: Some(SourceTime::Instant {
-                        nanos: 7,
-                        precision: TimePrecision::Nanos,
-                        zone: Some(ZoneOffset::UTC),
-                    }),
-                    event_time: None,
-                    created_at_unix_nanos: 0,
+                    created_at: Some(
+                        (&CreatedAt::new(
+                            TimePoint::Instant(7),
+                            TimePrecision::Nanos,
+                            Some(brain_core::nodes::Zone::Offset(ZoneOffset::UTC)),
+                        )
+                        .unwrap())
+                            .into(),
+                    ),
+                    promoted_assertion: None,
+                    ingested_at: 0,
                     speaker: Some("Bo".into()),
                     matched: false,
                 },
                 brain_protocol::ExchangeMember {
                     memory_id: recalled_memory.raw(),
                     text: recalled_text.into(),
-                    said_at: Some(civil_said_at()),
-                    event_time: Some(promoted_event.clone()),
-                    created_at_unix_nanos: 0,
+                    created_at: Some(civil_created_at()),
+                    promoted_assertion: Some(promoted_event.clone()),
+                    ingested_at: 0,
                     speaker: None,
                     matched: true,
                 },
@@ -1932,8 +1965,8 @@ define predicate calibrated {
             lsn: 0,
             flags: 1,
             consolidated_at_unix_nanos: None,
-            said_at: Some(civil_said_at()),
-            event_time: Some(promoted_event),
+            created_at: Some(civil_created_at()),
+            promoted_assertion: Some(promoted_event),
             edges_out_count: 0,
             edges_in_count: 0,
             graph: None,
@@ -5166,18 +5199,18 @@ fn compose_time_path_roundtrips_with_stable_reason() {
     let row = ComposeReceiptRowView {
         ordinal: 2,
         outcome: ComposeDisposition::Rejected(ComposeReason::MalformedTime),
-        time_path: Some(TimeRejectionPath::for_proposal(0, "relative.offset")),
+        time_path: Some(TimeRejectionPath::for_field("anchor.offset")),
     };
     let mut bytes = Vec::new();
     ciborium::into_writer(&row, &mut bytes).unwrap();
     let wire = wire_map(&bytes);
     assert_wire_text(&wire, &["outcome", "rejected"], "malformed_time");
-    assert_wire_text(&wire, &["time_path"], "times[0].relative.offset");
+    assert_wire_text(&wire, &["time_path"], "time.anchor.offset");
     assert_eq!(
         ciborium::from_reader::<ComposeReceiptRowView, _>(bytes.as_slice()).unwrap(),
         row
     );
-    let invalid = with_wire_field(wire, "time_path", Cbor::Text("times[0].bad_field".into()));
+    let invalid = with_wire_field(wire, "time_path", Cbor::Text("time.bad_field".into()));
     bytes.clear();
     ciborium::into_writer(&invalid, &mut bytes).unwrap();
     assert!(ciborium::from_reader::<ComposeReceiptRowView, _>(bytes.as_slice()).is_err());
@@ -5288,8 +5321,8 @@ fn multihop_diagnostic_matrix() {
                 event_id: Some(FP),
                 kind: InspectOccurrenceKind::Occurrence,
                 predicate_id: Some(17),
-                said_at: Some(civil_said_at()),
-                event_time: None,
+                created_at: Some(civil_created_at()),
+                promoted_assertion: None,
                 mentions: None,
             }],
         )),

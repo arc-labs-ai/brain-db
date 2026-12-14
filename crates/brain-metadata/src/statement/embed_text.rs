@@ -6,7 +6,9 @@
 
 use std::borrow::Cow;
 
-use brain_core::{Statement, StatementObject, StatementValue, SubjectRef};
+use brain_core::{
+    nodes::Assertion, time::Span, Statement, StatementObject, StatementValue, SubjectRef,
+};
 
 use crate::entity::ops::entity_get;
 use crate::schema::predicate::predicate_get;
@@ -18,6 +20,16 @@ pub const EMBED_TEXT_MAX_BYTES: usize = 8 * 1024;
 /// Return the longest UTF-8 prefix within the remaining embedding byte budget.
 pub fn bound_embed_text(text: &str, remaining: usize) -> &str {
     &text[..text.floor_char_boundary(remaining.min(EMBED_TEXT_MAX_BYTES))]
+}
+
+/// A standalone assertion uses its restated text for retrieval and its source span for proof.
+pub fn assertion_text(assertion: &Assertion, remaining: usize) -> Option<(&str, Span)> {
+    (!assertion.nested()).then(|| {
+        (
+            bound_embed_text(assertion.text().trim(), remaining),
+            assertion.span(),
+        )
+    })
 }
 
 /// Render `(subject, predicate, object)` to the canonical embed text

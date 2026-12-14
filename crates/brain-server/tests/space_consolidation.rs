@@ -16,8 +16,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use brain_core::nodes::source_context::SourceContext;
-use brain_core::time::{SourceTime, TimePrecision};
+use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+use brain_core::time::TimePrecision;
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{EncodeRequest, MemoryKindWire, MemoryResult, RecallRequest};
@@ -195,12 +195,13 @@ fn consolidation_backlog(data_dir: &std::path::Path, scratch: &std::path::Path) 
     (hinted, queued)
 }
 
-fn source_time(nanos: u64) -> SourceTime {
-    SourceTime::Instant {
-        nanos: i128::from(nanos),
-        precision: TimePrecision::Nanos,
-        zone: None,
-    }
+fn source_time(nanos: u64) -> CreatedAt {
+    CreatedAt::new(
+        brain_core::time::TimePoint::Instant(i128::from(nanos)),
+        TimePrecision::Nanos,
+        None,
+    )
+    .unwrap()
 }
 
 async fn encode_dated(
@@ -208,14 +209,26 @@ async fn encode_dated(
     text: &str,
     time: u64,
 ) -> brain_protocol::EncodeResponse {
-    let source_context =
-        SourceContext::new(Some(source_time(time)), None, None, None, None, Vec::new())
-            .expect("dated source context");
+    let source_context = SourceContext::new(
+        SourceContextParts {
+            created_at: Some(source_time(time)),
+            creator: None,
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        text,
+    )
+    .expect("dated source context");
     let request = RequestBody::Encode(EncodeRequest {
         text: text.into(),
         session_id: 0,
         txn_id: None,
-        source_context: Some(source_context),
+        source_context: Some((&source_context).into()),
         act_as: TARGET.act_as(SUBJECT),
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -296,7 +309,7 @@ async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_ev
     let summary = hits.iter().find(|hit| hit.text == SUMMARY).unwrap();
     assert_eq!(summary.kind, MemoryKindWire::Consolidated);
     assert!(![a, b, c, e].contains(&summary.memory_id));
-    assert_eq!(summary.said_at, None);
+    assert_eq!(summary.created_at, None);
     let (_, path) = active_records(data_dir.path(), TARGET, Some(scratch.path()));
     let records = open_copy(&path, scratch.path()).expect("open copied generation");
     let txn = records.read_txn().unwrap();
@@ -317,7 +330,7 @@ async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_ev
     let evidence = recall(&mut svc, TARGET, "invoice", None, 20).await;
     for (id, time) in [(a, LATEST), (b, EARLIEST)] {
         let source = evidence.iter().find(|hit| hit.memory_id == id).unwrap();
-        assert_eq!(source.said_at, Some(source_time(time)));
+        assert_eq!(source.created_at, Some((&source_time(time)).into()));
     }
     assert!(evidence
         .iter()
@@ -333,7 +346,7 @@ async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_ev
     assert_eq!(diverse.len(), 2);
     assert!([a, b].contains(&diverse[0].memory_id));
     assert_eq!(diverse[1].memory_id, c);
-    assert_eq!(diverse[1].said_at, None);
+    assert_eq!(diverse[1].created_at, None);
 
     let consolidations = provider.consolidations();
     let [request] = consolidations.as_slice() else {

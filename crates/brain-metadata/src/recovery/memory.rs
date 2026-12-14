@@ -29,7 +29,7 @@
 //! the boot completes.
 
 use crate::StatementWriteTransaction;
-use brain_core::nodes::source_context::SourceContext;
+use brain_core::nodes::SourceContext;
 use brain_protocol::envelope::response::{EncodeStageArtifact, EncodeStageRecord};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{
@@ -86,7 +86,8 @@ use crate::tables::memory::{
 };
 use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
 use crate::tables::memory_payload::{
-    MemoryKeying, MemoryPayload, MemoryPayloadClass, MemoryPayloadError,
+    open_source_context, seal_source_context, MemoryKeying, MemoryPayload, MemoryPayloadClass,
+    MemoryPayloadError,
 };
 use crate::tables::scope::RowScope;
 use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
@@ -459,7 +460,7 @@ impl SpaceTransactionEffects {
                     let data = edge::client_edge_data(
                         payload.weight,
                         payload.origin as u8,
-                        member.created_at_unix_nanos(),
+                        member.timestamp_ns(),
                     );
                     for pair in edge::link_key_pairs(
                         payload.source,
@@ -482,7 +483,7 @@ impl SpaceTransactionEffects {
                 }
                 SpaceTransactionOperationPayload::Forget(payload) => {
                     let transition = ForgetTransition {
-                        timestamp_ns: member.created_at_unix_nanos(),
+                        timestamp_ns: member.timestamp_ns(),
                         mode: payload.mode,
                     };
                     let expected = self
@@ -513,7 +514,7 @@ impl SpaceTransactionEffects {
                     ..
                 } => {
                     let transition = ForgetTransition {
-                        timestamp_ns: member.created_at_unix_nanos(),
+                        timestamp_ns: member.timestamp_ns(),
                         mode: *mode,
                     };
                     for memory_id in memories {
@@ -606,18 +607,42 @@ fn space_encode_memory_row(
 
 fn encode_stage_record(
     body: &EncodePayload,
-    lsn: u64,
+    row: &MemoryMetadata,
     source: Option<&SourceContext>,
 ) -> EncodeStageRecord {
     EncodeStageRecord {
         memory_id: u128::from_be_bytes(body.memory_id.to_be_bytes()),
         kind: memory_kind_to_u8(body.kind),
         salience: body.salience_initial,
-        created_at_unix_nanos: body.created_at_unix_nanos,
-        said_at: source.and_then(SourceContext::said_at).cloned(),
+        ingested_at: row.ingested_at,
+        created_at: source.and_then(SourceContext::created_at).map(Into::into),
         vector_dim: u32::from(body.vector_dims),
         text_len: body.text_len,
-        lsn,
+        lsn: row.encoded_at_lsn,
+    }
+}
+
+fn open_encode_source_context(
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+    sealed: &[u8],
+    text: &str,
+) -> Result<Option<SourceContext>, MetadataSinkError> {
+    if sealed.is_empty() {
+        return Ok(None);
+    }
+    let payload = decode_sealed_payload(sealed).map_err(source_context_error)?;
+    open_source_context(keys, keying, &payload, text)
+        .map(Some)
+        .map_err(source_context_error)
+}
+
+fn encode_text(bytes: &[u8], len: u32) -> Result<&str, MetadataSinkError> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) if text.len() == len as usize => Ok(text),
+        _ => Err(MetadataSinkError::Corruption(
+            "scoped ENCODE text does not match its recorded UTF-8 byte length".into(),
+        )),
     }
 }
 
@@ -665,7 +690,7 @@ fn verify_transaction_encode(
             && row.tier == expected_row.tier
             && row.text_size == expected_row.text_size
             && row.sealed_source_context() == expected_row.sealed_source_context()
-            && row.created_at_unix_nanos == expected_row.created_at_unix_nanos
+            && row.ingested_at == expected_row.ingested_at
             && row.salience_initial == expected_row.salience_initial
             && row.embedding_model_fp == expected_row.embedding_model_fp
             && row.encoded_at_lsn == expected_row.encoded_at_lsn
@@ -687,7 +712,7 @@ fn verify_transaction_encode(
     let timeline_key = space_timeline_key(
         expected_row.namespace_id,
         expected_row.space_id_bytes,
-        expected_row.created_at_unix_nanos,
+        expected_row.ingested_at,
         expected_row.session_id,
         expected_row.memory_id_bytes,
     );
@@ -730,6 +755,24 @@ fn verify_transaction_encode(
                 "pending repair requires the exact committed ENCODE text payload".into(),
             ));
         }
+        let artifact = crate::tables::memory_payload::ArtifactReader::open(read, Some(key), scope)
+            .and_then(|reader| reader.get(body.memory_id))
+            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?
+            .ok_or_else(|| {
+                MetadataSinkError::Corruption(
+                    "pending repair requires the committed ENCODE artifact".into(),
+                )
+            })?;
+        let artifact: EncodeStageArtifact = serde_json::from_slice(artifact.as_slice())
+            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+        let text = encode_text(&expected_text, body.text_len)?;
+        let source =
+            open_encode_source_context(Some(key), &keying, row.sealed_source_context(), text)?;
+        if artifact.record.as_ref() != Some(&encode_stage_record(body, &row, source.as_ref())) {
+            return Err(MetadataSinkError::Corruption(
+                "pending repair requires the WAL-derived ENCODE artifact record".into(),
+            ));
+        }
     }
     let has_memory_index = read
         .open_table(MEMORIES_BY_SCOPE_TABLE)
@@ -752,32 +795,6 @@ fn verify_transaction_encode(
         return Err(MetadataSinkError::Corruption(
             "pending repair requires the committed ENCODE slot index".into(),
         ));
-    }
-    if !erased {
-        let key = keys.ok_or_else(|| {
-            MetadataSinkError::Corruption(
-                "pending repair ENCODE proof is missing its scoped payload key".into(),
-            )
-        })?;
-        let artifact = crate::tables::memory_payload::ArtifactReader::open(read, Some(key), scope)
-            .and_then(|reader| reader.get(body.memory_id))
-            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?
-            .ok_or_else(|| {
-                MetadataSinkError::Corruption(
-                    "pending repair requires the committed ENCODE artifact".into(),
-                )
-            })?;
-        let artifact: EncodeStageArtifact = serde_json::from_slice(artifact.as_slice())
-            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-        let source = row
-            .open_source_context(Some(key))
-            .map_err(source_context_error)?;
-        if artifact.record.as_ref() != Some(&encode_stage_record(body, lsn.raw(), source.as_ref()))
-        {
-            return Err(MetadataSinkError::Corruption(
-                "pending repair requires the WAL-derived ENCODE artifact record".into(),
-            ));
-        }
     }
     let vector = if erased {
         None
@@ -1155,10 +1172,7 @@ impl FingerprintLedger {
                     memory_keys.insert(payload.memory_id, key);
                     expected.insert(
                         key,
-                        Some(FingerprintEntry::new(
-                            payload.memory_id,
-                            row.created_at_unix_nanos,
-                        )),
+                        Some(FingerprintEntry::new(payload.memory_id, row.ingested_at)),
                     );
                 }
                 SpaceTransactionOperationPayload::ForgetSession {
@@ -1287,7 +1301,7 @@ fn verify_transaction_forgets(
         let timeline_key = space_timeline_key(
             row.namespace_id,
             row.space_id_bytes,
-            row.created_at_unix_nanos,
+            row.ingested_at,
             row.session_id,
             row.memory_id_bytes,
         );
@@ -1657,11 +1671,7 @@ pub fn seal_encode_source_context(
         return Ok(Vec::new());
     };
     let keying = keying_before_the_row(scope, memory_id, subject)?;
-    let bytes = zeroize::Zeroizing::new(
-        serde_json::to_vec(source).map_err(|_| MemoryPayloadError::Unreadable)?,
-    );
-    let sealed =
-        crate::tables::memory_payload::seal(keys, &keying, MemoryPayloadClass::Speaker, &bytes)?;
+    let sealed = seal_source_context(keys, &keying, source)?;
     Ok(encode_sealed_payload(scope, &sealed))
 }
 
@@ -1868,7 +1878,7 @@ impl PublishedSpaceRecords {
                     || row.namespace_id != namespace.raw()
                     || row.space_id_bytes != <[u8; 16]>::from(identity.space())
                     || row.encoded_at_lsn != lsn.raw()
-                    || row.created_at_unix_nanos != body.created_at_unix_nanos
+                    || row.ingested_at != body.created_at_unix_nanos
                 {
                     return Err(MetadataSinkError::Corruption(
                         "scoped ENCODE found a conflicting memory row".into(),
@@ -2010,7 +2020,7 @@ impl PublishedSpaceRecords {
                                     || row.namespace_id != namespace.raw()
                                     || row.space_id_bytes != <[u8; 16]>::from(identity.space())
                                     || row.encoded_at_lsn != lsn.raw()
-                                    || row.created_at_unix_nanos != body.created_at_unix_nanos
+                                    || row.ingested_at != body.created_at_unix_nanos
                                 {
                                     return Err(MetadataSinkError::Corruption(
                                         "space transaction found a conflicting memory row".into(),
@@ -2047,10 +2057,10 @@ impl PublishedSpaceRecords {
                         let prior = db.apply_forget_in_txn(
                             &txn,
                             lsn.raw(),
-                            member.created_at_unix_nanos(),
+                            member.timestamp_ns(),
                             payload,
                         )?;
-                        cascade_space_forget(&txn, payload, prior, member.created_at_unix_nanos())?;
+                        cascade_space_forget(&txn, payload, prior, member.timestamp_ns())?;
                     }
                     SpaceTransactionOperationPayload::CreateSession {
                         namespace_id,
@@ -2058,7 +2068,7 @@ impl PublishedSpaceRecords {
                         session_id,
                         title,
                     } => {
-                        let at = member.created_at_unix_nanos();
+                        let at = member.timestamp_ns();
                         let row = crate::registry::create_generation_session(
                             &txn,
                             RowScope::new(*namespace_id, *space_id),
@@ -2111,7 +2121,7 @@ impl PublishedSpaceRecords {
                         let restored = MetadataDb::apply_restore_in_txn(
                             &txn,
                             lsn.raw(),
-                            member.created_at_unix_nanos(),
+                            member.timestamp_ns(),
                             payload,
                             true,
                         )?;
@@ -2122,14 +2132,14 @@ impl PublishedSpaceRecords {
                                 &txn,
                                 scope,
                                 payload.memory_id,
-                                member.created_at_unix_nanos(),
+                                member.timestamp_ns(),
                             )
                             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
                             SourceEvidence::restore(
                                 &txn,
                                 scope,
                                 payload.memory_id,
-                                member.created_at_unix_nanos(),
+                                member.timestamp_ns(),
                             )
                             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
                             crate::space_occurrence::restore_event_source(
@@ -2148,18 +2158,18 @@ impl PublishedSpaceRecords {
                                 <[u8; 16]>::from(payload.space_id),
                             ),
                             payload.selector,
-                            member.created_at_unix_nanos(),
+                            member.timestamp_ns(),
                         )
                         .map_err(transient)?;
                     }
                     SpaceTransactionOperationPayload::SchemaPage(page) => {
-                        apply_schema_page(&txn, page, member.created_at_unix_nanos())
+                        apply_schema_page(&txn, page, member.timestamp_ns())
                             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
                     }
                     SpaceTransactionOperationPayload::Link(payload) => {
                         MetadataDb::apply_space_transaction_link(
                             &txn,
-                            member.created_at_unix_nanos(),
+                            member.timestamp_ns(),
                             payload,
                         )?;
                     }
@@ -2208,7 +2218,7 @@ impl SessionForget<'_> {
         lsn: u64,
         member: &SpaceTransactionOperation,
     ) -> Result<Vec<MemoryId>, MetadataSinkError> {
-        let timestamp_ns = member.created_at_unix_nanos();
+        let timestamp_ns = member.timestamp_ns();
         let mut forgotten = Vec::with_capacity(self.memories.len());
         for &memory_id in self.memories {
             if !self.selects(txn, memory_id)? {
@@ -2506,7 +2516,7 @@ impl MemoryReplay for MetadataDb {
                         let old_key = space_timeline_key(
                             mem.namespace_id,
                             mem.space_id_bytes,
-                            mem.created_at_unix_nanos,
+                            mem.ingested_at,
                             mem.session_id,
                             mem.memory_id_bytes,
                         );
@@ -2515,7 +2525,7 @@ impl MemoryReplay for MetadataDb {
                         let new_key = space_timeline_key(
                             mem.namespace_id,
                             mem.space_id_bytes,
-                            mem.created_at_unix_nanos,
+                            mem.ingested_at,
                             mem.session_id,
                             mem.memory_id_bytes,
                         );
@@ -2693,7 +2703,7 @@ impl MetadataDb {
             ) {
                 Ok(mac) => {
                     let (digest, change) =
-                        FingerprintChange::encode(p, timestamp_ns, &preimage, &mac);
+                        FingerprintChange::encode(p, mem.ingested_at, &preimage, &mac);
                     mem.content_hash = Some(digest);
                     Some(change)
                 }
@@ -2717,38 +2727,41 @@ impl MetadataDb {
         let scope = RowScope::from_bytes(p.namespace_id.raw(), p.space_id.into());
         let payload_keying = MemoryKeying::of_row(scope, &mem)
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-        let source = match mem.open_source_context(payload_keys) {
-            Ok(source) => source,
-            Err(MemoryPayloadError::NoSubjectKey | MemoryPayloadError::NoSpaceKey)
-                if !target.requires_live_keys() =>
-            {
-                None
-            }
-            Err(error) => return Err(source_context_error(error)),
-        };
         let sealed_text = decode_payload_in_scope(&p.sealed_text, scope)?;
-        let opened_text = if target.requires_live_keys() {
-            Some(
-                crate::tables::memory_payload::open(
-                    payload_keys,
-                    &payload_keying,
-                    MemoryPayloadClass::Text,
-                    &sealed_text,
-                )
-                .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?,
-            )
+        let opened_text = if target.requires_live_keys() || !mem.sealed_source_context().is_empty()
+        {
+            match crate::tables::memory_payload::open(
+                payload_keys,
+                &payload_keying,
+                MemoryPayloadClass::Text,
+                &sealed_text,
+            ) {
+                Ok(text) => Some(text),
+                Err(MemoryPayloadError::NoSubjectKey | MemoryPayloadError::NoSpaceKey)
+                    if !target.requires_live_keys() =>
+                {
+                    None
+                }
+                Err(error) => return Err(MetadataSinkError::Corruption(error.to_string())),
+            }
         } else {
             None
         };
         let text = opened_text
             .as_ref()
-            .map(|bytes| match std::str::from_utf8(bytes) {
-                Ok(text) if text.len() == p.text_len as usize => Ok(text),
-                _ => Err(MetadataSinkError::Corruption(
-                    "scoped ENCODE text does not match its recorded UTF-8 byte length".into(),
-                )),
-            })
+            .map(|bytes| encode_text(bytes, p.text_len))
             .transpose()?;
+        let source = text
+            .map(|text| {
+                open_encode_source_context(
+                    payload_keys,
+                    &payload_keying,
+                    mem.sealed_source_context(),
+                    text,
+                )
+            })
+            .transpose()?
+            .flatten();
         if wtxn
             .open_table(MEMORIES_TABLE)
             .map_err(transient)?
@@ -2769,7 +2782,7 @@ impl MetadataDb {
 
         copy_encode_text(wtxn, memory_id, row_subject.is_some(), sealed_text)?;
         if let (Some(lexical), Some(text)) = (target.lexical(), text) {
-            let speaker = source.as_ref().and_then(SourceContext::speaker);
+            let creator = source.as_ref().and_then(SourceContext::creator);
             lexical_postings::remove_memory(wtxn, memory_id).map_err(lexical_replay_error)?;
             lexical
                 .file(
@@ -2778,7 +2791,7 @@ impl MetadataDb {
                     scope.space(),
                     memory_id,
                     text,
-                    speaker.map(|speaker| speaker.name()),
+                    creator.map(|creator| creator.name()),
                 )
                 .map_err(lexical_replay_error)?;
         }
@@ -2843,7 +2856,7 @@ impl MetadataDb {
             let key = space_timeline_key(
                 mem.namespace_id,
                 mem.space_id_bytes,
-                mem.created_at_unix_nanos,
+                mem.ingested_at,
                 mem.session_id,
                 mem.memory_id_bytes,
             );
@@ -2871,7 +2884,7 @@ impl MetadataDb {
         // The recovered artifact records the same write position as the source row.
         {
             let artifact = EncodeStageArtifact {
-                record: Some(encode_stage_record(p, lsn, source.as_ref())),
+                record: Some(encode_stage_record(p, &mem, source.as_ref())),
                 ..Default::default()
             };
             let json = serde_json::to_string(&artifact).map_err(|e| {
@@ -3141,7 +3154,7 @@ impl MetadataDb {
         struct RowCoords {
             namespace_id: u32,
             space_id_bytes: [u8; 16],
-            created_at_unix_nanos: u64,
+            ingested_at: u64,
             session_id: u64,
             memory_id_bytes: [u8; 16],
             fingerprint: Option<FingerprintChange>,
@@ -3177,7 +3190,7 @@ impl MetadataDb {
                 let captured = RowCoords {
                     namespace_id: mem.namespace_id,
                     space_id_bytes: mem.space_id_bytes,
-                    created_at_unix_nanos: mem.created_at_unix_nanos,
+                    ingested_at: mem.ingested_at,
                     session_id: mem.session_id,
                     memory_id_bytes: mem.memory_id_bytes,
                     fingerprint: FingerprintChange::forget(&mem),
@@ -3244,7 +3257,7 @@ impl MetadataDb {
                 let tkey = space_timeline_key(
                     c.namespace_id,
                     c.space_id_bytes,
-                    c.created_at_unix_nanos,
+                    c.ingested_at,
                     c.session_id,
                     c.memory_id_bytes,
                 );
@@ -3411,7 +3424,7 @@ impl MetadataDb {
             struct RowCoords {
                 namespace_id: u32,
                 space_id_bytes: [u8; 16],
-                created_at_unix_nanos: u64,
+                ingested_at: u64,
                 session_id: u64,
                 memory_id_bytes: [u8; 16],
                 subject: Option<crate::tables::entity_mention::SubjectId>,
@@ -3450,7 +3463,7 @@ impl MetadataDb {
                         let captured = RowCoords {
                             namespace_id: mem.namespace_id,
                             space_id_bytes: mem.space_id_bytes,
-                            created_at_unix_nanos: mem.created_at_unix_nanos,
+                            ingested_at: mem.ingested_at,
                             session_id: mem.session_id,
                             memory_id_bytes: mem.memory_id_bytes,
                             subject: mem.subject(),
@@ -3482,7 +3495,7 @@ impl MetadataDb {
                                 mem.namespace_id,
                                 mem.space_id_bytes,
                                 mem.session_id,
-                                mem.created_at_unix_nanos,
+                                mem.ingested_at,
                             )
                             .map_err(transient)?;
                         }
@@ -3520,7 +3533,7 @@ impl MetadataDb {
                     let tkey = space_timeline_key(
                         c.namespace_id,
                         c.space_id_bytes,
-                        c.created_at_unix_nanos,
+                        c.ingested_at,
                         c.session_id,
                         c.memory_id_bytes,
                     );
@@ -3536,7 +3549,7 @@ impl MetadataDb {
                         c.subject,
                         &digest,
                     );
-                    let entry = FingerprintEntry::new(p.memory_id, c.created_at_unix_nanos);
+                    let entry = FingerprintEntry::new(p.memory_id, c.ingested_at);
                     let mut t = wtxn.open_table(FINGERPRINTS_TABLE).map_err(transient)?;
                     t.insert(&fp_key, &entry).map_err(transient)?;
                 }
@@ -3931,10 +3944,7 @@ mod tests {
             let row = session_row(&db, memory_id);
             assert!(!row.is_active());
             assert!(!row.is_hard_forgotten());
-            assert_eq!(
-                row.tombstoned_at_unix_nanos,
-                Some(member.created_at_unix_nanos())
-            );
+            assert_eq!(row.tombstoned_at_unix_nanos, Some(member.timestamp_ns()));
             assert_eq!(row.forgot_at_unix_nanos, None);
         }
         assert!(session_index(&db, 5).is_empty());
@@ -4027,10 +4037,7 @@ mod tests {
         let row = session_row(&db, memory_id);
         assert!(!row.is_active());
         assert!(row.is_hard_forgotten());
-        assert_eq!(
-            row.forgot_at_unix_nanos,
-            Some(member.created_at_unix_nanos())
-        );
+        assert_eq!(row.forgot_at_unix_nanos, Some(member.timestamp_ns()));
 
         assert!(!restore_session_memory(&db, memory_id, 41));
         assert!(!session_row(&db, memory_id).is_active());

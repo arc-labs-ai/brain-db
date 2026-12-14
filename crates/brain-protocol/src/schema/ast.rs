@@ -7,6 +7,7 @@
 //! Flat per document — namespaces don't nest. `Schema::namespace`
 //! qualifies every predicate / entity / relation declared inside.
 
+use brain_core::nodes::StructuralSlot;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -168,6 +169,71 @@ pub struct PredicateRoleDef {
     pub name: String,
     pub multiplicity: RoleMultiplicity,
     pub shape: RoleValueShape,
+    /// An unbound role specializes no structural slot.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_structural_slot"
+    )]
+    pub slot: Option<StructuralSlot>,
+    /// The declared role quantified by a binding to the quantity slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity_of: Option<String>,
+}
+
+const STRUCTURAL_SLOT_NAMES: &[(StructuralSlot, &str)] = &[
+    (StructuralSlot::Subject, "subject"),
+    (StructuralSlot::Object, "object"),
+    (StructuralSlot::Recipient, "recipient"),
+    (StructuralSlot::Participant, "participant"),
+    (StructuralSlot::Content, "content"),
+    (StructuralSlot::Origin, "origin"),
+    (StructuralSlot::Destination, "destination"),
+    (StructuralSlot::Qualifiers, "qualifiers"),
+    (StructuralSlot::About, "about"),
+    (StructuralSlot::Location, "location"),
+    (StructuralSlot::Time, "time"),
+    (StructuralSlot::Reason, "reason"),
+    (StructuralSlot::Manner, "manner"),
+    (StructuralSlot::Condition, "condition"),
+    (StructuralSlot::Quantity, "quantity"),
+];
+
+pub fn structural_slot_name(slot: StructuralSlot) -> &'static str {
+    STRUCTURAL_SLOT_NAMES
+        .iter()
+        .find_map(|&(value, name)| (value == slot).then_some(name))
+        .expect("every structural slot has a DSL name")
+}
+
+pub fn structural_slot_from_name(name: &str) -> Option<StructuralSlot> {
+    STRUCTURAL_SLOT_NAMES
+        .iter()
+        .find_map(|&(slot, token)| (token == name).then_some(slot))
+}
+
+mod optional_structural_slot {
+    use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{structural_slot_from_name, structural_slot_name, StructuralSlot};
+
+    pub fn serialize<S: Serializer>(
+        slot: &Option<StructuralSlot>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        slot.map(structural_slot_name).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<StructuralSlot>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|name| {
+                structural_slot_from_name(&name)
+                    .ok_or_else(|| D::Error::custom(format!("unknown structural slot {name:?}")))
+            })
+            .transpose()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +246,7 @@ pub enum RoleMultiplicity {
 pub enum RoleValueShape {
     Entity(String),
     Scalar(AttrType),
+    Quantity,
     Union(Vec<RoleValueShape>),
 }
 

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use brain_core::nodes::assertion::{FactType, Modality, Polarity};
-use brain_core::nodes::source_context::SourceContext;
+use brain_core::nodes::SourceContext;
 use brain_core::time::Span;
 use brain_core::MemoryId;
 use brain_extractors::classifier::model::ClassifiedSpan;
@@ -309,7 +309,7 @@ pub async fn encode_ack(
             text: text.into(),
             session_id: 0,
             txn_id: None,
-            source_context: context,
+            source_context: context.as_ref().map(Into::into),
             act_as: SPACE.act_as(SUBJECT),
             wait: WaitMode::Ack,
             allow_duplicates: true,
@@ -522,7 +522,7 @@ pub fn check_stalled_retry(path: &Path, prior_records: &Path, memory: MemoryId, 
         let attempt = DerivationAttemptContext::new(
             key,
             source.encoded_at_lsn,
-            source.open_source_context(Some(keys)).unwrap(),
+            source.open_source_context(Some(keys), text).unwrap(),
             Arc::clone(vocabulary.schema()),
         )
         .unwrap();
@@ -535,17 +535,10 @@ pub fn check_stalled_retry(path: &Path, prior_records: &Path, memory: MemoryId, 
             },
         )
         .unwrap();
-        let input = AdmissionInput::new(
-            identity,
-            scope.namespace(),
-            &attempt,
-            text,
-            &findings,
-            &composed,
-        )
-        .unwrap();
+        let input =
+            AdmissionInput::new(identity, scope, &attempt, text, &findings, &composed).unwrap();
         let txn = db.statement_write_txn().unwrap();
-        extraction_queue_enqueue(&txn, memory, source.created_at_unix_nanos).unwrap();
+        extraction_queue_enqueue(&txn, memory, source.ingested_at).unwrap();
         let prepared =
             SpaceDerivation::prepare_assertions(&txn, keys, &vocabulary, input, &|_| None).unwrap();
         let replacement = SpaceDerivation::new(
@@ -554,7 +547,7 @@ pub fn check_stalled_retry(path: &Path, prior_records: &Path, memory: MemoryId, 
             DerivationOrigin::Extraction { memory_id: memory },
             source.subject(),
             source.session(),
-            source.created_at_unix_nanos,
+            source.ingested_at,
             DerivationSettlement::Assertions(prepared),
         )
         .unwrap();
@@ -572,9 +565,9 @@ pub fn replay_replacement(
     text: &str,
 ) {
     use brain_core::nodes::assertion_derivation::{
-        AssertionCandidate, CandidateOutcome, CandidatePredicate, CitationRef, ComposeLimits,
-        ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationGeneration,
-        DerivationKey, DetectedSpans,
+        AssertionCandidate, AssertionCandidateParts, CandidateOutcome, CandidatePredicate,
+        CitationRef, ComposeLimits, ComposedAssertions, ComposedCandidate,
+        DerivationAttemptContext, DerivationGeneration, DerivationKey, DetectedSpans,
     };
     use brain_core::SubjectId;
     use brain_metadata::relation::ops::relations_with_evidence;
@@ -584,9 +577,10 @@ pub fn replay_replacement(
     use brain_metadata::tables::memory::MEMORIES_TABLE;
     use brain_metadata::{
         apply_space_derivation_in_txn, commit_space_derivation, extraction_queue_enqueue,
-        read_space_search_documents, AdmissionInput, DerivationOrigin, DerivationSettlement,
-        GenerationKeyState, GenerationRootKeys, MetadataDb, OwnerRefusal, RowScope,
-        SpaceAssertionTable, SpaceDerivation, SpaceDerivationError, SpaceDerivationOutcome,
+        read_space_search_documents, AdmissionInput, DerivationOrigin, DerivationSeal,
+        DerivationSettlement, GenerationKeyState, GenerationRootKeys, MetadataDb, OwnerRefusal,
+        RowScope, SpaceAssertionTable, SpaceDerivation, SpaceDerivationError,
+        SpaceDerivationOutcome,
     };
     use brain_storage::wal::payload::{SpaceDerivationOrigin, SpaceDerivationPayload};
     use brain_storage::wal::{WalReader, WalRecordKind};
@@ -624,7 +618,10 @@ pub fn replay_replacement(
                 DerivationOrigin::Extraction { memory_id: memory },
                 entry.subject().map(SubjectId::from_bytes),
                 payload.derived_at_unix_nanos(),
-                entry.body().as_bytes(),
+                DerivationSeal {
+                    bytes: entry.body().as_bytes(),
+                    source_text: Some(text),
+                },
                 &keys,
             )
             .unwrap();
@@ -673,7 +670,7 @@ pub fn replay_replacement(
     assert_eq!(before.4.len(), 1);
 
     let queue = db.write_txn().unwrap();
-    extraction_queue_enqueue(&queue, memory, source.created_at_unix_nanos).unwrap();
+    extraction_queue_enqueue(&queue, memory, source.ingested_at).unwrap();
     queue.commit().unwrap();
     let speculative = db.statement_write_txn().unwrap();
     apply_space_derivation_in_txn(&speculative, replacement, &keys, *replacement_lsn).unwrap();
@@ -691,27 +688,47 @@ pub fn replay_replacement(
     let attempt = DerivationAttemptContext::new(
         DerivationKey::new(memory, DerivationGeneration::new(2).unwrap()).unwrap(),
         source.encoded_at_lsn,
-        source.open_source_context(Some(&keys)).unwrap(),
+        source.open_source_context(Some(&keys), text).unwrap(),
         Arc::clone(vocabulary.schema()),
     )
     .unwrap();
     let findings = DetectedSpans::new(vec![], vocabulary.detection_labels(), text, 8).unwrap();
     let span = quote(text, "bring");
-    let distinct = AssertionCandidate::new(
-        vec![CitationRef::Text(span)],
-        None,
-        CandidatePredicate::Unresolved { surface: span },
-        FactType::State,
-        vec![],
-        vec![],
-        Polarity::Affirmed,
-        Modality::Actual,
-        vec![],
-    )
+    use brain_core::nodes::{
+        AssertionKind, AssertionPredicate, Modality, Polarity, PredicateResolution, Recurrence,
+    };
+    let distinct = AssertionCandidate::new(AssertionCandidateParts {
+        id: 1,
+        text: "bring".into(),
+        span: CitationRef::Text(span),
+        kind: AssertionKind::State,
+        predicate: Some(CandidatePredicate {
+            sense: AssertionPredicate::new(
+                "bring".into(),
+                "carry toward a destination".into(),
+                Some("bring".into()),
+                Some(span),
+                "en".into(),
+                PredicateResolution::Open,
+                text,
+            )
+            .unwrap(),
+            citation: Some(CitationRef::Text(span)),
+        }),
+        roles: Vec::new(),
+        circumstances: Vec::new(),
+        polarity: Polarity::Positive,
+        modality: Modality::Actual,
+        recurrence: Recurrence::Single,
+        attribution: Vec::new(),
+        links: Vec::new(),
+        nested: false,
+        schema_generation: vocabulary.schema().schema_generation_id(),
+    })
     .unwrap();
     let composed = ComposedAssertions::new(
         vec![ComposedCandidate {
-            ordinal: 0,
+            ordinal: 1,
             outcome: CandidateOutcome::Decoded(distinct),
         }],
         ComposeLimits {
@@ -720,15 +737,7 @@ pub fn replay_replacement(
         },
     )
     .unwrap();
-    let input = AdmissionInput::new(
-        identity,
-        replacement.namespace(),
-        &attempt,
-        text,
-        &findings,
-        &composed,
-    )
-    .unwrap();
+    let input = AdmissionInput::new(identity, scope, &attempt, text, &findings, &composed).unwrap();
     let different_set = SpaceDerivation::prepare_assertions(
         &db.statement_write_txn().unwrap(),
         &keys,
@@ -744,7 +753,7 @@ pub fn replay_replacement(
         replacement.origin(),
         source.subject(),
         source.session(),
-        source.created_at_unix_nanos,
+        source.ingested_at,
         DerivationSettlement::Assertions(different_set),
     )
     .unwrap();

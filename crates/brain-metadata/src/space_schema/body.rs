@@ -14,6 +14,8 @@ use super::{
     SpaceSchemaInvalid, SpaceSchemaMode, SpaceSchemaModeKind, SpaceSchemaOrigin, SpaceSchemaRequest,
 };
 
+const REQUEST_HEADER_BYTES: usize = 32 + 4 + 1;
+
 /// A `SpaceSchema` record that cannot become a request, or a request that
 /// cannot become a record.
 #[derive(Debug, thiserror::Error)]
@@ -29,13 +31,13 @@ pub enum SpaceSchemaBodyError {
 impl SpaceSchemaRequest {
     /// The WAL record that applies this request to its space.
     pub fn to_record(&self) -> Result<SpaceSchemaPayload, SpaceSchemaBodyError> {
-        let mut body = Vec::new();
+        let mut body = Vec::with_capacity(REQUEST_HEADER_BYTES);
         body.extend_from_slice(&self.origin.request_digest);
         body.extend_from_slice(&self.expected_version.to_le_bytes());
         body.push(self.mode.kind().as_u8());
         match &self.mode {
             SpaceSchemaMode::Merge(decls) | SpaceSchemaMode::Replace(decls) => {
-                put_decls(&mut body, decls)?;
+                decls.append_overlay(&mut body)?;
             }
             SpaceSchemaMode::Drop { qualified_names } => {
                 let count = u32::try_from(qualified_names.len()).expect("drop name bound fits u32");
@@ -58,7 +60,11 @@ impl SpaceSchemaRequest {
     /// makes runs again, so a record decodes to a request only when the
     /// request could have been built.
     pub fn from_record(record: &SpaceSchemaPayload) -> Result<Self, SpaceSchemaBodyError> {
-        let mut reader = Reader::new(record.body());
+        let (header, body) = record
+            .body()
+            .split_at_checked(REQUEST_HEADER_BYTES)
+            .ok_or(SpaceSchemaBodyError::Malformed)?;
+        let mut reader = Reader::new(header);
         let request_digest: [u8; 32] = reader
             .take(32)
             .and_then(|digest| digest.try_into().ok())
@@ -69,13 +75,14 @@ impl SpaceSchemaRequest {
             .and_then(SpaceSchemaModeKind::from_u8)
             .ok_or(SpaceSchemaBodyError::Malformed)?;
         let mode = match kind {
-            SpaceSchemaModeKind::Merge => SpaceSchemaMode::Merge(
-                read_decls(&mut reader).ok_or(SpaceSchemaBodyError::Malformed)?,
-            ),
-            SpaceSchemaModeKind::Replace => SpaceSchemaMode::Replace(
-                read_decls(&mut reader).ok_or(SpaceSchemaBodyError::Malformed)?,
-            ),
+            SpaceSchemaModeKind::Merge => {
+                SpaceSchemaMode::Merge(SpaceSchemaDecls::decode_overlay(body)?)
+            }
+            SpaceSchemaModeKind::Replace => {
+                SpaceSchemaMode::Replace(SpaceSchemaDecls::decode_overlay(body)?)
+            }
             SpaceSchemaModeKind::Drop => {
+                let mut reader = Reader::new(body);
                 let count = reader.u32().ok_or(SpaceSchemaBodyError::Malformed)? as usize;
                 if count == 0 || count > MAX_SPACE_DROP_NAMES {
                     return Err(SpaceSchemaInvalid::DropNames.into());
@@ -85,12 +92,12 @@ impl SpaceSchemaRequest {
                     let name = reader.name().ok_or(SpaceSchemaBodyError::Malformed)?;
                     qualified_names.push(QualifiedName::new(name)?);
                 }
+                if !reader.is_empty() {
+                    return Err(SpaceSchemaBodyError::Malformed);
+                }
                 SpaceSchemaMode::Drop { qualified_names }
             }
         };
-        if !reader.is_empty() {
-            return Err(SpaceSchemaBodyError::Malformed);
-        }
         let origin = SpaceSchemaOrigin {
             identity: record.identity(),
             namespace: record.local_namespace(),
@@ -103,10 +110,16 @@ impl SpaceSchemaRequest {
 }
 
 impl SpaceSchemaDecls {
-    /// Encodes the typed overlay carried by a sealed schema activation.
+    /// Sealed overlays carry full predicate declarations, including structural
+    /// role clauses and their quantity `of` references.
+    fn append_overlay(&self, bytes: &mut Vec<u8>) -> Result<(), SpaceSchemaBodyError> {
+        put_decls(bytes, self)?;
+        Ok(())
+    }
+
     pub fn encode_overlay(&self) -> Result<Vec<u8>, SpaceSchemaBodyError> {
         let mut bytes = Vec::new();
-        put_decls(&mut bytes, self)?;
+        self.append_overlay(&mut bytes)?;
         Ok(bytes)
     }
 

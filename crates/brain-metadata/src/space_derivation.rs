@@ -5,16 +5,18 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use brain_core::nodes::assertion::{FactType, Polarity as AssertionPolarity, SourceRole};
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AssertionId, AssertionSetRows,
-    CandidateOutcome, DerivationAttemptContext, DerivationGeneration, DerivationKey,
-    DerivationReceipt, SchemaGenerationId, StageState,
+    AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition, AdmitReceiptRow,
+    AssertionId, AssertionSetRows, CandidateOutcome, CandidateSourceRole, DerivationAttemptContext,
+    DerivationError, DerivationGeneration, DerivationKey, DerivationReceipt, SchemaGenerationId,
+    StageState,
 };
+use brain_core::nodes::relation::RelationQualification;
 use brain_core::nodes::{
     statement::{CanonicalFact, EvidenceSpan},
-    EventContribution, EventId, EventIdentity, EventParticipant, EventRecord, EventRole,
-    EventSourceKey, EventTime, EventTimes, UnresolvedEventTimeReason,
+    AssertionKind, AssertionTimeBound, AssertionTimeBounds, AttributionAgent, EventContribution,
+    EventId, EventIdentity, EventParticipant, EventRecord, EventRole, EventSourceKey, EventTime,
+    EventTimes, Polarity as AssertionPolarity, UnresolvedEventTimeReason, Value,
 };
 use brain_core::truth::{Polarity, WriterChannel};
 #[cfg(test)]
@@ -32,9 +34,7 @@ use brain_storage::wal::payload::{
 use brain_storage::{wal::Lsn, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
-use crate::assertion_ports::{
-    prepare_candidate_times, prepare_set, AdmissionInput, OwnerRefusal, PreparedAssertionSet,
-};
+use crate::assertion_ports::{prepare_set, AdmissionInput, OwnerRefusal, PreparedAssertionSet};
 use crate::entity::duplicates::{FuzzyVerdict, MAX_PROPOSALS_PER_ENTITY, SCORE_SCALE};
 use crate::entity::ops::{
     entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record, entity_put,
@@ -50,9 +50,9 @@ use crate::relation::types::{
 use crate::row_aad::push_hex;
 use crate::schema::declared::{ActiveVocabulary, PredicateMatch};
 use crate::schema::predicate::PredicateOpError;
-use crate::space_assertion::{AssertionTableError, SpaceAssertionTable};
+use crate::space_assertion::{self, AssertionProjection, AssertionTableError, SpaceAssertionTable};
 use crate::space_edit::{EntitySpelling, ENTITY_SPELLINGS_MAX, ENTITY_SPELLING_MAX_BYTES};
-use crate::space_encode_receipt::{build_derivation_receipt, DerivationSummary};
+use crate::space_encode_receipt::DerivationSummary;
 use crate::space_entity_vectors::entity_embed_enqueue;
 use crate::space_forget_cascade::{AssertionMentionWrites, AssertionProjectionSource};
 use crate::space_schema::{
@@ -80,13 +80,14 @@ use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::relation::{RelationAttribution, RELATION_METADATA_TABLE};
 use crate::tables::scope::{DeclScope, RowScope, TypeScope};
 use crate::tables::statement::OpenStatementRows;
-use admission_bind::{AdmissionBindings, AdmissionResolver, EntityEvidence};
+use admission_bind::{AdmissionBindings, AdmissionResolver, EntityEvidence, ResolvedEntity};
+use admission_graph::ValidatedCandidateGraph;
 use assertion_projection::{
-    check_projection_time, decode_assertion_effects, project_assertions, EntityCreation,
-    MentionEffect,
+    decode_assertion_effects, project_assertions, EntityCreation, MentionEffect,
 };
 
 mod admission_bind;
+mod admission_graph;
 mod assertion_projection;
 mod batch;
 mod documents;
@@ -1370,6 +1371,7 @@ impl SpaceDerivation {
     }
 
     pub fn open_wal_entry(
+        txn: &ReadTransaction,
         identity: SpaceIdentity,
         namespace: NamespaceId,
         derived_at_unix_nanos: u64,
@@ -1388,14 +1390,33 @@ impl SpaceDerivation {
                 request_digest: request_hash,
             },
         };
-        let opened = Self::open(
+        let subject = entry.subject().map(SubjectId::from_bytes);
+        let plain = open_derivation_seal(identity, origin, subject, entry.body().as_bytes(), keys)?;
+        let text = if let (
+            SpaceDerivationBody::AssertionSet(_),
+            DerivationOrigin::Extraction { memory_id },
+        ) = (entry.body(), origin)
+        {
+            crate::tables::memory_payload::TextReader::open(
+                txn,
+                Some(keys),
+                RowScope::new(namespace, identity.space()),
+            )
+            .and_then(|reader| reader.get(memory_id))
+            .map_err(citation_text_error)?
+        } else {
+            None
+        };
+        let text = text.as_deref().map(|bytes| source_str(bytes)).transpose()?;
+        let (session, body) = decode_body(&plain, text)?;
+        let opened = Self::from_body(
             identity,
             namespace,
             origin,
-            entry.subject().map(SubjectId::from_bytes),
+            subject,
+            session,
             derived_at_unix_nanos,
-            entry.body().as_bytes(),
-            keys,
+            body,
         )?;
         if !matches!(
             (&opened.body, entry.body()),
@@ -1416,30 +1437,17 @@ impl SpaceDerivation {
     }
 
     /// Opens a sealed body and re-validates the record it carries.
-    #[allow(clippy::too_many_arguments)]
     pub fn open(
         identity: SpaceIdentity,
         namespace: NamespaceId,
         origin: DerivationOrigin,
         subject: Option<SubjectId>,
         derived_at_unix_nanos: u64,
-        sealed_body: &[u8],
+        sealed: DerivationSeal<'_>,
         keys: &dyn SubjectDataKeys,
     ) -> Result<Self, SpaceDerivationError> {
-        let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(sealed_body.len());
-        buf.extend_from_slice(sealed_body);
-        let seal = rkyv::from_bytes::<MentionSeal, rkyv::rancor::Error>(&buf)
-            .map_err(|_| SpaceDerivationCorruption::BodyEncoding)?;
-        let aad = body_aad(identity, origin);
-        let plain = match (subject, &seal) {
-            (Some(subject), MentionSeal::Subject(sealed)) => {
-                keys.open_subject_payload(subject, &aad, sealed)
-            }
-            (None, MentionSeal::Space(sealed)) => keys.open_space_payload(&aad, sealed),
-            _ => Err(MentionKeyError::VariantMismatch),
-        }
-        .map_err(SpaceDerivationError::Seal)?;
-        let (session, body) = decode_body(&plain)?;
+        let plain = open_derivation_seal(identity, origin, subject, sealed.bytes, keys)?;
+        let (session, body) = decode_body(&plain, sealed.source_text)?;
         Ok(Self::from_body(
             identity,
             namespace,
@@ -1476,15 +1484,44 @@ impl SpaceDerivation {
         }
     }
 
-    /// Verifies a WAL assertion entry against the receipt for its original LSN.
-    pub fn verify_assertion_receipt(
-        &self,
+    /// Verify an assertion WAL entry whose original source has a committed withdrawal.
+    pub fn verify_withdrawn_wal_entry(
         txn: &ReadTransaction,
-        lsn: Lsn,
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        derived_at_unix_nanos: u64,
+        entry: &SpaceDerivationEntry,
         keys: &dyn EntityKeys,
+        lsn: Lsn,
     ) -> Result<bool, SpaceDerivationError> {
-        let key = self.origin.key();
-        let current = read_space_derivation_receipt(txn, self.identity, self.origin)?;
+        let (
+            SpaceDerivationOrigin::Extraction { memory_id },
+            SpaceDerivationBody::AssertionSet(sealed),
+        ) = (entry.origin(), entry.body())
+        else {
+            return Err(SpaceDerivationCorruption::BodyEncoding.into());
+        };
+        let origin = DerivationOrigin::Extraction { memory_id };
+        let subject = entry.subject().map(SubjectId::from_bytes);
+        let plain = open_derivation_seal(identity, origin, subject, sealed, keys)?;
+        let mut reader = Reader::new(&plain);
+        let session = reader
+            .u64()
+            .map(SessionId)
+            .ok_or(SpaceDerivationCorruption::BodyEncoding)?;
+        if reader.u8() != Some(SETTLE_ASSERTIONS) {
+            return Err(SpaceDerivationCorruption::BodyEncoding.into());
+        }
+        let sources = txn.open_table(MEMORIES_TABLE)?;
+        if sources.get(memory_id.to_be_bytes())?.is_some_and(|row| {
+            let row = row.value();
+            row.subject() != subject || row.session() != session
+        }) {
+            return Err(OwnerRefusal::WrongScope.into());
+        }
+
+        let key = origin.key();
+        let current = read_space_derivation_receipt(txn, identity, origin)?;
         let receipt = if let Some(current) = current.filter(|current| current.lsn == lsn) {
             current
         } else {
@@ -1496,12 +1533,18 @@ impl SpaceDerivation {
             let Some(stored) = history.get((key, lsn.raw()))? else {
                 return Ok(false);
             };
-            decode_receipt(stored.value(), self.identity, key)?
+            decode_receipt(stored.value(), identity, key)?
         };
-        if receipt.lsn != lsn
-            || receipt.namespace != self.namespace
-            || receipt.body_digest != body_digest(self, keys)?
-        {
+        let digest = sealed_body_digest(
+            identity,
+            namespace,
+            origin,
+            subject,
+            derived_at_unix_nanos,
+            &plain,
+            keys,
+        )?;
+        if receipt.lsn != lsn || receipt.namespace != namespace || receipt.body_digest != digest {
             return Err(SpaceDerivationCorruption::ConflictingRepeat.into());
         }
         Ok(true)
@@ -1511,15 +1554,13 @@ impl SpaceDerivation {
         match &self.body {
             DerivationBody::Graph(graph) => !graph.entities().is_empty(),
             DerivationBody::Assertions(set) => set.rows.rows().any(|row| {
-                row.assertion().slots().values().iter().any(|(_, value)| {
-                    matches!(
-                        value,
-                        brain_core::nodes::assertion::SlotValue::Entity { .. }
-                    )
-                }) || matches!(
-                    row.assertion().reporter(),
-                    Some(brain_core::nodes::assertion::SlotValue::Entity { .. })
-                )
+                space_assertion::fillers(row.assertion())
+                    .any(|(_, filler)| matches!(filler.value, Value::Entity { .. }))
+                    || row
+                        .assertion()
+                        .attribution()
+                        .iter()
+                        .any(|step| matches!(step.agent, AttributionAgent::Entity(_)))
             }),
             DerivationBody::Abandoned { .. } | DerivationBody::Failed(_) => false,
         }
@@ -1866,6 +1907,7 @@ struct AssertionPredecessor {
     source: MemoryMetadata,
     previous: Option<AssertionSetRows>,
     ticket: Option<SchemaRebuildTicket>,
+    times: BTreeMap<u32, Option<AssertionTimeBounds>>,
 }
 
 impl SpaceDerivation {
@@ -1952,10 +1994,26 @@ fn check_assertion_generation(
     }
     check_active_schema(txn, set.rows.schema_generation_id())?;
     let ticket = assertion_ticket(txn, derivation, set)?;
+    let times = ValidatedCandidateGraph::new(
+        set.rows.key(),
+        set.rows.schema_generation_id(),
+        set.rows.assertions().iter(),
+    )
+    .map_err(OwnerRefusal::from)?
+    .resolve_times()
+    .into_iter()
+    .map(|(ordinal, time)| {
+        time.map(|time| (ordinal, time))
+            .map_err(|reason| OwnerRefusal::Projection { ordinal, reason })
+    })
+    .collect::<Result<_, _>>()?;
     for assertion in set.rows.assertions() {
-        assertion
-            .validate_for_text(text)
-            .map_err(AssertionTableError::from)?;
+        admission_graph::validate_source(assertion, text).map_err(|reason| {
+            OwnerRefusal::Projection {
+                ordinal: assertion.id(),
+                reason,
+            }
+        })?;
     }
     if let StageState::Completed(findings) = set.rows.receipt().detect() {
         for finding in findings.as_slice() {
@@ -1969,6 +2027,7 @@ fn check_assertion_generation(
         source,
         previous,
         ticket,
+        times,
     }))
 }
 
@@ -2063,7 +2122,10 @@ fn apply_space_derivation_member(
                         derivation.origin,
                         derivation.subject,
                         derived_at,
-                        sealed,
+                        DerivationSeal {
+                            bytes: sealed,
+                            source_text: None,
+                        },
                         keys,
                     )?;
                     if previous != *derivation {
@@ -2418,7 +2480,10 @@ pub fn read_failed_derivation_receipt(
         DerivationOrigin::Extraction { memory_id },
         row.subject(),
         derived_at,
-        sealed,
+        DerivationSeal {
+            bytes: sealed,
+            source_text: None,
+        },
         keys,
     )?;
     let DerivationBody::Failed(failed) = derivation.body else {
@@ -2723,11 +2788,15 @@ fn apply_prepared_assertion_set(
         source,
         previous,
         ticket,
+        times,
     } = predecessor;
     let scope = derivation.scope();
     let memory = set.rows.key().memory_id();
     let source_bytes = open_source_text(txn, keys, memory)?.ok_or(OwnerRefusal::SourceNotActive)?;
     let text = source_str(&source_bytes)?;
+    let source_context = source
+        .open_source_context(Some(keys), text)
+        .map_err(citation_text_error)?;
     let tier = source
         .tier()
         .map_err(|_| StatementOpError::InvalidArgument("assertion memory tier is unreadable"))?;
@@ -2735,9 +2804,13 @@ fn apply_prepared_assertion_set(
     let at = derivation.derived_at_unix_nanos;
     let mut rows = GraphRows::default();
     let projections = AssertionProjectionSource::new(scope, memory);
+    AssertionProjection::remove_for_source(txn, memory)?;
     if let Some(previous) = previous {
         let mut facts = HashSet::new();
         for row in previous.rows() {
+            if row.assertion().nested() {
+                continue;
+            }
             let document = documents::withdraw_document(
                 txn,
                 derivation.identity,
@@ -2815,38 +2888,40 @@ fn apply_prepared_assertion_set(
     for projected in effects.assertions {
         let row = projected.row;
         let assertion = row.assertion();
+        let search_document = projected.search_document();
         let effects = projected.effects;
         let id = row.id();
-        let citations = assertion
-            .fact_text()
-            .spans()
-            .iter()
-            .map(|span| EvidenceSpan::new(memory, text, span.start(), span.end()))
-            .collect::<Result<Vec<_>, _>>()
+        let span = assertion.span();
+        let first = EvidenceSpan::new(memory, text, span.start(), span.end())
             .map_err(|_| SpaceDerivationInvalid::SourceSpan)?;
-        let first = *citations
-            .first()
-            .ok_or(SpaceDerivationInvalid::SourceSpan)?;
         for mention in &effects.mentions {
             write_mention(&mut rows, mention)?;
         }
+        if assertion.nested() {
+            continue;
+        }
+        let resolved_time = times[&id.ordinal()];
+        let posting_time = crate::space_occurrence::EventPostingTime::new(row, resolved_time)?;
+        AssertionProjection::Occurrence(id).record(txn, memory, posting_time, at)?;
+        let (time_start, time_end) = instant_bounds(resolved_time);
+        let kind = assertion.kind();
+        let (valid_from, valid_until) = match kind {
+            AssertionKind::State => (time_start, time_end),
+            AssertionKind::Event => (None, None),
+        };
 
         let mut fact_id = None;
         let mut event_id = None;
         if let Some(effect) = effects.statement {
             let statement_id =
                 StatementId::from_bytes(projection_id(id, "brain:assertion-statement"));
-            let kind = match assertion.fact_type() {
-                FactType::Event => StatementKind::Event,
-                FactType::State => StatementKind::Fact,
-                FactType::Preference => StatementKind::Preference,
-                FactType::Attribute => StatementKind::Attribute,
-                FactType::Relationship => StatementKind::Relation,
-                FactType::Rule => StatementKind::Directive,
+            let statement_kind = match kind {
+                AssertionKind::Event => StatementKind::Event,
+                AssertionKind::State => StatementKind::Fact,
             };
             let polarity = match assertion.polarity() {
-                AssertionPolarity::Affirmed => Polarity::Affirmed,
-                AssertionPolarity::Denied => Polarity::Denied,
+                AssertionPolarity::Positive => Polarity::Affirmed,
+                AssertionPolarity::Negative => Polarity::Denied,
             };
             let evidence = pack_evidence_ids(
                 txn,
@@ -2861,12 +2936,12 @@ fn apply_prepared_assertion_set(
                 effect.subject,
                 effect.predicate,
                 effect.object.clone(),
-                citations.clone(),
+                vec![first],
             )
             .map_err(|_| SpaceDerivationInvalid::SourceSpan)?;
             let mut statement = Statement::new_root(
                 statement_id,
-                kind,
+                statement_kind,
                 SubjectRef::Entity(effect.subject),
                 effect.predicate,
                 effect.object,
@@ -2880,10 +2955,12 @@ fn apply_prepared_assertion_set(
                 1,
             );
             statement.asserted_by = derivation.subject;
-            let (valid_from, valid_until) = instant_bounds(assertion.time().validity());
             statement.valid_from_unix_nanos = valid_from;
             statement.valid_to_unix_nanos = valid_until;
-            statement.event_at_unix_nanos = instant_bounds(Some(assertion.time().event_time())).0;
+            statement.event_at_unix_nanos = match kind {
+                AssertionKind::Event if time_end.is_some() => time_start,
+                _ => None,
+            };
             let stored = txn.create_canonical_statement(
                 scope,
                 derivation.session,
@@ -2893,6 +2970,7 @@ fn apply_prepared_assertion_set(
                 at,
             )?;
             fact_id = Some(stored);
+            AssertionProjection::Statement(stored).record(txn, memory, posting_time, at)?;
             rows.statements.push(stored);
             rows.counts.statements += 1;
             if let Some((subject_name, object_text)) = SpaceStatementDocument::project_text(
@@ -2912,13 +2990,13 @@ fn apply_prepared_assertion_set(
                     predicate_id: u64::from(effect.predicate.raw()),
                     predicate_name: predicate.value().to_predicate().name,
                     object_text,
-                    kind,
+                    kind: statement_kind,
                     confidence: 1.0,
                     extracted_at_unix_ms: at / 1_000_000,
                     session_id: derivation.session.raw(),
                 });
             }
-            if assertion.fact_type() == FactType::Event {
+            if kind == AssertionKind::Event {
                 let event = EventId::from_source(
                     derivation.identity.generation(),
                     EventSourceKey::new(first, id.generation().get(), id.ordinal()),
@@ -2929,21 +3007,19 @@ fn apply_prepared_assertion_set(
                     .filter(|mention| mention.role.is_some())
                     .map(|mention| EventParticipant::new(mention.entity, EventRole::Participant))
                     .collect();
-                let contributions = citations
-                    .iter()
-                    .map(|&span| {
-                        EventContribution::new(
-                            EventSourceKey::new(span, id.generation().get(), id.ordinal()),
-                            writer.source_group(),
-                            stored,
-                        )
-                    })
-                    .collect();
+                let contributions = vec![EventContribution::new(
+                    EventSourceKey::new(first, id.generation().get(), id.ordinal()),
+                    writer.source_group(),
+                    stored,
+                )];
                 let times = EventTimes::new(
                     EventTime::Unresolved {
                         reason: UnresolvedEventTimeReason::Absent,
                     },
-                    effects.said_at.and_then(|time| instant_nanos(time.point())),
+                    source_context
+                        .as_ref()
+                        .and_then(|source| source.created_at_for(span))
+                        .and_then(|time| instant_nanos(time.value())),
                     at,
                 );
                 let record = EventRecord::new(
@@ -2955,7 +3031,13 @@ fn apply_prepared_assertion_set(
                     contributions,
                 )
                 .map_err(|_| SpaceDerivationInvalid::Event)?;
-                crate::space_occurrence::EventPosting::publish_assertion(txn, scope, &record, row)?;
+                crate::space_occurrence::EventPosting::publish_assertion(
+                    txn,
+                    scope,
+                    &record,
+                    row,
+                    resolved_time,
+                )?;
                 event_id = Some(event);
             }
         }
@@ -2973,47 +3055,36 @@ fn apply_prepared_assertion_set(
                 extractor,
                 at,
                 false,
-            );
-            relation.polarity = assertion.polarity();
-            relation.modality = assertion.modality();
+            )
+            .with_assertion_qualification(RelationQualification {
+                polarity: assertion.polarity(),
+                modality: assertion.modality(),
+                recurrence: assertion.recurrence(),
+            });
             (relation.valid_from_unix_nanos, relation.valid_to_unix_nanos) =
-                instant_bounds(assertion.time().validity());
+                (valid_from, valid_until);
             let attribution = RelationAttribution::Subject { subject, keys };
             let relation =
                 relation_create(txn, scope, &attribution, derivation.session, &relation, at)?;
             projections.record_relation(txn, id, relation)?;
+            AssertionProjection::Relation(relation).record(txn, memory, posting_time, at)?;
             rows.relations.push(relation);
             rows.counts.relations += 1;
             DerivedDocumentPath::Relationship { relation }
         } else {
             DerivedDocumentPath::Occurrence { event: event_id }
         };
-        let mut cited_text = String::new();
-        for citation in effects.document {
-            if citation.span.slice(text).ok() != Some(citation.text.as_ref()) {
-                return Err(OwnerRefusal::EffectsMismatch.into());
-            }
-            let remaining = MAX_DERIVED_TEXT_BYTES - cited_text.len();
-            if remaining <= 1 {
-                break;
-            }
-            if !cited_text.is_empty() {
-                cited_text.push(' ');
-            }
-            let end = citation.text.floor_char_boundary(
-                citation
-                    .text
-                    .len()
-                    .min(MAX_DERIVED_TEXT_BYTES - cited_text.len()),
-            );
-            cited_text.push_str(&citation.text[..end]);
-        }
+        let Some((restatement, proof)) = search_document else {
+            continue;
+        };
+        let proof = EvidenceSpan::new(memory, text, proof.start(), proof.end())
+            .map_err(|_| SpaceDerivationInvalid::SourceSpan)?;
         let document = DerivedSearchDocument::new(
             assertion_document_id(id),
-            first,
+            proof,
             path,
             fact_id.into_iter().collect(),
-            cited_text,
+            restatement.to_owned(),
         )?;
         documents::publish_document(
             txn,
@@ -3023,10 +3094,11 @@ fn apply_prepared_assertion_set(
             derivation.subject,
             keys,
         )?;
+        AssertionProjection::Document(document.id()).record(txn, memory, posting_time, at)?;
         rows.search_documents.push(document);
     }
     for mention in &effects.detached_mentions {
-        let brain_core::nodes::assertion::EntityProvenance::Span(span) = mention.provenance else {
+        let Some(span) = mention.span() else {
             return Err(OwnerRefusal::EffectsMismatch.into());
         };
         if span.slice(text).ok() != Some(mention.text.as_ref()) {
@@ -3076,14 +3148,14 @@ fn instant_nanos(point: brain_core::time::TimePoint) -> Option<u64> {
     }
 }
 
-fn instant_bounds(time: Option<&brain_core::time::EventTime>) -> (Option<u64>, Option<u64>) {
-    match time {
-        Some(brain_core::time::EventTime::Resolved { interval, .. }) => (
-            interval.start().point().and_then(instant_nanos),
-            interval.end().point().and_then(instant_nanos),
-        ),
-        _ => (None, None),
-    }
+fn instant_bounds(bounds: Option<AssertionTimeBounds>) -> (Option<u64>, Option<u64>) {
+    let instant = |bound| match bound {
+        AssertionTimeBound::Known(point) => instant_nanos(point),
+        _ => None,
+    };
+    bounds.map_or((None, None), |bounds| {
+        (instant(bounds.start()), instant(bounds.end()))
+    })
 }
 
 struct OwnerAdmission<'a> {
@@ -3091,12 +3163,12 @@ struct OwnerAdmission<'a> {
     keys: &'a dyn EntityKeys,
     input: &'a AdmissionInput<'a>,
     vocabulary: &'a ActiveVocabulary,
-    source_types: &'a dyn Fn(SourceRole) -> Option<EntityTypeId>,
+    source_types: &'a dyn Fn(CandidateSourceRole) -> Option<EntityTypeId>,
     subject: Option<SubjectId>,
     finding_entities: Vec<Option<EntityId>>,
     creations: RefCell<BTreeMap<EntityId, EntityCreation>>,
     names: RefCell<BTreeMap<(EntityTypeId, NameTag), EntityId>>,
-    error: Cell<Option<EntityOpError>>,
+    error: Cell<Option<SpaceDerivationError>>,
 }
 
 impl AdmissionResolver for OwnerAdmission<'_> {
@@ -3107,32 +3179,82 @@ impl AdmissionResolver for OwnerAdmission<'_> {
         }
     }
 
-    fn source_type(&self, role: SourceRole) -> Option<EntityTypeId> {
-        (self.source_types)(role)
-    }
-
     fn resolve_entity(
         &self,
-        entity_type: EntityTypeId,
+        input: &AdmissionInput<'_>,
         evidence: EntityEvidence<'_>,
-    ) -> Option<EntityId> {
-        match evidence {
-            EntityEvidence::Finding(finding) => self.finding_entities[finding.id.0 as usize],
-            EntityEvidence::Source(role) => {
-                self.resolve_identity(entity_type, AssertionEntityEvidence::SourceRole(role))
+    ) -> Option<ResolvedEntity> {
+        let (id, entity_type) = match evidence {
+            EntityEvidence::Finding(finding) => (
+                *self.finding_entities.get(finding.id.0 as usize)?,
+                input
+                    .schema()
+                    .detection_labels()
+                    .get(finding.label)?
+                    .entity_type?,
+            ),
+            EntityEvidence::Source { role, identity } => {
+                let entity_type = (self.source_types)(role).or_else(|| {
+                    let labels = input.schema().detection_labels();
+                    let mut types = input.findings().as_slice().iter().filter_map(|finding| {
+                        (finding.span.slice(input.text()).ok()? == identity)
+                            .then(|| labels.get(finding.label)?.entity_type)
+                            .flatten()
+                    });
+                    let entity_type = types.next()?;
+                    types
+                        .all(|other| other == entity_type)
+                        .then_some(entity_type)
+                })?;
+                (self.resolve_source(entity_type, identity), entity_type)
             }
-        }
+        };
+        Some(ResolvedEntity {
+            id: id?,
+            declared_type: Some(entity_type),
+        })
     }
 }
 
 impl OwnerAdmission<'_> {
+    fn resolve_source(&self, entity_type: EntityTypeId, spelling: &str) -> Option<EntityId> {
+        self.subject?;
+        let scope = self.input.scope();
+        let resolved =
+            tag_holder(self.txn, self.keys, scope, entity_type, spelling).and_then(|holder| {
+                match holder {
+                    TagHolder::Vacant => Ok(AssertionEntityResolution::Vacant {
+                        tag: name_tag_of(self.keys, entity_type, spelling)?,
+                        spelling,
+                    }),
+                    TagHolder::Direct(id) => Ok(AssertionEntityResolution::Existing(id)),
+                    TagHolder::Merged { into, .. } if live_entity_in(self.txn, scope, into)? => {
+                        Ok(AssertionEntityResolution::Existing(into))
+                    }
+                    _ => Ok(AssertionEntityResolution::Unresolved),
+                }
+            });
+        self.stage_identity(entity_type, resolved)
+    }
+
     fn resolve_identity(
         &self,
         entity_type: EntityTypeId,
         evidence: AssertionEntityEvidence,
     ) -> Option<EntityId> {
         self.subject?;
-        match resolve_assertion_entity(self.txn, self.keys, self.input, entity_type, evidence) {
+        let resolved =
+            resolve_assertion_entity(self.txn, self.keys, self.input, entity_type, evidence)
+                .map_err(SpaceDerivationError::from);
+        self.stage_identity(entity_type, resolved)
+    }
+
+    fn stage_identity(
+        &self,
+        entity_type: EntityTypeId,
+        evidence: Result<AssertionEntityResolution<'_>, SpaceDerivationError>,
+    ) -> Option<EntityId> {
+        match evidence {
             Ok(AssertionEntityResolution::Existing(id)) => Some(id),
             Ok(AssertionEntityResolution::Unresolved) => None,
             Ok(AssertionEntityResolution::Vacant { tag, spelling }) => {
@@ -3174,9 +3296,9 @@ impl SpaceDerivation {
         keys: &dyn EntityKeys,
         vocabulary: &ActiveVocabulary,
         input: AdmissionInput<'_>,
-        source_types: &dyn Fn(SourceRole) -> Option<EntityTypeId>,
+        source_types: &dyn Fn(CandidateSourceRole) -> Option<EntityTypeId>,
     ) -> Result<PreparedAssertionSet, SpaceDerivationError> {
-        let scope = RowScope::new(input.namespace(), input.identity().space());
+        let scope = input.scope();
         let source = active_memory(txn, scope, input.key().memory_id())?
             .ok_or(OwnerRefusal::SourceNotActive)?;
         if source.encoded_at_lsn != input.source_revision() {
@@ -3184,17 +3306,17 @@ impl SpaceDerivation {
         }
         let source_bytes = open_source_text(txn, keys, input.key().memory_id())?
             .ok_or(OwnerRefusal::SourceNotActive)?;
+        let text = source_str(&source_bytes)?;
         let source_context = source
-            .open_source_context(Some(keys))
+            .open_source_context(Some(keys), text)
             .map_err(citation_text_error)?;
-        if source_str(&source_bytes)? != input.text()
-            || source_context.as_ref() != input.source_context()
-        {
+        if text != input.text() || source_context.as_ref() != input.source_context() {
             return Err(OwnerRefusal::StaleSourceRevision.into());
         }
-        if vocabulary.schema().schema_generation_id() != input.schema().schema_generation_id() {
+        if vocabulary.schema().schema_generation_id() != input.schema_generation_id() {
             return Err(OwnerRefusal::StaleSchemaGeneration.into());
         }
+        check_active_schema(txn, input.schema().schema_generation_id())?;
         let mut resolver = OwnerAdmission {
             txn,
             keys,
@@ -3219,37 +3341,55 @@ impl SpaceDerivation {
             .collect();
         let bindings = AdmissionBindings::new(&input, &resolver);
         let candidates = input.composed().as_slice();
-        let said_at = input
-            .source_context()
-            .and_then(|context| context.said_at())
-            .copied();
-        let mut bound = BTreeMap::new();
-        let times = prepare_candidate_times(&input, |ordinal, time| {
-            check_projection_time(time, said_at).map_err(|refusal| refusal.admission_reason())?;
-            let index = candidates
-                .binary_search_by_key(&ordinal, |candidate| candidate.ordinal)
-                .map_err(|_| AdmissionReason::InvalidAssertion)?;
-            let CandidateOutcome::Decoded(candidate) = &candidates[index].outcome else {
-                return Err(AdmissionReason::InvalidAssertion);
-            };
-            bound.insert(
-                ordinal,
-                bindings.bind_candidate(ordinal, candidate, time.clone())?,
-            );
-            Ok(())
-        });
-        if let Some(error) = resolver.error.take() {
-            return Err(error.into());
-        }
         let key = input.key();
-        let mut outcomes = Vec::with_capacity(times.len());
+        let schema = input.schema().schema_generation_id();
+        let mut bound = BTreeMap::new();
+        let mut outcomes = Vec::with_capacity(candidates.len());
+        for row in candidates {
+            let CandidateOutcome::Decoded(candidate) = &row.outcome else {
+                continue;
+            };
+            match bindings.bind_candidate(row.ordinal, candidate) {
+                Ok(candidate) => {
+                    if candidate.assertion().id() != row.ordinal {
+                        return Err(OwnerRefusal::from(DerivationError::AssertionMembership(
+                            row.ordinal,
+                        ))
+                        .into());
+                    }
+                    if bound.insert(row.ordinal, candidate).is_some() {
+                        return Err(OwnerRefusal::from(DerivationError::DuplicateOrdinal(
+                            row.ordinal,
+                        ))
+                        .into());
+                    }
+                }
+                Err(reason) => outcomes.push(AdmitReceiptRow {
+                    ordinal: row.ordinal,
+                    disposition: AdmissionDisposition::Dropped(reason),
+                }),
+            }
+        }
+        if let Some(error) = resolver.error.take() {
+            return Err(error);
+        }
+        let times =
+            ValidatedCandidateGraph::new(key, schema, bound.values().map(|row| row.assertion()))
+                .map_err(OwnerRefusal::from)?
+                .resolve_times();
+        let mut diagnostics = Vec::new();
         for (ordinal, time) in times {
             let disposition = match time {
-                Ok(_) if bound.contains_key(&ordinal) => {
+                Ok(time) => {
+                    if let Some(kind) = unresolved_anchor(bound[&ordinal].assertion(), time) {
+                        diagnostics.push(AdmissionDiagnostic { ordinal, kind });
+                    }
                     AdmissionDisposition::Admitted(key.assertion_id(ordinal))
                 }
-                Ok(_) => return Err(OwnerRefusal::EffectsMismatch.into()),
-                Err(reason) => AdmissionDisposition::Dropped(reason),
+                Err(reason) => {
+                    bound.remove(&ordinal);
+                    AdmissionDisposition::Dropped(reason)
+                }
             };
             outcomes.push(AdmitReceiptRow {
                 ordinal,
@@ -3267,12 +3407,19 @@ impl SpaceDerivation {
         let mut assertions = Vec::with_capacity(candidates.len());
         let mut downgrades = Vec::new();
         for candidate in candidates {
-            let (assertion, slots) = candidate.into_parts();
+            let (assertion, slots, binding_diagnostics) = candidate.into_parts();
             assertions.push(assertion);
             downgrades.extend(slots);
+            diagnostics.extend(binding_diagnostics);
         }
-        let receipt =
-            build_derivation_receipt(input.findings(), input.composed(), outcomes, downgrades)?;
+        let receipt = receipts::complete_admission(
+            input.findings(),
+            input.composed(),
+            outcomes,
+            downgrades,
+            diagnostics,
+        )
+        .map_err(OwnerRefusal::from)?;
         let rows = AssertionSetRows::new(
             key,
             input.source_revision(),
@@ -3292,6 +3439,25 @@ impl SpaceDerivation {
         .filter(|ticket| ticket.target() == rows.schema_generation_id());
         Ok(prepare_set(rows, effects, ticket)?)
     }
+}
+
+fn unresolved_anchor(
+    assertion: &brain_core::nodes::Assertion,
+    bounds: Option<AssertionTimeBounds>,
+) -> Option<AdmissionDiagnosticKind> {
+    assertion.time()?.anchor()?;
+    let bounds = bounds?;
+    matches!(
+        (bounds.start(), bounds.end()),
+        (
+            AssertionTimeBound::Unknown | AssertionTimeBound::Unresolved,
+            _
+        ) | (
+            _,
+            AssertionTimeBound::Unknown | AssertionTimeBound::Unresolved
+        )
+    )
+    .then_some(AdmissionDiagnosticKind::UnresolvedTimeAnchor)
 }
 
 #[cfg(test)]
@@ -3646,15 +3812,35 @@ fn body_digest(
     derivation: &SpaceDerivation,
     keys: &dyn EntityKeys,
 ) -> Result<[u8; 32], SpaceDerivationError> {
+    sealed_body_digest(
+        derivation.identity,
+        derivation.namespace,
+        derivation.origin,
+        derivation.subject,
+        derivation.derived_at_unix_nanos,
+        &encode_body(derivation.session, &derivation.body)?,
+        keys,
+    )
+}
+
+fn sealed_body_digest(
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    origin: DerivationOrigin,
+    subject: Option<SubjectId>,
+    derived_at_unix_nanos: u64,
+    body: &[u8],
+    keys: &dyn EntityKeys,
+) -> Result<[u8; 32], SpaceDerivationError> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DIGEST_DOMAIN);
-    hasher.update(derivation.identity.namespace().as_bytes());
-    hasher.update(derivation.identity.space().0.as_bytes());
-    hasher.update(derivation.identity.generation().as_bytes());
-    hasher.update(&derivation.namespace.raw().to_be_bytes());
-    hasher.update(&derivation.origin.key());
-    hasher.update(&derivation.origin.request_digest());
-    match derivation.subject {
+    hasher.update(identity.namespace().as_bytes());
+    hasher.update(identity.space().0.as_bytes());
+    hasher.update(identity.generation().as_bytes());
+    hasher.update(&namespace.raw().to_be_bytes());
+    hasher.update(&origin.key());
+    hasher.update(&origin.request_digest());
+    match subject {
         Some(subject) => {
             hasher.update(&[1]);
             hasher.update(&subject.to_bytes());
@@ -3663,8 +3849,8 @@ fn body_digest(
             hasher.update(&[0]);
         }
     }
-    hasher.update(&derivation.derived_at_unix_nanos.to_be_bytes());
-    hasher.update(&encode_body(derivation.session, &derivation.body)?);
+    hasher.update(&derived_at_unix_nanos.to_be_bytes());
+    hasher.update(body);
     let mut preimage = String::from("space-derivation:");
     push_hex(&mut preimage, hasher.finalize().as_bytes());
     keys.name_tag(DIGEST_TAG_TYPE, &preimage)
@@ -3880,7 +4066,37 @@ fn put_node(out: &mut Vec<u8>, node: DerivedNode) {
     }
 }
 
-fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationBody), SpaceDerivationError> {
+pub struct DerivationSeal<'a> {
+    pub bytes: &'a [u8],
+    pub source_text: Option<&'a str>,
+}
+
+fn open_derivation_seal(
+    identity: SpaceIdentity,
+    origin: DerivationOrigin,
+    subject: Option<SubjectId>,
+    sealed_body: &[u8],
+    keys: &dyn SubjectDataKeys,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, SpaceDerivationError> {
+    let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(sealed_body.len());
+    buf.extend_from_slice(sealed_body);
+    let seal = rkyv::from_bytes::<MentionSeal, rkyv::rancor::Error>(&buf)
+        .map_err(|_| SpaceDerivationCorruption::BodyEncoding)?;
+    let aad = body_aad(identity, origin);
+    match (subject, &seal) {
+        (Some(subject), MentionSeal::Subject(sealed)) => {
+            keys.open_subject_payload(subject, &aad, sealed)
+        }
+        (None, MentionSeal::Space(sealed)) => keys.open_space_payload(&aad, sealed),
+        _ => Err(MentionKeyError::VariantMismatch),
+    }
+    .map_err(SpaceDerivationError::Seal)
+}
+
+fn decode_body(
+    bytes: &[u8],
+    source_text: Option<&str>,
+) -> Result<(SessionId, DerivationBody), SpaceDerivationError> {
     let corrupt = || SpaceDerivationError::from(SpaceDerivationCorruption::BodyEncoding);
     if bytes.len() > MAX_DERIVATION_RECORD_BYTES {
         return Err(corrupt());
@@ -3909,7 +4125,9 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationBody), SpaceDerivat
             }))
         }
         SETTLE_ASSERTIONS => {
-            let rows = decode_assertion_set_rows(r.bytes().ok_or_else(corrupt)?, ASSERTION_LIMITS)?;
+            let text = source_text.ok_or(OwnerRefusal::SourceNotActive)?;
+            let rows =
+                decode_assertion_set_rows(r.bytes().ok_or_else(corrupt)?, ASSERTION_LIMITS, text)?;
             let effects = r.bytes().ok_or_else(corrupt)?;
             decode_assertion_effects(&rows, effects, ASSERTION_LIMITS.max_bytes)?;
             let ticket = match r.u8() {
@@ -4360,7 +4578,10 @@ mod tests {
             derivation.origin(),
             Some(SUBJECT),
             AT,
-            &sealed,
+            DerivationSeal {
+                bytes: &sealed,
+                source_text: None,
+            },
             &keys(),
         )
         .unwrap();
@@ -4373,7 +4594,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            decode_body(&body[..body.len() - 1]),
+            decode_body(&body[..body.len() - 1], None),
             Err(SpaceDerivationError::Corruption(
                 SpaceDerivationCorruption::BodyEncoding
             ))
@@ -4388,7 +4609,10 @@ mod tests {
                 derivation.origin(),
                 Some(SUBJECT),
                 AT,
-                &sealed,
+                DerivationSeal {
+                    bytes: &sealed,
+                    source_text: None
+                },
                 &erased
             ),
             Err(SpaceDerivationError::Seal(MentionKeyError::NoSubjectKey))
@@ -4403,7 +4627,10 @@ mod tests {
                 other_origin,
                 Some(SUBJECT),
                 AT,
-                &sealed,
+                DerivationSeal {
+                    bytes: &sealed,
+                    source_text: None
+                },
                 &keys()
             ),
             Err(SpaceDerivationError::Seal(_))
@@ -4414,7 +4641,10 @@ mod tests {
             derivation.origin(),
             Some(SUBJECT),
             AT,
-            &sealed[..sealed.len() - 3],
+            DerivationSeal {
+                bytes: &sealed[..sealed.len() - 3],
+                source_text: None
+            },
             &keys()
         )
         .is_err());
@@ -4443,7 +4673,10 @@ mod tests {
             derivation.origin(),
             None,
             AT,
-            &sealed,
+            DerivationSeal {
+                bytes: &sealed,
+                source_text: None,
+            },
             &keys(),
         )
         .unwrap();
@@ -4455,7 +4688,10 @@ mod tests {
                 derivation.origin(),
                 Some(SUBJECT),
                 AT,
-                &sealed,
+                DerivationSeal {
+                    bytes: &sealed,
+                    source_text: None
+                },
                 &keys()
             ),
             Err(SpaceDerivationError::Seal(MentionKeyError::VariantMismatch))
@@ -5687,7 +5923,10 @@ mod tests {
                 derivation.origin(),
                 derivation.subject(),
                 derivation.derived_at_unix_nanos(),
-                &sealed,
+                DerivationSeal {
+                    bytes: &sealed,
+                    source_text: None,
+                },
                 &keys(),
             )
             .unwrap()
@@ -6152,7 +6391,10 @@ mod tests {
                 record.origin(),
                 record.subject(),
                 AT,
-                &sealed,
+                DerivationSeal {
+                    bytes: &sealed,
+                    source_text: None,
+                },
                 &keys(),
             );
             Some((record, opened))

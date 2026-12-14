@@ -3,6 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use brain_core::nodes::assertion_derivation::{
+    AdmissionReason, CandidateSourceRole, CitationRef, DetectedSpan, LabelGroupKind,
+    VerifiedCitation,
+};
+use brain_core::time::Span;
 use brain_core::{
     EntityId, EntityTypeId, MemoryId, NamespaceId, PredicateId, RelationTypeId, SessionId,
     SubjectId,
@@ -26,13 +31,60 @@ use crate::tables::namespace::NAMESPACES_TABLE;
 use crate::tables::predicate::{PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE};
 use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
 use crate::tables::scope::{RowScope, TypeScope, SPACE_BASE};
-use crate::{MetadataDb, SpaceRecordsError};
+use crate::{AdmissionInput, MetadataDb, SpaceRecordsError};
 
 use super::{
     citations_for_mention_bounds, mentions_of_entity_bounds, EntityKeys, EntityMentionRow,
     MentionCitationKey, MentionCitationRow, MentionKeyError, MentionPayload, MentionStorageError,
     ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
+
+impl<'a> AdmissionInput<'a> {
+    pub fn citation(&self, citation: CitationRef) -> Result<VerifiedCitation<'a>, AdmissionReason> {
+        let verified = citation
+            .verify(self.findings(), self.text())
+            .map_err(|_| AdmissionReason::InvalidCitation)?;
+        if verified.finding().is_some_and(|finding| {
+            self.schema()
+                .detection_labels()
+                .get(finding.label)
+                .is_none()
+        }) {
+            return Err(AdmissionReason::InvalidReference);
+        }
+        Ok(verified)
+    }
+
+    pub fn entity_finding(&self, citation: VerifiedCitation<'a>) -> Option<&'a DetectedSpan> {
+        let finding = citation.finding()?;
+        (self.schema().detection_labels().kind(finding.label) == Some(LabelGroupKind::Entity))
+            .then_some(finding)
+    }
+
+    pub fn source_identity(&self, role: CandidateSourceRole, citation: Span) -> Option<&'a str> {
+        let source = self.source_context()?;
+        match role {
+            CandidateSourceRole::Creator => Some(source.creator()?.name()),
+            CandidateSourceRole::Audience => Some(source.primary_audience()?.name()),
+            CandidateSourceRole::Source => {
+                let record = source.source()?;
+                record.id.as_deref().or(record.title.as_deref())
+            }
+            CandidateSourceRole::SegmentCreator => {
+                let mut creators = source.segments().iter().filter_map(|segment| {
+                    let span = segment.span();
+                    (span.start() <= citation.start() && citation.end() <= span.end())
+                        .then(|| segment.creator())
+                        .flatten()
+                });
+                let creator = creators.next()?;
+                creators
+                    .all(|other| other == creator)
+                    .then_some(creator.name())
+            }
+        }
+    }
+}
 
 /// Shared allowance for bounded spans, row lookups, cursor steps, and candidates.
 #[derive(Debug)]

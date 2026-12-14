@@ -412,7 +412,7 @@ fn created_time_range_filter() {
     all_req.dir = MemoryListDirWire::Asc;
     let all = list(&fix, caller(), all_req);
     assert_eq!(all.items.len(), 6);
-    let times: Vec<u64> = all.items.iter().map(|i| i.created_at_unix_nanos).collect();
+    let times: Vec<u64> = all.items.iter().map(|i| i.ingested_at).collect();
 
     // Window bounding the middle rows (indices 1..=4 inclusive).
     let from = times[1];
@@ -424,9 +424,9 @@ fn created_time_range_filter() {
     let frame = list(&fix, caller(), req);
     for it in &frame.items {
         assert!(
-            it.created_at_unix_nanos >= from && it.created_at_unix_nanos <= to,
+            it.ingested_at >= from && it.ingested_at <= to,
             "row {} outside [{from}, {to}]",
-            it.created_at_unix_nanos
+            it.ingested_at
         );
     }
     // Every row in the window must be present.

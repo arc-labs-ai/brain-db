@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use brain_core::nodes::source_context::{SourceContext, SourceIdentity};
+use brain_core::nodes::source_context::SourceIdentity;
 use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
 use brain_protocol::ops::memory::MAX_EXCHANGE_TEXT_BYTES;
 use brain_protocol::{EncodeRequest, MemoryKindWire, RequestBody, ResponseBody};
@@ -418,7 +418,7 @@ fn set_neighbour_filter_fixture(data: &std::path::Path, neighbour: u128) {
             source.embedding_model_fp,
             0.1,
             source.text_size,
-            source.created_at_unix_nanos,
+            source.ingested_at,
         )
         .with_sealed_source_context(source.sealed_source_context().to_vec())
         .with_encoded_at_lsn(source.encoded_at_lsn);
@@ -522,10 +522,23 @@ async fn assert_speakers(client: &mut Client, authored: u128, anonymous: u128) {
 
 fn speaker_request() -> EncodeRequest {
     let speaker = SourceIdentity::new(SPEAKER.into()).expect("valid speaker");
-    let source_context = SourceContext::new(None, None, Some(speaker), None, None, Vec::new())
-        .expect("valid source context");
+    let source_context = brain_core::nodes::SourceContext::new(
+        brain_core::nodes::SourceContextParts {
+            created_at: None,
+            creator: Some(speaker),
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        "conversation anchor",
+    )
+    .expect("valid source context");
     EncodeRequest {
-        source_context: Some(source_context),
+        source_context: Some((&source_context).into()),
         text: "conversation anchor".into(),
         session_id: SESSION,
         txn_id: None,

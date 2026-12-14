@@ -300,7 +300,7 @@ fn predecessor(
     source: &Source,
 ) -> Result<Option<FollowedLink>, SpaceVectorsError> {
     let scope = snapshot.scope();
-    let created_at = source.row.created_at_unix_nanos;
+    let created_at = source.row.ingested_at;
     let upper = space_timeline_key(
         scope.namespace_id,
         scope.space_id_bytes,

@@ -48,6 +48,7 @@ pub use residency::{
     DisabledResidencySource, ResidencyPass, ResidencyPassError, ResidencyPassFuture,
     ResidencySource, ResidencyWorker,
 };
+/// The scheduler's port for pinned attempts and durable settlement.
 pub use space_derivation::{
     DerivationMemberOutcome, PortFuture, SpaceDerivationCommitted, SpaceDerivationInput,
     SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationStages,

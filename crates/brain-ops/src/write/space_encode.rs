@@ -146,8 +146,8 @@ impl SpaceEncodeIntent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_core::nodes::source_context::{Locale, SourceContext};
-    use brain_core::time::{SourceTime, TimePrecision};
+    use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+    use brain_core::time::{TimePoint, TimePrecision};
     use brain_core::{MemoryKind, Salience, SessionId, SpaceId, TrustTier, MAX_SLOT_INDEX};
 
     const PRIMARY: u32 = 17;
@@ -185,16 +185,20 @@ mod tests {
 
     fn write(identity: SpaceIdentity, namespace: u32, request: RequestId, slot: u64) -> Write {
         let source_context = SourceContext::new(
-            Some(SourceTime::Instant {
-                nanos: 21,
-                precision: TimePrecision::Nanos,
-                zone: None,
-            }),
-            Some(Locale::new("en-US".into()).unwrap()),
-            None,
-            None,
-            None,
-            Vec::new(),
+            SourceContextParts {
+                created_at: Some(
+                    CreatedAt::new(TimePoint::Instant(21), TimePrecision::Nanos, None).unwrap(),
+                ),
+                creator: None,
+                submitter: None,
+                audience: Vec::new(),
+                source: None,
+                attachments: Vec::new(),
+                lang: Some("en-US".into()),
+                region: None,
+                segments: Vec::new(),
+            },
+            "quarterly garden plans",
         )
         .unwrap();
         let phase = Phase::UpsertMemory {

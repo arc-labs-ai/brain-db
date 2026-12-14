@@ -134,7 +134,7 @@ impl LexicalChange {
                 text.clone(),
                 source_context
                     .as_ref()
-                    .and_then(|source| source.speaker())
+                    .and_then(|source| source.creator())
                     .map(|speaker| speaker.name().to_owned()),
                 *kind,
                 *created_at_unix_nanos,

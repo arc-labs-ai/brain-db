@@ -218,7 +218,7 @@ where
                 .is_none_or(|kind| row.kind().is_ok_and(|actual| actual == kind))
             && time
                 .record_as_of_unix_nanos
-                .is_none_or(|at| row.created_at_unix_nanos <= at)
+                .is_none_or(|at| row.ingested_at <= at)
             && accepts_source(row)
     };
     let mut replacements = HashSet::new();

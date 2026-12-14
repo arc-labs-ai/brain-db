@@ -632,6 +632,10 @@ mod qualification_codec {
         Hypothetical,
         Permitted,
         Desired,
+        Possible,
+        Expected,
+        Required,
+        Counterfactual,
     }
 
     impl From<ModalityTag> for Modality {
@@ -644,6 +648,10 @@ mod qualification_codec {
                 ModalityTag::Hypothetical => Self::Hypothetical,
                 ModalityTag::Permitted => Self::Permitted,
                 ModalityTag::Desired => Self::Desired,
+                ModalityTag::Possible => Self::Possible,
+                ModalityTag::Expected => Self::Expected,
+                ModalityTag::Required => Self::Required,
+                ModalityTag::Counterfactual => Self::Counterfactual,
             }
         }
     }

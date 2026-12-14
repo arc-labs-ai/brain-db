@@ -124,11 +124,16 @@ predicate_retention_field   = { "retention" ~ ":" ~ duration_literal }
 
 predicate_roles_field = { "roles" ~ ":" ~ "[" ~ predicate_role_list ~ "]" }
 predicate_role_list = _{ predicate_role ~ ("," ~ predicate_role)* ~ ","? }
-predicate_role = { identifier ~ ":" ~ role_multiplicity ~ role_value_shape }
+predicate_role = { identifier ~ ":" ~ role_multiplicity ~ role_value_shape ~ role_slot? ~ role_quantity_of? }
 role_multiplicity = @{ ("required" | "optional") ~ !(ASCII_ALPHANUMERIC | "_") }
 role_value_shape = { role_value_atom ~ ("|" ~ role_value_atom)* }
-role_value_atom = _{ role_entity_shape | attr_type }
+role_value_atom = _{ role_entity_shape | role_quantity_shape | attr_type }
 role_entity_shape = { "Entity" ~ "<" ~ schema_reference ~ ">" }
+role_quantity_shape = @{ "quantity" ~ !(ASCII_ALPHANUMERIC | "_") }
+role_slot = { role_slot_keyword ~ identifier }
+role_slot_keyword = @{ "slot" ~ !(ASCII_ALPHANUMERIC | "_") }
+role_quantity_of = { role_of_keyword ~ identifier }
+role_of_keyword = @{ "of" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 predicate_aliases_field = { "aliases" ~ ":" ~ "[" ~ predicate_alias_list? ~ "]" }
 predicate_alias_list = _{ string_literal ~ ("," ~ string_literal)* ~ ","? }

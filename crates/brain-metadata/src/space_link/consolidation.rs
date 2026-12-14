@@ -81,6 +81,8 @@ pub enum SpaceConsolidationInvalid {
     Memory,
     #[error("a consolidated memory cannot carry source context")]
     UnexpectedSourceContext,
+    #[error("consolidated memory ingestion time differs from the owner timestamp")]
+    IngestedAtMismatch,
     #[error("consolidated memory payload: {0}")]
     MemoryPayload(#[from] SpaceEncodePayloadError),
     #[error("consolidation record: {0}")]
@@ -245,7 +247,15 @@ impl SpaceConsolidation {
                     return Err(Invalid::SourceSettled);
                 }
                 if let Some(memory) = memory {
-                    require_memory(identity, namespace, request_id, sources, &settled, memory)?;
+                    require_memory(
+                        identity,
+                        namespace,
+                        request_id,
+                        at_unix_nanos,
+                        sources,
+                        &settled,
+                        memory,
+                    )?;
                 }
             }
         }
@@ -450,6 +460,7 @@ fn require_memory(
     identity: SpaceIdentity,
     namespace: NamespaceId,
     request_id: RequestId,
+    at_unix_nanos: u64,
     sources: &[MemoryId],
     settled: &[MemoryId],
     memory: &SpaceEncodePayload,
@@ -469,6 +480,9 @@ fn require_memory(
     }
     if !body.sealed_source_context.is_empty() {
         return Err(SpaceConsolidationInvalid::UnexpectedSourceContext);
+    }
+    if body.created_at_unix_nanos != at_unix_nanos {
+        return Err(SpaceConsolidationInvalid::IngestedAtMismatch);
     }
     Ok(())
 }

@@ -41,7 +41,7 @@ fn memory_can_be_constructed() {
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         text: Some("hello".into()),
-        created_at_unix_ms: 0,
+        ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
         last_accessed_at_unix_ms: 0,
         source_context: None,
     };

@@ -725,10 +725,10 @@ async fn memory_list_order_holds_across_page_boundaries() {
             assert_eq!(pages, written.len().div_ceil(limit as usize));
             assert!(walked.windows(2).all(|pair| match dir {
                 MemoryListDirWire::Asc => {
-                    pair[0].created_at_unix_nanos <= pair[1].created_at_unix_nanos
+                    pair[0].ingested_at <= pair[1].ingested_at
                 }
                 MemoryListDirWire::Desc => {
-                    pair[0].created_at_unix_nanos >= pair[1].created_at_unix_nanos
+                    pair[0].ingested_at >= pair[1].ingested_at
                 }
             }));
         }
@@ -754,15 +754,11 @@ async fn memory_list_filters() {
         .list(list_request(SPACE_A, MemoryListDirWire::Asc, 50))
         .await;
     assert_eq!(ids(&all.items), written);
-    let created: Vec<u64> = all
-        .items
-        .iter()
-        .map(|item| item.created_at_unix_nanos)
-        .collect();
+    let created: Vec<u64> = all.items.iter().map(|item| item.ingested_at).collect();
     let kind = all.items[0].kind;
     assert!(all.items.iter().all(|item| item.kind == kind));
     assert!(all.items.iter().all(|item| item.session_id == 0));
-    assert!(all.items.iter().all(|item| item.said_at.is_none()));
+    assert!(all.items.iter().all(|item| item.created_at.is_none()));
 
     // Kinds: the encoded kind lists everything, another kind lists nothing.
     let wire_kind = match kind {
@@ -1271,7 +1267,7 @@ fn assert_consistent_page(
     assert!(page
         .items
         .windows(2)
-        .all(|pair| pair[0].created_at_unix_nanos >= pair[1].created_at_unix_nanos));
+        .all(|pair| pair[0].ingested_at >= pair[1].ingested_at));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1327,7 +1323,7 @@ async fn concurrent_writes_and_lists_stay_consistent() {
                     if let (Some(last), Some(next)) = (walked.last(), page.items.first()) {
                         let last: &MemoryListItem = last;
                         assert!(
-                            last.created_at_unix_nanos >= next.created_at_unix_nanos,
+                            last.ingested_at >= next.ingested_at,
                             "a later page continues below the earlier one"
                         );
                     }

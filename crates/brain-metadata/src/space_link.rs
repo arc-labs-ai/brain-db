@@ -1166,7 +1166,7 @@ fn timeline_key(row: &MemoryMetadata) -> [u8; crate::tables::memory::SPACE_TIMEL
     space_timeline_key(
         row.namespace_id,
         row.space_id_bytes,
-        row.created_at_unix_nanos,
+        row.ingested_at,
         row.session_id,
         row.memory_id_bytes,
     )

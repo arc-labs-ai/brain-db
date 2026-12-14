@@ -56,7 +56,6 @@ struct ActiveDerivationInput {
     session_id: SessionId,
     kind: MemoryKind,
     subject: Option<SubjectId>,
-    created_at_unix_nanos: u64,
 }
 
 impl SpaceDerivationInput {
@@ -70,7 +69,6 @@ impl SpaceDerivationInput {
         session_id: SessionId,
         kind: MemoryKind,
         subject: Option<SubjectId>,
-        created_at_unix_nanos: u64,
     ) -> Self {
         Self {
             memory_id: attempt.key().memory_id(),
@@ -81,7 +79,6 @@ impl SpaceDerivationInput {
                 session_id,
                 kind,
                 subject,
-                created_at_unix_nanos,
             }),
         }
     }
@@ -138,10 +135,6 @@ impl SpaceDerivationInput {
             .ok_or(SpaceDerivationPortError::MissingContributor {
                 memory_id: u128::from(self.memory_id()),
             })
-    }
-
-    pub fn created_at_unix_nanos(&self) -> u64 {
-        self.active().created_at_unix_nanos
     }
 }
 
@@ -223,6 +216,7 @@ pub enum DerivationMemberOutcome {
 pub enum SpaceDerivationStages {
     Completed {
         findings: DetectedSpans,
+        /// All candidate outcomes, including unstructured proposals and rejected rows.
         composed: ComposedAssertions,
     },
     Failed(DerivationReceipt),
@@ -344,8 +338,8 @@ mod tests {
         AssertionSchema, DerivationGeneration, DerivationKey, DetectFailure, SchemaGenerationId,
         SchemaViewLimits,
     };
-    use brain_core::nodes::source_context::SourceContext;
-    use brain_core::time::{SourceTime, TimePrecision};
+    use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+    use brain_core::time::{TimePoint, TimePrecision};
 
     use super::*;
 
@@ -365,22 +359,37 @@ mod tests {
             )
             .unwrap(),
         );
-        let said_at = SourceTime::Instant {
-            nanos: 1_000_000_000,
-            precision: TimePrecision::Second,
-            zone: None,
-        };
-        let source = SourceContext::new(Some(said_at), None, None, None, None, Vec::new()).unwrap();
+        let text = "The transfer completed.";
+        let created_at = CreatedAt::new(
+            TimePoint::Instant(1_000_000_000),
+            TimePrecision::Second,
+            None,
+        )
+        .unwrap();
+        let source = SourceContext::new(
+            SourceContextParts {
+                created_at: Some(created_at.clone()),
+                creator: None,
+                submitter: None,
+                audience: Vec::new(),
+                source: None,
+                attachments: Vec::new(),
+                lang: None,
+                region: None,
+                segments: Vec::new(),
+            },
+            text,
+        )
+        .unwrap();
         let attempt =
             DerivationAttemptContext::new(key, 5, Some(source), Arc::clone(&schema)).unwrap();
         let input = SpaceDerivationInput::new(
             attempt,
-            "The transfer completed.".into(),
+            text.into(),
             "test".into(),
             SessionId(3),
             MemoryKind::Episodic,
             Some(SubjectId::from_bytes([8; 16])),
-            2_000_000_000,
         );
         let receipt = DerivationReceipt::new(
             StageState::Failed(DetectFailure::Provider),
@@ -394,8 +403,8 @@ mod tests {
         assert_eq!(member.attempt().key(), key);
         assert_eq!(member.attempt().source_revision(), 5);
         assert_eq!(
-            member.attempt().source_context().unwrap().said_at(),
-            Some(&said_at),
+            member.attempt().source_context().unwrap().created_at(),
+            Some(&created_at),
         );
         assert!(std::ptr::eq(member.attempt().schema(), schema.as_ref()));
     }

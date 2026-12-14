@@ -85,7 +85,7 @@ pub fn decayed_salience(salience_initial: f32, age_unix_nanos: u64, kind: Memory
 /// invalid (corrupt row — caller should skip).
 fn compute_decayed(meta: &MemoryMetadata, now_unix_nanos: u64) -> Option<f32> {
     let kind = meta.kind().ok()?;
-    let age = now_unix_nanos.saturating_sub(meta.created_at_unix_nanos);
+    let age = now_unix_nanos.saturating_sub(meta.ingested_at);
     Some(decayed_salience(meta.salience_initial, age, kind))
 }
 

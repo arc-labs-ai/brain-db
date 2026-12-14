@@ -443,10 +443,10 @@ impl MemoryDocument {
         let Some(text) = texts.get_string_of_row(meta)? else {
             return Ok(None);
         };
-        let source_context = meta.open_source_context(keys)?;
+        let source_context = meta.open_source_context(keys, &text)?;
         let speaker = source_context
             .as_ref()
-            .and_then(|source| source.speaker())
+            .and_then(|source| source.creator())
             .map(|speaker| speaker.name().to_owned());
         Ok(Some(Self {
             id: meta.memory_id(),
@@ -455,9 +455,9 @@ impl MemoryDocument {
             questions: Vec::new(),
             space: SpaceId::from(meta.space_id_bytes),
             kind: kind_from_u64(u64::from(meta.kind))?,
-            created_at_unix_ms: meta.created_at_unix_nanos / 1_000_000,
+            created_at_unix_ms: meta.ingested_at / 1_000_000,
             session: SessionId(meta.session_id),
-            record_time_ns: Some(meta.created_at_unix_nanos),
+            record_time_ns: Some(meta.ingested_at),
             entities: memory_entities(txn, meta, entity_keys)?,
         }))
     }

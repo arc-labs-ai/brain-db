@@ -46,8 +46,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use brain_core::{
-    nodes::source_context::SourceContext,
-    time::{SourceTime, TimePrecision},
+    nodes::{CreatedAt, SourceContext, SourceContextParts},
+    time::{TimePoint, TimePrecision},
     MemoryId, MemoryKind, RequestId, SessionId, SpaceId, TrustTier,
 };
 use brain_metadata::recovery::memory::{seal_encode_payloads, seal_encode_source_context};
@@ -76,11 +76,11 @@ use redb::ReadableTable;
 const SHARD_UUID: [u8; 16] = [0xAB; 16];
 const ARENA_CAPACITY_SLOTS: u64 = 64;
 const T0: u64 = 1_700_000_000_000_000_000;
-const SAID_AT: SourceTime = SourceTime::Instant {
-    nanos: T0 as i128 - 1_000,
-    precision: TimePrecision::Nanos,
-    zone: None,
-};
+const SOURCE_TIME: TimePoint = TimePoint::Instant(T0 as i128 - 1_000);
+
+fn source_created_at() -> CreatedAt {
+    CreatedAt::new(SOURCE_TIME, TimePrecision::Nanos, None).unwrap()
+}
 const NAMESPACE: u32 = 7;
 const SPACE: [u8; 16] = [0x5C; 16];
 
@@ -297,8 +297,21 @@ fn encode_payload(slot: u64, subject: Option<[u8; 16]>) -> EncodePayload {
         &fixture_vector(),
     )
     .expect("the fixture key source holds both the subject and the space key");
-    let source_context = SourceContext::new(Some(SAID_AT), None, None, None, None, Vec::new())
-        .expect("the fixture source context is valid");
+    let source_context = SourceContext::new(
+        SourceContextParts {
+            created_at: Some(source_created_at()),
+            creator: None,
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        FIXTURE_TEXT,
+    )
+    .expect("the fixture source context is valid");
     let sealed_source_context = seal_encode_source_context(
         Some(&keys),
         scope(),
@@ -424,10 +437,10 @@ fn a_replayed_memorys_row_is_readable_after_replay_and_after_a_clean_restart() {
         "the subject the RECORD named, not whatever identity is connected now",
     );
     let source = after_replay
-        .open_source_context(db.subject_keys())
+        .open_source_context(db.subject_keys(), FIXTURE_TEXT)
         .expect("the replayed source context opens under the memory key")
         .expect("replay preserves the source context");
-    assert_eq!(source.said_at(), Some(&SAID_AT));
+    assert_eq!(source.created_at(), Some(&source_created_at()));
     drop(db);
 
     let reopened = env.open();
@@ -915,7 +928,7 @@ fn a_replayed_memorys_bundle_is_readable_after_restart() {
     let bundle = open_bundle(&db, id).expect("replay seals a write-artifact bundle");
     let stage = bundle.record.as_ref().expect("the record stage is rebuilt");
     assert_eq!(stage.memory_id, u128::from_be_bytes(id.to_be_bytes()));
-    assert_eq!(stage.said_at, Some(SAID_AT));
+    assert_eq!(stage.created_at, Some((&source_created_at()).into()));
     assert_eq!(stage.text_len as usize, FIXTURE_TEXT.len());
     assert_eq!(stage.vector_dim as usize, brain_core::VECTOR_DIM);
     assert!(

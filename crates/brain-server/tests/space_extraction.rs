@@ -548,7 +548,7 @@ async fn extraction_fills_the_space_graph() {
         .iter()
         .find(|item| item.memory_id == memory)
         .expect("the memory lists");
-    assert!(listed.said_at.is_none(), "the memory has no source time");
+    assert!(listed.created_at.is_none(), "the memory has no source time");
     assert_eq!(
         usize::try_from(listed.entity_count).expect("mention count fits usize"),
         view.graph_entities.len(),

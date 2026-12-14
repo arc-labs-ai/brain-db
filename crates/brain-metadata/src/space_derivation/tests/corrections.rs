@@ -123,7 +123,10 @@ fn body_round_trips_retractions_and_resolutions() {
         derivation.origin(),
         Some(SUBJECT),
         AT,
-        &sealed,
+        DerivationSeal {
+            bytes: &sealed,
+            source_text: None,
+        },
         &keys(),
     )
     .unwrap();

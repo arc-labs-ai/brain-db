@@ -1,305 +1,202 @@
 use std::collections::HashMap;
 
-use brain_core::nodes::assertion::AssertionTime;
 use brain_core::nodes::assertion_derivation::{
-    AdmissionReason, CandidateOutcome, ComposedCandidate, DetectedSpans, ProposedTime,
-    ProposedTimeUse, VerifiedCitation,
+    AdmissionReason, AssertionId, DerivationError, DerivationKey, SchemaGenerationId,
+    MAX_DERIVATION_CANDIDATES,
 };
-use brain_core::nodes::source_context::SourceContext;
-use brain_core::time::{
-    resolve_in_calendar, AnchorFailure, EventTime, Hemisphere, RelativeAnchor, RelativeTimeAnchor,
-    SourceTime, Span, TimeExpression, UnknownTimeReason, ZoneOffset,
+use brain_core::nodes::{
+    Assertion, AssertionTimeBounds, CitedValue, Quantity, QuantityUnit, QuantityValue, Value,
 };
-use smallvec::SmallVec;
 
-type TimeOutcome = Result<AssertionTime, AdmissionReason>;
-type Dependencies = SmallVec<[usize; 3]>;
+type Dependencies = Vec<(usize, AdmissionReason)>;
+type TimeOutcome = Result<Option<AssertionTimeBounds>, AdmissionReason>;
 
 pub struct ValidatedCandidateGraph<'a> {
-    rows: &'a [ComposedCandidate],
-    times: Vec<Result<CandidateTimes<'a>, AdmissionReason>>,
+    rows: Vec<&'a Assertion>,
+    by_id: HashMap<u32, usize>,
+    edges: Vec<Dependencies>,
+    checks: Vec<Result<(), AdmissionReason>>,
     order: Vec<usize>,
 }
 
 impl<'a> ValidatedCandidateGraph<'a> {
-    pub fn new(rows: &'a [ComposedCandidate], text: &str, findings: &DetectedSpans) -> Self {
-        let by_ordinal: HashMap<_, _> = rows
+    pub fn new(
+        key: DerivationKey,
+        schema: SchemaGenerationId,
+        rows: impl ExactSizeIterator<Item = &'a Assertion>,
+    ) -> Result<Self, DerivationError> {
+        let count = rows.len();
+        if count > MAX_DERIVATION_CANDIDATES {
+            return Err(DerivationError::Limit {
+                rows: "assertion dependencies",
+                count,
+                limit: MAX_DERIVATION_CANDIDATES,
+            });
+        }
+        let rows: Vec<_> = rows.collect();
+        let mut by_id = HashMap::with_capacity(count);
+        for (index, row) in rows.iter().enumerate() {
+            if row.id() == 0 || row.schema_generation() != schema {
+                return Err(DerivationError::AssertionMembership(row.id()));
+            }
+            if by_id.insert(row.id(), index).is_some() {
+                return Err(DerivationError::DuplicateOrdinal(row.id()));
+            }
+        }
+        let quantities: Vec<Vec<_>> = rows
             .iter()
-            .enumerate()
-            .map(|(index, row)| (row.ordinal, index))
-            .collect();
-        let mut times: Vec<_> = rows
-            .iter()
-            .map(|row| match &row.outcome {
-                CandidateOutcome::Decoded(candidate) => {
-                    CandidateTimes::new(candidate.times(), text, findings, &by_ordinal)
-                }
-                CandidateOutcome::Rejected(reason) => {
-                    Err(AdmissionReason::ComposeRejected(*reason))
-                }
-            })
-            .collect();
-        let edges: Vec<_> = times
-            .iter()
-            .map(|candidate| {
-                candidate
-                    .as_ref()
-                    .ok()
-                    .into_iter()
-                    .flat_map(CandidateTimes::dependencies)
+            .map(|row| {
+                values(row)
+                    .filter_map(|value| match value {
+                        Value::Quantity(quantity) => Some(quantity.as_ref()),
+                        _ => None,
+                    })
                     .collect()
             })
             .collect();
+        let mut edges = vec![Dependencies::new(); count];
+        let mut checks = Vec::with_capacity(count);
+        for (index, row) in rows.iter().enumerate() {
+            let mut dependency = |id: AssertionId, missing| {
+                if id.memory_id() != key.memory_id() {
+                    return Err(AdmissionReason::OutOfScopeReference);
+                }
+                if id.generation() != key.generation() {
+                    return Err(AdmissionReason::StaleReference);
+                }
+                let target = *by_id.get(&id.ordinal()).ok_or(missing)?;
+                if target == index {
+                    return Err(AdmissionReason::CyclicReference);
+                }
+                edges[index].push((target, missing));
+                Ok(target)
+            };
+            checks.push(check_references(row, &quantities, &mut dependency));
+            edges[index].sort_by_key(|&(index, _)| index);
+            edges[index].dedup_by_key(|(index, _)| *index);
+        }
         let order = dependency_order(&edges);
-        refuse_cycles(&edges, &order, &mut times);
-        Self { rows, times, order }
+        refuse_cycles(&edges, &order, &mut checks);
+        Ok(Self {
+            rows,
+            by_id,
+            edges,
+            checks,
+            order,
+        })
     }
 
-    pub fn resolve_times(
-        self,
-        source: Option<&SourceContext>,
-        mut check_admission: impl FnMut(u32, &AssertionTime) -> Result<(), AdmissionReason>,
-    ) -> Vec<(u32, TimeOutcome)> {
-        let rows = self.rows;
-        let calendar = Calendar {
-            said_at: source.and_then(SourceContext::said_at),
-            hemisphere: source
-                .and_then(SourceContext::locale)
-                .and_then(|locale| locale.region())
-                .and_then(Hemisphere::from_region),
-        };
-        let mut events = vec![None; rows.len()];
-        let mut outcomes = vec![None; rows.len()];
+    pub fn resolve_times(self) -> Vec<(u32, TimeOutcome)> {
+        let mut outcomes = vec![Ok(None); self.rows.len()];
         for index in self.order {
-            let outcome = self.times[index].as_ref().map_err(|reason| *reason);
-            outcomes[index] = Some(outcome.and_then(|times| {
-                let event = times
-                    .event
-                    .as_ref()
-                    .map(|time| time.resolve(&calendar, &events))
-                    .unwrap_or_else(|| {
-                        ResolvedEvent::from(EventTime::Unknown(UnknownTimeReason::NoExpression))
-                    });
-                let validity = times
-                    .validity
-                    .as_ref()
-                    .map(|time| time.resolve(&calendar, &events).time);
-                let time = AssertionTime::new(event.time, validity)
-                    .map_err(|_| AdmissionReason::InvalidAssertion)?;
-                check_admission(rows[index].ordinal, &time)?;
-                events[index] = Some(event);
-                Ok(time)
-            }));
-        }
-        rows.iter()
-            .zip(outcomes)
-            .filter_map(|(row, outcome)| match row.outcome {
-                CandidateOutcome::Decoded(_) => {
-                    Some((row.ordinal, outcome.expect("every candidate was visited")))
+            outcomes[index] = self.checks[index].and_then(|()| {
+                if let Some((_, reason)) = self.edges[index]
+                    .iter()
+                    .find(|&&(dependency, _)| outcomes[dependency].is_err())
+                {
+                    return Err(*reason);
                 }
-                CandidateOutcome::Rejected(_) => None,
-            })
+                Ok(self.rows[index].time().map(|time| {
+                    time.resolve(|id| outcomes[*self.by_id.get(&id.ordinal())?].ok()?)
+                }))
+            });
+        }
+        self.rows
+            .into_iter()
+            .zip(outcomes)
+            .map(|(row, result)| (row.id(), result))
             .collect()
     }
 }
 
-#[derive(Default)]
-struct CandidateTimes<'a> {
-    event: Option<CheckedTime<'a>>,
-    validity: Option<CheckedTime<'a>>,
+fn values(row: &Assertion) -> impl Iterator<Item = &Value> {
+    fillers(row).map(|filler| &filler.value)
 }
 
-impl<'a> CandidateTimes<'a> {
-    fn new(
-        proposed: &'a [ProposedTime],
-        text: &str,
-        findings: &DetectedSpans,
-        by_ordinal: &HashMap<u32, usize>,
-    ) -> Result<Self, AdmissionReason> {
-        let mut times = Self::default();
-        for proposal in proposed {
-            let time = CheckedTime::new(proposal, text, findings, by_ordinal)?;
-            let axis = match proposal {
-                ProposedTime::Expression {
-                    use_as: ProposedTimeUse::ValidFrom | ProposedTimeUse::ValidUntil,
-                    ..
-                }
-                | ProposedTime::BetweenAssertions { .. } => &mut times.validity,
-                _ => &mut times.event,
-            };
-            if axis.replace(time).is_some() {
-                return Err(AdmissionReason::InvalidAssertion);
-            }
-        }
-        Ok(times)
-    }
-
-    fn dependencies(&self) -> impl Iterator<Item = usize> + '_ {
-        self.event
+fn fillers(row: &Assertion) -> impl Iterator<Item = &CitedValue> {
+    row.roles().iter().map(|role| role.filler()).chain(
+        row.circumstances()
             .iter()
-            .chain(&self.validity)
-            .flat_map(CheckedTime::dependencies)
-            .flatten()
-    }
+            .map(|circumstance| circumstance.filler()),
+    )
 }
 
-enum CheckedTime<'a> {
-    Expression {
-        expression: &'a TimeExpression,
-        use_as: ProposedTimeUse,
-        local: Option<LocalReference>,
-    },
-    Between {
-        start: LocalReference,
-        end: LocalReference,
-        quote: Span,
-    },
-    After {
-        anchor: LocalReference,
-        quote: Span,
-    },
-    ObservedAsOf,
-    Unanchored,
-}
-
-impl<'a> CheckedTime<'a> {
-    fn new(
-        proposal: &'a ProposedTime,
-        text: &str,
-        findings: &DetectedSpans,
-        by_ordinal: &HashMap<u32, usize>,
-    ) -> Result<Self, AdmissionReason> {
-        let quote = proposal
-            .verify_quote(findings, text)
-            .map_err(|_| AdmissionReason::InvalidCitation)?;
-        let required_quote = || {
-            quote
-                .map(VerifiedCitation::span)
-                .ok_or(AdmissionReason::InvalidCitation)
-        };
-        let reference = |ordinal| {
-            let index = *by_ordinal
-                .get(&ordinal)
-                .ok_or(AdmissionReason::InvalidReference)?;
-            Ok(LocalReference { ordinal, index })
-        };
-        Ok(match proposal {
-            ProposedTime::Expression {
-                expression, use_as, ..
-            } => Self::Expression {
-                expression,
-                use_as: *use_as,
-                local: match expression.relative_anchor() {
-                    Some(RelativeAnchor::Assertion(ordinal)) => Some(reference(ordinal)?),
-                    _ => None,
-                },
-            },
-            ProposedTime::BetweenAssertions { start, end, .. } => Self::Between {
-                start: reference(*start)?,
-                end: reference(*end)?,
-                quote: required_quote()?,
-            },
-            ProposedTime::AfterAssertion { anchor, .. } => Self::After {
-                anchor: reference(*anchor)?,
-                quote: required_quote()?,
-            },
-            ProposedTime::ObservedAsOf => Self::ObservedAsOf,
-            ProposedTime::Unanchored { .. } => Self::Unanchored,
-        })
+pub fn validate_source(row: &Assertion, text: &str) -> Result<(), AdmissionReason> {
+    let invalid = AdmissionReason::InvalidCitation;
+    row.span().slice(text).map_err(|_| invalid)?;
+    if let Some(predicate) = row.predicate() {
+        predicate.validate_for_text(text).map_err(|_| invalid)?;
     }
-
-    fn dependencies(&self) -> [Option<usize>; 2] {
-        match self {
-            Self::Expression { local, .. } => [local.map(|reference| reference.index), None],
-            Self::Between { start, end, .. } => [Some(start.index), Some(end.index)],
-            Self::After { anchor, .. } => [Some(anchor.index), None],
-            Self::ObservedAsOf | Self::Unanchored => [None, None],
+    for step in row.attribution() {
+        if let Some(span) = step.span {
+            span.slice(text).map_err(|_| invalid)?;
         }
     }
-
-    fn resolve(&self, calendar: &Calendar<'_>, events: &[Option<ResolvedEvent>]) -> ResolvedEvent {
-        match *self {
-            Self::Expression {
-                expression,
-                use_as,
-                local,
-            } => {
-                let relative = local.and_then(|reference| reference.anchor(events));
-                let time = resolve_in_calendar(
-                    expression,
-                    calendar.said_at,
-                    relative.map(|(anchor, _)| anchor),
-                    calendar.hemisphere,
-                );
-                let zone = match expression.relative_anchor() {
-                    Some(RelativeAnchor::SaidAt) => calendar.said_at.and_then(|time| time.zone()),
-                    Some(RelativeAnchor::Assertion(_)) => relative.and_then(|(_, zone)| zone),
-                    None => None,
-                };
-                let time = match use_as {
-                    ProposedTimeUse::Event => time,
-                    ProposedTimeUse::ValidFrom => time.valid_from(),
-                    ProposedTimeUse::ValidUntil => time.valid_until(),
-                };
-                ResolvedEvent { time, zone }
-            }
-            Self::Between { start, end, quote } => {
-                let time = match (start.anchor(events), end.anchor(events)) {
-                    (Some((start, _)), Some((end, _))) => start.between(end, quote),
-                    _ => missing_anchor(),
-                };
-                time.into()
-            }
-            Self::After { anchor, quote } => match anchor.anchor(events) {
-                Some((anchor, zone)) => ResolvedEvent {
-                    time: anchor.after(quote),
-                    zone,
-                },
-                None => missing_anchor().into(),
-            },
-            Self::ObservedAsOf => EventTime::observed_as_of(calendar.said_at).into(),
-            Self::Unanchored => missing_anchor().into(),
+    for filler in fillers(row) {
+        filler.validate_for_text(text).map_err(|_| invalid)?;
+        if let Value::Time(time) = &filler.value {
+            time.validate_for_text(text).map_err(|_| invalid)?;
         }
     }
+    Ok(())
 }
 
-fn missing_anchor() -> EventTime {
-    EventTime::Unknown(UnknownTimeReason::MissingAnchor(AnchorFailure::Absent))
-}
-
-struct Calendar<'a> {
-    said_at: Option<&'a SourceTime>,
-    hemisphere: Option<Hemisphere>,
-}
-
-#[derive(Clone, Copy)]
-struct LocalReference {
-    ordinal: u32,
-    index: usize,
-}
-
-impl LocalReference {
-    fn anchor(
-        self,
-        events: &[Option<ResolvedEvent>],
-    ) -> Option<(RelativeTimeAnchor, Option<ZoneOffset>)> {
-        let ResolvedEvent { time, zone } = events[self.index]?;
-        Some((
-            RelativeTimeAnchor::new(self.ordinal, time, zone).ok()?,
-            zone,
-        ))
+fn check_references(
+    row: &Assertion,
+    quantities: &[Vec<&Quantity>],
+    dependency: &mut impl FnMut(AssertionId, AdmissionReason) -> Result<usize, AdmissionReason>,
+) -> Result<(), AdmissionReason> {
+    for link in row.links() {
+        dependency(link.target, AdmissionReason::InvalidLink)?;
     }
+    for value in values(row) {
+        match value {
+            Value::Assertion(id) => {
+                dependency(*id, AdmissionReason::InvalidReference)?;
+            }
+            Value::Time(time) => {
+                if let Some(anchor) = time.anchor() {
+                    dependency(anchor.target(), AdmissionReason::InvalidTimeAnchor)?;
+                }
+            }
+            Value::Quantity(quantity) => {
+                if let Some(reference) = quantity.subset_of() {
+                    let invalid = AdmissionReason::InvalidQuantityReference;
+                    let total = quantities[dependency(reference.assertion, invalid)?]
+                        .get(usize::from(reference.ordinal))
+                        .ok_or(invalid)?;
+                    check_subset(quantity, total)?;
+                }
+            }
+            Value::Entity { .. } | Value::Literal(_) => {}
+        }
+    }
+    Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct ResolvedEvent {
-    time: EventTime,
-    zone: Option<ZoneOffset>,
+fn check_subset(subset: &Quantity, total: &Quantity) -> Result<(), AdmissionReason> {
+    let compatible_units =
+        |left: &QuantityUnit, right: &QuantityUnit| match (&left.code, &right.code) {
+            (Some(left), Some(right)) => left == right,
+            _ => left.text == right.text,
+        };
+    if subset.property() != total.property()
+        || !compatible_units(subset.unit(), total.unit())
+        || QuantityValue::compare_decimals(
+            quantity_upper(subset.value()),
+            quantity_upper(total.value()),
+        )
+        .map_or(true, |order| order.is_gt())
+    {
+        return Err(AdmissionReason::InvalidQuantityReference);
+    }
+    Ok(())
 }
 
-impl From<EventTime> for ResolvedEvent {
-    fn from(time: EventTime) -> Self {
-        Self { time, zone: None }
+fn quantity_upper(value: &QuantityValue) -> &str {
+    match value {
+        QuantityValue::Value(value) => value,
+        QuantityValue::Range { high, .. } => high,
     }
 }
 
@@ -313,7 +210,7 @@ fn dependency_order(edges: &[Dependencies]) -> Vec<usize> {
         }
         stack.push((root, 0));
         while let Some((node, next)) = stack.last_mut() {
-            if let Some(&dependency) = edges[*node].get(*next) {
+            if let Some(&(dependency, _)) = edges[*node].get(*next) {
                 *next += 1;
                 if !std::mem::replace(&mut visited[dependency], true) {
                     stack.push((dependency, 0));
@@ -327,15 +224,14 @@ fn dependency_order(edges: &[Dependencies]) -> Vec<usize> {
     order
 }
 
-/// A rejected cycle leaves its dependents eligible with missing anchors.
 fn refuse_cycles(
     edges: &[Dependencies],
     order: &[usize],
-    times: &mut [Result<CandidateTimes<'_>, AdmissionReason>],
+    checks: &mut [Result<(), AdmissionReason>],
 ) {
     let mut dependents = vec![Vec::new(); edges.len()];
     for (index, dependencies) in edges.iter().enumerate() {
-        for &dependency in dependencies {
+        for &(dependency, _) in dependencies {
             dependents[dependency].push(index);
         }
     }
@@ -356,9 +252,9 @@ fn refuse_cycles(
                 }
             }
         }
-        if component.len() > 1 || edges[root].contains(&root) {
+        if component.len() > 1 {
             for &node in &component {
-                times[node] = Err(AdmissionReason::CyclicReference);
+                checks[node] = Err(AdmissionReason::CyclicReference);
             }
         }
     }

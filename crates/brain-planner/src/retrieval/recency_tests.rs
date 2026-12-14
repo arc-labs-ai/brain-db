@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use brain_core::nodes::source_context::SourceContext;
-use brain_core::time::{SourceTime, TimePrecision, ZoneOffset};
+use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts, Zone};
+use brain_core::time::{TimePoint, TimePrecision, ZoneOffset};
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_index::RankedItemId;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
@@ -49,16 +49,25 @@ fn put_memory(metadata: &MetadataDb, id: MemoryId, said_at: Option<u64>, created
     );
     let context = said_at.map(|nanos| {
         SourceContext::new(
-            Some(SourceTime::Instant {
-                nanos: i128::from(nanos),
-                precision: TimePrecision::Nanos,
-                zone: Some(ZoneOffset::UTC),
-            }),
-            None,
-            None,
-            None,
-            None,
-            Vec::new(),
+            SourceContextParts {
+                created_at: Some(
+                    CreatedAt::new(
+                        TimePoint::Instant(i128::from(nanos)),
+                        TimePrecision::Nanos,
+                        Some(Zone::Offset(ZoneOffset::UTC)),
+                    )
+                    .unwrap(),
+                ),
+                creator: None,
+                submitter: None,
+                audience: Vec::new(),
+                source: None,
+                attachments: Vec::new(),
+                lang: None,
+                region: None,
+                segments: Vec::new(),
+            },
+            "",
         )
         .unwrap()
     });

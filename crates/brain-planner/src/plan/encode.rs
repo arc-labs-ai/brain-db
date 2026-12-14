@@ -23,6 +23,7 @@ pub struct EncodePlan {
     pub shard: ShardId,
     pub idempotency_check: IdempotencyCheckStep,
     pub embedding: EmbeddingStep,
+    pub created_at: Option<brain_core::nodes::CreatedAt>,
     pub context_resolution: ContextResolutionStep,
     pub allocation: SlotAllocationStep,
     pub wal_append: WalAppendStep,

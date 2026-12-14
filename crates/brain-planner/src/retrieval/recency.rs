@@ -14,7 +14,7 @@
 //!   relevance. The term is sized in RRF units, so under the
 //!   score-normalising fusion methods it is a smaller nudge still.
 //! - **Exponential decay on source time.** Age runs from the start of
-//!   the said-at precision interval to the reference instant. A memory
+//!   the `created_at` precision interval to the reference instant. A memory
 //!   one half-life old gets half the freshness boost. A future source
 //!   time gets full freshness. An absent or incomparable clock contributes
 //!   no boost.
@@ -35,7 +35,7 @@ use brain_metadata::tables::memory_payload::MemoryPayloadError;
 use brain_metadata::MetadataDb;
 use redb::ReadableTable;
 
-use crate::retrieval::filters::{read_said_at, source_time_interval};
+use crate::retrieval::filters::{read_created_at, source_time_interval};
 use crate::retrieval::fusion::{sort_by_fused_score, FusedItem};
 
 /// Half-life of the recency boost, in days. A memory whose source time is
@@ -102,7 +102,8 @@ pub fn apply_recency_boost(
             .map(|g| g.value());
         let Some(row) = row else { continue };
 
-        let Some(TimePoint::Instant(start)) = read_said_at(&row, keys)?
+        let Some(TimePoint::Instant(start)) = read_created_at(&rtxn, &row, keys)?
+            .as_ref()
             .and_then(source_time_interval)
             .and_then(|interval| interval.start().point())
         else {

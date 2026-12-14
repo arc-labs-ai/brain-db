@@ -65,7 +65,7 @@ fn main() {
         let recon = space_timeline_key(
             row.namespace_id,
             row.space_id_bytes,
-            row.created_at_unix_nanos,
+            row.ingested_at,
             row.session_id,
             row.memory_id_bytes,
         );
@@ -93,7 +93,7 @@ fn main() {
                 examples += 1;
                 println!(
                     "MISMATCH: key(ns={key_ns} created={key_created} ctx={key_ctx}) vs row(ns={} created={} ctx={})",
-                    row.namespace_id, row.created_at_unix_nanos, row.session_id
+                    row.namespace_id, row.ingested_at, row.session_id
                 );
             }
         }

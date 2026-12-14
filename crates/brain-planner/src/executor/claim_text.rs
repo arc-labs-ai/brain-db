@@ -1,4 +1,5 @@
-use brain_core::{EntityId, Polarity, StatementObject, StatementValue};
+use brain_core::nodes::{statement::EvidenceSpan, Assertion};
+use brain_core::{EntityId, MemoryId, Polarity, StatementObject, StatementValue};
 
 /// The scalar display and optional entity reference of a claim object.
 pub fn claim_object_display(object: &StatementObject) -> (String, Option<EntityId>) {
@@ -17,41 +18,48 @@ pub fn claim_object_display(object: &StatementObject) -> (String, Option<EntityI
     (text, None)
 }
 
-/// Denial renders likes as “does not like”, has as “does not have”, and is as
-/// “is not”. Every other denied predicate uses `not (subject predicate object)`.
-pub fn fact_text(subject: &str, predicate: &str, object: &str, polarity: Polarity) -> String {
-    let predicate = match (polarity, predicate) {
-        (Polarity::Affirmed, predicate) => predicate,
-        (Polarity::Denied, "likes") => "does not like",
-        (Polarity::Denied, "has") => "does not have",
-        (Polarity::Denied, "is") => "is not",
-        (Polarity::Denied, predicate) => return format!("not ({subject} {predicate} {object})"),
-    };
-    format!("{subject} {predicate} {object}")
+/// Assertion display text and its proof in the original memory.
+pub struct CitedClaim<'a> {
+    text: &'a str,
+    witness: EvidenceSpan,
+}
+
+impl<'a> CitedClaim<'a> {
+    pub fn new(assertion: &'a Assertion, memory: MemoryId, source: &str) -> Option<Self> {
+        let span = assertion.span();
+        let witness = EvidenceSpan::new(memory, source, span.start(), span.end()).ok()?;
+        Some(Self {
+            text: assertion.text(),
+            witness,
+        })
+    }
+
+    pub const fn text(&self) -> &'a str {
+        self.text
+    }
+
+    pub const fn witness(&self) -> EvidenceSpan {
+        self.witness
+    }
+}
+
+/// A separately authored statement has a typed polarity and a structured object.
+pub fn authored_fact_text(
+    subject: &str,
+    predicate: &str,
+    object: &str,
+    polarity: Polarity,
+) -> String {
+    match polarity {
+        Polarity::Affirmed => format!("{subject} {predicate} {object}"),
+        Polarity::Denied => format!("not ({subject} {predicate} {object})"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_core::{MemoryId, StatementId};
-
-    #[test]
-    fn matched_statements_render_cap_predicate_text() {
-        for (predicate, object, polarity, expected) in [
-            ("has", "a cat", Polarity::Denied, "Ana does not have a cat"),
-            ("is", "tall", Polarity::Denied, "Ana is not tall"),
-            ("likes", "coffee", Polarity::Affirmed, "Ana likes coffee"),
-            (
-                "likes",
-                "coffee",
-                Polarity::Denied,
-                "Ana does not like coffee",
-            ),
-            ("passes", "salt", Polarity::Denied, "not (Ana passes salt)"),
-        ] {
-            assert_eq!(fact_text("Ana", predicate, object, polarity), expected);
-        }
-    }
+    use brain_core::StatementId;
 
     #[test]
     fn matched_statements_render_cap_object_display() {

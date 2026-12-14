@@ -13,7 +13,7 @@ use std::sync::Arc;
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason,
 };
-use brain_core::nodes::source_context::{SourceContext, SourceIdentity};
+use brain_core::nodes::source_context::SourceIdentity;
 use brain_metadata::api_keys::bits;
 use brain_planner::executor::{RecallTraceSink, TraceLimits, TraceRow};
 use brain_protocol::ops::assertion_read::{
@@ -156,15 +156,22 @@ fn omitted(value: &Value, name: &str) {
 fn encode(space: Space, text: &str, session_id: u64, wait: WaitMode) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
         source_context: Some(
-            SourceContext::new(
-                None,
-                None,
-                Some(SourceIdentity::new("Ada".into()).unwrap()),
-                None,
-                None,
-                Vec::new(),
+            (&brain_core::nodes::SourceContext::new(
+                brain_core::nodes::SourceContextParts {
+                    created_at: None,
+                    creator: Some(SourceIdentity::new("Ada".into()).unwrap()),
+                    submitter: None,
+                    audience: Vec::new(),
+                    source: None,
+                    attachments: Vec::new(),
+                    lang: None,
+                    region: None,
+                    segments: Vec::new(),
+                },
+                text,
             )
-            .unwrap(),
+            .unwrap())
+                .into(),
         ),
         text: text.into(),
         session_id,
@@ -370,7 +377,7 @@ async fn inspect_receipt_and_postings(
         assertion_inspect.assertions()[0].schema_generation_id,
         receipt.schema_generation_id
     );
-    assert_eq!(view.source_context.as_ref().unwrap().said_at(), None);
+    assert_eq!(view.source_context.as_ref().unwrap().created_at, None);
     let diagnostics = view
         .diagnostics
         .as_ref()

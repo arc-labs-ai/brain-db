@@ -224,7 +224,7 @@ pub async fn fetch_extractor_context(
             memory_id: neighbor_id,
             text: truncate_to_chars(&text, NEIGHBOR_TEXT_CHAR_CAP),
             similarity_score: hit.score,
-            created_at_unix_nanos: row.created_at_unix_nanos,
+            created_at_unix_nanos: row.ingested_at,
         });
     }
     drop(rtxn);

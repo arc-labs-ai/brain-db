@@ -1,6 +1,13 @@
 use std::collections::VecDeque;
 
-use brain_core::{nodes::statement::EvidenceSpan, RelationId, StatementId};
+use brain_core::{
+    nodes::{
+        assertion_derivation::AssertionId, statement::EvidenceSpan, Assertion, AssertionTimeBound,
+        AssertionTimeBounds, Fallback,
+    },
+    time::TimePoint,
+    RelationId, StatementId,
+};
 use brain_index::tantivy_shard::retriever::LexicalDocumentKind;
 use brain_index::tantivy_shard::tokenizer::lexical_query_terms;
 use brain_index::{
@@ -17,7 +24,7 @@ use brain_metadata::tables::relation::{relation_flags, RELATION_METADATA_TABLE};
 use brain_metadata::tables::statement::decode_object;
 use brain_metadata::{
     event_postings, read_derived_search_document, DerivedDocumentKind, DerivedDocumentPath,
-    EventLookup, EventPostingStart, EventProjection, SpaceDerivationError,
+    EventLookup, EventPostingStart, EventProjection, SpaceAssertionTable, SpaceDerivationError,
 };
 use brain_protocol::ops::memory::{
     RecallTraceAdmission, RecallTraceClause, RecallTraceClauseKind, RecallTraceClauseOccurrence,
@@ -26,7 +33,7 @@ use brain_protocol::ops::memory::{
 };
 use brain_protocol::MatchedStatement;
 
-use crate::executor::claim_text::{claim_object_display, fact_text};
+use crate::executor::claim_text::{authored_fact_text, claim_object_display, CitedClaim};
 use crate::executor::{RecallTraceSink, TraceRow};
 use crate::plan::recall::{RecallSlots, StatementBucket, StatementKindBudgets, StatementWork};
 
@@ -1226,6 +1233,45 @@ fn document_bucket(kind: DerivedDocumentKind) -> StatementBucket {
 
 type StatementRows = redb::ReadOnlyTable<[u8; 16], StatementMetadata>;
 
+type AssertionProjectionRow = (AssertionId, Assertion, Option<AssertionTimeBounds>);
+
+fn assertion_time_matches(bounds: Option<AssertionTimeBounds>, from: Option<u64>) -> bool {
+    let Some(from) = from.map(i128::from) else {
+        return true;
+    };
+    let Some(bounds) = bounds else {
+        return false;
+    };
+    match bounds.end() {
+        AssertionTimeBound::Known(TimePoint::Instant(end)) => end > from,
+        AssertionTimeBound::Open => matches!(
+            bounds.start(),
+            AssertionTimeBound::Known(TimePoint::Instant(_))
+        ),
+        _ => false,
+    }
+}
+
+fn check_projection(
+    assertion: &Assertion,
+    bounds: Option<AssertionTimeBounds>,
+    from: Option<u64>,
+) -> Result<(), VoteRefusal> {
+    if assertion.nested() {
+        return Err(VoteRefusal::NotVisible);
+    }
+    if !assertion_time_matches(bounds, from) {
+        return Err(VoteRefusal::OutsideTime);
+    }
+    Ok(())
+}
+
+impl StatementMatchRead<'_, '_> {
+    fn assertion_table<'a>(&self, keys: &'a dyn SubjectDataKeys) -> SpaceAssertionTable<'a> {
+        SpaceAssertionTable::for_generation(self.space.identity(), self.scope.namespace(), keys)
+    }
+}
+
 fn resolve_candidate<K, F>(
     view: &StatementMatchRead<'_, '_>,
     rows: &StatementRows,
@@ -1253,7 +1299,7 @@ where
         if statement.statement_id() != id {
             return Ok(Err(VoteRefusal::MissingEvidence));
         }
-        let fact = match view.evidence.fact(&statement, at, view.event_from()) {
+        let fact = match view.evidence.fact(&statement, at, None) {
             Ok(fact) => fact,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -1282,13 +1328,46 @@ where
                     continue;
                 }
             };
+            if !allowance.charge_lookup() {
+                return Ok(Err(VoteRefusal::WorkLimit));
+            }
+            let subject_keys = keys.for_subject(view.read.context, source.subject())?;
+            let assertion: Option<AssertionProjectionRow> = view
+                .assertion_table(subject_keys)
+                .read_for_statement(view.read.snapshot.txn, &source, id, &text)
+                .map_err(index_error)?;
+            let claim = if let Some((_, assertion, bounds)) = &assertion {
+                if let Err(reason) = check_projection(assertion, *bounds, view.event_from()) {
+                    refusal = reason;
+                    continue;
+                }
+                let Some(claim) = CitedClaim::new(assertion, source.memory_id(), &text) else {
+                    refusal = VoteRefusal::MissingEvidence;
+                    continue;
+                };
+                if (citation.start(), citation.end())
+                    != (claim.witness().start(), claim.witness().end())
+                {
+                    continue;
+                }
+                claim.text()
+            } else {
+                if view.event_from().is_some() {
+                    refusal = VoteRefusal::OutsideTime;
+                    continue;
+                }
+                let Some(quote) = text.get(citation.start() as usize..citation.end() as usize)
+                else {
+                    refusal = VoteRefusal::MissingEvidence;
+                    continue;
+                };
+                quote
+            };
             match view
                 .evidence
                 .fact_path(&fact, citation, &source, &text, EvidenceRoute::Fact(id))?
-                .and_then(|path| {
-                    let span = path.witness();
-                    admission.admit(path, &text[span.start() as usize..span.end() as usize])
-                }) {
+                .and_then(|path| admission.admit(path, claim))
+            {
                 Ok(PassageVote::Structured(path)) => {
                     let memory = path.witness().memory_id();
                     cited.insert(memory);
@@ -1305,7 +1384,7 @@ where
         Ok(source) => source,
         Err(reason) => return Ok(Err(reason)),
     };
-    if source.created_at_unix_nanos > at {
+    if source.ingested_at > at {
         return Ok(Err(VoteRefusal::NotLive));
     }
     let source_keys = keys.for_subject(view.read.context, source.subject())?;
@@ -1341,6 +1420,42 @@ where
     let Some(witness) = document.span().in_memory(hit.source, &text) else {
         return Ok(Err(VoteRefusal::MissingEvidence));
     };
+    if !allowance.charge_lookup() {
+        return Ok(Err(VoteRefusal::WorkLimit));
+    }
+    let source_keys = keys.for_subject(view.read.context, source.subject())?;
+    let assertion: Option<AssertionProjectionRow> = view
+        .assertion_table(source_keys)
+        .read_for_document(txn, &source, hit.id, &text)
+        .map_err(index_error)?;
+    let claim = if let Some((_, assertion, bounds)) = &assertion {
+        if let Err(reason) = check_projection(assertion, *bounds, view.event_from()) {
+            return Ok(Err(reason));
+        }
+        let Some(claim) = CitedClaim::new(assertion, hit.source, &text) else {
+            return Ok(Err(VoteRefusal::MissingEvidence));
+        };
+        if claim.witness() != witness {
+            return Ok(Err(VoteRefusal::MissingEvidence));
+        }
+        if matches!(
+            assertion.fallback(),
+            Fallback::Open | Fallback::Unstructured { .. }
+        ) {
+            return match admission {
+                CandidateAdmission::Structured(_) => Ok(Ok(PassageVote::RelevanceOnly(hit.source))),
+                CandidateAdmission::RelevanceOnly { .. } => {
+                    Ok(admission.relevance(hit.source, claim.text()))
+                }
+            };
+        }
+        claim.text()
+    } else {
+        if view.event_from().is_some() {
+            return Ok(Err(VoteRefusal::OutsideTime));
+        }
+        document.text()
+    };
     if let DerivedDocumentPath::Relationship { relation } = document.path() {
         if !allowance.charge_lookup() {
             return Ok(Err(VoteRefusal::WorkLimit));
@@ -1349,11 +1464,11 @@ where
             CandidateAdmission::Structured(slots) => Ok(view
                 .evidence
                 .relationship_path(slots, &source, witness, relation, Some(hit.id), at)?
-                .and_then(|path| admission.admit(path, &text))),
+                .and_then(|path| admission.admit(path, claim))),
             CandidateAdmission::RelevanceOnly { .. } => Ok(check_relationship_source(
                 view, &source, witness, relation, at,
             )?
-            .and_then(|()| admission.relevance(hit.source, document.text()))),
+            .and_then(|()| admission.relevance(hit.source, claim))),
         };
     }
     if let DerivedDocumentPath::Occurrence { event: Some(event) } = document.path() {
@@ -1407,10 +1522,10 @@ where
                         &text,
                         Some(hit.id),
                         at,
-                        view.event_from(),
+                        None,
                         || allowance.charge_citation(),
                     )?
-                    .and_then(|path| admission.admit(path, document.text()))
+                    .and_then(|path| admission.admit(path, claim))
                 {
                     Ok(vote) => return Ok(Ok(vote)),
                     Err(reason) => refusal = reason,
@@ -1426,7 +1541,7 @@ where
         }
     }
     if document.facts().is_empty() {
-        return Ok(admission.relevance(hit.source, document.text()));
+        return Ok(admission.relevance(hit.source, claim));
     }
     let kind = match document.kind() {
         DerivedDocumentKind::Occurrence => TraceDocumentKind::Occurrence,
@@ -1445,7 +1560,7 @@ where
         if statement.statement_id() != id {
             continue;
         }
-        let fact = match view.evidence.fact(&statement, at, view.event_from()) {
+        let fact = match view.evidence.fact(&statement, at, None) {
             Ok(fact) => fact,
             Err(reason) => {
                 refusal = reason;
@@ -1470,7 +1585,7 @@ where
             match view
                 .evidence
                 .fact_path(&fact, citation, &source, &text, route)?
-                .and_then(|path| admission.admit(path, document.text()))
+                .and_then(|path| admission.admit(path, claim))
             {
                 Ok(vote) => return Ok(Ok(vote)),
                 Err(reason) => refusal = reason,
@@ -1515,12 +1630,6 @@ fn check_relationship_source(
     {
         return Ok(Err(VoteRefusal::NotLive));
     }
-    if view
-        .event_from()
-        .is_some_and(|from| row.valid_from_unix_nanos.is_some_and(|start| start < from))
-    {
-        return Ok(Err(VoteRefusal::OutsideTime));
-    }
     if witness.memory_id() != source.memory_id()
         || !row.evidence_inline.contains(&source.memory_id_bytes)
     {
@@ -1556,12 +1665,13 @@ impl<'a> StatementProjection<'a> {
     pub fn project(
         &self,
         context: &ExecutionContext<'_>,
-        scope: RowScope,
-        memory: MemoryId,
+        assertions: &SpaceAssertionTable<'_>,
+        source: (&MemoryMetadata, &str),
         keys: &impl SubjectDataKeys,
         ids: &[StatementId],
         text_allowance: &mut u64,
-    ) -> RecallResult<(Vec<MatchedStatement>, bool)> {
+    ) -> RecallResult<(Vec<RenderedStatement>, bool)> {
+        let (source, text) = source;
         project_facts(ids, text_allowance, |id| {
             context.check()?;
             let statement = self
@@ -1569,23 +1679,33 @@ impl<'a> StatementProjection<'a> {
                 .get(id.to_bytes())
                 .map_err(index_error)?
                 .ok_or_else(|| index_error("matched statement missing from snapshot"))?;
+            let assertion = assertions
+                .read_for_statement(self.txn, source, id, text)
+                .map_err(index_error)?;
             render(
                 self.txn,
                 &self.mentions,
-                scope,
-                memory,
+                source,
+                text,
                 &statement.value(),
                 keys,
+                assertion,
             )
         })
     }
 }
 
+pub struct RenderedStatement {
+    pub matched: MatchedStatement,
+    pub time: Option<AssertionTimeBounds>,
+    pub proof: Option<(AssertionId, EvidenceSpan)>,
+}
+
 fn project_facts(
     ids: &[StatementId],
     text_allowance: &mut u64,
-    mut render: impl FnMut(StatementId) -> RecallResult<Option<MatchedStatement>>,
-) -> RecallResult<(Vec<MatchedStatement>, bool)> {
+    mut render: impl FnMut(StatementId) -> RecallResult<Option<RenderedStatement>>,
+) -> RecallResult<(Vec<RenderedStatement>, bool)> {
     let mut seen = HashSet::new();
     let mut facts = Vec::new();
     for &id in ids {
@@ -1599,7 +1719,7 @@ fn project_facts(
             continue;
         }
         if let Some(fact) = render(id)? {
-            let bytes = (fact.text.len() + fact.subject.len()) as u64;
+            let bytes = (fact.matched.text.len() + fact.matched.subject.len()) as u64;
             let Some(remaining) = text_allowance.checked_sub(bytes) else {
                 return Ok((facts, true));
             };
@@ -1613,17 +1733,41 @@ fn project_facts(
 fn render(
     txn: &redb::ReadTransaction,
     mentions: &MentionReads,
-    scope: RowScope,
-    memory: MemoryId,
+    source: &MemoryMetadata,
+    source_text: &str,
     statement: &StatementMetadata,
     keys: &impl SubjectDataKeys,
-) -> RecallResult<Option<MatchedStatement>> {
+    assertion: Option<AssertionProjectionRow>,
+) -> RecallResult<Option<RenderedStatement>> {
+    let scope = RowScope::from_bytes(source.namespace_id, source.space_id_bytes);
+    let memory = source.memory_id();
     if statement.subject_kind != 0 {
         return Ok(None);
     }
     let Some(subject) = mentions.name(scope, memory, statement.subject_entity_bytes, keys)? else {
         return Ok(None);
     };
+    if let Some((id, assertion, time)) = assertion {
+        if assertion.nested() || !matches!(assertion.fallback(), Fallback::Declared) {
+            return Ok(None);
+        }
+        let Some(claim) = CitedClaim::new(&assertion, memory, source_text) else {
+            return Ok(None);
+        };
+        let event_at_unix_nanos = time.and_then(|time| match time.start() {
+            AssertionTimeBound::Known(TimePoint::Instant(start)) => u64::try_from(start).ok(),
+            _ => None,
+        });
+        return Ok(Some(RenderedStatement {
+            matched: MatchedStatement {
+                text: bound_embed_text(claim.text(), claim.text().len()).to_owned(),
+                subject,
+                event_at_unix_nanos,
+            },
+            time,
+            proof: Some((id, claim.witness())),
+        }));
+    }
     let predicate = predicate_get(txn, PredicateId::from(statement.predicate_id))
         .map_err(index_error)?
         .ok_or_else(|| index_error("statement predicate missing"))?;
@@ -1643,12 +1787,16 @@ fn render(
         .rsplit_once(':')
         .map_or(predicate.name.as_str(), |(_, name)| name);
     let predicate_label = name.replace('_', " ");
-    let mut text = fact_text(&subject, &predicate_label, &object_label, polarity);
+    let mut text = authored_fact_text(&subject, &predicate_label, &object_label, polarity);
     text.truncate(bound_embed_text(&text, text.len()).len());
-    Ok(Some(MatchedStatement {
-        text,
-        subject,
-        event_at_unix_nanos: statement.event_at_unix_nanos,
+    Ok(Some(RenderedStatement {
+        matched: MatchedStatement {
+            text,
+            subject,
+            event_at_unix_nanos: statement.event_at_unix_nanos,
+        },
+        time: None,
+        proof: None,
     }))
 }
 
@@ -1731,10 +1879,14 @@ mod tests {
             let mut calls = Vec::new();
             let (facts, exhausted) = project_facts(&candidates, &mut 1_024, |id| {
                 calls.push(id);
-                Ok(Some(MatchedStatement {
-                    text: id.to_bytes()[0].to_string(),
-                    subject: "Ana".to_owned(),
-                    event_at_unix_nanos: None,
+                Ok(Some(RenderedStatement {
+                    matched: MatchedStatement {
+                        text: id.to_bytes()[0].to_string(),
+                        subject: "Ana".to_owned(),
+                        event_at_unix_nanos: None,
+                    },
+                    time: None,
+                    proof: None,
                 }))
             })
             .unwrap();
@@ -1743,7 +1895,7 @@ mod tests {
             assert_eq!(
                 facts
                     .iter()
-                    .map(|fact| fact.text.as_str())
+                    .map(|fact| fact.matched.text.as_str())
                     .collect::<Vec<_>>(),
                 ["1", "2", "3", "4"],
             );

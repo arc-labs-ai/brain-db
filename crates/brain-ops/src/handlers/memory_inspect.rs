@@ -140,7 +140,7 @@ pub fn inspect_resident(
             memory_id: memory_id.raw(),
             text,
             artifact,
-            source_context,
+            source_context: source_context.as_ref().map(Into::into),
             assertion_inspect,
             edges,
             edge_total_count: Some(edge_total_count),

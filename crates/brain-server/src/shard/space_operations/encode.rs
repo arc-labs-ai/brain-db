@@ -40,9 +40,9 @@ use super::errors::{custody_refusal, unavailable};
 use super::registry::JobClass;
 use super::transaction::{buffered_encode_ack, transaction_authority};
 use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError, WriteFault};
+use super::{now_unix_nanos, ContentHitQuery, PayloadKeys, SpaceOperations};
 #[cfg(test)]
 use super::{require_scope, ContentHitQueryInput};
-use super::{ContentHitQuery, PayloadKeys, SpaceOperations};
 
 /// An ENCODE with ACK that inserts one memory unless its request already
 /// has a receipt or its content binds to an existing memory.
@@ -570,11 +570,8 @@ impl SpaceOperations {
                     .records()
                     .memory_id_for_slot(slot)
                     .map_err(unavailable)?;
-                let buffered = prepared.into_buffered_encode(
-                    memory_id,
-                    vector,
-                    brain_ops::clock::now_unix_nanos(),
-                )?;
+                let ingested_at = now_unix_nanos()?;
+                let buffered = prepared.into_buffered_encode(memory_id, vector, ingested_at)?;
                 store.admit_scoped_encode(txn_id, &authority_for_admission, buffered)
             })
             .await?;
@@ -684,8 +681,8 @@ impl EncodeWrite {
                 let request_id = prepared.request_id();
                 let identity = prepared.identity();
                 let subject = prepared.subject().map(MemorySubject::subject);
-                let write =
-                    prepared.into_write(memory_id, *vector, brain_ops::clock::now_unix_nanos())?;
+                let ingested_at = now_unix_nanos()?;
+                let write = prepared.into_write(memory_id, *vector, ingested_at)?;
                 let intent =
                     SpaceEncodeIntent::new(identity, ctx.stores().catalog(), request_id, write)
                         .map_err(unavailable)?;

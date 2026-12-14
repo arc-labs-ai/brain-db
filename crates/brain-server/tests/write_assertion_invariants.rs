@@ -2,24 +2,25 @@
 
 use std::time::Duration;
 
-use brain_core::nodes::assertion::{
-    EntityProvenance, FactType, Modality, Predicate, SlotCitation, SlotRole, SlotValue, SourceRole,
-};
+use brain_core::nodes::assertion::{FactType, Modality};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason, DowngradeReason,
     TimeRejectionPath,
 };
-use brain_core::nodes::source_context::{
-    SourceAttachment, SourceContext, SourceDocument, SourceIdentity,
+use brain_core::nodes::source_context::SourceIdentity;
+use brain_core::nodes::{
+    AssertionKind, AssertionTimeBound, AssertionTimeBounds, Attachment, AudienceMember, Citation,
+    CreatedAt, PredicateResolution, Recurrence, Source, SourceContext, SourceContextParts,
+    StructuralSlot, Zone,
 };
 use brain_core::time::{
-    Alignment, AnchorFailure, Bound, CivilDateTime, Direction, EventTime, RelativeAnchor, Season,
-    SourceTime, Span, TimeAnchor, TimeInterval, TimePoint, TimePrecision, TimeUnit,
-    UnknownTimeReason,
+    Alignment, CivilDateTime, Direction, RelativeAnchor, Season, SourceTime, Span, TimePoint,
+    TimePrecision, TimeUnit,
 };
 use brain_core::MemoryId;
 use brain_protocol::ops::assertion_read::{
-    AdmitReceiptView, ComposeReceiptView, DetectReceiptView,
+    AdmitReceiptView, AssertionFillerView, AssertionInspectRow, AssertionValueView,
+    ComposeReceiptView, DetectReceiptView,
 };
 use serde_json::{json, Value};
 
@@ -49,16 +50,46 @@ fn source(
     listener: Option<&str>,
 ) -> SourceContext {
     let identity = |name: &str| SourceIdentity::new(name.into()).unwrap();
+    let created_at = said_at.map(|time| {
+        match time {
+            SourceTime::Civil { dt, precision } => {
+                CreatedAt::new(TimePoint::Civil(dt), precision, None)
+            }
+            SourceTime::Instant {
+                nanos,
+                precision,
+                zone,
+            } => CreatedAt::new(TimePoint::Instant(nanos), precision, zone.map(Zone::Offset)),
+        }
+        .unwrap()
+    });
     SourceContext::new(
-        said_at,
-        None,
-        speaker.map(identity),
-        listener.map(identity),
-        Some(
-            SourceDocument::new(Some("source-document".into()), Some("Quartz ledger".into()))
-                .unwrap(),
-        ),
-        vec![SourceAttachment::new("image".into(), Some("Vermilion photograph".into())).unwrap()],
+        SourceContextParts {
+            created_at,
+            creator: speaker.map(identity),
+            submitter: None,
+            audience: listener
+                .map(identity)
+                .into_iter()
+                .map(|agent| AudienceMember {
+                    agent,
+                    primary: true,
+                })
+                .collect(),
+            source: Some(Source {
+                id: Some("source-document".into()),
+                title: Some("Quartz ledger".into()),
+                part_of: None,
+            }),
+            attachments: vec![Attachment {
+                text: "Vermilion photograph".into(),
+                media_type: "image/png".into(),
+            }],
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        D29,
     )
     .unwrap()
 }
@@ -218,48 +249,32 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
     let turtles = client.extracted_entity(SPACE, "turtles").await.0;
     let beach = client.extracted_entity(SPACE, "beach").await.0;
     let tampa = client.extracted_entity(SPACE, "Tampa").await.0;
-    let entity = |id, provenance| SlotValue::Entity {
-        id: brain_core::EntityId::from_bytes(id),
-        provenance,
-    };
     for row in [event, state, possession, containment] {
-        assert!(matches!(row.predicate, Predicate::Declared(_)));
+        assert!(is_declared(row));
     }
+    assert_entity(&event.roles()[0], nate, Citation::Creator);
+    assert!(event.roles().iter().any(|role| role.value
+        == AssertionValueView::Literal("took".into())
+        && role.citation == Citation::Span(quote(D29, "took"))));
+    for (id, text) in [(turtles, "turtles"), (beach, "beach")] {
+        let field = event
+            .roles()
+            .iter()
+            .chain(event.circumstances())
+            .find(|role| role.citation == Citation::Span(quote(D29, text)))
+            .unwrap();
+        assert_entity(field, id, Citation::Span(quote(D29, text)));
+    }
+    let time = event.time().expect("cited event time");
+    assert_eq!(time.precision, TimePrecision::Day);
+    assert_eq!(time.span, Some(quote(D29, "yesterday")));
     assert_eq!(
-        event.slots.values(),
-        &[
-            (
-                SlotRole::new(0),
-                entity(nate, EntityProvenance::SourceRole(SourceRole::Speaker))
-            ),
-            (
-                SlotRole::new(1),
-                SlotValue::Literal {
-                    value: brain_core::nodes::assertion::AssertionLiteral::Text,
-                    citation: SlotCitation::Span(quote(D29, "took")),
-                }
-            ),
-            (
-                SlotRole::new(2),
-                entity(turtles, EntityProvenance::Span(quote(D29, "turtles")))
-            ),
-            (
-                SlotRole::new(4),
-                entity(beach, EntityProvenance::Span(quote(D29, "beach")))
-            ),
-        ]
+        time.validate().unwrap().resolve(|_| None).start(),
+        AssertionTimeBound::Known(TimePoint::Civil(date(2022, 11, 10, 0, 0)))
     );
-    assert!(matches!(
-        event.time.event_time(),
-        EventTime::Resolved { interval, precision: TimePrecision::Day, anchor: TimeAnchor::SaidAt, quote: span, .. }
-            if *span == quote(D29, "yesterday")
-                && interval.start().point() == Some(TimePoint::Civil(date(2022, 11, 10, 0, 0)))
-    ));
-    assert_eq!(state.modality, Modality::Habitual);
-    assert_eq!(
-        state.slots.values()[2].1,
-        entity(nate, EntityProvenance::SourceRole(SourceRole::Speaker))
-    );
+    assert_eq!(state.recurrence, Recurrence::Recurring);
+    assert!(state.roles().iter().any(|role| role.citation == Citation::Creator
+        && matches!(role.value, AssertionValueView::Entity { id, .. } if id.to_bytes() == nate)));
     for (from, key, to) in [
         (nate, "assertions:owns", turtles),
         (beach, "assertions:located_in", tampa),
@@ -289,10 +304,7 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
     };
     let lena = client.extracted_entity(SPACE, "Lena").await.0;
     assert_ne!(lena, joanna);
-    assert_eq!(
-        addressed.slots.values()[0].1,
-        entity(lena, EntityProvenance::SourceRole(SourceRole::Listener))
-    );
+    assert_entity(&addressed.roles()[0], lena, Citation::PrimaryAudience);
     assert_eq!(script.calls(), 2);
     server.stop().await;
 }
@@ -324,25 +336,21 @@ async fn assertion_times_anchor_on_said_at() {
     let memory = encode(&mut client, D29, Some(context.clone())).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let record = inspected.artifact.record.as_ref().unwrap();
-    assert_eq!(record.said_at.as_ref(), context.said_at());
-    assert!(record.created_at_unix_nanos > 0);
+    assert_eq!(record.created_at, context.created_at().map(Into::into));
+    assert!(record.ingested_at > 0);
     let [row] = assertions(&inspected).assertions() else {
         panic!("{inspected:?}")
     };
-    let interval = TimeInterval::new(
-        Bound::Closed(TimePoint::Civil(date(2022, 11, 10, 0, 0))),
-        Bound::Closed(TimePoint::Civil(date(2022, 11, 11, 0, 0))),
+    let interval = AssertionTimeBounds::new(
+        AssertionTimeBound::Known(TimePoint::Civil(date(2022, 11, 10, 0, 0))),
+        AssertionTimeBound::Known(TimePoint::Civil(date(2022, 11, 11, 0, 0))),
     )
     .unwrap();
-    let expected = EventTime::Resolved {
-        interval,
-        precision: TimePrecision::Day,
-        approximate: false,
-        quote: quote(D29, "yesterday"),
-        anchor: TimeAnchor::SaidAt,
-    };
-    assert_eq!(*row.time.event_time(), expected);
-    assert_eq!(row.time.validity(), None);
+    let time = row.time().expect("cited event time");
+    assert_eq!(time.validate().unwrap().resolve(|_| None), interval);
+    assert_eq!(time.span, Some(quote(D29, "yesterday")));
+    assert_eq!(time.precision, TimePrecision::Day);
+    assert!(!time.approximate);
     let receipt = assertions(&inspected).receipt.as_ref().unwrap();
     let DetectReceiptView::Completed { findings } = &receipt.detect else {
         panic!("expected completed detection");
@@ -400,24 +408,10 @@ async fn assertion_times_anchor_on_said_at() {
     let memory = encode(&mut client, UNKNOWN, None).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let rows = assertions(&inspected);
-    assert!(
-        inspected
-            .artifact
-            .record
-            .as_ref()
-            .unwrap()
-            .created_at_unix_nanos
-            > 0
-    );
-    assert_eq!(inspected.artifact.record.as_ref().unwrap().said_at, None);
-    assert_eq!(
-        *rows.assertions()[0].time.event_time(),
-        EventTime::Unknown(UnknownTimeReason::NoExpression)
-    );
-    assert_eq!(
-        *rows.assertions()[1].time.event_time(),
-        EventTime::Unknown(UnknownTimeReason::MissingAnchor(AnchorFailure::Absent))
-    );
+    assert!(inspected.artifact.record.as_ref().unwrap().ingested_at > 0);
+    assert_eq!(inspected.artifact.record.as_ref().unwrap().created_at, None);
+    assert!(rows.assertions()[0].time().is_none());
+    assert_unresolved_time(&rows.assertions()[1]);
     let AdmitReceiptView::Completed { outcomes, .. } = &rows.receipt.as_ref().unwrap().admit else {
         panic!("admission receipt missing");
     };
@@ -426,10 +420,7 @@ async fn assertion_times_anchor_on_said_at() {
         .iter()
         .find(|row| row.assertion_id.ordinal() == 4)
         .unwrap();
-    assert_eq!(
-        *unsupported.time.event_time(),
-        EventTime::Unknown(UnknownTimeReason::Unsupported)
-    );
+    assert_unresolved_time(unsupported);
     assert_eq!(outcomes.rows()[3].ordinal, 3);
     assert_eq!(
         outcomes.rows()[3].disposition,
@@ -451,10 +442,7 @@ async fn assertion_times_anchor_on_said_at() {
         .iter()
         .find(|row| row.assertion_id.ordinal() == 2)
         .unwrap();
-    assert_eq!(
-        *row.time.event_time(),
-        EventTime::Unknown(UnknownTimeReason::Ambiguous)
-    );
+    assert_unresolved_time(row);
     server.stop().await;
     let (_, records) = support_derived::active_records(dir.path(), SPACE, None);
     let db = brain_metadata::MetadataDb::open(records).unwrap();
@@ -465,9 +453,9 @@ async fn assertion_times_anchor_on_said_at() {
     };
     let packed = posting.assertion_time().unwrap();
     assert_eq!(packed.assertion_id(event_memory).unwrap(), event_assertion);
-    assert_eq!(packed.event_time().unwrap(), Some(expected));
-    assert_eq!(posting.said_at_unix_nanos(), None);
-    assert!(posting.recorded_at_unix_nanos() >= record.created_at_unix_nanos);
+    assert_eq!(packed.event_time().unwrap().unwrap().bounds, interval);
+    assert_eq!(posting.created_at_unix_nanos(), None);
+    assert!(posting.recorded_at_unix_nanos() >= record.ingested_at);
 }
 
 #[tokio::test]
@@ -545,12 +533,13 @@ async fn every_candidate_is_admitted_or_receipted() {
     );
     assert_eq!(
         outcomes.rows()[1].time_path,
-        Some(TimeRejectionPath::for_proposal(0, "relative.anchor"))
+        Some(TimeRejectionPath::for_field("anchor.target"))
     );
     assert!(outcomes.rows()[0].time_path.is_none());
     let AdmitReceiptView::Completed {
         outcomes,
         downgrades,
+        ..
     } = &receipt.admit
     else {
         panic!("{receipt:?}")
@@ -627,26 +616,28 @@ async fn literals_never_become_entities() {
     let [row] = view.assertions() else {
         panic!("{view:?}")
     };
-    assert!(matches!(row.slots.values()[0].1, SlotValue::Entity { .. }));
-    let literal_slots: Vec<_> = row
-        .slots
-        .values()
+    assert!(matches!(
+        row.roles()[0].value,
+        AssertionValueView::Entity { .. }
+    ));
+    let literal_slots = row
+        .roles()
         .iter()
-        .filter_map(|(_, slot)| match slot {
-            SlotValue::Literal {
-                citation: SlotCitation::Span(span),
-                ..
-            } => Some(span.slice(D29).unwrap()),
+        .chain(row.circumstances())
+        .filter_map(|slot| match (&slot.value, slot.citation) {
+            (AssertionValueView::Literal(_), Citation::Span(span)) => {
+                Some(span.slice(D29).unwrap())
+            }
             _ => None,
         })
-        .collect();
+        .collect::<Vec<_>>();
     assert_eq!(literal_slots, ["peace", "in the craziness of life"]);
     let AdmitReceiptView::Completed { downgrades, .. } = &view.receipt.as_ref().unwrap().admit
     else {
         panic!("admission receipt missing");
     };
     assert_eq!(downgrades.rows().len(), 1);
-    assert_eq!(downgrades.rows()[0].role, SlotRole::new(1));
+    assert_eq!(downgrades.rows()[0].filler, 1);
     assert_eq!(
         downgrades.rows()[0].reason,
         DowngradeReason::MissingEntityEvidence
@@ -715,12 +706,19 @@ async fn predicates_resolve_to_declared_vocabulary() {
         let [row] = assertions(&inspected).assertions() else {
             panic!("{id}: {inspected:?}")
         };
+        let predicate = row.predicate.as_ref().unwrap();
+        assert_eq!(predicate.resolution, PredicateResolution::Open, "{id}");
+        assert_eq!(predicate.text.as_deref(), Some(surface), "{id}");
+        assert_eq!(predicate.span, Some(quote(text, surface)), "{id}");
         assert_eq!(
-            row.predicate,
-            Predicate::open(surface, surface, quote(text, surface)).unwrap(),
+            row.kind,
+            if fact_type == FactType::Event {
+                AssertionKind::Event
+            } else {
+                AssertionKind::State
+            },
             "{id}"
         );
-        assert_eq!(row.fact_type, fact_type, "{id}");
         if id == "F10" {
             assert!(
                 inspected.artifact.keyword_fields.iter().any(|field| {
@@ -747,7 +745,7 @@ async fn predicates_resolve_to_declared_vocabulary() {
     let [row] = view.assertions() else {
         panic!("{view:?}")
     };
-    assert!(matches!(row.predicate, Predicate::Declared(_)));
+    assert!(is_declared(row));
     let diagnostics = inspected.diagnostics.as_ref().unwrap();
     let docs = &diagnostics.relationships.as_ref().unwrap().rows;
     let [doc] = docs.as_slice() else {
@@ -816,17 +814,25 @@ async fn directional_predicates_keep_role_order() {
         ("assertions:located_in", beach, tampa),
         ("assertions:owns", nate, turtles),
     ]) {
-        let [(from_role, SlotValue::Entity { id: from, .. }), (to_role, SlotValue::Entity { id: to, .. })] =
-            row.slots.values()
+        let [from, to] = row.roles() else {
+            panic!("{row:?}")
+        };
+        assert_eq!(
+            (from.slot, to.slot),
+            (StructuralSlot::Subject, StructuralSlot::Object)
+        );
+        let (
+            AssertionValueView::Entity { id: from, .. },
+            AssertionValueView::Entity { id: to, .. },
+        ) = (&from.value, &to.value)
         else {
             panic!("{row:?}")
         };
-        assert_eq!((*from_role, *to_role), (SlotRole::new(0), SlotRole::new(1)));
         assert_eq!(
             (from.to_bytes(), to.to_bytes()),
             (expected_from, expected_to)
         );
-        assert!(matches!(row.predicate, Predicate::Declared(_)));
+        assert!(is_declared(row));
         let edges = relations_from(&mut client, expected_from, key).await;
         let [edge] = edges.as_slice() else {
             panic!("{key}: {edges:?}")
@@ -898,12 +904,7 @@ async fn derivations_follow_assertion_lifecycle() {
     support_assertions::seed_retry(
         dir.path(),
         memory,
-        before
-            .artifact
-            .record
-            .as_ref()
-            .unwrap()
-            .created_at_unix_nanos,
+        before.artifact.record.as_ref().unwrap().ingested_at,
     );
     let (server, mut client) = script.boot(dir.path()).await;
     let Some(replaced) = wait_for_inspect(&mut client, memory, |value| {
@@ -973,10 +974,10 @@ async fn memory_fields_not_in_text() {
     let memory = encode(&mut client, D29, Some(context.clone())).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     assert_eq!(inspected.text, D29);
-    assert_eq!(inspected.source_context.as_ref(), Some(&context));
+    assert_eq!(inspected.source_context.as_ref(), Some(&(&context).into()));
     let record = inspected.artifact.record.as_ref().unwrap();
     assert_eq!(record.text_len as usize, D29.len());
-    assert_eq!(record.said_at.as_ref(), context.said_at());
+    assert_eq!(record.created_at, context.created_at().map(Into::into));
     let memory_terms = &inspected
         .artifact
         .keyword_fields
@@ -1001,4 +1002,25 @@ async fn memory_fields_not_in_text() {
     assert_eq!(inspected.artifact.vector, control.artifact.vector);
     assert_eq!(script.embedding_inputs(), [D29, D29]);
     server.stop().await;
+}
+
+fn is_declared(row: &AssertionInspectRow) -> bool {
+    row.predicate
+        .as_ref()
+        .is_some_and(|predicate| matches!(predicate.resolution, PredicateResolution::Declared(_)))
+}
+
+fn assert_entity(filler: &AssertionFillerView, id: [u8; 16], citation: Citation) {
+    assert!(
+        matches!(filler.value, AssertionValueView::Entity { id: actual, .. } if actual.to_bytes() == id)
+    );
+    assert_eq!(filler.citation, citation);
+}
+
+fn assert_unresolved_time(row: &AssertionInspectRow) {
+    let time = row.time().unwrap().validate().unwrap();
+    assert_eq!(
+        time.resolve(|_| None).start(),
+        AssertionTimeBound::Unresolved
+    );
 }

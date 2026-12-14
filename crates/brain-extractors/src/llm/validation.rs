@@ -108,14 +108,22 @@ impl ResponseSchema {
 
     /// Parse, normalise and validate one model reply.
     pub fn validate(&self, content: &str) -> Result<Value, SchemaViolation> {
-        let mut parsed: Value = parse_json_payload(content).map_err(|e| {
+        let composition = self.raw.pointer("/properties/candidates/items").is_some();
+        let parsed = if composition {
+            serde_json::from_str(content)
+        } else {
+            parse_json_payload(content)
+        };
+        let mut parsed: Value = parsed.map_err(|e| {
             let location = format!("response is not valid JSON: {e}");
             SchemaViolation {
                 feedback: location.clone(),
                 location,
             }
         })?;
-        normalize_nullable_required(&self.raw, &mut parsed);
+        if !composition {
+            normalize_nullable_required(&self.raw, &mut parsed);
+        }
         if let Err(mut errs) = self.validator.validate(&parsed) {
             return Err(match errs.next() {
                 Some(e) => SchemaViolation {
@@ -199,11 +207,7 @@ fn normalize_nullable_required(schema: &Value, response: &mut Value) {
 }
 
 fn schema_admits_null(schema: &Value) -> bool {
-    match schema.get("type") {
-        Some(Value::String(kind)) => kind == "null",
-        Some(Value::Array(types)) => types.iter().any(|kind| kind.as_str() == Some("null")),
-        _ => false,
-    }
+    schema_type_includes(schema.get("type"), "null")
 }
 
 fn schema_type_includes(schema_type: Option<&Value>, expected: &str) -> bool {

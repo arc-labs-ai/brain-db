@@ -499,7 +499,7 @@ impl ResponseBody {
 
 #[cfg(test)]
 mod tests {
-    use brain_core::time::{SourceTime, TimePrecision};
+    use brain_core::time::TimePrecision;
 
     use super::*;
     use crate::envelope::request::{EdgeKindWire, MemoryKindWire, WireMemoryId, WireUuid};
@@ -612,7 +612,7 @@ mod tests {
                 kind: MemoryKindWire::Episodic,
                 space_id: sample_uuid(42),
                 session_id: 1_u64,
-                created_at_unix_nanos: 1_700_000_000_000_000_000,
+                ingested_at: 1_700_000_000_000_000_000,
                 last_accessed_at_unix_nanos: 1_700_000_001_000_000_000,
                 contributing_retrievers: vec![
                     crate::shared::enums::RetrieverNameWire::Semantic,
@@ -631,12 +631,16 @@ mod tests {
                 lsn: 100,
                 flags: 0x1,
                 consolidated_at_unix_nanos: None,
-                said_at: Some(SourceTime::Instant {
-                    nanos: 1_699_990_000_000_000_000,
-                    precision: TimePrecision::Nanos,
-                    zone: None,
-                }),
-                event_time: None,
+                created_at: Some(
+                    (&brain_core::nodes::CreatedAt::new(
+                        brain_core::time::TimePoint::Instant(1_699_990_000_000_000_000),
+                        TimePrecision::Nanos,
+                        None,
+                    )
+                    .unwrap())
+                        .into(),
+                ),
+                promoted_assertion: None,
                 edges_out_count: 2,
                 edges_in_count: 3,
                 graph: None,

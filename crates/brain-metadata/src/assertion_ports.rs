@@ -1,23 +1,21 @@
-#[path = "space_derivation/admission_graph.rs"]
-mod admission_graph;
-
-use brain_core::nodes::assertion::AssertionTime;
 use brain_core::nodes::assertion_derivation::{
-    AdmissionReason, AssertionSchema, AssertionSetRows, ComposedAssertions, ComposedCandidate,
-    DerivationAttemptContext, DerivationError, DerivationGeneration, DerivationKey, DetectedSpans,
-    SchemaGenerationId,
+    AdmissionReason, AssertionSchema, AssertionSetRows, CandidateOutcome, CandidateSlot,
+    ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationError,
+    DerivationGeneration, DerivationKey, DetectedSpans, SchemaGenerationId,
 };
-use brain_core::nodes::source_context::SourceContext;
+use brain_core::nodes::{AssertionTimeBound, AssertionTimeBounds, CreatedAt, SourceContext};
+use brain_core::time::Span;
 use brain_core::NamespaceId;
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 
 use crate::space_schema::SchemaRebuildTicket;
+use crate::tables::scope::RowScope;
 
 /// Stage 3 borrows the same source and schema snapshot used by detection and composition.
 pub struct AdmissionInput<'a> {
     identity: SpaceIdentity,
-    namespace: NamespaceId,
+    scope: RowScope,
     attempt: &'a DerivationAttemptContext,
     text: &'a str,
     findings: &'a DetectedSpans,
@@ -27,18 +25,21 @@ pub struct AdmissionInput<'a> {
 impl<'a> AdmissionInput<'a> {
     pub fn new(
         identity: SpaceIdentity,
-        namespace: NamespaceId,
+        scope: RowScope,
         attempt: &'a DerivationAttemptContext,
         text: &'a str,
         findings: &'a DetectedSpans,
         composed: &'a ComposedAssertions,
     ) -> Result<Self, OwnerRefusal> {
-        if namespace.is_system() || attempt.key().memory_id().namespace() != namespace {
+        if scope.space() != identity.space()
+            || scope.namespace().is_system()
+            || attempt.key().memory_id().namespace() != scope.namespace()
+        {
             return Err(OwnerRefusal::WrongScope);
         }
         Ok(Self {
             identity,
-            namespace,
+            scope,
             attempt,
             text,
             findings,
@@ -50,8 +51,27 @@ impl<'a> AdmissionInput<'a> {
         self.identity
     }
 
-    pub const fn namespace(&self) -> NamespaceId {
-        self.namespace
+    pub fn namespace(&self) -> NamespaceId {
+        self.scope.namespace()
+    }
+
+    pub const fn scope(&self) -> RowScope {
+        self.scope
+    }
+
+    pub fn verify_owner(
+        &self,
+        identity: SpaceIdentity,
+        scope: RowScope,
+        generation: SchemaGenerationId,
+    ) -> Result<(), OwnerRefusal> {
+        if self.identity != identity || self.scope != scope {
+            return Err(OwnerRefusal::WrongScope);
+        }
+        if self.schema_generation_id() != generation {
+            return Err(OwnerRefusal::StaleSchemaGeneration);
+        }
+        Ok(())
     }
 
     pub const fn key(&self) -> DerivationKey {
@@ -66,8 +86,16 @@ impl<'a> AdmissionInput<'a> {
         self.attempt.source_context()
     }
 
+    pub fn created_at_for(&self, span: Span) -> Option<&'a CreatedAt> {
+        self.source_context()?.created_at_for(span)
+    }
+
     pub fn schema(&self) -> &'a AssertionSchema {
         self.attempt.schema()
+    }
+
+    pub fn schema_generation_id(&self) -> SchemaGenerationId {
+        self.attempt.schema_generation_id()
     }
 
     pub const fn text(&self) -> &'a str {
@@ -83,34 +111,38 @@ impl<'a> AdmissionInput<'a> {
     }
 }
 
-/// A candidate refused during admission cannot supply time to another candidate.
-pub fn prepare_candidate_times(
-    input: &AdmissionInput<'_>,
-    check_admission: impl FnMut(u32, &AssertionTime) -> Result<(), AdmissionReason>,
-) -> Vec<(u32, Result<AssertionTime, AdmissionReason>)> {
-    admission_graph::ValidatedCandidateGraph::new(
-        input.composed().as_slice(),
-        input.text(),
-        input.findings(),
-    )
-    .resolve_times(input.source_context(), check_admission)
-}
-
-/// Resolve candidate times for compose context. Admission still checks every candidate.
-pub fn preview_candidate_times(
-    rows: &[ComposedCandidate],
-    text: &str,
-    findings: &DetectedSpans,
-    source: Option<&SourceContext>,
-) -> impl DoubleEndedIterator<Item = (u32, brain_core::time::EventTime)> {
-    admission_graph::ValidatedCandidateGraph::new(rows, text, findings)
-        .resolve_times(source, |_, _| Ok(()))
-        .into_iter()
-        .filter_map(|(ordinal, time)| {
-            let event = *time.ok()?.event_time();
-            matches!(event, brain_core::time::EventTime::Resolved { .. })
-                .then_some((ordinal, event))
-        })
+/// A normalized time with a valid source citation can be carried into the next compose window.
+pub fn preview_candidate_times<'a>(
+    rows: &'a [ComposedCandidate],
+    text: &'a str,
+    findings: &'a DetectedSpans,
+) -> impl DoubleEndedIterator<Item = (u32, AssertionTimeBounds)> + 'a {
+    rows.iter().filter_map(move |row| {
+        let CandidateOutcome::Decoded(candidate) = &row.outcome else {
+            return None;
+        };
+        let time = candidate.parts().circumstances.iter().find_map(|field| {
+            let CandidateSlot::Time(time) = field.value() else {
+                return None;
+            };
+            Some(time)
+        })?;
+        let value = time.value();
+        if let Some(citation) = time.citation() {
+            if Some(citation.verify(findings, text).ok()?.span()) != value.span() {
+                return None;
+            }
+        }
+        value.validate_for_text(text).ok()?;
+        let time = value.resolve(|_| None);
+        let known = |bound| {
+            matches!(
+                bound,
+                AssertionTimeBound::Known(_) | AssertionTimeBound::Uncertain(_)
+            )
+        };
+        (known(time.start()) || known(time.end())).then_some((row.ordinal, time))
+    })
 }
 
 /// Encoded resolved entity and projection mutations for one assertion generation.
@@ -175,7 +207,7 @@ pub fn prepare_effects(
         identity: input.identity(),
         key: input.key(),
         source_revision: input.source_revision(),
-        schema_generation_id: input.schema().schema_generation_id(),
+        schema_generation_id: input.schema_generation_id(),
         encoded,
     })
 }

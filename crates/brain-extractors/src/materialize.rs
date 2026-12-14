@@ -525,7 +525,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
             text: Some("P. Sharma joined the platform team as a senior engineer".into()),
-            created_at_unix_ms: 0,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             last_accessed_at_unix_ms: 0,
         };
         let reg = ExtractorRegistry::new();
@@ -720,7 +720,7 @@ mod tests {
             kind: brain_core::MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             text: Some("hi".into()),
-            created_at_unix_ms: 0,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             last_accessed_at_unix_ms: 0,
         };
         let ctx = crate::framework::extractor::ExtractionContext {

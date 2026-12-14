@@ -1,15 +1,17 @@
-use brain_core::nodes::assertion::{
-    Assertion, AssertionError, AssertionLiteral, AssertionParts, AssertionTime, EntityProvenance,
-    FactText, Predicate, SlotCitation, SlotValue, Slots, SourceRole, MAX_PREDICATE_SPAN_BYTES,
-    MAX_SLOT_SPAN_BYTES,
-};
 use brain_core::nodes::assertion_derivation::{
-    AdmissionReason, AssertionCandidate, AssertionPredicateDef, AssertionRole, CandidatePredicate,
-    CandidateSlot, CitationRef, DetectedSpan, DowngradeReason, QuantityInputError,
-    RoleMultiplicity, RoleValueKind, ScalarKind, SlotDowngrade, SpanId, VerifiedCitation,
-    MAX_SLOT_DOWNGRADES,
+    AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionReason, AssertionCandidate, AssertionId,
+    AssertionPredicateDef, AssertionRole, CandidateAttribution, CandidateAttributionAgent,
+    CandidateCitation, CandidateEntityRef, CandidatePredicate, CandidateQuantity,
+    CandidateQuantityOf, CandidateRef, CandidateRole, CandidateSlot, CandidateSourceRole,
+    CitationRef, DetectedSpan, DowngradeReason, ProposedTime, ProposedTimeUse, RoleMultiplicity,
+    RoleValueKind, ScalarKind, SlotDowngrade,
 };
-use brain_core::nodes::source_context::SourceContext;
+use brain_core::nodes::{
+    Assertion, AssertionError, AssertionParts, AssertionPredicate, AssertionTime, Attribution,
+    AttributionAgent, Circumstance, Citation, CitedValue, Fallback, Link, PredicateResolution,
+    Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityValue, Role,
+    StructuralSlot, TimeAnchor, Value, ValueError,
+};
 use brain_core::time::{CivilDateTime, Span};
 use brain_core::{EntityId, EntityTypeId, PredicateId};
 
@@ -17,29 +19,33 @@ use crate::assertion_ports::AdmissionInput;
 
 pub enum EntityEvidence<'a> {
     Finding(&'a DetectedSpan),
-    Source(SourceRole),
+    Source {
+        role: CandidateSourceRole,
+        identity: &'a str,
+    },
 }
 
-/// All lookups use the admission input's exact space and pinned schema generation.
+pub struct ResolvedEntity {
+    pub id: EntityId,
+    pub declared_type: Option<EntityTypeId>,
+}
+
+/// Entity and predicate lookup use the admitted source's exact space and schema generation.
 pub trait AdmissionResolver {
-    /// Returns the declaration identified by a canonical spelling or alias.
     fn resolve_predicate(&self, surface: &str) -> Option<PredicateId>;
 
-    /// Returns the active schema's entity type binding for this source role.
-    fn source_type(&self, role: SourceRole) -> Option<EntityTypeId>;
-
-    /// Resolves a typed identity without publishing mutations.
     fn resolve_entity(
         &self,
-        entity_type: EntityTypeId,
+        input: &AdmissionInput<'_>,
         evidence: EntityEvidence<'_>,
-    ) -> Option<EntityId>;
+    ) -> Option<ResolvedEntity>;
 }
 
 #[derive(Debug)]
 pub struct BoundCandidate {
     assertion: Assertion,
-    downgrades: Box<[SlotDowngrade]>,
+    downgrades: Vec<SlotDowngrade>,
+    diagnostics: Vec<AdmissionDiagnostic>,
 }
 
 impl BoundCandidate {
@@ -47,8 +53,8 @@ impl BoundCandidate {
         &self.assertion
     }
 
-    pub fn into_parts(self) -> (Assertion, Box<[SlotDowngrade]>) {
-        (self.assertion, self.downgrades)
+    pub fn into_parts(self) -> (Assertion, Vec<SlotDowngrade>, Vec<AdmissionDiagnostic>) {
+        (self.assertion, self.downgrades, self.diagnostics)
     }
 }
 
@@ -57,13 +63,22 @@ pub struct AdmissionBindings<'a> {
     resolver: &'a dyn AdmissionResolver,
 }
 
-enum BoundSlot {
-    Value(SlotValue),
-    Downgraded {
-        value: SlotValue,
-        reason: DowngradeReason,
-        fits_role: bool,
-    },
+struct BoundField<'a> {
+    candidate: &'a CandidateRole,
+    value: CitedValue,
+    entity_type: Option<EntityTypeId>,
+}
+
+struct BoundEntity {
+    value: CitedValue,
+    entity_type: Option<EntityTypeId>,
+    downgrade: Option<DowngradeReason>,
+}
+
+struct BoundPredicate<'a> {
+    predicate: AssertionPredicate,
+    fallback: Fallback,
+    roles: Vec<Option<&'a AssertionRole>>,
 }
 
 impl<'a> AdmissionBindings<'a> {
@@ -75,292 +90,620 @@ impl<'a> AdmissionBindings<'a> {
         &self,
         ordinal: u32,
         candidate: &AssertionCandidate,
-        time: AssertionTime,
     ) -> Result<BoundCandidate, AdmissionReason> {
-        let (surface, binding) = self.bind_predicate(candidate)?;
-        let mut declared = binding.map(|definition| definition.id);
-        let evidence = candidate
-            .evidence()
-            .iter()
-            .map(|&citation| self.citation(citation).map(VerifiedCitation::span))
-            .collect::<Result<Vec<_>, _>>()?;
-        let quantities = candidate
-            .quantities()
-            .iter()
-            .map(|quantity| {
-                quantity
-                    .verify(self.input.findings(), self.input.text())
-                    .map_err(|err| match err {
-                        QuantityInputError::Citation(_) => AdmissionReason::InvalidCitation,
-                        QuantityInputError::Quantity(err) => assertion_refusal(err),
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let reporter = candidate
-            .reporter()
-            .map(|value| match self.bind_slot(value, None)? {
-                BoundSlot::Value(value) => Ok(value),
-                BoundSlot::Downgraded { .. } => Err(AdmissionReason::IncompatibleValue),
-            })
-            .transpose()?;
-
-        let mut values = Vec::with_capacity(candidate.roles().len());
-        let mut downgrades = Vec::new();
-        for slot in candidate.roles() {
-            let original = usize::from(slot.role.ordinal());
-            let role = binding.map(|declared| &declared.roles[original]);
-            let value = match self.bind_slot(&slot.value, role)? {
-                BoundSlot::Value(value) => value,
-                BoundSlot::Downgraded {
-                    value,
-                    reason,
-                    fits_role,
-                } => {
-                    if downgrades.len() == MAX_SLOT_DOWNGRADES {
-                        return Err(AdmissionReason::InvalidAssertion);
-                    }
-                    downgrades.push(SlotDowngrade {
-                        ordinal,
-                        role: slot.role,
-                        reason,
-                    });
-                    if !fits_role {
-                        declared = None;
-                    }
-                    value
-                }
-            };
-            values.push((slot.role, value));
+        let parts = candidate.parts();
+        if parts.schema_generation != self.input.schema_generation_id() {
+            return Err(AdmissionReason::StaleReference);
         }
-        let slots = Slots::new(values, quantities).map_err(assertion_refusal)?;
-        let predicate = match declared {
-            Some(id) => Predicate::Declared(id),
-            None => {
-                let quote = self.citation(CitationRef::Text(surface))?;
-                if quote.text().len() > MAX_PREDICATE_SPAN_BYTES {
-                    return Err(AdmissionReason::InvalidAssertion);
-                }
-                // Compose supplies a cited surface until it proposes a lemma and gloss.
-                let surface_text = quote
-                    .text()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                Predicate::open(&surface_text, &surface_text, surface).map_err(assertion_refusal)?
+        if parts.id != ordinal {
+            return Err(AdmissionReason::InvalidAssertion);
+        }
+        let quote = self.input.citation(parts.span)?;
+        let span = quote.span();
+        let mut diagnostics = Vec::new();
+        let mut downgrades = Vec::new();
+        let mut fields = Vec::with_capacity(candidate.filler_count());
+        for (index, field) in candidate.fields().enumerate() {
+            let (bound, reason, time_diagnostic) = self.bind_field(field, span)?;
+            if let Some(reason) = reason {
+                downgrades.push(SlotDowngrade {
+                    ordinal,
+                    slot: field.slot(),
+                    filler: index as u16,
+                    reason,
+                });
             }
+            if let Some(kind) = time_diagnostic {
+                if !diagnostics
+                    .iter()
+                    .any(|row: &AdmissionDiagnostic| row.kind == kind)
+                {
+                    diagnostics.push(AdmissionDiagnostic { ordinal, kind });
+                }
+            }
+            fields.push(bound);
+        }
+
+        let mut roles = Vec::with_capacity(parts.roles.len());
+        let mut circumstances = Vec::with_capacity(parts.circumstances.len());
+        let (predicate, fallback) = if let Some(predicate) = &parts.predicate {
+            let bound =
+                self.bind_predicate(ordinal, predicate, candidate, &fields, &mut diagnostics)?;
+            for (field, binding) in fields.into_iter().zip(bound.roles) {
+                let mut value = field.value;
+                value.schema_role = binding.map(|role| role.name.clone());
+                put_field(field.candidate, value, &mut roles, &mut circumstances)?;
+            }
+            (Some(bound.predicate), bound.fallback)
+        } else {
+            roles.extend(fields.into_iter().filter_map(|field| {
+                matches!(field.value.value, Value::Entity { .. })
+                    .then_some(Role::About(field.value))
+            }));
+            roles.push(Role::Content {
+                value: cited(Value::Literal(quote.text().into()), Citation::Span(span)),
+                question: None,
+            });
+            (
+                None,
+                Fallback::Unstructured {
+                    created_at: self.input.created_at_for(span).cloned(),
+                },
+            )
         };
+
+        let attribution = parts
+            .attribution
+            .iter()
+            .map(|step| self.bind_attribution(step, span))
+            .collect::<Result<_, _>>()?;
+        let links = parts
+            .links
+            .iter()
+            .map(|link| {
+                Ok(Link {
+                    kind: link.kind,
+                    target: self.reference(link.target)?,
+                })
+            })
+            .collect::<Result<_, _>>()?;
         let assertion = Assertion::new(
             AssertionParts {
-                memory_id: self.input.key().memory_id(),
-                local_id: ordinal,
-                fact_text: FactText::new(evidence).map_err(assertion_refusal)?,
-                reporter,
+                id: parts.id,
+                text: parts.text.clone(),
+                span,
+                kind: parts.kind,
                 predicate,
-                fact_type: candidate.fact_type(),
-                slots,
-                polarity: candidate.polarity(),
-                modality: candidate.modality(),
-                time,
+                roles,
+                circumstances,
+                polarity: parts.polarity,
+                modality: parts.modality,
+                recurrence: parts.recurrence,
+                attribution,
+                links,
+                nested: parts.nested,
+                schema_generation: self.input.schema_generation_id(),
+                fallback,
             },
             self.input.text(),
         )
         .map_err(assertion_refusal)?;
         Ok(BoundCandidate {
             assertion,
-            downgrades: downgrades.into_boxed_slice(),
+            downgrades,
+            diagnostics,
         })
     }
 
     fn bind_predicate(
         &self,
-        candidate: &AssertionCandidate,
-    ) -> Result<(Span, Option<&AssertionPredicateDef>), AdmissionReason> {
-        let (id, surface) = match candidate.predicate() {
-            CandidatePredicate::Declared { id, surface } => (id, surface),
-            CandidatePredicate::Unresolved { surface } => return Ok((surface, None)),
-        };
-        let quote = self.citation(CitationRef::Text(surface))?;
-        let schema = self.input.schema();
-        let declared = schema
-            .predicate(id)
-            .ok_or(AdmissionReason::InvalidReference)?;
-        if !declared.fact_types.contains(&candidate.fact_type()) {
-            return Err(AdmissionReason::InvalidRoleShape);
-        }
-        let mut supplied = candidate.roles().iter().peekable();
-        for (ordinal, role) in declared.roles.iter().enumerate() {
-            if supplied
-                .next_if(|slot| usize::from(slot.role.ordinal()) == ordinal)
-                .is_none()
-                && role.multiplicity == RoleMultiplicity::Required
-            {
-                return Err(AdmissionReason::InvalidRoleShape);
-            }
-        }
-        if supplied.next().is_some() {
-            return Err(AdmissionReason::InvalidRoleShape);
-        }
-        if self
-            .resolver
-            .resolve_predicate(quote.text())
-            .is_some_and(|matched| matched != id)
+        ordinal: u32,
+        candidate: &CandidatePredicate,
+        assertion: &AssertionCandidate,
+        fields: &[BoundField<'_>],
+        diagnostics: &mut Vec<AdmissionDiagnostic>,
+    ) -> Result<BoundPredicate<'_>, AdmissionReason> {
+        let quote = candidate
+            .citation
+            .map(|citation| self.input.citation(citation))
+            .transpose()?;
+        let sense = &candidate.sense;
+        if sense.span() != quote.map(|quote| quote.span())
+            || sense.text() != quote.map(|quote| quote.text())
         {
-            return Err(AdmissionReason::InvalidReference);
+            return Err(AdmissionReason::InvalidCitation);
         }
-        Ok((surface, Some(declared)))
-    }
 
-    fn bind_slot(
-        &self,
-        candidate: &CandidateSlot,
-        role: Option<&AssertionRole>,
-    ) -> Result<BoundSlot, AdmissionReason> {
-        let value = match *candidate {
-            CandidateSlot::SpanId(id) => return self.bind_finding(id, role),
-            CandidateSlot::Literal { citation, value } => {
-                let quote = self.citation(citation)?;
-                if !matches_literal(role, value, quote.text()) {
-                    return Err(AdmissionReason::IncompatibleValue);
-                }
-                cited_literal(quote.span(), value)
-            }
-            CandidateSlot::Unresolved { citation } => {
-                if role.is_some() {
-                    return Err(AdmissionReason::IncompatibleValue);
-                }
-                SlotValue::Unresolved {
-                    span: self.citation(citation)?.span(),
-                }
-            }
-            CandidateSlot::SourceRole(source_role) => {
-                let evidence = self
-                    .input
-                    .source_context()
-                    .and_then(|source| source_evidence(source, source_role))
-                    .ok_or(AdmissionReason::InvalidReference)?;
-                let entity_type = self
-                    .resolver
-                    .source_type(source_role)
-                    .filter(|&entity_type| matches_entity(role, entity_type))
-                    .ok_or(AdmissionReason::IncompatibleValue)?;
-                let id = self
-                    .resolver
-                    .resolve_entity(entity_type, evidence)
-                    .ok_or(AdmissionReason::IncompatibleValue)?;
-                SlotValue::Entity {
-                    id,
-                    provenance: EntityProvenance::SourceRole(source_role),
-                }
-            }
+        let schema = self.input.schema();
+        let alias = quote
+            .and_then(|quote| self.resolver.resolve_predicate(quote.text()))
+            .or_else(|| self.resolver.resolve_predicate(sense.base_form()))
+            .and_then(|id| schema.predicate(id));
+        let definition = || {
+            let mut definitions = schema
+                .predicates()
+                .iter()
+                .filter(|definition| definition.description.as_deref() == Some(sense.definition()));
+            let matched = definitions.next()?;
+            (definitions.next().is_none() && Some(matched) != alias).then_some(matched)
         };
-        Ok(BoundSlot::Value(value))
-    }
-
-    fn bind_finding(
-        &self,
-        id: SpanId,
-        role: Option<&AssertionRole>,
-    ) -> Result<BoundSlot, AdmissionReason> {
-        let quote = self.citation(CitationRef::Finding(id))?;
-        let finding = quote.finding().ok_or(AdmissionReason::InvalidCitation)?;
-        let label = self
-            .input
-            .schema()
-            .detection_labels()
-            .get(finding.label)
-            .ok_or(AdmissionReason::InvalidReference)?;
-        let span = quote.span();
-        if quote.text().len() > MAX_SLOT_SPAN_BYTES {
-            return Err(AdmissionReason::InvalidAssertion);
+        let mut mismatch = None;
+        let mut declared = None;
+        let mut bindings = Vec::new();
+        for definition in alias
+            .into_iter()
+            .chain(std::iter::once_with(definition).flatten())
+        {
+            match match_roles(definition, assertion, fields) {
+                Ok(matched) => {
+                    declared = Some(definition.id);
+                    bindings = matched;
+                    break;
+                }
+                Err(kind) => mismatch = Some(kind),
+            }
         }
-        let has_text = !quote.text().trim().is_empty();
-        let fits_role = has_text && matches_literal(role, AssertionLiteral::Text, quote.text());
-        let reason = match label.entity_type.filter(|_| has_text) {
-            Some(entity_type) if matches_entity(role, entity_type) => {
-                if let Some(id) = self
-                    .resolver
-                    .resolve_entity(entity_type, EntityEvidence::Finding(finding))
-                {
-                    return Ok(BoundSlot::Value(SlotValue::Entity {
-                        id,
-                        provenance: EntityProvenance::Span(span),
-                    }));
+        let (resolution, fallback) = match declared {
+            Some(id) => (PredicateResolution::Declared(id), Fallback::Declared),
+            None => {
+                if let Some(kind) = mismatch {
+                    diagnostics.push(AdmissionDiagnostic { ordinal, kind });
                 }
-                DowngradeReason::UnresolvedEntity
+                bindings.resize(fields.len(), None);
+                (PredicateResolution::Open, Fallback::Open)
             }
-            Some(_) if fits_role => DowngradeReason::IncompatibleEntityEvidence,
-            Some(_) => return Err(AdmissionReason::IncompatibleValue),
-            None if fits_role || accepts_entity(role) => DowngradeReason::MissingEntityEvidence,
-            None => return Err(AdmissionReason::IncompatibleValue),
         };
-        let value = if has_text {
-            cited_literal(span, AssertionLiteral::Text)
-        } else {
-            SlotValue::Unresolved { span }
-        };
-        Ok(BoundSlot::Downgraded {
-            value,
-            reason,
-            fits_role,
+        let predicate = AssertionPredicate::new(
+            sense.base_form().into(),
+            sense.definition().into(),
+            sense.text().map(Into::into),
+            sense.span(),
+            sense.lang().into(),
+            resolution,
+            self.input.text(),
+        )
+        .map_err(value_refusal)?;
+        Ok(BoundPredicate {
+            predicate,
+            fallback,
+            roles: bindings,
         })
     }
 
-    fn citation(&self, citation: CitationRef) -> Result<VerifiedCitation<'a>, AdmissionReason> {
-        citation
-            .verify(self.input.findings(), self.input.text())
-            .map_err(|_| AdmissionReason::InvalidCitation)
+    fn bind_field<'b>(
+        &self,
+        field: &'b CandidateRole,
+        span: Span,
+    ) -> Result<
+        (
+            BoundField<'b>,
+            Option<DowngradeReason>,
+            Option<AdmissionDiagnosticKind>,
+        ),
+        AdmissionReason,
+    > {
+        let mut entity_type = None;
+        let mut downgrade = None;
+        let mut diagnostic = None;
+        let value = match field.value() {
+            CandidateSlot::Entity(reference) => {
+                let bound = self.bind_entity(reference.reference, span)?;
+                entity_type = bound.entity_type;
+                downgrade = bound.downgrade;
+                bound.value
+            }
+            CandidateSlot::Literal { text, citation } => cited(
+                Value::Literal(text.clone()),
+                self.bind_citation(*citation, span)?,
+            ),
+            CandidateSlot::Quantity { value, citation } => cited(
+                Value::Quantity(Box::new(self.bind_quantity(value, span)?)),
+                self.bind_citation(*citation, span)?,
+            ),
+            CandidateSlot::Assertion { target, citation } => cited(
+                Value::Assertion(self.reference(*target)?),
+                self.bind_citation(*citation, span)?,
+            ),
+            CandidateSlot::Time(time) => {
+                let (value, issue) = self.bind_time(time, span)?;
+                diagnostic = issue;
+                let citation = value.span().map_or(Citation::Inferred, Citation::Span);
+                cited(Value::Time(Box::new(value)), citation)
+            }
+        };
+        value
+            .validate_for_text(self.input.text())
+            .map_err(value_refusal)?;
+        Ok((
+            BoundField {
+                candidate: field,
+                value,
+                entity_type,
+            },
+            downgrade,
+            diagnostic,
+        ))
+    }
+
+    fn bind_entity(
+        &self,
+        reference: CandidateEntityRef,
+        span: Span,
+    ) -> Result<BoundEntity, AdmissionReason> {
+        let (evidence, spelling, citation, mention) = match reference {
+            CandidateEntityRef::Finding(id) => {
+                let quote = self.input.citation(CitationRef::Finding(id))?;
+                let citation = Citation::Span(quote.span());
+                let Some(finding) = self.input.entity_finding(quote) else {
+                    return Ok(BoundEntity {
+                        value: cited(Value::Literal(quote.text().into()), citation),
+                        entity_type: None,
+                        downgrade: Some(DowngradeReason::MissingEntityEvidence),
+                    });
+                };
+                (
+                    EntityEvidence::Finding(finding),
+                    quote.text(),
+                    citation,
+                    Some(quote.text()),
+                )
+            }
+            CandidateEntityRef::Source(role) => {
+                let identity = self
+                    .input
+                    .source_identity(role, span)
+                    .ok_or(AdmissionReason::InvalidReference)?;
+                let citation = source_citation(role, span)?;
+                (
+                    EntityEvidence::Source { role, identity },
+                    identity,
+                    citation,
+                    None,
+                )
+            }
+        };
+        if let Some(entity) = self.resolver.resolve_entity(self.input, evidence) {
+            return Ok(BoundEntity {
+                value: cited(
+                    Value::Entity {
+                        id: entity.id,
+                        text: mention.map(Into::into),
+                    },
+                    citation,
+                ),
+                entity_type: entity.declared_type,
+                downgrade: None,
+            });
+        }
+        Ok(BoundEntity {
+            value: cited(Value::Literal(spelling.into()), citation),
+            entity_type: None,
+            downgrade: Some(DowngradeReason::UnresolvedEntity),
+        })
+    }
+
+    fn bind_citation(
+        &self,
+        citation: CandidateCitation,
+        span: Span,
+    ) -> Result<Citation, AdmissionReason> {
+        match citation {
+            CandidateCitation::Quote(quote) => {
+                Ok(Citation::Span(self.input.citation(quote)?.span()))
+            }
+            CandidateCitation::Source(role) => {
+                self.input
+                    .source_identity(role, span)
+                    .ok_or(AdmissionReason::InvalidReference)?;
+                source_citation(role, span)
+            }
+            CandidateCitation::Inferred => Ok(Citation::Inferred),
+        }
+    }
+
+    fn bind_attribution(
+        &self,
+        step: &CandidateAttribution,
+        span: Span,
+    ) -> Result<Attribution, AdmissionReason> {
+        let citation = step
+            .span
+            .map(|citation| self.input.citation(citation))
+            .transpose()?;
+        let agent_span = citation.map_or(span, |quote| quote.span());
+        let agent = match &step.agent {
+            CandidateAttributionAgent::Entity(reference) => {
+                match self.bind_entity(*reference, agent_span)?.value.value {
+                    Value::Entity { id, .. } => AttributionAgent::Entity(id),
+                    Value::Literal(text) => AttributionAgent::Literal(text),
+                    _ => return Err(AdmissionReason::IncompatibleValue),
+                }
+            }
+            CandidateAttributionAgent::Literal(text) => AttributionAgent::Literal(text.clone()),
+            CandidateAttributionAgent::Source(role) => {
+                self.input
+                    .source_identity(*role, agent_span)
+                    .ok_or(AdmissionReason::InvalidReference)?;
+                match role {
+                    CandidateSourceRole::Creator => AttributionAgent::Creator,
+                    CandidateSourceRole::Audience => AttributionAgent::Audience,
+                    CandidateSourceRole::Source => AttributionAgent::Source,
+                    CandidateSourceRole::SegmentCreator => AttributionAgent::SegmentCreator,
+                }
+            }
+        };
+        let evidence = match &step.agent {
+            CandidateAttributionAgent::Entity(CandidateEntityRef::Finding(id))
+                if citation.is_none() =>
+            {
+                Some(self.input.citation(CitationRef::Finding(*id))?.span())
+            }
+            _ => citation.map(|quote| quote.span()),
+        };
+        Ok(Attribution {
+            agent,
+            basis: step.basis,
+            span: evidence,
+        })
+    }
+
+    fn bind_quantity(
+        &self,
+        quantity: &CandidateQuantity,
+        span: Span,
+    ) -> Result<Quantity, AdmissionReason> {
+        let parts = quantity.parts();
+        let of = match &parts.of {
+            Some(CandidateQuantityOf::Entity(reference)) => {
+                match self.bind_entity(*reference, span)?.value.value {
+                    Value::Entity { id, .. } => Some(QuantityOf::Entity(id)),
+                    _ => return Err(AdmissionReason::IncompatibleValue),
+                }
+            }
+            Some(CandidateQuantityOf::Role(role)) => Some(QuantityOf::Role(role.clone())),
+            None => None,
+        };
+        let subset_of = parts
+            .subset_of
+            .map(|reference| {
+                Ok(QuantityRef {
+                    assertion: self.reference(reference.assertion)?,
+                    ordinal: reference.ordinal,
+                })
+            })
+            .transpose()?;
+        let quote = |citation| self.input.citation(citation).map(|quote| quote.span());
+        Quantity::new(
+            QuantityParts {
+                value: parts.value.clone(),
+                unit: parts.unit.clone(),
+                property: parts.property.clone(),
+                of,
+                approximate: parts.approximate,
+                subset_of,
+                inferred: parts.inferred,
+                derived: parts.derived,
+                spans: QuantitySpans {
+                    value: parts.spans.value.map(quote).transpose()?,
+                    unit: parts.spans.unit.map(quote).transpose()?,
+                    of: parts.spans.of.map(quote).transpose()?,
+                },
+            },
+            self.input.text(),
+        )
+        .map_err(value_refusal)
+    }
+
+    fn bind_time(
+        &self,
+        proposed: &ProposedTime,
+        assertion_span: Span,
+    ) -> Result<(AssertionTime, Option<AdmissionDiagnosticKind>), AdmissionReason> {
+        let time = proposed.value();
+        let quote = proposed
+            .citation()
+            .map(|citation| self.input.citation(citation))
+            .transpose()?;
+        if quote.map(|quote| quote.span()) != time.span() {
+            return Err(AdmissionReason::InvalidCitation);
+        }
+        time.validate_for_text(self.input.text())
+            .map_err(|_| AdmissionReason::InvalidCitation)?;
+        let (anchor, issue) = match proposed.usage() {
+            ProposedTimeUse::Standalone => return Ok((time.clone(), None)),
+            ProposedTimeUse::Assertion {
+                target,
+                relation,
+                offset,
+            } => {
+                let anchor = TimeAnchor::new(self.reference(*target)?, *relation, offset.clone())
+                    .map_err(|_| AdmissionReason::InvalidTimeAnchor)?;
+                (Some(anchor), None)
+            }
+            ProposedTimeUse::CreatedAt { .. } => {
+                let span = time.span().unwrap_or(assertion_span);
+                let issue = if self.input.created_at_for(span).is_some() {
+                    AdmissionDiagnosticKind::UnresolvedTimeAnchor
+                } else {
+                    AdmissionDiagnosticKind::MissingTimeAnchor
+                };
+                (None, time.value().is_none().then_some(issue))
+            }
+        };
+        let time = AssertionTime::new(
+            time.text().map(Into::into),
+            time.span(),
+            time.value().map(Into::into),
+            time.precision(),
+            time.zone().clone(),
+            time.approximate(),
+            anchor,
+        )
+        .map_err(|_| AdmissionReason::InvalidTimeAnchor)?;
+        Ok((time, issue))
+    }
+
+    fn reference(&self, reference: CandidateRef) -> Result<AssertionId, AdmissionReason> {
+        let key = self.input.key();
+        match reference {
+            CandidateRef::Local(id) if id != 0 => Ok(key.assertion_id(id)),
+            CandidateRef::Scoped(id) if id.memory_id() != key.memory_id() => {
+                Err(AdmissionReason::OutOfScopeReference)
+            }
+            CandidateRef::Scoped(id) if id.key() != key => Err(AdmissionReason::StaleReference),
+            CandidateRef::Scoped(id) if id.ordinal() != 0 => Ok(id),
+            _ => Err(AdmissionReason::InvalidReference),
+        }
     }
 }
 
-fn source_evidence(source: &SourceContext, role: SourceRole) -> Option<EntityEvidence<'_>> {
+fn source_citation(role: CandidateSourceRole, span: Span) -> Result<Citation, AdmissionReason> {
     match role {
-        SourceRole::Speaker => source.speaker().map(|_| EntityEvidence::Source(role)),
-        SourceRole::Listener => source.listener().map(|_| EntityEvidence::Source(role)),
-        SourceRole::Document => source.document().map(|_| EntityEvidence::Source(role)),
+        CandidateSourceRole::Creator => Ok(Citation::Creator),
+        CandidateSourceRole::Audience => Ok(Citation::PrimaryAudience),
+        CandidateSourceRole::SegmentCreator => Ok(Citation::Span(span)),
+        CandidateSourceRole::Source => Err(AdmissionReason::IncompatibleValue),
     }
 }
 
-fn cited_literal(span: Span, value: AssertionLiteral) -> SlotValue {
-    SlotValue::Literal {
+fn cited(value: Value, citation: Citation) -> CitedValue {
+    CitedValue {
         value,
-        citation: SlotCitation::Span(span),
+        citation,
+        schema_role: None,
     }
 }
 
-fn matches_entity(role: Option<&AssertionRole>, entity_type: EntityTypeId) -> bool {
-    role.is_none_or(|role| {
-        role.value_kinds
-            .contains(&RoleValueKind::Entity(entity_type))
-    })
+fn put_field(
+    field: &CandidateRole,
+    value: CitedValue,
+    roles: &mut Vec<Role>,
+    circumstances: &mut Vec<Circumstance>,
+) -> Result<(), AdmissionReason> {
+    use StructuralSlot::*;
+    match field {
+        CandidateRole::Content { question, .. } => roles.push(Role::Content {
+            value,
+            question: *question,
+        }),
+        CandidateRole::Reason { purpose, .. } => circumstances.push(Circumstance::Reason {
+            value,
+            purpose: *purpose,
+        }),
+        CandidateRole::Qualifier { label, .. } => roles.push(Role::Qualifier {
+            label: label.clone(),
+            value,
+        }),
+        CandidateRole::Slot { slot, .. } => match slot {
+            Subject => roles.push(Role::Subject(value)),
+            Object => roles.push(Role::Object(value)),
+            Recipient => roles.push(Role::Recipient(value)),
+            Participant => roles.push(Role::Participant(value)),
+            Origin => roles.push(Role::Origin(value)),
+            Destination => roles.push(Role::Destination(value)),
+            Location => circumstances.push(Circumstance::Location(value)),
+            Time => circumstances.push(Circumstance::Time(value)),
+            Manner => circumstances.push(Circumstance::Manner(value)),
+            Condition => circumstances.push(Circumstance::Condition(value)),
+            Quantity => circumstances.push(Circumstance::Quantity(value)),
+            About => roles.push(Role::About(value)),
+            Content | Reason | Qualifiers => return Err(AdmissionReason::InvalidRoleShape),
+        },
+    }
+    Ok(())
 }
 
-fn accepts_entity(role: Option<&AssertionRole>) -> bool {
-    role.is_none_or(|role| {
-        role.value_kinds
+fn match_roles<'a>(
+    definition: &'a AssertionPredicateDef,
+    candidate: &AssertionCandidate,
+    fields: &[BoundField<'_>],
+) -> Result<Vec<Option<&'a AssertionRole>>, AdmissionDiagnosticKind> {
+    use AdmissionDiagnosticKind::{DeclaredRoleMismatch, DeclaredValueMismatch};
+
+    if !definition.kinds.contains(&candidate.parts().kind) {
+        return Err(DeclaredRoleMismatch);
+    }
+    let mut assigned = vec![None; definition.roles.len()];
+    let mut bindings = Vec::with_capacity(fields.len());
+    for (filler, field) in fields.iter().enumerate() {
+        let mut matches = definition
+            .roles
             .iter()
-            .any(|kind| matches!(kind, RoleValueKind::Entity(_)))
-    })
+            .enumerate()
+            .filter(|(_, role)| {
+                if let CandidateRole::Qualifier { label, .. } = field.candidate {
+                    role.structural_slot() == StructuralSlot::Qualifiers && role.name == *label
+                } else {
+                    role.structural_slot() == field.candidate.slot()
+                }
+            })
+            .peekable();
+        if matches.peek().is_none() {
+            bindings.push(None);
+            continue;
+        }
+        let mut compatible = matches.filter(|(_, role)| matches_value(role, field));
+        let (index, role) = compatible.next().ok_or(DeclaredValueMismatch)?;
+        if compatible.next().is_some() || assigned[index].replace(filler).is_some() {
+            return Err(DeclaredRoleMismatch);
+        }
+        bindings.push(Some(role));
+    }
+    for (index, role) in definition.roles.iter().enumerate() {
+        let Some(filler) = assigned[index] else {
+            if role.multiplicity == RoleMultiplicity::Required {
+                return Err(DeclaredRoleMismatch);
+            }
+            continue;
+        };
+        let Some(target) = role.binding.and_then(|binding| binding.quantity_of) else {
+            continue;
+        };
+        let target = usize::from(target.ordinal());
+        let compatible = match (
+            &fields[filler].value.value,
+            assigned.get(target).copied().flatten(),
+        ) {
+            (Value::Quantity(quantity), Some(target_filler)) => match quantity.of() {
+                Some(QuantityOf::Role(name)) => name == &definition.roles[target].name,
+                Some(QuantityOf::Entity(id)) => {
+                    matches!(&fields[target_filler].value.value, Value::Entity { id: target_id, .. } if id == target_id)
+                }
+                None => false,
+            },
+            _ => false,
+        };
+        if !compatible {
+            return Err(DeclaredValueMismatch);
+        }
+    }
+    Ok(bindings)
 }
 
-fn matches_literal(role: Option<&AssertionRole>, value: AssertionLiteral, quote: &str) -> bool {
-    role.is_none_or(|role| {
-        role.value_kinds.iter().any(|kind| match (kind, value) {
-            (RoleValueKind::Scalar(ScalarKind::Text), AssertionLiteral::Text)
-            | (
-                RoleValueKind::Scalar(ScalarKind::Number),
-                AssertionLiteral::Integer(_) | AssertionLiteral::Float(_),
-            )
-            | (RoleValueKind::Scalar(ScalarKind::Bool), AssertionLiteral::Bool(_))
-            | (RoleValueKind::Scalar(ScalarKind::Timestamp), AssertionLiteral::Integer(_)) => true,
-            (RoleValueKind::Scalar(ScalarKind::Date), AssertionLiteral::Text) => {
-                is_civil_date(quote)
+fn matches_value(role: &AssertionRole, field: &BoundField<'_>) -> bool {
+    role.value_kinds
+        .iter()
+        .any(|kind| match (kind, &field.value.value) {
+            (RoleValueKind::Entity(expected), Value::Entity { .. }) => {
+                field.entity_type == Some(*expected)
             }
-            (RoleValueKind::Enum(variants), AssertionLiteral::Text) => {
-                variants.iter().any(|variant| variant.as_ref() == quote)
+            (RoleValueKind::Quantity, Value::Quantity(_))
+            | (RoleValueKind::Time, Value::Time(_))
+            | (RoleValueKind::Assertion, Value::Assertion(_))
+            | (RoleValueKind::Scalar(ScalarKind::Text), Value::Literal(_)) => true,
+            (RoleValueKind::Scalar(ScalarKind::Number), Value::Literal(text)) => {
+                QuantityValue::compare_decimals(text, text).is_ok()
             }
+            (RoleValueKind::Scalar(ScalarKind::Bool), Value::Literal(text)) => {
+                text.parse::<bool>().is_ok()
+            }
+            (RoleValueKind::Scalar(ScalarKind::Date), Value::Literal(text)) => is_civil_date(text),
+            (RoleValueKind::Scalar(ScalarKind::Timestamp), Value::Literal(text)) => {
+                text.parse::<i128>().is_ok()
+            }
+            (RoleValueKind::Enum(variants), Value::Literal(text)) => variants.contains(text),
             _ => false,
         })
-    })
 }
 
 fn is_civil_date(text: &str) -> bool {
@@ -382,11 +725,27 @@ fn is_civil_date(text: &str) -> bool {
 
 fn assertion_refusal(error: AssertionError) -> AdmissionReason {
     match error {
-        AssertionError::Citation { .. } | AssertionError::TextCitation => {
+        AssertionError::Citation { .. } | AssertionError::TimeCitation => {
             AdmissionReason::InvalidCitation
         }
-        AssertionError::SlotOrder => AdmissionReason::InvalidRoleShape,
-        AssertionError::NonFiniteLiteral => AdmissionReason::IncompatibleValue,
+        AssertionError::SlotCardinality(_) | AssertionError::SlotKind(_) => {
+            AdmissionReason::InvalidRoleShape
+        }
+        AssertionError::SlotValue { source, .. } | AssertionError::Predicate(source) => {
+            value_refusal(source)
+        }
+        AssertionError::Time(_) => AdmissionReason::InvalidTimeAnchor,
         _ => AdmissionReason::InvalidAssertion,
+    }
+}
+
+fn value_refusal(error: ValueError) -> AdmissionReason {
+    match error {
+        ValueError::Citation { .. }
+        | ValueError::CitationText(_)
+        | ValueError::PredicateCitation
+        | ValueError::EntityMentionCitation
+        | ValueError::InferredEntity => AdmissionReason::InvalidCitation,
+        _ => AdmissionReason::IncompatibleValue,
     }
 }

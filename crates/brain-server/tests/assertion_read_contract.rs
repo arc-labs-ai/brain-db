@@ -6,25 +6,24 @@ mod support_harness;
 
 use std::path::Path;
 
-use brain_core::nodes::assertion::{
-    Assertion, AssertionParts, AssertionTime, EntityProvenance, FactText, FactType, Modality,
-    Polarity, Predicate, SlotRole, SlotValue, Slots,
-};
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmitReceiptRow, AdmitRows, AssertionId, AssertionSetRows,
     ComposeDisposition, ComposeReceiptRow, ComposeRows, DerivationGeneration, DerivationKey,
     DerivationReceipt, DetectFindings, SchemaGenerationId, StageState,
 };
-use brain_core::nodes::source_context::SourceContext;
 use brain_core::nodes::statement::EvidenceSpan;
+use brain_core::nodes::{
+    AnchorRelation, Assertion, AssertionKind, AssertionParts, AssertionPredicate, AssertionTime,
+    AssertionTimeBound, AssertionTimeBounds, Circumstance, Citation, CitedValue, CreatedAt,
+    Fallback, Modality as AssertionModality, Polarity as AssertionPolarity, PredicateResolution,
+    Recurrence, Role, SourceContext, SourceContextParts, TimeAnchor, Value, Zone,
+};
 use brain_core::nodes::{
     EventContribution, EventId, EventIdentity, EventParticipant, EventRecord, EventRole,
     EventSourceKey, EventTime as RecordEventTime, EventTimes, UnresolvedEventTimeReason,
 };
-use brain_core::time::{
-    Bound, CivilDateTime, EventTime, SourceTime, Span, TimeAnchor, TimeInterval, TimePoint,
-    TimePrecision,
-};
+use brain_core::time::{CivilDateTime, SourceTime, Span, TimePoint, TimePrecision};
 use brain_core::{
     EntityId, ExtractorId, MemoryId, PredicateId, Relation, RelationId, SessionId, SourceGroup,
     StatementId,
@@ -38,7 +37,7 @@ use brain_metadata::{
     EventPostingTime, EventProjection, GenerationKeyState, GenerationRootKeys, MetadataDb,
     RelationAttribution, RowScope, SpaceAssertionTable,
 };
-use brain_protocol::ops::assertion_read::PromotedEventTime;
+use brain_protocol::ops::assertion_read::CreatedAtView;
 use brain_protocol::ops::graph::GraphEdgeKindWire;
 use brain_protocol::ops::memory::{
     MemoryListDirWire, MemoryListSortWire, MemoryListTimeAxisWire, RecallTraceAdmission,
@@ -128,8 +127,22 @@ async fn encode(client: &mut Client, text: &str, said_at: Option<SourceTime>) ->
         .call(RequestBody::Encode(EncodeRequest {
             text: text.into(),
             source_context: said_at.map(|time| {
-                SourceContext::new(Some(time), None, None, None, None, Vec::new())
-                    .expect("source time")
+                let context = SourceContext::new(
+                    SourceContextParts {
+                        created_at: Some(created_at(time).validate().unwrap()),
+                        creator: None,
+                        submitter: None,
+                        audience: Vec::new(),
+                        source: None,
+                        attachments: Vec::new(),
+                        lang: None,
+                        region: None,
+                        segments: Vec::new(),
+                    },
+                    text,
+                )
+                .expect("source time");
+                (&context).into()
             }),
             session_id: SESSION,
             txn_id: None,
@@ -142,6 +155,21 @@ async fn encode(client: &mut Client, text: &str, said_at: Option<SourceTime>) ->
         panic!("ENCODE failed: {answer:?}");
     };
     encoded
+}
+
+fn created_at(time: SourceTime) -> CreatedAtView {
+    let time = match time {
+        SourceTime::Civil { dt, precision } => {
+            CreatedAt::new(TimePoint::Civil(dt), precision, None)
+        }
+        SourceTime::Instant {
+            nanos,
+            precision,
+            zone,
+        } => CreatedAt::new(TimePoint::Instant(nanos), precision, zone.map(Zone::Offset)),
+    }
+    .unwrap();
+    (&time).into()
 }
 
 const AFFIRMED_ACTUAL: (Polarity, Modality) = (Polarity::Affirmed, Modality::Actual);
@@ -253,7 +281,7 @@ fn seed_relations(
                 0.9,
                 vec![memory],
                 ExtractorId::from(0),
-                row.created_at_unix_nanos,
+                row.ingested_at,
                 false,
             )
         };
@@ -266,7 +294,7 @@ fn seed_relations(
             },
             SessionId(SESSION),
             &relation,
-            row.created_at_unix_nanos,
+            row.ingested_at,
         )
         .expect("publish qualified relation");
         edges.push(QualifiedEdge {
@@ -492,15 +520,15 @@ async fn civil_and_absent_said_at_survive_hit_exchange_and_list() {
     ] {
         let hits = recall(&mut client, request(cue, 5)).await;
         let row = hit(&hits, source);
-        assert_eq!(row.said_at, said_at);
-        assert!(row.event_time.is_none());
+        assert_eq!(row.created_at, said_at.map(created_at));
+        assert!(row.promoted_assertion.is_none());
         exchange(row, &[first, second]);
-        assert_eq!(row.exchange[0].said_at, Some(civil));
-        assert_eq!(row.exchange[1].said_at, None);
+        assert_eq!(row.exchange[0].created_at, Some(created_at(civil)));
+        assert_eq!(row.exchange[1].created_at, None);
         assert!(row
             .exchange
             .iter()
-            .all(|member| member.event_time.is_none()));
+            .all(|member| member.promoted_assertion.is_none()));
     }
 
     let (_, answer) = client
@@ -526,9 +554,9 @@ async fn civil_and_absent_said_at_survive_hit_exchange_and_list() {
     assert_eq!(
         list.items
             .iter()
-            .map(|item| (item.memory_id, item.said_at))
+            .map(|item| (item.memory_id, item.created_at.clone()))
             .collect::<Vec<_>>(),
-        [(first, Some(civil)), (second, None)]
+        [(first, Some(created_at(civil))), (second, None)]
     );
     drop(client);
     server.stop().await;
@@ -553,12 +581,12 @@ fn quoted_span(text: &str, quote: &str) -> Span {
     .expect("checked byte range")
 }
 
-fn interval(from: u64, to: u64) -> TimeInterval {
-    TimeInterval::new(
-        Bound::Closed(TimePoint::Instant(i128::from(from))),
-        Bound::Closed(TimePoint::Instant(i128::from(to))),
+fn interval(start: u64, end: u64) -> AssertionTimeBounds {
+    AssertionTimeBounds::new(
+        AssertionTimeBound::Known(TimePoint::Instant(i128::from(start))),
+        AssertionTimeBound::Known(TimePoint::Instant(i128::from(end))),
     )
-    .expect("instant interval")
+    .unwrap()
 }
 
 async fn event_fact(
@@ -610,12 +638,12 @@ fn seed_event_assertions(
         .value();
     let scope = RowScope::new(memory.namespace(), identity.space());
     let key = DerivationKey::new(memory, DerivationGeneration::new(7).unwrap()).unwrap();
-    let ordinals = [0, 1];
+    let ordinals = [1, 2];
     let ids = ordinals.map(|ordinal| key.assertion_id(ordinal));
     let cited = EvidenceSpan::whole(memory, EVENT_TURN).expect("native fact citation");
     let evidence = Span::new(cited.start(), cited.end()).unwrap();
     let rows = statement_snapshot(&read).expect("event fact rows");
-    let txn = db.write_txn().expect("event fixture transaction");
+    let txn = db.statement_write_txn().expect("event fixture transaction");
     let predicates = facts.map(|id| {
         rows.get(id)
             .unwrap()
@@ -623,52 +651,69 @@ fn seed_event_assertions(
             .value()
             .predicate_id
     });
-    let times = [
-        EventTime::Resolved {
-            interval: interval(EARLY, EARLY + MINUTE),
-            precision: TimePrecision::Minute,
-            approximate: false,
-            quote: quoted_span(EVENT_TURN, EVENT_QUOTES[0]),
-            anchor: TimeAnchor::Absolute,
-        },
-        EventTime::Resolved {
-            interval: interval(LATE, LATE + HOUR),
-            precision: TimePrecision::Hour,
-            approximate: true,
-            quote: quoted_span(EVENT_TURN, EVENT_QUOTES[1]),
-            anchor: TimeAnchor::RelativeTo(0),
-        },
-    ];
+    let times = [interval(EARLY, EARLY + MINUTE), interval(LATE, LATE + HOUR)];
     let assertions = ordinals
         .into_iter()
-        .zip(times)
         .zip(predicates)
         .zip(objects.into_iter().zip(EVENT_OBJECTS))
-        .map(|(((ordinal, time), predicate), (object, name))| {
-            let entity = |id, surface| SlotValue::Entity {
-                id,
-                provenance: EntityProvenance::Span(quoted_span(EVENT_TURN, surface)),
+        .map(|((ordinal, predicate), (object, name))| {
+            let entity = |id, surface: &str| CitedValue {
+                value: Value::Entity {
+                    id,
+                    text: Some(surface.into()),
+                },
+                citation: Citation::Span(quoted_span(EVENT_TURN, surface)),
+                schema_role: None,
             };
-            let slots = Slots::new(
-                vec![
-                    (SlotRole::new(0), entity(actor, "Áda")),
-                    (SlotRole::new(1), entity(object, name)),
-                ],
-                Vec::new(),
+            let index = ordinal as usize - 1;
+            let quote = EVENT_QUOTES[index];
+            let anchor =
+                (index == 1).then(|| TimeAnchor::new(ids[0], AnchorRelation::After, None).unwrap());
+            let time = AssertionTime::new(
+                Some(quote.into()),
+                Some(quoted_span(EVENT_TURN, quote)),
+                None,
+                [TimePrecision::Minute, TimePrecision::Hour][index],
+                Zone::Floating,
+                index == 1,
+                anchor,
             )
-            .expect("commissioning roles");
+            .unwrap();
             Assertion::new(
                 AssertionParts {
-                    memory_id: memory,
-                    local_id: ordinal,
-                    fact_text: FactText::new(vec![evidence]).unwrap(),
-                    reporter: None,
-                    predicate: Predicate::Declared(PredicateId::from(predicate)),
-                    fact_type: FactType::Event,
-                    slots,
-                    polarity: Polarity::Affirmed,
-                    modality: Modality::Actual,
-                    time: AssertionTime::new(time, None).unwrap(),
+                    id: ordinal,
+                    text: EVENT_TURN.into(),
+                    span: evidence,
+                    predicate: Some(
+                        AssertionPredicate::new(
+                            "commission".into(),
+                            "put into service".into(),
+                            None,
+                            None,
+                            "en".into(),
+                            PredicateResolution::Declared(PredicateId::from(predicate)),
+                            EVENT_TURN,
+                        )
+                        .unwrap(),
+                    ),
+                    kind: AssertionKind::Event,
+                    roles: vec![
+                        Role::Subject(entity(actor, "Áda")),
+                        Role::Object(entity(object, name)),
+                    ],
+                    circumstances: vec![Circumstance::Time(CitedValue {
+                        citation: Citation::Span(quoted_span(EVENT_TURN, quote)),
+                        value: Value::Time(Box::new(time)),
+                        schema_role: None,
+                    })],
+                    polarity: AssertionPolarity::Positive,
+                    modality: AssertionModality::Actual,
+                    recurrence: Recurrence::Single,
+                    attribution: Vec::new(),
+                    links: Vec::new(),
+                    nested: false,
+                    schema_generation: schema,
+                    fallback: Fallback::Declared,
                 },
                 EVENT_TURN,
             )
@@ -700,16 +745,19 @@ fn seed_event_assertions(
                     })
                     .collect(),
                 Vec::new(),
+                Vec::new(),
             )
             .unwrap(),
         ),
     )
     .unwrap();
     let set = AssertionSetRows::new(key, source.lsn, schema, assertions, receipt).unwrap();
-    for (assertion, fact) in set.rows().zip(facts) {
+    for ((assertion, fact), bounds) in set.rows().zip(facts).zip(times) {
         let source_key =
             EventSourceKey::new(cited, key.generation().get(), assertion.id().ordinal());
-        let Predicate::Declared(predicate) = *assertion.assertion().predicate() else {
+        let PredicateResolution::Declared(predicate) =
+            assertion.assertion().predicate().unwrap().resolution()
+        else {
             panic!("fixture event predicate must be declared");
         };
         let event = EventRecord::new(
@@ -721,7 +769,7 @@ fn seed_event_assertions(
                     reason: UnresolvedEventTimeReason::Absent,
                 },
                 None,
-                source_row.created_at_unix_nanos,
+                source_row.ingested_at,
             ),
             vec![EventParticipant::new(actor, EventRole::Actor)],
             vec![EventContribution::new(
@@ -731,7 +779,7 @@ fn seed_event_assertions(
             )],
         )
         .expect("event fixture");
-        EventPosting::publish_assertion(&txn, scope, &event, assertion)
+        EventPosting::publish_assertion(&txn, scope, &event, assertion, Some(bounds))
             .expect("publish assertion posting");
     }
     let keys = fixture_payload_keys(path, identity, source_row.subject());
@@ -759,7 +807,7 @@ fn seed_event_assertions(
             .find(|packed| packed.assertion_id(memory).unwrap() == id)
             .expect("posting for assertion");
         assert_eq!(packed.as_bytes().len(), 56);
-        assert_eq!(packed.event_time().unwrap(), Some(expected));
+        assert_eq!(packed.event_time().unwrap().unwrap().bounds, expected);
     }
     ids
 }
@@ -767,45 +815,120 @@ fn seed_event_assertions(
 #[test]
 fn packed_time_keeps_open_bounds_and_civil_precision() {
     let memory = MemoryId::pack(1, 1, 1);
-    let id = DerivationKey::new(memory, DerivationGeneration::new(7).unwrap())
-        .unwrap()
-        .assertion_id(3);
+    let key = DerivationKey::new(memory, DerivationGeneration::new(7).unwrap()).unwrap();
+    let id = key.assertion_id(3);
     let civil = TimePoint::Civil(CivilDateTime::new(2022, 11, 11, 0, 6, 13, 27).unwrap());
     let instant = TimePoint::Instant(-750_000_003);
-    for (start, end, anchor) in [
+    let schema = SchemaGenerationId::from_bytes([7; 32]);
+    let span = Span::new(0, 4).unwrap();
+    for (start, end, relation) in [
         (
-            Bound::Closed(civil),
-            Bound::Open,
-            TimeAnchor::AfterAssertion(2),
+            AssertionTimeBound::Known(civil),
+            AssertionTimeBound::Open,
+            AnchorRelation::After,
         ),
         (
-            Bound::Open,
-            Bound::Closed(instant),
-            TimeAnchor::BetweenAssertions { start: 1, end: 2 },
+            AssertionTimeBound::Open,
+            AssertionTimeBound::Known(instant),
+            AnchorRelation::Until,
         ),
     ] {
-        let time = EventTime::Resolved {
-            interval: TimeInterval::new(start, end).unwrap(),
-            precision: TimePrecision::Nanos,
-            approximate: true,
-            quote: Span::new(3, 12).unwrap(),
-            anchor,
-        };
-        let packed = EventPostingTime::new(id, time).expect("packed fixture time");
-        assert_eq!(packed.as_bytes().len(), 56);
-        let decoded =
-            EventPostingTime::from_bytes(*packed.as_bytes()).expect("decode compact time");
-        assert_eq!(decoded.assertion_id(memory).unwrap(), id);
-        assert_eq!(decoded.event_time().unwrap(), Some(time));
-    }
-    let absent = EventPostingTime::new(id, EventTime::ObservedAt).expect("packed observation");
-    assert_eq!(
-        EventPostingTime::from_bytes(*absent.as_bytes())
+        let time = AssertionTime::new(
+            Some("test".into()),
+            Some(span),
+            None,
+            TimePrecision::Nanos,
+            Zone::Floating,
+            true,
+            Some(TimeAnchor::new(key.assertion_id(2), relation, None).unwrap()),
+        )
+        .unwrap();
+        let make_row = |circumstances| {
+            Assertion::new(
+                AssertionParts {
+                    id: id.ordinal(),
+                    text: "test".into(),
+                    span,
+                    kind: AssertionKind::State,
+                    predicate: Some(
+                        AssertionPredicate::new(
+                            "test".into(),
+                            "check behavior".into(),
+                            None,
+                            None,
+                            "en".into(),
+                            PredicateResolution::Open,
+                            "test",
+                        )
+                        .unwrap(),
+                    ),
+                    roles: Vec::new(),
+                    circumstances,
+                    polarity: AssertionPolarity::Positive,
+                    modality: AssertionModality::Actual,
+                    recurrence: Recurrence::Single,
+                    attribution: Vec::new(),
+                    links: Vec::new(),
+                    nested: false,
+                    schema_generation: schema,
+                    fallback: Fallback::Open,
+                },
+                "test",
+            )
             .unwrap()
-            .event_time()
-            .unwrap(),
-        None
-    );
+        };
+        let bounds = AssertionTimeBounds::new(start, end).unwrap();
+        for (circumstances, expected) in [
+            (
+                vec![Circumstance::Time(CitedValue {
+                    value: Value::Time(Box::new(time)),
+                    citation: Citation::Span(span),
+                    schema_role: None,
+                })],
+                Some(bounds),
+            ),
+            (Vec::new(), None),
+        ] {
+            let assertion = make_row(circumstances);
+            let compose = ComposeRows::new(
+                Vec::new(),
+                Vec::new(),
+                vec![ComposeReceiptRow {
+                    ordinal: id.ordinal(),
+                    outcome: ComposeDisposition::Decoded,
+                }],
+            )
+            .unwrap();
+            let admit = AdmitRows::new(
+                vec![AdmitReceiptRow {
+                    ordinal: id.ordinal(),
+                    disposition: AdmissionDisposition::Admitted(id),
+                }],
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+            let receipt = DerivationReceipt::new(
+                StageState::Completed(DetectFindings::new(Vec::new()).unwrap()),
+                StageState::Completed(compose),
+                StageState::Completed(admit),
+            )
+            .unwrap();
+            let set = AssertionSetRows::new(key, 1, schema, vec![assertion], receipt).unwrap();
+            let packed = EventPostingTime::new(set.rows().next().unwrap(), expected).unwrap();
+            assert_eq!(packed.as_bytes().len(), 56);
+            let decoded = EventPostingTime::from_bytes(*packed.as_bytes()).unwrap();
+            assert_eq!(decoded.assertion_id(memory).unwrap(), id);
+            let decoded = decoded.event_time().unwrap();
+            assert_eq!(decoded.map(|time| time.bounds), expected);
+            if let Some(time) = decoded {
+                assert_eq!(time.precision, TimePrecision::Nanos);
+                assert_eq!(time.span, Some(span));
+                assert!(time.approximate);
+                assert_eq!(time.anchor, Some((2, relation)));
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -865,16 +988,11 @@ async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exc
     );
     let winning_assertion = &inspection.assertions()[1];
     let quote_span = quoted_span(EVENT_TURN, EVENT_QUOTES[1]);
-    assert_eq!(
-        *winning_assertion.time.event_time(),
-        EventTime::Resolved {
-            interval: interval(LATE, LATE + HOUR),
-            precision: TimePrecision::Hour,
-            approximate: true,
-            quote: quote_span,
-            anchor: TimeAnchor::RelativeTo(0),
-        }
-    );
+    let time = winning_assertion.time().unwrap();
+    assert_eq!(time.span, Some(quote_span));
+    assert_eq!(time.precision, TimePrecision::Hour);
+    assert!(time.approximate);
+    assert_eq!(time.anchor.as_ref().unwrap().target, ids[0]);
 
     let query = brain_protocol::RecallRequest {
         age_bound_unix_nanos: Some(EARLY + MINUTE),
@@ -893,20 +1011,24 @@ async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exc
     .expect("promoted event after lexical publication");
     assert_eq!(hits.len(), 1);
     let row = hit(&hits, source.memory_id);
-    assert_eq!(row.said_at, Some(said_at));
+    assert_eq!(row.created_at, Some(created_at(said_at)));
     exchange(row, &[source.memory_id, neighbour]);
-    let event = row.event_time.as_ref().expect("selected event");
+    let event = row.promoted_assertion.as_ref().expect("selected event");
     assert_eq!(event.assertion_id, winning_assertion.assertion_id);
-    assert_eq!(event.interval, interval(LATE, LATE + HOUR));
-    assert_eq!(event.precision, TimePrecision::Hour);
-    assert!(event.approximate);
-    assert_eq!(event.quote_span(), quote_span);
-    assert_eq!(event.quote(), Some(EVENT_QUOTES[1]));
-    assert_eq!(event.anchor, TimeAnchor::RelativeTo(0));
-    assert_eq!(row.exchange[0].event_time.as_ref(), Some(event));
-    assert_eq!(row.exchange[0].said_at, Some(said_at));
-    assert_eq!(row.exchange[1].said_at, None);
-    assert!(row.exchange[1].event_time.is_none());
+    let time = event.time.as_ref().unwrap();
+    assert_eq!(
+        AssertionTimeBounds::new(time.start, time.end).unwrap(),
+        interval(LATE, LATE + HOUR)
+    );
+    assert_eq!(time.precision, TimePrecision::Hour);
+    assert!(time.approximate);
+    assert_eq!(time.span, Some(quote_span));
+    assert_eq!(time.text.as_deref(), Some(EVENT_QUOTES[1]));
+    assert_eq!(time.anchor.as_ref().unwrap().target, ids[0]);
+    assert_eq!(row.exchange[0].promoted_assertion.as_ref(), Some(event));
+    assert_eq!(row.exchange[0].created_at, Some(created_at(said_at)));
+    assert_eq!(row.exchange[1].created_at, None);
+    assert!(row.exchange[1].promoted_assertion.is_none());
 
     let hidden = recall(
         &mut client,
@@ -917,21 +1039,17 @@ async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exc
     )
     .await;
     let row = hit(&hidden, source.memory_id);
-    let hidden_event = row.event_time.as_ref().expect("event with text hidden");
+    let hidden_event = row
+        .promoted_assertion
+        .as_ref()
+        .expect("event with text hidden");
+    let mut expected = event.clone();
+    expected.time.as_mut().unwrap().text = None;
+    assert_eq!(hidden_event, &expected);
     assert_eq!(
-        hidden_event,
-        &PromotedEventTime::new(
-            event.assertion_id,
-            event.interval,
-            event.precision,
-            event.approximate,
-            quote_span,
-            event.anchor,
-            None,
-        )
-        .expect("redacted event keeps its provenance")
+        row.exchange[0].promoted_assertion.as_ref(),
+        Some(hidden_event)
     );
-    assert_eq!(row.exchange[0].event_time.as_ref(), Some(hidden_event));
 
     assert!(recall(
         &mut client,

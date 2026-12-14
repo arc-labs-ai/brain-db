@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use brain_core::nodes::assertion_derivation::{
@@ -177,16 +177,11 @@ pub async fn compose_windows<F: Future<Output = ()>>(
             }
         }
         if refresh_times && end < windows.len() {
-            times = brain_metadata::preview_candidate_times(
-                &merged.rows,
-                text,
-                input.findings,
-                input.source,
-            )
-            .rev()
-            .take(MAX_CARRIED_TIMES)
-            .map(|(ordinal, event)| (CARRIED_ID_START + ordinal, event))
-            .collect();
+            times = brain_metadata::preview_candidate_times(&merged.rows, text, input.findings)
+                .rev()
+                .take(MAX_CARRIED_TIMES)
+                .map(|(ordinal, event)| (CARRIED_ID_START + ordinal, event))
+                .collect();
         }
         next = end;
     }
@@ -371,82 +366,56 @@ impl Merged {
     fn add(
         &mut self,
         window: u32,
-        times: &[(u32, EventTime)],
+        times: &[(u32, AssertionTimeBounds)],
         output: ComposedAssertions,
     ) -> Result<bool, ComposeFailure> {
         let base = window * ORDINAL_STRIDE;
-        let ordinals = output
+        if output
             .as_slice()
             .iter()
-            .map(|row| row.ordinal)
-            .collect::<Vec<_>>();
-        if ordinals
-            .last()
-            .is_some_and(|ordinal| *ordinal >= ORDINAL_STRIDE)
+            .any(|row| !(1..=ORDINAL_STRIDE).contains(&row.ordinal))
         {
             return Err(ComposeFailure::InvalidOutput);
         }
         let mut staged = output.into_candidates().into_vec();
-        for (index, row) in staged.iter_mut().enumerate() {
-            row.ordinal = base + index as u32;
+        for row in &mut staged {
+            row.ordinal += base;
             if let CandidateOutcome::Decoded(candidate) = &mut row.outcome {
-                candidate.remap_time_references(|id| {
-                    if times.iter().any(|(carried, _)| *carried == id) {
-                        id - CARRIED_ID_START
-                    } else if let Ok(index) = ordinals.binary_search(&id) {
-                        base + index as u32
-                    } else {
-                        u32::MAX
+                let id = NonZeroU32::new(row.ordinal).expect("bounded window ordinal");
+                candidate.remap(id, |target| match target {
+                    CandidateRef::Local(id) if (1..=ORDINAL_STRIDE).contains(&id) => {
+                        CandidateRef::Local(base + id)
                     }
+                    CandidateRef::Carried(id)
+                        if times.iter().any(|(carried, _)| *carried == id) =>
+                    {
+                        CandidateRef::Local(id - CARRIED_ID_START)
+                    }
+                    target => target,
                 });
             }
         }
-        // Candidates in distinct windows have disjoint evidence spans.
-        let staged = deduplicate(staged);
         let decoded = || {
             staged.iter().filter_map(|row| match &row.outcome {
                 CandidateOutcome::Decoded(candidate) => Some(candidate),
                 CandidateOutcome::Rejected(_) => None,
             })
         };
-        let roles: usize = decoded().map(|candidate| candidate.roles().len()).sum();
+        let roles: usize = decoded().map(|candidate| candidate.filler_count()).sum();
         if self.rows.len() + staged.len()
             > self.limits.max_candidates.min(MAX_DERIVATION_CANDIDATES)
             || self.role_count + roles > self.limits.max_roles
         {
             return Err(ComposeFailure::LimitExceeded);
         }
-        let has_times = decoded().any(|candidate| !candidate.times().is_empty());
+        let has_times = decoded().any(|candidate| {
+            candidate
+                .fields()
+                .any(|field| matches!(field.value(), CandidateSlot::Time(_)))
+        });
         self.role_count += roles;
         self.rows.extend(staged);
         Ok(has_times)
-    }
-}
-
-fn deduplicate(mut rows: Vec<ComposedCandidate>) -> Vec<ComposedCandidate> {
-    loop {
-        let mut unique: Vec<ComposedCandidate> = Vec::with_capacity(rows.len());
-        let mut aliases = HashMap::new();
-        for row in rows {
-            if let CandidateOutcome::Decoded(candidate) = &row.outcome {
-                if let Some(previous) = unique.iter().find(|previous| {
-                    matches!(&previous.outcome, CandidateOutcome::Decoded(other) if other == candidate)
-                }) {
-                    aliases.insert(row.ordinal, previous.ordinal);
-                    continue;
-                }
-            }
-            unique.push(row);
-        }
-        if aliases.is_empty() {
-            return unique;
-        }
-        for row in &mut unique {
-            if let CandidateOutcome::Decoded(candidate) = &mut row.outcome {
-                candidate.remap_time_references(|id| aliases.get(&id).copied().unwrap_or(id));
-            }
-        }
-        rows = unique;
     }
 }
 

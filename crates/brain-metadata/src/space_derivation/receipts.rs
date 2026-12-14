@@ -1,14 +1,40 @@
 //! Receipt rows belong to the same committed assertion set as their admitted IDs.
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, AssertionSetRows, ComposeDisposition, ComposeReason,
-    DerivationReceipt, SchemaGenerationId, StageState,
+    AdmissionDiagnostic, AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AdmitRows,
+    AssertionSetRows, ComposeDisposition, ComposeReason, ComposedAssertions, DerivationError,
+    DerivationReceipt, DetectedSpans, SchemaGenerationId, SlotDowngrade, StageState,
 };
 use brain_protocol::ops::assertion_read::{
-    AdmitReceiptRowView, AdmitReceiptView, AssertionReadError, ComposeReceiptRowView,
-    ComposeReceiptView, DerivationReceiptView, DetectReceiptView, DetectedSpanView, ReceiptRows,
-    SlotDowngradeView, DERIVATION_RECEIPT_MAX_ROWS,
+    AdmissionDiagnosticView, AdmitReceiptRowView, AdmitReceiptView, AssertionReadError,
+    ComposeReceiptRowView, ComposeReceiptView, DerivationReceiptView, DetectReceiptView,
+    DetectedSpanView, ReceiptRows, SlotDowngradeView, DERIVATION_RECEIPT_MAX_ROWS,
 };
+
+pub fn complete_admission(
+    findings: &DetectedSpans,
+    composed: &ComposedAssertions,
+    mut outcomes: Vec<AdmitReceiptRow>,
+    downgrades: Vec<SlotDowngrade>,
+    diagnostics: Vec<AdmissionDiagnostic>,
+) -> Result<DerivationReceipt, DerivationError> {
+    let compose = composed.receipt_rows(findings)?;
+    outcomes.extend(compose.outcomes().iter().filter_map(|row| {
+        let ComposeDisposition::Rejected(reason) = row.outcome else {
+            return None;
+        };
+        Some(AdmitReceiptRow {
+            ordinal: row.ordinal,
+            disposition: AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(reason)),
+        })
+    }));
+    let admit = AdmitRows::new(outcomes, downgrades, diagnostics)?;
+    DerivationReceipt::new(
+        StageState::Completed(findings.clone().into_findings()),
+        StageState::Completed(compose),
+        StageState::Completed(admit),
+    )
+}
 
 /// Project each stage from the settled set using the caller's read limit.
 pub fn project_derivation_receipt(
@@ -74,8 +100,12 @@ pub fn project_stage_receipt(
             })?,
             downgrades: project_rows(rows.downgrades(), limit, |row| SlotDowngradeView {
                 ordinal: row.ordinal,
-                role: row.role,
+                slot: row.slot,
+                filler: row.filler,
                 reason: row.reason,
+            })?,
+            diagnostics: project_rows(rows.diagnostics(), limit, |row| {
+                AdmissionDiagnosticView(*row)
             })?,
         },
     };

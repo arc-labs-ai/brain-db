@@ -72,9 +72,18 @@
 //! payload under the destination subject's key in the same transaction as the
 //! column write, so that write must be allowed to replace what is stored.
 
+use std::borrow::Cow;
+
+use brain_core::nodes::source_context::SourceIdentity;
+use brain_core::nodes::{
+    Attachment, AudienceMember, CreatedAt, SegmentSource, Source, SourceContext,
+    SourceContextError, SourceContextParts, Zone,
+};
+use brain_core::time::{Span, TimePoint, TimePrecision, ZoneOffset};
 use brain_core::MemoryId;
 use brain_crypto::SealedSecret;
 use redb::ReadableTable;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys, SubjectId};
@@ -85,14 +94,14 @@ use crate::row_aad::{push_hex, SPACE_KEYED};
 /// The per-memory payload class authenticated by the seal.
 ///
 /// Authenticated in the associated data, so a memory's text does not open as
-/// its speaker, artifacts or embedding. Each seal binds the payload class
+/// its source context, artifacts or embedding. Each seal binds the payload class
 /// and row ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryPayloadClass {
     /// The memory's own UTF-8 text.
     Text,
-    /// The author supplied with the turn.
-    Speaker,
+    /// Provenance supplied alongside the memory text.
+    SourceContext,
     /// The per-memory write-artifact bundle: analyzed terms, HyPE question
     /// text, and the extracted graph's node display names.
     Artifacts,
@@ -109,7 +118,7 @@ impl MemoryPayloadClass {
     pub const fn purpose(self) -> &'static str {
         match self {
             Self::Text => "brain:memory-text",
-            Self::Speaker => "brain:memory-speaker",
+            Self::SourceContext => "brain:memory-source-context",
             Self::Artifacts => "brain:memory-artifacts",
             Self::Vector => "brain:memory-vector",
         }
@@ -362,6 +371,215 @@ pub fn open(
         // nothing stored.
         (None, MemoryPayload::Subject(_)) => Err(MemoryPayloadError::SubjectUnnamed),
         (Some(_), MemoryPayload::Space(_)) => Err(MemoryPayloadError::VariantMismatch),
+    }
+}
+
+/// Seal the source-supplied provenance under the memory's payload key.
+pub fn seal_source_context(
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+    source: &SourceContext,
+) -> Result<MemoryPayload, MemoryPayloadError> {
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(&SourceContextRecord::from(source))
+            .map_err(|_| MemoryPayloadError::Unreadable)?,
+    );
+    seal(keys, keying, MemoryPayloadClass::SourceContext, &plaintext)
+}
+
+/// Open the provenance and validate its segment citations against the memory text.
+pub fn open_source_context(
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+    stored: &MemoryPayload,
+    text: &str,
+) -> Result<SourceContext, MemoryPayloadError> {
+    let plaintext = open(keys, keying, MemoryPayloadClass::SourceContext, stored)?;
+    let record: SourceContextRecord<'_> =
+        serde_json::from_slice(&plaintext).map_err(|_| MemoryPayloadError::Unreadable)?;
+    record
+        .into_context(text)
+        .map_err(|_| MemoryPayloadError::Unreadable)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceContextRecord<'a> {
+    created_at: Option<CreatedAtRecord<'a>>,
+    creator: Option<Cow<'a, SourceIdentity>>,
+    submitter: Option<Cow<'a, SourceIdentity>>,
+    audience: Vec<AudienceRecord<'a>>,
+    source: Option<SourceRecord<'a>>,
+    attachments: Vec<AttachmentRecord<'a>>,
+    lang: Option<Cow<'a, str>>,
+    region: Option<Cow<'a, str>>,
+    segments: Vec<SegmentRecord<'a>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AudienceRecord<'a> {
+    agent: Cow<'a, SourceIdentity>,
+    primary: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceRecord<'a> {
+    id: Option<Cow<'a, str>>,
+    title: Option<Cow<'a, str>>,
+    part_of: Option<Cow<'a, str>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentRecord<'a> {
+    text: Cow<'a, str>,
+    media_type: Cow<'a, str>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SegmentRecord<'a> {
+    span: Span,
+    created_at: Option<CreatedAtRecord<'a>>,
+    creator: Option<Cow<'a, SourceIdentity>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreatedAtRecord<'a> {
+    value: TimePoint,
+    precision: TimePrecision,
+    zone: Option<ZoneRecord<'a>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ZoneRecord<'a> {
+    Iana(Cow<'a, str>),
+    Offset(ZoneOffset),
+    Floating,
+}
+
+impl<'a> From<&'a SourceContext> for SourceContextRecord<'a> {
+    fn from(source: &'a SourceContext) -> Self {
+        Self {
+            created_at: source.created_at().map(CreatedAtRecord::from),
+            creator: source.creator().map(Cow::Borrowed),
+            submitter: source.submitter().map(Cow::Borrowed),
+            audience: source
+                .audience()
+                .iter()
+                .map(|member| AudienceRecord {
+                    agent: Cow::Borrowed(&member.agent),
+                    primary: member.primary,
+                })
+                .collect(),
+            source: source.source().map(|record| SourceRecord {
+                id: record.id.as_deref().map(Cow::Borrowed),
+                title: record.title.as_deref().map(Cow::Borrowed),
+                part_of: record.part_of.as_deref().map(Cow::Borrowed),
+            }),
+            attachments: source
+                .attachments()
+                .iter()
+                .map(|attachment| AttachmentRecord {
+                    text: Cow::Borrowed(&attachment.text),
+                    media_type: Cow::Borrowed(&attachment.media_type),
+                })
+                .collect(),
+            lang: source.lang().map(Cow::Borrowed),
+            region: source.region().map(Cow::Borrowed),
+            segments: source
+                .segments()
+                .iter()
+                .map(|segment| SegmentRecord {
+                    span: segment.span(),
+                    created_at: segment.created_at().map(CreatedAtRecord::from),
+                    creator: segment.creator().map(Cow::Borrowed),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl SourceContextRecord<'_> {
+    fn into_context(self, text: &str) -> Result<SourceContext, SourceContextError> {
+        let segments = self
+            .segments
+            .into_iter()
+            .map(|segment| {
+                Ok(SegmentSource::new(
+                    segment.span,
+                    segment.created_at.map(CreatedAt::try_from).transpose()?,
+                    segment.creator.map(Cow::into_owned),
+                ))
+            })
+            .collect::<Result<_, SourceContextError>>()?;
+        SourceContext::new(
+            SourceContextParts {
+                created_at: self.created_at.map(CreatedAt::try_from).transpose()?,
+                creator: self.creator.map(Cow::into_owned),
+                submitter: self.submitter.map(Cow::into_owned),
+                audience: self
+                    .audience
+                    .into_iter()
+                    .map(|member| AudienceMember {
+                        agent: member.agent.into_owned(),
+                        primary: member.primary,
+                    })
+                    .collect(),
+                source: self.source.map(|record| Source {
+                    id: record.id.map(owned_text),
+                    title: record.title.map(owned_text),
+                    part_of: record.part_of.map(owned_text),
+                }),
+                attachments: self
+                    .attachments
+                    .into_iter()
+                    .map(|attachment| Attachment {
+                        text: owned_text(attachment.text),
+                        media_type: owned_text(attachment.media_type),
+                    })
+                    .collect(),
+                lang: self.lang.map(owned_text),
+                region: self.region.map(owned_text),
+                segments,
+            },
+            text,
+        )
+    }
+}
+
+fn owned_text(text: Cow<'_, str>) -> Box<str> {
+    text.into_owned().into_boxed_str()
+}
+
+impl<'a> From<&'a CreatedAt> for CreatedAtRecord<'a> {
+    fn from(created_at: &'a CreatedAt) -> Self {
+        Self {
+            value: created_at.value(),
+            precision: created_at.precision(),
+            zone: created_at.zone().map(|zone| match zone {
+                Zone::Iana(name) => ZoneRecord::Iana(Cow::Borrowed(name)),
+                Zone::Offset(offset) => ZoneRecord::Offset(*offset),
+                Zone::Floating => ZoneRecord::Floating,
+            }),
+        }
+    }
+}
+
+impl TryFrom<CreatedAtRecord<'_>> for CreatedAt {
+    type Error = SourceContextError;
+
+    fn try_from(record: CreatedAtRecord<'_>) -> Result<Self, Self::Error> {
+        let zone = record.zone.map(|zone| match zone {
+            ZoneRecord::Iana(name) => Zone::Iana(owned_text(name)),
+            ZoneRecord::Offset(offset) => Zone::Offset(offset),
+            ZoneRecord::Floating => Zone::Floating,
+        });
+        Self::new(record.value, record.precision, zone)
     }
 }
 

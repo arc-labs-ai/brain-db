@@ -273,7 +273,7 @@ impl Client {
                 .into_iter()
                 .filter(|item| memories.contains(&item.memory_id))
                 .map(|item| {
-                    assert_eq!(item.said_at, None, "undated memory {}", item.memory_id);
+                    assert_eq!(item.created_at, None, "undated memory {}", item.memory_id);
                     (item.memory_id, item.entity_count)
                 })
                 .collect();

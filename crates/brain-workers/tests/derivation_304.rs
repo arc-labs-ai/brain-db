@@ -3,14 +3,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use brain_core::nodes::assertion::{
-    Assertion, EntityProvenance, FactType, Modality, Polarity, SlotCitation, SlotValue,
-};
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::nodes::assertion_derivation::{
     AssertionSetRows, ComposeLimits, DerivationAttemptContext, DerivationGeneration, DerivationKey,
     DetectedMatch, DetectedSpans, SchemaViewLimits,
 };
-use brain_core::time::{EventTime, Span, TimePrecision};
+use brain_core::nodes::{Assertion, AssertionKind, AssertionTimeBound};
+use brain_core::time::{Span, TimePrecision};
 use brain_core::{
     ExtractorId, Memory, MemoryId, MemoryKind, NamespaceId, Salience, SessionId, SpaceId,
     SubjectId, TrustTier,
@@ -407,7 +406,7 @@ fn derive(malformed: bool, organized: bool) -> Published {
     .unwrap();
     let input = AdmissionInput::new(
         identity,
-        NS,
+        RowScope::new(NS, identity.space()),
         &attempt,
         TURN,
         findings.value(),
@@ -450,17 +449,9 @@ fn derive(malformed: bool, organized: bool) -> Published {
     }
 }
 
-fn slot_quote(slot: &SlotValue) -> &str {
-    let span = match slot {
-        SlotValue::Entity {
-            provenance: EntityProvenance::Span(span),
-            ..
-        }
-        | SlotValue::Literal {
-            citation: SlotCitation::Span(span),
-            ..
-        } => *span,
-        other => panic!("expected a cited slot: {other:?}"),
+fn slot_quote(slot: &brain_core::nodes::CitedValue) -> &str {
+    let brain_core::nodes::Citation::Span(span) = slot.citation else {
+        panic!("expected a cited slot: {slot:?}");
     };
     span.slice(TURN).unwrap()
 }
@@ -470,7 +461,7 @@ fn event(result: &Published) -> &Assertion {
         .rows
         .assertions()
         .iter()
-        .find(|row| row.fact_type() == FactType::Event)
+        .find(|row| row.kind() == AssertionKind::Event)
         .expect("accepted grounded event")
 }
 
@@ -478,24 +469,35 @@ fn event(result: &Published) -> &Assertion {
 fn roles_and_entity_identity() {
     let result = derive(false, true);
     let event = event(&result);
-    let slots = event.slots().values();
-    let SlotValue::Entity { id: actor, .. } = slots[0].1 else {
+    let slots = event
+        .roles()
+        .iter()
+        .map(brain_core::nodes::Role::filler)
+        .chain(
+            event
+                .circumstances()
+                .iter()
+                .map(brain_core::nodes::Circumstance::filler),
+        )
+        .collect::<Vec<_>>();
+    let brain_core::nodes::Value::Entity { id: actor, .. } = slots[0].value else {
         panic!("named actor must become an entity");
     };
     assert_eq!(result.entity_names[&actor].0, "Alice");
-    assert_eq!(slot_quote(&slots[0].1), "Alice");
-    assert_eq!(slot_quote(&slots[1].1), "cobalt");
-    assert_eq!(slot_quote(&slots[2].1), "Atlas");
-    assert_eq!(slot_quote(&slots[3].1), "Paris");
-    assert_eq!(slot_quote(event.reporter().unwrap()), "Zoë");
-    let EventTime::Resolved {
-        quote, precision, ..
-    } = event.time().event_time()
-    else {
-        panic!("expected a resolved event time");
-    };
-    assert_eq!(quote.slice(TURN).unwrap(), "2024");
-    assert_eq!(*precision, TimePrecision::Year);
+    for (filler, text) in slots.iter().zip(["Alice", "cobalt", "Atlas", "Paris"]) {
+        assert_eq!(slot_quote(filler), text);
+    }
+    assert_eq!(
+        event.attribution()[0].span.unwrap().slice(TURN).unwrap(),
+        "Zoë"
+    );
+    let time = event.time().expect("expected a resolved event time");
+    assert!(matches!(
+        time.resolve(|_| None).start(),
+        AssertionTimeBound::Known(_)
+    ));
+    assert_eq!(time.span().unwrap().slice(TURN).unwrap(), "2024");
+    assert_eq!(time.precision(), TimePrecision::Year);
     let atlas_types: std::collections::BTreeSet<_> = result
         .entity_names
         .values()
@@ -532,7 +534,7 @@ fn malformed_candidate_keeps_turn() {
         .rows
         .assertions()
         .iter()
-        .all(|row| row.fact_type() != FactType::Event));
+        .all(|row| row.kind() != AssertionKind::Event));
     assert_eq!(result.relations.len(), 1);
     assert_grounded_question();
 }
@@ -578,7 +580,7 @@ fn assert_grounded_question() {
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         text: Some(TURN.into()),
-        created_at_unix_ms: 0,
+        ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
         last_accessed_at_unix_ms: 0,
         source_context: None,
     };

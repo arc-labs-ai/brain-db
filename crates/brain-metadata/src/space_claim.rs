@@ -616,7 +616,7 @@ fn validate_system_roles(
     let matches_role = |role: &RoleValueShape, actual, value: Option<&StatementValue>| match role {
         RoleValueShape::Entity(name) => matches_type(name, actual),
         RoleValueShape::Scalar(shape) => Ok(value.is_some_and(|v| matches_scalar(shape, v))),
-        RoleValueShape::Union(_) => Ok(false),
+        RoleValueShape::Union(_) | RoleValueShape::Quantity => Ok(false),
     };
     if predicate.roles.is_empty() {
         if let Some(SubjectTypeDecl::Entity { entity_type }) = &predicate.subject {

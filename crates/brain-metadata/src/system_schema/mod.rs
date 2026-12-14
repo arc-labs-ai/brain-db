@@ -1,4 +1,4 @@
-//! Shared declaration source and registry bootstrap for the system vocabulary.
+//! Default extraction configuration and bootstrap for authored and explicit graph declarations.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -15,8 +15,7 @@ use crate::schema::store::{schema_active_wtxn, schema_upload, SchemaStoreError};
 use crate::space_schema::{ActiveSchemaError, SchemaSnapshotLimits, SystemSchemaBaseline};
 use crate::tables::scope::DeclScope;
 
-/// The embedded system-schema DSL source. Single source of truth
-/// for the built-in `brain:*` types.
+/// Embedded detector, extractor, authored predicate and explicit graph declarations.
 pub const SYSTEM_SCHEMA_SOURCE: &str = include_str!("schema.brain");
 
 /// The namespace name the system schema declares. Reserved.
@@ -40,17 +39,19 @@ pub enum SystemDeclarationError {
 
 #[derive(Debug)]
 pub struct SystemDeclarations {
-    schema: ValidatedSchema,
+    registry: ValidatedSchema,
     baseline: Arc<SystemSchemaBaseline>,
     compose_prompt: Box<str>,
-    predicate_surfaces: BTreeMap<String, usize>,
+    authored_predicate_surfaces: BTreeMap<String, usize>,
 }
 
 impl SystemDeclarations {
+    /// Declarations registered for explicit system operations.
     pub fn schema(&self) -> &ValidatedSchema {
-        &self.schema
+        &self.registry
     }
 
+    /// Default span detection and extraction configuration for an exact space.
     pub fn baseline(&self) -> &Arc<SystemSchemaBaseline> {
         &self.baseline
     }
@@ -59,15 +60,16 @@ impl SystemDeclarations {
         &self.compose_prompt
     }
 
+    /// Resolves predicates for authored procedural claims.
     pub fn predicate(&self, surface: &str) -> Option<&PredicateDef> {
         if surface.len() > SCHEMA_NAME_MAX_LEN * char::len_utf8(char::MAX) {
             return None;
         }
-        let ordinal = self
-            .predicate_surfaces
-            .get(surface)
-            .or_else(|| self.predicate_surfaces.get(&predicate_surface_key(surface)))?;
-        match &self.schema.as_schema().items[*ordinal] {
+        let ordinal = self.authored_predicate_surfaces.get(surface).or_else(|| {
+            self.authored_predicate_surfaces
+                .get(&predicate_surface_key(surface))
+        })?;
+        match &self.registry.as_schema().items[*ordinal] {
             SchemaItem::Predicate(predicate) => Some(predicate),
             _ => None,
         }
@@ -92,11 +94,11 @@ impl SystemDeclarations {
             })
             .ok_or(SystemDeclarationError::MissingComposePrompt)?
             .into();
-        let mut predicate_surfaces = BTreeMap::new();
+        let mut authored_predicate_surfaces = BTreeMap::new();
         for (ordinal, item) in schema.as_schema().items.iter().enumerate() {
             if let SchemaItem::Predicate(predicate) = item {
                 for surface in std::iter::once(&predicate.name).chain(&predicate.aliases) {
-                    predicate_surfaces.insert(predicate_surface_key(surface), ordinal);
+                    authored_predicate_surfaces.insert(predicate_surface_key(surface), ordinal);
                 }
             }
         }
@@ -104,10 +106,10 @@ impl SystemDeclarations {
             SystemSchemaBaseline::new(schema.as_schema(), SchemaSnapshotLimits::EMBEDDED)
                 .map_err(|error| SystemDeclarationError::Baseline(Arc::new(error)))?;
         Ok(Arc::new(Self {
-            schema,
+            registry: schema,
             baseline: Arc::new(baseline),
             compose_prompt,
-            predicate_surfaces,
+            authored_predicate_surfaces,
         }))
     }
 }
@@ -260,9 +262,8 @@ mod tests {
     use super::*;
     use crate::extractor::ops::ExtractorOpError;
     use crate::schema::store::{schema_active, schema_get, schema_list};
-    use brain_core::EntityType;
     use redb::ReadableDatabase;
-    use redb::ReadableTable;
+    use redb::{ReadableTable, ReadableTableMetadata};
 
     #[test]
     fn system_schema_parses_and_validates() {
@@ -319,22 +320,16 @@ mod tests {
     }
 
     #[test]
-    fn person_resolves_to_id_one() {
+    fn detector_hints_do_not_seed_entity_types() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.redb");
         let db = Database::create(&path).unwrap();
         seed_system_schema(&db).unwrap();
 
-        // Verify the Person entity-type row exists at PERSON_ID.
         use crate::tables::entity_type::ENTITY_TYPES_TABLE;
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-        let row = t
-            .get(&EntityType::PERSON_ID.raw())
-            .unwrap()
-            .unwrap()
-            .value();
-        assert_eq!(row.name, "Person");
+        assert!(t.is_empty().unwrap());
     }
 
     #[test]
@@ -379,34 +374,6 @@ mod tests {
         .expect("llm_predicate registered");
         assert_eq!(classifier.id().raw(), 1);
         assert_eq!(llm_predicate.id().raw(), 2);
-    }
-
-    #[test]
-    fn system_schema_entity_type_ids_are_stable() {
-        use crate::tables::entity_type::ENTITY_TYPES_TABLE;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.redb");
-        let db = Database::create(&path).unwrap();
-        seed_system_schema(&db).unwrap();
-
-        let rtxn = db.begin_read().unwrap();
-        let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-        for (expected_id, name) in [
-            (1u32, "Person"),
-            (2, "Organization"),
-            (3, "Project"),
-            (4, "Event"),
-            (5, "Place"),
-            (6, "Concept"),
-        ] {
-            let row = t
-                .get(&expected_id)
-                .unwrap()
-                .unwrap_or_else(|| panic!("EntityTypeId({expected_id}) ({name}) missing"))
-                .value();
-            assert_eq!(row.name, name, "id {expected_id}");
-        }
     }
 
     #[test]
@@ -609,106 +576,5 @@ mod tests {
         )
         .expect_err("user namespace");
         assert!(matches!(err, ExtractorOpError::NotSystemNamespace(_)));
-    }
-
-    /// Regression for the `entities=0` extraction bug: a DB seeded
-    /// before the full entity-type vocabulary landed (simulated here
-    /// by deleting the entity-type rows) must have those types
-    /// back-filled on reopen. The classifier reads them as its model
-    /// label set — a stale, empty snapshot yielded zero spans and the
-    /// pipeline persisted zero entities.
-    #[test]
-    fn reopen_backfills_missing_entity_types() {
-        use crate::tables::entity_type::ENTITY_TYPES_TABLE;
-        use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
-        use redb::ReadableTable;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.redb");
-        {
-            let db = Database::create(&path).unwrap();
-            seed_system_schema(&db).unwrap();
-
-            // Simulate a stale seed: wipe every entity-type row and the
-            // relation types alongside them, leaving the active
-            // schema-version row intact, so the next open takes the
-            // reconcile (Some(version)) branch with an empty entity-type
-            // table. A relation type records the entity types its endpoints
-            // are constrained to, so the two registries are one set — a seed
-            // missing the nouns is missing the edges declared over them too.
-            let wtxn = db.begin_write().unwrap();
-            {
-                let mut t = wtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-                let keys: Vec<u32> = t.iter().unwrap().map(|e| e.unwrap().0.value()).collect();
-                for k in keys {
-                    t.remove(&k).unwrap();
-                }
-            }
-            {
-                let mut t = wtxn.open_table(RELATION_TYPES_TABLE).unwrap();
-                let keys: Vec<u32> = t.iter().unwrap().map(|e| e.unwrap().0.value()).collect();
-                for k in keys {
-                    t.remove(&k).unwrap();
-                }
-            }
-            {
-                let mut t = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
-                let keys: Vec<(String, [u8; 16])> = t
-                    .iter()
-                    .unwrap()
-                    .map(|e| {
-                        let (k, _) = e.unwrap();
-                        let (space, qname) = k.value();
-                        (qname.to_string(), space)
-                    })
-                    .collect();
-                for (qname, space) in keys {
-                    t.remove(&(space, qname.as_str())).unwrap();
-                }
-            }
-            wtxn.commit().unwrap();
-
-            // Confirm both registries really are empty before reopen.
-            let rtxn = db.begin_read().unwrap();
-            let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-            assert_eq!(t.iter().unwrap().count(), 0, "precondition: types wiped");
-            let rt = rtxn.open_table(RELATION_TYPES_TABLE).unwrap();
-            assert_eq!(
-                rt.iter().unwrap().count(),
-                0,
-                "precondition: relation types wiped"
-            );
-            let rt_idx = rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
-            assert_eq!(
-                rt_idx.iter().unwrap().count(),
-                0,
-                "precondition: relation-type qname index wiped"
-            );
-        }
-
-        // Reopen takes the reconcile branch and must back-fill.
-        let db = Database::open(&path).unwrap();
-        seed_system_schema(&db).unwrap();
-
-        let rtxn = db.begin_read().unwrap();
-        let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-        let names: Vec<String> = t
-            .iter()
-            .unwrap()
-            .map(|e| e.unwrap().1.value().name)
-            .collect();
-        for expected in [
-            "Person",
-            "Organization",
-            "Project",
-            "Event",
-            "Place",
-            "Concept",
-        ] {
-            assert!(
-                names.iter().any(|n| n == expected),
-                "entity type {expected} must be back-filled on reopen; got {names:?}",
-            );
-        }
     }
 }

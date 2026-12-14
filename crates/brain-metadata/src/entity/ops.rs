@@ -50,7 +50,7 @@ use crate::space_stats::GraphRowTable;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 
-use brain_core::nodes::assertion::{SourceRole, MAX_SLOT_SPAN_BYTES};
+use brain_core::nodes::assertion::MAX_SLOT_SPAN_BYTES;
 use brain_core::nodes::assertion_derivation::SpanId;
 use brain_core::{Entity, EntityId, EntityTypeId, MemoryId, SessionId, VECTOR_DIM};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
@@ -2228,7 +2228,6 @@ pub fn entity_put_named(
 #[derive(Clone, Copy)]
 pub enum AssertionEntityEvidence {
     Finding(SpanId),
-    SourceRole(SourceRole),
 }
 
 pub enum AssertionEntityResolution<'a> {
@@ -2255,15 +2254,6 @@ pub fn resolve_assertion_entity<'a>(
                 .flatten()
                 .filter(|text| text.len() <= MAX_SLOT_SPAN_BYTES)
         }),
-        AssertionEntityEvidence::SourceRole(role) => {
-            input.source_context().and_then(|source| match role {
-                SourceRole::Speaker => source.speaker().map(|identity| identity.name()),
-                SourceRole::Listener => source.listener().map(|identity| identity.name()),
-                SourceRole::Document => source
-                    .document()
-                    .and_then(|document| document.id().or(document.title())),
-            })
-        }
     };
     let Some(spelling) = spelling.filter(|spelling| !spelling.trim().is_empty()) else {
         return Ok(AssertionEntityResolution::Unresolved);

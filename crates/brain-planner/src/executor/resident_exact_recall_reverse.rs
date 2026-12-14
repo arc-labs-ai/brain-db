@@ -641,7 +641,7 @@ impl ReverseLane<'_, '_, '_> {
             self.refuse(RecallTraceRefusal::NotVisible);
             return Ok(None);
         }
-        if row.created_at_unix_nanos > self.record_at() {
+        if row.ingested_at > self.record_at() {
             self.refuse(RecallTraceRefusal::OutsideTime);
             return Ok(None);
         }

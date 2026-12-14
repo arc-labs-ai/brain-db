@@ -7,8 +7,8 @@
 //! Filter order (binding):
 //!
 //! 1. Type — kind_filter (statement) + predicate_filter.
-//! 2. Temporal — time_filter against source said-at (memory),
-//!    event_at or validity (statement), and validity (relation).
+//! 2. Temporal — time_filter against source creation (memory) or the
+//!    resolved interval of the assertion that produced the fact.
 //! 3. Confidence — `confidence ≥ threshold` on Statement +
 //!    Relation; `salience ≥ threshold` on Memory (the
 //!    substrate's analog, documented inline).
@@ -25,7 +25,7 @@
 //!    statements the substrate believed at `t`:
 //!    `extracted_at <= t AND
 //!     (record_invalidated_at IS NULL OR record_invalidated_at > t)`.
-//!    Memories must have been created by `t`, and entities have a stored
+//!    Memories must have been ingested by `t`, and entities have a stored
 //!    mention recorded by `t`. Missing rows or entities with no recorded
 //!    mention are excluded. Their current tombstone filters still apply.
 //!    An as-of request with relation candidates is refused before filtering:
@@ -36,8 +36,9 @@
 
 use std::cmp::Ordering;
 
+use brain_core::nodes::{AssertionTimeBound, AssertionTimeBounds, CreatedAt, Zone};
 use brain_core::time::{
-    resolve_absolute, Bound, EventTime, SourceTime, Span, TimeExpression, TimeInterval, TimePoint,
+    resolve_absolute, Bound, EventTime, Span, TimeExpression, TimeInterval, TimePoint,
 };
 use brain_core::PredicateId;
 use brain_core::{Statement, StatementKind};
@@ -47,7 +48,9 @@ use brain_metadata::statement::statement_get;
 use brain_metadata::tables::memory::{flags as memory_flags, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::memory_payload::MemoryPayloadError;
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
-use brain_metadata::{MetadataDb, SubjectDataKeys};
+use brain_metadata::{
+    AssertionProjection, EventPostingTime, MetadataDb, RowScope, SubjectDataKeys, TextReader,
+};
 use redb::ReadTransaction;
 use redb::ReadableTable;
 
@@ -77,7 +80,7 @@ pub struct FilterChain {
     /// statements the substrate believed at record-time `t`:
     /// `extracted_at <= t AND
     ///  (record_invalidated_at IS NULL OR record_invalidated_at > t)`.
-    /// Memories use server `created_at`, and entities use their earliest
+    /// Memories use Brain's `ingested_at`, and entities use their earliest
     /// stored mention's `recorded_at`, both <= t.
     /// Event times and validity windows never establish record-time existence.
     /// These two kinds retain their current tombstone rules. Relation
@@ -282,32 +285,18 @@ fn filter_temporal(
     for item in items {
         let keep = match item.id {
             RankedItemId::Memory(id) => {
-                let said_at = match open_memory_row(rtxn, id)? {
-                    Some(row) => read_said_at(&row, keys)?,
+                let created_at = match open_memory_row(rtxn, id)? {
+                    Some(row) => read_created_at(rtxn, &row, keys)?,
                     None => None,
                 };
-                source_time_matches(said_at, from, through)
+                source_time_matches(created_at.as_ref(), from, through)
             }
-            RankedItemId::Statement(id) => {
-                let Some(stmt) = statement_get(rtxn, id)
-                    .map_err(|e| FilterError::Metadata(format!("statement_get: {e}")))?
-                else {
-                    if trace_detail {
-                        dropped.push(item.id);
-                    }
-                    continue;
-                };
-                statement_temporal_match(&stmt, &range, from, through)
-            }
-            RankedItemId::Relation(id) => {
-                let Some((vf, vt)) = relation_validity_ms(rtxn, id)? else {
-                    if trace_detail {
-                        dropped.push(item.id);
-                    }
-                    continue;
-                };
-                window_overlaps(vf, vt, &range)
-            }
+            RankedItemId::Statement(id) => AssertionProjection::Statement(id)
+                .any_live_time(rtxn, |bounds| assertion_time_matches(bounds, from, through))
+                .map_err(|e| FilterError::Metadata(format!("statement assertion time: {e}")))?,
+            RankedItemId::Relation(id) => AssertionProjection::Relation(id)
+                .any_live_time(rtxn, |bounds| assertion_time_matches(bounds, from, through))
+                .map_err(|e| FilterError::Metadata(format!("relation assertion time: {e}")))?,
             RankedItemId::Entity(_) => true,
         };
         if keep {
@@ -487,8 +476,9 @@ fn filter_as_of(
                 };
                 as_of_matches(&stmt, record_time)
             }
-            RankedItemId::Memory(id) => open_memory_row(rtxn, id)?
-                .is_some_and(|row| row.created_at_unix_nanos <= record_time),
+            RankedItemId::Memory(id) => {
+                open_memory_row(rtxn, id)?.is_some_and(|row| row.ingested_at <= record_time)
+            }
             RankedItemId::Entity(id) => {
                 let keys = db
                     .entity_keys()
@@ -568,15 +558,21 @@ fn entity_recorded_by(
     }))
 }
 
-pub fn read_said_at(
+pub fn read_created_at(
+    txn: &ReadTransaction,
     row: &MemoryMetadata,
     keys: Option<&dyn SubjectDataKeys>,
-) -> Result<Option<SourceTime>, MemoryPayloadError> {
-    let source = row.open_source_context(keys)?;
-    Ok(source
-        .as_ref()
-        .and_then(|context| context.said_at())
-        .copied())
+) -> Result<Option<CreatedAt>, MemoryPayloadError> {
+    if row.sealed_source_context().is_empty() {
+        return Ok(None);
+    }
+    let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+    let text = TextReader::open(txn, keys, scope)?
+        .get_string_of_row(row)?
+        .unwrap_or_default();
+    Ok(row
+        .open_source_context(keys, &text)?
+        .and_then(|context| context.created_at().cloned()))
 }
 
 fn memory_salience(
@@ -608,22 +604,6 @@ fn open_memory_row(
         .map_err(|e| FilterError::Metadata(format!("memory get: {e}")))?
         .map(|g| g.value());
     Ok(row)
-}
-
-/// `(valid_from_ms, valid_to_ms)`, both endpoints open-ended when `None`.
-type ValidityWindowMs = (Option<u64>, Option<u64>);
-
-fn relation_validity_ms(
-    rtxn: &ReadTransaction,
-    id: brain_core::RelationId,
-) -> Result<Option<ValidityWindowMs>, FilterError> {
-    let row = open_relation_row(rtxn, id)?;
-    Ok(row.map(|r| {
-        (
-            r.valid_from_unix_nanos.map(|n| n / 1_000_000),
-            r.valid_to_unix_nanos.map(|n| n / 1_000_000),
-        )
-    }))
 }
 
 fn relation_confidence(
@@ -675,22 +655,22 @@ fn open_relation_row(
 
 /// A source-time window matches on the source clock at its stated precision.
 pub fn source_time_matches(
-    said_at: Option<SourceTime>,
+    created_at: Option<&CreatedAt>,
     from: Option<TimePoint>,
     through: Option<TimePoint>,
 ) -> bool {
-    said_at
+    created_at
         .and_then(source_time_interval)
         .is_some_and(|interval| time_interval_matches(interval, from, through))
 }
 
-pub fn source_time_interval(source: SourceTime) -> Option<TimeInterval> {
-    let zone_nanos = source
-        .zone()
-        .map_or(0, |zone| i128::from(zone.seconds_east()) * 1_000_000_000);
-    let point = match source.point() {
-        TimePoint::Instant(nanos) => TimePoint::Instant(nanos.checked_add(zone_nanos)?),
-        civil => civil,
+pub fn source_time_interval(source: &CreatedAt) -> Option<TimeInterval> {
+    let (point, zone_nanos) = match (source.value(), source.zone()) {
+        (TimePoint::Instant(nanos), Some(Zone::Offset(offset))) => {
+            let offset = i128::from(offset.seconds_east()) * 1_000_000_000;
+            (TimePoint::Instant(nanos.checked_add(offset)?), offset)
+        }
+        (point, _) => (point, 0),
     };
     let expression = TimeExpression::absolute(point, source.precision(), Span::new(0, 1).ok()?);
     let EventTime::Resolved { interval, .. } = resolve_absolute(&expression) else {
@@ -708,15 +688,14 @@ pub fn source_time_interval(source: SourceTime) -> Option<TimeInterval> {
     TimeInterval::new(to_instant(interval.start())?, to_instant(interval.end())?).ok()
 }
 
-/// A time window requires both resolved interval bounds on a comparable clock.
-pub fn time_interval_matches(
+fn time_interval_matches(
     interval: TimeInterval,
     from: Option<TimePoint>,
     through: Option<TimePoint>,
 ) -> bool {
-    let (Some(start), Some(end)) = (interval.start().point(), interval.end().point()) else {
-        return false;
-    };
+    let start = interval.start().point();
+    let end = interval.end().point();
+    let basis = start.or(end).expect("a time interval has a finite bound");
     if let (Some(from), Some(through)) = (from, through) {
         if !matches!(
             compare_time(from, through),
@@ -725,13 +704,52 @@ pub fn time_interval_matches(
             return false;
         }
     }
-    from.is_none_or(|from| compare_time(from, end) == Some(Ordering::Less))
-        && through.is_none_or(|through| {
-            matches!(
-                compare_time(start, through),
-                Some(Ordering::Less | Ordering::Equal)
-            )
-        })
+    from.is_none_or(|from| {
+        compare_time(from, basis).is_some()
+            && end.is_none_or(|end| compare_time(from, end) == Some(Ordering::Less))
+    }) && through.is_none_or(|through| {
+        compare_time(through, basis).is_some()
+            && start.is_none_or(|start| {
+                matches!(
+                    compare_time(start, through),
+                    Some(Ordering::Less | Ordering::Equal)
+                )
+            })
+    })
+}
+
+/// Only known and explicitly open bounds establish overlap with a fact-time window.
+pub fn assertion_time_matches(
+    bounds: AssertionTimeBounds,
+    from: Option<TimePoint>,
+    through: Option<TimePoint>,
+) -> bool {
+    let bound = |bound| match bound {
+        AssertionTimeBound::Known(point) => Some(Bound::Closed(point)),
+        AssertionTimeBound::Open => Some(Bound::Open),
+        AssertionTimeBound::Uncertain(_)
+        | AssertionTimeBound::Unknown
+        | AssertionTimeBound::Unresolved => None,
+    };
+    let (Some(start), Some(end)) = (bound(bounds.start()), bound(bounds.end())) else {
+        return false;
+    };
+    TimeInterval::new(start, end)
+        .is_ok_and(|interval| time_interval_matches(interval, from, through))
+}
+
+pub fn posted_time_matches(
+    time: Option<EventPostingTime>,
+    from: Option<TimePoint>,
+    through: Option<TimePoint>,
+) -> Result<bool, FilterError> {
+    let Some(time) = time else {
+        return Ok(false);
+    };
+    Ok(time
+        .event_time()
+        .map_err(|e| FilterError::Metadata(format!("assertion posting time: {e}")))?
+        .is_some_and(|time| assertion_time_matches(time.bounds, from, through)))
 }
 
 fn compare_time(left: TimePoint, right: TimePoint) -> Option<Ordering> {
@@ -742,42 +760,6 @@ fn compare_time(left: TimePoint, right: TimePoint) -> Option<Ordering> {
     }
 }
 
-fn window_overlaps(vf: Option<u64>, vt: Option<u64>, range: &TimeRange) -> bool {
-    let win_lo = vf.unwrap_or(0);
-    let win_hi = vt.unwrap_or(u64::MAX);
-    let q_lo = range.from_unix_ms.unwrap_or(0);
-    let q_hi = range.to_unix_ms.unwrap_or(u64::MAX);
-    win_lo <= q_hi && q_lo <= win_hi
-}
-
-fn statement_temporal_match(
-    stmt: &brain_core::Statement,
-    range: &TimeRange,
-    from: Option<TimePoint>,
-    through: Option<TimePoint>,
-) -> bool {
-    if stmt.kind == StatementKind::Event {
-        return stmt.event_at_unix_nanos.is_some_and(|nanos| {
-            let nanos = i128::from(nanos);
-            TimeInterval::new(
-                Bound::Closed(TimePoint::Instant(nanos)),
-                Bound::Closed(TimePoint::Instant(nanos + 1)),
-            )
-            .is_ok_and(|interval| time_interval_matches(interval, from, through))
-        });
-    }
-    // Fact / Preference: validity window. `valid_from` is optional and
-    // defaults to `extracted_at` (not epoch 0) — an unset lower bound
-    // means "true since the substrate learned it", so the window is
-    // [extracted_at, valid_to). `valid_to` stays open-ended when unset.
-    let vf = stmt
-        .valid_from_unix_nanos
-        .unwrap_or(stmt.extracted_at_unix_nanos)
-        / 1_000_000;
-    let vt = stmt.valid_to_unix_nanos.map(|n| n / 1_000_000);
-    window_overlaps(Some(vf), vt, range)
-}
-
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
@@ -785,7 +767,7 @@ mod tests;
 #[cfg(all(test, not(miri)))]
 mod record_time_tests {
     use super::*;
-    use brain_core::nodes::source_context::SourceContext;
+    use brain_core::nodes::{SourceContext, SourceContextParts};
     use brain_core::time::TimePrecision;
     use brain_core::{
         EntityId, ExtractorId, MemoryId, MemoryKind, NamespaceId, Relation, RelationId,
@@ -815,18 +797,27 @@ mod record_time_tests {
         let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xA1; 16]);
         let memory = MemoryId::from_raw(u128::from(slot));
         let entity = EntityId::new();
-        let said_at = if at <= ANCHOR { ANCHOR + 100 } else { 0 };
+        let created_at = if at <= ANCHOR { ANCHOR + 100 } else { 0 };
         let source = SourceContext::new(
-            Some(SourceTime::Instant {
-                nanos: i128::from(said_at),
-                precision: TimePrecision::Nanos,
-                zone: None,
-            }),
-            None,
-            None,
-            None,
-            None,
-            Vec::new(),
+            SourceContextParts {
+                created_at: Some(
+                    CreatedAt::new(
+                        TimePoint::Instant(i128::from(created_at)),
+                        TimePrecision::Nanos,
+                        None,
+                    )
+                    .expect("source time"),
+                ),
+                creator: None,
+                submitter: None,
+                audience: Vec::new(),
+                source: None,
+                attachments: Vec::new(),
+                lang: None,
+                region: None,
+                segments: Vec::new(),
+            },
+            "",
         )
         .expect("source context");
         let subject = MemorySubject::new(FIXTURE_SUBJECT).expect("fixture subject");

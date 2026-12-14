@@ -129,28 +129,29 @@ pub struct RelationMention {
     pub extractor_id: u32,
 }
 
-/// The provider envelope keeps each proposed assertion at its response ordinal.
+/// The provider envelope keeps each proposal at its response ordinal.
 pub mod composition {
+    use std::collections::HashSet;
     use std::num::NonZeroU32;
-    use std::sync::OnceLock;
 
-    use brain_core::nodes::assertion::{
-        AssertionLiteral, FactType, Modality, Polarity, SlotRole, SourceRole, MAX_FACT_TEXT_SPANS,
-        MAX_QUANTITIES,
-    };
+    use brain_core::nodes::assertion::{MAX_QUANTITY_UNIT_BYTES, MAX_SLOT_SPAN_BYTES};
     use brain_core::nodes::assertion_derivation::{
-        AssertionCandidate, CandidateOutcome, CandidatePredicate, CandidateQuantity, CandidateRole,
-        CandidateSlot, CitationRef, ComposeFailure, ComposeReason, ComposedAssertions,
-        ComposedCandidate, LabelGroupKind, ProposedTime, ProposedTimeUse, SpanId,
-        TimeRejectionPath, MAX_DERIVATION_CANDIDATES, MAX_TIME_PROPOSALS,
+        AssertionCandidate, AssertionCandidateParts, CandidateAttribution,
+        CandidateAttributionAgent, CandidateCitation, CandidateEntity, CandidateEntityRef,
+        CandidateLink, CandidateOutcome, CandidatePredicate, CandidateQuantity,
+        CandidateQuantityOf, CandidateQuantityParts, CandidateQuantityRef, CandidateQuantitySpans,
+        CandidateRef, CandidateRole, CandidateSlot, CandidateSourceRole, CitationRef,
+        ComposeFailure, ComposeReason, ComposedAssertions, ComposedCandidate, ProposedTime,
+        ProposedTimeUse, SpanId, TimeRejectionPath, MAX_DERIVATION_CANDIDATES,
     };
-    use brain_core::time::{
-        Alignment, CivilDateTime, Direction, RelativeAnchor, Span, TimeExpression, TimeExtent,
-        TimePoint, TimePrecision, TimeUnit,
+    use brain_core::nodes::{
+        AnchorOffset, AnchorRelation, AssertionKind, AssertionPredicate, AssertionTime,
+        AssertionTimeError, AttributionBasis, LinkKind, Modality, Polarity, PredicateResolution,
+        QuantityUnit, QuantityValue, Question, Recurrence, StructuralSlot, Zone,
     };
+    use brain_core::time::{Span, TimePrecision, ZoneOffset};
     use brain_core::PredicateId;
-    use schemars::{generate::SchemaSettings, JsonSchema};
-    use serde::Deserialize;
+    use serde::{Deserialize, Deserializer};
     use serde_json::Value;
 
     use crate::framework::assertion_stages::{ComposeInput, StageOutput};
@@ -177,12 +178,34 @@ pub mod composition {
         {
             return Err(ComposeFailure::LimitExceeded);
         }
+        let local_ids: HashSet<_> = envelope
+            .candidates
+            .iter()
+            .filter_map(|row| {
+                let id = row.get("id")?.as_u64()?;
+                u32::try_from(id).ok()
+            })
+            .collect();
         let candidates = (0u32..)
             .zip(envelope.candidates)
             .map(|(ordinal, value)| ComposedCandidate {
                 ordinal,
                 outcome: match Candidate::decode(value, &input) {
-                    Ok(candidate) => CandidateOutcome::Decoded(candidate),
+                    Ok(mut candidate) => {
+                        candidate.remap_references(|target| match target {
+                            CandidateRef::Local(id)
+                                if !local_ids.contains(&id)
+                                    && input
+                                        .carried_times()
+                                        .iter()
+                                        .any(|(carried, _)| *carried == id) =>
+                            {
+                                CandidateRef::Carried(id)
+                            }
+                            _ => target,
+                        });
+                        CandidateOutcome::Decoded(candidate)
+                    }
                     Err(reason) => CandidateOutcome::Rejected(reason),
                 },
             })
@@ -190,20 +213,57 @@ pub mod composition {
         input.complete(document.len(), candidates)
     }
 
+    macro_rules! wire_enum {
+        ($wire:ident => $domain:ident { $($variant:ident),+ $(,)? }) => {
+            #[derive(Clone, Copy, Deserialize)]
+            #[serde(rename_all = "snake_case")]
+            enum $wire { $($variant),+ }
+
+            impl From<$wire> for $domain {
+                fn from(value: $wire) -> Self {
+                    match value {
+                        $($wire::$variant => Self::$variant),+
+                    }
+                }
+            }
+        };
+    }
+
+    wire_enum!(Kind => AssertionKind { Event, State });
+    wire_enum!(WirePolarity => Polarity { Positive, Negative });
+    wire_enum!(WireModality => Modality {
+        Actual, Possible, Expected, Intended, Scheduled, Desired, Required, Permitted, Counterfactual
+    });
+    wire_enum!(WireRecurrence => Recurrence { Single, Recurring });
+    wire_enum!(SlotName => StructuralSlot {
+        Subject, Object, Recipient, Participant, Content, Origin, Destination, Qualifiers, About,
+        Location, Time, Reason, Manner, Condition, Quantity
+    });
+    wire_enum!(Precision => TimePrecision {
+        Year, Season, Month, Week, Day, PartOfDay, Hour, Minute, Second, Nanos
+    });
+    wire_enum!(Relation => AnchorRelation { Before, After, During, Starts, Ends, Until });
+    wire_enum!(Basis => AttributionBasis { Observed, Reported, Recorded, Inferred });
+    wire_enum!(WireLinkKind => LinkKind { Corrects, ExceptionTo, InsteadOf, PartOf, Supports });
+
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Candidate {
-        evidence: Vec<Citation>,
-        reporter: Option<Slot>,
-        predicate_id: Option<PredicateId>,
-        predicate_surface: Citation,
-        fact_type: FactType,
-        roles: Vec<Role>,
-        quantities: Value,
-        polarity: Polarity,
-        modality: Modality,
-        #[serde(default)]
-        times: Value,
+        id: NonZeroU32,
+        text: Box<str>,
+        span: Quote,
+        kind: Kind,
+        #[serde(deserialize_with = "nullable")]
+        predicate: Option<Predicate>,
+        roles: Vec<Value>,
+        circumstances: Vec<Value>,
+        polarity: WirePolarity,
+        modality: WireModality,
+        recurrence: WireRecurrence,
+        attribution: Vec<Attribution>,
+        links: Vec<Link>,
+        nested: bool,
+        schema_generation: Box<str>,
     }
 
     impl Candidate {
@@ -211,648 +271,697 @@ pub mod composition {
             value: Value,
             input: &ComposeInput<'_>,
         ) -> Result<AssertionCandidate, ComposeReason> {
-            let candidate: Self =
+            let row: Self =
                 serde_json::from_value(value).map_err(|_| ComposeReason::MalformedCandidate)?;
-            if candidate.evidence.len() > MAX_FACT_TEXT_SPANS
-                || candidate.roles.len() > input.limits().candidates.max_roles
+            if row.roles.len().saturating_add(row.circumstances.len())
+                > input.limits().candidates.max_roles
+                || row.attribution.len() > 16
+                || row.links.len() > 32
             {
                 return Err(ComposeReason::LimitExceeded);
             }
-            let surface = candidate.predicate_surface.span(input)?;
-            let predicate = match candidate.predicate_id {
-                Some(id) => CandidatePredicate::Declared { id, surface },
-                None => CandidatePredicate::Unresolved { surface },
+            let schema_generation = input.schema().schema_generation_id();
+            if !matches_generation(&row.schema_generation, schema_generation.as_bytes()) {
+                return Err(ComposeReason::SchemaMismatch);
+            }
+            let span = row.span.citation(input)?;
+            let predicate = row
+                .predicate
+                .map(|predicate| predicate.bind(input))
+                .transpose()?;
+            let bind_roles = |rows: Vec<Value>| {
+                rows.into_iter()
+                    .map(|role| Role::decode(role, input))
+                    .collect::<Result<Vec<_>, _>>()
             };
-            let quantities: Vec<Quantity> = decode_array(
-                candidate.quantities,
-                MAX_QUANTITIES,
-                ComposeReason::MalformedQuantity,
-            )?;
-            let times = decode_times(candidate.times, input)?;
-            let grounding = SlotGrounding {
-                input,
-                times: &times,
-            };
-            AssertionCandidate::new(
-                candidate
-                    .evidence
-                    .into_iter()
-                    .map(Citation::into_ref)
-                    .collect(),
-                candidate
-                    .reporter
-                    .map(|slot| grounding.bind(slot))
-                    .transpose()?,
+            AssertionCandidate::new(AssertionCandidateParts {
+                id: row.id.get(),
+                text: row.text,
+                span,
+                kind: row.kind.into(),
                 predicate,
-                candidate.fact_type,
-                candidate
-                    .roles
+                roles: bind_roles(row.roles)?,
+                circumstances: bind_roles(row.circumstances)?,
+                polarity: row.polarity.into(),
+                modality: row.modality.into(),
+                recurrence: row.recurrence.into(),
+                attribution: row
+                    .attribution
                     .into_iter()
-                    .map(|role| {
-                        Ok(CandidateRole {
-                            role: role.role,
-                            value: grounding.bind(role.value)?,
-                        })
-                    })
+                    .map(|step| step.bind(input))
                     .collect::<Result<_, _>>()?,
-                quantities
-                    .into_iter()
-                    .map(Quantity::into_candidate)
-                    .collect::<Result<_, _>>()?,
-                candidate.polarity,
-                candidate.modality,
-                times,
-            )
-        }
-    }
-
-    fn decode_array<T: serde::de::DeserializeOwned>(
-        value: Value,
-        limit: usize,
-        malformed: ComposeReason,
-    ) -> Result<Vec<T>, ComposeReason> {
-        let rows = value.as_array().ok_or(malformed)?;
-        if rows.len() > limit {
-            return Err(ComposeReason::LimitExceeded);
-        }
-        serde_json::from_value(value).map_err(|_| malformed)
-    }
-
-    fn decode_times(
-        value: Value,
-        input: &ComposeInput<'_>,
-    ) -> Result<Vec<ProposedTime>, ComposeReason> {
-        let Value::Array(rows) = value else {
-            return Err(ComposeReason::MalformedTimeAt(TimeRejectionPath::ARRAY));
-        };
-        if rows.len() > MAX_TIME_PROPOSALS {
-            return Err(ComposeReason::LimitExceeded);
-        }
-        rows.into_iter()
-            .enumerate()
-            .map(|(index, row)| {
-                let malformed = |field| {
-                    ComposeReason::MalformedTimeAt(TimeRejectionPath::for_proposal(index, field))
-                };
-                let time: Time = serde_path_to_error::deserialize(row)
-                    .map_err(|error| time_decode_error(index, &error))?;
-                time.into_candidate(input).map_err(malformed)
+                links: row.links.into_iter().map(Link::into_candidate).collect(),
+                nested: row.nested,
+                schema_generation,
             })
-            .collect()
-    }
-
-    fn time_decode_error(
-        index: usize,
-        error: &serde_path_to_error::Error<serde_json::Error>,
-    ) -> ComposeReason {
-        let mut path = error.path().to_string();
-        let message = error.inner().to_string();
-        if let Some(field) = message
-            .strip_prefix("missing field `")
-            .and_then(|s| s.strip_suffix('`'))
-        {
-            if path == "." {
-                path.clear();
-            } else {
-                path.push('.');
-            }
-            path.push_str(field);
-        }
-        ComposeReason::MalformedTimeAt(TimeRejectionPath::for_proposal(index, &path))
-    }
-
-    #[derive(Clone, Copy, Deserialize, JsonSchema)]
-    #[serde(rename_all = "snake_case", deny_unknown_fields)]
-    enum Citation {
-        SpanId(u32),
-        Span(Span),
-    }
-
-    impl Citation {
-        fn into_ref(self) -> CitationRef {
-            match self {
-                Self::SpanId(id) => CitationRef::Finding(SpanId(id)),
-                Self::Span(span) => CitationRef::Text(span),
-            }
-        }
-
-        fn span(self, input: &ComposeInput<'_>) -> Result<Span, ComposeReason> {
-            input
-                .verify_citation(self.into_ref())
-                .map(|citation| citation.span())
-        }
-
-        fn time_quote(self, input: &ComposeInput<'_>) -> Option<(CitationRef, Span)> {
-            let quote = self.into_ref();
-            let verified = input.verify_citation(quote).ok()?;
-            if let Some(finding) = verified.finding() {
-                if input.schema().detection_labels().kind(finding.label)
-                    != Some(LabelGroupKind::TimeExpression)
-                {
-                    return None;
-                }
-            }
-            Some((quote, verified.span()))
         }
     }
 
-    #[derive(Deserialize)]
-    #[serde(rename_all = "snake_case", deny_unknown_fields)]
-    enum Slot {
-        SpanId(u32),
-        Literal {
-            citation: Citation,
-            value: AssertionLiteral,
-        },
-        Unresolved {
-            citation: Citation,
-        },
-        SourceRole(SourceRole),
-    }
-
-    struct SlotGrounding<'a, 'source> {
-        input: &'a ComposeInput<'source>,
-        times: &'a [ProposedTime],
-    }
-
-    impl SlotGrounding<'_, '_> {
-        fn bind(&self, slot: Slot) -> Result<CandidateSlot, ComposeReason> {
-            let slot = match slot {
-                Slot::SpanId(id) => CandidateSlot::SpanId(SpanId(id)),
-                Slot::Literal { citation, value } => CandidateSlot::Literal {
-                    citation: citation.into_ref(),
-                    value,
-                },
-                Slot::Unresolved { citation } => CandidateSlot::Unresolved {
-                    citation: citation.into_ref(),
-                },
-                Slot::SourceRole(role) => return Ok(CandidateSlot::SourceRole(role)),
-            };
-            let Some(citation) = slot.citation() else {
-                return Ok(slot);
-            };
-            let input = self.input;
-            let Ok(quote) = input.verify_citation(citation) else {
-                return Ok(slot);
-            };
-            let labels = input.schema().detection_labels();
-            if let Some(finding) = quote.finding() {
-                return match labels.kind(finding.label) {
-                    Some(LabelGroupKind::TimeExpression) => Err(ComposeReason::MalformedCitation),
-                    Some(LabelGroupKind::Entity) => Ok(CandidateSlot::SpanId(finding.id)),
-                    _ if self.is_time_quote(quote.span()) => Err(ComposeReason::MalformedCitation),
-                    _ => Ok(slot),
-                };
-            }
-
-            let span = quote.span();
-            let key = |span: Span| (span.start(), span.end());
-            let findings = input.window_findings();
-            let start = findings.partition_point(|finding| key(finding.span) < key(span));
-            let mut entity = None;
-            let mut ambiguous = false;
-            for finding in findings[start..]
+    fn matches_generation(encoded: &str, bytes: &[u8; 32]) -> bool {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        encoded.len() == 2 * bytes.len()
+            && encoded
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
                 .iter()
-                .take_while(|finding| finding.span == span)
-            {
-                match labels.kind(finding.label) {
-                    Some(LabelGroupKind::TimeExpression) => {
-                        return Err(ComposeReason::MalformedCitation)
-                    }
-                    Some(LabelGroupKind::Entity) => {
-                        ambiguous |= entity.replace(finding.id).is_some();
-                    }
-                    _ => {}
-                }
-            }
-            if self.is_time_quote(span) {
-                return Err(ComposeReason::MalformedCitation);
-            }
-            Ok(match entity {
-                Some(id) if !ambiguous => CandidateSlot::SpanId(id),
-                _ => slot,
-            })
-        }
+                .zip(bytes)
+                .all(|(pair, byte)| {
+                    *pair == [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]
+                })
+    }
 
-        fn is_time_quote(&self, span: Span) -> bool {
-            self.times.iter().any(|time| {
-                time.citation()
-                    .and_then(|quote| self.input.verify_citation(quote).ok())
-                    .is_some_and(|quote| quote.span() == span)
-            })
+    #[derive(Clone, Copy, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ByteSpan {
+        start: u32,
+        end: u32,
+    }
+
+    #[derive(Clone, Copy, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct FindingQuote {
+        span_id: u32,
+    }
+
+    #[derive(Clone, Copy, Deserialize)]
+    #[serde(untagged)]
+    enum Quote {
+        Span(ByteSpan),
+        Finding(FindingQuote),
+    }
+
+    impl Quote {
+        fn citation(self, input: &ComposeInput<'_>) -> Result<CitationRef, ComposeReason> {
+            let citation = match self {
+                Self::Span(span) => CitationRef::Text(
+                    Span::new(span.start, span.end)
+                        .map_err(|_| ComposeReason::MalformedCitation)?,
+                ),
+                Self::Finding(quote) => CitationRef::Finding(SpanId(quote.span_id)),
+            };
+            input.verify_citation(citation)?;
+            Ok(citation)
         }
     }
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Role {
-        role: SlotRole,
-        value: Slot,
+    struct Predicate {
+        base_form: Box<str>,
+        definition: Box<str>,
+        #[serde(deserialize_with = "nullable")]
+        text: Option<Box<str>>,
+        #[serde(deserialize_with = "nullable")]
+        span: Option<Quote>,
+        lang: Box<str>,
+        resolution: Resolution,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    enum Resolution {
+        Declared(PredicateId),
+        Open,
+    }
+
+    impl Predicate {
+        fn bind(self, input: &ComposeInput<'_>) -> Result<CandidatePredicate, ComposeReason> {
+            let resolution = match self.resolution {
+                Resolution::Declared(id) => {
+                    if input.schema().predicate(id).is_none() {
+                        return Err(ComposeReason::MalformedCandidate);
+                    }
+                    PredicateResolution::Declared(id)
+                }
+                Resolution::Open => PredicateResolution::Open,
+            };
+            let citation = self.span.map(|span| span.citation(input)).transpose()?;
+            let span = citation
+                .map(|citation| input.verify_citation(citation).map(|q| q.span()))
+                .transpose()?;
+            let sense = AssertionPredicate::new(
+                self.base_form,
+                self.definition,
+                self.text,
+                span,
+                self.lang,
+                resolution,
+                input.memory_text(),
+            )
+            .map_err(|error| match error {
+                brain_core::nodes::ValueError::PredicateCitation
+                | brain_core::nodes::ValueError::Citation { .. }
+                | brain_core::nodes::ValueError::CitationText(_) => {
+                    ComposeReason::MalformedCitation
+                }
+                _ => ComposeReason::MalformedCandidate,
+            })?;
+            Ok(CandidatePredicate { sense, citation })
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "slot", rename_all = "snake_case", deny_unknown_fields)]
+    enum Role {
+        Subject(Filler),
+        Object(Filler),
+        Recipient(Filler),
+        Participant(Filler),
+        Content(Content),
+        Origin(Filler),
+        Destination(Filler),
+        Qualifiers(Qualifier),
+        About(Filler),
+        Location(Filler),
+        Time(Filler),
+        Reason(Reason),
+        Manner(Filler),
+        Condition(Filler),
+        Quantity(Filler),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Filler {
+        value: Value,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Content {
+        value: Value,
+        #[serde(deserialize_with = "nullable")]
+        question: Option<WireQuestion>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Qualifier {
+        value: Value,
+        label: Box<str>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reason {
+        value: Value,
+        #[serde(deserialize_with = "nullable")]
+        purpose: Option<bool>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    enum WireQuestion {
+        Whether,
+        Which(SlotName),
+    }
+
+    impl From<WireQuestion> for Question {
+        fn from(value: WireQuestion) -> Self {
+            match value {
+                WireQuestion::Whether => Self::Whether,
+                WireQuestion::Which(slot) => Self::Which(slot.into()),
+            }
+        }
+    }
+
+    impl Role {
+        fn decode(value: Value, input: &ComposeInput<'_>) -> Result<CandidateRole, ComposeReason> {
+            let role: Self =
+                serde_json::from_value(value).map_err(|_| ComposeReason::InvalidSlot)?;
+            let (slot, filler) = match role {
+                Self::Subject(filler) => (StructuralSlot::Subject, filler),
+                Self::Object(filler) => (StructuralSlot::Object, filler),
+                Self::Recipient(filler) => (StructuralSlot::Recipient, filler),
+                Self::Participant(filler) => (StructuralSlot::Participant, filler),
+                Self::Origin(filler) => (StructuralSlot::Origin, filler),
+                Self::Destination(filler) => (StructuralSlot::Destination, filler),
+                Self::About(filler) => (StructuralSlot::About, filler),
+                Self::Location(filler) => (StructuralSlot::Location, filler),
+                Self::Time(filler) => (StructuralSlot::Time, filler),
+                Self::Manner(filler) => (StructuralSlot::Manner, filler),
+                Self::Condition(filler) => (StructuralSlot::Condition, filler),
+                Self::Quantity(filler) => (StructuralSlot::Quantity, filler),
+                Self::Content(role) => {
+                    return Ok(CandidateRole::Content {
+                        value: decode_slot(role.value, input)?,
+                        question: role.question.map(Into::into),
+                    })
+                }
+                Self::Reason(role) => {
+                    return Ok(CandidateRole::Reason {
+                        value: decode_slot(role.value, input)?,
+                        purpose: role.purpose,
+                    })
+                }
+                Self::Qualifiers(role) => {
+                    return Ok(CandidateRole::Qualifier {
+                        label: role.label,
+                        value: decode_slot(role.value, input)?,
+                    })
+                }
+            };
+            Ok(CandidateRole::Slot {
+                slot,
+                value: decode_slot(filler.value, input)?,
+            })
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    enum SlotValue {
+        Entity(Entity),
+        Literal(Literal),
+        Quantity(Box<Quantity>),
+        Time(Box<Time>),
+        Assertion(AssertionReference),
+    }
+
+    fn decode_slot(value: Value, input: &ComposeInput<'_>) -> Result<CandidateSlot, ComposeReason> {
+        let malformed = if value.get("time").is_some() {
+            ComposeReason::MalformedTime
+        } else if value.get("quantity").is_some() {
+            ComposeReason::MalformedQuantity
+        } else {
+            ComposeReason::InvalidSlot
+        };
+        let slot: SlotValue = serde_path_to_error::deserialize(value).map_err(|error| {
+            if matches!(malformed, ComposeReason::MalformedTime) {
+                let path = error.path().to_string();
+                let field = path.strip_prefix("time.").unwrap_or_default();
+                ComposeReason::MalformedTimeAt(TimeRejectionPath::for_field(field))
+            } else {
+                malformed
+            }
+        })?;
+        match slot {
+            SlotValue::Entity(entity) => Ok(CandidateSlot::Entity(CandidateEntity {
+                reference: entity.into_reference(),
+                proposed_type: None,
+                unnamed: false,
+            })),
+            SlotValue::Literal(value) => Ok(CandidateSlot::Literal {
+                text: value.text,
+                citation: value.citation.bind(input)?,
+            }),
+            SlotValue::Quantity(value) => value.bind(input),
+            SlotValue::Time(value) => value.bind(input),
+            SlotValue::Assertion(value) => Ok(CandidateSlot::Assertion {
+                target: CandidateRef::Local(value.id.get()),
+                citation: value.citation.bind(input)?,
+            }),
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Citation {
+        Quote(Quote),
+        Source(SourceRole),
+        Marker(CitationMarker),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum CitationMarker {
+        Inferred,
+    }
+
+    wire_enum!(SourceRole => CandidateSourceRole { Creator, Audience, Source, SegmentCreator });
+
+    impl Citation {
+        fn bind(self, input: &ComposeInput<'_>) -> Result<CandidateCitation, ComposeReason> {
+            Ok(match self {
+                Self::Quote(quote) => CandidateCitation::Quote(quote.citation(input)?),
+                Self::Source(role) => CandidateCitation::Source(role.into()),
+                Self::Marker(CitationMarker::Inferred) => CandidateCitation::Inferred,
+            })
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entity {
+        Finding(FindingQuote),
+        Source(SourceRole),
+    }
+
+    impl Entity {
+        fn into_reference(self) -> CandidateEntityRef {
+            match self {
+                Self::Finding(quote) => CandidateEntityRef::Finding(SpanId(quote.span_id)),
+                Self::Source(role) => CandidateEntityRef::Source(role.into()),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Literal {
+        text: Box<str>,
+        citation: Citation,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AssertionReference {
+        id: NonZeroU32,
+        citation: Citation,
     }
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Quantity {
-        value: f64,
-        amount: Citation,
-        unit: Option<Citation>,
-        of: Option<Citation>,
+        #[serde(default, deserialize_with = "present")]
+        value: Option<Box<str>>,
+        #[serde(default, deserialize_with = "present")]
+        range: Option<Range>,
+        unit: Unit,
+        property: Box<str>,
+        #[serde(deserialize_with = "nullable")]
+        of: Option<Referent>,
         approximate: bool,
+        #[serde(deserialize_with = "nullable")]
+        subset_of: Option<Subset>,
+        inferred: bool,
+        derived: bool,
+        spans: QuantitySpans,
+        citation: Citation,
+    }
+
+    fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        d: D,
+    ) -> Result<Option<T>, D::Error> {
+        Option::deserialize(d)
+    }
+
+    fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        d: D,
+    ) -> Result<Option<T>, D::Error> {
+        T::deserialize(d).map(Some)
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Range {
+        low: Box<str>,
+        high: Box<str>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Unit {
+        text: Box<str>,
+        #[serde(deserialize_with = "nullable")]
+        code: Option<Box<str>>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    enum Referent {
+        Entity(Entity),
+        Role(Box<str>),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Subset {
+        assertion: NonZeroU32,
+        ordinal: u16,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct QuantitySpans {
+        #[serde(deserialize_with = "nullable")]
+        value: Option<Quote>,
+        #[serde(deserialize_with = "nullable")]
+        unit: Option<Quote>,
+        #[serde(deserialize_with = "nullable")]
+        of: Option<Quote>,
     }
 
     impl Quantity {
-        fn into_candidate(self) -> Result<CandidateQuantity, ComposeReason> {
-            CandidateQuantity::new(
-                self.value,
-                self.amount.into_ref(),
-                self.unit.map(Citation::into_ref),
-                self.of.map(Citation::into_ref),
-                self.approximate,
-            )
-        }
-    }
-
-    #[derive(Deserialize, JsonSchema)]
-    #[serde(rename_all = "snake_case", deny_unknown_fields)]
-    enum Time {
-        Absolute {
-            value: AbsolutePoint,
-            precision: TimePrecision,
-            use_as: TimeUse,
-            quote: Citation,
-        },
-        Relative {
-            anchor: RelativeAnchor,
-            #[schemars(range(min = 0))]
-            offset: i32,
-            unit: TimeUnit,
-            align: Alignment,
-            direction: Direction,
-            span: Extent,
-            approximate: bool,
-            use_as: TimeUse,
-            quote: Citation,
-        },
-        BetweenAssertions {
-            start: u32,
-            end: u32,
-            quote: Citation,
-        },
-        AfterAssertion {
-            anchor: u32,
-            quote: Citation,
-        },
-        ObservedAsOf,
-        Unknown {
-            quote: Citation,
-        },
-    }
-
-    impl Time {
-        fn into_candidate(self, input: &ComposeInput<'_>) -> Result<ProposedTime, &'static str> {
-            Ok(match self {
-                Self::Absolute {
-                    value,
-                    precision,
-                    use_as,
-                    quote,
-                } => {
-                    let (quote, span) = quote.time_quote(input).ok_or("absolute.quote")?;
-                    let point = value.into_point().ok_or("absolute.value.instant")?;
-                    ProposedTime::Expression {
-                        expression: TimeExpression::absolute(point, precision, span),
-                        use_as: use_as.into_use(),
-                        quote,
-                    }
+        fn bind(self, input: &ComposeInput<'_>) -> Result<CandidateSlot, ComposeReason> {
+            let value = match (self.value, self.range) {
+                (Some(value), None) => QuantityValue::Value(value),
+                (None, Some(Range { low, high })) => QuantityValue::Range { low, high },
+                _ => return Err(ComposeReason::MalformedQuantity),
+            };
+            let check_span = |span: Quote| span.citation(input);
+            let spans = CandidateQuantitySpans {
+                value: self.spans.value.map(check_span).transpose()?,
+                unit: self.spans.unit.map(check_span).transpose()?,
+                of: self.spans.of.map(check_span).transpose()?,
+            };
+            if !valid_text(&self.unit.text, MAX_QUANTITY_UNIT_BYTES)
+                || self
+                    .unit
+                    .code
+                    .as_deref()
+                    .is_some_and(|code| !valid_text(code, MAX_QUANTITY_UNIT_BYTES))
+                || !valid_text(&self.property, MAX_SLOT_SPAN_BYTES)
+            {
+                return Err(ComposeReason::MalformedQuantity);
+            }
+            if let Some(unit) = spans.unit {
+                if input.verify_citation(unit)?.text() != self.unit.text.as_ref() {
+                    return Err(ComposeReason::MalformedCitation);
                 }
-                Self::Relative {
-                    anchor,
-                    offset,
-                    unit,
-                    align,
-                    direction,
-                    span,
-                    approximate,
-                    use_as,
-                    quote,
-                } => {
-                    let (quote, quote_span) = quote.time_quote(input).ok_or("relative.quote")?;
-                    let expression = TimeExpression::relative(
-                        anchor,
-                        offset,
-                        unit,
-                        align,
-                        direction,
-                        span.into_extent(),
-                        approximate,
-                        quote_span,
-                    )
-                    .map_err(|_| {
-                        if offset < 0 {
-                            "relative.offset"
-                        } else {
-                            "relative.align"
-                        }
-                    })?;
-                    ProposedTime::Expression {
-                        expression,
-                        use_as: use_as.into_use(),
-                        quote,
-                    }
+            }
+            let of = match self.of {
+                Some(Referent::Entity(entity)) => {
+                    Some(CandidateQuantityOf::Entity(entity.into_reference()))
                 }
-                Self::BetweenAssertions { start, end, quote } => ProposedTime::BetweenAssertions {
-                    start,
-                    end,
-                    quote: quote.time_quote(input).ok_or("between_assertions.quote")?.0,
+                Some(Referent::Role(role)) if valid_text(&role, 256) => {
+                    Some(CandidateQuantityOf::Role(role))
+                }
+                Some(Referent::Role(_)) => return Err(ComposeReason::MalformedQuantity),
+                None => None,
+            };
+            let quantity = CandidateQuantity::new(CandidateQuantityParts {
+                value,
+                unit: QuantityUnit {
+                    text: self.unit.text,
+                    code: self.unit.code,
                 },
-                Self::AfterAssertion { anchor, quote } => ProposedTime::AfterAssertion {
-                    anchor,
-                    quote: quote.time_quote(input).ok_or("after_assertion.quote")?.0,
-                },
-                Self::ObservedAsOf => ProposedTime::ObservedAsOf,
-                Self::Unknown { quote } => ProposedTime::Unanchored {
-                    quote: quote.time_quote(input).ok_or("unknown.quote")?.0,
-                },
+                property: self.property,
+                of,
+                approximate: self.approximate,
+                subset_of: self.subset_of.map(|reference| CandidateQuantityRef {
+                    assertion: CandidateRef::Local(reference.assertion.get()),
+                    ordinal: reference.ordinal,
+                }),
+                inferred: self.inferred,
+                derived: self.derived,
+                spans,
+            })?;
+            Ok(CandidateSlot::Quantity {
+                value: Box::new(quantity),
+                citation: self.citation.bind(input)?,
             })
         }
     }
 
-    #[derive(Deserialize, JsonSchema)]
+    fn valid_text(text: &str, max_bytes: usize) -> bool {
+        !text.trim().is_empty() && text.len() <= max_bytes
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Time {
+        #[serde(deserialize_with = "nullable")]
+        text: Option<Box<str>>,
+        #[serde(deserialize_with = "nullable")]
+        span: Option<Quote>,
+        #[serde(deserialize_with = "nullable")]
+        value: Option<Box<str>>,
+        precision: Precision,
+        zone: WireZone,
+        approximate: bool,
+        #[serde(deserialize_with = "nullable")]
+        anchor: Option<Anchor>,
+    }
+
+    #[derive(Deserialize)]
     #[serde(rename_all = "snake_case", deny_unknown_fields)]
-    enum AbsolutePoint {
-        Civil(CivilDateTime),
-        /// Decimal Unix nanoseconds.
-        Instant(String),
+    enum WireZone {
+        Floating,
+        Iana(Box<str>),
+        Offset(Box<str>),
     }
 
-    impl AbsolutePoint {
-        fn into_point(self) -> Option<TimePoint> {
+    impl WireZone {
+        fn bind(self) -> Result<Zone, ComposeReason> {
             match self {
-                Self::Civil(dt) => Some(TimePoint::Civil(dt)),
-                Self::Instant(nanos) => nanos.parse().ok().map(TimePoint::Instant),
-            }
-        }
-    }
-
-    #[derive(Deserialize, JsonSchema)]
-    #[serde(rename_all = "snake_case", deny_unknown_fields)]
-    enum Extent {
-        Point,
-        Duration { amount: NonZeroU32, unit: TimeUnit },
-    }
-
-    impl Extent {
-        fn into_extent(self) -> TimeExtent {
-            match self {
-                Self::Point => TimeExtent::Point,
-                Self::Duration { amount, unit } => TimeExtent::Duration(amount, unit),
-            }
-        }
-    }
-
-    #[derive(Deserialize, JsonSchema)]
-    #[serde(rename_all = "snake_case")]
-    enum TimeUse {
-        Event,
-        ValidFrom,
-        ValidUntil,
-    }
-
-    impl TimeUse {
-        fn into_use(self) -> ProposedTimeUse {
-            match self {
-                Self::Event => ProposedTimeUse::Event,
-                Self::ValidFrom => ProposedTimeUse::ValidFrom,
-                Self::ValidUntil => ProposedTimeUse::ValidUntil,
-            }
-        }
-    }
-
-    pub fn time_response_schema() -> &'static Value {
-        static SCHEMA: OnceLock<Value> = OnceLock::new();
-        SCHEMA.get_or_init(|| {
-            let schema = SchemaSettings::draft2020_12()
-                .with(|settings| {
-                    settings.inline_subschemas = true;
-                    settings.meta_schema = None;
-                })
-                .into_generator()
-                .into_root_schema_for::<Time>();
-            let mut schema = Value::from(schema);
-            // Provider schemas use anyOf. The externally tagged alternatives are disjoint.
-            fn provider_keywords(schema: &mut Value) {
-                match schema {
-                    Value::Object(fields) => {
-                        if let Some(alternatives) = fields.remove("oneOf") {
-                            fields.insert("anyOf".into(), alternatives);
-                        }
-                        if fields.get("type").and_then(Value::as_str) == Some("integer") {
-                            fields.remove("format");
-                        }
-                        fields.values_mut().for_each(provider_keywords);
+                Self::Floating => Ok(Zone::Floating),
+                Self::Iana(id) => Ok(Zone::Iana(id)),
+                Self::Offset(offset) => {
+                    let [sign @ (b'+' | b'-'), h1 @ b'0'..=b'9', h2 @ b'0'..=b'9', b':', m1 @ b'0'..=b'9', m2 @ b'0'..=b'9'] =
+                        offset.as_bytes()
+                    else {
+                        return Err(ComposeReason::MalformedTime);
+                    };
+                    let pair = |first: u8, second: u8| {
+                        i32::from(first - b'0') * 10 + i32::from(second - b'0')
+                    };
+                    let hours = pair(*h1, *h2);
+                    let minutes = pair(*m1, *m2);
+                    if minutes >= 60 {
+                        return Err(ComposeReason::MalformedTime);
                     }
-                    Value::Array(values) => values.iter_mut().for_each(provider_keywords),
-                    _ => {}
+                    let seconds = hours * 3600 + minutes * 60;
+                    ZoneOffset::from_seconds(if *sign == b'-' { -seconds } else { seconds })
+                        .map(Zone::Offset)
+                        .map_err(|_| ComposeReason::MalformedTime)
                 }
             }
-            provider_keywords(&mut schema);
-            schema
-        })
+        }
     }
 
-    #[cfg(test)]
-    mod compose_slot_tests {
-        use super::*;
-        use brain_core::nodes::assertion_derivation::{
-            AssertionSchema, ComposeLimits, DetectedMatch, DetectionLabel, DetectionLabelGroup,
-            DetectionLabelId, SchemaGenerationId, SchemaViewLimits,
-        };
-        use brain_core::{EntityTypeId, MemoryId};
-        use std::time::{Duration, Instant};
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Anchor {
+        target: AnchorTarget,
+        relation: Relation,
+        #[serde(deserialize_with = "nullable")]
+        offset: Option<Offset>,
+    }
 
-        use crate::framework::assertion_stages::{ComposeStageLimits, DetectInput, DetectLimits};
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum AnchorTarget {
+        Assertion(NonZeroU32),
+        Source(SourceAnchor),
+    }
 
-        #[test]
-        fn exact_slot_citations_preserve_typed_evidence_and_time_boundaries() {
-            let label = |id, key: &str, entity_type| DetectionLabel {
-                id: DetectionLabelId(id),
-                key: key.into(),
-                prompt: key.into(),
-                entity_type,
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum SourceAnchor {
+        CreatedAt,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    enum Offset {
+        Exact(Box<str>),
+        AtMost(Box<str>),
+    }
+
+    impl Time {
+        fn bind(self, input: &ComposeInput<'_>) -> Result<CandidateSlot, ComposeReason> {
+            let malformed =
+                |field| ComposeReason::MalformedTimeAt(TimeRejectionPath::for_field(field));
+            let (citation, span) = match self.span {
+                Some(quote) => {
+                    let citation = quote.citation(input).map_err(|_| malformed("span"))?;
+                    let span = input
+                        .verify_citation(citation)
+                        .map_err(|_| malformed("span"))?
+                        .span();
+                    (Some(citation), Some(span))
+                }
+                None => (None, None),
             };
-            let schema = AssertionSchema::new(
-                SchemaGenerationId::from_bytes([1; 32]),
-                Box::new([DetectionLabelGroup {
-                    key: "entities".into(),
-                    kind: LabelGroupKind::Entity,
-                    labels: Box::new([
-                        label(0, "person", Some(EntityTypeId::from(1_u32))),
-                        label(1, "place", Some(EntityTypeId::from(2_u32))),
-                    ]),
-                }]),
-                Box::new([]),
-                SchemaViewLimits {
-                    max_entries: 8,
-                    max_text_bytes: 128,
-                },
-            )
-            .unwrap();
-            let text = "Alex saw a tower at dawn";
-            let name = Span::new(0, 4).unwrap();
-            let time = Span::new(20, 24).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(1);
-            let detected = DetectInput {
-                memory_id: MemoryId::pack(0, 2, 0),
-                text,
-                schema: &schema,
-                deadline,
-                limits: DetectLimits {
-                    max_group_windows: 1,
-                    max_findings: 2,
-                },
-            }
-            .complete(
-                [0, 1]
-                    .map(|id| DetectedMatch {
-                        label: DetectionLabelId(id),
-                        span: name,
-                        score: 0.9,
-                    })
-                    .into(),
-            )
-            .unwrap();
-            let input = ComposeInput::new(
-                text,
-                None,
-                &detected,
-                &schema,
-                deadline,
-                ComposeStageLimits {
-                    max_document_bytes: 1024,
-                    candidates: ComposeLimits {
-                        max_candidates: 1,
-                        max_roles: 4,
+            let usage = self.anchor.map_or(ProposedTimeUse::Standalone, |anchor| {
+                let relation = anchor.relation.into();
+                let offset = anchor.offset.map(|offset| match offset {
+                    Offset::Exact(value) => AnchorOffset::Exact(value),
+                    Offset::AtMost(value) => AnchorOffset::AtMost(value),
+                });
+                match anchor.target {
+                    AnchorTarget::Assertion(id) => ProposedTimeUse::Assertion {
+                        target: CandidateRef::Local(id.get()),
+                        relation,
+                        offset,
                     },
-                },
+                    AnchorTarget::Source(SourceAnchor::CreatedAt) => {
+                        ProposedTimeUse::CreatedAt { relation, offset }
+                    }
+                }
+            });
+            let time = AssertionTime::new(
+                self.text,
+                span,
+                self.value,
+                self.precision.into(),
+                self.zone.bind().map_err(|_| malformed("zone"))?,
+                self.approximate,
+                None,
             )
-            .unwrap();
-            let grounding = SlotGrounding {
-                input: &input,
-                times: &[ProposedTime::Unanchored {
-                    quote: CitationRef::Text(time),
-                }],
-            };
-            let literal = |citation| Slot::Literal {
-                citation,
-                value: AssertionLiteral::Text,
-            };
-            assert_eq!(
-                grounding.bind(literal(Citation::Span(name))),
-                Ok(CandidateSlot::Literal {
-                    citation: CitationRef::Text(name),
-                    value: AssertionLiteral::Text,
+            .map_err(|error| {
+                malformed(match error {
+                    AssertionTimeError::Text => "text",
+                    AssertionTimeError::Citation(_) | AssertionTimeError::CitationText => "span",
+                    AssertionTimeError::Value | AssertionTimeError::Bounds => "value",
+                    AssertionTimeError::Zone => "zone",
+                    AssertionTimeError::Offset => "anchor.offset",
                 })
-            );
-            assert_eq!(
-                grounding.bind(literal(Citation::SpanId(1))),
-                Ok(CandidateSlot::SpanId(SpanId(1)))
-            );
-            assert_eq!(
-                grounding.bind(literal(Citation::Span(time))),
-                Err(ComposeReason::MalformedCitation)
-            );
-            assert_eq!(
-                grounding.bind(Slot::SourceRole(SourceRole::Listener)),
-                Ok(CandidateSlot::SourceRole(SourceRole::Listener))
-            );
+            })?;
+            time.validate_for_text(input.memory_text())
+                .map_err(|_| malformed("span"))?;
+            Ok(CandidateSlot::Time(Box::new(ProposedTime::new(
+                time, usage, citation,
+            )?)))
         }
     }
 
-    #[cfg(test)]
-    mod time_tests {
-        use super::*;
-        use serde_json::json;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Attribution {
+        agent: Agent,
+        basis: Basis,
+        #[serde(deserialize_with = "nullable")]
+        span: Option<Quote>,
+    }
 
-        fn relative() -> Value {
-            json!({"relative": {
-                "anchor": "SaidAt", "offset": 1, "unit": "Day",
-                "align": "None", "direction": "Past", "span": "point",
-                "approximate": false, "use_as": "event", "quote": {"span_id": 2}
-            }})
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    enum NamedAgent {
+        Entity(Entity),
+        Literal(Box<str>),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Agent {
+        Named(NamedAgent),
+        Source(SourceRole),
+    }
+
+    impl Attribution {
+        fn bind(self, input: &ComposeInput<'_>) -> Result<CandidateAttribution, ComposeReason> {
+            let span = self.span.map(|span| span.citation(input)).transpose()?;
+            let agent = match self.agent {
+                Agent::Named(NamedAgent::Entity(entity)) => {
+                    CandidateAttributionAgent::Entity(entity.into_reference())
+                }
+                Agent::Named(NamedAgent::Literal(text)) => CandidateAttributionAgent::Literal(text),
+                Agent::Source(role) => CandidateAttributionAgent::Source(role.into()),
+            };
+            Ok(CandidateAttribution {
+                agent,
+                basis: self.basis.into(),
+                span,
+            })
         }
+    }
 
-        #[test]
-        fn compose_time_schema_and_decoder_share_structured_forms() {
-            let schema = jsonschema::JSONSchema::compile(time_response_schema()).unwrap();
-            let point = relative();
-            let mut duration = point.clone();
-            duration["relative"]["span"] = json!({"duration": {"amount": 2, "unit": "Week"}});
-            duration["relative"]["anchor"] = json!({"Assertion": 3});
-            duration["relative"]["unit"] = json!("Week");
-            duration["relative"]["align"] = json!({"Weekday": 1});
-            duration["relative"]["direction"] = json!("Future");
-            duration["relative"]["approximate"] = json!(true);
-            duration["relative"]["use_as"] = json!("valid_from");
-            for form in [
-                point,
-                duration,
-                json!({"unknown": {"quote": {"span_id": 2}}}),
-                json!({"absolute": {
-                    "value": {"civil": {"year": 2024, "month": 2, "day": 29,
-                        "hour": 0, "minute": 0, "second": 0, "nanosecond": 0}},
-                    "precision": "Day", "use_as": "event", "quote": {"span_id": 2}
-                }}),
-                json!({"absolute": {
-                    "value": {"instant": "1700000000000000000"},
-                    "precision": "Nanos", "use_as": "valid_until",
-                    "quote": {"span": {"start": 0, "end": 2}}
-                }}),
-                json!({"between_assertions": {"start": 0, "end": 1, "quote": {"span_id": 2}}}),
-                json!({"after_assertion": {"anchor": 0, "quote": {"span_id": 2}}}),
-                json!("observed_as_of"),
-            ] {
-                assert!(schema.is_valid(&form), "{form}");
-                assert!(
-                    serde_json::from_value::<Time>(form.clone()).is_ok(),
-                    "{form}"
-                );
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Link {
+        kind: WireLinkKind,
+        target: NonZeroU32,
+    }
+
+    impl Link {
+        fn into_candidate(self) -> CandidateLink {
+            CandidateLink {
+                kind: self.kind.into(),
+                target: CandidateRef::Local(self.target.get()),
             }
-
-            let mut malformed = relative();
-            malformed["relative"]["span"] = json!({"duration": {"amount": 0, "unit": "Day"}});
-            assert!(!schema.is_valid(&malformed));
-            let err = serde_path_to_error::deserialize::<_, Time>(malformed)
-                .err()
-                .unwrap();
-            assert_eq!(
-                time_decode_error(1, &err).to_string(),
-                "time expression is malformed at times[1].relative.span.duration.amount"
-            );
-        }
-
-        #[test]
-        fn compose_time_path_excludes_provider_keys_and_values() {
-            let mut missing = relative();
-            missing["relative"]
-                .as_object_mut()
-                .unwrap()
-                .remove("direction");
-            let missing = serde_path_to_error::deserialize::<_, Time>(missing)
-                .err()
-                .unwrap();
-            assert_eq!(
-                time_decode_error(0, &missing).to_string(),
-                "time expression is malformed at times[0].relative.direction"
-            );
-            let mut unknown = relative();
-            unknown["relative"]["private provider content"] = json!("private value");
-            let unknown = serde_path_to_error::deserialize::<_, Time>(unknown)
-                .err()
-                .unwrap();
-            assert_eq!(
-                time_decode_error(2, &unknown).to_string(),
-                "time expression is malformed at times[2].relative"
-            );
         }
     }
 }

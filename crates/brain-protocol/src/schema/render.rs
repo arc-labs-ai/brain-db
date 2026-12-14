@@ -4,12 +4,12 @@
 use std::borrow::Cow;
 
 use super::ast::{
-    AttrType, AttributeDecl, CacheConfig, CardinalityAst, ConditionExpr, ConditionOp,
-    ConditionValue, CostExpr, CostUnit, DetectionLabelGroup, DurationAst, DurationUnit,
-    EntityTypeDef, ExtractorDef, ExtractorField, ExtractorKindAst, ExtractorTarget, FactTypeAst,
-    KindCardinalityAst, KindDef, LabelGroupKind, LiteralValue, ObjectKindAst, ObjectTypeDecl,
-    PredicateDef, RelationTypeDef, RoleMultiplicity, RoleValueShape, Schema, SchemaItem,
-    StatementKindAst, SubjectTypeDecl, TemporalModelAst,
+    structural_slot_name, AttrType, AttributeDecl, CacheConfig, CardinalityAst, ConditionExpr,
+    ConditionOp, ConditionValue, CostExpr, CostUnit, DetectionLabelGroup, DurationAst,
+    DurationUnit, EntityTypeDef, ExtractorDef, ExtractorField, ExtractorKindAst, ExtractorTarget,
+    FactTypeAst, KindCardinalityAst, KindDef, LabelGroupKind, LiteralValue, ObjectKindAst,
+    ObjectTypeDecl, PredicateDef, RelationTypeDef, RoleMultiplicity, RoleValueShape, Schema,
+    SchemaItem, StatementKindAst, SubjectTypeDecl, TemporalModelAst,
 };
 
 /// Render `schema` to DSL only if the parser recovers every declaration.
@@ -140,10 +140,19 @@ fn predicate(out: &mut String, p: &PredicateDef) {
                 RoleMultiplicity::Optional => "optional",
             };
             out.push_str(&format!(
-                "        {}: {multiplicity} {},\n",
+                "        {}: {multiplicity} {}",
                 role.name,
                 role_shape(&role.shape),
             ));
+            if let Some(slot) = role.slot {
+                out.push_str(" slot ");
+                out.push_str(structural_slot_name(slot));
+            }
+            if let Some(target) = &role.quantity_of {
+                out.push_str(" of ");
+                out.push_str(target);
+            }
+            out.push_str(",\n");
         }
         out.push_str("    ]\n");
     }
@@ -349,6 +358,7 @@ fn role_shape(shape: &RoleValueShape) -> String {
     match shape {
         RoleValueShape::Entity(entity_type) => format!("Entity<{entity_type}>"),
         RoleValueShape::Scalar(scalar) => attr_type(scalar),
+        RoleValueShape::Quantity => "quantity".into(),
         RoleValueShape::Union(alternatives) => alternatives
             .iter()
             .map(role_shape)

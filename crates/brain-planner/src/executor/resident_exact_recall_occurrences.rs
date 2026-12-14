@@ -1,7 +1,8 @@
 use brain_core::nodes::EventId;
-use brain_core::time::{EventTime, TimePoint};
+use brain_core::time::TimePoint;
 use brain_metadata::{
-    event_postings, EventLookup, EventPosting, EventPostingStart, EventProjection,
+    event_postings, AssertionProjection, EventLookup, EventPosting, EventPostingStart,
+    EventProjection, OccurrenceProjection, SpaceAssertionTable,
 };
 use brain_protocol::ops::memory::{
     RecallTraceLane, RecallTraceLaneBudget, RecallTraceOccurrence as OccurrenceRecallTrace,
@@ -11,7 +12,7 @@ use brain_protocol::ops::memory::{
 use crate::executor::{RecallTraceSink, TraceRow};
 use crate::plan::recall::RecallSlots;
 use crate::recall_limits::GRAPH_DEPTH;
-use crate::retrieval::filters::time_interval_matches;
+use crate::retrieval::filters::{assertion_time_matches, posted_time_matches};
 
 use super::gate::{
     match_evidence_path, record_vote, EvidenceView, LiveEvidencePath, MatchedOperands,
@@ -51,23 +52,31 @@ struct OccurrenceVote {
 
 #[derive(Clone, Copy)]
 pub struct AssertionPromotion {
-    time: EventPostingTime,
-    fact: StatementId,
+    assertion: PromotedAssertion,
+    fact: Option<StatementId>,
 }
 
 impl AssertionPromotion {
-    fn from_posting(posting: &EventPosting) -> Option<Self> {
-        Some(Self {
-            time: posting.assertion_time()?,
-            fact: posting.fact_id(),
-        })
+    fn from_posting(posting: &EventPosting) -> RecallResult<Option<Self>> {
+        let Some(time) = posting.assertion_time() else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            assertion: PromotedAssertion {
+                id: time
+                    .assertion_id(posting.witness().memory())
+                    .map_err(storage)?,
+                time,
+            },
+            fact: Some(posting.fact_id()),
+        }))
     }
 
-    pub fn time(&self) -> EventPostingTime {
-        self.time
+    pub fn assertion(&self) -> PromotedAssertion {
+        self.assertion
     }
 
-    pub fn fact(&self) -> StatementId {
+    pub fn fact(&self) -> Option<StatementId> {
         self.fact
     }
 }
@@ -246,6 +255,8 @@ impl PostingAdmission {
 
 struct Walker<'a, 'snapshot, 'trace> {
     view: EvidenceView<'a, 'snapshot>,
+    identity: brain_storage::SpaceIdentity,
+    scope: RowScope,
     read: RecallRead<'snapshot>,
     rows: redb::ReadOnlyTable<[u8; 16], StatementMetadata>,
     inputs: &'a ExactRecallInputs<'a>,
@@ -302,25 +313,11 @@ impl Walker<'_, '_, '_> {
             Ok(source) => source,
             Err(reason) => return Ok(Err(reason)),
         };
-        if source.created_at_unix_nanos > self.at || weigher.weigh(&source, false)?.is_none() {
+        if source.ingested_at > self.at || weigher.weigh(&source, false)?.is_none() {
             return Ok(Err(VoteRefusal::OutsideTime));
         }
-        if let Some(from) = self
-            .slots
-            .time()
-            .resolved()
-            .and_then(|time| time.event_from_unix_nanos)
-        {
-            let Some(packed) = posting.assertion_time() else {
-                return Ok(Err(VoteRefusal::OutsideTime));
-            };
-            if !matches!(
-                packed.event_time().map_err(storage)?,
-                Some(EventTime::Resolved { interval, .. })
-                    if time_interval_matches(interval, Some(TimePoint::Instant(i128::from(from))), None)
-            ) {
-                return Ok(Err(VoteRefusal::OutsideTime));
-            }
+        if !self.matches_time(posting.assertion_time())? {
+            return Ok(Err(VoteRefusal::OutsideTime));
         }
         if !self.charge(1) {
             return Ok(Err(VoteRefusal::WorkLimit));
@@ -387,6 +384,21 @@ impl Walker<'_, '_, '_> {
                 Ok(Err(reason))
             }
         }
+    }
+
+    fn matches_time(&self, time: Option<EventPostingTime>) -> RecallResult<bool> {
+        let Some(from) = self
+            .slots
+            .time()
+            .resolved()
+            .and_then(|time| time.event_from_unix_nanos)
+        else {
+            return Ok(true);
+        };
+        Ok(
+            posted_time_matches(time, Some(TimePoint::Instant(i128::from(from))), None)
+                .map_err(storage)?,
+        )
     }
 
     fn stage(
@@ -494,7 +506,7 @@ impl Walker<'_, '_, '_> {
         score: f64,
         keys: &mut RecallKeys<'_, K, F>,
         weigher: &RecallWeigher,
-    ) -> RecallResult<()>
+    ) -> RecallResult<usize>
     where
         K: SubjectDataKeys,
         F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
@@ -515,11 +527,8 @@ impl Walker<'_, '_, '_> {
                 );
                 return Ok(true);
             }
-            let promotion = AssertionPromotion::from_posting(&posting);
-            let assertion = promotion
-                .map(|promotion| promotion.time.assertion_id(posting.witness().memory()))
-                .transpose()
-                .map_err(storage)?;
+            let promotion = AssertionPromotion::from_posting(&posting)?;
+            let assertion = promotion.map(|promotion| promotion.assertion.id());
             let key = (
                 posting.event_id(),
                 posting.fact_id(),
@@ -546,12 +555,99 @@ impl Walker<'_, '_, '_> {
                 Err(reason) => record_vote(walk.diagnostics.as_deref_mut(), LANE, Err(reason)),
             }
             Ok(walk.walk.first_stop.is_none())
-        })
+        })?;
+        Ok(entries)
+    }
+
+    fn follow_generic<K, F>(
+        &mut self,
+        entity: EntityId,
+        peers_left: usize,
+        score: f64,
+        keys: &mut RecallKeys<'_, K, F>,
+        weigher: &RecallWeigher,
+    ) -> RecallResult<()>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        if !matches!(self.mode, WalkMode::RelevanceOnly(_)) || !self.ready()? {
+            return Ok(());
+        }
+        let limit = peers_left.min(self.walk.entry_limit - self.walk.trace.visited);
+        let rows = OccurrenceProjection::lookup(self.read.snapshot.txn, self.scope, entity, limit)
+            .map_err(storage)?;
+        let mut seen = HashSet::new();
+        for (id, _) in rows {
+            if !self.ready()? || !self.charge(1) {
+                break;
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            let source_id = id.memory_id();
+            let Ok(source) = self.view.source(source_id)? else {
+                continue;
+            };
+            if source.ingested_at > self.at || weigher.weigh(&source, false)?.is_none() {
+                continue;
+            }
+            if !self.charge(1) {
+                break;
+            }
+            let Ok(text) = self.view.text(&source, keys)? else {
+                continue;
+            };
+            let subject_keys = keys.for_subject(self.read.context, source.subject())?;
+            let table = SpaceAssertionTable::for_generation(
+                self.identity,
+                self.scope.namespace(),
+                subject_keys,
+            );
+            let Some((assertion, time, recorded_at)) = table
+                .read_for_occurrence(self.read.snapshot.txn, &source, id, &text)
+                .map_err(storage)?
+            else {
+                continue;
+            };
+            let qualification = brain_core::nodes::relation::RelationQualification {
+                polarity: assertion.polarity(),
+                modality: assertion.modality(),
+                recurrence: assertion.recurrence(),
+            };
+            if recorded_at > self.at
+                || assertion.nested()
+                || !qualification.is_default_traversable()
+                || !self.matches_time(Some(time))?
+            {
+                continue;
+            }
+            let WalkMode::RelevanceOnly(terms) = &self.mode else {
+                break;
+            };
+            if !terms.matches(assertion.text()) {
+                continue;
+            }
+            let promotion = AssertionPromotion {
+                assertion: PromotedAssertion { id, time },
+                fact: None,
+            };
+            if !self.stage(
+                PassageVote::RelevanceOnly(source_id),
+                &source,
+                score,
+                Some(promotion),
+            )? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn seed_events<K, F>(
         &mut self,
         item: &FusedItem,
+        matched_facts: &[StatementId],
         expand: bool,
         keys: &mut RecallKeys<'_, K, F>,
         weigher: &RecallWeigher,
@@ -561,8 +657,42 @@ impl Walker<'_, '_, '_> {
         F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
     {
         let memory = memory_id_for_hydration(item.id)?;
-        let select_posting = lexical::selects_assertion_posting(item, self.slots);
+        let select_posting =
+            !matched_facts.is_empty() || lexical::selects_assertion_posting(item, self.slots);
+        let lower = self
+            .slots
+            .time()
+            .resolved()
+            .and_then(|time| time.event_from_unix_nanos)
+            .map(|from| TimePoint::Instant(i128::from(from)));
         let mut events = Vec::new();
+        for &fact in matched_facts {
+            if !self.ready()? || !self.charge(1) {
+                return Ok(events);
+            }
+            let Some((id, time)) = AssertionProjection::Statement(fact)
+                .time_for_source(self.read.snapshot.txn, memory, |bounds| {
+                    lower.is_none_or(|from| {
+                        bounds
+                            .is_some_and(|bounds| assertion_time_matches(bounds, Some(from), None))
+                    })
+                })
+                .map_err(storage)?
+            else {
+                continue;
+            };
+            self.walk
+                .lexical_promotions
+                .entry(memory)
+                .or_insert(AssertionPromotion {
+                    assertion: PromotedAssertion { id, time },
+                    fact: Some(fact),
+                });
+            if !expand {
+                return Ok(events);
+            }
+            break;
+        }
         self.scan(EventLookup::Source(memory), |walk, posting| {
             if expand && walk.walk.trace.seeds == RECORD_SEEDS {
                 walk.walk.stop(OccurrenceRecallCap::RecordSeeds);
@@ -571,8 +701,10 @@ impl Walker<'_, '_, '_> {
             walk.walk.trace.seeds += 1;
             match walk.check_posting(&posting, keys, weigher)? {
                 Ok(_) => {
-                    if select_posting {
-                        if let Some(promotion) = AssertionPromotion::from_posting(&posting) {
+                    if select_posting
+                        && (matched_facts.is_empty() || matched_facts.contains(&posting.fact_id()))
+                    {
+                        if let Some(promotion) = AssertionPromotion::from_posting(&posting)? {
                             walk.walk
                                 .lexical_promotions
                                 .entry(memory)
@@ -599,6 +731,8 @@ impl Walker<'_, '_, '_> {
 
 pub struct OccurrenceRead<'a, 'snapshot> {
     view: EvidenceView<'a, 'snapshot>,
+    identity: brain_storage::SpaceIdentity,
+    scope: RowScope,
     read: RecallRead<'snapshot>,
     inputs: &'a ExactRecallInputs<'a>,
     slots: &'a RecallSlots,
@@ -618,6 +752,8 @@ impl<'a, 'snapshot> OccurrenceRead<'a, 'snapshot> {
     ) -> Self {
         Self {
             view: EvidenceView::new(resident, read, inputs, accepts),
+            identity: resident.identity(),
+            scope: RowScope::new(resident.records.namespace, resident.identity().space()),
             read,
             inputs,
             slots,
@@ -630,6 +766,7 @@ impl<'a, 'snapshot> OccurrenceRead<'a, 'snapshot> {
 pub fn occurrence_walk<K, F>(
     input: OccurrenceRead<'_, '_>,
     seeds: &[FusedItem],
+    matched_facts: &HashMap<MemoryId, Vec<StatementId>>,
     weigher: &RecallWeigher,
     keys: &mut RecallKeys<'_, K, F>,
     mut trace: Option<&mut RecallTraceSink>,
@@ -645,7 +782,7 @@ where
         .time()
         .resolved()
         .is_some_and(|time| time.event_from_unix_nanos.is_some());
-    if graph_budget.is_none() && !event_constrained {
+    if graph_budget.is_none() && !event_constrained && matched_facts.is_empty() {
         walk.first_stop = Some(OccurrenceStop::GraphDisabled);
         return Ok(walk);
     }
@@ -694,6 +831,8 @@ where
         .map_err(storage)?;
     let mut walker = Walker {
         view: input.view,
+        identity: input.identity,
+        scope: input.scope,
         read: input.read,
         rows,
         inputs: input.inputs,
@@ -714,7 +853,11 @@ where
             if !walker.ready()? {
                 break;
             }
-            walker.seed_events(item, false, keys, weigher)?;
+            let memory = memory_id_for_hydration(item.id)?;
+            let facts = matched_facts.get(&memory).map_or(&[][..], Vec::as_slice);
+            if event_constrained || !facts.is_empty() {
+                walker.seed_events(item, facts, false, keys, weigher)?;
+            }
         }
         return Ok(walker.walk);
     }
@@ -738,7 +881,7 @@ where
         };
         if let Some(key @ (entity, _)) = entity.filter(|key| !entities.contains(key)) {
             entities.push(key);
-            walker.follow(
+            let visited = walker.follow(
                 WalkSeed::Entity {
                     operand: position,
                     entity,
@@ -747,6 +890,7 @@ where
                 keys,
                 weigher,
             )?;
+            walker.follow_generic(entity, walker.fanout - visited, score, keys, weigher)?;
         }
     }
     for item in seeds.iter().take(memory_seeds) {
@@ -754,7 +898,8 @@ where
             break;
         }
         let memory = memory_id_for_hydration(item.id)?;
-        for event in walker.seed_events(item, true, keys, weigher)? {
+        let facts = matched_facts.get(&memory).map_or(&[][..], Vec::as_slice);
+        for event in walker.seed_events(item, facts, true, keys, weigher)? {
             walker.follow(
                 WalkSeed::Memory {
                     source: memory,

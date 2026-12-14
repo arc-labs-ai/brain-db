@@ -2,11 +2,12 @@
 //! REASON / FORGET.
 
 use brain_core::nodes::assertion::{Modality, Polarity};
-use brain_core::nodes::source_context::SourceContext;
-use brain_core::time::SourceTime;
 
 use crate::envelope::request::{WireMemoryId, WireSessionId, WireUuid};
-use crate::ops::assertion_read::{AssertionInspectView, DerivationReceiptView, PromotedEventTime};
+use crate::ops::assertion_read::{
+    AssertionInspectView, CreatedAtView, DerivationReceiptView, PromotedAssertionView,
+    SourceContextView,
+};
 use crate::shared::enums::ClaimStateWire;
 use crate::shared::primitives::{
     EdgeKindWire, ForgetMode, MemoryKindWire, ObservationInput, PlanState, PlanStrategy,
@@ -103,7 +104,7 @@ pub struct EncodeRequest {
     pub txn_id: Option<WireUuid>,
     /// Source metadata supplied separately from the utterance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_context: Option<SourceContext>,
+    pub source_context: Option<SourceContextView>,
     /// Effective identity this encode runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -209,7 +210,7 @@ pub struct EncodeVectorDirectRequest {
     pub text: String,
     /// Source metadata supplied separately from the utterance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_context: Option<SourceContext>,
+    pub source_context: Option<SourceContextView>,
     /// The L2-normalised embedding (`VECTOR_DIM` floats for the stored
     /// fingerprint Brain ships with). Server validates length matches
     /// `brain_embed::VECTOR_DIM` and the norm is within tolerance.
@@ -624,10 +625,10 @@ pub struct MemoryListItem {
     pub kind: u8,
     /// Lifecycle state byte (0 = active, 1 = tombstoned).
     pub state: u8,
-    pub created_at_unix_nanos: u64,
-    /// When the source utterance was said, at the source's precision.
+    pub ingested_at: u64,
+    /// Source creation time at its stated precision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub said_at: Option<SourceTime>,
+    pub created_at: Option<CreatedAtView>,
     pub last_accessed_at_unix_nanos: u64,
     /// Point-in-time salience — it decays, so callers must treat it as a
     /// snapshot, not a stored constant.
@@ -722,7 +723,7 @@ pub struct MemoryInspectResponse {
     pub edges_truncated: bool,
     /// Source metadata from the authorized snapshot, projected on traced reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_context: Option<SourceContext>,
+    pub source_context: Option<SourceContextView>,
     /// Bounded canonical assertion rows and their receipt, projected on traced reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assertion_inspect: Option<AssertionInspectView>,
@@ -1207,11 +1208,11 @@ pub struct EncodeStageRecord {
     pub kind: u8,
     /// Salience the write assigned.
     pub salience: f32,
-    /// Record (ingest) time, unix nanoseconds.
-    pub created_at_unix_nanos: u64,
-    /// When the source utterance was said, at the source's precision.
+    /// Brain acceptance time in Unix nanoseconds.
+    pub ingested_at: u64,
+    /// Source creation time at its stated precision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub said_at: Option<SourceTime>,
+    pub created_at: Option<super::assertion_read::CreatedAtView>,
     /// Stored embedding dimension.
     pub vector_dim: u32,
     /// Byte length of the stored memory text.
@@ -2294,11 +2295,11 @@ pub struct ExchangeMember {
     pub memory_id: WireMemoryId,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub said_at: Option<SourceTime>,
+    pub created_at: Option<CreatedAtView>,
     /// Time of the assertion that promoted this member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_time: Option<PromotedEventTime>,
-    pub created_at_unix_nanos: u64,
+    pub promoted_assertion: Option<PromotedAssertionView>,
+    pub ingested_at: u64,
     pub speaker: Option<String>,
     pub matched: bool,
 }
@@ -2325,7 +2326,7 @@ pub struct MemoryResult {
     #[serde(with = "serde_bytes")]
     pub space_id: WireUuid,
     pub session_id: WireSessionId,
-    pub created_at_unix_nanos: u64,
+    pub ingested_at: u64,
     pub last_accessed_at_unix_nanos: u64,
     pub edges: Option<Vec<EdgeView>>,
     /// Retrievers that surfaced this memory. Empty when no schema is
@@ -2373,12 +2374,12 @@ pub struct MemoryResult {
     /// worker (and is therefore a summary, not a raw memory).
     /// `None` for ordinary ENCODE-produced rows.
     pub consolidated_at_unix_nanos: Option<u64>,
-    /// When the source utterance was said, at the source's precision.
+    /// Source creation time at its stated precision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub said_at: Option<SourceTime>,
+    pub created_at: Option<CreatedAtView>,
     /// Time of the assertion that promoted this hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_time: Option<PromotedEventTime>,
+    pub promoted_assertion: Option<PromotedAssertionView>,
     /// Denormalised outgoing-edge count (matches the source row's
     /// `edges_out_count`). Cheap connectivity signal even when the
     /// caller didn't ask for `--include-edges`.
@@ -2865,8 +2866,8 @@ mod memory_list_tests {
                 text: "the sky is blue".into(),
                 kind: 0,
                 state: 0,
-                created_at_unix_nanos: 1_700_000_000_000_000_000,
-                said_at: None,
+                ingested_at: 1_700_000_000_000_000_000,
+                created_at: None,
                 last_accessed_at_unix_nanos: 1_700_000_001_000_000_000,
                 salience: 0.5,
                 access_count: 3,

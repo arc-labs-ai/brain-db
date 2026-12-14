@@ -18,7 +18,7 @@
 //!   phases) do that ahead of submit; apply functions only mutate redb.
 
 use brain_core::nodes::assertion::{Modality, Polarity};
-use brain_core::nodes::source_context::SourceContext;
+use brain_core::nodes::SourceContext;
 use brain_core::{EdgeKindRef, MemoryId, MemoryKind, NodeRef, Salience, SessionId, TrustTier};
 use brain_core::{
     Entity, EntityAttributes, EntityId, EntityTypeId, EvidenceEntry, EvidenceOverflowId,
@@ -898,21 +898,48 @@ impl Phase {
 }
 
 fn source_context_bytes(source: &SourceContext) -> usize {
-    let locale = source.locale().map_or(0, |locale| locale.as_str().len());
-    let participants = [source.speaker(), source.listener()]
+    let identity_bytes =
+        |identity: &brain_core::nodes::source_context::SourceIdentity| identity.name().len();
+    let time_bytes = |time: &brain_core::nodes::CreatedAt| match time.zone() {
+        Some(brain_core::nodes::Zone::Iana(name)) => name.len(),
+        _ => 0,
+    };
+    let participants = source
+        .creator()
         .into_iter()
-        .flatten()
-        .map(|identity| identity.name().len())
+        .chain(source.submitter())
+        .chain(source.audience().iter().map(|member| &member.agent))
+        .map(identity_bytes)
         .sum::<usize>();
-    let document = source.document().map_or(0, |document| {
-        document.id().map_or(0, str::len) + document.title().map_or(0, str::len)
+    let record = source.source().map_or(0, |record| {
+        [&record.id, &record.title, &record.part_of]
+            .into_iter()
+            .flatten()
+            .map(|text| text.len())
+            .sum()
     });
     let attachments = source
         .attachments()
         .iter()
-        .map(|attachment| attachment.kind().len() + attachment.caption().map_or(0, str::len))
+        .map(|attachment| attachment.media_type.len() + attachment.text.len())
         .sum::<usize>();
-    locale + participants + document + std::mem::size_of_val(source.attachments()) + attachments
+    let segments = source
+        .segments()
+        .iter()
+        .map(|segment| {
+            segment.creator().map_or(0, identity_bytes) + segment.created_at().map_or(0, time_bytes)
+        })
+        .sum::<usize>();
+    source.lang().map_or(0, str::len)
+        + source.region().map_or(0, str::len)
+        + source.created_at().map_or(0, time_bytes)
+        + participants
+        + record
+        + attachments
+        + segments
+        + std::mem::size_of_val(source.audience())
+        + std::mem::size_of_val(source.attachments())
+        + std::mem::size_of_val(source.segments())
 }
 
 #[cfg(test)]

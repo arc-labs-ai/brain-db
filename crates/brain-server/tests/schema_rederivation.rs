@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use brain_core::bounds::{active, install, space_registry_bounds, MachineBounds};
-use brain_core::nodes::assertion::{FactType, Modality, Polarity, Predicate};
+use brain_core::nodes::assertion::{FactType, Modality, Polarity};
 use brain_extractors::{ClassifiedSpan, ClassifierModel, ExtractorError};
 use brain_metadata::api_keys::bits;
 use brain_protocol::codec::opcode::Opcode;
@@ -867,7 +867,9 @@ async fn schema_rederivation_replaces_assertions_atomically() {
         .await;
     wait_view(&mut client, forgotten).await;
     assert_eq!(old.total_assertions(), 1);
-    assert!(matches!(old.assertions()[0].predicate, Predicate::Open(_)));
+    assert!(old.assertions()[0].predicate.as_ref().is_some_and(
+        |predicate| predicate.resolution == brain_core::nodes::PredicateResolution::Open
+    ));
     let initial_generation = client.status(TARGET).await.schema_generation_id();
     assert_eq!(old.assertions()[0].schema_generation_id, initial_generation);
     assert_eq!(
@@ -939,8 +941,11 @@ async fn schema_rederivation_replaces_assertions_atomically() {
                 assert!(!view.truncated());
                 for row in rows {
                     assert_eq!(row.schema_generation_id, latest_generation);
-                    assert_eq!(row.polarity, Polarity::Affirmed);
-                    assert!(matches!(row.predicate, Predicate::Declared(_)));
+                    assert_eq!(row.polarity, brain_core::nodes::Polarity::Positive);
+                    assert!(row.predicate.as_ref().is_some_and(|predicate| matches!(
+                        predicate.resolution,
+                        brain_core::nodes::PredicateResolution::Declared(_)
+                    )));
                 }
                 assert_ne!(rows[0].predicate, rows[1].predicate);
                 assert_eq!(

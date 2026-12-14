@@ -190,7 +190,7 @@ pub fn apply_upsert_memory(
             *created_at_unix_nanos,
             source_context
                 .as_ref()
-                .and_then(|source| source.said_at().copied()),
+                .and_then(|source| source.created_at()),
             vector.len() as u32,
             text.len() as u32,
         );
@@ -321,7 +321,7 @@ pub fn apply_tombstone_memory(
         row.forgot_at_unix_nanos = Some(*at_unix_nanos);
     }
 
-    let created_at = row.created_at_unix_nanos;
+    let created_at = row.ingested_at;
     let namespace_id = row.namespace_id;
     let space_bytes = row.space_id_bytes;
     let ctx_raw = row.session_id;
@@ -444,7 +444,7 @@ pub fn apply_update_session(
     };
     let mut row = load_memory(wtxn, *id)?;
     let old_session_id = SessionId(row.session_id);
-    let old_created = row.created_at_unix_nanos;
+    let old_created = row.ingested_at;
     row.session_id = new_session_id.raw();
     write_memory(wtxn, *id, row.clone())?;
 
@@ -807,7 +807,7 @@ mod tests {
         assert_eq!(row.memory_id(), id);
         assert_eq!(row.space_id(), space);
         assert_eq!(row.session(), SessionId(7));
-        assert_eq!(row.created_at_unix_nanos, 1_700_000_000_000);
+        assert_eq!(row.ingested_at, 1_700_000_000_000);
         assert!(row.flags & brain_metadata::tables::memory::flags::ACTIVE != 0);
 
         // Timeline index has the entry.
@@ -960,7 +960,7 @@ mod tests {
         let derived = space_timeline_key(
             row.namespace_id,
             row.space_id_bytes,
-            row.created_at_unix_nanos,
+            row.ingested_at,
             row.session_id,
             row.memory_id_bytes,
         );

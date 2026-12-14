@@ -1,39 +1,23 @@
-//! Per-namespace view of a user schema's DECLARED vocabulary.
-//!
-//! The extractor needs two things from a namespace's active user schema:
-//!
-//! 1. an exact local-name lookup, so an extracted `brain:blocked_by` for a
-//!    memory owned by namespace `mirror` resolves to the declared
-//!    `mirror:blocked_by` instead of coining an open-vocab `brain:` twin;
-//! 2. a deterministic prompt block listing that vocabulary, so the LLM
-//!    prefers `mirror:clones` over inventing `built_clone_of`.
-//!
-//! Both are read from the ACTIVE schema version's persisted AST (the
-//! `SchemaVersionRow::source` JSON), which — unlike the predicate row —
-//! still carries the declared value sub-type (`Value<number>` vs
-//! `Value<text>`).
-//!
-//! Tenant isolation is structural: every entry point takes exactly one
-//! namespace and only ever reads that namespace's schema row. Chained user
-//! vocabulary readers exclude the system `brain` namespace.
+//! Typed extraction vocabulary for a pinned space and declared vocabulary for namespace reads.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use brain_core::nodes::assertion::{FactType, SlotRole};
+use brain_core::nodes::assertion::SlotRole;
 use brain_core::nodes::assertion_derivation::{
-    AssertionPredicateDef, AssertionRole, AssertionSchema, DerivationError, DetectionLabel,
-    DetectionLabelGroup, DetectionLabelId, DetectionLabels, LabelGroupKind, RelationProjection,
-    RoleMultiplicity, RoleValueKind, ScalarKind, SchemaViewLimits,
+    AssertionPredicateDef, AssertionRole, AssertionRoleBinding, AssertionSchema, DerivationError,
+    DetectionLabel, DetectionLabelGroup, DetectionLabelId, DetectionLabels, LabelGroupKind,
+    RelationProjection, RoleMultiplicity, RoleValueKind, ScalarKind, SchemaViewLimits,
 };
+use brain_core::nodes::{AssertionKind, StructuralSlot};
 use brain_core::{EntityTypeId, PredicateId, RelationTypeId};
 use brain_protocol::schema::ast::{
-    FactTypeAst, LabelGroupKind as GroupKindAst, RoleMultiplicity as MultiplicityAst,
-    RoleValueShape, SubjectTypeDecl,
+    structural_slot_name, FactTypeAst, LabelGroupKind as GroupKindAst,
+    RoleMultiplicity as MultiplicityAst, RoleValueShape, SubjectTypeDecl,
 };
 use brain_protocol::schema::validator::{predicate_surface_key, SCHEMA_NAME_MAX_LEN};
 
-use crate::space_schema::{ActiveSchemaSnapshot, PredicateCardinality};
+use crate::space_schema::{ActiveSchemaSnapshot, PredicateCardinality, PredicateDecl};
 
 use brain_protocol::schema::{
     AttrType, CardinalityAst, EntityTypeDef, ObjectTypeDecl, PredicateDef, RelationTypeDef, Schema,
@@ -117,8 +101,6 @@ pub enum PredicateMatch<'a> {
 #[derive(Debug)]
 pub struct ActiveVocabulary {
     schema: Arc<AssertionSchema>,
-    person: Option<EntityTypeId>,
-    work: Option<EntityTypeId>,
     surfaces: BTreeMap<String, PredicateId>,
     options: BTreeMap<PredicateId, PredicateOptions>,
 }
@@ -130,17 +112,6 @@ struct PredicateOptions {
 }
 
 impl ActiveVocabulary {
-    pub fn source_type(
-        &self,
-        role: brain_core::nodes::assertion::SourceRole,
-    ) -> Option<EntityTypeId> {
-        use brain_core::nodes::assertion::SourceRole;
-        match role {
-            SourceRole::Speaker | SourceRole::Listener => self.person,
-            SourceRole::Document => self.work,
-        }
-    }
-
     pub fn schema(&self) -> &Arc<AssertionSchema> {
         &self.schema
     }
@@ -213,14 +184,6 @@ impl ActiveVocabulary {
                     );
                 }
                 SchemaItem::Predicate(decl) => {
-                    // System predicates are reserved for authored procedural claims.
-                    if decl
-                        .name
-                        .split_once(':')
-                        .is_some_and(|(namespace, _)| namespace == SYSTEM_SCHEMA_NAMESPACE)
-                    {
-                        continue;
-                    }
                     budget.entry(&decl.name)?;
                     predicates.insert(
                         decl.name.as_str(),
@@ -288,12 +251,22 @@ impl ActiveVocabulary {
                 .map(|relation| {
                     Ok::<_, VocabularyError>(RelationProjection {
                         relation_type: active_id(&relation_ids, &relation.relation_type)?,
-                        from_role: role_ordinal(predicate, &relation.from_role)?,
-                        to_role: role_ordinal(predicate, &relation.to_role)?,
+                        from_role: PredicateDecl::role_ordinal(predicate, &relation.from_role)?,
+                        to_role: PredicateDecl::role_ordinal(predicate, &relation.to_role)?,
                     })
                 })
                 .transpose()?;
-            let fact_types = predicate.resolved_fact_types();
+            let mut kinds = Vec::new();
+            for kind in predicate
+                .resolved_fact_types()
+                .iter()
+                .copied()
+                .map(assertion_kind)
+            {
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
             let description = predicate
                 .description
                 .as_deref()
@@ -302,7 +275,7 @@ impl ActiveVocabulary {
             if let Some(description) = description {
                 budget.text(description)?;
             }
-            budget.entries(fact_types.len())?;
+            budget.entries(kinds.len())?;
             budget.entries(1)?;
             let inverse = if let Some(inverse) = &predicate.inverse {
                 budget.entries(1)?;
@@ -313,7 +286,7 @@ impl ActiveVocabulary {
                 let destinations = inverse
                     .roles
                     .iter()
-                    .map(|role| role_ordinal(target_decl, role))
+                    .map(|role| PredicateDecl::role_ordinal(target_decl, role))
                     .collect::<Result<Box<[_]>, _>>()?;
                 Some(InversePredicate {
                     predicate: target,
@@ -339,7 +312,7 @@ impl ActiveVocabulary {
                     .map(|alias| alias.as_str().into())
                     .collect(),
                 roles,
-                fact_types: fact_types.iter().copied().map(fact_type).collect(),
+                kinds: kinds.into_boxed_slice(),
                 relation,
             });
         }
@@ -351,8 +324,6 @@ impl ActiveVocabulary {
         )?;
         Ok(Self {
             schema: Arc::new(schema),
-            person: entities.get("brain:Person").copied(),
-            work: entities.get("brain:Work").copied(),
             surfaces,
             options,
         })
@@ -413,18 +384,6 @@ impl ViewBudget {
     }
 }
 
-fn role_ordinal(predicate: &PredicateDef, name: &str) -> Result<SlotRole, DerivationError> {
-    let index = if predicate.roles.is_empty() {
-        ["subject", "object"].iter().position(|role| *role == name)
-    } else {
-        predicate.roles.iter().position(|role| role.name == name)
-    };
-    let index = index.ok_or(DerivationError::SchemaShape)?;
-    Ok(SlotRole::new(
-        u16::try_from(index).map_err(|_| DerivationError::SchemaLimit)?,
-    ))
-}
-
 fn compile_roles(
     predicate: &PredicateDef,
     entities: &BTreeMap<&str, EntityTypeId>,
@@ -448,6 +407,10 @@ fn compile_roles(
                             Ok(RoleValueKind::Entity(active_id(entities, target)?))
                         }
                         RoleValueShape::Scalar(kind) => scalar_kind(kind, predicate, budget),
+                        RoleValueShape::Quantity => {
+                            budget.entries(1)?;
+                            Ok(RoleValueKind::Quantity)
+                        }
                         RoleValueShape::Union(_) => Err(DerivationError::SchemaShape.into()),
                     })
                     .collect::<Result<Box<[_]>, _>>()?;
@@ -458,6 +421,7 @@ fn compile_roles(
                         MultiplicityAst::Optional => RoleMultiplicity::Optional,
                     },
                     value_kinds,
+                    binding: PredicateDecl::role_binding(predicate, role)?,
                 })
             })
             .collect();
@@ -488,11 +452,19 @@ fn compile_roles(
             name: "subject".into(),
             multiplicity: RoleMultiplicity::Required,
             value_kinds: subject,
+            binding: Some(AssertionRoleBinding {
+                slot: StructuralSlot::Subject,
+                quantity_of: None,
+            }),
         },
         AssertionRole {
             name: "object".into(),
             multiplicity: RoleMultiplicity::Required,
             value_kinds: object,
+            binding: Some(AssertionRoleBinding {
+                slot: StructuralSlot::Object,
+                quantity_of: None,
+            }),
         },
     ]))
 }
@@ -547,14 +519,14 @@ fn scalar_kind(
     Ok(RoleValueKind::Scalar(scalar))
 }
 
-const fn fact_type(kind: FactTypeAst) -> FactType {
+const fn assertion_kind(kind: FactTypeAst) -> AssertionKind {
     match kind {
-        FactTypeAst::Event => FactType::Event,
-        FactTypeAst::State => FactType::State,
-        FactTypeAst::Preference => FactType::Preference,
-        FactTypeAst::Attribute => FactType::Attribute,
-        FactTypeAst::Relationship => FactType::Relationship,
-        FactTypeAst::Rule => FactType::Rule,
+        FactTypeAst::Event => AssertionKind::Event,
+        FactTypeAst::State
+        | FactTypeAst::Preference
+        | FactTypeAst::Attribute
+        | FactTypeAst::Relationship
+        | FactTypeAst::Rule => AssertionKind::State,
     }
 }
 
@@ -662,22 +634,15 @@ impl DeclaredVocabulary {
         let mut out = String::new();
         out.push_str("Schema-declared vocabulary for namespace `");
         out.push_str(ns);
-        out.push_str(
-            "` — when a fact means one of these, emit its EXACT qname below (it takes \
-             precedence over any `brain:` name, including the existing ones listed above), \
-             and follow its declared kind and object type. When the memory says a \
-             declared fact STOPPED holding (fixed, resolved, removed, cancelled, no \
-             longer…), emit that SAME declared predicate with the old object and \
-             \"retract\": true — never coin a verb such as `fixed` or `resolved`:\n",
-        );
+        out.push_str("`\nPrefer a compatible declared predicate to an open sense. Match aliases before definitions and apply the declared role constraints. Keep the cited fact open when no declaration fits.\n");
         if !self.entity_types.is_empty() {
             out.push_str(
-                "Entity types this namespace declares — type a mention with one of these \
-                 labels whenever it fits, in preference to a generic built-in type; the \
-                 attributes say what each one is:\n",
+                "Apply these entity types to matching mentions. Other mentions keep an open or absent type.\n",
             );
             for e in &self.entity_types {
-                out.push_str("- brain:");
+                out.push_str("- ");
+                out.push_str(ns);
+                out.push(':');
                 out.push_str(&e.name);
                 if !e.attributes.is_empty() {
                     out.push_str(" (attributes: ");
@@ -700,24 +665,57 @@ impl DeclaredVocabulary {
                 out.push_str(", ");
                 out.push_str(&object_label(&p.object));
                 if p.resolved_stateful() {
-                    // A single-valued predicate is also how a CHANGE is said:
-                    // without this the model coins verbs ("switch", "fixed")
-                    // and the stale value never gets superseded.
-                    out.push_str(
-                        ", single-valued: a newer value replaces the old — use it for \
-                         changes and updates too, e.g. \"switched to X\", \"is now X\"",
-                    );
+                    out.push_str(", single-valued: a newer value replaces the old");
+                }
+                if p.volatile {
+                    out.push_str(", volatile");
                 }
                 out.push(')');
                 push_description(&mut out, p.description.as_deref());
                 out.push('\n');
+                if !p.aliases.is_empty() {
+                    out.push_str("  Aliases: ");
+                    out.push_str(&p.aliases.join(", "));
+                    out.push('\n');
+                }
+                for role in &p.roles {
+                    out.push_str("  - ");
+                    out.push_str(&role.name);
+                    out.push_str(match role.multiplicity {
+                        MultiplicityAst::Required => ": required ",
+                        MultiplicityAst::Optional => ": optional ",
+                    });
+                    out.push_str(&role_shape_label(&role.shape));
+                    if let Some(slot) = role.slot {
+                        out.push_str(" slot ");
+                        out.push_str(structural_slot_name(slot));
+                    }
+                    if let Some(of) = &role.quantity_of {
+                        out.push_str(" of ");
+                        out.push_str(of);
+                    }
+                    out.push('\n');
+                }
+                if let Some(projection) = &p.relation {
+                    out.push_str("  Projection: ");
+                    out.push_str(&projection.relation_type);
+                    out.push_str(" (");
+                    out.push_str(&projection.from_role);
+                    out.push_str(" -> ");
+                    out.push_str(&projection.to_role);
+                    out.push_str(")\n");
+                }
+                if let Some(inverse) = &p.inverse {
+                    out.push_str("  Inverse: ");
+                    out.push_str(&inverse.predicate);
+                    out.push_str(" (");
+                    out.push_str(&inverse.roles.join(", "));
+                    out.push_str(")\n");
+                }
             }
         }
         if !self.relation_types.is_empty() {
-            out.push_str(
-                "Relation types — entity-to-entity links; emit with kind \"Relation\" and \
-                 object_is_entity true (`qname (from -> to, cardinality): description`):\n",
-            );
+            out.push_str("Relation projections use the declared endpoint types and direction.\n");
             for r in &self.relation_types {
                 out.push_str("- ");
                 out.push_str(ns);
@@ -779,6 +777,19 @@ fn attr_label(a: &AttrType) -> String {
         AttrType::Timestamp => "timestamp".to_string(),
         AttrType::Enum { variants } => format!("enum[{}]", variants.join("|")),
         AttrType::Ref { target } => format!("ref {target}"),
+    }
+}
+
+fn role_shape_label(shape: &RoleValueShape) -> String {
+    match shape {
+        RoleValueShape::Entity(entity_type) => format!("Entity<{entity_type}>"),
+        RoleValueShape::Scalar(attr) => attr_label(attr),
+        RoleValueShape::Quantity => "quantity".into(),
+        RoleValueShape::Union(arms) => arms
+            .iter()
+            .map(role_shape_label)
+            .collect::<Vec<_>>()
+            .join(" | "),
     }
 }
 
@@ -1214,7 +1225,6 @@ define entity_type Invoice { attributes {} }
     fn entity_type_labels_are_scoped_per_namespace() {
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
-        // Built-in types come from the seeded system schema.
         crate::seed_system_schema(&db).unwrap();
         upload(&db, ACME);
         upload(&db, GLOBEX);
@@ -1223,9 +1233,6 @@ define entity_type Invoice { attributes {} }
             entity_type_labels_for_namespaces(&rtxn, &["acme", "globex", "brain", "unknown"])
                 .unwrap();
         let has = |ns: &str, label: &str| by_ns[ns].iter().any(|l| l == label);
-        for ns in ["acme", "globex", "brain", "unknown"] {
-            assert!(has(ns, "brain:Person"), "{ns} must see built-in Person");
-        }
         // Each tenant sees its own types and never the other's.
         assert!(has("acme", "brain:Widget"));
         assert!(
@@ -1239,10 +1246,7 @@ define entity_type Invoice { attributes {} }
         );
         // The system namespace and an unschema'd one see neither.
         for ns in ["brain", "unknown"] {
-            assert!(
-                !has(ns, "brain:Widget") && !has(ns, "brain:Invoice"),
-                "{ns}"
-            );
+            assert!(by_ns[ns].is_empty(), "{ns}");
         }
         let block = render_entity_type_labels_block(&by_ns["acme"]);
         assert!(block.contains("- brain:Widget\n"), "{block}");
@@ -1260,7 +1264,7 @@ define entity_type Invoice { attributes {} }
         .unwrap();
         let block = DeclaredVocabulary::from_schema(&schema, 1).render_prompt_block();
         assert!(
-            block.contains("- brain:CloneEnv (attributes: status, framework)\n"),
+            block.contains("- acme:CloneEnv (attributes: status, framework)\n"),
             "{block}"
         );
         assert!(
@@ -1271,9 +1275,9 @@ define entity_type Invoice { attributes {} }
             block.contains("- acme:note (Fact, Value<text>)\n"),
             "{block}"
         );
-        assert!(block.contains("\"retract\": true"), "{block}");
+        assert!(block.contains("Keep the cited fact open"), "{block}");
         // Entity types are listed before predicates.
-        assert!(block.find("brain:CloneEnv").unwrap() < block.find("acme:env_status").unwrap());
+        assert!(block.find("acme:CloneEnv").unwrap() < block.find("acme:env_status").unwrap());
     }
 
     #[test]

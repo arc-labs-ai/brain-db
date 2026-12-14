@@ -1,12 +1,15 @@
 use super::*;
-use brain_core::nodes::assertion::{
-    AssertionLiteral, FactType, Modality, Polarity, Predicate as AssertionPredicate, SlotRole,
-};
+use brain_core::nodes::assertion::FactType;
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, AssertionCandidate, AssertionSetRows, CandidateOutcome,
+    AdmissionDisposition, AdmissionReason, AssertionCandidate, AssertionCandidateParts,
+    AssertionSetRows, CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateOutcome,
     CandidatePredicate, CandidateRole, CandidateSlot, CitationRef, ComposeLimits,
     ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationGeneration,
     DerivationKey, DetectedMatch, DetectedSpans, StageState,
+};
+use brain_core::nodes::{
+    AssertionKind, AssertionPredicate, Modality, Polarity, PredicateResolution, Recurrence,
+    StructuralSlot,
 };
 use brain_core::time::Span;
 use brain_protocol::schema::{parse_schema, validator::validate_composed, SchemaItem};
@@ -28,41 +31,44 @@ use crate::tables::statement::statement_from_metadata;
 const OVERLAY: &str = r#"
 namespace acme
 
+define entity_type Person {}
+define entity_type Organization {}
+
 define label_group employment_entities {
     kind: Entity
-    labels: [individual: "individual" -> brain:Person, employer: "employer" -> brain:Organization]
+    labels: [individual: "individual" -> acme:Person, employer: "employer" -> acme:Organization]
 }
 
 define relation_type employed_by {
-    from: brain:Person
-    to: brain:Organization
+    from: acme:Person
+    to: acme:Organization
     cardinality: many-to-many
 }
 define predicate works_at {
     kind: Relation
-    subject: Entity<brain:Person>
-    object: Entity<brain:Organization>
+    subject: Entity<acme:Person>
+    object: Entity<acme:Organization>
     relation: { relation_type: employed_by from_role: subject to_role: object }
     fact_types: [Relationship]
 }
 define predicate employs {
     kind: Fact
-    subject: Entity<brain:Organization>
-    object: Entity<brain:Person>
+    subject: Entity<acme:Organization>
+    object: Entity<acme:Person>
 }
 define predicate mentions {
     kind: Fact
-    subject: Entity<brain:Organization>
+    subject: Entity<acme:Organization>
     object: Value<text>
 }
 define predicate home_city {
     kind: Attribute
-    subject: Entity<brain:Person>
+    subject: Entity<acme:Person>
     object: Value<text>
 }
 define predicate likes {
     kind: Fact
-    subject: Entity<brain:Person>
+    subject: Entity<acme:Person>
     object: Value<text>
 }
 "#;
@@ -195,52 +201,74 @@ impl<'a> FixtureExtraction<'a> {
 
     fn candidate(&mut self, fact_type: FactType, surface: &str, values: &[&str]) {
         let span = citation(self.text, surface);
-        let predicate = match self.vocabulary.resolve_predicate(surface) {
-            PredicateMatch::Declared { definition, .. } => CandidatePredicate::Declared {
-                id: definition.id,
-                surface: span,
-            },
-            PredicateMatch::Unresolved => CandidatePredicate::Unresolved { surface: span },
+        let resolution = match self.vocabulary.resolve_predicate(surface) {
+            PredicateMatch::Declared { definition, .. } => {
+                PredicateResolution::Declared(definition.id)
+            }
+            PredicateMatch::Unresolved => PredicateResolution::Open,
         };
-        let roles = values
-            .iter()
-            .enumerate()
-            .map(|(role, quote)| {
+        let roles = [StructuralSlot::Subject, StructuralSlot::Object]
+            .into_iter()
+            .zip(values)
+            .map(|(slot, quote)| {
                 let span = citation(self.text, quote);
                 let value = self
                     .findings
                     .as_slice()
                     .iter()
                     .find(|finding| finding.span == span)
-                    .map_or(
-                        CandidateSlot::Literal {
-                            citation: CitationRef::Text(span),
-                            value: AssertionLiteral::Text,
+                    .map_or_else(
+                        || CandidateSlot::Literal {
+                            citation: CandidateCitation::Quote(CitationRef::Text(span)),
+                            text: (*quote).into(),
                         },
-                        |finding| CandidateSlot::SpanId(finding.id),
+                        |finding| {
+                            CandidateSlot::Entity(CandidateEntity {
+                                reference: CandidateEntityRef::Finding(finding.id),
+                                proposed_type: None,
+                                unnamed: false,
+                            })
+                        },
                     );
-                CandidateRole {
-                    role: SlotRole::new(role.try_into().unwrap()),
-                    value,
-                }
+                CandidateRole::Slot { slot, value }
             })
             .collect();
-        let assertion = AssertionCandidate::new(
-            vec![CitationRef::Text(
-                Span::new(0, self.text.len().try_into().unwrap()).unwrap(),
-            )],
-            None,
-            predicate,
-            fact_type,
+        let ordinal = self.candidates.len() as u32 + 1;
+        let assertion = AssertionCandidate::new(AssertionCandidateParts {
+            id: ordinal,
+            text: self.text.into(),
+            span: CitationRef::Text(Span::new(0, self.text.len().try_into().unwrap()).unwrap()),
+            predicate: Some(CandidatePredicate {
+                sense: AssertionPredicate::new(
+                    surface.into(),
+                    "fixture predicate".into(),
+                    Some(surface.into()),
+                    Some(span),
+                    "en".into(),
+                    resolution,
+                    self.text,
+                )
+                .unwrap(),
+                citation: Some(CitationRef::Text(span)),
+            }),
+            kind: if fact_type == FactType::Event {
+                AssertionKind::Event
+            } else {
+                AssertionKind::State
+            },
             roles,
-            Vec::new(),
-            Polarity::Affirmed,
-            Modality::Actual,
-            Vec::new(),
-        )
+            circumstances: Vec::new(),
+            polarity: Polarity::Positive,
+            modality: Modality::Actual,
+            recurrence: Recurrence::Single,
+            attribution: Vec::new(),
+            links: Vec::new(),
+            nested: false,
+            schema_generation: self.vocabulary.schema().schema_generation_id(),
+        })
         .unwrap();
         self.candidates.push(ComposedCandidate {
-            ordinal: self.candidates.len().try_into().unwrap(),
+            ordinal,
             outcome: CandidateOutcome::Decoded(assertion),
         });
     }
@@ -286,7 +314,7 @@ impl<'a> FixtureExtraction<'a> {
         .unwrap();
         let input = AdmissionInput::new(
             identity(),
-            NAMESPACE,
+            scope(),
             &attempt,
             self.text,
             &self.findings,
@@ -414,7 +442,7 @@ fn extraction_follows_a_merge_to_the_survivor() {
     merge_into(&db, alison, alice);
 
     // Explicit requests through a merged tag report its stored redirect.
-    for (id, ty) in [(0x45, "brain:Person"), (0x47, "brain:Organization")] {
+    for (id, ty) in [(0x45, "acme:Person"), (0x47, "acme:Organization")] {
         let refused = commit(
             &db,
             &request(
@@ -433,7 +461,7 @@ fn extraction_follows_a_merge_to_the_survivor() {
     let reused = commit(
         &db,
         &request(
-            DerivedGraph::new(vec![entity(0x48, "brain:Person", "Acme")], vec![], vec![]).unwrap(),
+            DerivedGraph::new(vec![entity(0x48, "acme:Person", "Acme")], vec![], vec![]).unwrap(),
             1,
         ),
         12,
@@ -492,13 +520,16 @@ fn extraction_drops_what_names_an_entity_merged_into_a_deleted_one() {
     let downgraded: Vec<_> = admission
         .downgrades()
         .iter()
-        .map(|row| (row.ordinal, row.role))
+        .map(|row| (row.ordinal, row.slot))
         .collect();
-    assert_eq!(downgraded, [(0, SlotRole::new(0)), (1, SlotRole::new(1))]);
+    assert_eq!(
+        downgraded,
+        [(1, StructuralSlot::Subject), (2, StructuralSlot::Object)]
+    );
     for ordinal in [0, 1] {
         assert!(matches!(
             rows.assertions()[ordinal].predicate(),
-            AssertionPredicate::Open(_)
+            Some(predicate) if predicate.resolution() == PredicateResolution::Open
         ));
     }
     assert!(stored(&db, &vocabulary, "works_at").is_empty());
@@ -540,7 +571,7 @@ fn extraction_drops_a_statement_of_an_undeclared_kind() {
     assert_eq!(stored(&db, &vocabulary, "likes").len(), 1);
     assert!(matches!(
         rows.assertions().last().unwrap().predicate(),
-        AssertionPredicate::Open(open) if open.surface().slice(text).unwrap() == "enjoys"
+        Some(predicate) if predicate.resolution() == PredicateResolution::Open && predicate.text() == Some("enjoys")
     ));
     assert!(!queued(&db, first));
 }

@@ -45,7 +45,7 @@
 //!   budget. It is charged to the memory only when the provider is demonstrably
 //!   reachable; an exhausted memory gets a terminal audit row and leaves the
 //!   extraction queue.
-use brain_core::nodes::source_context::SourceContext;
+use brain_core::nodes::{IngestedAt, SourceContext};
 use brain_extractors::framework::extractor::ExtractionOverflow;
 use brain_metadata::{CandidateRefusal, StatementWriteTransaction, MAX_DERIVATION_CANDIDATES};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -60,12 +60,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::cycle_deadline::CycleDeadline;
 use super::space_backoff::{SpaceBackoff, FAULT_BACKOFF_BASE_MS, NO_CREDENTIAL_RETRY_MS};
-use super::space_derivation::{
+use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
+use super::{
     DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationMember,
     SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
     SPACE_TARGETS_PER_CYCLE,
 };
-use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
 use brain_core::nodes::assertion_derivation::{
     AdmitFailure, ComposeFailure, ComposeLimits, ComposedAssertions, DerivationError,
     DerivationKey, DerivationReceipt, DetectFailure, DetectedSpans, SchemaGenerationId, StageState,
@@ -1479,7 +1479,6 @@ async fn derive_space_chunk(
                 worker.space_detector.as_deref(),
                 composer,
                 worker.space_stage_timeouts,
-                worker.knobs.batch_size,
             ))
             .await;
         let Some(stage_result) = stage_result else {
@@ -1528,7 +1527,6 @@ async fn derive_space_attempt(
     detector: Option<&dyn DetectPort>,
     composer: Option<&dyn ComposePort>,
     timeouts: SpaceStageTimeouts,
-    compose_parallelism: usize,
 ) -> Result<(StageOutput<DetectedSpans>, StageOutput<ComposedAssertions>), SpaceStageFailure> {
     let attempt = input.attempt().expect("derivation input is active");
     let schema = attempt.schema();
@@ -1568,12 +1566,13 @@ async fn derive_space_attempt(
     ) {
         Ok(compose_input) => match composer {
             Some(composer) => {
+                // Each window can cite anchors produced by preceding windows.
                 compose_windows(
                     composer,
                     compose_input,
                     ComposeWindowLimits::for_prompt(
                         brain_extractors::llm::LLM_INPUT_TOKEN_BUDGET as usize,
-                        compose_parallelism,
+                        1,
                     ),
                     timeouts.compose,
                     sleep,
@@ -2797,15 +2796,14 @@ fn clear_apply_failure(state: &mut HashMap<MemoryId, ApplyFailureState>, memory_
 /// accounted per memory.
 /// Row-derived facts about one queued memory, read once per micro-batch.
 ///
-/// Carries the event/write timestamps (so the temporal extractor can
-/// anchor relative dates to the real event time), the owning namespace
+/// Carries the source context and ingest audit stamp, the owning namespace
 /// and space (so the LLM tier scopes extractor selection AND keys its
 /// response cache by the memory's real space), the session, and the real
 /// stored kind (so a trigger `where memory.kind = ...` evaluates against
 /// the stored kind). A row miss omits the id; callers fall back to
 /// anonymous defaults — never a drop.
 struct RowFacts {
-    created_ns: u64,
+    ingested_at: IngestedAt,
     source: Option<SourceContext>,
     namespace_id: u32,
     space: SpaceId,
@@ -2868,14 +2866,17 @@ fn load_row_facts_in_store(
     let mut m = HashMap::with_capacity(live.len());
     if let Ok(rtxn) = store.read_txn() {
         if let Ok(t) = rtxn.open_table(MEMORIES_TABLE) {
-            for (_, mid, _) in live {
+            for (_, mid, text) in live {
                 if let Ok(Some(g)) = t.get(&mid.to_be_bytes()) {
                     let row = g.value();
                     m.insert(
                         *mid,
                         RowFacts {
-                            created_ns: row.created_at_unix_nanos,
-                            source: row.open_source_context(store.subject_keys()).ok().flatten(),
+                            ingested_at: IngestedAt::from_commit_clock(row.ingested_at / 1_000_000),
+                            source: row
+                                .open_source_context(store.subject_keys(), text)
+                                .ok()
+                                .flatten(),
                             namespace_id: row.namespace_id,
                             space: row.space_id(),
                             scope: brain_metadata::RowScope::from_bytes(
@@ -2909,18 +2910,24 @@ fn build_extraction_core_memories(
 ) -> Vec<CoreMemory> {
     live.iter()
         .map(|(_, mid, text)| {
-            let (created_ns, source_context, space, session_id, kind) = row_facts
+            let (ingested_at, source_context, space, session_id, kind) = row_facts
                 .get(mid)
                 .map(|f| {
                     (
-                        f.created_ns,
+                        f.ingested_at,
                         f.source.clone(),
                         f.space,
                         f.session_id,
                         f.kind,
                     )
                 })
-                .unwrap_or((0, None, SpaceId::NIL, SessionId(0), MemoryKind::Episodic));
+                .unwrap_or((
+                    IngestedAt::from_commit_clock(0),
+                    None,
+                    SpaceId::NIL,
+                    SessionId(0),
+                    MemoryKind::Episodic,
+                ));
             CoreMemory {
                 source_context,
                 id: *mid,
@@ -2929,7 +2936,7 @@ fn build_extraction_core_memories(
                 kind,
                 salience: Salience::default(),
                 text: Some(text.to_string()),
-                created_at_unix_ms: created_ns / 1_000_000,
+                ingested_at,
                 last_accessed_at_unix_ms: 0,
             }
         })
@@ -3020,15 +3027,8 @@ async fn drain_batch_in_store(
         reg.iter_enabled().cloned().collect()
     };
 
-    // Fetch each live memory's row facts in one read txn for the whole
-    // micro-batch: the event/write timestamps (so the temporal extractor
-    // can anchor relative dates like "last week" to the real event time —
-    // `occurred_at`, else `created_at` — rather than to zero), the owning
-    // namespace id (so the LLM tier can scope extractor selection to a
-    // memory's own namespace), and the real memory kind (so a trigger
-    // `where memory.kind = ...` evaluates against the stored kind, not a
-    // hardcoded one). A row miss falls back to zero timestamps, the system
-    // namespace, and Episodic — never drops the memory.
+    // Relative times anchor on source provenance. The owning namespace and
+    // stored memory kind scope extractor selection and trigger evaluation.
     // Reserve this micro-batch's preparation memory against the machine
     // budget before any of it is fetched, and hold the reservation for the
     // rest of this function.
@@ -5421,12 +5421,12 @@ fn run_apply_body(
                 .flatten()
                 .map(|row| row.value())
         })
-        .map(|row| row.open_source_context(Some(entity_keys)))
+        .map(|row| row.open_source_context(Some(entity_keys), source_text))
         .transpose()
         .map_err(|error| ApplyError::storage_opaque("source context", error))?
         .flatten()
-        .and_then(|source| source.said_at().copied())
-        .and_then(|time| match time.point() {
+        .and_then(|source| source.created_at().map(|time| time.value()))
+        .and_then(|time| match time {
             brain_core::time::TimePoint::Instant(nanos) => u64::try_from(nanos).ok(),
             brain_core::time::TimePoint::Civil(_) => None,
         })
@@ -8536,14 +8536,12 @@ mod tests {
         wtxn.commit().unwrap();
     }
 
-    /// Seed a `MEMORIES_TABLE` row carrying an explicit `occurred_at` message
-    /// time, so the apply pass has a real ANCHOR day to exclude resolved dates
-    /// against.
-    fn __seed_memory_row_occurred_at(
+    /// Seed a source creation day for the apply pass to exclude from date projections.
+    fn __seed_memory_row_created_at(
         metadata: &brain_metadata::MetadataDb,
         memory_id: brain_core::MemoryId,
         scope: brain_metadata::RowScope,
-        occurred_at: u64,
+        created_at_nanos: u64,
     ) {
         use brain_core::{MemoryKind, SessionId};
         use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
@@ -8565,19 +8563,30 @@ mod tests {
             [0u8; 16],
             1.0,
             0,
-            occurred_at,
+            0,
         );
+        use brain_core::nodes::{CreatedAt, SourceContextParts, Zone};
+        use brain_core::time::{TimePoint, TimePrecision, ZoneOffset};
+
+        let created_at = CreatedAt::new(
+            TimePoint::Instant(i128::from(created_at_nanos)),
+            TimePrecision::Nanos,
+            Some(Zone::Offset(ZoneOffset::UTC)),
+        )
+        .unwrap();
         let source = SourceContext::new(
-            Some(brain_core::time::SourceTime::Instant {
-                nanos: i128::from(occurred_at),
-                precision: brain_core::time::TimePrecision::Nanos,
-                zone: Some(brain_core::time::ZoneOffset::UTC),
-            }),
-            None,
-            None,
-            None,
-            None,
-            Vec::new(),
+            SourceContextParts {
+                created_at: Some(created_at),
+                creator: None,
+                submitter: None,
+                audience: Vec::new(),
+                source: None,
+                attachments: Vec::new(),
+                lang: None,
+                region: None,
+                segments: Vec::new(),
+            },
+            "",
         )
         .unwrap();
         let sealed = brain_metadata::recovery::memory::seal_encode_source_context(
@@ -9304,7 +9313,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
             text: Some(text.into()),
-            created_at_unix_ms: 0,
+            ingested_at: IngestedAt::from_commit_clock(0),
             last_accessed_at_unix_ms: 0,
         }
     }
@@ -11069,7 +11078,7 @@ mod tests {
         };
 
         let memory_id = MemoryId::pack(0, 1, 1);
-        __seed_memory_row_occurred_at(&metadata, memory_id, __ts(), INGEST);
+        __seed_memory_row_created_at(&metadata, memory_id, __ts(), INGEST);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -11986,7 +11995,7 @@ mod tests {
         ctx: &crate::context::WorkerContext,
         metadata: &brain_planner::SharedMetadataDb,
         memory_id: brain_core::MemoryId,
-        occurred_at: u64,
+        created_at_nanos: u64,
         items: Vec<ExtractedItem>,
     ) -> brain_core::Statement {
         use brain_core::EntityType;
@@ -11994,7 +12003,7 @@ mod tests {
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
 
-        __seed_memory_row_occurred_at(metadata, memory_id, __ts(), occurred_at);
+        __seed_memory_row_created_at(metadata, memory_id, __ts(), created_at_nanos);
         let outcome = __outcome(items);
         futures_lite::future::block_on(apply_outcome(worker, ctx, memory_id, &outcome))
             .expect("apply_outcome");
@@ -12322,7 +12331,7 @@ mod tests {
         facts.insert(
             memory_id,
             RowFacts {
-                created_ns: 0,
+                ingested_at: IngestedAt::from_commit_clock(0),
                 source: None,
                 namespace_id,
                 space: SpaceId::NIL,
@@ -14246,7 +14255,6 @@ define kind audit_entry {
                 SessionId::from(3),
                 MemoryKind::Episodic,
                 Some(SubjectId::from_bytes([0x5B; 16])),
-                1_700_000_000_000_000_000,
             )
         }
 
@@ -14727,7 +14735,6 @@ define kind audit_entry {
                 Some(&detector),
                 Some(&PendingComposer),
                 timeouts,
-                1,
             ));
             let Err(SpaceStageFailure::Compose(findings, failure)) = result else {
                 panic!("composition should expire after detection completes");

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use brain_core::nodes::source_context::SourceContext;
+use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts, Zone};
 use brain_core::time::{SourceTime, TimePrecision};
 use brain_core::{
     EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, MemoryKind,
@@ -212,8 +212,23 @@ impl Fixture {
     }
 
     fn with_said_at(&self, row: MemoryMetadata, said_at: Option<SourceTime>) -> MemoryMetadata {
-        let source_context = said_at
-            .map(|time| SourceContext::new(Some(time), None, None, None, None, vec![]).unwrap());
+        let source_context = said_at.map(|time| {
+            SourceContext::new(
+                SourceContextParts {
+                    created_at: Some(created_at(time)),
+                    creator: None,
+                    submitter: None,
+                    audience: Vec::new(),
+                    source: None,
+                    attachments: Vec::new(),
+                    lang: None,
+                    region: None,
+                    segments: Vec::new(),
+                },
+                "",
+            )
+            .unwrap()
+        });
         let sealed = seal_encode_source_context(
             Some(self.published.read_keys(self.space).as_ref()),
             RowScope::new(self.published.namespace(), self.space),
@@ -377,12 +392,12 @@ fn recall_cue_hit_returns_member_with_fields_plumbed() {
             "confidence mirrors similarity_score on the retrieval path"
         );
         assert_eq!(
-            top.last_accessed_at_unix_nanos, top.created_at_unix_nanos,
+            top.last_accessed_at_unix_nanos, top.ingested_at,
             "last_accessed mirrors created_at"
         );
         assert!(top.edges.is_none());
-        assert_eq!(top.said_at, None);
-        assert_eq!(top.event_time, None);
+        assert_eq!(top.created_at, None);
+        assert_eq!(top.promoted_assertion, None);
     })
 }
 
@@ -401,13 +416,13 @@ fn recall_echoes_stored_said_at() {
         assert_eq!(frame.memories.len(), 1);
         let hit = &frame.memories[0];
         assert_eq!(
-            hit.said_at,
-            Some(said_at),
+            hit.created_at,
+            Some((&created_at(said_at)).into()),
             "stored source time must survive the RECALL read"
         );
-        assert_eq!(hit.event_time, None);
+        assert_eq!(hit.promoted_assertion, None);
         assert_ne!(
-            hit.created_at_unix_nanos, source_nanos,
+            hit.ingested_at, source_nanos,
             "recording time is independent of the source timestamp"
         );
     })
@@ -965,7 +980,7 @@ impl Corpus {
         source: MemoryId,
         object: &str,
     ) -> StatementId {
-        let recorded_at = Self::source(txn, source).created_at_unix_nanos;
+        let recorded_at = Self::source(txn, source).ingested_at;
         let statement = Self::statement(subject, predicate, source, object, recorded_at, None);
         self.insert(txn, &statement, source)
     }
@@ -1756,4 +1771,19 @@ fn subject_recall_preserves_scope_and_claim_addressing() {
         assert_eq!(hinted.claims, control.claims);
         assert_eq!(hinted.claims_next_cursor, control.claims_next_cursor);
     });
+}
+
+fn created_at(time: SourceTime) -> CreatedAt {
+    use brain_core::time::TimePoint;
+    match time {
+        SourceTime::Civil { dt, precision } => {
+            CreatedAt::new(TimePoint::Civil(dt), precision, None)
+        }
+        SourceTime::Instant {
+            nanos,
+            precision,
+            zone,
+        } => CreatedAt::new(TimePoint::Instant(nanos), precision, zone.map(Zone::Offset)),
+    }
+    .unwrap()
 }

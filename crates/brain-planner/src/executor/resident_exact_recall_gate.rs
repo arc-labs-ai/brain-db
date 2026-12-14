@@ -244,7 +244,7 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
         if citation.fact != statement.statement_id() {
             return Ok(Err(VoteRefusal::MissingEvidence));
         }
-        if source.created_at_unix_nanos > fact.at {
+        if source.ingested_at > fact.at {
             return Ok(Err(VoteRefusal::NotLive));
         }
         if !fact.eligible.accepts_source(source, memory, self.scope) {
@@ -322,7 +322,7 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
                     return Ok(Err(VoteRefusal::WorkLimit));
                 }
                 match self.source(memory)? {
-                    Ok(row) if row.created_at_unix_nanos <= at => {}
+                    Ok(row) if row.ingested_at <= at => {}
                     Ok(_) => return Ok(Err(VoteRefusal::NotLive)),
                     Err(refusal) => return Ok(Err(refusal)),
                 }

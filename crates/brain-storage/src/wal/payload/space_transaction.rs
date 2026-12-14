@@ -14,7 +14,8 @@ use super::{
 };
 
 const MARKER: &[u8] = b"space-native-transaction\0";
-const SCHEMA: u8 = 3;
+const SCHEMA: u8 = 4;
+const MEMBER_HEADER_BYTES: usize = 1 + 16 + 32 + 8 + 4;
 pub const SESSION_TITLE_MAX_BYTES: usize = 256;
 pub const MAX_SPACE_TRANSACTION_OPS: usize = 1_000;
 
@@ -324,7 +325,7 @@ impl DerivationRequeuePayload {
 pub struct SpaceTransactionOperation {
     request_id: RequestId,
     request_hash: [u8; 32],
-    created_at_unix_nanos: u64,
+    timestamp_ns: u64,
     payload: SpaceTransactionOperationPayload,
 }
 
@@ -344,12 +345,12 @@ impl SpaceTransactionOperation {
     pub fn forget(
         payload: ForgetPayload,
         request_hash: [u8; 32],
-        created_at_unix_nanos: u64,
+        timestamp_ns: u64,
     ) -> Result<Self, SpaceTransactionPayloadError> {
         Self::new(
             payload.request_id,
             request_hash,
-            created_at_unix_nanos,
+            timestamp_ns,
             SpaceTransactionOperationPayload::Forget(payload),
         )
     }
@@ -357,12 +358,12 @@ impl SpaceTransactionOperation {
     pub fn restore(
         payload: RestorePayload,
         request_hash: [u8; 32],
-        created_at_unix_nanos: u64,
+        timestamp_ns: u64,
     ) -> Result<Self, SpaceTransactionPayloadError> {
         Self::new(
             payload.request_id,
             request_hash,
-            created_at_unix_nanos,
+            timestamp_ns,
             SpaceTransactionOperationPayload::Restore(payload),
         )
     }
@@ -371,12 +372,12 @@ impl SpaceTransactionOperation {
         payload: DerivationRequeuePayload,
         request_id: RequestId,
         request_hash: [u8; 32],
-        created_at_unix_nanos: u64,
+        timestamp_ns: u64,
     ) -> Result<Self, SpaceTransactionPayloadError> {
         Self::new(
             request_id,
             request_hash,
-            created_at_unix_nanos,
+            timestamp_ns,
             SpaceTransactionOperationPayload::Requeue(payload),
         )
     }
@@ -384,13 +385,13 @@ impl SpaceTransactionOperation {
     /// A rebuild page uses the request ID of its exact owner, target and expected cursor.
     pub fn schema_page(
         page: SchemaPage,
-        created_at_unix_nanos: u64,
+        timestamp_ns: u64,
     ) -> Result<Self, SpaceTransactionPayloadError> {
         let request_id = page.request_id();
         Self::new(
             request_id,
             schema_page_request_hash(request_id, &encode_schema_page(&page)),
-            created_at_unix_nanos,
+            timestamp_ns,
             SpaceTransactionOperationPayload::SchemaPage(page),
         )
     }
@@ -399,12 +400,12 @@ impl SpaceTransactionOperation {
         payload: LinkPayload,
         request_id: RequestId,
         request_hash: [u8; 32],
-        created_at_unix_nanos: u64,
+        timestamp_ns: u64,
     ) -> Result<Self, SpaceTransactionPayloadError> {
         Self::new(
             request_id,
             request_hash,
-            created_at_unix_nanos,
+            timestamp_ns,
             SpaceTransactionOperationPayload::Link(payload),
         )
     }
@@ -413,12 +414,12 @@ impl SpaceTransactionOperation {
         payload: UnlinkPayload,
         request_id: RequestId,
         request_hash: [u8; 32],
-        created_at_unix_nanos: u64,
+        timestamp_ns: u64,
     ) -> Result<Self, SpaceTransactionPayloadError> {
         Self::new(
             request_id,
             request_hash,
-            created_at_unix_nanos,
+            timestamp_ns,
             SpaceTransactionOperationPayload::Unlink(payload),
         )
     }
@@ -439,12 +440,12 @@ impl SpaceTransactionOperation {
         memories: Vec<MemoryId>,
         request_id: RequestId,
         request_hash: [u8; 32],
-        created_at_unix_nanos: u64,
+        timestamp_ns: u64,
     ) -> Result<Self, SpaceTransactionPayloadError> {
         Self::new(
             request_id,
             request_hash,
-            created_at_unix_nanos,
+            timestamp_ns,
             SpaceTransactionOperationPayload::ForgetSession {
                 namespace_id,
                 space_id,
@@ -463,12 +464,12 @@ impl SpaceTransactionOperation {
         title: Option<String>,
         request_id: RequestId,
         request_hash: [u8; 32],
-        created_at_unix_nanos: u64,
+        timestamp_ns: u64,
     ) -> Result<Self, SpaceTransactionPayloadError> {
         Self::new(
             request_id,
             request_hash,
-            created_at_unix_nanos,
+            timestamp_ns,
             SpaceTransactionOperationPayload::CreateSession {
                 namespace_id,
                 space_id,
@@ -504,7 +505,7 @@ impl SpaceTransactionOperation {
     fn new(
         request_id: RequestId,
         request_hash: [u8; 32],
-        created_at_unix_nanos: u64,
+        timestamp_ns: u64,
         payload: SpaceTransactionOperationPayload,
     ) -> Result<Self, SpaceTransactionPayloadError> {
         if let SpaceTransactionOperationPayload::ForgetSession {
@@ -547,7 +548,7 @@ impl SpaceTransactionOperation {
                 "operation request digest is zero",
             ));
         }
-        if created_at_unix_nanos == 0 {
+        if timestamp_ns == 0 {
             return Err(SpaceTransactionPayloadError::Invalid(
                 "operation timestamp is zero",
             ));
@@ -555,7 +556,7 @@ impl SpaceTransactionOperation {
         Ok(Self {
             request_id,
             request_hash,
-            created_at_unix_nanos,
+            timestamp_ns,
             payload,
         })
     }
@@ -570,9 +571,10 @@ impl SpaceTransactionOperation {
         self.request_hash
     }
 
+    /// The owner-assigned operation timestamp. For ENCODE this is the memory's ingestion time.
     #[must_use]
-    pub fn created_at_unix_nanos(&self) -> u64 {
-        self.created_at_unix_nanos
+    pub fn timestamp_ns(&self) -> u64 {
+        self.timestamp_ns
     }
 
     #[must_use]
@@ -682,11 +684,11 @@ impl SpaceTransactionOperation {
                 encode_forget_session(*namespace_id, *space_id, *session_id, *mode, memories),
             ),
         };
-        let mut bytes = Vec::with_capacity(1 + 16 + 32 + 8 + 4 + nested.len());
+        let mut bytes = Vec::with_capacity(MEMBER_HEADER_BYTES + nested.len());
         bytes.push(tag);
         bytes.extend_from_slice(self.request_id.0.as_bytes());
         bytes.extend_from_slice(&self.request_hash);
-        bytes.extend_from_slice(&self.created_at_unix_nanos.to_le_bytes());
+        bytes.extend_from_slice(&self.timestamp_ns.to_le_bytes());
         bytes.extend_from_slice(&(nested.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&nested);
         bytes
@@ -705,7 +707,7 @@ impl SpaceTransactionOperation {
         let request_hash = reader
             .array32()
             .map_err(|_| SpaceTransactionPayloadError::Truncated)?;
-        let created_at_unix_nanos = reader
+        let timestamp_ns = reader
             .u64_le()
             .map_err(|_| SpaceTransactionPayloadError::Truncated)?;
         let nested_len = reader
@@ -734,7 +736,7 @@ impl SpaceTransactionOperation {
                     .map_err(|error| SpaceTransactionPayloadError::Nested(error.to_string()))?;
                 if payload.native_request_id() != request_id
                     || body.request_hash != request_hash
-                    || body.created_at_unix_nanos != created_at_unix_nanos
+                    || body.created_at_unix_nanos != timestamp_ns
                 {
                     return Err(SpaceTransactionPayloadError::Invalid(
                         "ENCODE wrapper differs from its nested request facts",
@@ -801,7 +803,7 @@ impl SpaceTransactionOperation {
                 ))
             }
         };
-        Self::new(request_id, request_hash, created_at_unix_nanos, payload)
+        Self::new(request_id, request_hash, timestamp_ns, payload)
     }
 }
 
@@ -891,7 +893,7 @@ impl SpaceTransactionPayload {
         let mut encoded_len = MARKER.len() + 1 + 16 * 4 + 8 + 4;
         let mut operations = Vec::new();
         for member in &members {
-            if member.created_at_unix_nanos() > committed_at_unix_nanos {
+            if member.timestamp_ns() > committed_at_unix_nanos {
                 return Err(SpaceTransactionPayloadError::Invalid(
                     "operation timestamp exceeds transaction commit timestamp",
                 ));
@@ -1149,6 +1151,9 @@ impl SpaceTransactionPayload {
         }
         if count > MAX_SPACE_TRANSACTION_OPS {
             return Err(SpaceTransactionPayloadError::TooManyOperations(count));
+        }
+        if count > reader.remaining() / (4 + MEMBER_HEADER_BYTES + 1) {
+            return Err(SpaceTransactionPayloadError::Truncated);
         }
         let mut members = Vec::with_capacity(count);
         for _ in 0..count {
@@ -1421,7 +1426,7 @@ mod tests {
             decoded
                 .members()
                 .iter()
-                .map(SpaceTransactionOperation::created_at_unix_nanos)
+                .map(SpaceTransactionOperation::timestamp_ns)
                 .collect::<Vec<_>>(),
             [101, 201, 202, 203]
         );
@@ -1502,7 +1507,7 @@ mod tests {
             decoded.members()[1].request_id(),
             RequestId::from([0x32; 16])
         );
-        assert_eq!(decoded.members()[1].created_at_unix_nanos(), 302);
+        assert_eq!(decoded.members()[1].timestamp_ns(), 302);
 
         let foreign_space = SpaceTransactionOperation::restore(
             restore(memory, SpaceId::from([9; 16]), 0x33),

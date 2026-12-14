@@ -431,6 +431,7 @@ mod tests {
 
     fn sample_encode() -> EncodePlan {
         EncodePlan {
+            created_at: None,
             shard: 0,
             idempotency_check: IdempotencyCheckStep {
                 request_id: RequestId::from([0x01; 16]),

@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use brain_core::nodes::source_context::SourceContext;
+use brain_core::nodes::SourceContext;
 use brain_core::{EdgeKind, MemoryId, NamespaceId, SpaceId, SubjectId, TrustTier};
 #[cfg(test)]
 use brain_core::{MemoryKind, SessionId};

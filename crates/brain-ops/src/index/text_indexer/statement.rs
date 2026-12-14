@@ -1274,7 +1274,7 @@ fn project_derived_row(
         scope,
         document,
         session: memory.session_id,
-        recorded_at_ms: memory.created_at_unix_nanos / 1_000_000,
+        recorded_at_ms: memory.ingested_at / 1_000_000,
     }))
 }
 

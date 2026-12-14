@@ -16,8 +16,8 @@ use std::{
 };
 
 use brain_core::{
-    nodes::source_context::SourceContext,
-    time::{SourceTime, TimePrecision},
+    nodes::{CreatedAt, SourceContext, SourceContextParts},
+    time::{TimePoint, TimePrecision},
     MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, SpaceId, TrustTier, VECTOR_DIM,
 };
 use brain_crypto::{GenerationKeystore, KeyRing, LogSigner, LogVerifier, MemoryReplica};
@@ -220,8 +220,21 @@ fn fixture_payload(
     let memory_id = MemoryId::pack(LOCAL.raw(), 0, 1);
     let scope = RowScope::new(LOCAL, identity.space());
     let sealed = seal_encode_payloads(Some(&keys), scope, memory_id, None, text, vector).unwrap();
-    let source_context = SourceContext::new(Some(SAID_AT), None, None, None, None, Vec::new())
-        .expect("the fixture source context is valid");
+    let source_context = SourceContext::new(
+        SourceContextParts {
+            created_at: Some(source_created_at()),
+            creator: None,
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        text,
+    )
+    .expect("the fixture source context is valid");
     let sealed_source_context =
         seal_encode_source_context(Some(&keys), scope, memory_id, None, Some(&source_context))
             .expect("the fixture source context seals under the space key");
@@ -279,11 +292,11 @@ fn fixture_payload(
 
 const NATIVE_REQUEST: RequestId = RequestId(Uuid::from_bytes([0x82; 16]));
 const MEMORY: MemoryId = MemoryId::pack(LOCAL.raw(), 0, 1);
-const SAID_AT: SourceTime = SourceTime::Instant {
-    nanos: 77,
-    precision: TimePrecision::Nanos,
-    zone: None,
-};
+const SOURCE_TIME: TimePoint = TimePoint::Instant(77);
+
+fn source_created_at() -> CreatedAt {
+    CreatedAt::new(SOURCE_TIME, TimePrecision::Nanos, None).unwrap()
+}
 
 fn cache() -> NonZeroUsize {
     NonZeroUsize::new(1024 * 1024).unwrap()
@@ -608,10 +621,7 @@ fn expected_memory(
     assert_eq!(receipt.namespace(), LOCAL);
     assert_eq!(receipt.request_id(), NATIVE_REQUEST);
     assert_eq!(receipt.request_digest(), &body.request_hash);
-    assert_eq!(
-        receipt.operation_time_unix_nanos(),
-        body.created_at_unix_nanos
-    );
+    assert_eq!(receipt.ingested_at(), body.created_at_unix_nanos);
     assert_eq!(receipt.memory_id(), MEMORY);
     assert_eq!(receipt.lsn(), lsn);
     assert_eq!(snapshot.row.memory_id_bytes, MEMORY.to_be_bytes());
@@ -621,20 +631,17 @@ fn expected_memory(
         snapshot.row.space_id_bytes,
         <[u8; 16]>::from(identity.space())
     );
-    assert_eq!(
-        snapshot.row.created_at_unix_nanos,
-        body.created_at_unix_nanos
-    );
+    assert_eq!(snapshot.row.ingested_at, body.created_at_unix_nanos);
     assert_eq!(
         snapshot.row.sealed_source_context(),
         body.sealed_source_context.as_slice()
     );
     let source = snapshot
         .row
-        .open_source_context(Some(&owner.payload_keys()))
+        .open_source_context(Some(&owner.payload_keys()), text)
         .expect("the durable source context opens under the space key")
         .expect("commit preserves the source context");
-    assert_eq!(source.said_at(), Some(&SAID_AT));
+    assert_eq!(source.created_at(), Some(&source_created_at()));
     assert_eq!(snapshot.text, text.as_bytes());
     assert_eq!(&snapshot.vector, vector);
     assert!(!snapshot.frame_files.is_empty());
@@ -876,7 +883,7 @@ fn content_hit_crash_survives_kill_and_reopen() {
     assert_eq!(sibling_receipt.source_lsn(), Lsn(1));
     assert_eq!(receipt.lsn(), Lsn::ZERO);
     assert_eq!(receipt.session_id(), HIT_SESSION);
-    assert_eq!(receipt.operation_time_unix_nanos(), 0);
+    assert_eq!(receipt.ingested_at(), 0);
     assert_eq!(
         receipt.embedding_model_fp(),
         target_before.receipt.embedding_model_fp()

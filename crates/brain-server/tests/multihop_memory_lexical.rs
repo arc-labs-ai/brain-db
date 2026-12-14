@@ -6,8 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use brain_core::nodes::source_context::{SourceContext, SourceIdentity};
-use brain_core::time::{SourceTime, TimePoint, TimePrecision};
+use brain_core::nodes::source_context::SourceIdentity;
+use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+use brain_core::time::{TimePoint, TimePrecision};
 use brain_core::{EntityId, SessionId, SpaceId};
 use brain_crypto::{GenerationBindingId, GenerationKeyReader, KeyRing};
 use brain_index::tantivy_shard::{EncryptedDirectory, LexicalCoverage, LexicalFrontier};
@@ -97,19 +98,29 @@ async fn encode(
     match client
         .call(RequestBody::Encode(EncodeRequest {
             source_context: Some(
-                SourceContext::new(
-                    Some(SourceTime::Instant {
-                        nanos: i128::from(said_at),
-                        precision: TimePrecision::Nanos,
-                        zone: None,
-                    }),
-                    None,
-                    Some(SourceIdentity::new(speaker.into()).unwrap()),
-                    None,
-                    None,
-                    Vec::new(),
+                (&SourceContext::new(
+                    SourceContextParts {
+                        created_at: Some(
+                            CreatedAt::new(
+                                TimePoint::Instant(i128::from(said_at)),
+                                TimePrecision::Nanos,
+                                None,
+                            )
+                            .unwrap(),
+                        ),
+                        creator: Some(SourceIdentity::new(speaker.into()).unwrap()),
+                        submitter: None,
+                        audience: Vec::new(),
+                        source: None,
+                        attachments: Vec::new(),
+                        lang: None,
+                        region: None,
+                        segments: Vec::new(),
+                    },
+                    text,
                 )
-                .unwrap(),
+                .unwrap())
+                    .into(),
             ),
             text: text.into(),
             session_id,
@@ -464,7 +475,7 @@ fn attach_entity(root: &Path, entity: EntityId, ids: &[u128]) {
             row.subject().unwrap(),
             SessionId(row.session_id),
             row.memory_id(),
-            row.created_at_unix_nanos,
+            row.ingested_at,
             ENTITY,
         );
         entity_mention_record(&write, keys.as_ref(), entity, &mention).unwrap();
@@ -518,21 +529,17 @@ fn check_fields(
     assert!(first_score > second_score);
     assert!(second_score > &0.0);
 
-    let record_time = rows[0].created_at_unix_nanos;
+    let record_time = rows[0].ingested_at;
     let source = rows[0]
-        .open_source_context(Some(generation.keys.as_ref()))
+        .open_source_context(Some(generation.keys.as_ref()), ADJACENT)
         .unwrap()
         .expect("dated memory source");
-    let said_at = *source.said_at().unwrap();
+    let created_at = source.created_at().unwrap();
     assert_eq!(
-        said_at,
-        SourceTime::Instant {
-            nanos: 100,
-            precision: TimePrecision::Nanos,
-            zone: None,
-        }
+        created_at,
+        &CreatedAt::new(TimePoint::Instant(100), TimePrecision::Nanos, None).unwrap()
     );
-    let TimePoint::Instant(nanos) = said_at.point() else {
+    let TimePoint::Instant(nanos) = created_at.value() else {
         panic!("source time must be an instant");
     };
     let source_time = u64::try_from(nanos).unwrap();
@@ -568,8 +575,25 @@ async fn assert_committed_id_collision_refused(
     target: u128,
 ) {
     let row = generation.rows(&[target]).remove(0);
-    let source_context = row
-        .open_source_context(Some(generation.keys.as_ref()))
+    let source_context = generation
+        .records
+        .try_read(generation.identity)
+        .unwrap()
+        .with_scoped_snapshot(
+            |err| panic!("read lexical fixture source: {err}"),
+            |txn, scope| {
+                let text =
+                    brain_metadata::TextReader::open(txn, Some(generation.keys.as_ref()), scope)
+                        .unwrap()
+                        .get_string_of_row(&row)
+                        .unwrap()
+                        .unwrap();
+                Ok::<_, ()>(
+                    row.open_source_context(Some(generation.keys.as_ref()), &text)
+                        .unwrap(),
+                )
+            },
+        )
         .unwrap();
     let store = Arc::new(TxnStore::new());
     let authority = TxnAuthority::new(
@@ -597,7 +621,7 @@ async fn assert_committed_id_collision_refused(
                 fingerprint: row.embedding_model_fp,
                 request_id: [4; 16],
                 request_hash: [5; 32],
-                created_at_unix_nanos: row.created_at_unix_nanos,
+                created_at_unix_nanos: row.ingested_at,
                 space_id: generation.address.space(),
                 subject: row.subject().map(|subject| {
                     brain_metadata::tables::memory::MemorySubject::new(subject).unwrap()

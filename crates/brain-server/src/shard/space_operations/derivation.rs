@@ -586,14 +586,9 @@ impl SpaceOperations {
                     inputs.push(SpaceDerivationInput::stale(memory));
                     continue;
                 };
-                let secret = read
-                    .keys()
-                    .payload_key(row.subject())
+                let (text, source, _) = records
+                    .memory_source_from(txn, memory, &row, read.keys())
                     .map_err(port_unavailable)?;
-                let text = TextReader::open(txn, Some(secret.as_ref()), scope)
-                    .and_then(|reader| reader.get_string_of_row(&row))
-                    .map_err(port_unavailable)?
-                    .unwrap_or_default();
                 let generation = match sets
                     .read(txn, memory, row.subject(), &text)
                     .map_err(port_unavailable)?
@@ -603,9 +598,6 @@ impl SpaceOperations {
                 }
                 .map_err(port_unavailable)?;
                 let key = DerivationKey::new(memory, generation).map_err(port_unavailable)?;
-                let source = row
-                    .open_source_context(Some(read.keys()))
-                    .map_err(port_unavailable)?;
                 let attempt = DerivationAttemptContext::new(
                     key,
                     row.encoded_at_lsn,
@@ -620,7 +612,6 @@ impl SpaceOperations {
                     row.session(),
                     row.kind().unwrap_or(MemoryKind::Episodic),
                     row.subject(),
-                    row.created_at_unix_nanos,
                 ));
             }
             Ok(inputs)
@@ -991,7 +982,12 @@ impl DerivationBatch {
                                         .map_err(unavailable)
                                 })?;
                             let input = AdmissionInput::new(
-                                identity, namespace, attempt, &text, findings, composed,
+                                identity,
+                                brain_metadata::RowScope::new(namespace, identity.space()),
+                                attempt,
+                                &text,
+                                findings,
+                                composed,
                             )
                             .map_err(|error| invalid_field("assertions", &error))?;
                             let prepared = records

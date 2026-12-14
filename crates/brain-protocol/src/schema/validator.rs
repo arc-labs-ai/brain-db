@@ -9,13 +9,15 @@
 
 use std::collections::{HashMap, HashSet};
 
+use brain_core::nodes::StructuralSlot;
 use brain_core::{validate_namespace_name, NAMESPACE_NAME_MAX_LEN};
 
 use crate::schema::ast::{
-    AttrType, AttributeDecl, CardinalityAst, DetectionLabelGroup, EntityTypeDef, ExtractorDef,
-    ExtractorField, ExtractorKindAst, ExtractorTarget, FactTypeAst, KindDef, LabelGroupKind,
-    LiteralValue, ObjectTypeDecl, PredicateDef, PredicateRelationDef, RelationTypeDef,
-    RoleMultiplicity, RoleValueShape, Schema, SchemaItem, StatementKindAst, SubjectTypeDecl,
+    structural_slot_name, AttrType, AttributeDecl, CardinalityAst, DetectionLabelGroup,
+    EntityTypeDef, ExtractorDef, ExtractorField, ExtractorKindAst, ExtractorTarget, FactTypeAst,
+    KindDef, LabelGroupKind, LiteralValue, ObjectTypeDecl, PredicateDef, PredicateRelationDef,
+    RelationTypeDef, RoleMultiplicity, RoleValueShape, Schema, SchemaItem, StatementKindAst,
+    SubjectTypeDecl,
 };
 
 // ---------------------------------------------------------------------------
@@ -907,6 +909,7 @@ enum RoleShape<'a> {
 enum ShapeAtom<'a> {
     Entity(&'a str),
     Scalar(&'a AttrType),
+    Quantity,
     AnyEntity,
     AnyObject,
     Memory,
@@ -926,6 +929,7 @@ impl<'a> RoleShape<'a> {
             .chain(members.iter().map(|shape| match shape {
                 RoleValueShape::Entity(name) => ShapeAtom::Entity(name),
                 RoleValueShape::Scalar(attr) => ShapeAtom::Scalar(attr),
+                RoleValueShape::Quantity => ShapeAtom::Quantity,
                 RoleValueShape::Union(_) => ShapeAtom::NestedUnion,
             }))
     }
@@ -1022,9 +1026,9 @@ fn check_roles(
         return;
     }
     let roles = effective_roles(predicate);
-    let mut role_names = HashSet::new();
-    for role in &roles {
-        if !valid_identifier(role.name) || !role_names.insert(role.name) {
+    let mut role_names = HashMap::new();
+    for (index, role) in roles.iter().enumerate() {
+        if !valid_identifier(role.name) || role_names.insert(role.name, index).is_some() {
             role_issue(
                 predicate,
                 "roles",
@@ -1036,6 +1040,7 @@ fn check_roles(
             check_role_shape(predicate, role.name, shape, namespace, names, errors);
         }
     }
+    check_structural_bindings(predicate, &role_names, errors);
 
     let Some((from, to)) = projection_indices(predicate, &roles) else {
         role_issue(
@@ -1079,6 +1084,121 @@ fn check_roles(
     check_inverse(predicate, &roles, (from, to), namespace, names, errors);
 }
 
+fn check_structural_bindings(
+    predicate: &PredicateDef,
+    role_indices: &HashMap<&str, usize>,
+    errors: &mut ValidationErrors,
+) {
+    let mut single_slots = [false; StructuralSlot::Quantity as usize + 1];
+    let mut quantity_targets = Vec::new();
+    for (index, role) in predicate.roles.iter().enumerate() {
+        let name = &role.name;
+        if let Some(slot) = role.slot {
+            let slot_name = structural_slot_name(slot);
+            let detail = if slot == StructuralSlot::About {
+                Some("is reserved for unstructured assertions")
+            } else if !RoleShape::Explicit(&role.shape)
+                .atoms()
+                .all(|atom| slot_accepts_shape(slot, atom))
+            {
+                Some("does not accept every declared value kind")
+            } else {
+                None
+            };
+            if let Some(detail) = detail {
+                role_issue(
+                    predicate,
+                    "roles",
+                    &format!("name {name:?} slot {slot_name:?} {detail}"),
+                    errors,
+                );
+            }
+            if slot.is_single() && std::mem::replace(&mut single_slots[slot as usize], true) {
+                role_issue(
+                    predicate,
+                    "roles",
+                    &format!("name {name:?} slot {slot_name:?} permits at most one role"),
+                    errors,
+                );
+            }
+        }
+        let Some(target) = role.quantity_of.as_deref() else {
+            continue;
+        };
+        if role.slot != Some(StructuralSlot::Quantity) {
+            role_issue(
+                predicate,
+                "roles",
+                &format!("name {name:?} of {target:?} requires slot quantity"),
+                errors,
+            );
+        } else if let Some(&target_index) = role_indices.get(target) {
+            if quantity_targets.is_empty() {
+                quantity_targets.resize(predicate.roles.len(), None);
+            }
+            quantity_targets[index] = Some(target_index);
+        } else {
+            issue(
+                errors,
+                ValidationErrorCode::UnknownSchemaReference,
+                format!(
+                    "predicate {:?}: roles name {name:?} of {target:?} must reference a declared role",
+                    predicate.name
+                ),
+            );
+        }
+    }
+    check_quantity_cycles(predicate, &quantity_targets, errors);
+}
+
+fn slot_accepts_shape(slot: StructuralSlot, atom: ShapeAtom<'_>) -> bool {
+    use StructuralSlot::*;
+
+    match slot {
+        Subject | Recipient | Participant | Location => {
+            matches!(atom, ShapeAtom::Entity(_) | ShapeAtom::Scalar(_))
+        }
+        Object | Origin | Destination | Qualifiers => {
+            matches!(
+                atom,
+                ShapeAtom::Entity(_) | ShapeAtom::Scalar(_) | ShapeAtom::Quantity
+            )
+        }
+        Content | Reason | Manner | Condition => matches!(atom, ShapeAtom::Scalar(_)),
+        Quantity => matches!(atom, ShapeAtom::Quantity),
+        About | Time => false,
+    }
+}
+
+fn check_quantity_cycles(
+    predicate: &PredicateDef,
+    targets: &[Option<usize>],
+    errors: &mut ValidationErrors,
+) {
+    let mut visited = vec![None; targets.len()];
+    for start in 0..targets.len() {
+        let mut current = start;
+        while let Some(target) = targets[current] {
+            if visited[current].is_some() {
+                break;
+            }
+            visited[current] = Some(start);
+            if visited[target] == Some(start) {
+                let name = &predicate.roles[current].name;
+                let target = &predicate.roles[target].name;
+                role_issue(
+                    predicate,
+                    "roles",
+                    &format!("name {name:?} of {target:?} forms a cyclic quantity binding"),
+                    errors,
+                );
+                break;
+            }
+            current = target;
+        }
+    }
+}
+
 fn check_role_shape(
     predicate: &PredicateDef,
     role: &str,
@@ -1118,16 +1238,14 @@ fn check_role_shape(
                         .all(|value| valid_identifier(value) && seen.insert(value))
             }
             ShapeAtom::Scalar(AttrType::Ref { .. }) | ShapeAtom::NestedUnion => false,
-            ShapeAtom::Scalar(_) => true,
-            _ => unreachable!("explicit roles only have entity or scalar atoms"),
+            ShapeAtom::Scalar(_) | ShapeAtom::Quantity => true,
+            _ => unreachable!("explicit roles only have entity, scalar or quantity atoms"),
         };
         if !valid || !members.insert(shape_key(atom, namespace, names)) {
             role_issue(
                 predicate,
                 "roles",
-                &format!(
-                    "name {role:?} must contain distinct scalar or entity shapes in a flat union"
-                ),
+                &format!("name {role:?} must contain distinct shapes in a flat union"),
                 errors,
             );
         }

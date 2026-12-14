@@ -113,8 +113,28 @@ fn field_span(lines: &[&str], start: usize, end: usize, detail: &str) -> Option<
     };
     if let Some((field, entry, duplicate_detail)) = entry {
         let name = first_quoted(entry)?;
-        let position =
-            |occurrence| declaration_field_span(lines, start, end, field, Some((name, occurrence)));
+        let clause = if field == "roles" {
+            let rest = entry.strip_prefix('"')?.get(name.len() + 1..)?;
+            match rest.split_whitespace().next() {
+                Some(clause @ ("slot" | "of")) => Some(clause),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let position = |occurrence| {
+            declaration_field_span(
+                lines,
+                start,
+                end,
+                field,
+                Some(FieldEntry {
+                    name,
+                    occurrence,
+                    clause,
+                }),
+            )
+        };
         if entry.ends_with(duplicate_detail) {
             return position(2).or_else(|| position(1));
         }
@@ -178,12 +198,18 @@ fn field_span(lines: &[&str], start: usize, end: usize, detail: &str) -> Option<
     None
 }
 
+struct FieldEntry<'a> {
+    name: &'a str,
+    occurrence: usize,
+    clause: Option<&'a str>,
+}
+
 fn declaration_field_span(
     lines: &[&str],
     start: usize,
     end: usize,
     field: &str,
-    entry: Option<(&str, usize)>,
+    entry: Option<FieldEntry<'_>>,
 ) -> Option<SourceSpan> {
     let in_string = Cell::new(false);
     let mut tokens =
@@ -203,7 +229,12 @@ fn declaration_field_span(
     if tokens.next()?.2 != ":" {
         return None;
     }
-    let Some((name, mut occurrence)) = entry else {
+    let Some(FieldEntry {
+        name,
+        mut occurrence,
+        clause,
+    }) = entry
+    else {
         return token_span_from(lines, line, offset, field);
     };
     if tokens.next()?.2 != "[" {
@@ -211,19 +242,32 @@ fn declaration_field_span(
     }
 
     let mut depth = 1;
+    let mut in_type_reference = false;
     let mut entry_start = true;
-    for (line, offset, token) in tokens {
+    let mut matched = false;
+    while let Some((line, offset, token)) = tokens.next() {
         if entry_start && token == name {
             occurrence -= 1;
             if occurrence == 0 {
-                return token_span_from(lines, line, offset, name);
+                if clause.is_none() {
+                    return token_span_from(lines, line, offset, name);
+                }
+                matched = true;
             }
+        } else if matched && depth == 1 && !in_type_reference && clause == Some(token) {
+            let (line, offset, value) = tokens.next()?;
+            return token_span_from(lines, line, offset, value);
         }
         entry_start = depth == 1 && token == ",";
+        if entry_start && matched {
+            break;
+        }
         match token {
             "[" => depth += 1,
             "]" if depth == 1 => break,
             "]" => depth -= 1,
+            "<" => in_type_reference = true,
+            ">" => in_type_reference = false,
             _ => {}
         }
     }

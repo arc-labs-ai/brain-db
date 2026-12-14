@@ -270,7 +270,7 @@ pub enum ActiveSchemaError {
 
 #[derive(Debug)]
 pub struct SystemSchemaBaseline {
-    document: Schema,
+    extraction: Schema,
     effective: Arc<EffectiveSchema>,
 }
 
@@ -280,20 +280,26 @@ impl SystemSchemaBaseline {
             return Err(ActiveSchemaError::BaselineNamespace);
         }
         let source_bytes = limits.check_documents(&[schema])?;
-        let mut document = validate_system_schema(schema)
+        let mut extraction = validate_system_schema(schema)
             .map_err(|errors| validation_error(schema, errors))?
             .into_schema();
-        document.source = None;
-        let names = DeclarationNames::new(&document);
-        let declarations = qualify_declarations(&document, &names)?;
+        extraction.source = None;
+        extraction.items.retain(|item| {
+            matches!(
+                item,
+                SchemaItem::DetectionLabelGroup(_) | SchemaItem::Extractor(_)
+            )
+        });
+        let names = DeclarationNames::new(&extraction);
+        let declarations = qualify_declarations(&extraction, &names)?;
         let effective = Arc::new(EffectiveSchema::new(declarations, source_bytes, limits)?);
         Ok(Self {
-            document,
+            extraction,
             effective,
         })
     }
 
-    /// The initial effective schema contains exactly the checked embedded declarations.
+    /// The initial extraction vocabulary contains the default detector hints.
     pub fn initial(
         self: &Arc<Self>,
         identity: SpaceIdentity,
@@ -501,13 +507,14 @@ fn compose_effective(
 ) -> Result<Arc<EffectiveSchema>, ActiveSchemaError> {
     let mut source_bytes = 0;
     if let Some(overlay) = overlay {
-        source_bytes = limits.check_documents(&[&baseline.document, overlay])?;
-        check_reserved_names(&baseline.document, overlay)?;
+        source_bytes = limits.check_documents(&[overlay])?;
         if !overlay.items.is_empty() {
-            let validated = validate_composed(overlay, &baseline.document)
+            let defaults = defaults_for_overlay(&baseline.extraction, overlay);
+            let source_bytes = limits.check_documents(&[&defaults, overlay])?;
+            let validated = validate_composed(overlay, &defaults)
                 .map_err(|errors| validation_error(overlay, errors))?;
-            let system = DeclarationNames::new(&baseline.document);
-            let mut items = baseline.effective.declarations.to_vec();
+            let system = DeclarationNames::new(&defaults);
+            let mut items = qualify_declarations(&defaults, &system)?;
             items.extend(qualify_declarations(validated.as_schema(), &system)?);
             return Ok(Arc::new(EffectiveSchema::new(items, source_bytes, limits)?));
         }
@@ -521,24 +528,29 @@ fn compose_effective(
     Ok(Arc::clone(&baseline.effective))
 }
 
-fn check_reserved_names(system: &Schema, overlay: &Schema) -> Result<(), ActiveSchemaError> {
-    let reserved: BTreeSet<_> = system.items.iter().map(declaration_key).collect();
-    let errors: Vec<_> = overlay
-        .items
-        .iter()
-        .map(declaration_key)
-        .filter(|key| reserved.contains(key))
-        .map(|(kind, name)| ValidationError {
-            code: ValidationErrorCode::SchemaNameConflict,
-            message: format!("{kind} {name:?}: name is reserved by the system schema"),
-            source_span: None,
-        })
-        .collect();
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(validation_error(overlay, errors))
+fn defaults_for_overlay(extraction: &Schema, overlay: &Schema) -> Schema {
+    let mut groups = BTreeSet::new();
+    let mut labels = BTreeSet::new();
+    for item in &overlay.items {
+        if let SchemaItem::DetectionLabelGroup(group) = item {
+            groups.insert(group.name.as_str());
+            labels.extend(group.labels.iter().map(|label| label.key.as_str()));
+        }
     }
+    let mut defaults = extraction.clone();
+    defaults.items.retain_mut(|item| {
+        let SchemaItem::DetectionLabelGroup(group) = item else {
+            return true;
+        };
+        if groups.contains(group.name.as_str()) {
+            return false;
+        }
+        group
+            .labels
+            .retain(|label| !labels.contains(label.key.as_str()));
+        !group.labels.is_empty()
+    });
+    defaults
 }
 
 fn declaration_key(item: &SchemaItem) -> (&'static str, &str) {
@@ -616,6 +628,7 @@ impl VisibleDeclarations<'_> {
         match shape {
             RoleValueShape::Entity(target) => self.qualify("entity_type", target),
             RoleValueShape::Scalar(attr) => self.attr_type(attr),
+            RoleValueShape::Quantity => Ok(()),
             RoleValueShape::Union(arms) => arms.iter_mut().try_for_each(|arm| self.role(arm)),
         }
     }

@@ -28,18 +28,25 @@
 //! traversal leave properties sealed.
 
 use crate::space_stats::GraphRowTable;
+use brain_core::nodes::assertion_derivation::{AssertionId, DerivationGeneration, DerivationKey};
+use brain_core::nodes::relation::{
+    GenericRelation, GenericRelationLabel, GenericRelationSlot, RelationQualification,
+};
+use brain_core::nodes::{Modality, Polarity, Recurrence};
 use brain_core::{canonical_pair, Relation};
 use brain_core::{
     Cardinality, EdgeKindRef, EntityId, EntityTypeId, MemoryId, NodeRef, RelationId, RelationTypeId,
 };
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, TableDefinition, TableError, WriteTransaction};
 
 use crate::entity::ops::EntityOpError;
 use crate::relation::types::RelationTypeOpError;
 use crate::tables::edge::{
     self, derived_by, origin, EdgeData, EdgeKeyError, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
+use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
 use crate::tables::entity_mention::{MentionKeyError, SubjectDataKeys};
+use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::relation::{
     metadata_from_relation, relation_from_metadata, relation_with_properties, RelationAttribution,
     RelationMetadata, RelationPropertyError, RELATIONS_BY_SESSION_TABLE,
@@ -150,6 +157,281 @@ pub struct RelationListFilter {
 }
 
 pub const DEFAULT_LIST_LIMIT: usize = 1_000;
+
+type Id = [u8; 16];
+type ScopeKey = (u32, Id);
+type OriginKey = (Id, u64, u32);
+type EdgeKey = (ScopeKey, OriginKey, u32);
+type EndpointKey = (ScopeKey, Id, bool, OriginKey, u32);
+type EdgeValue<'a> = (Id, Id, u8, (u8, u8, u8), (&'a str, &'a str, &'a str));
+
+const GENERIC_RELATIONS: TableDefinition<EdgeKey, EdgeValue<'_>> =
+    TableDefinition::new("generic_relations");
+const GENERIC_RELATIONS_BY_ENDPOINT: TableDefinition<EndpointKey, ()> =
+    TableDefinition::new("generic_relations_by_endpoint");
+const FIRST_ORIGIN: OriginKey = ([0; 16], 0, 0);
+const LAST_ORIGIN: OriginKey = ([255; 16], u64::MAX, u32::MAX);
+
+/// Graph reads retain qualifiers. Traversal follows the default qualification rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenericGraphRead {
+    Graph,
+    Traversal,
+}
+
+/// Assertion edges are published and withdrawn in their exact-space owner transaction.
+pub struct SpaceRelation {
+    scope: RowScope,
+}
+
+impl SpaceRelation {
+    pub const fn new(scope: RowScope) -> Self {
+        Self { scope }
+    }
+
+    pub fn publish_generic(
+        &self,
+        txn: &WriteTransaction,
+        row: &GenericRelation,
+    ) -> Result<(), RelationOpError> {
+        let memories = txn.open_table(MEMORIES_TABLE)?;
+        if !assertion_source_is_live(&memories, self.scope, row.origin.memory_id())? {
+            return Err(RelationOpError::InvalidArgument(
+                "generic relation source is not live in this space",
+            ));
+        }
+        let entities = txn.open_table(ENTITIES_TABLE)?;
+        for id in [row.from, row.to] {
+            if !relation_endpoint_is_live(&entities, self.scope, id)? {
+                return Err(RelationOpError::UnknownEntity(id));
+            }
+        }
+
+        let (from, to) = (row.from.to_bytes(), row.to.to_bytes());
+        let scope = self.scope_key();
+        let origin = origin_key(row.origin);
+        let key = (scope, origin, row.ordinal);
+        let qualification = row.qualification;
+        let value = (
+            from,
+            to,
+            row.label.slot() as u8,
+            (
+                qualification.polarity as u8,
+                qualification.modality as u8,
+                qualification.recurrence as u8,
+            ),
+            (
+                row.label.base_form(),
+                row.label.definition(),
+                row.label.lang(),
+            ),
+        );
+        let mut relations = txn.open_table(GENERIC_RELATIONS)?;
+        if let Some(existing) = relations.get(key)? {
+            return if existing.value() == value {
+                Ok(())
+            } else {
+                Err(RelationOpError::InvalidArgument(
+                    "generic relation origin already has a different edge at this ordinal",
+                ))
+            };
+        }
+        relations.insert(key, value)?;
+        let mut endpoints = txn.open_table(GENERIC_RELATIONS_BY_ENDPOINT)?;
+        endpoints.insert((scope, from, true, origin, row.ordinal), ())?;
+        endpoints.insert((scope, to, false, origin, row.ordinal), ())?;
+        Ok(())
+    }
+
+    /// Withdraw all generic projections of one assertion.
+    pub fn withdraw_generic(
+        &self,
+        txn: &WriteTransaction,
+        origin: AssertionId,
+    ) -> Result<(), RelationOpError> {
+        let origin = origin_key(origin);
+        self.withdraw_generic_range(txn, origin, origin)
+    }
+
+    /// Withdraw every generation of generic projections owned by one memory.
+    pub fn withdraw_generic_source(
+        &self,
+        txn: &WriteTransaction,
+        memory: MemoryId,
+    ) -> Result<(), RelationOpError> {
+        let memory = memory.to_be_bytes();
+        self.withdraw_generic_range(txn, (memory, 0, 0), (memory, u64::MAX, u32::MAX))
+    }
+
+    fn withdraw_generic_range(
+        &self,
+        txn: &WriteTransaction,
+        first: OriginKey,
+        last: OriginKey,
+    ) -> Result<(), RelationOpError> {
+        let scope = self.scope_key();
+        let mut relations = txn.open_table(GENERIC_RELATIONS)?;
+        let mut endpoints = txn.open_table(GENERIC_RELATIONS_BY_ENDPOINT)?;
+        for entry in
+            relations.extract_if((scope, first, 0)..=(scope, last, u32::MAX), |_, _| true)?
+        {
+            let (key, value) = entry?;
+            let (_, origin, ordinal) = key.value();
+            let (from, to, ..) = value.value();
+            endpoints.remove((scope, from, true, origin, ordinal))?;
+            endpoints.remove((scope, to, false, origin, ordinal))?;
+        }
+        Ok(())
+    }
+
+    /// Visit live generic edges in stored direction, regardless of qualification.
+    pub fn visit_generic(
+        &self,
+        txn: &ReadTransaction,
+        entity: EntityId,
+        outgoing: bool,
+        mut include: impl FnMut(GenericRelation) -> bool,
+    ) -> Result<(), RelationOpError> {
+        let endpoints = match txn.open_table(GENERIC_RELATIONS_BY_ENDPOINT) {
+            Ok(table) => table,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let relations = txn.open_table(GENERIC_RELATIONS)?;
+        let memories = txn.open_table(MEMORIES_TABLE)?;
+        let entities = txn.open_table(ENTITIES_TABLE)?;
+        if !relation_endpoint_is_live(&entities, self.scope, entity)? {
+            return Ok(());
+        }
+        let scope = self.scope_key();
+        let endpoint = entity.to_bytes();
+        let first = (scope, endpoint, outgoing, FIRST_ORIGIN, 0);
+        let last = (scope, endpoint, outgoing, LAST_ORIGIN, u32::MAX);
+        for entry in endpoints.range(first..=last)? {
+            let (key, _) = entry?;
+            let (_, _, _, origin, ordinal) = key.value();
+            let value = relations
+                .get((scope, origin, ordinal))?
+                .ok_or_else(generic_corruption)?;
+            let (from, to, ..) = value.value();
+            let (anchor, other) = if outgoing { (from, to) } else { (to, from) };
+            if anchor != endpoint {
+                return Err(generic_corruption());
+            }
+            if !assertion_source_is_live(&memories, self.scope, MemoryId::from_be_bytes(origin.0))?
+                || !relation_endpoint_is_live(&entities, self.scope, EntityId::from(other))?
+            {
+                continue;
+            }
+            if !include(decode_generic_relation(origin, ordinal, value.value())?) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    const fn scope_key(&self) -> ScopeKey {
+        (self.scope.namespace_id, self.scope.space_id_bytes)
+    }
+}
+
+fn generic_corruption() -> RelationOpError {
+    redb::StorageError::Corrupted("invalid generic relation row".into()).into()
+}
+
+fn origin_key(id: AssertionId) -> OriginKey {
+    (
+        id.memory_id().to_be_bytes(),
+        id.generation().get(),
+        id.ordinal(),
+    )
+}
+
+fn decode_generic_relation(
+    (memory, generation, assertion): OriginKey,
+    ordinal: u32,
+    (from, to, slot, (polarity, modality, recurrence), (base_form, definition, lang)): EdgeValue<
+        '_,
+    >,
+) -> Result<GenericRelation, RelationOpError> {
+    use GenericRelationSlot::{Destination, Location, Object, Participant, Recipient};
+
+    let origin = DerivationGeneration::new(generation)
+        .and_then(|generation| DerivationKey::new(MemoryId::from_be_bytes(memory), generation))
+        .map_err(|_| generic_corruption())?
+        .assertion_id(assertion);
+    let slot = decode_generic_tag(
+        [Object, Recipient, Participant, Destination, Location],
+        slot,
+    )?;
+    let polarity = decode_generic_tag([Polarity::Positive, Polarity::Negative], polarity)?;
+    let modality = decode_generic_tag(
+        [
+            Modality::Actual,
+            Modality::Possible,
+            Modality::Expected,
+            Modality::Intended,
+            Modality::Scheduled,
+            Modality::Desired,
+            Modality::Required,
+            Modality::Permitted,
+            Modality::Counterfactual,
+        ],
+        modality,
+    )?;
+    let recurrence = decode_generic_tag([Recurrence::Single, Recurrence::Recurring], recurrence)?;
+    let label = GenericRelationLabel::new(slot, base_form.into(), definition.into(), lang.into())
+        .map_err(|_| generic_corruption())?;
+    Ok(GenericRelation {
+        origin,
+        ordinal,
+        from: EntityId::from(from),
+        to: EntityId::from(to),
+        label,
+        qualification: RelationQualification {
+            polarity,
+            modality,
+            recurrence,
+        },
+    })
+}
+
+fn decode_generic_tag<T: Copy, const N: usize>(
+    tags: [T; N],
+    tag: u8,
+) -> Result<T, RelationOpError> {
+    tags.get(usize::from(tag))
+        .copied()
+        .ok_or_else(generic_corruption)
+}
+
+pub fn assertion_source_is_live(
+    memories: &impl ReadableTable<Id, MemoryMetadata>,
+    scope: RowScope,
+    memory: MemoryId,
+) -> Result<bool, redb::StorageError> {
+    Ok(memories.get(memory.to_be_bytes())?.is_some_and(|row| {
+        let row = row.value();
+        row.namespace_id == scope.namespace_id
+            && row.space_id_bytes == scope.space_id_bytes
+            && row.is_active()
+    }))
+}
+
+pub fn relation_endpoint_is_live(
+    entities: &impl ReadableTable<Id, EntityMetadata>,
+    scope: RowScope,
+    entity: EntityId,
+) -> Result<bool, redb::StorageError> {
+    Ok(entities.get(entity.to_bytes())?.is_some_and(|row| {
+        let row = row.value();
+        row.scope() == scope
+            && !row.is_tombstoned()
+            && !row.is_orphaned()
+            && row.merged_into().is_none()
+    }))
+}
 
 // ---------------------------------------------------------------------------
 // Read paths.

@@ -323,7 +323,7 @@ impl StatsImage {
             Entries::three([
                 StatsDimension::Kind(row.kind),
                 StatsDimension::Session(row.session_id),
-                StatsDimension::day_of(row.created_at_unix_nanos),
+                StatsDimension::day_of(row.ingested_at),
             ])
         } else {
             Entries::one(StatsDimension::Tombstoned)

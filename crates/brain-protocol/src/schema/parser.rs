@@ -7,17 +7,19 @@
 
 use std::collections::HashSet;
 
+use brain_core::nodes::StructuralSlot;
 use pest::iterators::Pair;
 use pest::Parser as _;
 
 use crate::schema::ast::{
-    AttrType, AttributeDecl, CacheConfig, CardinalityAst, ConditionExpr, ConditionOp,
-    ConditionValue, CostExpr, CostUnit, DetectionLabelDef, DetectionLabelGroup, DurationAst,
-    DurationUnit, EntityTypeDef, ExtractorDef, ExtractorField, ExtractorKindAst, ExtractorTarget,
-    FactTypeAst, HierarchyTierAst, KindCardinalityAst, KindDef, LabelGroupKind, LiteralValue,
-    ObjectKindAst, ObjectTypeDecl, PredicateDef, PredicateInverseDef, PredicateRelationDef,
-    PredicateRoleDef, RelationTypeDef, ResolverConfig, RoleMultiplicity, RoleValueShape, Schema,
-    SchemaItem, StatementKindAst, SubjectTypeDecl, TemporalModelAst, TriggerExpr,
+    structural_slot_from_name, AttrType, AttributeDecl, CacheConfig, CardinalityAst, ConditionExpr,
+    ConditionOp, ConditionValue, CostExpr, CostUnit, DetectionLabelDef, DetectionLabelGroup,
+    DurationAst, DurationUnit, EntityTypeDef, ExtractorDef, ExtractorField, ExtractorKindAst,
+    ExtractorTarget, FactTypeAst, HierarchyTierAst, KindCardinalityAst, KindDef, LabelGroupKind,
+    LiteralValue, ObjectKindAst, ObjectTypeDecl, PredicateDef, PredicateInverseDef,
+    PredicateRelationDef, PredicateRoleDef, RelationTypeDef, ResolverConfig, RoleMultiplicity,
+    RoleValueShape, Schema, SchemaItem, StatementKindAst, SubjectTypeDecl, TemporalModelAst,
+    TriggerExpr,
 };
 use crate::schema::parse_error::ParseError;
 
@@ -642,7 +644,10 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
                 retention = Some(parse_duration_literal(d)?);
             }
             Rule::predicate_roles_field => {
-                roles = child.into_inner().map(parse_predicate_role).collect();
+                roles = child
+                    .into_inner()
+                    .map(parse_predicate_role)
+                    .collect::<Result<_, _>>()?;
             }
             Rule::predicate_aliases_field => {
                 aliases = child.into_inner().map(unquote_string).collect();
@@ -695,8 +700,8 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
     })
 }
 
-fn parse_predicate_role(pair: Pair<'_, Rule>) -> PredicateRoleDef {
-    let mut fields = pair.into_inner();
+fn parse_predicate_role(pair: Pair<'_, Rule>) -> Result<PredicateRoleDef, ParseError> {
+    let mut fields = pair.into_inner().peekable();
     let name = fields.next().expect("role name").as_str().to_owned();
     let multiplicity = match fields.next().expect("role multiplicity").as_str() {
         "required" => RoleMultiplicity::Required,
@@ -712,6 +717,7 @@ fn parse_predicate_role(pair: Pair<'_, Rule>) -> PredicateRoleDef {
                 Rule::role_entity_shape => {
                     RoleValueShape::Entity(field_value(atom).as_str().to_owned())
                 }
+                Rule::role_quantity_shape => RoleValueShape::Quantity,
                 Rule::attr_type => RoleValueShape::Scalar(parse_attr_type(atom)),
                 other => unreachable!("role_value_atom produced {other:?}"),
             });
@@ -720,11 +726,42 @@ fn parse_predicate_role(pair: Pair<'_, Rule>) -> PredicateRoleDef {
         Some(second) => RoleValueShape::Union([first, second].into_iter().chain(shapes).collect()),
         None => first,
     };
-    PredicateRoleDef {
+    let slot = fields
+        .next_if(|field| field.as_rule() == Rule::role_slot)
+        .map(|field| {
+            let token = field.into_inner().nth(1).expect("slot name");
+            let name = token.as_str();
+            structural_slot_from_name(name).ok_or_else(|| {
+                let (line, col) = token.line_col();
+                ParseError::Syntax {
+                    line,
+                    col,
+                    message: format!("unknown structural slot {name:?}"),
+                }
+            })
+        })
+        .transpose()?;
+    let quantity_of = if let Some(field) = fields.next() {
+        if slot != Some(StructuralSlot::Quantity) {
+            let (line, col) = field.line_col();
+            return Err(ParseError::Syntax {
+                line,
+                col,
+                message: "`of` requires `slot quantity`".into(),
+            });
+        }
+        let target = field.into_inner().nth(1).expect("quantity role reference");
+        Some(target.as_str().to_owned())
+    } else {
+        None
+    };
+    Ok(PredicateRoleDef {
         name,
         multiplicity,
         shape,
-    }
+        slot,
+        quantity_of,
+    })
 }
 
 fn parse_predicate_inverse(pair: Pair<'_, Rule>) -> PredicateInverseDef {

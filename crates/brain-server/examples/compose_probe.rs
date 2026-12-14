@@ -16,12 +16,16 @@ mod probe {
     use std::time::{Duration, Instant};
 
     use brain_core::nodes::assertion_derivation::{
-        ComposeLimits, ComposeWindowFailure, DerivationAttemptContext, DerivationGeneration,
-        DerivationKey, DetectedMatch, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS,
-        MAX_SLOT_DOWNGRADES,
+        ComposeDisposition, ComposeFailure, ComposeLimits, ComposeReason, ComposeWindowFailure,
+        DerivationAttemptContext, DerivationGeneration, DerivationKey, DetectedMatch,
+        MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
     };
-    use brain_core::nodes::source_context::SourceContext;
-    use brain_core::time::Span;
+    use brain_core::nodes::source_context::SourceIdentity;
+    use brain_core::nodes::{
+        Attachment, AudienceMember, CreatedAt, SegmentSource, Source, SourceContext,
+        SourceContextParts, Zone,
+    };
+    use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision, ZoneOffset};
     use brain_core::{
         MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, SpaceId, SubjectId, TrustTier,
     };
@@ -50,7 +54,8 @@ mod probe {
     use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
     use brain_metadata::{project_derivation_receipt, AdmissionInput, MetadataDb, SpaceDerivation};
     use brain_protocol::ops::assertion_read::{
-        AssertionInspectRow, DerivationReceiptView, DERIVATION_RECEIPT_MAX_ROWS,
+        AssertionInspectRow, ComposeReceiptRowView, DerivationReceiptView,
+        DERIVATION_RECEIPT_MAX_ROWS,
     };
     use brain_protocol::schema::{parse_schema, validator::validate_composed};
     use brain_storage::{wal::Lsn, NamespaceUuid, SpaceIdentity};
@@ -67,10 +72,150 @@ mod probe {
     struct Fixture {
         id: String,
         text: String,
-        source_context: Option<SourceContext>,
+        source_context: Option<FixtureSourceContext>,
         overlay: Option<String>,
         #[serde(default)]
         findings: Vec<Finding>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct FixtureSourceContext {
+        created_at: Option<FixtureCreatedAt>,
+        creator: Option<SourceIdentity>,
+        submitter: Option<SourceIdentity>,
+        #[serde(default)]
+        audience: Vec<FixtureAudienceMember>,
+        source: Option<FixtureSource>,
+        #[serde(default)]
+        attachments: Vec<FixtureAttachment>,
+        lang: Option<Box<str>>,
+        region: Option<Box<str>>,
+        #[serde(default)]
+        segments: Vec<FixtureSegment>,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct FixtureCreatedAt {
+        value: FixtureTimePoint,
+        precision: TimePrecision,
+        zone: Option<FixtureZone>,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    enum FixtureTimePoint {
+        Civil(CivilDateTime),
+        UnixNanos(Box<str>),
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    enum FixtureZone {
+        Iana(Box<str>),
+        OffsetSeconds(ZoneOffset),
+        Floating,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct FixtureAudienceMember {
+        agent: SourceIdentity,
+        primary: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct FixtureSource {
+        id: Option<Box<str>>,
+        title: Option<Box<str>>,
+        part_of: Option<Box<str>>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct FixtureAttachment {
+        text: Box<str>,
+        media_type: Box<str>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct FixtureSegment {
+        span: Span,
+        created_at: Option<FixtureCreatedAt>,
+        creator: Option<SourceIdentity>,
+    }
+
+    impl FixtureCreatedAt {
+        fn checked(&self) -> Result<CreatedAt> {
+            let value = match &self.value {
+                FixtureTimePoint::Civil(value) => TimePoint::Civil(*value),
+                FixtureTimePoint::UnixNanos(value) => TimePoint::Instant(value.parse()?),
+            };
+            let zone = self.zone.as_ref().map(|zone| match zone {
+                FixtureZone::Iana(name) => Zone::Iana(name.clone()),
+                FixtureZone::OffsetSeconds(offset) => Zone::Offset(*offset),
+                FixtureZone::Floating => Zone::Floating,
+            });
+            Ok(CreatedAt::new(value, self.precision, zone)?)
+        }
+    }
+
+    impl FixtureSourceContext {
+        fn into_checked(self, text: &str) -> Result<SourceContext> {
+            let segments = self
+                .segments
+                .into_iter()
+                .map(|segment| {
+                    let created_at = segment.created_at.as_ref().map(FixtureCreatedAt::checked);
+                    Ok(SegmentSource::new(
+                        segment.span,
+                        created_at.transpose()?,
+                        segment.creator,
+                    ))
+                })
+                .collect::<Result<_>>()?;
+            let audience = self
+                .audience
+                .into_iter()
+                .map(|member| AudienceMember {
+                    agent: member.agent,
+                    primary: member.primary,
+                })
+                .collect();
+            let attachments = self
+                .attachments
+                .into_iter()
+                .map(|attachment| Attachment {
+                    text: attachment.text,
+                    media_type: attachment.media_type,
+                })
+                .collect();
+            Ok(SourceContext::new(
+                SourceContextParts {
+                    created_at: self
+                        .created_at
+                        .as_ref()
+                        .map(FixtureCreatedAt::checked)
+                        .transpose()?,
+                    creator: self.creator,
+                    submitter: self.submitter,
+                    audience,
+                    source: self.source.map(|source| Source {
+                        id: source.id,
+                        title: source.title,
+                        part_of: source.part_of,
+                    }),
+                    attachments,
+                    lang: self.lang,
+                    region: self.region,
+                    segments,
+                },
+                text,
+            )?)
+        }
     }
 
     #[derive(Deserialize)]
@@ -91,8 +236,18 @@ mod probe {
     fn record_window_failures(details: &mut Value, failures: &[ComposeWindowFailure]) {
         if !failures.is_empty() {
             details["decode"]["window_failures"] = json!(failures.iter().map(|failure| {
-                json!({"window": failure.window, "span": failure.span, "reason": format!("{:?}", failure.reason)})
+                json!({"window": failure.window, "span": failure.span, "reason": compose_failure_code(failure.reason)})
             }).collect::<Vec<_>>());
+        }
+    }
+
+    fn compose_failure_code(reason: ComposeFailure) -> &'static str {
+        match reason {
+            ComposeFailure::Deferred => "deferred",
+            ComposeFailure::Deadline => "deadline",
+            ComposeFailure::Provider => "provider",
+            ComposeFailure::InvalidOutput => "invalid_output",
+            ComposeFailure::LimitExceeded => "limit_exceeded",
         }
     }
 
@@ -197,7 +352,8 @@ mod probe {
         db: MetadataDb,
         identity: SpaceIdentity,
         memory: MemoryId,
-        namespace: NamespaceId,
+        scope: RowScope,
+        ingested_at: u64,
         keys: InMemoryEntityKeys,
         vocabulary: ActiveVocabulary,
         entity_types: Value,
@@ -206,7 +362,11 @@ mod probe {
     }
 
     impl Store {
-        fn new(scratch: &std::path::Path, fixture: &Fixture) -> Result<Self> {
+        fn new(
+            scratch: &std::path::Path,
+            fixture: &Fixture,
+            source_context: Option<&SourceContext>,
+        ) -> Result<Self> {
             let directory = tempfile::tempdir_in(scratch)?;
             let db = MetadataDb::open(directory.path().join("compose.redb"))?;
             let identity = SpaceIdentity::new(
@@ -296,8 +456,10 @@ mod probe {
                 scope,
                 memory,
                 Some(subject),
-                fixture.source_context.as_ref(),
+                source_context,
             )?;
+            let txn = db.write_txn()?;
+            let ingested_at = brain_ops::clock::now_unix_nanos();
             let row = MemoryMetadata::new_active(
                 memory,
                 namespace,
@@ -310,12 +472,11 @@ mod probe {
                 MemoryKind::Episodic,
                 [0; 16],
                 0.5,
-                0,
-                0,
+                u32::try_from(fixture.text.len())?,
+                ingested_at,
             )
             .with_encoded_at_lsn(SOURCE_REVISION)
             .with_sealed_source_context(sealed);
-            let txn = db.write_txn()?;
             txn.open_table(MEMORIES_TABLE)?
                 .insert(memory.to_be_bytes(), row)?;
             put_text(&txn, Some(&keys), scope, memory, fixture.text.as_bytes())?;
@@ -326,7 +487,8 @@ mod probe {
                 db,
                 identity,
                 memory,
-                namespace,
+                scope,
+                ingested_at,
                 keys,
                 vocabulary,
                 entity_types: Value::Object(entity_types),
@@ -365,8 +527,19 @@ mod probe {
     pub fn run() -> Result<()> {
         let args = args()?;
         let model = args.model.unwrap_or_else(default_model);
-        let fixture: Fixture = serde_json::from_slice(&fs::read(&args.fixture)?)?;
-        let store = Store::new(&args.scratch, &fixture)?;
+        let mut fixture: Fixture = serde_json::from_slice(&fs::read(&args.fixture)?)?;
+        let created_at = serde_json::to_value(
+            fixture
+                .source_context
+                .as_ref()
+                .and_then(|source| source.created_at.as_ref()),
+        )?;
+        let source_context = fixture
+            .source_context
+            .take()
+            .map(|source| source.into_checked(&fixture.text))
+            .transpose()?;
+        let store = Store::new(&args.scratch, &fixture, source_context.as_ref())?;
         let schema = store.vocabulary.schema();
         let input = DetectInput {
             memory_id: store.memory,
@@ -450,7 +623,7 @@ mod probe {
         let attempt = DerivationAttemptContext::new(
             DerivationKey::new(store.memory, DerivationGeneration::new(1)?)?,
             SOURCE_REVISION,
-            fixture.source_context.clone(),
+            source_context,
             Arc::clone(schema),
         )?;
         let mut out = io::stdout().lock();
@@ -460,7 +633,7 @@ mod probe {
         for sample in 1..=args.samples {
             let input = ComposeInput::new(
                 &fixture.text,
-                fixture.source_context.as_ref(),
+                attempt.source_context(),
                 &findings,
                 schema,
                 Instant::now() + Duration::from_secs(30),
@@ -484,6 +657,7 @@ mod probe {
             let responses = std::mem::take(&mut *capture.responses.lock().unwrap());
             let mut details = json!({
                 "fixture": fixture.id, "sample": sample, "model": model,
+                "created_at": created_at, "ingested_at": store.ingested_at,
                 "detect": detect, "detect_fallback": detect_fallback,
                 "entity_types": store.entity_types, "relation_types": store.relation_types,
                 "schema_namespace": store.schema_namespace,
@@ -501,7 +675,7 @@ mod probe {
                     let composed = decoded.value();
                     let input = AdmissionInput::new(
                         store.identity,
-                        store.namespace,
+                        store.scope,
                         &attempt,
                         &fixture.text,
                         findings.value(),
@@ -513,7 +687,14 @@ mod probe {
                         "used": receipt.used().iter().map(|id| id.0).collect::<Vec<_>>(),
                         "unused": receipt.unused().iter().map(|id| id.0).collect::<Vec<_>>(),
                         "outcomes": receipt.outcomes().iter().map(|entry| {
-                            json!({"ordinal": entry.ordinal, "outcome": format!("{:?}", entry.outcome)})
+                            let (outcome, time_path) = match entry.outcome {
+                                ComposeDisposition::Rejected(ComposeReason::MalformedTimeAt(path)) => (
+                                    ComposeDisposition::Rejected(ComposeReason::MalformedTime),
+                                    Some(path),
+                                ),
+                                outcome => (outcome, None),
+                            };
+                            ComposeReceiptRowView { ordinal: entry.ordinal, outcome, time_path }
                         }).collect::<Vec<_>>(),
                     });
                     record_window_failures(&mut details, receipt.window_failures());
@@ -523,7 +704,7 @@ mod probe {
                         &store.keys,
                         &store.vocabulary,
                         input,
-                        &|role| store.vocabulary.source_type(role),
+                        &|_| None,
                     ) {
                         Ok(prepared) => {
                             let rows = prepared.rows();
@@ -539,7 +720,7 @@ mod probe {
                 Err(error) => {
                     let (reason, windows) = error.into_parts();
                     details["decode"] =
-                        json!({"status": "failed", "reason": format!("{reason:?}")});
+                        json!({"status": "failed", "reason": compose_failure_code(reason)});
                     record_window_failures(&mut details, &windows);
                 }
             }

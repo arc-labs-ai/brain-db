@@ -37,7 +37,6 @@ fn a_missing_contributor_refuses_the_typed_derivation_member() {
         SessionId(0),
         MemoryKind::Episodic,
         None,
-        0,
     );
     let attempt = input.attempt().unwrap();
     let deadline = Instant::now();

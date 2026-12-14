@@ -471,14 +471,16 @@ fn restored_document(
     let Some((row, Some(text), _)) = content else {
         return Ok(None);
     };
-    let speaker = row.open_speaker(Some(ctx.keys())).map_err(unavailable)?;
+    let speaker = row
+        .open_creator(Some(ctx.keys()), &text)
+        .map_err(unavailable)?;
     Ok(Some(LexicalChange::memory_written(
         memory_id,
         ctx.identity().space(),
         text,
         speaker,
         row.kind().unwrap_or(MemoryKind::Episodic),
-        row.created_at_unix_nanos,
+        row.ingested_at,
         row.session(),
     )))
 }

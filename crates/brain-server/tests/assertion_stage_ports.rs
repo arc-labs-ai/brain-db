@@ -4,24 +4,25 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use brain_core::nodes::assertion::{
-    AssertionLiteral, FactType, Modality, Polarity, Predicate, SlotCitation, SlotRole, SlotValue,
-};
+use brain_core::nodes::assertion::{Modality, Polarity, SlotRole};
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AssertionCandidate, AssertionSchema,
-    AssertionSetRows, CandidateOutcome, CandidatePredicate, CandidateRole, CandidateSlot,
-    CitationRef, ComposeDisposition, ComposeFailure, ComposeLimits, ComposeReason,
+    AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AssertionCandidate,
+    AssertionCandidateParts, AssertionSchema, AssertionSetRows, CandidateEntity,
+    CandidateEntityRef, CandidateOutcome, CandidatePredicate, CandidateRef, CandidateRole,
+    CandidateSlot, CitationRef, ComposeDisposition, ComposeFailure, ComposeLimits, ComposeReason,
     ComposeReceiptRow, ComposeWindowFailure, ComposedAssertions, ComposedCandidate,
     DerivationAttemptContext, DerivationGeneration, DerivationKey, DetectFailure, DetectedMatch,
     DetectedSpans, DowngradeReason, ProposedTime, ProposedTimeUse, SlotDowngrade, SpanId,
     StageState, TimeRejectionPath,
 };
-use brain_core::nodes::source_context::{Locale, SourceContext, SourceIdentity};
-use brain_core::time::{
-    Alignment, AnchorFailure, Bound, CivilDateTime, Direction, EventTime, RelativeAnchor, Span,
-    TimeAnchor, TimeExpression, TimeExtent, TimeInterval, TimePoint, TimePrecision, TimeUnit,
-    UnknownTimeReason,
+use brain_core::nodes::source_context::SourceIdentity;
+use brain_core::nodes::{
+    AnchorOffset, AnchorRelation, AssertionKind, AssertionPredicate, AssertionTime,
+    AssertionTimeBound, AssertionTimeBounds, Citation, Modality as AssertionModality,
+    Polarity as AssertionPolarity, PredicateResolution, Recurrence, SourceContext,
+    SourceContextParts, StructuralSlot, Value as AssertionValue, Zone,
 };
+use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision};
 use brain_core::{
     MemoryId, MemoryKind, PredicateId, RelationId, RequestId, SessionId, SpaceId, SubjectId,
     TrustTier,
@@ -340,7 +341,7 @@ impl OwnerFixture {
         .unwrap();
         let input = AdmissionInput::new(
             self.identity,
-            self.scope.namespace(),
+            self.scope,
             &attempt,
             text,
             findings,
@@ -642,31 +643,27 @@ impl LlmClient for ProviderScript {
             };
             let (instruction, schema) =
                 system.text.split_once("\nResponse JSON Schema:\n").unwrap();
-            assert!(instruction.contains(r#"entity finding must use {"span_id": ID}"#));
-            assert!(instruction.contains("fill every grounded role, required or optional"));
-            assert!(instruction.contains(r#"{"source_role":"speaker"}"#));
-            assert!(instruction.contains(r#"{"source_role":"listener"}"#));
-            assert!(instruction.contains("including possession and containment"));
-            assert!(instruction.contains("Use habitual for a recurring"));
-            assert!(instruction.contains("Encode context-relative quotes as relative"));
-            assert!(instruction.contains("never as role values"));
+            assert!(instruction.contains("unique positive id"));
+            assert!(instruction.contains("attribution chain"));
+            assert!(instruction.contains("compatible role values"));
+            assert!(instruction.contains("recurrence independent of modality"));
+            assert!(instruction.contains("created_at as the anchor target"));
             assert_eq!(
                 predicate["description"],
                 "Supply from a supplier to a component."
             );
             assert_eq!(predicate["aliases"], json!(["provides"]));
-            let candidate = &contract["properties"]["candidates"]["items"]["properties"];
-            assert!(candidate["modality"]["enum"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(Modality::Habitual)));
-            assert!(candidate["predicate_id"]["anyOf"][0]["enum"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(self.predicate)));
+            let candidate = &contract["$defs"]["candidate"]["properties"];
+            assert!(candidate["kind"].is_object());
+            assert!(candidate["recurrence"].is_object());
+            assert!(candidate["predicate"].is_object());
             assert_eq!(serde_json::from_str::<Value>(schema).unwrap(), *contract);
+            let mut response = self.response.clone();
+            for row in response["candidates"].as_array_mut().unwrap() {
+                row["schema_generation"] = prompt["schema_generation"].clone();
+            }
             Ok(LlmResponse {
-                content: self.response.to_string(),
+                content: response.to_string(),
                 truncated: false,
                 tokens_in: 1,
                 tokens_out: 1,
@@ -685,6 +682,33 @@ impl LlmClient for ProviderScript {
     fn model_id_hash(&self) -> u64 {
         brain_llm::client::model_id_hash(self.model())
     }
+}
+
+fn wire_relation(
+    source: &str,
+    evidence: &str,
+    predicate_span: Span,
+    predicate: PredicateId,
+    id: u32,
+    object: u32,
+) -> Value {
+    json!({
+        "id": id, "text": evidence, "span": {"span": quote_in(source, evidence)}, "kind": "state",
+        "predicate": {"base_form": "supply", "definition": "supply a component",
+            "text": "supplies", "span": {"span": predicate_span}, "lang": "en",
+            "resolution": {"declared": predicate}},
+        "roles": [{"slot": "subject", "value": {"entity": {"span_id": 0}}},
+                  {"slot": "object", "value": {"entity": {"span_id": object}}}],
+        "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
+        "attribution": [], "links": [], "nested": false
+    })
+}
+
+fn wire_time(text: &str, span: Value, value: Option<&str>, anchor: Value) -> Value {
+    json!({"slot": "time", "value": {"time": {
+        "text": text, "span": span, "value": value, "precision": "day",
+        "zone": "floating", "approximate": false, "anchor": anchor
+    }}})
 }
 
 fn compose(owner: &OwnerFixture, candidates: Vec<Value>) -> (ComposedAssertions, DetectedSpans) {
@@ -719,27 +743,22 @@ fn compose(owner: &OwnerFixture, candidates: Vec<Value>) -> (ComposedAssertions,
 #[test]
 fn compose_grounds_ordered_relationship_roles_and_receipts_malformed_time() {
     let owner = OwnerFixture::with_uploaded_schema();
-    let relation = json!({
-        "evidence": [{"span": quote("Lúna supplies R7")}],
-        "reporter": null,
-        "predicate_id": owner.predicate(),
-        "predicate_surface": {"span": quote("supplies")},
-        "fact_type": FactType::Relationship,
-        "polarity": Polarity::Denied,
-        "modality": Modality::Hypothetical,
-        "roles": [
-            {"role": 0, "value": {"span_id": 0}},
-            {"role": 1, "value": {"span_id": 1}}
-        ],
-        "quantities": [],
-        "times": []
-    });
+    let relation = wire_relation(
+        TURN,
+        "Lúna supplies R7",
+        quote("supplies"),
+        owner.predicate(),
+        1,
+        1,
+    );
     let mut malformed = relation.clone();
-    malformed["times"] = json!([{"relative": {
-        "anchor": RelativeAnchor::SaidAt, "offset": -1, "unit": TimeUnit::Day,
-        "align": Alignment::None, "direction": Direction::Past, "span": "point",
-        "approximate": false, "use_as": "event", "quote": {"span_id": 2}
-    }}]);
+    malformed["id"] = json!(2);
+    malformed["circumstances"] = json!([wire_time(
+        "2040-03-10",
+        json!({"span_id": 2}),
+        None,
+        json!({"target": "created_at", "relation": "after", "offset": -1})
+    )]);
     let (composed, findings) = compose(&owner, vec![relation, malformed]);
     let receipt = composed.receipt_rows(&findings).unwrap();
     assert_eq!(receipt.used(), &[SpanId(0), SpanId(1)]);
@@ -748,13 +767,13 @@ fn compose_grounds_ordered_relationship_roles_and_receipts_malformed_time() {
         receipt.outcomes(),
         &[
             ComposeReceiptRow {
-                ordinal: 0,
+                ordinal: 1,
                 outcome: ComposeDisposition::Decoded
             },
             ComposeReceiptRow {
-                ordinal: 1,
+                ordinal: 2,
                 outcome: ComposeDisposition::Rejected(ComposeReason::MalformedTimeAt(
-                    TimeRejectionPath::for_proposal(0, "relative.offset")
+                    TimeRejectionPath::for_field("anchor.offset")
                 ))
             },
         ]
@@ -763,30 +782,27 @@ fn compose_grounds_ordered_relationship_roles_and_receipts_malformed_time() {
     let CandidateOutcome::Decoded(candidate) = &composed.as_slice()[0].outcome else {
         panic!("expected grounded relationship");
     };
+    let parts = candidate.parts();
+    let predicate = parts.predicate.as_ref().unwrap();
     assert_eq!(
-        candidate.predicate(),
-        CandidatePredicate::Declared {
-            id: owner.predicate(),
-            surface: quote("supplies")
-        }
+        predicate.sense.resolution(),
+        PredicateResolution::Declared(owner.predicate())
     );
-    assert_eq!(candidate.fact_type(), FactType::Relationship);
-    assert_eq!(candidate.polarity(), Polarity::Denied);
-    assert_eq!(candidate.modality(), Modality::Hypothetical);
+    assert_eq!(predicate.sense.span(), Some(quote("supplies")));
+    assert_eq!(parts.kind, AssertionKind::State);
+    assert_eq!(parts.polarity, AssertionPolarity::Positive);
+    assert_eq!(parts.modality, AssertionModality::Actual);
     assert_eq!(
-        candidate.evidence()[0]
-            .verify(&findings, TURN)
-            .unwrap()
-            .text(),
+        parts.span.verify(&findings, TURN).unwrap().text(),
         "Lúna supplies R7"
     );
-    let grounded: Vec<_> = candidate
-        .roles()
+    let grounded = parts
+        .roles
         .iter()
         .map(|role| {
             (
-                role.role,
-                role.value
+                role.slot(),
+                role.value()
                     .citation()
                     .unwrap()
                     .verify(&findings, TURN)
@@ -794,10 +810,13 @@ fn compose_grounds_ordered_relationship_roles_and_receipts_malformed_time() {
                     .text(),
             )
         })
-        .collect();
+        .collect::<Vec<_>>();
     assert_eq!(
         grounded,
-        [(SlotRole::new(0), "Lúna"), (SlotRole::new(1), "R7")]
+        [
+            (StructuralSlot::Subject, "Lúna"),
+            (StructuralSlot::Object, "R7")
+        ]
     );
 }
 
@@ -814,32 +833,27 @@ fn compose_reports_an_empty_candidate_batch_as_a_miss() {
 #[test]
 fn compose_uses_entity_evidence_and_reserves_temporal_citations_for_time() {
     let owner = OwnerFixture::with_uploaded_schema();
-    let relation = json!({
-        "evidence": [{"span": quote("Lúna supplies R7")}],
-        "reporter": null,
-        "predicate_id": owner.predicate(),
-        "predicate_surface": {"span": quote("supplies")},
-        "fact_type": FactType::Relationship,
-        "polarity": Polarity::Affirmed,
-        "modality": Modality::Actual,
-        "roles": [
-            {"role": 0, "value": {"unresolved": {"citation": {"span": quote("Lúna")}}}},
-            {"role": 1, "value": {"literal": {"citation": {"span_id": 1}, "value": "text"}}}
-        ],
-        "quantities": [],
-        "times": [{"absolute": {
-            "value": {"civil": {"year": 2040, "month": 3, "day": 10,
-                "hour": 0, "minute": 0, "second": 0, "nanosecond": 0}},
-            "precision": TimePrecision::Day,
-            "use_as": "event",
-            "quote": {"span_id": 2}
-        }}]
-    });
+    let mut relation = wire_relation(
+        TURN,
+        "Lúna supplies R7",
+        quote("supplies"),
+        owner.predicate(),
+        1,
+        1,
+    );
+    relation["circumstances"] = json!([wire_time(
+        "2040-03-10",
+        json!({"span_id": 2}),
+        Some("2040-03-10"),
+        Value::Null
+    )]);
     let mut temporal_finding = relation.clone();
-    temporal_finding["roles"][1]["value"] = json!({"span_id": 2});
+    temporal_finding["id"] = json!(2);
+    temporal_finding["roles"][1]["value"] = json!({"entity": {"span_id": 2}});
     let mut temporal_literal = relation.clone();
+    temporal_literal["id"] = json!(3);
     temporal_literal["roles"][1]["value"] = json!({
-        "literal": {"citation": {"span": quote("2040-03-10")}, "value": "text"}
+        "literal": {"citation": {"span": quote("2040-03-10")}, "text": "2040-03-10"}
     });
     let (composed, findings) = compose(&owner, vec![relation, temporal_finding, temporal_literal]);
     let [first, second, third] = composed.as_slice() else {
@@ -848,8 +862,10 @@ fn compose_uses_entity_evidence_and_reserves_temporal_citations_for_time() {
     let CandidateOutcome::Decoded(grounded) = &first.outcome else {
         panic!("{first:?}");
     };
-    assert_eq!(grounded.roles()[0].value, CandidateSlot::SpanId(SpanId(0)));
-    assert_eq!(grounded.roles()[1].value, CandidateSlot::SpanId(SpanId(1)));
+    for (id, role) in grounded.parts().roles.iter().enumerate() {
+        assert!(matches!(role.value(), CandidateSlot::Entity(entity)
+            if entity.reference == CandidateEntityRef::Finding(SpanId(id as u32))));
+    }
     assert_eq!(
         composed.receipt_rows(&findings).unwrap().used(),
         &[SpanId(0), SpanId(1), SpanId(2)]
@@ -863,36 +879,63 @@ fn compose_uses_entity_evidence_and_reserves_temporal_citations_for_time() {
 }
 
 fn candidate(
+    owner: &OwnerFixture,
     ordinal: u32,
     predicate_id: PredicateId,
     evidence: CitationRef,
     roles: &[u32],
     times: Vec<ProposedTime>,
 ) -> ComposedCandidate {
+    let surface = quote("supplies");
+    let id = ordinal + 1;
     ComposedCandidate {
-        ordinal,
+        ordinal: id,
         outcome: CandidateOutcome::Decoded(
-            AssertionCandidate::new(
-                vec![evidence],
-                None,
-                CandidatePredicate::Declared {
-                    id: predicate_id,
-                    surface: quote("supplies"),
-                },
-                FactType::Relationship,
-                roles
-                    .iter()
-                    .enumerate()
-                    .map(|(ordinal, &span_id)| CandidateRole {
-                        role: SlotRole::new(ordinal.try_into().unwrap()),
-                        value: CandidateSlot::SpanId(SpanId(span_id)),
+            AssertionCandidate::new(AssertionCandidateParts {
+                id,
+                text: TURN.into(),
+                span: evidence,
+                predicate: Some(CandidatePredicate {
+                    sense: AssertionPredicate::new(
+                        "supply".into(),
+                        "supply a component".into(),
+                        Some("supplies".into()),
+                        Some(surface),
+                        "en".into(),
+                        PredicateResolution::Declared(predicate_id),
+                        TURN,
+                    )
+                    .unwrap(),
+                    citation: Some(CitationRef::Text(surface)),
+                }),
+                kind: AssertionKind::State,
+                roles: [StructuralSlot::Subject, StructuralSlot::Object]
+                    .into_iter()
+                    .zip(roles)
+                    .map(|(slot, &id)| CandidateRole::Slot {
+                        slot,
+                        value: CandidateSlot::Entity(CandidateEntity {
+                            reference: CandidateEntityRef::Finding(SpanId(id)),
+                            proposed_type: None,
+                            unnamed: false,
+                        }),
                     })
                     .collect(),
-                Vec::new(),
-                Polarity::Denied,
-                Modality::Hypothetical,
-                times,
-            )
+                circumstances: times
+                    .into_iter()
+                    .map(|time| CandidateRole::Slot {
+                        slot: StructuralSlot::Time,
+                        value: CandidateSlot::Time(Box::new(time)),
+                    })
+                    .collect(),
+                polarity: AssertionPolarity::Negative,
+                modality: AssertionModality::Possible,
+                recurrence: Recurrence::Single,
+                attribution: vec![],
+                links: vec![],
+                nested: false,
+                schema_generation: owner.schema().schema_generation_id(),
+            })
             .unwrap(),
         ),
     }
@@ -902,30 +945,37 @@ fn day(day: u8) -> TimePoint {
     TimePoint::Civil(CivilDateTime::new(2040, 3, day, 0, 0, 0, 0).unwrap())
 }
 
+fn proposed_time(value: Option<&str>, usage: ProposedTimeUse) -> ProposedTime {
+    ProposedTime::new(
+        AssertionTime::new(
+            Some("2040-03-10".into()),
+            Some(quote("2040-03-10")),
+            value.map(Into::into),
+            TimePrecision::Day,
+            Zone::Floating,
+            false,
+            None,
+        )
+        .unwrap(),
+        usage,
+        Some(CitationRef::Finding(SpanId(2))),
+    )
+    .unwrap()
+}
+
 fn absolute() -> ProposedTime {
-    ProposedTime::Expression {
-        expression: TimeExpression::absolute(day(10), TimePrecision::Day, quote("2040-03-10")),
-        use_as: ProposedTimeUse::Event,
-        quote: CitationRef::Finding(SpanId(2)),
-    }
+    proposed_time(Some("2040-03-10"), ProposedTimeUse::Standalone)
 }
 
 fn relative(ordinal: u32) -> ProposedTime {
-    ProposedTime::Expression {
-        expression: TimeExpression::relative(
-            RelativeAnchor::Assertion(ordinal),
-            1,
-            TimeUnit::Day,
-            Alignment::None,
-            Direction::Future,
-            TimeExtent::Point,
-            false,
-            quote("2040-03-10"),
-        )
-        .unwrap(),
-        use_as: ProposedTimeUse::Event,
-        quote: CitationRef::Finding(SpanId(2)),
-    }
+    proposed_time(
+        None,
+        ProposedTimeUse::Assertion {
+            target: CandidateRef::Local(ordinal + 1),
+            relation: AnchorRelation::After,
+            offset: Some(AnchorOffset::Exact("PT0S".into())),
+        },
+    )
 }
 
 #[test]
@@ -943,27 +993,28 @@ fn admission_checks_schema_quotes_and_time_references_and_receipts_every_ordinal
     assert!(owner.schema().predicate(undeclared).is_none());
     let composed = ComposedAssertions::new(
         vec![
-            candidate(0, pred, evidence, &[0, 1], vec![relative(1)]),
-            candidate(1, pred, evidence, &[0, 1], vec![absolute()]),
-            candidate(2, undeclared, evidence, &[0, 1], vec![]),
-            candidate(3, pred, evidence, &[0], vec![absolute()]),
+            candidate(&owner, 0, pred, evidence, &[0, 1], vec![relative(1)]),
+            candidate(&owner, 1, pred, evidence, &[0, 1], vec![absolute()]),
+            candidate(&owner, 2, undeclared, evidence, &[0, 1], vec![]),
+            candidate(&owner, 3, pred, evidence, &[0], vec![absolute()]),
             candidate(
+                &owner,
                 4,
                 pred,
                 CitationRef::Text(invalid_utf8_span()),
                 &[0, 1],
                 vec![],
             ),
-            candidate(5, pred, evidence, &[0, 2], vec![]),
-            candidate(6, pred, evidence, &[0, 1], vec![relative(99)]),
-            candidate(7, pred, evidence, &[0, 1], vec![relative(8)]),
-            candidate(8, pred, evidence, &[0, 1], vec![relative(7)]),
+            candidate(&owner, 5, pred, evidence, &[0, 2], vec![]),
+            candidate(&owner, 6, pred, evidence, &[0, 1], vec![relative(99)]),
+            candidate(&owner, 7, pred, evidence, &[0, 1], vec![relative(8)]),
+            candidate(&owner, 8, pred, evidence, &[0, 1], vec![relative(7)]),
             ComposedCandidate {
-                ordinal: 9,
+                ordinal: 10,
                 outcome: CandidateOutcome::Rejected(ComposeReason::MalformedTime),
             },
-            candidate(10, pred, evidence, &[0, 1], vec![relative(3)]),
-            candidate(11, pred, evidence, &[1, 0], vec![]),
+            candidate(&owner, 10, pred, evidence, &[0, 1], vec![relative(3)]),
+            candidate(&owner, 11, pred, evidence, &[1, 0], vec![]),
         ],
         COMPOSE_LIMITS,
     )
@@ -990,7 +1041,8 @@ fn admission_checks_schema_quotes_and_time_references_and_receipts_every_ordinal
     let StageState::Completed(admitted) = receipt.admit() else {
         panic!("missing admission receipt");
     };
-    let admitted_id = |ordinal| AdmissionDisposition::Admitted(rows.key().assertion_id(ordinal));
+    let admitted_id =
+        |ordinal: u32| AdmissionDisposition::Admitted(rows.key().assertion_id(ordinal + 1));
     let drop_candidate = AdmissionDisposition::Dropped;
     let expected = [
         admitted_id(0),
@@ -1015,7 +1067,7 @@ fn admission_checks_schema_quotes_and_time_references_and_receipts_every_ordinal
             .enumerate()
             .map(|(ordinal, disposition)| {
                 AdmitReceiptRow {
-                    ordinal: ordinal.try_into().unwrap(),
+                    ordinal: ordinal as u32 + 1,
                     disposition,
                 }
             })
@@ -1024,8 +1076,9 @@ fn admission_checks_schema_quotes_and_time_references_and_receipts_every_ordinal
     assert_eq!(
         admitted.downgrades(),
         &[SlotDowngrade {
-            ordinal: 5,
-            role: SlotRole::new(1),
+            ordinal: 6,
+            slot: StructuralSlot::Object,
+            filler: 1,
             reason: DowngradeReason::MissingEntityEvidence,
         }]
     );
@@ -1035,41 +1088,35 @@ fn admission_checks_schema_quotes_and_time_references_and_receipts_every_ordinal
     };
     assert_eq!(
         [
-            relative.local_id(),
-            absolute.local_id(),
-            downgraded.local_id(),
-            failed_anchor.local_id()
+            relative.id(),
+            absolute.id(),
+            downgraded.id(),
+            failed_anchor.id()
         ],
-        [0, 1, 5, 10]
+        [1, 2, 6, 11]
     );
+    let anchor = absolute.time().unwrap().resolve(|_| None);
+    let time = relative.time().unwrap();
     assert_eq!(
-        relative.time().event_time(),
-        &EventTime::Resolved {
-            interval: TimeInterval::new(Bound::Closed(day(11)), Bound::Closed(day(12))).unwrap(),
-            precision: TimePrecision::Day,
-            approximate: false,
-            quote: quote("2040-03-10"),
-            anchor: TimeAnchor::RelativeTo(1),
-        }
-    );
-    assert_eq!(
-        failed_anchor.time().event_time(),
-        &EventTime::Unknown(UnknownTimeReason::MissingAnchor(AnchorFailure::Absent))
-    );
-    assert_eq!(
-        downgraded.predicate(),
-        &Predicate::open("supplies", "supplies", quote("supplies")).unwrap()
-    );
-    assert_eq!(
-        downgraded.slots().values()[1],
-        (
-            SlotRole::new(1),
-            SlotValue::Literal {
-                value: AssertionLiteral::Text,
-                citation: SlotCitation::Span(quote("2040-03-10")),
-            }
+        time.resolve(|id| (id.ordinal() == absolute.id()).then_some(anchor)),
+        AssertionTimeBounds::new(
+            AssertionTimeBound::Known(day(11)),
+            AssertionTimeBound::Known(day(12))
         )
+        .unwrap()
     );
+    assert_eq!(time.anchor().unwrap().target().ordinal(), absolute.id());
+    assert_eq!(
+        failed_anchor.time().unwrap().resolve(|_| None).start(),
+        AssertionTimeBound::Unresolved
+    );
+    assert_eq!(
+        downgraded.predicate().unwrap().resolution(),
+        PredicateResolution::Open
+    );
+    let value = downgraded.roles()[1].filler();
+    assert_eq!(value.citation, Citation::Span(quote("2040-03-10")));
+    assert_eq!(value.value, AssertionValue::Literal("2040-03-10".into()));
     assert_eq!(
         owner.snapshot(&owner.db.read_txn().unwrap()),
         (None, vec![])
@@ -1096,6 +1143,7 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
     let composed = ComposedAssertions::new(
         vec![
             candidate(
+                &owner,
                 0,
                 owner.predicate(),
                 CitationRef::Text(quote(TURN)),
@@ -1103,6 +1151,7 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
                 vec![],
             ),
             candidate(
+                &owner,
                 1,
                 owner.predicate(),
                 CitationRef::Text(quote(TURN)),
@@ -1181,16 +1230,25 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
         .iter()
         .all(|id| applied.entities().contains(id)));
     let relation = relation_get(&after, *relation_id).unwrap().unwrap();
-    let [(from_role, SlotValue::Entity { id: from, .. }), (to_role, SlotValue::Entity { id: to, .. })] =
-        rows.assertions()[0].slots().values()
-    else {
+    let [from, to] = rows.assertions()[0].roles() else {
         panic!("expected two entity endpoints");
     };
-    assert_eq!((*from_role, *to_role), (SlotRole::new(0), SlotRole::new(1)));
-    assert_eq!((relation.from_entity, relation.to_entity), (*from, *to));
+    let (AssertionValue::Entity { id: from_id, .. }, AssertionValue::Entity { id: to_id, .. }) =
+        (&from.filler().value, &to.filler().value)
+    else {
+        panic!("expected entity endpoint values");
+    };
+    assert_eq!(
+        (from.slot(), to.slot()),
+        (StructuralSlot::Subject, StructuralSlot::Object)
+    );
+    assert_eq!(
+        (relation.from_entity, relation.to_entity),
+        (*from_id, *to_id)
+    );
     assert_eq!(
         (relation.polarity, relation.modality),
-        (Polarity::Denied, Modality::Hypothetical)
+        (Polarity::Denied, Modality::Possible)
     );
 
     let sealed = second.seal_body(&owner.keys).unwrap();
@@ -1202,7 +1260,10 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
         },
         Some(SUBJECT),
         RECORDED_AT,
-        &sealed,
+        brain_metadata::DerivationSeal {
+            bytes: &sealed,
+            source_text: Some(TURN),
+        },
         &owner.keys,
     )
     .unwrap();
@@ -1277,12 +1338,12 @@ impl LlmClient for WindowProvider {
                 (
                     "Lúna supplies R7",
                     1,
-                    json!({"absolute": {
-                        "value": {"civil": CivilDateTime::new(2040, 3, 10, 0, 0, 0, 0).unwrap()},
-                        "precision": TimePrecision::Day,
-                        "use_as": "event",
-                        "quote": {"span_id": 2}
-                    }}),
+                    wire_time(
+                        "2040-03-10",
+                        json!({"span_id": 2}),
+                        Some("2040-03-10"),
+                        Value::Null,
+                    ),
                 )
             } else {
                 let entities = prompt["window"]["entities"].as_array().unwrap();
@@ -1294,45 +1355,37 @@ impl LlmClient for WindowProvider {
                 let anchor = prompt["window"]["times"][0]["assertion_id"]
                     .as_u64()
                     .unwrap();
-                assert_eq!(prompt["window"]["times"][0]["quote"], "2040-03-10");
+                assert_eq!(
+                    prompt["window"]["times"][0]["start"]["known"]["civil"]["day"],
+                    10
+                );
                 (
                     "It supplies Q8",
                     3,
-                    json!({"relative": {
-                        "anchor": RelativeAnchor::Assertion(anchor.try_into().unwrap()),
-                        "offset": 1,
-                        "unit": TimeUnit::Day,
-                        "align": Alignment::None,
-                        "direction": Direction::Future,
-                        "span": "point",
-                        "approximate": false,
-                        "use_as": "event",
-                        "quote": {"span": quote_in(LONG_TURN, "the next day")}
-                    }}),
+                    wire_time(
+                        "the next day",
+                        json!({"span": quote_in(LONG_TURN, "the next day")}),
+                        None,
+                        json!({"target": anchor, "relation": "after", "offset": {"exact": "PT0S"}}),
+                    ),
                 )
             };
-            let predicate_start = if first {
-                LONG_TURN.find("supplies").unwrap()
-            } else {
-                LONG_TURN.rfind("supplies").unwrap()
-            } as u32;
-            let row = json!({
-                "evidence": [{"span": quote_in(LONG_TURN, evidence)}],
-                "reporter": null,
-                "predicate_id": self.predicate,
-                "predicate_surface": {"span": Span::new(predicate_start, predicate_start + 8).unwrap()},
-                "fact_type": FactType::Relationship,
-                "polarity": Polarity::Affirmed,
-                "modality": Modality::Actual,
-                "roles": [
-                    {"role": 0, "value": {"span_id": 0}},
-                    {"role": 1, "value": {"span_id": object}}
-                ],
-                "quantities": [],
-                "times": [time]
-            });
+            let predicate_span = quote_in(utterance, "supplies");
+            let base = prompt["window"]["start"].as_u64().unwrap() as u32;
+            let predicate_span =
+                Span::new(base + predicate_span.start(), base + predicate_span.end()).unwrap();
+            let mut row = wire_relation(
+                LONG_TURN,
+                evidence,
+                predicate_span,
+                self.predicate,
+                1,
+                object,
+            );
+            row["circumstances"] = json!([time]);
+            row["schema_generation"] = prompt["schema_generation"].clone();
             Ok(LlmResponse {
-                content: json!({"candidates": [row.clone(), row]}).to_string(),
+                content: json!({"candidates": [row]}).to_string(),
                 truncated: false,
                 tokens_in: 1,
                 tokens_out: 1,
@@ -1369,17 +1422,23 @@ async fn chunked_compose_admits_surviving_windows_and_persists_the_failed_window
     .complete(matches.collect())
     .unwrap();
     let source = SourceContext::new(
-        None,
-        Some(Locale::new("en-CA".into()).unwrap()),
-        Some(SourceIdentity::new("Dispatcher".into()).unwrap()),
-        None,
-        None,
-        Vec::new(),
+        SourceContextParts {
+            created_at: None,
+            creator: Some(SourceIdentity::new("Dispatcher".into()).unwrap()),
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: Some("en-CA".into()),
+            region: None,
+            segments: Vec::new(),
+        },
+        LONG_TURN,
     )
     .unwrap();
     let script = Arc::new(WindowProvider {
         predicate: owner.predicate(),
-        source: json!(source),
+        source: json!(brain_protocol::ops::assertion_read::SourceContextView::from(&source)),
         prompts: Mutex::default(),
         overlap: tokio::sync::Barrier::new(2),
     });
@@ -1443,22 +1502,26 @@ async fn chunked_compose_admits_surviving_windows_and_persists_the_failed_window
         panic!("expected two unique admitted assertions");
     };
     for (row, text) in [(first, "Lúna supplies R7"), (later, "It supplies Q8")] {
-        assert_eq!(row.fact_text().spans(), &[quote_in(LONG_TURN, text)]);
-        assert_eq!(row.slots().values()[0].1, first.slots().values()[0].1);
+        assert_eq!(row.span(), quote_in(LONG_TURN, text));
+        assert_eq!(
+            row.roles()[0].filler().value,
+            first.roles()[0].filler().value
+        );
         assert!(matches!(
-            &row.slots().values()[0].1,
-            SlotValue::Entity { .. }
+            &row.roles()[0].filler().value,
+            AssertionValue::Entity { .. }
         ));
     }
+    let time = later.time().unwrap();
+    assert_eq!(time.span(), Some(quote_in(LONG_TURN, "the next day")));
+    assert_eq!(time.anchor().unwrap().target().ordinal(), first.id());
     assert_eq!(
-        later.time().event_time(),
-        &EventTime::Resolved {
-            interval: TimeInterval::new(Bound::Closed(day(11)), Bound::Closed(day(12))).unwrap(),
-            precision: TimePrecision::Day,
-            approximate: false,
-            quote: quote_in(LONG_TURN, "the next day"),
-            anchor: TimeAnchor::RelativeTo(first.local_id()),
-        }
+        time.resolve(|_| Some(first.time().unwrap().resolve(|_| None))),
+        AssertionTimeBounds::new(
+            AssertionTimeBound::Known(day(11)),
+            AssertionTimeBound::Known(day(12))
+        )
+        .unwrap()
     );
     let StageState::Completed(receipt) = rows.receipt().compose() else {
         panic!("expected successful composition with a window failure");
@@ -1492,21 +1555,7 @@ fn chunked_compose_preserves_the_one_window_request_and_output() {
         .unwrap()
     };
     let script = Arc::new(ProviderScript {
-        response: json!({"candidates": [{
-            "evidence": [{"span": quote(TURN)}],
-            "reporter": null,
-            "predicate_id": owner.predicate(),
-            "predicate_surface": {"span": quote("supplies")},
-            "fact_type": FactType::Relationship,
-            "polarity": Polarity::Affirmed,
-            "modality": Modality::Actual,
-            "roles": [
-                {"role": 0, "value": {"span_id": 0}},
-                {"role": 1, "value": {"span_id": 1}}
-            ],
-            "quantities": [],
-            "times": []
-        }]}),
+        response: json!({"candidates": [wire_relation(TURN, TURN, quote("supplies"), owner.predicate(), 1, 1)]}),
         predicate: owner.predicate(),
         calls: AtomicUsize::new(0),
     });

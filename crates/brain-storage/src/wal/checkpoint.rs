@@ -12,9 +12,10 @@
 //! where recovery resumes.
 //!
 //! The exact-space records covered by that durable point include the active
-//! schema and per-memory assertion generation, sealed source context,
-//! assertions, receipts, and their projections and settlement rows. The
-//! records database reserves an empty rebuild-state slot until a scan is active.
+//! schema generation, committed memory ingestion time, sealed source context,
+//! canonical assertion sets and receipts, and the scoped identities in their
+//! relationships and projections. The metadata snapshot retains those records
+//! at the durable LSN using their committed representations.
 //!
 //! No production call site: the shard's snapshot path writes the same
 //! three steps itself, so that the arena borrow never spans an `.await`.
@@ -336,12 +337,14 @@ mod tests {
             panic!("expected the source memory before the checkpoint");
         };
         assert_eq!(body.sealed_source_context, vec![0xAB; 72]);
+        assert_eq!(body.created_at_unix_nanos, 1_700_000_000_000_000_000);
 
         let mut arena = fresh_arena(&dir, 32);
         let (report2, _) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report2.records_skipped, 10);
         assert_eq!(report2.records_replayed, 2);
         assert_eq!(sink.durable_lsn(), 10);
+        assert_eq!(sink.applied_everywhere(), applied);
     }
 
     #[test]

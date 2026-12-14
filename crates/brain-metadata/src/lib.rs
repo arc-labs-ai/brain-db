@@ -208,7 +208,9 @@ pub use relation::ops::{
     relation_list_to, relation_list_to_page, relation_supersede, relation_tombstone,
     relations_with_evidence, RelationListFilter, RelationOpError, RelationPage,
 };
-pub use space_assertion::{AssertionTableError, SpaceAssertionTable};
+pub use space_assertion::{
+    AssertionProjection, AssertionProjectionRow, AssertionTableError, SpaceAssertionTable,
+};
 pub use tables::entity::{EntityMetadata, RenderedName};
 pub use tables::entity_mention::{
     EntityKeys, EntityMentionRow, InMemoryEntityKeys, MentionKeyError, MentionPayload, NameTag,
@@ -275,8 +277,8 @@ pub use space_derivation::{
     check_space_derivations_restarting, commit_space_derivation, commit_space_derivations,
     complete_derivation_lexical_publication, preview_schema_page, preview_space_derivation_requeue,
     read_space_derivation_receipt, DerivationOrigin, DerivationRequeue, DerivationRequeueError,
-    DerivationRequeueOutcome, DerivationSettlement, DerivedCounts, DerivedEntity, DerivedGraph,
-    DerivedNode, DerivedObject, DerivedRelation, DerivedRetraction, DerivedStatement,
+    DerivationRequeueOutcome, DerivationSeal, DerivationSettlement, DerivedCounts, DerivedEntity,
+    DerivedGraph, DerivedNode, DerivedObject, DerivedRelation, DerivedRetraction, DerivedStatement,
     QualifiedName, SpaceDerivation, SpaceDerivationApplied, SpaceDerivationBatchCheck,
     SpaceDerivationCorruption, SpaceDerivationError, SpaceDerivationInvalid,
     SpaceDerivationOutcome, SpaceDerivationReceipt, SpaceStatementDocument,

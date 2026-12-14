@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
-use brain_core::nodes::{EpisodeId, EventId};
+use brain_core::nodes::{assertion_derivation::AssertionId, statement::EvidenceSpan};
+use brain_core::nodes::{AssertionTimeBound, AssertionTimeBounds, EpisodeId, EventId};
 use brain_core::SessionId;
-use brain_metadata::{event_postings, EventLookup, EventPostingStart, EventProjection};
+use brain_metadata::{
+    event_postings, EventLookup, EventPostingStart, EventProjection, SpaceAssertionTable,
+};
 use brain_protocol::ops::memory::{
     RecallTraceCoverageDecision, RecallTraceCoverageRow, RecallTraceHydration,
     RecallTraceHydrationOutcome, TraceEvidenceId, TraceSection, TRACE_MAX_ROW_WITNESSES,
@@ -48,6 +51,7 @@ impl From<EvidenceKey> for TraceEvidenceId {
 struct ProjectedFact {
     id: StatementId,
     rendered: MatchedStatement,
+    time: Option<AssertionTimeBounds>,
     events: Vec<(EventId, Option<EpisodeId>)>,
 }
 
@@ -143,7 +147,7 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             )));
         }
         let keys = keys.for_subject(self.read.context, row.subject())?;
-        let text = if self.inputs.include_text {
+        let text = if self.inputs.include_text || !row.sealed_source_context().is_empty() {
             self.space
                 .read_text(self.read.snapshot.txn, row, keys)?
                 .unwrap_or_default()
@@ -151,8 +155,13 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             String::new()
         };
         let speaker = row
-            .open_speaker(Some(keys))
+            .open_creator(Some(keys), &text)
             .map_err(ResidentSpaceRecordsError::from)?;
+        let text = if self.inputs.include_text {
+            text
+        } else {
+            String::new()
+        };
         Ok(Some((text, speaker)))
     }
 
@@ -274,7 +283,7 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
                 }
             }
         }
-        let (facts, statement_supported) = self.project_facts(&row, &text, keys, trace)?;
+        let facts = self.project_facts(&row, &text, keys, trace)?;
         Ok(Some(Candidate {
             ranking,
             row,
@@ -283,7 +292,6 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             anchor_len,
             neighbours,
             facts,
-            statement_supported,
         }))
     }
 
@@ -293,7 +301,7 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
         text: &str,
         keys: &mut RecallKeys<'_, K, F>,
         mut trace: Option<&mut RecallTraceSink>,
-    ) -> RecallResult<(Vec<ProjectedFact>, bool)>
+    ) -> RecallResult<Vec<ProjectedFact>>
     where
         K: SubjectDataKeys,
         F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
@@ -301,7 +309,25 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
         let id = row.memory_id();
         let statements = self.statements;
         let Some(ids) = statements.get(&id) else {
-            return Ok((Vec::new(), false));
+            return Ok(Vec::new());
+        };
+        let source_text;
+        let text = if text.is_empty() && row.text_size != 0 {
+            let Some(left) = self.expansion_bytes.checked_sub(u64::from(row.text_size)) else {
+                note_hydration(trace, id, HydrationOutcome::TrimmedForBudget, 0);
+                return Ok(Vec::new());
+            };
+            self.expansion_bytes = left;
+            source_text = match self.evidence.text(row, keys)? {
+                Ok(text) => text,
+                Err(reason) => {
+                    note_hydration(trace, id, hydration_refusal(reason), 0);
+                    return Ok(Vec::new());
+                }
+            };
+            source_text.as_str()
+        } else {
+            text
         };
         let txn = self.read.snapshot.txn;
         let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
@@ -332,10 +358,12 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
                 .as_ref()
                 .expect("statement projection is open");
             let keys = keys.for_subject(self.read.context, row.subject())?;
+            let assertions =
+                SpaceAssertionTable::for_generation(self.space.identity(), scope.namespace(), keys);
             let (mut rendered, trimmed) = projector.project(
                 self.read.context,
-                scope,
-                id,
+                &assertions,
+                (row, text),
                 keys,
                 &[fact],
                 &mut self.expansion_bytes,
@@ -350,17 +378,18 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
                 break;
             }
             if let Some(rendered) = rendered.pop() {
-                let events = self.fact_events(row, text, fact)?;
+                let events = self.fact_events(row, text, fact, rendered.proof)?;
                 projected.push(ProjectedFact {
                     id: fact,
-                    rendered,
+                    rendered: rendered.matched,
+                    time: rendered.time,
                     events,
                 });
             } else {
                 note_hydration(trace.as_deref_mut(), id, HydrationOutcome::NotVisible, 0);
             }
         }
-        Ok((projected, true))
+        Ok(projected)
     }
 
     fn fact_events(
@@ -368,6 +397,7 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
         row: &MemoryMetadata,
         text: &str,
         fact: StatementId,
+        proof: Option<(AssertionId, EvidenceSpan)>,
     ) -> RecallResult<Vec<(EventId, Option<EpisodeId>)>> {
         if text.is_empty() || self.event_probes < 2 {
             return Ok(Vec::new());
@@ -388,7 +418,13 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
         let mut matching = page
             .postings
             .into_iter()
-            .filter(|posting| posting.witness().memory() == row.memory_id())
+            .filter(|posting| {
+                let witness = posting.witness();
+                witness.memory() == row.memory_id()
+                    && proof.is_none_or(|(_, proof)| {
+                        (witness.start(), witness.end()) == (proof.start(), proof.end())
+                    })
+            })
             .peekable();
         if matching.peek().is_none() {
             return Ok(events);
@@ -417,6 +453,14 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             });
         for posting in matching {
             self.read.context.check()?;
+            if let Some((assertion, _)) = proof {
+                let Some(time) = posting.assertion_time() else {
+                    continue;
+                };
+                if time.assertion_id(row.memory_id()).map_err(records_error)? != assertion {
+                    continue;
+                }
+            }
             if self
                 .evidence
                 .event_path(&posting, &statement, row, text, None, at, None, || {
@@ -468,13 +512,36 @@ struct Candidate {
     anchor_len: usize,
     neighbours: [Option<ExchangeMember>; 2],
     facts: Vec<ProjectedFact>,
-    statement_supported: bool,
+}
+
+#[derive(Default)]
+struct TemporalCoverage {
+    closed: usize,
+    open: usize,
+    unknown: usize,
+}
+
+impl TemporalCoverage {
+    fn count(&mut self, time: Option<AssertionTimeBounds>) {
+        match time.map(|time| (time.start(), time.end())) {
+            Some((AssertionTimeBound::Known(_), AssertionTimeBound::Known(_))) => self.closed += 1,
+            Some(
+                (AssertionTimeBound::Open, AssertionTimeBound::Known(_))
+                | (AssertionTimeBound::Known(_), AssertionTimeBound::Open),
+            ) => self.open += 1,
+            _ => self.unknown += 1,
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.closed + self.open + self.unknown
+    }
 }
 
 struct Fit {
     anchor_bytes: usize,
     neighbours: [bool; 2],
-    facts: usize,
+    coverage: TemporalCoverage,
     bytes: u64,
 }
 
@@ -497,18 +564,18 @@ impl Candidate {
             remaining = left;
             true
         });
-        let mut facts = 0;
+        let mut coverage = TemporalCoverage::default();
         for fact in &self.facts {
             let Some(left) = remaining.checked_sub(fact.bytes()) else {
                 break;
             };
             remaining = left;
-            facts += 1;
+            coverage.count(fact.time);
         }
         Some(Fit {
             anchor_bytes,
             neighbours,
-            facts,
+            coverage,
             bytes: available - remaining,
         })
     }
@@ -518,7 +585,7 @@ impl Candidate {
             self.neighbours[index]
                 .as_ref()
                 .filter(|_| fit.neighbours[index])
-                .map(|m| MemoryId::from_raw(m.memory_id))
+                .map(ExchangeMember::memory_id)
         }))
     }
 
@@ -559,10 +626,10 @@ impl Candidate {
             facts: self
                 .facts
                 .into_iter()
-                .take(fit.facts)
+                .take(fit.coverage.total())
                 .map(|fact| fact.rendered)
                 .collect(),
-            statement_supported: self.statement_supported,
+            statement_supported: fit.coverage.total() != 0,
         }
     }
 }
@@ -588,8 +655,8 @@ impl CoverageHit {
 
     pub fn hydrate(self, edges: Option<MemoryEdgePage>, weight: RecallWeight) -> ResidentMemoryHit {
         ResidentMemoryHit {
-            assertion_time: None,
-            said_at: None,
+            assertion: None,
+            created_at: None,
             row: self.row,
             text: self.text,
             ranking: self.ranking,
@@ -690,7 +757,7 @@ where
         let Some(fit) = candidate.fit(state.remaining) else {
             continue;
         };
-        if !state.adds_evidence(candidate, candidate.window(&fit), fit.facts) {
+        if !state.adds_evidence(candidate, candidate.window(&fit), fit.coverage.total()) {
             continue;
         }
         let candidate = slot.take().expect("selected candidate remains in the pool");
@@ -758,7 +825,7 @@ impl SelectionState {
         let window = candidate.window(&fit);
         self.windows.insert(window);
         let mut witnessed = trace.as_ref().map(|_| TraceSection::default());
-        for key in candidate.keys(window, fit.facts) {
+        for key in candidate.keys(window, fit.coverage.total()) {
             if self.evidence.insert(key) {
                 if let Some(section) = &mut witnessed {
                     section.observed += 1;
@@ -786,7 +853,7 @@ impl SelectionState {
                     note_hydration(Some(trace), id, HydrationOutcome::TrimmedForBudget, 0);
                 }
             }
-            for _ in fit.facts..candidate.facts.len() {
+            for _ in fit.coverage.total()..candidate.facts.len() {
                 note_hydration(Some(trace), id, HydrationOutcome::TrimmedForBudget, 0);
             }
         }
@@ -799,7 +866,7 @@ impl SelectionState {
         let id = candidate.id();
         if let Some(fit) = candidate.fit(self.remaining) {
             let window = candidate.window(&fit);
-            let decision = if self.adds_evidence(candidate, window, fit.facts) {
+            let decision = if self.adds_evidence(candidate, window, fit.coverage.total()) {
                 CoverageDecision::OutsideLimit
             } else if self.windows.contains(&window) {
                 note_hydration(Some(trace), id, HydrationOutcome::Duplicate, 0);

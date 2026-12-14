@@ -3,15 +3,21 @@ use thiserror::Error;
 use super::{
     check_count, check_window_failures, sort_ordinals, ComposeDisposition, ComposeReceiptRow,
     ComposeRows, ComposeWindowFailure, DerivationError, DetectionLabelId, DetectionLabels,
-    MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS,
+    SchemaGenerationId, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS,
 };
-use super::{TimeRejectionPath, MAX_TIME_PROPOSALS};
-use crate::nodes::assertion::{
-    AssertionError, AssertionLiteral, FactType, Modality, Polarity, Quantity, SlotRole, SourceRole,
-    MAX_FACT_TEXT_SPANS, MAX_QUANTITIES,
+use super::{AssertionId, ProposedTimeUse, TimeRejectionPath};
+use crate::nodes::assertion::{MAX_QUANTITIES, MAX_SLOT_SPAN_BYTES};
+use crate::nodes::{
+    AssertionEntityType, AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis,
+    LinkKind, Modality, Polarity, QuantityUnit, QuantityValue, Question, Recurrence,
+    StructuralSlot,
 };
-use crate::time::{Span, SpanError, TimeExpression};
-use crate::PredicateId;
+use crate::time::{Span, SpanError};
+
+const MAX_TEXT_BYTES: usize = 4096;
+const MAX_SLOT_FILLERS: usize = 4096;
+const MAX_ATTRIBUTION: usize = 16;
+const MAX_LINKS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SpanId(pub u32);
@@ -135,8 +141,6 @@ pub enum CitationError {
     UnknownFinding(SpanId),
     #[error(transparent)]
     Span(#[from] SpanError),
-    #[error("the structured expression and its citation must quote the same span")]
-    MismatchedTimeQuote,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -184,159 +188,317 @@ impl CitationRef {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CandidateQuantity {
-    value: f64,
-    amount: CitationRef,
-    unit: Option<CitationRef>,
-    of: Option<CitationRef>,
-    approximate: bool,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CandidateRef {
+    Local(u32),
+    Carried(u32),
+    Scoped(AssertionId),
 }
 
-#[derive(Debug, Error)]
-pub enum QuantityInputError {
-    #[error(transparent)]
-    Citation(#[from] CitationError),
-    #[error(transparent)]
-    Quantity(#[from] AssertionError),
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CandidateSourceRole {
+    Creator,
+    Audience,
+    Source,
+    SegmentCreator,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CandidateCitation {
+    Quote(CitationRef),
+    Source(CandidateSourceRole),
+    Inferred,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CandidatePredicate {
+    pub sense: AssertionPredicate,
+    pub citation: Option<CitationRef>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CandidateQuantityRef {
+    pub assertion: CandidateRef,
+    pub ordinal: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CandidateQuantityOf {
+    Entity(CandidateEntityRef),
+    Role(Box<str>),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CandidateQuantitySpans {
+    pub value: Option<CitationRef>,
+    pub unit: Option<CitationRef>,
+    pub of: Option<CitationRef>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CandidateQuantity {
+    parts: CandidateQuantityParts,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CandidateQuantityParts {
+    pub value: QuantityValue,
+    pub unit: QuantityUnit,
+    pub property: Box<str>,
+    pub of: Option<CandidateQuantityOf>,
+    pub approximate: bool,
+    pub subset_of: Option<CandidateQuantityRef>,
+    pub inferred: bool,
+    pub derived: bool,
+    pub spans: CandidateQuantitySpans,
 }
 
 impl CandidateQuantity {
-    pub fn new(
-        value: f64,
-        amount: CitationRef,
-        unit: Option<CitationRef>,
-        of: Option<CitationRef>,
-        approximate: bool,
-    ) -> Result<Self, ComposeReason> {
-        if !value.is_finite() {
+    pub fn new(parts: CandidateQuantityParts) -> Result<Self, ComposeReason> {
+        let (low, high) = match &parts.value {
+            QuantityValue::Value(value) => (value, value),
+            QuantityValue::Range { low, high } => (low, high),
+        };
+        let ordered = QuantityValue::compare_decimals(low, high).is_ok_and(|order| !order.is_gt());
+        if !ordered
+            || parts
+                .subset_of
+                .is_some_and(|reference| usize::from(reference.ordinal) >= MAX_QUANTITIES)
+        {
             return Err(ComposeReason::MalformedQuantity);
         }
-        Ok(Self {
-            value,
-            amount,
-            unit,
-            of,
-            approximate,
-        })
+        Ok(Self { parts })
     }
 
-    pub fn verify(
-        &self,
-        findings: &DetectedSpans,
-        text: &str,
-    ) -> Result<Quantity, QuantityInputError> {
-        let span =
-            |citation: CitationRef| citation.verify(findings, text).map(VerifiedCitation::span);
-        Ok(Quantity::new(
-            self.value,
-            span(self.amount)?,
-            self.unit.map(span).transpose()?,
-            self.of.map(span).transpose()?,
-            self.approximate,
-        )?)
+    #[must_use]
+    pub const fn parts(&self) -> &CandidateQuantityParts {
+        &self.parts
     }
 
     pub fn citations(&self) -> impl Iterator<Item = CitationRef> {
-        [Some(self.amount), self.unit, self.of]
-            .into_iter()
-            .flatten()
+        let spans = self.parts.spans;
+        [spans.value, spans.unit, spans.of].into_iter().flatten()
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CandidatePredicate {
-    Declared { id: PredicateId, surface: Span },
-    Unresolved { surface: Span },
+pub enum CandidateEntityRef {
+    Finding(SpanId),
+    Source(CandidateSourceRole),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CandidateEntity {
+    pub reference: CandidateEntityRef,
+    pub proposed_type: Option<AssertionEntityType>,
+    pub unnamed: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CandidateSlot {
-    SpanId(SpanId),
+    Entity(CandidateEntity),
     Literal {
-        citation: CitationRef,
-        value: AssertionLiteral,
+        text: Box<str>,
+        citation: CandidateCitation,
     },
-    Unresolved {
-        citation: CitationRef,
+    Quantity {
+        value: Box<CandidateQuantity>,
+        citation: CandidateCitation,
     },
-    SourceRole(SourceRole),
+    Time(Box<ProposedTime>),
+    Assertion {
+        target: CandidateRef,
+        citation: CandidateCitation,
+    },
 }
 
 impl CandidateSlot {
     #[must_use]
     pub const fn citation(&self) -> Option<CitationRef> {
         match self {
-            Self::SpanId(id) => Some(CitationRef::Finding(*id)),
-            Self::Literal { citation, .. } | Self::Unresolved { citation } => Some(*citation),
-            Self::SourceRole(_) => None,
+            Self::Entity(CandidateEntity {
+                reference: CandidateEntityRef::Finding(id),
+                ..
+            }) => Some(CitationRef::Finding(*id)),
+            Self::Literal { citation, .. }
+            | Self::Quantity { citation, .. }
+            | Self::Assertion { citation, .. } => match citation {
+                CandidateCitation::Quote(citation) => Some(*citation),
+                CandidateCitation::Source(_) | CandidateCitation::Inferred => None,
+            },
+            Self::Time(time) => time.citation(),
+            Self::Entity(_) => None,
+        }
+    }
+
+    fn allows(&self, slot: StructuralSlot) -> bool {
+        use StructuralSlot::*;
+
+        match self {
+            Self::Entity(_) => matches!(
+                slot,
+                Subject
+                    | Object
+                    | Recipient
+                    | Participant
+                    | Origin
+                    | Destination
+                    | Location
+                    | About
+                    | Qualifiers
+            ),
+            Self::Literal { .. } => !matches!(slot, About | Time | Quantity),
+            Self::Quantity { .. } => {
+                matches!(slot, Object | Origin | Destination | Quantity | Qualifiers)
+            }
+            Self::Time(_) => matches!(slot, Time | Qualifiers),
+            Self::Assertion { .. } => matches!(
+                slot,
+                Subject | Object | Content | Reason | Condition | Qualifiers
+            ),
+        }
+    }
+
+    fn remap_references(&mut self, map: &impl Fn(CandidateRef) -> CandidateRef) {
+        match self {
+            Self::Assertion { target, .. } => *target = map(*target),
+            Self::Quantity { value, .. } => {
+                if let Some(reference) = &mut value.parts.subset_of {
+                    reference.assertion = map(reference.assertion);
+                }
+            }
+            Self::Time(time) => time.usage.remap_reference(map),
+            Self::Entity(_) | Self::Literal { .. } => {}
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct CandidateRole {
-    pub role: SlotRole,
-    pub value: CandidateSlot,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CandidateRole {
+    Slot {
+        slot: StructuralSlot,
+        value: CandidateSlot,
+    },
+    Content {
+        value: CandidateSlot,
+        question: Option<Question>,
+    },
+    Reason {
+        value: CandidateSlot,
+        purpose: Option<bool>,
+    },
+    Qualifier {
+        label: Box<str>,
+        value: CandidateSlot,
+    },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProposedTimeUse {
-    Event,
-    ValidFrom,
-    ValidUntil,
+impl CandidateRole {
+    #[must_use]
+    pub const fn slot(&self) -> StructuralSlot {
+        match self {
+            Self::Slot { slot, .. } => *slot,
+            Self::Content { .. } => StructuralSlot::Content,
+            Self::Reason { .. } => StructuralSlot::Reason,
+            Self::Qualifier { .. } => StructuralSlot::Qualifiers,
+        }
+    }
+
+    #[must_use]
+    pub const fn value(&self) -> &CandidateSlot {
+        match self {
+            Self::Slot { value, .. }
+            | Self::Content { value, .. }
+            | Self::Reason { value, .. }
+            | Self::Qualifier { value, .. } => value,
+        }
+    }
+
+    fn value_mut(&mut self) -> &mut CandidateSlot {
+        match self {
+            Self::Slot { value, .. }
+            | Self::Content { value, .. }
+            | Self::Reason { value, .. }
+            | Self::Qualifier { value, .. } => value,
+        }
+    }
+
+    fn validate(&self) -> Result<(), ComposeReason> {
+        if !self.value().allows(self.slot()) {
+            return Err(ComposeReason::InvalidSlot);
+        }
+        match self {
+            Self::Slot {
+                slot: StructuralSlot::Content | StructuralSlot::Reason | StructuralSlot::Qualifiers,
+                ..
+            } => Err(ComposeReason::InvalidSlot),
+            Self::Qualifier { label, .. } => check_text(label, 256),
+            _ => Ok(()),
+        }?;
+        if let CandidateSlot::Literal { text, .. } = self.value() {
+            check_text(text, MAX_SLOT_SPAN_BYTES)?;
+        }
+        Ok(())
+    }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum ProposedTime {
-    Expression {
-        expression: TimeExpression,
-        use_as: ProposedTimeUse,
-        quote: CitationRef,
-    },
-    BetweenAssertions {
-        start: u32,
-        end: u32,
-        quote: CitationRef,
-    },
-    AfterAssertion {
-        anchor: u32,
-        quote: CitationRef,
-    },
-    ObservedAsOf,
-    Unanchored {
-        quote: CitationRef,
-    },
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProposedTime {
+    value: AssertionTime,
+    usage: ProposedTimeUse,
+    citation: Option<CitationRef>,
 }
 
 impl ProposedTime {
-    #[must_use]
-    pub const fn citation(&self) -> Option<CitationRef> {
-        match self {
-            Self::Expression { quote, .. }
-            | Self::BetweenAssertions { quote, .. }
-            | Self::AfterAssertion { quote, .. }
-            | Self::Unanchored { quote } => Some(*quote),
-            Self::ObservedAsOf => None,
+    pub fn new(
+        value: AssertionTime,
+        usage: ProposedTimeUse,
+        citation: Option<CitationRef>,
+    ) -> Result<Self, ComposeReason> {
+        if value.anchor().is_some() || value.span().is_some() != citation.is_some() {
+            return Err(ComposeReason::MalformedTime);
         }
+        Ok(Self {
+            value,
+            usage,
+            citation,
+        })
     }
 
-    pub fn verify_quote<'a>(
-        &self,
-        findings: &'a DetectedSpans,
-        text: &'a str,
-    ) -> Result<Option<VerifiedCitation<'a>>, CitationError> {
-        let Some(citation) = self.citation() else {
-            return Ok(None);
-        };
-        let verified = citation.verify(findings, text)?;
-        if let Self::Expression { expression, .. } = self {
-            if expression.quote() != verified.span() {
-                return Err(CitationError::MismatchedTimeQuote);
-            }
-        }
-        Ok(Some(verified))
+    #[must_use]
+    pub const fn value(&self) -> &AssertionTime {
+        &self.value
     }
+
+    #[must_use]
+    pub const fn usage(&self) -> &ProposedTimeUse {
+        &self.usage
+    }
+
+    #[must_use]
+    pub const fn citation(&self) -> Option<CitationRef> {
+        self.citation
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CandidateAttributionAgent {
+    Entity(CandidateEntityRef),
+    Literal(Box<str>),
+    Source(CandidateSourceRole),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CandidateAttribution {
+    pub agent: CandidateAttributionAgent,
+    pub basis: AttributionBasis,
+    pub span: Option<CitationRef>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CandidateLink {
+    pub kind: LinkKind,
+    pub target: CandidateRef,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
@@ -353,140 +515,198 @@ pub enum ComposeReason {
     MalformedQuantity,
     #[error("candidate exceeds its limit")]
     LimitExceeded,
+    #[error("candidate schema generation does not match the pinned schema")]
+    SchemaMismatch,
+    #[error("structural slot does not accept this filler")]
+    InvalidSlot,
+    #[error("candidate refers to context outside the window")]
+    InvalidReference,
+    #[error("candidate identity is duplicated in this window")]
+    DuplicateIdentity,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssertionCandidate {
-    evidence: Box<[CitationRef]>,
-    reporter: Option<CandidateSlot>,
-    predicate: CandidatePredicate,
-    fact_type: FactType,
-    roles: Box<[CandidateRole]>,
-    quantities: Box<[CandidateQuantity]>,
-    polarity: Polarity,
-    modality: Modality,
-    times: Box<[ProposedTime]>,
+    parts: Box<AssertionCandidateParts>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssertionCandidateParts {
+    pub id: u32,
+    pub text: Box<str>,
+    pub span: CitationRef,
+    pub kind: AssertionKind,
+    pub predicate: Option<CandidatePredicate>,
+    pub roles: Vec<CandidateRole>,
+    pub circumstances: Vec<CandidateRole>,
+    pub polarity: Polarity,
+    pub modality: Modality,
+    pub recurrence: Recurrence,
+    pub attribution: Vec<CandidateAttribution>,
+    pub links: Vec<CandidateLink>,
+    pub nested: bool,
+    pub schema_generation: SchemaGenerationId,
 }
 
 impl AssertionCandidate {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        evidence: Vec<CitationRef>,
-        reporter: Option<CandidateSlot>,
-        predicate: CandidatePredicate,
-        fact_type: FactType,
-        mut roles: Vec<CandidateRole>,
-        quantities: Vec<CandidateQuantity>,
-        polarity: Polarity,
-        modality: Modality,
-        times: Vec<ProposedTime>,
-    ) -> Result<Self, ComposeReason> {
-        if evidence.len() > MAX_FACT_TEXT_SPANS
-            || quantities.len() > MAX_QUANTITIES
-            || roles.len() > usize::from(u16::MAX) + 1
-            || times.len() > MAX_TIME_PROPOSALS
+    pub fn new(parts: AssertionCandidateParts) -> Result<Self, ComposeReason> {
+        if parts.id == 0 {
+            return Err(ComposeReason::MalformedCandidate);
+        }
+        check_text(&parts.text, MAX_TEXT_BYTES)?;
+        if parts.roles.len().saturating_add(parts.circumstances.len()) > MAX_SLOT_FILLERS
+            || parts.attribution.len() > MAX_ATTRIBUTION
+            || parts.links.len() > MAX_LINKS
         {
             return Err(ComposeReason::LimitExceeded);
         }
-        if evidence.is_empty() {
-            return Err(ComposeReason::MalformedCitation);
+        for step in &parts.attribution {
+            if let CandidateAttributionAgent::Literal(text) = &step.agent {
+                check_text(text, MAX_TEXT_BYTES)?;
+            }
         }
-        roles.sort_unstable_by_key(|role| role.role);
-        if roles.windows(2).any(|pair| pair[0].role == pair[1].role) {
-            return Err(ComposeReason::MalformedCandidate);
+        let mut single_slots = [None; 4];
+        let mut quantity_count = 0;
+        for (is_circumstance, field) in parts
+            .roles
+            .iter()
+            .map(|field| (false, field))
+            .chain(parts.circumstances.iter().map(|field| (true, field)))
+        {
+            let slot = field.slot();
+            if is_circumstance
+                != matches!(
+                    slot,
+                    StructuralSlot::Location
+                        | StructuralSlot::Time
+                        | StructuralSlot::Reason
+                        | StructuralSlot::Manner
+                        | StructuralSlot::Condition
+                        | StructuralSlot::Quantity
+                )
+                || (parts.predicate.is_some() && slot == StructuralSlot::About)
+            {
+                return Err(ComposeReason::InvalidSlot);
+            }
+            field.validate()?;
+            if slot.is_single() {
+                if single_slots.contains(&Some(slot)) {
+                    return Err(ComposeReason::InvalidSlot);
+                }
+                let free = single_slots
+                    .iter_mut()
+                    .find(|slot| slot.is_none())
+                    .ok_or(ComposeReason::InvalidSlot)?;
+                *free = Some(slot);
+            }
+            if matches!(field.value(), CandidateSlot::Quantity { .. }) {
+                quantity_count += 1;
+            }
+        }
+        if quantity_count > MAX_QUANTITIES {
+            return Err(ComposeReason::LimitExceeded);
         }
         Ok(Self {
-            evidence: evidence.into_boxed_slice(),
-            reporter,
-            predicate,
-            fact_type,
-            roles: roles.into_boxed_slice(),
-            quantities: quantities.into_boxed_slice(),
-            polarity,
-            modality,
-            times: times.into_boxed_slice(),
+            parts: Box::new(parts),
         })
     }
 
     #[must_use]
-    pub fn evidence(&self) -> &[CitationRef] {
-        &self.evidence
+    pub const fn parts(&self) -> &AssertionCandidateParts {
+        &self.parts
     }
 
     #[must_use]
-    pub const fn reporter(&self) -> Option<&CandidateSlot> {
-        self.reporter.as_ref()
+    pub const fn id(&self) -> u32 {
+        self.parts.id
+    }
+
+    pub fn fields(&self) -> impl Iterator<Item = &CandidateRole> {
+        self.parts.roles.iter().chain(&self.parts.circumstances)
     }
 
     #[must_use]
-    pub const fn predicate(&self) -> CandidatePredicate {
-        self.predicate
+    pub fn filler_count(&self) -> usize {
+        self.parts.roles.len() + self.parts.circumstances.len()
     }
 
-    #[must_use]
-    pub const fn fact_type(&self) -> FactType {
-        self.fact_type
+    pub fn remap(&mut self, id: std::num::NonZeroU32, map: impl Fn(CandidateRef) -> CandidateRef) {
+        self.parts.id = id.get();
+        self.remap_references(map);
     }
 
-    #[must_use]
-    pub fn roles(&self) -> &[CandidateRole] {
-        &self.roles
-    }
-
-    #[must_use]
-    pub fn quantities(&self) -> &[CandidateQuantity] {
-        &self.quantities
-    }
-
-    #[must_use]
-    pub const fn polarity(&self) -> Polarity {
-        self.polarity
-    }
-
-    #[must_use]
-    pub const fn modality(&self) -> Modality {
-        self.modality
-    }
-
-    #[must_use]
-    pub fn times(&self) -> &[ProposedTime] {
-        &self.times
-    }
-
-    pub fn remap_time_references(&mut self, map: impl Fn(u32) -> u32) {
-        for time in &mut self.times {
-            match time {
-                ProposedTime::Expression { expression, .. } => {
-                    expression.remap_assertion_anchor(&map)
-                }
-                ProposedTime::BetweenAssertions { start, end, .. } => {
-                    *start = map(*start);
-                    *end = map(*end);
-                }
-                ProposedTime::AfterAssertion { anchor, .. } => *anchor = map(*anchor),
-                ProposedTime::ObservedAsOf | ProposedTime::Unanchored { .. } => {}
-            }
+    pub fn remap_references(&mut self, map: impl Fn(CandidateRef) -> CandidateRef) {
+        let parts = self.parts.as_mut();
+        for field in parts.roles.iter_mut().chain(&mut parts.circumstances) {
+            field.value_mut().remap_references(&map);
+        }
+        for link in &mut self.parts.links {
+            link.target = map(link.target);
         }
     }
 
-    pub fn citations(&self) -> impl Iterator<Item = CitationRef> + '_ {
-        let surface = match self.predicate {
-            CandidatePredicate::Declared { surface, .. }
-            | CandidatePredicate::Unresolved { surface } => surface,
-        };
-        self.evidence
+    pub fn references(&self) -> impl Iterator<Item = CandidateRef> + '_ {
+        self.parts
+            .links
             .iter()
-            .copied()
-            .chain(std::iter::once(CitationRef::Text(surface)))
-            .chain(self.reporter.iter().filter_map(CandidateSlot::citation))
-            .chain(self.roles.iter().filter_map(|role| role.value.citation()))
-            .chain(
-                self.quantities
-                    .iter()
-                    .flat_map(CandidateQuantity::citations),
-            )
-            .chain(self.times.iter().filter_map(ProposedTime::citation))
+            .map(|link| link.target)
+            .chain(self.fields().filter_map(|field| match field.value() {
+                CandidateSlot::Assertion { target, .. } => Some(*target),
+                CandidateSlot::Quantity { value, .. } => {
+                    value.parts.subset_of.map(|reference| reference.assertion)
+                }
+                CandidateSlot::Time(time) => time.usage.target(),
+                _ => None,
+            }))
     }
+
+    pub fn citations(&self) -> impl Iterator<Item = CitationRef> + '_ {
+        std::iter::once(self.parts.span)
+            .chain(
+                self.parts
+                    .predicate
+                    .iter()
+                    .filter_map(|predicate| predicate.citation),
+            )
+            .chain(self.fields().flat_map(|field| {
+                let filler = field.value();
+                let quantity = match filler {
+                    CandidateSlot::Quantity { value, .. } => Some(value),
+                    _ => None,
+                };
+                filler
+                    .citation()
+                    .into_iter()
+                    .chain(quantity.into_iter().flat_map(|value| {
+                        let entity = match value.parts.of {
+                            Some(CandidateQuantityOf::Entity(CandidateEntityRef::Finding(id))) => {
+                                Some(CitationRef::Finding(id))
+                            }
+                            _ => None,
+                        };
+                        value.citations().chain(entity)
+                    }))
+            }))
+            .chain(self.parts.attribution.iter().flat_map(|step| {
+                let agent = match step.agent {
+                    CandidateAttributionAgent::Entity(CandidateEntityRef::Finding(id)) => {
+                        Some(CitationRef::Finding(id))
+                    }
+                    _ => None,
+                };
+                step.span.into_iter().chain(agent)
+            }))
+    }
+}
+
+fn check_text(text: &str, limit: usize) -> Result<(), ComposeReason> {
+    if text.len() > limit {
+        return Err(ComposeReason::LimitExceeded);
+    }
+    if text.trim().is_empty() {
+        return Err(ComposeReason::MalformedCandidate);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -540,7 +760,7 @@ impl ComposedAssertions {
         let role_count = outcomes
             .iter()
             .map(|row| match &row.outcome {
-                CandidateOutcome::Decoded(candidate) => candidate.roles().len(),
+                CandidateOutcome::Decoded(candidate) => candidate.filler_count(),
                 CandidateOutcome::Rejected(_) => 0,
             })
             .sum();

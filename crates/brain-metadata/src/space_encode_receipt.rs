@@ -4,48 +4,19 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AdmitRows, ComposeDisposition,
-    ComposeReason, ComposedAssertions, DerivationError, DerivationKey, DerivationReceipt,
-    DetectedSpans, SchemaGenerationId, SlotDowngrade, StageState,
+    AdmissionDisposition, AdmissionReason, ComposeReason, DerivationKey, DerivationReceipt,
+    SchemaGenerationId, StageState,
 };
+use brain_core::nodes::SourceContext;
 use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, SpaceId};
 use brain_storage::wal::payload::{SpaceEncodeEffects, SpaceEncodePayload};
 use brain_storage::{wal::Lsn, NamespaceUuid, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::assertion_ports::OwnerRefusal;
-
-/// Every rejected compose ordinal keeps its reason in the final disposition.
-pub fn build_derivation_receipt(
-    findings: &DetectedSpans,
-    composed: &ComposedAssertions,
-    mut decoded_outcomes: Vec<AdmitReceiptRow>,
-    downgrades: Vec<SlotDowngrade>,
-) -> Result<DerivationReceipt, OwnerRefusal> {
-    let compose = composed.receipt_rows(findings)?;
-    let rejected = compose
-        .outcomes()
-        .iter()
-        .filter_map(|row| match row.outcome {
-            ComposeDisposition::Decoded => None,
-            ComposeDisposition::Rejected(reason) => Some(AdmitReceiptRow {
-                ordinal: row.ordinal,
-                disposition: AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-                    reason,
-                )),
-            }),
-        });
-    if decoded_outcomes.len() != compose.outcomes().len() - rejected.clone().count() {
-        return Err(DerivationError::CandidateCount.into());
-    }
-    decoded_outcomes.extend(rejected);
-    let admit = AdmitRows::new(decoded_outcomes, downgrades)?;
-    Ok(DerivationReceipt::new(
-        StageState::Completed(findings.clone().into_findings()),
-        StageState::Completed(compose),
-        StageState::Completed(admit),
-    )?)
-}
+use crate::tables::entity_mention::SubjectDataKeys;
+use crate::tables::memory::MemoryMetadata;
+use crate::tables::memory_payload::MemoryPayloadError;
 
 pub struct DerivationSummary<'a> {
     key: DerivationKey,
@@ -121,6 +92,16 @@ impl<'a> DerivationSummary<'a> {
                     invalid_role_shape = counts.invalid_role_shape,
                     incompatible_value = counts.incompatible_value,
                     invalid_assertion = counts.invalid_assertion,
+                    compose_schema_mismatch = counts.compose_schema_mismatch,
+                    compose_invalid_slot = counts.compose_invalid_slot,
+                    compose_invalid_reference = counts.compose_invalid_reference,
+                    compose_duplicate_identity = counts.compose_duplicate_identity,
+                    duplicate_identity = counts.duplicate_identity,
+                    out_of_scope_reference = counts.out_of_scope_reference,
+                    stale_reference = counts.stale_reference,
+                    invalid_link = counts.invalid_link,
+                    invalid_time_anchor = counts.invalid_time_anchor,
+                    invalid_quantity_reference = counts.invalid_quantity_reference,
                     refusal = refusal.map(refusal_code),
                     "assertion derivation"
                 );
@@ -181,6 +162,16 @@ struct AdmissionCounts {
     invalid_role_shape: usize,
     incompatible_value: usize,
     invalid_assertion: usize,
+    compose_schema_mismatch: usize,
+    compose_invalid_slot: usize,
+    compose_invalid_reference: usize,
+    compose_duplicate_identity: usize,
+    duplicate_identity: usize,
+    out_of_scope_reference: usize,
+    stale_reference: usize,
+    invalid_link: usize,
+    invalid_time_anchor: usize,
+    invalid_quantity_reference: usize,
 }
 
 impl AdmissionCounts {
@@ -199,6 +190,10 @@ impl AdmissionCounts {
                 }
                 ComposeReason::MalformedQuantity => &mut self.malformed_quantity,
                 ComposeReason::LimitExceeded => &mut self.limit_exceeded,
+                ComposeReason::SchemaMismatch => &mut self.compose_schema_mismatch,
+                ComposeReason::InvalidSlot => &mut self.compose_invalid_slot,
+                ComposeReason::InvalidReference => &mut self.compose_invalid_reference,
+                ComposeReason::DuplicateIdentity => &mut self.compose_duplicate_identity,
             },
             AdmissionReason::InvalidCitation => &mut self.invalid_citation,
             AdmissionReason::InvalidReference => &mut self.invalid_reference,
@@ -206,6 +201,12 @@ impl AdmissionCounts {
             AdmissionReason::InvalidRoleShape => &mut self.invalid_role_shape,
             AdmissionReason::IncompatibleValue => &mut self.incompatible_value,
             AdmissionReason::InvalidAssertion => &mut self.invalid_assertion,
+            AdmissionReason::DuplicateIdentity => &mut self.duplicate_identity,
+            AdmissionReason::OutOfScopeReference => &mut self.out_of_scope_reference,
+            AdmissionReason::StaleReference => &mut self.stale_reference,
+            AdmissionReason::InvalidLink => &mut self.invalid_link,
+            AdmissionReason::InvalidTimeAnchor => &mut self.invalid_time_anchor,
+            AdmissionReason::InvalidQuantityReference => &mut self.invalid_quantity_reference,
         };
         *count += 1;
     }
@@ -220,7 +221,7 @@ const GENERATION: Range<usize> = 36..52;
 const LOCAL_NAMESPACE: Range<usize> = 52..56;
 const REQUEST_ID: Range<usize> = 56..72;
 const DIGEST: Range<usize> = 72..104;
-const OPERATION_TIME: Range<usize> = 104..112;
+const INGESTED_AT: Range<usize> = 104..112;
 const SOURCE_LSN: Range<usize> = 112..120;
 const MEMORY_ID: Range<usize> = 120..136;
 const SESSION: Range<usize> = 136..144;
@@ -333,7 +334,7 @@ pub fn bind_content_hit_in_txn(
     txn: &WriteTransaction,
     request: &ContentHitRequest,
     has_active_schema: bool,
-    keys: Option<&dyn crate::tables::entity_mention::SubjectDataKeys>,
+    keys: Option<&dyn SubjectDataKeys>,
 ) -> Result<ContentHitBinding, SpaceEncodeReceiptError> {
     use crate::tables::{fingerprint as fp, memory::MEMORIES_TABLE};
     let key: [u8; 16] = request.request_id.into();
@@ -411,7 +412,7 @@ pub fn bind_content_hit_in_txn(
         namespace: request.namespace,
         request_id: request.request_id,
         request_digest: request.request_digest,
-        operation_time_unix_nanos: 0,
+        ingested_at: row.ingested_at,
         outcome: ReceiptOutcome::content_hit(Lsn(row.encoded_at_lsn), has_active_schema)?,
         memory_id,
         session_id: request.session_id,
@@ -463,7 +464,7 @@ pub struct SpaceEncodeReceipt {
     namespace: NamespaceId,
     request_id: RequestId,
     request_digest: [u8; 32],
-    operation_time_unix_nanos: u64,
+    ingested_at: u64,
     outcome: ReceiptOutcome,
     memory_id: MemoryId,
     session_id: SessionId,
@@ -489,7 +490,7 @@ impl SpaceEncodeReceipt {
             namespace,
             request_id: record.native_request_id(),
             request_digest: body.request_hash,
-            operation_time_unix_nanos: body.created_at_unix_nanos,
+            ingested_at: body.created_at_unix_nanos,
             outcome: ReceiptOutcome::insert(lsn, record.effects())?,
             memory_id: body.memory_id,
             session_id: body.session_id,
@@ -519,9 +520,7 @@ impl SpaceEncodeReceipt {
             return Err(Error::InvalidEncoding);
         }
         if self.was_deduplicated()
-            && (self.operation_time_unix_nanos != 0
-                || self.kind != MemoryKind::Episodic
-                || self.salience_bits != 0.5f32.to_bits())
+            && (self.kind != MemoryKind::Episodic || self.salience_bits != 0.5f32.to_bits())
         {
             return Err(Error::InvalidEncoding);
         }
@@ -588,8 +587,26 @@ impl SpaceEncodeReceipt {
     }
 
     #[must_use]
-    pub const fn operation_time_unix_nanos(&self) -> u64 {
-        self.operation_time_unix_nanos
+    pub const fn ingested_at(&self) -> u64 {
+        self.ingested_at
+    }
+
+    /// Open the original source context from its authorized memory revision.
+    pub fn open_source_context(
+        &self,
+        row: &MemoryMetadata,
+        keys: Option<&dyn SubjectDataKeys>,
+        text: &str,
+    ) -> Result<Option<SourceContext>, MemoryPayloadError> {
+        if row.memory_id() != self.memory_id
+            || row.namespace_id != self.namespace.raw()
+            || row.space_id() != self.identity.space()
+            || row.encoded_at_lsn != self.source_lsn().raw()
+            || row.ingested_at != self.ingested_at
+        {
+            return Err(MemoryPayloadError::NoRow);
+        }
+        row.open_source_context(keys, text)
     }
 
     #[must_use]
@@ -625,7 +642,7 @@ impl SpaceEncodeReceipt {
         bytes[LOCAL_NAMESPACE].copy_from_slice(&self.namespace.raw().to_le_bytes());
         bytes[REQUEST_ID].copy_from_slice(self.request_id.0.as_bytes());
         bytes[DIGEST].copy_from_slice(&self.request_digest);
-        bytes[OPERATION_TIME].copy_from_slice(&self.operation_time_unix_nanos.to_le_bytes());
+        bytes[INGESTED_AT].copy_from_slice(&self.ingested_at.to_le_bytes());
         bytes[SOURCE_LSN].copy_from_slice(&self.source_lsn().raw().to_le_bytes());
         bytes[MEMORY_ID].copy_from_slice(&self.memory_id.to_be_bytes());
         bytes[SESSION].copy_from_slice(&self.session_id.raw().to_le_bytes());
@@ -664,7 +681,7 @@ impl SpaceEncodeReceipt {
             namespace: NamespaceId::from(u32::from_le_bytes(field(bytes, LOCAL_NAMESPACE))),
             request_id: RequestId::from(field(bytes, REQUEST_ID)),
             request_digest: field(bytes, DIGEST),
-            operation_time_unix_nanos: u64::from_le_bytes(field(bytes, OPERATION_TIME)),
+            ingested_at: u64::from_le_bytes(field(bytes, INGESTED_AT)),
             outcome: match bytes[OUTCOME] {
                 0 => ReceiptOutcome::insert(
                     Lsn(u64::from_le_bytes(field(bytes, SOURCE_LSN))),
@@ -790,7 +807,7 @@ mod tests {
             namespace: NamespaceId::from(17),
             request_id: RequestId::from([39; 16]),
             request_digest: [22; 32],
-            operation_time_unix_nanos: 4_248,
+            ingested_at: 4_248,
             outcome: ReceiptOutcome::insert(Lsn(lsn), SpaceEncodeEffects::derivations(true))
                 .unwrap(),
             memory_id: MemoryId::pack(17, slot, 1),
@@ -833,7 +850,6 @@ mod tests {
                 original.has_active_schema(),
             )
             .unwrap(),
-            operation_time_unix_nanos: 0,
             ..original
         }
         .checked()
@@ -846,6 +862,7 @@ mod tests {
         let hit = content_receipt(insert);
         assert_eq!(hit.lsn(), Lsn::ZERO);
         assert_eq!(hit.source_lsn(), insert.lsn());
+        assert_eq!(hit.ingested_at(), insert.ingested_at());
         assert!(hit.was_deduplicated());
         assert!(hit.queued_stages().next().is_none());
         assert_eq!(SpaceEncodeReceipt::decode(&hit.encode()).unwrap(), hit);
@@ -885,7 +902,7 @@ mod tests {
         let mut bytes = insert.encode();
         bytes[EFFECTS.start + 1] = 0;
         assert!(SpaceEncodeReceipt::decode(&bytes).is_err());
-        for (offset, value) in [(EFFECTS.start, 2), (KIND, 1), (OPERATION_TIME.start, 1)] {
+        for (offset, value) in [(EFFECTS.start, 2), (KIND, 1)] {
             let mut bytes = hit.encode();
             bytes[offset] = value;
             assert!(SpaceEncodeReceipt::decode(&bytes).is_err());
@@ -915,7 +932,7 @@ mod tests {
             response_payload: vec![],
             deduplicate: false,
             content_hash: None,
-            created_at_unix_nanos: expected.operation_time_unix_nanos(),
+            created_at_unix_nanos: expected.ingested_at(),
             subject: None,
             tier: 1,
         };
@@ -1006,7 +1023,7 @@ mod tests {
         let loaded = lookup(&db, expected).unwrap().unwrap();
         assert_eq!(loaded, expected);
         assert_eq!(loaded.memory_id(), MemoryId::pack(17, 0, 1));
-        assert_eq!(loaded.operation_time_unix_nanos(), 4_248);
+        assert_eq!(loaded.ingested_at(), 4_248);
         assert_eq!(loaded.lsn(), Lsn(123));
         assert_eq!(loaded.request_digest(), &[22; 32]);
     }
@@ -1038,7 +1055,7 @@ mod tests {
                 ..original
             },
             SpaceEncodeReceipt {
-                operation_time_unix_nanos: 4_249,
+                ingested_at: 4_249,
                 ..original
             },
             SpaceEncodeReceipt {

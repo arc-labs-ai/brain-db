@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{MemoryId, SessionId, SpaceId};
 
-use super::source_context::SourceContext;
+use super::default_assertion::{IngestedAt, SourceContext};
 
 /// Three durable kinds. The kind sets the memory's salience half-life.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -50,7 +50,7 @@ impl Default for Salience {
 /// A stored memory, as returned by recall and other read operations.
 ///
 /// This is the "fully hydrated" view.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Memory {
     pub id: MemoryId,
     pub space: SpaceId,
@@ -58,11 +58,10 @@ pub struct Memory {
     pub kind: MemoryKind,
     pub salience: Salience,
     pub text: Option<String>,
-    pub created_at_unix_ms: u64,
+    /// Brain's timestamp for the accepted write.
+    pub ingested_at: IngestedAt,
     pub last_accessed_at_unix_ms: u64,
-    /// Source fields supplied alongside the utterance. The recorded clock
-    /// stays in `created_at_unix_ms`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Provenance supplied alongside the utterance, including its creation time when known.
     pub source_context: Option<SourceContext>,
 }
 

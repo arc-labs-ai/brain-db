@@ -36,12 +36,13 @@
 //! writes the row outright, because it runs under a freshly reserved memory id
 //! where no bundle can exist yet (see [`put_sync_artifact`]).
 
+use brain_core::nodes::assertion_derivation::{AssertionId, DerivationKey};
 use brain_core::nodes::assertion_derivation::{
     MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
 };
-use brain_core::nodes::source_context::SourceContext;
 use brain_core::nodes::statement::EvidenceSpan;
-use brain_core::time::{EventTime, SourceTime};
+use brain_core::nodes::CreatedAt;
+use brain_core::nodes::SourceContext;
 use brain_core::MemoryId;
 use brain_metadata::tables::lexical_postings::{
     lexical_key, LexicalPostingsError, PostingsReader, LEXICAL_FORWARD_TABLE,
@@ -63,7 +64,8 @@ use brain_protocol::envelope::response::{
     EncodeStageKeywordField, EncodeStageRecord,
 };
 use brain_protocol::ops::assertion_read::{
-    AssertionInspectRow, AssertionInspectView, PromotedEventTime, ASSERTION_INSPECT_MAX_ROWS,
+    AssertionInspectRow, AssertionInspectView, AssertionTimeAnchorView, CreatedAtView,
+    PromotedAssertionView, PromotedTimeView, ASSERTION_INSPECT_MAX_ROWS,
     DERIVATION_RECEIPT_MAX_ROWS,
 };
 use brain_protocol::ops::memory::{
@@ -158,14 +160,11 @@ impl<'a> InspectArtifactSource<'a> {
 
         let source_context = self
             .row
-            .open_source_context(Some(self.keys))
+            .open_source_context(Some(self.keys), self.text)
             .map_err(inspect_storage)?;
-        let said_at = source_context
-            .as_ref()
-            .and_then(SourceContext::said_at)
-            .copied();
+        let created_at = source_context.as_ref().and_then(SourceContext::created_at);
         if let Some(record) = &mut artifact.record {
-            record.said_at = said_at;
+            record.created_at = created_at.map(Into::into);
         }
 
         let table = SpaceAssertionTable::new(
@@ -251,7 +250,12 @@ impl<'a> InspectArtifactSource<'a> {
 
         let mut occurrences = TraceSection::default();
         let mut relationships = TraceSection::default();
-        self.documents(&mut sample, &mut occurrences, &mut relationships, said_at)?;
+        self.documents(
+            &mut sample,
+            &mut occurrences,
+            &mut relationships,
+            created_at,
+        )?;
         let (mut posting_membership, indexed_terms, native_state) = self.postings(&mut sample)?;
         self.fact_memberships(&mut sample, &mut posting_membership)?;
         let neighbours = self.neighbours(&mut sample)?;
@@ -289,7 +293,7 @@ impl<'a> InspectArtifactSource<'a> {
         sample: &mut InspectSample,
         occurrences: &mut TraceSection<InspectOccurrence>,
         relationships: &mut TraceSection<InspectRelationshipDocument>,
-        said_at: Option<SourceTime>,
+        created_at: Option<&CreatedAt>,
     ) -> Result<(), OpError> {
         use InspectProjection::*;
         use InspectSieveReason::*;
@@ -358,10 +362,10 @@ impl<'a> InspectArtifactSource<'a> {
                     let row = match (seed, proof, span) {
                         (_, _, None) => Err(MissingCitation),
                         (Some(seed), Some(proof), Some(span)) => {
-                            self.occurrence(seed, Some(proof), span, said_at, sample)?
+                            self.occurrence(seed, Some(proof), span, created_at, sample)?
                         }
                         (Some(seed), None, Some(span)) if event.is_none() => {
-                            self.occurrence(seed, None, span, said_at, sample)?
+                            self.occurrence(seed, None, span, created_at, sample)?
                         }
                         (_, None, _) if !events.complete => Err(WorkLimit),
                         (_, None, _) if event.is_some() => Err(NotLive),
@@ -441,7 +445,7 @@ impl<'a> InspectArtifactSource<'a> {
         seed: &brain_metadata::OccurrenceSeed,
         proof: Option<&EventPosting>,
         citation: TraceCitation,
-        said_at: Option<SourceTime>,
+        created_at: Option<&CreatedAt>,
         sample: &mut InspectSample,
     ) -> Result<Result<InspectOccurrence, InspectSieveReason>, OpError> {
         use brain_metadata::{OccurrenceKind, OccurrenceRole};
@@ -551,40 +555,23 @@ impl<'a> InspectArtifactSource<'a> {
                 OccurrenceKind::Attribute => InspectOccurrenceKind::Attribute,
             },
             predicate_id,
-            said_at,
-            event_time,
+            created_at: created_at.map(Into::into),
+            promoted_assertion: event_time,
             mentions: (mentions.observed != 0).then_some(mentions),
         }))
     }
 
-    fn occurrence_time(&self, proof: &EventPosting) -> Result<Option<PromotedEventTime>, OpError> {
+    fn occurrence_time(
+        &self,
+        proof: &EventPosting,
+    ) -> Result<Option<PromotedAssertionView>, OpError> {
         let Some(time) = proof.assertion_time() else {
-            return Ok(None);
-        };
-        let Some(EventTime::Resolved {
-            interval,
-            precision,
-            approximate,
-            quote,
-            anchor,
-        }) = time.event_time().map_err(inspect_storage)?
-        else {
             return Ok(None);
         };
         let id = time
             .assertion_id(self.row.memory_id())
             .map_err(inspect_storage)?;
-        PromotedEventTime::new(
-            id,
-            interval,
-            precision,
-            approximate,
-            quote,
-            anchor,
-            Some(self.text),
-        )
-        .map(Some)
-        .map_err(inspect_storage)
+        project_promoted_assertion(id, time, Some(self.text)).map(Some)
     }
 
     fn neighbours(
@@ -763,7 +750,7 @@ impl<'a> InspectArtifactSource<'a> {
         };
         if let Some(speaker) = self
             .row
-            .open_speaker(Some(self.keys))
+            .open_creator(Some(self.keys), self.text)
             .map_err(inspect_storage)?
         {
             let digest = key.speaker_digest(&speaker);
@@ -1718,8 +1705,8 @@ pub fn sync_record(
     memory_id: [u8; 16],
     kind_byte: u8,
     salience: f32,
-    created_at_unix_nanos: u64,
-    said_at: Option<SourceTime>,
+    ingested_at: u64,
+    created_at: Option<&CreatedAt>,
     vector_dim: u32,
     text_len: u32,
 ) -> EncodeStageRecord {
@@ -1729,12 +1716,52 @@ pub fn sync_record(
         memory_id: u128::from_be_bytes(memory_id),
         kind: kind_byte,
         salience,
-        created_at_unix_nanos,
-        said_at,
+        ingested_at,
+        created_at: created_at.map(CreatedAtView::from),
         vector_dim,
         text_len,
         lsn: 0,
     }
+}
+
+/// Project the packed time and scoped anchor carried by the winning posting.
+pub fn project_promoted_assertion(
+    id: AssertionId,
+    posting: brain_metadata::EventPostingTime,
+    visible_text: Option<&str>,
+) -> Result<PromotedAssertionView, OpError> {
+    let time = posting
+        .event_time()
+        .map_err(inspect_storage)?
+        .map(|time| {
+            let anchor = time
+                .anchor
+                .map(|(ordinal, relation)| {
+                    DerivationKey::new(id.memory_id(), id.generation()).map(|key| {
+                        AssertionTimeAnchorView {
+                            target: key.assertion_id(ordinal),
+                            relation,
+                            offset: None,
+                        }
+                    })
+                })
+                .transpose()
+                .map_err(inspect_storage)?;
+            PromotedTimeView::new(
+                time.bounds,
+                time.precision,
+                time.approximate,
+                time.span,
+                anchor,
+                visible_text,
+            )
+            .map_err(inspect_storage)
+        })
+        .transpose()?;
+    Ok(PromotedAssertionView {
+        assertion_id: id,
+        time,
+    })
 }
 
 #[cfg(test)]

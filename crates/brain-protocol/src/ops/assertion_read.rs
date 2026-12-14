@@ -2,83 +2,141 @@
 
 use std::{fmt, marker::PhantomData};
 
-use brain_core::nodes::assertion::{
-    AssertionTime, FactText, FactType, Modality, Polarity, Predicate, SlotRole, SlotValue, Slots,
-};
+use brain_core::ids::{EntityId, PredicateId};
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, AdmitFailure, AssertionId, AssertionRowRef,
-    ComposeDisposition, ComposeFailure, ComposeReason, DetectFailure, DowngradeReason,
-    SchemaGenerationId, TimeRejectionPath,
+    AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason,
+    AdmitFailure, AssertionId, AssertionRowRef, ComposeDisposition, ComposeFailure, ComposeReason,
+    DetectFailure, DowngradeReason, SchemaGenerationId, TimeRejectionPath,
 };
-use brain_core::time::{Span, SpanError, TimeAnchor, TimeInterval, TimePrecision};
+use brain_core::nodes::source_context::SourceIdentity;
+use brain_core::nodes::{
+    AnchorOffset, AnchorRelation, AssertionKind, AssertionTime, AssertionTimeBound,
+    AssertionTimeBounds, Attachment, AttributionAgent, AttributionBasis, AudienceMember,
+    Circumstance, Citation, CitedValue, CreatedAt, Fallback, LinkKind, Modality, Polarity,
+    PredicateResolution, Quantity, QuantityOf, QuantitySpans, QuantityUnit, QuantityValue,
+    Question, Recurrence, Role, SegmentSource, Source, SourceContext, SourceContextError,
+    SourceContextParts, StructuralSlot, Value, Zone,
+};
+use brain_core::time::{Span, SpanError, TimePoint, TimePrecision, ZoneOffset};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub const ASSERTION_INSPECT_MAX_ROWS: usize = 64;
 pub const DERIVATION_RECEIPT_MAX_ROWS: usize = 64;
+const MAX_SLOT_FILLERS: usize = 4096;
+const MAX_ATTRIBUTION: usize = 16;
+const MAX_LINKS: usize = 32;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct PromotedEventTime {
+#[serde(deny_unknown_fields)]
+pub struct PromotedAssertionView {
     #[serde(with = "assertion_id")]
     pub assertion_id: AssertionId,
-    pub interval: TimeInterval,
+    pub time: Option<PromotedTimeView>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromotedTimeView {
+    #[serde(with = "AssertionTimeBoundCodec")]
+    pub start: AssertionTimeBound,
+    #[serde(with = "AssertionTimeBoundCodec")]
+    pub end: AssertionTimeBound,
     pub precision: TimePrecision,
     pub approximate: bool,
-    quote_span: Span,
-    pub anchor: TimeAnchor,
+    pub span: Option<Span>,
+    pub anchor: Option<AssertionTimeAnchorView>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    quote: Option<String>,
+    pub text: Option<String>,
 }
 
-impl PromotedEventTime {
-    /// Quote text is projected only from the authorized source utterance.
+impl PromotedTimeView {
     pub fn new(
-        assertion_id: AssertionId,
-        interval: TimeInterval,
+        bounds: AssertionTimeBounds,
         precision: TimePrecision,
         approximate: bool,
-        quote_span: Span,
-        anchor: TimeAnchor,
+        span: Option<Span>,
+        anchor: Option<AssertionTimeAnchorView>,
         visible_source_text: Option<&str>,
     ) -> Result<Self, SpanError> {
-        let quote = visible_source_text
-            .map(|text| quote_span.slice(text).map(str::to_owned))
+        let text = span
+            .zip(visible_source_text)
+            .map(|(span, text)| span.slice(text).map(str::to_owned))
             .transpose()?;
         Ok(Self {
-            assertion_id,
-            interval,
+            start: bounds.start(),
+            end: bounds.end(),
             precision,
             approximate,
-            quote_span,
+            span,
             anchor,
-            quote,
+            text,
         })
-    }
-
-    pub const fn quote_span(&self) -> Span {
-        self.quote_span
-    }
-
-    pub fn quote(&self) -> Option<&str> {
-        self.quote.as_deref()
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AssertionTimeBound", rename_all = "snake_case")]
+enum AssertionTimeBoundCodec {
+    Known(TimePoint),
+    Uncertain(TimePoint),
+    Open,
+    Unknown,
+    Unresolved,
+}
+
+/// Bounded native projection of the checked owner assertion.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssertionInspectRow {
     #[serde(with = "assertion_id")]
     pub assertion_id: AssertionId,
     #[serde(with = "schema_generation_id")]
     pub schema_generation_id: SchemaGenerationId,
-    pub fact_type: FactType,
-    pub predicate: Predicate,
-    pub reporter: Option<SlotValue>,
-    pub fact_text: FactText,
-    pub slots: Slots,
+    pub text: Box<str>,
+    pub span: Span,
+    #[serde(with = "AssertionKindCodec")]
+    pub kind: AssertionKind,
+    pub predicate: Option<AssertionPredicateView>,
+    roles: BoundedRows<AssertionFillerView, MAX_SLOT_FILLERS>,
+    circumstances: BoundedRows<AssertionFillerView, MAX_SLOT_FILLERS>,
+    #[serde(with = "PolarityCodec")]
     pub polarity: Polarity,
+    #[serde(with = "ModalityCodec")]
     pub modality: Modality,
-    pub time: AssertionTime,
+    #[serde(with = "RecurrenceCodec")]
+    pub recurrence: Recurrence,
+    attribution: BoundedRows<AttributionView, MAX_ATTRIBUTION>,
+    links: BoundedRows<AssertionLinkView, MAX_LINKS>,
+    pub nested: bool,
+    pub fallback: AssertionFallbackView,
+}
+
+impl AssertionInspectRow {
+    pub fn roles(&self) -> &[AssertionFillerView] {
+        &self.roles.0
+    }
+
+    pub fn circumstances(&self) -> &[AssertionFillerView] {
+        &self.circumstances.0
+    }
+
+    pub fn time(&self) -> Option<&AssertionTimeView> {
+        self.circumstances()
+            .iter()
+            .find_map(|entry| match &entry.value {
+                AssertionValueView::Time(time) => Some(time.as_ref()),
+                _ => None,
+            })
+    }
+
+    pub fn attribution(&self) -> &[AttributionView] {
+        &self.attribution.0
+    }
+
+    pub fn links(&self) -> &[AssertionLinkView] {
+        &self.links.0
+    }
 }
 
 impl From<AssertionRowRef<'_>> for AssertionInspectRow {
@@ -87,16 +145,364 @@ impl From<AssertionRowRef<'_>> for AssertionInspectRow {
         Self {
             assertion_id: row.id(),
             schema_generation_id: row.schema_generation_id(),
-            fact_type: assertion.fact_type(),
-            predicate: assertion.predicate().clone(),
-            reporter: assertion.reporter().copied(),
-            fact_text: assertion.fact_text().clone(),
-            slots: assertion.slots().clone(),
+            text: assertion.text().into(),
+            span: assertion.span(),
+            kind: assertion.kind(),
+            predicate: assertion
+                .predicate()
+                .map(|predicate| AssertionPredicateView {
+                    base_form: predicate.base_form().into(),
+                    definition: predicate.definition().into(),
+                    text: predicate.text().map(Into::into),
+                    span: predicate.span(),
+                    lang: predicate.lang().into(),
+                    resolution: predicate.resolution(),
+                }),
+            roles: BoundedRows(
+                assertion
+                    .roles()
+                    .iter()
+                    .map(AssertionFillerView::from)
+                    .collect(),
+            ),
+            circumstances: BoundedRows(
+                assertion
+                    .circumstances()
+                    .iter()
+                    .map(AssertionFillerView::from)
+                    .collect(),
+            ),
             polarity: assertion.polarity(),
             modality: assertion.modality(),
-            time: assertion.time().clone(),
+            recurrence: assertion.recurrence(),
+            attribution: BoundedRows(
+                assertion
+                    .attribution()
+                    .iter()
+                    .map(|step| AttributionView {
+                        agent: step.agent.clone(),
+                        basis: step.basis,
+                        span: step.span,
+                    })
+                    .collect(),
+            ),
+            links: BoundedRows(
+                assertion
+                    .links()
+                    .iter()
+                    .map(|link| AssertionLinkView {
+                        kind: link.kind,
+                        target: link.target,
+                    })
+                    .collect(),
+            ),
+            nested: assertion.nested(),
+            fallback: match assertion.fallback() {
+                Fallback::Declared => AssertionFallbackView::Declared,
+                Fallback::Open => AssertionFallbackView::Open,
+                Fallback::Unstructured { created_at } => AssertionFallbackView::Unstructured {
+                    created_at: created_at.as_ref().map(CreatedAtView::from),
+                },
+            },
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertionPredicateView {
+    pub base_form: Box<str>,
+    pub definition: Box<str>,
+    pub text: Option<Box<str>>,
+    pub span: Option<Span>,
+    pub lang: Box<str>,
+    #[serde(with = "PredicateResolutionCodec")]
+    pub resolution: PredicateResolution,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertionFillerView {
+    #[serde(with = "StructuralSlotCodec")]
+    pub slot: StructuralSlot,
+    pub value: AssertionValueView,
+    #[serde(with = "CitationCodec")]
+    pub citation: Citation,
+    pub schema_role: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<QuestionView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<bool>,
+}
+
+impl AssertionFillerView {
+    fn new(slot: StructuralSlot, filler: &CitedValue) -> Self {
+        Self {
+            slot,
+            value: AssertionValueView::from(&filler.value),
+            citation: filler.citation,
+            schema_role: filler.schema_role.clone(),
+            label: None,
+            question: None,
+            purpose: None,
+        }
+    }
+}
+
+impl From<&Role> for AssertionFillerView {
+    fn from(role: &Role) -> Self {
+        let mut view = Self::new(role.slot(), role.filler());
+        match role {
+            Role::Content { question, .. } => {
+                view.question = question.map(|question| match question {
+                    Question::Whether => QuestionView::Whether,
+                    Question::Which(slot) => QuestionView::Which(slot),
+                });
+            }
+            Role::Qualifier { label, .. } => view.label = Some(label.clone()),
+            _ => {}
+        }
+        view
+    }
+}
+
+impl From<&Circumstance> for AssertionFillerView {
+    fn from(circumstance: &Circumstance) -> Self {
+        let mut view = Self::new(circumstance.slot(), circumstance.filler());
+        if let Circumstance::Reason { purpose, .. } = circumstance {
+            view.purpose = *purpose;
+        }
+        view
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionView {
+    Whether,
+    Which(#[serde(with = "StructuralSlotCodec")] StructuralSlot),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssertionValueView {
+    Entity {
+        id: EntityId,
+        text: Option<Box<str>>,
+    },
+    Literal(Box<str>),
+    Quantity(Box<QuantityView>),
+    Time(Box<AssertionTimeView>),
+    Assertion(#[serde(with = "assertion_id")] AssertionId),
+}
+
+impl From<&Value> for AssertionValueView {
+    fn from(value: &Value) -> Self {
+        match value {
+            Value::Entity { id, text } => Self::Entity {
+                id: *id,
+                text: text.clone(),
+            },
+            Value::Literal(text) => Self::Literal(text.clone()),
+            Value::Quantity(quantity) => {
+                Self::Quantity(Box::new(QuantityView::from(quantity.as_ref())))
+            }
+            Value::Time(time) => Self::Time(Box::new(AssertionTimeView::from(time.as_ref()))),
+            Value::Assertion(target) => Self::Assertion(*target),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuantityView {
+    #[serde(with = "QuantityValueCodec")]
+    pub value: QuantityValue,
+    #[serde(with = "QuantityUnitCodec")]
+    pub unit: QuantityUnit,
+    pub property: Box<str>,
+    pub of: Option<QuantityOfView>,
+    pub approximate: bool,
+    pub subset_of: Option<QuantityRefView>,
+    pub inferred: bool,
+    pub derived: bool,
+    #[serde(with = "QuantitySpansCodec")]
+    pub spans: QuantitySpans,
+}
+
+impl From<&Quantity> for QuantityView {
+    fn from(quantity: &Quantity) -> Self {
+        Self {
+            value: quantity.value().clone(),
+            unit: quantity.unit().clone(),
+            property: quantity.property().into(),
+            of: quantity.of().map(|of| match of {
+                QuantityOf::Entity(id) => QuantityOfView::Entity(*id),
+                QuantityOf::Role(role) => QuantityOfView::Role(role.clone()),
+            }),
+            approximate: quantity.approximate(),
+            subset_of: quantity.subset_of().map(|target| QuantityRefView {
+                assertion: target.assertion,
+                ordinal: target.ordinal,
+            }),
+            inferred: quantity.inferred(),
+            derived: quantity.derived(),
+            spans: quantity.spans(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuantityOfView {
+    Entity(EntityId),
+    Role(Box<str>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuantityRefView {
+    #[serde(with = "assertion_id")]
+    pub assertion: AssertionId,
+    pub ordinal: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertionTimeView {
+    pub text: Option<Box<str>>,
+    pub span: Option<Span>,
+    pub value: Option<Box<str>>,
+    pub precision: TimePrecision,
+    #[serde(with = "ZoneCodec")]
+    pub zone: Zone,
+    pub approximate: bool,
+    pub anchor: Option<AssertionTimeAnchorView>,
+}
+
+impl AssertionTimeView {
+    pub fn validate(&self) -> Result<AssertionTime, brain_core::nodes::AssertionTimeError> {
+        let anchor = self
+            .anchor
+            .as_ref()
+            .map(|anchor| {
+                brain_core::nodes::TimeAnchor::new(
+                    anchor.target,
+                    anchor.relation,
+                    anchor.offset.as_ref().map(|offset| match offset {
+                        AnchorOffsetView::Exact(value) => AnchorOffset::Exact(value.clone()),
+                        AnchorOffsetView::AtMost(value) => AnchorOffset::AtMost(value.clone()),
+                    }),
+                )
+            })
+            .transpose()?;
+        AssertionTime::new(
+            self.text.clone(),
+            self.span,
+            self.value.clone(),
+            self.precision,
+            self.zone.clone(),
+            self.approximate,
+            anchor,
+        )
+    }
+}
+
+impl From<&AssertionTime> for AssertionTimeView {
+    fn from(time: &AssertionTime) -> Self {
+        Self {
+            text: time.text().map(Into::into),
+            span: time.span(),
+            value: time.value().map(Into::into),
+            precision: time.precision(),
+            zone: time.zone().clone(),
+            approximate: time.approximate(),
+            anchor: time.anchor().map(|anchor| AssertionTimeAnchorView {
+                target: anchor.target(),
+                relation: anchor.relation(),
+                offset: anchor.offset().map(|offset| match offset {
+                    AnchorOffset::Exact(duration) => AnchorOffsetView::Exact(duration.clone()),
+                    AnchorOffset::AtMost(duration) => AnchorOffsetView::AtMost(duration.clone()),
+                }),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertionTimeAnchorView {
+    #[serde(with = "assertion_id")]
+    pub target: AssertionId,
+    #[serde(with = "AnchorRelationCodec")]
+    pub relation: AnchorRelation,
+    pub offset: Option<AnchorOffsetView>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorOffsetView {
+    Exact(Box<str>),
+    AtMost(Box<str>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatedAtView {
+    pub value: TimePoint,
+    pub precision: TimePrecision,
+    pub zone: Option<CreatedAtZoneView>,
+}
+
+impl From<&CreatedAt> for CreatedAtView {
+    fn from(time: &CreatedAt) -> Self {
+        Self {
+            value: time.value(),
+            precision: time.precision(),
+            zone: time.zone().map(|zone| match zone {
+                Zone::Iana(name) => CreatedAtZoneView::Iana(name.clone()),
+                Zone::Offset(offset) => CreatedAtZoneView::Offset(*offset),
+                Zone::Floating => CreatedAtZoneView::Floating,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreatedAtZoneView {
+    Iana(Box<str>),
+    Offset(ZoneOffset),
+    Floating,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssertionFallbackView {
+    Declared,
+    Open,
+    Unstructured { created_at: Option<CreatedAtView> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttributionView {
+    #[serde(with = "AttributionAgentCodec")]
+    pub agent: AttributionAgent,
+    #[serde(with = "AttributionBasisCodec")]
+    pub basis: AttributionBasis,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertionLinkView {
+    #[serde(with = "LinkKindCodec")]
+    pub kind: LinkKind,
+    #[serde(with = "assertion_id")]
+    pub target: AssertionId,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -197,6 +603,7 @@ pub enum AdmitReceiptView {
     Completed {
         outcomes: ReceiptRows<AdmitReceiptRowView>,
         downgrades: ReceiptRows<SlotDowngradeView>,
+        diagnostics: ReceiptRows<AdmissionDiagnosticView>,
     },
 }
 
@@ -228,10 +635,18 @@ pub struct AdmitReceiptRowView {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SlotDowngradeView {
     pub ordinal: u32,
-    pub role: SlotRole,
+    #[serde(with = "StructuralSlotCodec")]
+    pub slot: StructuralSlot,
+    pub filler: u16,
     #[serde(with = "DowngradeReasonCodec")]
     pub reason: DowngradeReason,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AdmissionDiagnosticView(
+    #[serde(with = "AdmissionDiagnosticCodec")] pub AdmissionDiagnostic,
+);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ReceiptFields<T>")]
@@ -462,6 +877,10 @@ enum ComposeReasonCodec {
     MalformedTimeAt(TimeRejectionPath),
     MalformedQuantity,
     LimitExceeded,
+    SchemaMismatch,
+    InvalidSlot,
+    InvalidReference,
+    DuplicateIdentity,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -481,6 +900,12 @@ enum AdmissionReasonCodec {
     InvalidRoleShape,
     IncompatibleValue,
     InvalidAssertion,
+    DuplicateIdentity,
+    OutOfScopeReference,
+    StaleReference,
+    InvalidLink,
+    InvalidTimeAnchor,
+    InvalidQuantityReference,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -496,4 +921,330 @@ enum DowngradeReasonCodec {
     MissingEntityEvidence,
     IncompatibleEntityEvidence,
     UnresolvedEntity,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AssertionKind", rename_all = "snake_case")]
+enum AssertionKindCodec {
+    Event,
+    State,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Polarity", rename_all = "snake_case")]
+enum PolarityCodec {
+    Positive,
+    Negative,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Modality", rename_all = "snake_case")]
+enum ModalityCodec {
+    Actual,
+    Possible,
+    Expected,
+    Intended,
+    Scheduled,
+    Desired,
+    Required,
+    Permitted,
+    Counterfactual,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Recurrence", rename_all = "snake_case")]
+enum RecurrenceCodec {
+    Single,
+    Recurring,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PredicateResolution", rename_all = "snake_case")]
+enum PredicateResolutionCodec {
+    Declared(PredicateId),
+    Open,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "StructuralSlot", rename_all = "snake_case")]
+enum StructuralSlotCodec {
+    Subject,
+    Object,
+    Recipient,
+    Participant,
+    Content,
+    Origin,
+    Destination,
+    Qualifiers,
+    About,
+    Location,
+    Time,
+    Reason,
+    Manner,
+    Condition,
+    Quantity,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Citation", rename_all = "snake_case")]
+enum CitationCodec {
+    Span(Span),
+    Creator,
+    PrimaryAudience,
+    Inferred,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "QuantityValue", rename_all = "snake_case")]
+enum QuantityValueCodec {
+    Value(Box<str>),
+    Range { low: Box<str>, high: Box<str> },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "QuantityUnit", deny_unknown_fields)]
+struct QuantityUnitCodec {
+    text: Box<str>,
+    code: Option<Box<str>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "QuantitySpans", deny_unknown_fields)]
+struct QuantitySpansCodec {
+    value: Option<Span>,
+    unit: Option<Span>,
+    of: Option<Span>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Zone", rename_all = "snake_case")]
+enum ZoneCodec {
+    Iana(Box<str>),
+    Offset(ZoneOffset),
+    Floating,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AnchorRelation", rename_all = "snake_case")]
+enum AnchorRelationCodec {
+    Before,
+    After,
+    During,
+    Starts,
+    Ends,
+    Until,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AttributionAgent", rename_all = "snake_case")]
+enum AttributionAgentCodec {
+    Entity(EntityId),
+    Literal(Box<str>),
+    Creator,
+    Audience,
+    Source,
+    SegmentCreator,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AttributionBasis", rename_all = "snake_case")]
+enum AttributionBasisCodec {
+    Observed,
+    Reported,
+    Recorded,
+    Inferred,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "LinkKind", rename_all = "snake_case")]
+enum LinkKindCodec {
+    Corrects,
+    ExceptionTo,
+    InsteadOf,
+    PartOf,
+    Supports,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AdmissionDiagnostic", deny_unknown_fields)]
+struct AdmissionDiagnosticCodec {
+    ordinal: u32,
+    #[serde(with = "AdmissionDiagnosticKindCodec")]
+    kind: AdmissionDiagnosticKind,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AdmissionDiagnosticKind", rename_all = "snake_case")]
+enum AdmissionDiagnosticKindCodec {
+    DeclaredRoleMismatch,
+    DeclaredValueMismatch,
+    MissingTimeAnchor,
+    UnresolvedTimeAnchor,
+}
+
+/// Native provenance and creation time carried separately from memory text.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceContextView {
+    pub created_at: Option<CreatedAtView>,
+    pub creator: Option<SourceIdentity>,
+    pub submitter: Option<SourceIdentity>,
+    audience: BoundedRows<AudienceView, 4096>,
+    pub source: Option<SourceView>,
+    attachments: BoundedRows<AttachmentView, 16>,
+    pub lang: Option<Box<str>>,
+    pub region: Option<Box<str>>,
+    segments: BoundedRows<SegmentSourceView, 4096>,
+}
+
+impl SourceContextView {
+    pub fn validate(&self, text: &str) -> Result<SourceContext, SourceContextError> {
+        let created_at = self
+            .created_at
+            .as_ref()
+            .map(CreatedAtView::validate)
+            .transpose()?;
+        let segments = self
+            .segments
+            .0
+            .iter()
+            .map(|segment| {
+                Ok(SegmentSource::new(
+                    segment.span,
+                    segment
+                        .created_at
+                        .as_ref()
+                        .map(CreatedAtView::validate)
+                        .transpose()?,
+                    segment.creator.clone(),
+                ))
+            })
+            .collect::<Result<_, _>>()?;
+        SourceContext::new(
+            SourceContextParts {
+                created_at,
+                creator: self.creator.clone(),
+                submitter: self.submitter.clone(),
+                audience: self
+                    .audience
+                    .0
+                    .iter()
+                    .map(|member| AudienceMember {
+                        agent: member.agent.clone(),
+                        primary: member.primary,
+                    })
+                    .collect(),
+                source: self.source.as_ref().map(|source| Source {
+                    id: source.id.clone(),
+                    title: source.title.clone(),
+                    part_of: source.part_of.clone(),
+                }),
+                attachments: self
+                    .attachments
+                    .0
+                    .iter()
+                    .map(|attachment| Attachment {
+                        text: attachment.text.clone(),
+                        media_type: attachment.media_type.clone(),
+                    })
+                    .collect(),
+                lang: self.lang.clone(),
+                region: self.region.clone(),
+                segments,
+            },
+            text,
+        )
+    }
+}
+
+impl From<&SourceContext> for SourceContextView {
+    fn from(source: &SourceContext) -> Self {
+        Self {
+            created_at: source.created_at().map(CreatedAtView::from),
+            creator: source.creator().cloned(),
+            submitter: source.submitter().cloned(),
+            audience: BoundedRows(
+                source
+                    .audience()
+                    .iter()
+                    .map(|member| AudienceView {
+                        agent: member.agent.clone(),
+                        primary: member.primary,
+                    })
+                    .collect(),
+            ),
+            source: source.source().map(|source| SourceView {
+                id: source.id.clone(),
+                title: source.title.clone(),
+                part_of: source.part_of.clone(),
+            }),
+            attachments: BoundedRows(
+                source
+                    .attachments()
+                    .iter()
+                    .map(|attachment| AttachmentView {
+                        text: attachment.text.clone(),
+                        media_type: attachment.media_type.clone(),
+                    })
+                    .collect(),
+            ),
+            lang: source.lang().map(Into::into),
+            region: source.region().map(Into::into),
+            segments: BoundedRows(
+                source
+                    .segments()
+                    .iter()
+                    .map(|segment| SegmentSourceView {
+                        span: segment.span(),
+                        created_at: segment.created_at().map(CreatedAtView::from),
+                        creator: segment.creator().cloned(),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AudienceView {
+    agent: SourceIdentity,
+    primary: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceView {
+    pub id: Option<Box<str>>,
+    pub title: Option<Box<str>>,
+    pub part_of: Option<Box<str>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentView {
+    text: Box<str>,
+    media_type: Box<str>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SegmentSourceView {
+    span: Span,
+    created_at: Option<CreatedAtView>,
+    creator: Option<SourceIdentity>,
+}
+
+impl CreatedAtView {
+    pub fn validate(&self) -> Result<CreatedAt, SourceContextError> {
+        CreatedAt::new(
+            self.value,
+            self.precision,
+            self.zone.as_ref().map(|zone| match zone {
+                CreatedAtZoneView::Iana(name) => Zone::Iana(name.clone()),
+                CreatedAtZoneView::Offset(offset) => Zone::Offset(*offset),
+                CreatedAtZoneView::Floating => Zone::Floating,
+            }),
+        )
+    }
 }

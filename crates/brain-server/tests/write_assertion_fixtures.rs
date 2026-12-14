@@ -10,24 +10,27 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use brain_core::nodes::assertion::{
-    AssertionLiteral, EntityProvenance, FactType, Modality, Polarity, Predicate, SlotCitation,
-    SlotValue, SourceRole,
-};
+use brain_core::nodes::assertion::{FactType, Modality, Polarity, SourceRole};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason, DowngradeReason,
 };
-use brain_core::nodes::source_context::{Locale, SourceAttachment, SourceContext, SourceDocument};
+use brain_core::nodes::source_context::SourceDocument;
+use brain_core::nodes::{
+    AssertionKind, AssertionTimeBound, Attachment, AudienceMember, Citation, CreatedAt,
+    Modality as AssertionModality, Polarity as AssertionPolarity, PredicateResolution,
+    QuantityValue, Recurrence, Source, SourceContext, SourceContextParts, Zone,
+};
 use brain_core::time::{
-    AnchorFailure, Bound, CivilDateTime, EventTime, SourceTime, Span, TimeInterval, TimePoint,
-    TimePrecision, UnknownTimeReason, ZoneOffset,
+    AnchorFailure, Bound, CivilDateTime, EventTime, Span, TimeInterval, TimePoint, TimePrecision,
+    UnknownTimeReason, ZoneOffset,
 };
 use brain_core::{EntityId, MemoryId, PredicateId};
 use brain_extractors::classifier::model::ClassifiedSpan;
 use brain_extractors::{ClassifierConfig, ClassifierModel, ExtractorError};
 use brain_metadata::api_keys::bits;
 use brain_protocol::ops::assertion_read::{
-    AdmitReceiptView, AssertionInspectView, ComposeReceiptView, DetectReceiptView, ReceiptRows,
+    AdmitReceiptView, AssertionFillerView, AssertionInspectView, AssertionValueView,
+    ComposeReceiptView, DetectReceiptView, ReceiptRows,
 };
 use brain_protocol::{
     AuthMethod, EncodeRequest, EntityCreateRequest, EntityGetRequest, EntityResolveRequest,
@@ -150,38 +153,55 @@ impl Case {
     }
 
     fn source(&self, id: &str, locale: Option<&str>) -> SourceContext {
-        let said_at = self.oracle["said_at"].as_str().map(|value| {
-            let precision = TimePrecision::Minute;
-            match point(value) {
-                TimePoint::Instant(nanos) => SourceTime::Instant {
-                    nanos,
-                    precision,
-                    zone: Some(ZoneOffset::from_seconds(0).unwrap()),
-                },
-                TimePoint::Civil(dt) => SourceTime::Civil { dt, precision },
-            }
+        let created_at = self.oracle["said_at"].as_str().map(|value| {
+            let point = point(value);
+            let zone =
+                matches!(point, TimePoint::Instant(_)).then_some(Zone::Offset(ZoneOffset::UTC));
+            CreatedAt::new(point, TimePrecision::Minute, zone).unwrap()
         });
-        let document = match &self.oracle["document"] {
-            Value::String(title) => Some(SourceDocument::new(None, Some(title.clone())).unwrap()),
-            Value::Object(_) => Some(decode(&self.oracle["document"])),
+        let source = match &self.oracle["document"] {
+            Value::String(title) => Some(Source {
+                id: None,
+                title: Some(title.as_str().into()),
+                part_of: None,
+            }),
+            Value::Object(_) => {
+                let document: SourceDocument = decode(&self.oracle["document"]);
+                Some(Source {
+                    id: document.id().map(Into::into),
+                    title: document.title().map(Into::into),
+                    part_of: None,
+                })
+            }
             _ => None,
         };
         let attachments = if id == "D29:6" {
-            vec![SourceAttachment::new(
-                "image".into(),
-                Some("a photo of a turtle in a sink with a reflection of its head".into()),
-            )
-            .unwrap()]
+            vec![Attachment {
+                text: "a photo of a turtle in a sink with a reflection of its head".into(),
+                media_type: "image/png".into(),
+            }]
         } else {
             Vec::new()
         };
         SourceContext::new(
-            said_at,
-            locale.map(|tag| Locale::new(tag.to_owned()).unwrap()),
-            optional(&self.oracle["speaker"]),
-            optional(&self.oracle["listener"]),
-            document,
-            attachments,
+            SourceContextParts {
+                created_at,
+                creator: optional(&self.oracle["speaker"]),
+                submitter: None,
+                audience: optional(&self.oracle["listener"])
+                    .into_iter()
+                    .map(|agent| AudienceMember {
+                        agent,
+                        primary: true,
+                    })
+                    .collect(),
+                source,
+                attachments,
+                lang: locale.map(Into::into),
+                region: None,
+                segments: Vec::new(),
+            },
+            self.text(),
         )
         .unwrap()
     }
@@ -703,7 +723,7 @@ async fn settled(
             text: case.text().into(),
             session_id: 0,
             txn_id: None,
-            source_context: Some(source.clone()),
+            source_context: Some((&source).into()),
             act_as: scope.act_as(OWNER),
             wait: WaitMode::Ack,
             allow_duplicates: true,
@@ -720,10 +740,10 @@ async fn settled(
             assert_eq!(status.failed_writes, 0, "{status:?}");
             if status.settled_through_lsn >= accepted {
                 let view = inspect(client, scope, encoded.memory_id).await;
-                assert_eq!(view.source_context.as_ref(), Some(&source));
+                assert_eq!(view.source_context.as_ref(), Some(&(&source).into()));
                 let record = view.artifact.record.as_ref().unwrap();
                 assert_eq!(record.text_len as usize, case.text().len());
-                assert_eq!(record.said_at.as_ref(), source.said_at());
+                assert_eq!(record.created_at, source.created_at().map(Into::into));
                 assert!(
                     view.assertion_inspect
                         .as_ref()
@@ -855,22 +875,16 @@ async fn verify_slot(
     view: &MemoryInspectResponse,
     case: &Case,
     prompt: &Value,
-    actual: SlotValue,
+    actual: &AssertionFillerView,
     Slot(kind, citation): &Slot,
 ) {
     let text = case.text();
-    match (kind, actual) {
-        (
-            ValueKind::Entity,
-            SlotValue::Entity {
-                id,
-                provenance: EntityProvenance::Span(actual),
-            },
-        ) => {
+    match (kind, &actual.value, actual.citation) {
+        (ValueKind::Entity, AssertionValueView::Entity { id, .. }, Citation::Span(actual)) => {
             let expected = span(text, citation);
             assert_eq!(actual, expected);
             let quote = expected.slice(text).unwrap();
-            let row = entity(client, scope, id).await;
+            let row = entity(client, scope, *id).await;
             if let Some((name, alias, _)) = &case.script.alias {
                 if quote == alias {
                     assert_eq!(row.canonical_name.as_deref(), Some(name.as_str()));
@@ -891,37 +905,45 @@ async fn verify_slot(
                 .unwrap();
             assert_eq!(json!(row.entity_type_id), label["entity_type"]);
         }
-        (
-            ValueKind::SourceRole,
-            SlotValue::Entity {
-                id,
-                provenance: EntityProvenance::SourceRole(role),
-            },
-        ) => {
-            assert_eq!(json!(role), *citation);
-            let source = view.source_context.as_ref().unwrap();
+        (ValueKind::SourceRole, AssertionValueView::Entity { id, .. }, actual) => {
+            let role: SourceRole = decode(&json!(citation));
+            let source = view
+                .source_context
+                .as_ref()
+                .unwrap()
+                .validate(text)
+                .unwrap();
             let expected = match role {
-                SourceRole::Speaker => source.speaker().unwrap().name(),
-                SourceRole::Listener => source.listener().unwrap().name(),
+                SourceRole::Speaker => {
+                    assert_eq!(actual, Citation::Creator);
+                    source.creator().unwrap().name()
+                }
+                SourceRole::Listener => {
+                    assert_eq!(actual, Citation::PrimaryAudience);
+                    source.primary_audience().unwrap().name()
+                }
                 SourceRole::Document => {
-                    let document = source.document().unwrap();
-                    document.title().or(document.id()).unwrap()
+                    let document = source.source().unwrap();
+                    document
+                        .title
+                        .as_deref()
+                        .or(document.id.as_deref())
+                        .unwrap()
                 }
             };
             assert_eq!(
-                entity(client, scope, id).await.canonical_name.as_deref(),
+                entity(client, scope, *id).await.canonical_name.as_deref(),
                 Some(expected)
             );
         }
         (
-            ValueKind::Literal | ValueKind::Finding,
-            SlotValue::Literal {
-                value: AssertionLiteral::Text,
-                citation: SlotCitation::Span(actual),
-            },
-        ) => assert_eq!(actual, span(text, citation)),
-        (ValueKind::Unresolved, SlotValue::Unresolved { span: actual }) => {
-            assert_eq!(actual, span(text, citation));
+            ValueKind::Literal | ValueKind::Finding | ValueKind::Unresolved,
+            AssertionValueView::Literal(literal),
+            Citation::Span(actual),
+        ) => {
+            let expected = span(text, citation);
+            assert_eq!(actual, expected);
+            assert_eq!(literal.as_ref(), expected.slice(text).unwrap());
         }
         _ => panic!(
             "{} unexpected slot for {citation:?}: {actual:?}",
@@ -953,6 +975,7 @@ async fn check_view(
     let AdmitReceiptView::Completed {
         outcomes: admitted,
         downgrades,
+        ..
     } = &receipt.admit
     else {
         panic!("admission receipt: {:?}", receipt.admit);
@@ -1017,23 +1040,60 @@ async fn check_view(
                     .find(|row| row.assertion_id == id)
                     .unwrap();
                 assert_eq!(row.schema_generation_id, receipt.schema_generation_id);
+                let (kind, polarity, modality) = case.qualifiers(ordinal, script);
                 assert_eq!(
-                    (row.fact_type, row.polarity, row.modality),
-                    case.qualifiers(ordinal, script)
-                );
-                assert_eq!(row.fact_text.spans(), &[span(text, &script.evidence)]);
-                let expected_predicate = match (&script.predicate, &script.downgrade) {
-                    (Some(key), None) => {
-                        Predicate::Declared(decode::<PredicateId>(&declaration(prompt, key)["id"]))
+                    row.kind,
+                    if kind == FactType::Event {
+                        AssertionKind::Event
+                    } else {
+                        AssertionKind::State
                     }
-                    _ => Predicate::open(
-                        &script.surface,
-                        &script.surface,
-                        span(text, &script.surface),
-                    )
-                    .unwrap(),
-                };
-                assert_eq!(row.predicate, expected_predicate);
+                );
+                assert_eq!(
+                    row.polarity,
+                    if polarity == Polarity::Affirmed {
+                        AssertionPolarity::Positive
+                    } else {
+                        AssertionPolarity::Negative
+                    }
+                );
+                assert_eq!(
+                    row.modality,
+                    match modality {
+                        Modality::Actual | Modality::Habitual => AssertionModality::Actual,
+                        Modality::Planned => AssertionModality::Intended,
+                        Modality::Scheduled => AssertionModality::Scheduled,
+                        Modality::Hypothetical | Modality::Possible => AssertionModality::Possible,
+                        Modality::Permitted => AssertionModality::Permitted,
+                        Modality::Desired => AssertionModality::Desired,
+                        Modality::Expected => AssertionModality::Expected,
+                        Modality::Required => AssertionModality::Required,
+                        Modality::Counterfactual => AssertionModality::Counterfactual,
+                    }
+                );
+                assert_eq!(
+                    row.recurrence,
+                    if modality == Modality::Habitual {
+                        Recurrence::Recurring
+                    } else {
+                        Recurrence::Single
+                    }
+                );
+                assert_eq!(row.span, span(text, &script.evidence));
+                let predicate = row.predicate.as_ref().unwrap();
+                match (&script.predicate, &script.downgrade) {
+                    (Some(key), None) => assert_eq!(
+                        predicate.resolution,
+                        PredicateResolution::Declared(decode::<PredicateId>(
+                            &declaration(prompt, key)["id"]
+                        ))
+                    ),
+                    _ => {
+                        assert_eq!(predicate.resolution, PredicateResolution::Open);
+                        assert_eq!(predicate.text.as_deref(), Some(script.surface.as_str()));
+                        assert_eq!(predicate.span, Some(span(text, &script.surface)));
+                    }
+                }
                 let time = if absent_locale && ordinal < 2 {
                     let quote: Span =
                         decode(&case.oracle["source_metadata"]["locale_control"]["citation"]);
@@ -1042,7 +1102,8 @@ async fn check_view(
                     });
                     assert!(cited);
                     if ordinal == 0 {
-                        assert!(row.fact_text.spans()[0]
+                        assert!(row
+                            .span
                             .slice(text)
                             .unwrap()
                             .contains(quote.slice(text).unwrap()));
@@ -1053,51 +1114,113 @@ async fn check_view(
                 } else {
                     event_time(text, &script.event)
                 };
-                assert_eq!(*row.time.event_time(), time, "candidate {local}");
-                assert_eq!(
-                    row.time.validity().copied(),
-                    script
-                        .validity
-                        .as_ref()
-                        .map(|value| event_time(text, value))
-                );
-                assert_eq!(row.slots.values().len(), script.slots.len());
-                for (index, ((role, actual), expected)) in
-                    row.slots.values().iter().zip(&script.slots).enumerate()
-                {
-                    let (ordinal, slot) = expected.bind(index);
-                    assert_eq!(role.ordinal(), ordinal);
-                    verify_slot(client, scope, view, case, prompt, *actual, slot).await;
+                let expected_time = script
+                    .validity
+                    .as_ref()
+                    .map_or(time, |validity| event_time(text, validity));
+                let actual_time = row.time();
+                match expected_time {
+                    EventTime::Resolved {
+                        interval,
+                        precision,
+                        approximate,
+                        quote,
+                        ..
+                    } => {
+                        let time = actual_time.unwrap();
+                        assert_eq!(time.precision, precision);
+                        assert_eq!(time.span, Some(quote));
+                        assert_eq!(time.approximate, approximate);
+                        let actual = time.validate().unwrap().resolve(|_| None);
+                        let bound = |bound| match bound {
+                            Bound::Closed(point) if approximate => {
+                                AssertionTimeBound::Uncertain(point)
+                            }
+                            Bound::Closed(point) => AssertionTimeBound::Known(point),
+                            Bound::Open => AssertionTimeBound::Open,
+                        };
+                        assert_eq!(
+                            (actual.start(), actual.end()),
+                            (bound(interval.start()), bound(interval.end()))
+                        );
+                    }
+                    EventTime::ObservedAt | EventTime::Unknown(UnknownTimeReason::NoExpression) => {
+                        assert!(actual_time.is_none())
+                    }
+                    _ => assert!(actual_time.is_some_and(|time| time.value.is_none())),
                 }
-                if let Some((role, quote)) = &script.downgrade {
+                let slots = row
+                    .roles()
+                    .iter()
+                    .chain(row.circumstances())
+                    .filter(|slot| {
+                        !matches!(
+                            slot.value,
+                            AssertionValueView::Quantity(_) | AssertionValueView::Time(_)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(slots.len(), script.slots.len());
+                for (index, (actual, expected)) in slots.iter().zip(&script.slots).enumerate() {
+                    let (_, slot) = expected.bind(index);
+                    verify_slot(client, scope, view, case, prompt, actual, slot).await;
+                }
+                if let Some((filler, quote)) = &script.downgrade {
                     let downgrade = downgrades
                         .rows()
                         .iter()
                         .find(|row| row.ordinal == local)
                         .unwrap();
-                    assert_eq!(downgrade.role.ordinal(), *role);
+                    assert_eq!(downgrade.filler, *filler);
                     assert_eq!(downgrade.reason, DowngradeReason::MissingEntityEvidence);
+                    let actual = slots.last().unwrap();
+                    let expected = span(text, quote);
                     assert_eq!(
-                        row.slots.values().last().unwrap().1,
-                        SlotValue::Literal {
-                            value: AssertionLiteral::Text,
-                            citation: SlotCitation::Span(span(text, quote)),
-                        }
+                        actual.value,
+                        AssertionValueView::Literal(expected.slice(text).unwrap().into())
                     );
+                    assert_eq!(actual.citation, Citation::Span(expected));
                 }
-                assert_eq!(row.reporter.is_some(), script.reporter.is_some());
-                if let Some((actual, expected)) = row.reporter.zip(script.reporter.as_ref()) {
-                    verify_slot(client, scope, view, case, prompt, actual, expected).await;
+                assert_eq!(row.attribution().is_empty(), script.reporter.is_none());
+                if let Some(expected) = script.reporter.as_ref() {
+                    let attribution = &row.attribution()[0];
+                    if matches!(expected.0, ValueKind::Entity) {
+                        let brain_core::nodes::AttributionAgent::Entity(id) = attribution.agent
+                        else {
+                            panic!("expected grounded reporter");
+                        };
+                        let span = span(text, &expected.1);
+                        assert_eq!(attribution.span, Some(span));
+                        assert_eq!(
+                            entity(client, scope, id).await.canonical_name.as_deref(),
+                            Some(span.slice(text).unwrap())
+                        );
+                    }
                 }
-                assert_eq!(row.slots.quantities().len(), script.quantities.len());
+                let quantities = row
+                    .roles()
+                    .iter()
+                    .chain(row.circumstances())
+                    .filter_map(|slot| match &slot.value {
+                        AssertionValueView::Quantity(quantity) => Some(quantity),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(quantities.len(), script.quantities.len());
                 for (actual, Quantity(value, amount, unit, of, approximate)) in
-                    row.slots.quantities().iter().zip(&script.quantities)
+                    quantities.into_iter().zip(&script.quantities)
                 {
-                    assert_eq!(actual.value().to_bits(), value.to_bits());
-                    assert_eq!(actual.amount(), span(text, amount));
-                    assert_eq!(actual.unit(), unit.as_ref().map(|quote| span(text, quote)));
-                    assert_eq!(actual.of(), of.as_ref().map(|quote| span(text, quote)));
-                    assert_eq!(actual.approximate(), *approximate);
+                    let QuantityValue::Value(decimal) = &actual.value else {
+                        panic!("expected exact quantity");
+                    };
+                    assert_eq!(decimal.parse::<f64>().unwrap(), *value);
+                    assert_eq!(actual.spans.value, Some(span(text, amount)));
+                    assert_eq!(
+                        actual.spans.unit,
+                        unit.as_ref().map(|quote| span(text, quote))
+                    );
+                    assert_eq!(actual.spans.of, of.as_ref().map(|quote| span(text, quote)));
+                    assert_eq!(actual.approximate, *approximate);
                 }
             }
             outcome => panic!("unrecognized fixture disposition {outcome}"),
@@ -1142,9 +1265,9 @@ async fn verify_relations(
     let subjects: BTreeSet<_> = asserted(view)
         .assertions()
         .iter()
-        .flat_map(|row| row.slots.values())
-        .filter_map(|(_, slot)| match slot {
-            SlotValue::Entity { id, .. } => Some(id.to_bytes()),
+        .flat_map(|row| row.roles().iter().chain(row.circumstances()))
+        .filter_map(|slot| match &slot.value {
+            AssertionValueView::Entity { id, .. } => Some(id.to_bytes()),
             _ => None,
         })
         .collect();
@@ -1201,7 +1324,7 @@ async fn verify_d29_event(
     historical: &Value,
 ) {
     let canonical = &asserted(view).assertions()[0];
-    let SlotValue::Entity { id, .. } = canonical.slots.values()[0].1 else {
+    let AssertionValueView::Entity { id, .. } = &canonical.roles()[0].value else {
         panic!("D29:6 event has no mover");
     };
     let (_, reply) = client
@@ -1346,7 +1469,7 @@ async fn native_write_assertion_fixtures() {
         }
         if let Some(alias) = alias {
             for row in asserted(&view).assertions() {
-                let SlotValue::Entity { id, .. } = row.slots.values()[0].1 else {
+                let AssertionValueView::Entity { id, .. } = &row.roles()[0].value else {
                     panic!("alias did not resolve");
                 };
                 assert_eq!(id.to_bytes(), alias);
@@ -1450,10 +1573,11 @@ async fn f13_user_schema_vs_system_only() {
         .enumerate()
         .filter(|(_, role)| role["kind"] == "entity")
     {
-        let SlotValue::Entity { id, .. } = applied.assertions()[0].slots.values()[index].1 else {
+        let AssertionValueView::Entity { id, .. } = &applied.assertions()[0].roles()[index].value
+        else {
             panic!("missing custom entity in {}", role["role"]);
         };
-        let row = entity(&mut client, PRIMARY, id).await;
+        let row = entity(&mut client, PRIMARY, *id).await;
         assert_eq!(row.canonical_name.as_deref(), role["quote"].as_str());
         assert_eq!(
             active_vocabulary["roles"][index]["value_kinds"][0]["entity_type"],
