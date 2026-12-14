@@ -89,6 +89,8 @@ define predicate supplies {
     object: Entity<Component>
     relation: { relation_type: supply_link from_role: subject to_role: object }
     fact_types: [Relationship]
+    aliases: ["provides"]
+    description: "Supply from a supplier to a component."
 }
 "#;
 
@@ -630,7 +632,28 @@ impl LlmClient for ProviderScript {
             };
             let (instruction, schema) =
                 system.text.split_once("\nResponse JSON Schema:\n").unwrap();
-            assert!(instruction.contains(r#"its value must be the object {"span_id": ID}"#));
+            assert!(instruction.contains(r#"entity finding must use {"span_id": ID}"#));
+            assert!(instruction.contains("fill every grounded role, required or optional"));
+            assert!(instruction.contains(r#"{"source_role":"speaker"}"#));
+            assert!(instruction.contains(r#"{"source_role":"listener"}"#));
+            assert!(instruction.contains("including possession and containment"));
+            assert!(instruction.contains("Use habitual for a recurring"));
+            assert!(instruction.contains("Encode context-relative quotes as relative"));
+            assert!(instruction.contains("never as role values"));
+            assert_eq!(
+                predicate["description"],
+                "Supply from a supplier to a component."
+            );
+            assert_eq!(predicate["aliases"], json!(["provides"]));
+            let candidate = &contract["properties"]["candidates"]["items"]["properties"];
+            assert!(candidate["modality"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(Modality::Habitual)));
+            assert!(candidate["predicate_id"]["anyOf"][0]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(self.predicate)));
             assert_eq!(serde_json::from_str::<Value>(schema).unwrap(), *contract);
             Ok(LlmResponse {
                 content: self.response.to_string(),
@@ -776,6 +799,57 @@ fn compose_reports_an_empty_candidate_batch_as_a_miss() {
     assert!(receipt.outcomes().is_empty());
     assert!(receipt.used().is_empty());
     assert_eq!(receipt.unused(), &[SpanId(0), SpanId(1), SpanId(2)]);
+}
+
+#[test]
+fn compose_uses_entity_evidence_and_reserves_temporal_citations_for_time() {
+    let owner = OwnerFixture::with_uploaded_schema();
+    let relation = json!({
+        "evidence": [{"span": quote("Lúna supplies R7")}],
+        "reporter": null,
+        "predicate_id": owner.predicate(),
+        "predicate_surface": {"span": quote("supplies")},
+        "fact_type": FactType::Relationship,
+        "polarity": Polarity::Affirmed,
+        "modality": Modality::Actual,
+        "roles": [
+            {"role": 0, "value": {"unresolved": {"citation": {"span": quote("Lúna")}}}},
+            {"role": 1, "value": {"literal": {"citation": {"span_id": 1}, "value": "text"}}}
+        ],
+        "quantities": [],
+        "times": [{"absolute": {
+            "value": {"civil": {"year": 2040, "month": 3, "day": 10,
+                "hour": 0, "minute": 0, "second": 0, "nanosecond": 0}},
+            "precision": TimePrecision::Day,
+            "use_as": "event",
+            "quote": {"span_id": 2}
+        }}]
+    });
+    let mut temporal_finding = relation.clone();
+    temporal_finding["roles"][1]["value"] = json!({"span_id": 2});
+    let mut temporal_literal = relation.clone();
+    temporal_literal["roles"][1]["value"] = json!({
+        "literal": {"citation": {"span": quote("2040-03-10")}, "value": "text"}
+    });
+    let (composed, findings) = compose(&owner, vec![relation, temporal_finding, temporal_literal]);
+    let [first, second, third] = composed.as_slice() else {
+        panic!("{composed:?}");
+    };
+    let CandidateOutcome::Decoded(grounded) = &first.outcome else {
+        panic!("{first:?}");
+    };
+    assert_eq!(grounded.roles()[0].value, CandidateSlot::SpanId(SpanId(0)));
+    assert_eq!(grounded.roles()[1].value, CandidateSlot::SpanId(SpanId(1)));
+    assert_eq!(
+        composed.receipt_rows(&findings).unwrap().used(),
+        &[SpanId(0), SpanId(1), SpanId(2)]
+    );
+    for row in [second, third] {
+        assert_eq!(
+            row.outcome,
+            CandidateOutcome::Rejected(ComposeReason::MalformedCitation)
+        );
+    }
 }
 
 fn candidate(
@@ -1048,13 +1122,14 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
             .prepare(1, SOURCE_REVISION, TURN, &findings, &empty)
             .unwrap(),
     );
-    commit_space_derivation(
+    let detected_only = commit_space_derivation(
         owner.db.statement_write_txn().unwrap(),
         &first,
         &owner.keys,
         Lsn(3),
     )
     .unwrap();
+    assert_eq!(detected_only.entities().len(), 2);
     let before = owner.db.read_txn().unwrap();
     let original = owner.snapshot(&before);
     assert!(original.0.as_ref().unwrap().1.assertions().is_empty());
@@ -1093,6 +1168,10 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
         panic!("expected one canonical relation");
     };
     assert_eq!(applied.relations(), &[*relation_id]);
+    assert!(detected_only
+        .entities()
+        .iter()
+        .all(|id| applied.entities().contains(id)));
     let relation = relation_get(&after, *relation_id).unwrap().unwrap();
     let [(from_role, SlotValue::Entity { id: from, .. }), (to_role, SlotValue::Entity { id: to, .. })] =
         rows.assertions()[0].slots().values()

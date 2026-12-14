@@ -1,6 +1,6 @@
 use brain_core::nodes::assertion::{
     Assertion, AssertionError, AssertionLiteral, AssertionTime, EntityProvenance, Predicate,
-    SlotCitation, SlotRole, SlotValue, Slots, SourceRole, MAX_SLOT_SPAN_BYTES,
+    SlotCitation, SlotValue, Slots, SourceRole, MAX_SLOT_SPAN_BYTES,
 };
 use brain_core::nodes::assertion_derivation::{
     AdmissionReason, AssertionCandidate, AssertionPredicateDef, AssertionRole, CandidatePredicate,
@@ -23,9 +23,6 @@ pub enum EntityEvidence<'a> {
 pub trait AdmissionResolver {
     /// Returns the declaration identified by a canonical spelling or alias.
     fn resolve_predicate(&self, surface: &str) -> Option<PredicateId>;
-
-    /// Returns a canonical inverse and the destination of each original role, if oriented elsewhere.
-    fn inverse(&self, id: PredicateId) -> Option<(PredicateId, &[SlotRole])>;
 
     /// Returns the active schema's entity type binding for this source role.
     fn source_type(&self, role: SourceRole) -> Option<EntityTypeId>;
@@ -59,12 +56,6 @@ pub struct AdmissionBindings<'a> {
     resolver: &'a dyn AdmissionResolver,
 }
 
-struct PredicateBinding<'a> {
-    declared: &'a AssertionPredicateDef,
-    canonical_id: PredicateId,
-    destinations: Option<&'a [SlotRole]>,
-}
-
 enum BoundSlot {
     Value(SlotValue),
     Downgraded {
@@ -86,11 +77,9 @@ impl<'a> AdmissionBindings<'a> {
         time: AssertionTime,
     ) -> Result<BoundCandidate, AdmissionReason> {
         let (surface, binding) = self.bind_predicate(candidate)?;
-        let mut predicate = binding
-            .as_ref()
-            .map_or(Predicate::Unresolved { surface }, |binding| {
-                Predicate::Canonical(binding.canonical_id)
-            });
+        let mut predicate = binding.map_or(Predicate::Unresolved { surface }, |declared| {
+            Predicate::Canonical(declared.id)
+        });
         let evidence = candidate
             .evidence()
             .iter()
@@ -120,13 +109,7 @@ impl<'a> AdmissionBindings<'a> {
         let mut downgrades = Vec::new();
         for slot in candidate.roles() {
             let original = usize::from(slot.role.ordinal());
-            let role = binding
-                .as_ref()
-                .map(|binding| &binding.declared.roles[original]);
-            let destination = binding
-                .as_ref()
-                .and_then(|binding| binding.destinations)
-                .map_or(slot.role, |destinations| destinations[original]);
+            let role = binding.map(|declared| &declared.roles[original]);
             let value = match self.bind_slot(&slot.value, role)? {
                 BoundSlot::Value(value) => value,
                 BoundSlot::Downgraded {
@@ -139,7 +122,7 @@ impl<'a> AdmissionBindings<'a> {
                     }
                     downgrades.push(SlotDowngrade {
                         ordinal,
-                        role: destination,
+                        role: slot.role,
                         reason,
                     });
                     if !fits_role {
@@ -148,14 +131,7 @@ impl<'a> AdmissionBindings<'a> {
                     value
                 }
             };
-            values.push((destination, value));
-        }
-        if binding
-            .as_ref()
-            .is_some_and(|binding| binding.destinations.is_some())
-        {
-            values.sort_unstable_by_key(|(role, _)| *role);
-            downgrades.sort_unstable_by_key(|downgrade| downgrade.role);
+            values.push((slot.role, value));
         }
         let slots = Slots::new(values, quantities).map_err(assertion_refusal)?;
         let assertion = Assertion::new(
@@ -181,7 +157,7 @@ impl<'a> AdmissionBindings<'a> {
     fn bind_predicate(
         &self,
         candidate: &AssertionCandidate,
-    ) -> Result<(Span, Option<PredicateBinding<'_>>), AdmissionReason> {
+    ) -> Result<(Span, Option<&AssertionPredicateDef>), AdmissionReason> {
         let (id, surface) = match candidate.predicate() {
             CandidatePredicate::Declared { id, surface } => (id, surface),
             CandidatePredicate::Unresolved { surface } => return Ok((surface, None)),
@@ -207,30 +183,14 @@ impl<'a> AdmissionBindings<'a> {
         if supplied.next().is_some() {
             return Err(AdmissionReason::InvalidRoleShape);
         }
-        let (canonical_id, destinations) =
-            if let Some((inverse, destinations)) = self.resolver.inverse(id) {
-                let canonical = schema
-                    .predicate(inverse)
-                    .ok_or(AdmissionReason::InvalidReference)?;
-                validate_inverse(declared, canonical, destinations, candidate)?;
-                (inverse, Some(destinations))
-            } else {
-                (id, None)
-            };
-        if let Some(matched) = self.resolver.resolve_predicate(quote.text()) {
-            let matched_canonical = self.resolver.inverse(matched).map_or(matched, |(id, _)| id);
-            if schema.predicate(matched).is_none() || matched_canonical != canonical_id {
-                return Err(AdmissionReason::InvalidReference);
-            }
+        if self
+            .resolver
+            .resolve_predicate(quote.text())
+            .is_some_and(|matched| matched != id)
+        {
+            return Err(AdmissionReason::InvalidReference);
         }
-        Ok((
-            surface,
-            Some(PredicateBinding {
-                declared,
-                canonical_id,
-                destinations,
-            }),
-        ))
+        Ok((surface, Some(declared)))
     }
 
     fn bind_slot(
@@ -333,46 +293,6 @@ impl<'a> AdmissionBindings<'a> {
             .verify(self.input.findings(), self.input.text())
             .map_err(|_| AdmissionReason::InvalidCitation)
     }
-}
-
-fn validate_inverse(
-    declared: &AssertionPredicateDef,
-    canonical: &AssertionPredicateDef,
-    destinations: &[SlotRole],
-    candidate: &AssertionCandidate,
-) -> Result<(), AdmissionReason> {
-    if destinations.len() != declared.roles.len()
-        || destinations.len() != canonical.roles.len()
-        || !canonical.fact_types.contains(&candidate.fact_type())
-    {
-        return Err(AdmissionReason::InvalidRoleShape);
-    }
-    let mut used = vec![false; destinations.len()];
-    for (role, destination) in declared.roles.iter().zip(destinations) {
-        let index = usize::from(destination.ordinal());
-        let target = canonical
-            .roles
-            .get(index)
-            .ok_or(AdmissionReason::InvalidRoleShape)?;
-        if std::mem::replace(&mut used[index], true)
-            || role.multiplicity != target.multiplicity
-            || role.value_kinds.len() != target.value_kinds.len()
-            || !role
-                .value_kinds
-                .iter()
-                .all(|kind| target.value_kinds.contains(kind))
-        {
-            return Err(AdmissionReason::InvalidRoleShape);
-        }
-    }
-    if let (Some(original), Some(inverse)) = (declared.relation, canonical.relation) {
-        if destinations[usize::from(original.from_role.ordinal())] != inverse.to_role
-            || destinations[usize::from(original.to_role.ordinal())] != inverse.from_role
-        {
-            return Err(AdmissionReason::InvalidRoleShape);
-        }
-    }
-    Ok(())
 }
 
 fn source_evidence(source: &SourceContext, role: SourceRole) -> Option<EntityEvidence<'_>> {

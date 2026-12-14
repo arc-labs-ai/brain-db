@@ -229,20 +229,32 @@ pub mod composition {
                 ComposeReason::MalformedQuantity,
             )?;
             let times = decode_times(candidate.times, input)?;
+            let grounding = SlotGrounding {
+                input,
+                times: &times,
+            };
             AssertionCandidate::new(
                 candidate
                     .evidence
                     .into_iter()
                     .map(Citation::into_ref)
                     .collect(),
-                candidate.reporter.map(Slot::into_candidate),
+                candidate
+                    .reporter
+                    .map(|slot| grounding.bind(slot))
+                    .transpose()?,
                 predicate,
                 candidate.fact_type,
                 candidate
                     .roles
                     .into_iter()
-                    .map(Role::into_candidate)
-                    .collect(),
+                    .map(|role| {
+                        Ok(CandidateRole {
+                            role: role.role,
+                            value: grounding.bind(role.value)?,
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
                 quantities
                     .into_iter()
                     .map(Quantity::into_candidate)
@@ -335,19 +347,9 @@ pub mod composition {
             let quote = self.into_ref();
             let verified = quote.verify(input.findings(), input.text()).ok()?;
             if let Some(finding) = verified.finding() {
-                let is_time = input
-                    .schema()
-                    .detection_labels()
-                    .groups()
-                    .iter()
-                    .any(|group| {
-                        group.kind == LabelGroupKind::TimeExpression
-                            && group
-                                .labels
-                                .binary_search_by_key(&finding.label, |label| label.id)
-                                .is_ok()
-                    });
-                if !is_time {
+                if input.schema().detection_labels().kind(finding.label)
+                    != Some(LabelGroupKind::TimeExpression)
+                {
                     return None;
                 }
             }
@@ -369,19 +371,75 @@ pub mod composition {
         SourceRole(SourceRole),
     }
 
-    impl Slot {
-        fn into_candidate(self) -> CandidateSlot {
-            match self {
-                Self::SpanId(id) => CandidateSlot::SpanId(SpanId(id)),
-                Self::Literal { citation, value } => CandidateSlot::Literal {
+    struct SlotGrounding<'a, 'source> {
+        input: &'a ComposeInput<'source>,
+        times: &'a [ProposedTime],
+    }
+
+    impl SlotGrounding<'_, '_> {
+        fn bind(&self, slot: Slot) -> Result<CandidateSlot, ComposeReason> {
+            let slot = match slot {
+                Slot::SpanId(id) => CandidateSlot::SpanId(SpanId(id)),
+                Slot::Literal { citation, value } => CandidateSlot::Literal {
                     citation: citation.into_ref(),
                     value,
                 },
-                Self::Unresolved { citation } => CandidateSlot::Unresolved {
+                Slot::Unresolved { citation } => CandidateSlot::Unresolved {
                     citation: citation.into_ref(),
                 },
-                Self::SourceRole(role) => CandidateSlot::SourceRole(role),
+                Slot::SourceRole(role) => return Ok(CandidateSlot::SourceRole(role)),
+            };
+            let Some(citation) = slot.citation() else {
+                return Ok(slot);
+            };
+            let input = self.input;
+            let Ok(quote) = citation.verify(input.findings(), input.text()) else {
+                return Ok(slot);
+            };
+            let labels = input.schema().detection_labels();
+            if let Some(finding) = quote.finding() {
+                return match labels.kind(finding.label) {
+                    Some(LabelGroupKind::TimeExpression) => Err(ComposeReason::MalformedCitation),
+                    Some(LabelGroupKind::Entity) => Ok(CandidateSlot::SpanId(finding.id)),
+                    _ if self.is_time_quote(quote.span()) => Err(ComposeReason::MalformedCitation),
+                    _ => Ok(slot),
+                };
             }
+
+            let span = quote.span();
+            let key = |span: Span| (span.start(), span.end());
+            let findings = input.findings().as_slice();
+            let start = findings.partition_point(|finding| key(finding.span) < key(span));
+            let mut entity = None;
+            let mut ambiguous = false;
+            for finding in findings[start..]
+                .iter()
+                .take_while(|finding| finding.span == span)
+            {
+                match labels.kind(finding.label) {
+                    Some(LabelGroupKind::TimeExpression) => {
+                        return Err(ComposeReason::MalformedCitation)
+                    }
+                    Some(LabelGroupKind::Entity) => {
+                        ambiguous |= entity.replace(finding.id).is_some();
+                    }
+                    _ => {}
+                }
+            }
+            if self.is_time_quote(span) {
+                return Err(ComposeReason::MalformedCitation);
+            }
+            Ok(match entity {
+                Some(id) if !ambiguous => CandidateSlot::SpanId(id),
+                _ => slot,
+            })
+        }
+
+        fn is_time_quote(&self, span: Span) -> bool {
+            self.times.iter().any(|time| {
+                time.verify_quote(self.input.findings(), self.input.text())
+                    .is_ok_and(|quote| quote.is_some_and(|quote| quote.span() == span))
+            })
         }
     }
 
@@ -390,15 +448,6 @@ pub mod composition {
     struct Role {
         role: SlotRole,
         value: Slot,
-    }
-
-    impl Role {
-        fn into_candidate(self) -> CandidateRole {
-            CandidateRole {
-                role: self.role,
-                value: self.value.into_candidate(),
-            }
-        }
     }
 
     #[derive(Deserialize)]
@@ -609,6 +658,114 @@ pub mod composition {
             provider_keywords(&mut schema);
             schema
         })
+    }
+
+    #[cfg(test)]
+    mod compose_slot_tests {
+        use super::*;
+        use brain_core::nodes::assertion_derivation::{
+            AssertionSchema, ComposeLimits, DetectedMatch, DetectionLabel, DetectionLabelGroup,
+            DetectionLabelId, SchemaGenerationId, SchemaViewLimits,
+        };
+        use brain_core::{EntityTypeId, MemoryId};
+        use std::time::{Duration, Instant};
+
+        use crate::framework::assertion_stages::{ComposeStageLimits, DetectInput, DetectLimits};
+
+        #[test]
+        fn exact_slot_citations_preserve_typed_evidence_and_time_boundaries() {
+            let label = |id, key: &str, entity_type| DetectionLabel {
+                id: DetectionLabelId(id),
+                key: key.into(),
+                prompt: key.into(),
+                entity_type,
+            };
+            let schema = AssertionSchema::new(
+                SchemaGenerationId::from_bytes([1; 32]),
+                Box::new([DetectionLabelGroup {
+                    key: "entities".into(),
+                    kind: LabelGroupKind::Entity,
+                    labels: Box::new([
+                        label(0, "person", Some(EntityTypeId::from(1_u32))),
+                        label(1, "place", Some(EntityTypeId::from(2_u32))),
+                    ]),
+                }]),
+                Box::new([]),
+                SchemaViewLimits {
+                    max_entries: 8,
+                    max_text_bytes: 128,
+                },
+            )
+            .unwrap();
+            let text = "Alex saw a tower at dawn";
+            let name = Span::new(0, 4).unwrap();
+            let time = Span::new(20, 24).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let detected = DetectInput {
+                memory_id: MemoryId::pack(0, 2, 0),
+                text,
+                schema: &schema,
+                deadline,
+                limits: DetectLimits {
+                    max_group_windows: 1,
+                    max_findings: 2,
+                },
+            }
+            .complete(
+                [0, 1]
+                    .map(|id| DetectedMatch {
+                        label: DetectionLabelId(id),
+                        span: name,
+                        score: 0.9,
+                    })
+                    .into(),
+            )
+            .unwrap();
+            let input = ComposeInput::new(
+                text,
+                None,
+                &detected,
+                &schema,
+                deadline,
+                ComposeStageLimits {
+                    max_document_bytes: 1024,
+                    candidates: ComposeLimits {
+                        max_candidates: 1,
+                        max_roles: 4,
+                    },
+                },
+            )
+            .unwrap();
+            let grounding = SlotGrounding {
+                input: &input,
+                times: &[ProposedTime::Unanchored {
+                    quote: CitationRef::Text(time),
+                }],
+            };
+            let literal = |citation| Slot::Literal {
+                citation,
+                value: AssertionLiteral::Text,
+            };
+            assert_eq!(
+                grounding.bind(literal(Citation::Span(name))),
+                Ok(CandidateSlot::Literal {
+                    citation: CitationRef::Text(name),
+                    value: AssertionLiteral::Text,
+                })
+            );
+            assert_eq!(
+                grounding.bind(literal(Citation::SpanId(1))),
+                Ok(CandidateSlot::SpanId(SpanId(1)))
+            );
+            assert_eq!(
+                grounding.bind(literal(Citation::Span(time))),
+                Err(ComposeReason::MalformedCitation)
+            );
+            assert_eq!(
+                grounding.bind(Slot::SourceRole(SourceRole::Listener)),
+                Ok(CandidateSlot::SourceRole(SourceRole::Listener))
+            );
+        }
     }
 
     #[cfg(test)]

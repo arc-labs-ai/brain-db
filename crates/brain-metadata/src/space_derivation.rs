@@ -83,6 +83,7 @@ use crate::tables::statement::OpenStatementRows;
 use admission_bind::{AdmissionBindings, AdmissionResolver, EntityEvidence};
 use assertion_projection::{
     check_projection_time, decode_assertion_effects, project_assertions, EntityCreation,
+    MentionEffect,
 };
 
 mod admission_bind;
@@ -2767,7 +2768,50 @@ fn apply_prepared_assertion_set(
             .filter(|row| matches!(row.disposition, AdmissionDisposition::Dropped(_)))
             .count() as u32;
     }
-    for projected in effects {
+    let mut write_mention = |rows: &mut GraphRows, mention: &MentionEffect<'_>| {
+        ownership.before_mention(txn, mention.entity)?;
+        let mention_write = |spelling: &str| MentionWrite {
+            subject: derivation.subject,
+            session: derivation.session,
+            memory_id: memory,
+            recorded_at_unix_nanos: at,
+            payload: MentionPayload::named(spelling.to_owned()),
+        };
+        if let Some(creation) = &mention.creation {
+            match entity_put(
+                txn,
+                keys,
+                scope,
+                mention.entity,
+                creation.entity_type,
+                &mention_write(&creation.spelling),
+            ) {
+                Ok(()) => {}
+                Err(EntityOpError::DuplicateNameTag { existing, .. })
+                    if existing == mention.entity && live_entity_in(txn, scope, existing)? =>
+                {
+                    entity_mention_record(txn, keys, existing, &mention_write(&creation.spelling))?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            if creation.spelling != mention.text {
+                entity_mention_record(txn, keys, mention.entity, &mention_write(&mention.text))?;
+            }
+        } else {
+            if !live_entity_in(txn, scope, mention.entity)? {
+                return Err(SpaceDerivationError::EntityNotFound(mention.entity));
+            }
+            entity_mention_record(txn, keys, mention.entity, &mention_write(&mention.text))?;
+        }
+        if entities.insert(mention.entity) {
+            ownership.link_mention(txn, mention.entity, at)?;
+            rows.entities.push(mention.entity);
+            rows.counts.entities += 1;
+        }
+        rows.counts.mentions += 1;
+        Ok::<(), SpaceDerivationError>(())
+    };
+    for projected in effects.assertions {
         let row = projected.row;
         let assertion = row.assertion();
         let effects = projected.effects;
@@ -2782,56 +2826,7 @@ fn apply_prepared_assertion_set(
             .first()
             .ok_or(SpaceDerivationInvalid::SourceSpan)?;
         for mention in &effects.mentions {
-            ownership.before_mention(txn, mention.entity)?;
-            let mention_write = |spelling: &str| MentionWrite {
-                subject: derivation.subject,
-                session: derivation.session,
-                memory_id: memory,
-                recorded_at_unix_nanos: at,
-                payload: MentionPayload::named(spelling.to_owned()),
-            };
-            if let Some(creation) = &mention.creation {
-                match entity_put(
-                    txn,
-                    keys,
-                    scope,
-                    mention.entity,
-                    creation.entity_type,
-                    &mention_write(&creation.spelling),
-                ) {
-                    Ok(()) => {}
-                    Err(EntityOpError::DuplicateNameTag { existing, .. })
-                        if existing == mention.entity && live_entity_in(txn, scope, existing)? =>
-                    {
-                        entity_mention_record(
-                            txn,
-                            keys,
-                            existing,
-                            &mention_write(&creation.spelling),
-                        )?;
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-                if creation.spelling != mention.text {
-                    entity_mention_record(
-                        txn,
-                        keys,
-                        mention.entity,
-                        &mention_write(&mention.text),
-                    )?;
-                }
-            } else {
-                if !live_entity_in(txn, scope, mention.entity)? {
-                    return Err(SpaceDerivationError::EntityNotFound(mention.entity));
-                }
-                entity_mention_record(txn, keys, mention.entity, &mention_write(&mention.text))?;
-            }
-            if entities.insert(mention.entity) {
-                ownership.link_mention(txn, mention.entity, at)?;
-                rows.entities.push(mention.entity);
-                rows.counts.entities += 1;
-            }
-            rows.counts.mentions += 1;
+            write_mention(&mut rows, mention)?;
         }
 
         let mut fact_id = None;
@@ -3028,6 +3023,15 @@ fn apply_prepared_assertion_set(
         )?;
         rows.search_documents.push(document);
     }
+    for mention in &effects.detached_mentions {
+        let brain_core::nodes::assertion::EntityProvenance::Span(span) = mention.provenance else {
+            return Err(OwnerRefusal::EffectsMismatch.into());
+        };
+        if span.slice(text).ok() != Some(mention.text.as_ref()) {
+            return Err(OwnerRefusal::EffectsMismatch.into());
+        }
+        write_mention(&mut rows, mention)?;
+    }
     ownership.record_mentions(txn)?;
     SpaceAssertionTable::new(
         derivation.identity,
@@ -3087,6 +3091,7 @@ struct OwnerAdmission<'a> {
     vocabulary: &'a ActiveVocabulary,
     source_types: &'a dyn Fn(SourceRole) -> Option<EntityTypeId>,
     subject: Option<SubjectId>,
+    finding_entities: Vec<Option<EntityId>>,
     creations: RefCell<BTreeMap<EntityId, EntityCreation>>,
     names: RefCell<BTreeMap<(EntityTypeId, NameTag), EntityId>>,
     error: Cell<Option<EntityOpError>>,
@@ -3100,14 +3105,6 @@ impl AdmissionResolver for OwnerAdmission<'_> {
         }
     }
 
-    fn inverse(
-        &self,
-        id: PredicateId,
-    ) -> Option<(PredicateId, &[brain_core::nodes::assertion::SlotRole])> {
-        let inverse = self.vocabulary.inverse(id)?;
-        Some((inverse.predicate(), inverse.destinations()))
-    }
-
     fn source_type(&self, role: SourceRole) -> Option<EntityTypeId> {
         (self.source_types)(role)
     }
@@ -3117,11 +3114,22 @@ impl AdmissionResolver for OwnerAdmission<'_> {
         entity_type: EntityTypeId,
         evidence: EntityEvidence<'_>,
     ) -> Option<EntityId> {
+        match evidence {
+            EntityEvidence::Finding(finding) => self.finding_entities[finding.id.0 as usize],
+            EntityEvidence::Source(role) => {
+                self.resolve_identity(entity_type, AssertionEntityEvidence::SourceRole(role))
+            }
+        }
+    }
+}
+
+impl OwnerAdmission<'_> {
+    fn resolve_identity(
+        &self,
+        entity_type: EntityTypeId,
+        evidence: AssertionEntityEvidence,
+    ) -> Option<EntityId> {
         self.subject?;
-        let evidence = match evidence {
-            EntityEvidence::Finding(finding) => AssertionEntityEvidence::Finding(finding.id),
-            EntityEvidence::Source(role) => AssertionEntityEvidence::SourceRole(role),
-        };
         match resolve_assertion_entity(self.txn, self.keys, self.input, entity_type, evidence) {
             Ok(AssertionEntityResolution::Existing(id)) => Some(id),
             Ok(AssertionEntityResolution::Unresolved) => None,
@@ -3185,17 +3193,28 @@ impl SpaceDerivation {
         if vocabulary.schema().schema_generation_id() != input.schema().schema_generation_id() {
             return Err(OwnerRefusal::StaleSchemaGeneration.into());
         }
-        let resolver = OwnerAdmission {
+        let mut resolver = OwnerAdmission {
             txn,
             keys,
             input: &input,
             vocabulary,
             source_types,
             subject: source.subject(),
+            finding_entities: Vec::new(),
             creations: RefCell::default(),
             names: RefCell::default(),
             error: Cell::default(),
         };
+        let labels = input.schema().detection_labels();
+        resolver.finding_entities = input
+            .findings()
+            .as_slice()
+            .iter()
+            .map(|finding| {
+                let entity_type = labels.get(finding.label)?.entity_type?;
+                resolver.resolve_identity(entity_type, AssertionEntityEvidence::Finding(finding.id))
+            })
+            .collect();
         let bindings = AdmissionBindings::new(&input, &resolver);
         let candidates = input.composed().as_slice();
         let said_at = input
@@ -3239,6 +3258,7 @@ impl SpaceDerivation {
         let effects = project_assertions(
             &input,
             &candidates,
+            &resolver.finding_entities,
             &resolver.creations.borrow(),
             ASSERTION_LIMITS.max_bytes,
         )?;

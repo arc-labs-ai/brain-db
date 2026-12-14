@@ -616,8 +616,10 @@ fn build_request_anchor_date_empty_when_absent() {
 
 #[test]
 fn compose_message_includes_citable_finding_surfaces() {
+    use brain_core::nodes::assertion::FactType;
     use brain_core::nodes::assertion_derivation::{
-        DetectedMatch, DetectionLabel, DetectionLabelGroup, DetectionLabelId, LabelGroupKind,
+        AssertionPredicateDef, AssertionRole, DetectedMatch, DetectionLabel, DetectionLabelGroup,
+        DetectionLabelId, LabelGroupKind, RoleMultiplicity, RoleValueKind, ScalarKind,
     };
     use brain_core::time::Span;
 
@@ -633,7 +635,28 @@ fn compose_message_includes_citable_finding_surfaces() {
                 entity_type: None,
             }]),
         }]),
-        Box::new([]),
+        Box::new([AssertionPredicateDef {
+            id: brain_core::PredicateId::from(7_u32),
+            key: "fixture:dispatched".into(),
+            description: Some("An item was dispatched.".into()),
+            aliases: Box::new(["sent out".into()]),
+            roles: Box::new([
+                AssertionRole {
+                    name: "item".into(),
+                    multiplicity: RoleMultiplicity::Required,
+                    value_kinds: Box::new([RoleValueKind::Entity(brain_core::EntityTypeId::from(
+                        2_u32,
+                    ))]),
+                },
+                AssertionRole {
+                    name: "destination".into(),
+                    multiplicity: RoleMultiplicity::Optional,
+                    value_kinds: Box::new([RoleValueKind::Scalar(ScalarKind::Text)]),
+                },
+            ]),
+            fact_types: Box::new([FactType::Event]),
+            relation: None,
+        }]),
         SchemaViewLimits {
             max_entries: 16,
             max_text_bytes: 1024,
@@ -683,6 +706,17 @@ fn compose_message_includes_citable_finding_surfaces() {
         serde_json::json!([{
             "span_id": 0, "label": 0, "start": 12, "end": 21, "score": 0.875,
             "text": "yesterday"
+        }])
+    );
+    assert_eq!(
+        prompt["predicates"],
+        serde_json::json!([{
+            "id": 7, "key": "fixture:dispatched", "description": "An item was dispatched.",
+            "aliases": ["sent out"], "fact_types": ["event"], "relation": null,
+            "roles": [
+                {"ordinal": 0, "name": "item", "required": true, "value_kinds": [{"entity_type": 2}]},
+                {"ordinal": 1, "name": "destination", "required": false, "value_kinds": [{"scalar": "Text"}]}
+            ]
         }])
     );
     let oversized = "x".repeat((LLM_INPUT_TOKEN_BUDGET * 4 + 1) as usize);

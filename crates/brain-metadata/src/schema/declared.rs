@@ -286,6 +286,14 @@ impl ActiveVocabulary {
                 })
                 .transpose()?;
             let fact_types = predicate.resolved_fact_types();
+            let description = predicate
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            if let Some(description) = description {
+                budget.text(description)?;
+            }
             budget.entries(fact_types.len())?;
             budget.entries(1)?;
             let inverse = if let Some(inverse) = &predicate.inverse {
@@ -316,6 +324,12 @@ impl ActiveVocabulary {
             definitions.push(AssertionPredicateDef {
                 id,
                 key: key.into(),
+                description: description.map(Into::into),
+                aliases: predicate
+                    .aliases
+                    .iter()
+                    .map(|alias| alias.as_str().into())
+                    .collect(),
                 roles,
                 fact_types: fact_types.iter().copied().map(fact_type).collect(),
                 relation,

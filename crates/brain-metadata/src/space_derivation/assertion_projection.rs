@@ -11,7 +11,7 @@ use brain_core::{
             SlotRole, SlotValue, SourceRole,
         },
         assertion_derivation::{
-            AdmissionReason, AssertionPredicateDef, AssertionRowRef, AssertionSetRows,
+            AdmissionReason, AssertionPredicateDef, AssertionRowRef, AssertionSetRows, StageState,
             MAX_DERIVATION_CANDIDATES,
         },
         statement::{StatementObject, StatementValue},
@@ -79,6 +79,11 @@ pub struct ReplayAssertionEffects<'a> {
     pub effects: AssertionEffects<'static>,
 }
 
+pub struct ReplayEffects<'a> {
+    pub assertions: Vec<ReplayAssertionEffects<'a>>,
+    pub detached_mentions: Vec<MentionEffect<'static>>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProjectionRefusal {
     InvalidCitation,
@@ -100,6 +105,7 @@ impl ProjectionRefusal {
 pub fn project_assertions(
     input: &AdmissionInput<'_>,
     candidates: &[BoundCandidate],
+    finding_entities: &[Option<EntityId>],
     creations: &BTreeMap<EntityId, EntityCreation>,
     max_bytes: usize,
 ) -> Result<PreparedAssertionEffects, OwnerRefusal> {
@@ -115,6 +121,7 @@ pub fn project_assertions(
     };
     let mut previous = None;
     let mut created = HashSet::new();
+    let mut cited = HashSet::new();
     for assertion in assertions {
         let ordinal = assertion.local_id();
         if assertion.memory_id() != key.memory_id() || previous.is_some_and(|last| last >= ordinal)
@@ -129,7 +136,38 @@ pub fn project_assertions(
                     reason: refusal.admission_reason(),
                 }
             })?;
+        for mention in &effects.mentions {
+            if let EntityProvenance::Span(span) = mention.provenance {
+                cited.insert((mention.entity, span));
+            }
+        }
         ciborium::into_writer(&effects, &mut writer).map_err(|_| OwnerRefusal::EffectsLimit)?;
+    }
+    let findings = input.findings().as_slice();
+    if findings.len() != finding_entities.len() {
+        return Err(OwnerRefusal::EffectsMismatch);
+    }
+    let mut detached_mentions = Vec::new();
+    for (finding, entity) in findings.iter().zip(finding_entities) {
+        let Some(entity) = *entity else { continue };
+        if cited.insert((entity, finding.span)) {
+            let text = cited_text(finding.span, input.text())
+                .map_err(|_| OwnerRefusal::EffectsMismatch)?;
+            detached_mentions.push(MentionEffect {
+                entity,
+                role: None,
+                provenance: EntityProvenance::Span(finding.span),
+                text: Cow::Borrowed(text),
+                creation: creations
+                    .get(&entity)
+                    .filter(|_| created.insert(entity))
+                    .map(Cow::Borrowed),
+            });
+        }
+    }
+    if !detached_mentions.is_empty() {
+        ciborium::into_writer(&detached_mentions, &mut writer)
+            .map_err(|_| OwnerRefusal::EffectsLimit)?;
     }
     prepare_effects(input, writer.bytes.into_boxed_slice(), writer.max_bytes)
 }
@@ -352,7 +390,7 @@ pub fn decode_assertion_effects<'a>(
     assertions: &'a AssertionSetRows,
     bytes: &[u8],
     max_bytes: usize,
-) -> Result<Vec<ReplayAssertionEffects<'a>>, OwnerRefusal> {
+) -> Result<ReplayEffects<'a>, OwnerRefusal> {
     if bytes.len() > max_bytes.min(MAX_DERIVATION_RECORD_BYTES) {
         return Err(OwnerRefusal::EffectsLimit);
     }
@@ -366,8 +404,31 @@ pub fn decode_assertion_effects<'a>(
         }
         rows.push(ReplayAssertionEffects { row, effects });
     }
+    let mut detached_mentions: Vec<MentionEffect<'static>> = Vec::new();
+    if reader.position() < bytes.len() as u64 {
+        detached_mentions = ciborium::from_reader(&mut reader)
+            .map_err(|error| OwnerRefusal::Publication(Box::new(error)))?;
+        let StageState::Completed(findings) = assertions.receipt().detect() else {
+            return Err(OwnerRefusal::EffectsMismatch);
+        };
+        let mut detected = findings.as_slice().iter();
+        if detached_mentions.is_empty() || detached_mentions.len() > findings.as_slice().len() {
+            return Err(OwnerRefusal::EffectsMismatch);
+        }
+        for mention in &detached_mentions {
+            let EntityProvenance::Span(span) = mention.provenance else {
+                return Err(OwnerRefusal::EffectsMismatch);
+            };
+            if mention.role.is_some() || !detected.any(|finding| finding.span == span) {
+                return Err(OwnerRefusal::EffectsMismatch);
+            }
+        }
+    }
     if reader.position() != bytes.len() as u64 {
         return Err(OwnerRefusal::EffectsMismatch);
     }
-    Ok(rows)
+    Ok(ReplayEffects {
+        assertions: rows,
+        detached_mentions,
+    })
 }

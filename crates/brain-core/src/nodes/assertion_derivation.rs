@@ -169,6 +169,12 @@ impl DetectionLabels {
         let &(group, label) = self.by_ordinal.get(usize::from(id.0))?;
         Some(&self.groups[group].labels[label])
     }
+
+    #[must_use]
+    pub fn kind(&self, id: DetectionLabelId) -> Option<LabelGroupKind> {
+        let &(group, _) = self.by_ordinal.get(usize::from(id.0))?;
+        Some(self.groups[group].kind)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -211,6 +217,8 @@ pub struct RelationProjection {
 pub struct AssertionPredicateDef {
     pub id: PredicateId,
     pub key: Box<str>,
+    pub description: Option<Box<str>>,
+    pub aliases: Box<[Box<str>]>,
     pub roles: Box<[AssertionRole]>,
     pub fact_types: Box<[FactType]>,
     pub relation: Option<RelationProjection>,
@@ -323,6 +331,13 @@ impl AssertionSchema {
 impl AssertionPredicateDef {
     fn check_view(&self, limits: &mut SchemaViewLimits) -> Result<(), DerivationError> {
         limits.charge_text(&self.key)?;
+        if let Some(description) = &self.description {
+            limits.charge_text(description)?;
+        }
+        limits.charge_entries(self.aliases.len())?;
+        for alias in &self.aliases {
+            limits.charge_text(alias)?;
+        }
         limits.charge_entries(self.roles.len())?;
         limits.charge_entries(self.fact_types.len())?;
         if self.roles.is_empty()

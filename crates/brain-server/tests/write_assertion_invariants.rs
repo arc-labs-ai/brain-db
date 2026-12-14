@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use brain_core::nodes::assertion::{FactType, Predicate, SlotCitation, SlotRole, SlotValue};
+use brain_core::nodes::assertion::{
+    EntityProvenance, FactType, Modality, Predicate, SlotCitation, SlotRole, SlotValue, SourceRole,
+};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason, DowngradeReason,
     TimeRejectionPath,
@@ -123,7 +125,7 @@ fn relationship(
 fn ownership(prompt: &Value) -> Value {
     declared_candidate(
         prompt,
-        "brain:owned_by",
+        "brain:owns",
         "my",
         FactType::Relationship,
         &[
@@ -140,6 +142,159 @@ fn d29_detections() -> [(&'static str, &'static str); 4] {
         ("Tampa", "place"),
         ("yesterday", "time_expression"),
     ]
+}
+
+#[tokio::test]
+async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
+    const ADDRESSED: &str = "You moved the crate.";
+    let script = Script::new().await;
+    let detections = [
+        ("Joanna", "person"),
+        ("peace", "state"),
+        ("in the craziness of life", "condition"),
+    ];
+    let detections: Vec<_> = d29_detections().into_iter().chain(detections).collect();
+    script.set(D29, &detections, |prompt| {
+        let mut event = movement(prompt);
+        event["roles"][2]["value"] = json!({
+            "literal": {"citation": finding(prompt, "turtles"), "value": "text"}
+        });
+        event["roles"][3]["value"] = literal(D29, "beach");
+        let mut state = declared_candidate(
+            prompt,
+            "brain:affect",
+            "bring",
+            FactType::State,
+            &[
+                ("cause", finding(prompt, "turtles")),
+                ("effect", literal(D29, "peace")),
+                ("experiencer", json!({"source_role": "speaker"})),
+                ("condition", literal(D29, "in the craziness of life")),
+            ],
+        );
+        state["evidence"] = json!([citation(
+            D29,
+            "They always bring me peace in the craziness of life"
+        )]);
+        state["modality"] = json!(Modality::Habitual);
+        let mut possession = ownership(prompt);
+        possession["evidence"] = json!([citation(D29, "my turtles")]);
+        vec![
+            event,
+            state,
+            possession,
+            relationship(
+                prompt,
+                "brain:located_in",
+                "beach in Tampa",
+                &[("site", "beach"), ("enclosure", "Tampa")],
+            ),
+        ]
+    });
+    script.set(ADDRESSED, &[("crate", "item")], |prompt| {
+        vec![declared_candidate(
+            prompt,
+            "brain:move",
+            "moved",
+            FactType::Event,
+            &[
+                ("mover", json!({"source_role": "listener"})),
+                ("movement", literal(ADDRESSED, "moved")),
+                ("patient", finding(prompt, "crate")),
+            ],
+        )]
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut client, mut events) = script.start(dir.path()).await;
+    let memory = encode(&mut client, D29, Some(d29_source())).await;
+    let inspected = settled(&mut client, &mut events, memory).await;
+    let view = assertions(&inspected);
+    let [event, state, possession, containment] = view.assertions() else {
+        panic!("{view:?}");
+    };
+    let nate = client.extracted_entity(SPACE, "Nate").await.0;
+    let joanna = client.extracted_entity(SPACE, "Joanna").await.0;
+    let turtles = client.extracted_entity(SPACE, "turtles").await.0;
+    let beach = client.extracted_entity(SPACE, "beach").await.0;
+    let tampa = client.extracted_entity(SPACE, "Tampa").await.0;
+    let entity = |id, provenance| SlotValue::Entity {
+        id: brain_core::EntityId::from_bytes(id),
+        provenance,
+    };
+    for row in [event, state, possession, containment] {
+        assert!(matches!(row.predicate, Predicate::Canonical(_)));
+    }
+    assert_eq!(
+        event.slots.values(),
+        &[
+            (
+                SlotRole::new(0),
+                entity(nate, EntityProvenance::SourceRole(SourceRole::Speaker))
+            ),
+            (
+                SlotRole::new(1),
+                SlotValue::Literal {
+                    value: brain_core::nodes::assertion::AssertionLiteral::Text,
+                    citation: SlotCitation::Span(quote(D29, "took")),
+                }
+            ),
+            (
+                SlotRole::new(2),
+                entity(turtles, EntityProvenance::Span(quote(D29, "turtles")))
+            ),
+            (
+                SlotRole::new(4),
+                entity(beach, EntityProvenance::Span(quote(D29, "beach")))
+            ),
+        ]
+    );
+    assert!(matches!(
+        event.time.event_time(),
+        EventTime::Resolved { interval, precision: TimePrecision::Day, anchor: TimeAnchor::SaidAt, quote: span, .. }
+            if *span == quote(D29, "yesterday")
+                && interval.start().point() == Some(TimePoint::Civil(date(2022, 11, 10, 0, 0)))
+    ));
+    assert_eq!(state.modality, Modality::Habitual);
+    assert_eq!(
+        state.slots.values()[2].1,
+        entity(nate, EntityProvenance::SourceRole(SourceRole::Speaker))
+    );
+    for (from, key, to) in [
+        (nate, "brain:owns", turtles),
+        (beach, "brain:located_in", tampa),
+    ] {
+        let edges = relations_from(&mut client, from, key).await;
+        assert_eq!(edges.len(), 1);
+        assert_eq!((edges[0].from_entity, edges[0].to_entity), (from, to));
+    }
+    let receipt = view.receipt.as_ref().unwrap();
+    let (DetectReceiptView::Completed { findings }, ComposeReceiptView::Completed { unused, .. }) =
+        (&receipt.detect, &receipt.compose)
+    else {
+        panic!("{receipt:?}");
+    };
+    let uncited = findings
+        .rows()
+        .iter()
+        .find(|row| row.span == quote(D29, "Joanna"))
+        .unwrap();
+    assert!(unused.rows().contains(&uncited.id));
+
+    let listener_context = source(None, Some("Nate"), Some("Lena"));
+    let memory = encode(&mut client, ADDRESSED, Some(listener_context)).await;
+    let inspected = settled(&mut client, &mut events, memory).await;
+    let [addressed] = assertions(&inspected).assertions() else {
+        panic!("{inspected:?}");
+    };
+    let lena = client.extracted_entity(SPACE, "Lena").await.0;
+    assert_ne!(lena, joanna);
+    assert_eq!(
+        addressed.slots.values()[0].1,
+        entity(lena, EntityProvenance::SourceRole(SourceRole::Listener))
+    );
+    assert_eq!(script.calls(), 2);
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -632,7 +787,7 @@ async fn directional_predicates_keep_role_order() {
             ),
             relationship(
                 prompt,
-                "brain:contains_place",
+                "brain:located_in",
                 "beach in Tampa",
                 &[("site", "beach"), ("enclosure", "Tampa")],
             ),
@@ -708,6 +863,7 @@ async fn derivations_follow_assertion_lifecycle() {
     let memory = encode(&mut client, D29, Some(d29_source())).await;
     let before = settled(&mut client, &mut events, memory).await;
     assert_eq!(assertions(&before).total_assertions(), 2);
+    let tampa = client.extracted_entity(SPACE, "Tampa").await.0;
     assert_eq!(
         assertions(&before).assertions()[0]
             .assertion_id
@@ -737,6 +893,7 @@ async fn derivations_follow_assertion_lifecycle() {
     let (server, mut client) = script.boot(dir.path()).await;
     let recovered = inspect(&mut client, memory).await;
     assert_eq!(assertions(&recovered), assertions(&before));
+    assert_eq!(client.extracted_entity(SPACE, "Tampa").await.0, tampa);
     assert_eq!(script.calls(), calls);
 
     server.stop().await;
