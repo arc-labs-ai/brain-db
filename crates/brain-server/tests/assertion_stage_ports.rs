@@ -40,6 +40,7 @@ use brain_extractors::framework::assertion_stages::{
     compose_windows, ComposeInput, ComposePort, ComposeStageLimits, ComposeWindowLimits,
     DetectInput, DetectLimits, DetectPort,
 };
+use brain_extractors::framework::item::composition;
 use brain_extractors::llm::LlmComposer;
 use brain_extractors::ExtractorError;
 use brain_llm::{client::LlmFuture, FixedResolver, LlmClient, LlmRequest, LlmResponse};
@@ -108,7 +109,7 @@ const RECORDED_AT: u64 = 1_700_000_000_000_000_000;
 const SOURCE_REVISION: u64 = 2;
 const COMPOSE_LIMITS: ComposeLimits = ComposeLimits {
     max_candidates: 12,
-    max_roles: 24,
+    max_roles: 32,
 };
 
 fn quote(text: &str) -> Span {
@@ -541,6 +542,126 @@ fn detect_runs_uploaded_prompt_groups_and_preserves_overlapping_typed_spans() {
 }
 
 #[test]
+fn detection_only_spans_keep_open_type_evidence_and_yield_to_user_types() {
+    let owner = OwnerFixture::with_uploaded_schema();
+    owner.seed_source();
+    let generic = owner
+        .group("brain:referents")
+        .labels
+        .iter()
+        .find(|label| label.key.as_ref() == "thing")
+        .unwrap();
+    let typed = owner.group(REFERENTS).labels[0].id;
+    let default_findings = [DetectedMatch {
+        label: generic.id,
+        span: quote("Lúna"),
+        score: 0.9,
+    }];
+
+    for (generation, typed_detection) in [(1, false), (2, true)] {
+        let mut matches = default_findings.to_vec();
+        if typed_detection {
+            matches.push(DetectedMatch {
+                label: typed,
+                span: quote("Lúna"),
+                score: 0.9,
+            });
+        }
+        let findings = owner.detect_input().complete(matches).unwrap();
+        let finding = findings
+            .value()
+            .as_slice()
+            .iter()
+            .find(|row| row.label == generic.id)
+            .unwrap();
+        let mut candidate = wire_relation(TURN, TURN, quote("supplies"), owner.predicate(), 1, 0);
+        candidate["predicate"]["resolution"] = json!("open");
+        candidate["roles"] = json!([
+            {"slot": "subject", "value": {"entity": {
+                "span_id": finding.id.0,
+                "proposed_type": {"base_form": "vendor", "definition": "supplier of a component"}
+            }}}
+        ]);
+        candidate["schema_generation"] = json!(owner
+            .schema()
+            .schema_generation_id()
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>());
+        let input = ComposeInput::new(
+            TURN,
+            None,
+            &findings,
+            owner.schema(),
+            deadline(),
+            ComposeStageLimits {
+                max_document_bytes: 8192,
+                candidates: COMPOSE_LIMITS,
+            },
+        )
+        .unwrap();
+        let mut oversized = candidate.clone();
+        oversized["id"] = json!(2);
+        oversized["roles"][0]["value"]["entity"]["proposed_type"]["base_form"] =
+            json!("é".repeat(brain_core::nodes::assertion::MAX_PREDICATE_LEMMA_BYTES));
+        let composed = composition::decode(
+            input,
+            &json!({"candidates": [candidate, oversized]}).to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            composed.value().as_slice()[1].outcome,
+            CandidateOutcome::Rejected(ComposeReason::InvalidSlot)
+        ));
+        let set = owner
+            .prepare(
+                generation,
+                SOURCE_REVISION,
+                TURN,
+                findings.value(),
+                composed.value(),
+            )
+            .unwrap();
+        let derivation = owner.derivation(set);
+        let applied = commit_space_derivation(
+            owner.db.statement_write_txn().unwrap(),
+            &derivation,
+            &owner.keys,
+            Lsn(2 + generation),
+        )
+        .unwrap();
+        assert_eq!(applied.entities().len(), 1);
+        let after = owner.db.read_txn().unwrap();
+        let (rows, _) = owner.snapshot(&after);
+        let (_, rows) = rows.unwrap();
+        let AssertionValue::Entity { id, open_type, .. } =
+            &rows.assertions()[0].roles()[0].filler().value
+        else {
+            panic!("the span must resolve to an entity");
+        };
+        assert_eq!(
+            open_type.as_deref().map(|kind| kind.base_form()),
+            (!typed_detection).then_some("vendor")
+        );
+        if !typed_detection {
+            let resolved = brain_metadata::entity::ops::entity_resolve_canonical_all_types(
+                &after,
+                &owner.keys,
+                owner.scope,
+                "Lúna",
+            )
+            .unwrap();
+            assert_eq!(resolved, [*id]);
+        }
+        drop(after);
+        let txn = owner.db.write_txn().unwrap();
+        extraction_queue_enqueue(&txn, owner.memory, RECORDED_AT).unwrap();
+        txn.commit().unwrap();
+    }
+}
+
+#[test]
 fn detect_rejects_undeclared_labels_and_bad_source_offsets() {
     let owner = OwnerFixture::with_uploaded_schema();
     for finding in [
@@ -649,7 +770,7 @@ impl LlmClient for ProviderScript {
             assert!(instruction.contains("recurrence independent of modality"));
             assert!(instruction.contains("created_at as the anchor target"));
             assert_eq!(
-                predicate["description"],
+                predicate["definition"],
                 "Supply from a supplier to a component."
             );
             assert_eq!(predicate["aliases"], json!(["provides"]));
@@ -1004,7 +1125,14 @@ fn admission_checks_schema_quotes_and_time_references_and_receipts_every_ordinal
             candidate(&owner, 0, pred, evidence, &[0, 1], vec![relative(1)]),
             candidate(&owner, 1, pred, evidence, &[0, 1], vec![absolute()]),
             candidate(&owner, 2, undeclared, evidence, &[0, 1], vec![]),
-            candidate(&owner, 3, pred, evidence, &[0], vec![absolute()]),
+            candidate(
+                &owner,
+                3,
+                pred,
+                evidence,
+                &[0],
+                vec![proposed_time(None, ProposedTimeUse::Standalone)],
+            ),
             candidate(
                 &owner,
                 4,
@@ -1055,18 +1183,18 @@ fn admission_checks_schema_quotes_and_time_references_and_receipts_every_ordinal
     let expected = [
         admitted_id(0),
         admitted_id(1),
-        drop_candidate(AdmissionReason::InvalidReference),
-        drop_candidate(AdmissionReason::InvalidRoleShape),
+        admitted_id(2),
+        admitted_id(3),
         drop_candidate(AdmissionReason::InvalidCitation),
         admitted_id(5),
-        drop_candidate(AdmissionReason::InvalidReference),
+        drop_candidate(AdmissionReason::InvalidTimeAnchor),
         drop_candidate(AdmissionReason::CyclicReference),
         drop_candidate(AdmissionReason::CyclicReference),
         drop_candidate(AdmissionReason::ComposeRejected(
             ComposeReason::MalformedTime,
         )),
         admitted_id(10),
-        drop_candidate(AdmissionReason::IncompatibleValue),
+        admitted_id(11),
     ];
     assert_eq!(
         admitted.outcomes(),
@@ -1091,18 +1219,33 @@ fn admission_checks_schema_quotes_and_time_references_and_receipts_every_ordinal
         }]
     );
 
-    let [relative, absolute, downgraded, failed_anchor] = rows.assertions() else {
+    let [relative, absolute, matched_alias, missing_role, downgraded, failed_anchor, swapped_types] =
+        rows.assertions()
+    else {
         panic!("assertions must preserve accepted ordinals");
     };
     assert_eq!(
         [
             relative.id(),
             absolute.id(),
+            matched_alias.id(),
+            missing_role.id(),
             downgraded.id(),
-            failed_anchor.id()
+            failed_anchor.id(),
+            swapped_types.id(),
         ],
-        [1, 2, 6, 11]
+        [1, 2, 3, 4, 6, 11, 12]
     );
+    assert_eq!(
+        matched_alias.predicate().unwrap().resolution(),
+        PredicateResolution::Declared(pred)
+    );
+    for row in [missing_role, downgraded, swapped_types] {
+        assert_eq!(
+            row.predicate().unwrap().resolution(),
+            PredicateResolution::Open
+        );
+    }
     let anchor = absolute.time().unwrap().resolve(|_| None);
     let time = relative.time().unwrap();
     assert_eq!(
@@ -1117,10 +1260,6 @@ fn admission_checks_schema_quotes_and_time_references_and_receipts_every_ordinal
     assert_eq!(
         failed_anchor.time().unwrap().resolve(|_| None).start(),
         AssertionTimeBound::Unresolved
-    );
-    assert_eq!(
-        downgraded.predicate().unwrap().resolution(),
-        PredicateResolution::Open
     );
     let value = downgraded.roles()[1].filler();
     assert_eq!(value.citation, Citation::Span(quote("2040-03-10")));

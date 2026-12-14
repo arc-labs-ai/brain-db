@@ -169,7 +169,7 @@ mod tests {
         let entity_type = entity_type_intern(
             &wtxn,
             TypeScope::base(NamespaceId::SYSTEM.raw()),
-            "brain:Person",
+            "fixture:Person",
             Vec::new(),
             0,
         )

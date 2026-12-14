@@ -7,8 +7,9 @@ use brain_core::nodes::assertion_derivation::{SchemaGenerationId, SchemaViewLimi
 use brain_protocol::schema::validator::validate_composed;
 use brain_protocol::schema::{
     locate_spans, render_schema, validate_namespace, validate_system_schema, AttrType,
-    ExtractorField, ExtractorTarget, ObjectTypeDecl, RoleValueShape, Schema, SchemaItem,
-    SubjectTypeDecl, ValidationError, ValidationErrorCode, ValidationErrors,
+    DetectionLabelDef, DetectionLabelGroup, ExtractorField, ExtractorTarget, LabelGroupKind,
+    ObjectTypeDecl, RoleValueShape, Schema, SchemaItem, SubjectTypeDecl, ValidatedSchema,
+    ValidationError, ValidationErrorCode, ValidationErrors,
 };
 use brain_storage::wal::payload::SchemaScanStart;
 use brain_storage::SpaceIdentity;
@@ -513,9 +514,13 @@ fn compose_effective(
             let source_bytes = limits.check_documents(&[&defaults, overlay])?;
             let validated = validate_composed(overlay, &defaults)
                 .map_err(|errors| validation_error(overlay, errors))?;
+            let overlay = validated.as_schema();
             let system = DeclarationNames::new(&defaults);
             let mut items = qualify_declarations(&defaults, &system)?;
-            items.extend(qualify_declarations(validated.as_schema(), &system)?);
+            items.extend(qualify_declarations(overlay, &system)?);
+            items.extend(
+                entity_type_labels(overlay, &defaults).map(SchemaItem::DetectionLabelGroup),
+            );
             return Ok(Arc::new(EffectiveSchema::new(items, source_bytes, limits)?));
         }
         validate_namespace(overlay).map_err(|errors| validation_error(overlay, errors))?;
@@ -531,13 +536,27 @@ fn compose_effective(
 fn defaults_for_overlay(extraction: &Schema, overlay: &Schema) -> Schema {
     let mut groups = BTreeSet::new();
     let mut labels = BTreeSet::new();
+    let mut entity_prompts = BTreeSet::new();
     for item in &overlay.items {
-        if let SchemaItem::DetectionLabelGroup(group) = item {
-            groups.insert(group.name.as_str());
-            labels.extend(group.labels.iter().map(|label| label.key.as_str()));
+        match item {
+            SchemaItem::DetectionLabelGroup(group) => {
+                groups.insert(group.name.as_str());
+                labels.extend(group.labels.iter().map(|label| label.key.as_str()));
+                if group.kind == LabelGroupKind::Entity {
+                    entity_prompts.extend(group.labels.iter().map(|label| label.prompt.trim()));
+                }
+            }
+            SchemaItem::EntityType(entity) => {
+                entity_prompts.extend(entity.gliner_label.as_deref().map(str::trim));
+            }
+            _ => {}
         }
     }
-    let mut defaults = extraction.clone();
+    let mut defaults = Schema {
+        namespace: extraction.namespace.clone(),
+        items: extraction.items.clone(),
+        source: None,
+    };
     defaults.items.retain_mut(|item| {
         let SchemaItem::DetectionLabelGroup(group) = item else {
             return true;
@@ -545,12 +564,75 @@ fn defaults_for_overlay(extraction: &Schema, overlay: &Schema) -> Schema {
         if groups.contains(group.name.as_str()) {
             return false;
         }
-        group
-            .labels
-            .retain(|label| !labels.contains(label.key.as_str()));
+        group.labels.retain(|label| {
+            !labels.contains(label.key.as_str())
+                && !(group.kind == LabelGroupKind::Entity
+                    && entity_prompts.contains(label.prompt.trim()))
+        });
         !group.labels.is_empty()
     });
     defaults
+}
+
+pub fn validate_registry_overlay(
+    overlay: &Schema,
+    system: &Schema,
+) -> Result<ValidatedSchema, ValidationErrors> {
+    validate_composed(overlay, &defaults_for_overlay(system, overlay))
+}
+
+fn entity_type_labels(overlay: &Schema, defaults: &Schema) -> Option<DetectionLabelGroup> {
+    let mut explicit_prompts = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    let mut groups = BTreeSet::new();
+    let mut entities = Vec::new();
+    for item in &defaults.items {
+        if let SchemaItem::DetectionLabelGroup(group) = item {
+            keys.extend(group.labels.iter().map(|label| label.key.as_str()));
+        }
+    }
+    for item in &overlay.items {
+        match item {
+            SchemaItem::EntityType(entity) => {
+                if let Some(prompt) = &entity.gliner_label {
+                    entities.push((entity.name.as_str(), prompt.trim()));
+                }
+            }
+            SchemaItem::DetectionLabelGroup(group) => {
+                groups.insert(group.name.as_str());
+                keys.extend(group.labels.iter().map(|label| label.key.as_str()));
+                if group.kind == LabelGroupKind::Entity {
+                    explicit_prompts.extend(group.labels.iter().map(|label| label.prompt.trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    entities.retain(|(_, prompt)| !explicit_prompts.contains(prompt));
+    if entities.is_empty() {
+        return None;
+    }
+    entities.sort_unstable();
+    let name = (0..)
+        .map(|ordinal| format!("entity_types_{ordinal}"))
+        .find(|name| !groups.contains(name.as_str()))?;
+    let mut keys = (0..)
+        .map(|ordinal| format!("entity_type_{ordinal}"))
+        .filter(|key| !keys.contains(key.as_str()));
+    let labels = entities
+        .into_iter()
+        .zip(&mut keys)
+        .map(|((name, prompt), key)| DetectionLabelDef {
+            key,
+            prompt: prompt.into(),
+            entity_type: Some(format!("{}:{name}", overlay.namespace)),
+        })
+        .collect();
+    Some(DetectionLabelGroup {
+        name: format!("{}:{name}", overlay.namespace),
+        kind: LabelGroupKind::Entity,
+        labels,
+    })
 }
 
 fn declaration_key(item: &SchemaItem) -> (&'static str, &str) {

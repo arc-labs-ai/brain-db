@@ -72,19 +72,19 @@ fn create_and_fetch(sf: &str, qname: &str) -> (EntityId, String) {
 
 #[test]
 fn chinese_surface_form_round_trips() {
-    let (_id, canonical) = create_and_fetch("张伟", "brain:Person");
+    let (_id, canonical) = create_and_fetch("张伟", "fixture:Person");
     assert_eq!(canonical, "张伟");
 }
 
 #[test]
 fn emoji_surface_form_round_trips() {
-    let (_id, canonical) = create_and_fetch("Pet Rock 🪨", "brain:Person");
+    let (_id, canonical) = create_and_fetch("Pet Rock 🪨", "fixture:Person");
     assert_eq!(canonical, "Pet Rock 🪨");
 }
 
 #[test]
 fn mixed_script_round_trips() {
-    let (_id, canonical) = create_and_fetch("Anna Müller-García 王", "brain:Person");
+    let (_id, canonical) = create_and_fetch("Anna Müller-García 王", "fixture:Person");
     assert_eq!(canonical, "Anna Müller-García 王");
 }
 
@@ -97,7 +97,7 @@ fn unicode_case_folding_still_dedupes() {
         &mctx(&keys()),
         test_scope(),
         "Straße",
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW,
     )
@@ -107,7 +107,7 @@ fn unicode_case_folding_still_dedupes() {
         &mctx(&keys()),
         test_scope(),
         "STRASSE",
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW + 1,
     )
@@ -136,7 +136,7 @@ fn very_long_surface_form_does_not_panic_or_truncate() {
         &mctx(&keys()),
         test_scope(),
         &long,
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW,
     )
@@ -167,7 +167,7 @@ fn one_character_surface_forms_create_independently() {
         &mctx(&keys()),
         test_scope(),
         "a",
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW,
     )
@@ -177,7 +177,7 @@ fn one_character_surface_forms_create_independently() {
         &mctx(&keys()),
         test_scope(),
         "b",
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW + 1,
     )
@@ -187,7 +187,7 @@ fn one_character_surface_forms_create_independently() {
         &mctx(&keys()),
         test_scope(),
         "A",
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW + 2,
     )
@@ -208,7 +208,7 @@ fn unrelated_names_do_not_dedup_via_fuzzy() {
         &mctx(&keys()),
         test_scope(),
         "Alice",
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW,
     )
@@ -218,7 +218,7 @@ fn unrelated_names_do_not_dedup_via_fuzzy() {
         &mctx(&keys()),
         test_scope(),
         "Zelda",
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW + 1,
     )
@@ -244,7 +244,7 @@ fn cross_type_exact_name_reuses_entity_on_first_collision() {
         &mctx(&keys()),
         test_scope(),
         "Acme",
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW,
     )
@@ -254,7 +254,7 @@ fn cross_type_exact_name_reuses_entity_on_first_collision() {
         &mctx(&keys()),
         test_scope(),
         "Acme",
-        "brain:Organization",
+        "fixture:Organization",
         0.9,
         NOW + 1,
     )

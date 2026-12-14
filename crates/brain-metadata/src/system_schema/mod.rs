@@ -333,6 +333,94 @@ mod tests {
     }
 
     #[test]
+    fn system_schema_composes_detection_only_defaults_and_user_labels() {
+        use crate::schema::declared::{ActiveVocabulary, DeclaredSchemaIds};
+        use crate::space_schema::ActiveSchemaSnapshot;
+        use brain_core::nodes::assertion_derivation::SchemaViewLimits;
+        use brain_core::{EntityTypeId, SpaceId};
+        use brain_storage::{NamespaceUuid, SpaceIdentity};
+
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::allocate(),
+            SpaceId::new(),
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+        let system = system_declarations().unwrap();
+        let limits = SchemaSnapshotLimits::EMBEDDED;
+        let compile = |snapshot: &ActiveSchemaSnapshot, entities| {
+            ActiveVocabulary::from_snapshot(
+                snapshot,
+                &DeclaredSchemaIds::new(entities, BTreeMap::new(), BTreeMap::new()),
+                SchemaViewLimits {
+                    max_entries: 80,
+                    max_text_bytes: 4096,
+                },
+            )
+            .unwrap()
+        };
+        let default = compile(
+            &system.baseline().initial(identity).unwrap(),
+            BTreeMap::new(),
+        );
+        let prompts = |vocabulary: &ActiveVocabulary| {
+            vocabulary
+                .detection_labels()
+                .groups()
+                .iter()
+                .flat_map(|group| {
+                    group
+                        .labels
+                        .iter()
+                        .map(|label| (label.prompt.to_string(), label.entity_type))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let expected = BTreeMap::from([
+            ("named person".into(), None),
+            ("named organisation or group".into(), None),
+            ("named place".into(), None),
+            ("named thing or product".into(), None),
+            ("date or time expression".into(), None),
+            ("quantity".into(), None),
+        ]);
+        assert_eq!(prompts(&default), expected);
+
+        let overlay = parse_schema(
+            r#"
+namespace clinic
+define entity_type Clinician { gliner_label: "named person" }
+define entity_type Medication { gliner_label: "medication" }
+define label_group devices { kind: Entity labels: [thing: "medical device"] }
+"#,
+        )
+        .unwrap();
+        let composed = ActiveSchemaSnapshot::compose(
+            identity,
+            1,
+            Arc::clone(system.baseline()),
+            Some(&overlay),
+            limits,
+        )
+        .unwrap();
+        let clinician = EntityTypeId::from(1);
+        let medication = EntityTypeId::from(2);
+        let vocabulary = compile(
+            &composed,
+            BTreeMap::from([
+                ("clinic:Clinician".into(), clinician),
+                ("clinic:Medication".into(), medication),
+            ]),
+        );
+        let mut expected = expected;
+        expected.insert("named person".into(), Some(clinician));
+        expected.remove("named thing or product");
+        expected.insert("medical device".into(), None);
+        expected.insert("medication".into(), Some(medication));
+        assert_eq!(prompts(&vocabulary), expected);
+    }
+
+    #[test]
     fn system_schema_seeds_builtin_extractors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.redb");

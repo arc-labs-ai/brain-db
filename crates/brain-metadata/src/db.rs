@@ -783,8 +783,7 @@ mod tests {
     use super::*;
     use crate::tables::entity_type::{EntityTypeDefinition, ENTITY_TYPES_TABLE};
     use crate::tables::scope::DeclScope;
-    use brain_core::EntityType;
-    use redb::ReadableTable;
+    use redb::{ReadableTable, ReadableTableMetadata};
 
     fn db_path(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join("metadata.redb")
@@ -1146,61 +1145,22 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // Person bootstrap.
+    // System schema bootstrap.
     // -----------------------------------------------------------------
 
-    /// The system schema seeds the six built-in entity types in
-    /// declaration order: Person, Organization, Project, Event,
-    /// Place, Concept. Person is id 1 because `EntityType::PERSON_ID` pins it.
-    const SEEDED_ENTITY_TYPES: &[(u32, &str)] = &[
-        (1, "Person"),
-        (2, "Organization"),
-        (3, "Project"),
-        (4, "Event"),
-        (5, "Place"),
-        (6, "Concept"),
-    ];
-
     #[test]
-    fn builtin_entity_types_seeded_on_fresh_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir)).unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-        let mut got: Vec<(u32, String)> = t
-            .iter()
-            .unwrap()
-            .map(|e| {
-                let (k, v) = e.unwrap();
-                (k.value(), v.value().name)
-            })
-            .collect();
-        got.sort_by_key(|(id, _)| *id);
-        let expected: Vec<(u32, String)> = SEEDED_ENTITY_TYPES
-            .iter()
-            .map(|(id, n)| (*id, (*n).to_string()))
-            .collect();
-        assert_eq!(got, expected, "fresh open seeds the built-in noun set");
-        assert_eq!(EntityType::PERSON_ID.raw(), 1);
-        assert_eq!(EntityType::PERSON_NAME, "Person");
-    }
-
-    #[test]
-    fn builtin_entity_types_seed_is_idempotent() {
+    fn system_schema_open_and_reopen_have_no_declared_entity_types() {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
-
-        drop(MetadataDb::open(&path).unwrap());
-        let db = MetadataDb::open(&path).unwrap();
-        let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-        let rows: usize = t.iter().unwrap().count();
-        assert_eq!(
-            rows,
-            SEEDED_ENTITY_TYPES.len(),
-            "re-open must not duplicate the built-in entity-type seeds",
-        );
+        for _ in 0..2 {
+            let db = MetadataDb::open(&path).unwrap();
+            let txn = db.read_txn().unwrap();
+            assert!(txn
+                .open_table(ENTITY_TYPES_TABLE)
+                .unwrap()
+                .is_empty()
+                .unwrap());
+        }
     }
 
     #[test]
@@ -1211,12 +1171,6 @@ mod tests {
         // First open seeds the system schema → schema_active("brain") = Some(1).
         drop(MetadataDb::open(&path).unwrap());
 
-        // Inject a fresh user-namespace entity type with id=42 between
-        // opens. The injected name doesn't collide with any built-in,
-        // so a hypothetical re-seed would surface as either a
-        // duplicate-name error or an extra Person row at the next id.
-        // Because schema_active("brain") is already set, the next open
-        // must NOT re-run the system schema seed.
         {
             let db = redb::Database::create(&path).unwrap();
             let wtxn = db.begin_write().unwrap();
@@ -1224,7 +1178,7 @@ mod tests {
                 let mut t = wtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
                 let row = EntityTypeDefinition::new(
                     brain_core::EntityTypeId(42),
-                    brain_core::NamespaceId::SYSTEM.raw(),
+                    7,
                     "UserCustomNoun".into(),
                     Vec::new(),
                     1_700_000_000_000_000_000,
@@ -1241,13 +1195,7 @@ mod tests {
         let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
         let mut rows: Vec<u32> = t.iter().unwrap().map(|e| e.unwrap().0.value()).collect();
         rows.sort_unstable();
-        // The six built-in nouns (ids 1..=6) from the first seed plus
-        // the injected user row at id 42. No re-registration.
-        assert_eq!(
-            rows,
-            vec![1, 2, 3, 4, 5, 6, 42],
-            "second open must not re-seed",
-        );
+        assert_eq!(rows, [42], "reopen preserves the user declaration");
     }
 
     // -----------------------------------------------------------------

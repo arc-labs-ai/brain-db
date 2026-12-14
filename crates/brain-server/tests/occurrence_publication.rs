@@ -18,7 +18,7 @@ use serde_json::json;
 use support_derived::{active_records, Subscription};
 use support_occurrence::*;
 
-const ALICE: (&str, &str) = ("Alice", "brain:Person");
+const ALICE: (&str, &str) = ("Alice", "fixture:Person");
 const ACTOR: OccurrenceRole = OccurrenceRole::Actor;
 
 fn snapshot(
@@ -145,7 +145,7 @@ async fn occurrence_counts_as_of() {
     client.create_space(SIBLING, SUBJECT).await;
     let mut events = Subscription::open(&server, SPACE).await;
     let mut sibling_events = Subscription::open(&server, SIBLING).await;
-    let typed = |who| [ALICE, (who, "brain:Person"), (who, "brain:Concept")];
+    let typed = |who| [ALICE, (who, "fixture:Person"), (who, "fixture:Concept")];
     for (turn, who) in [
         ("Alice catalogues for Bruno.", "Bruno"),
         ("Alice still catalogues for BRUNO.", "BRUNO"),

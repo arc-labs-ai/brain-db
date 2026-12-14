@@ -410,7 +410,7 @@ async fn recall_returns_a_memory_through_its_extracted_statement() {
         }
         serde_json::json!({
             "version": 1, "records": [],
-            "entities": [{"name": "Frank Brown", "type": "brain:Person", "confidence": 0.99}],
+            "entities": [{"name": "Frank Brown", "type": "fixture:Person", "confidence": 0.99}],
             "statements": [{
                 "subject": "Frank Brown",
                 "predicate": "brain:traveled_to",

@@ -1,7 +1,7 @@
 {
   "envelope": {},
   "body": {
-    "schema_document": "namespace observatory\ndefine entity_type Instrument {\n    gliner_label: \"observing instrument\"\n    attributes {}\n}\ndefine label_group instruments {\n    kind: Entity\n    labels: [instrument: \"observing instrument\" -> Instrument]\n}\ndefine predicate calibrated {\n    kind: Event\n    subject: Entity<Instrument>\n    object: Value<text>\n    roles: [\n        subject: required Entity<Instrument> slot subject,\n        object: required text slot object,\n        method: optional text slot manner,\n        tolerance: optional quantity slot quantity of object,\n    ]\n}\n",
+    "schema_document": "namespace observatory\ndefine entity_type Instrument {\n    gliner_label: \"observing instrument\"\n    attributes {}\n}\ndefine label_group instruments {\n    kind: Entity\n    labels: [instrument: \"observing instrument\" -> Instrument, site: \"named observing site\"]\n}\ndefine predicate calibrated {\n    kind: Event\n    subject: Entity<Instrument>\n    object: Value<text>\n    roles: [\n        subject: required Entity<Instrument> slot subject,\n        object: required text slot object,\n        method: optional text slot manner,\n        tolerance: optional quantity slot quantity of object,\n    ]\n}\n",
     "dry_run": false,
     "scope": 1
   }

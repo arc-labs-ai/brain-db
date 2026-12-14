@@ -18,6 +18,8 @@ pub const INSTRUCTION: &str = "Compose one assertion per fact or grounded fragme
     positive id within the response. Use those ids for references within the response. Copy schema_generation. \
     Keep necessary conditions and exceptions, and separate the attribution chain from the participants. \
     Use a source role or an entity finding for a grounded referent and a cited literal for other text. \
+    A detection label locates an evidence span. Propose the grounded entity's type as a short base form and \
+    definition when supported. Use a matching active entity type name when known. \
     Read the active declarations by alias first, then by definition and compatible role values. \
     Use declared resolution only for a matching id. Apply each role's slot and type constraints. \
     Use its slot and put any role without a structural slot in qualifiers, using the role name as label. \
@@ -65,6 +67,15 @@ pub fn compose_response_schema(schema: &AssertionSchema, limits: ComposeLimits) 
         "source_role": choices(&["creator", "audience", "source", "segment_creator"]),
         "citation": alternatives([reference("quote"), reference("source_role"), choices(&["inferred"])]),
         "entity": alternatives([variant("span_id", index()), reference("source_role")]),
+        "entity_type": object([
+            ("base_form", string(MAX_PREDICATE_LEMMA_BYTES)),
+            ("definition", string(MAX_PREDICATE_GLOSS_BYTES)),
+        ]),
+        "entity_slot": alternatives([
+            object([("span_id", index()), ("proposed_type", nullable(reference("entity_type")))]),
+            object([("source_role", reference("source_role")), ("proposed_type", reference("entity_type"))]),
+            reference("source_role"),
+        ]),
         "literal": object([
             ("text", string(MAX_SLOT_SPAN_BYTES)),
             ("citation", reference("citation")),
@@ -176,7 +187,14 @@ fn slot<const N: usize>(names: &[&str], kinds: &[&str], fields: [(&str, Value); 
         ("slot", choices(names)),
         (
             "value",
-            union(kinds.iter().map(|kind| variant(kind, reference(kind)))),
+            union(kinds.iter().map(|kind| {
+                let definition = if *kind == "entity" {
+                    "entity_slot"
+                } else {
+                    kind
+                };
+                variant(kind, reference(definition))
+            })),
         ),
     ];
     closed_object(base.into_iter().chain(fields))

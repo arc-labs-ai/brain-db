@@ -87,7 +87,7 @@
         ],
         "kind": 0,
         "label": "Sarah Chen",
-        "type_qname": "brain:Person"
+        "type_qname": "org:Person"
       },
       {
         "id": [
@@ -110,7 +110,7 @@
         ],
         "kind": 0,
         "label": "Aurora Robotics",
-        "type_qname": "brain:Organization"
+        "type_qname": "org:Organization"
       },
       {
         "id": [

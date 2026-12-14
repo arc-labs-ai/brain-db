@@ -111,7 +111,7 @@
     "name": "req_schema_upload_user_labels",
     "opcode": "0x0120",
     "kind": "request",
-    "payload_len": 597
+    "payload_len": 627
   },
   {
     "name": "req_materialize_procedural",
@@ -315,7 +315,7 @@
     "name": "resp_graph_fetch",
     "opcode": "0x01E3",
     "kind": "response",
-    "payload_len": 1292
+    "payload_len": 1288
   },
   {
     "name": "resp_plan",
@@ -375,7 +375,7 @@
     "name": "resp_entity_type_list",
     "opcode": "0x01B9",
     "kind": "response",
-    "payload_len": 338
+    "payload_len": 336
   },
   {
     "name": "req_extractor_list",

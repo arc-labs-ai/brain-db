@@ -117,7 +117,7 @@ fn build_memory() -> Memory {
 
 fn target() -> ExtractorTarget {
     ExtractorTarget::Entity {
-        entity_type: "brain:Person".into(),
+        entity_type: "fixture:Person".into(),
     }
 }
 

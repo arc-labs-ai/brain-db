@@ -1675,6 +1675,9 @@ mod tests {
     fn open_db() -> (tempfile::TempDir, crate::MetadataDb) {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::MetadataDb::open(dir.path().join("md.redb")).unwrap();
+        let txn = db.write_txn().unwrap();
+        crate::test_support::fixture_entity_type(&txn, test_scope().namespace_id, "Person");
+        txn.commit().unwrap();
         (dir, db)
     }
 
@@ -2977,32 +2980,23 @@ mod tests {
 
     #[test]
     fn seeded_brain_schema_relations_still_write() {
-        // Highest-risk regression of endpoint-type enforcement: a fresh
-        // boot must keep accepting normal writes. `brain:related_to` is
-        // `Any / Any` (anything goes); `brain:family_of` is
-        // `Person / Person` (only people).
         let (_dir, mut db) = open_db();
-        let person_a = make_entity(&mut db, "seeded-person-a");
-        let person_b = make_entity(&mut db, "seeded-person-b");
-        let place = make_entity_typed(&mut db, "seeded-place", brain_core::EntityTypeId(5));
-
-        let (related_to, family_of) = {
+        let person_a = make_entity(&mut db, "fixture-person-a");
+        let person_b = make_entity(&mut db, "fixture-person-b");
+        let txn = db.write_txn().unwrap();
+        let place_type =
+            crate::test_support::fixture_entity_type(&txn, test_scope().namespace_id, "Place");
+        txn.commit().unwrap();
+        let place = make_entity_typed(&mut db, "fixture-place", place_type);
+        let related_to = {
             let rtxn = db.read_txn().unwrap();
-            let related = crate::relation::types::relation_type_lookup_by_qname(
+            crate::relation::types::relation_type_lookup_by_qname(
                 &rtxn,
                 crate::tables::scope::DeclScope::base("brain"),
                 "related_to",
             )
             .unwrap()
-            .expect("brain:related_to is seeded at open");
-            let family = crate::relation::types::relation_type_lookup_by_qname(
-                &rtxn,
-                crate::tables::scope::DeclScope::base("brain"),
-                "family_of",
-            )
-            .unwrap()
-            .expect("brain:family_of is seeded at open");
-            (related, family)
+            .expect("brain:related_to is seeded at open")
         };
         assert_eq!(related_to.from_type, None, "seeded Any stays unconstrained");
         assert_eq!(related_to.to_type, None);
@@ -3020,40 +3014,6 @@ mod tests {
         )
         .unwrap();
         wtxn.commit().unwrap();
-
-        // Person / Person accepts two people.
-        let r = fresh_rel(family_of.id, person_a, person_b, family_of.is_symmetric);
-        let wtxn = db.write_txn().unwrap();
-        relation_create(
-            &wtxn,
-            test_scope(),
-            &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
-            &r,
-            1,
-        )
-        .unwrap();
-        wtxn.commit().unwrap();
-
-        // …and rejects a non-Person endpoint. `Person / Person` can
-        // never be fixed by exchanging endpoints, so the auto-swap is
-        // unreachable for the one seeded type that declares anything.
-        let r = fresh_rel(family_of.id, person_a, place, family_of.is_symmetric);
-        let wtxn = db.write_txn().unwrap();
-        let err = relation_create(
-            &wtxn,
-            test_scope(),
-            &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
-            &r,
-            2,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            RelationOpError::EndpointTypeViolation { side: "to", .. }
-        ));
-        drop(wtxn);
 
         // Every other seeded relation type is `Any / Any`: a fresh boot
         // must neither reject nor swap. `reports_to` is asymmetric, so

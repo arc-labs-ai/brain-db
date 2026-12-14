@@ -364,7 +364,7 @@ fn recover_rebuilds_statements_with_join() {
     let entity_type = entity_type_intern(
         &txn,
         brain_metadata::TypeScope::base(NS.raw()),
-        "brain:Person",
+        "fixture:Person",
         Vec::new(),
         0,
     )

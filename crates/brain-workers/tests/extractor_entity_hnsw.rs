@@ -63,7 +63,7 @@ const OPS_CREW: &str = "ops crew";
 
 const SURFACES: [&str; 4] = [BILLING_TEAM, BILLING_PLATFORM_TEAM, DIEGOS_TEAM, OPS_CREW];
 
-const ENTITY_TYPE_QNAME: &str = "brain:Organization";
+const ENTITY_TYPE_QNAME: &str = "fixture:Organization";
 
 /// Unit vector with the given weights on three fixed, otherwise-unused
 /// axes. Cosine between two such vectors is the dot product of their

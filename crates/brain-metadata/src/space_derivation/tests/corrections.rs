@@ -93,11 +93,11 @@ fn body_round_trips_retractions_and_resolutions() {
     let graph = DerivedGraph::new(
         vec![
             resolved(
-                entity(0x41, "brain:Person", "Priya"),
+                entity(0x41, "fixture:Person", "Priya"),
                 FuzzyVerdict::Attach(eid(0x90)),
             ),
             resolved(
-                entity(0x42, "brain:Person", "Ravi"),
+                entity(0x42, "fixture:Person", "Ravi"),
                 FuzzyVerdict::Propose(vec![(eid(0x91), 6_000), (eid(0x92), SCORE_SCALE)]),
             ),
         ],
@@ -135,7 +135,7 @@ fn body_round_trips_retractions_and_resolutions() {
 
 #[test]
 fn retractions_and_resolutions_refuse_invalid_shapes() {
-    let person = || entity(0x41, "brain:Person", "Priya");
+    let person = || entity(0x41, "fixture:Person", "Priya");
     let refused = |verdict| {
         matches!(
             person().with_resolution(verdict),
@@ -240,7 +240,7 @@ fn retraction_tombstones_matching_current_claims_at_or_below_the_memory_tier() {
         &extraction(
             first,
             DerivedGraph::new(
-                vec![entity(0x41, "brain:Person", "Alice Johnson")],
+                vec![entity(0x41, "fixture:Person", "Alice Johnson")],
                 vec![
                     text_fact(0x51, alice, "acme:works_at", "Google"),
                     text_fact(0x52, alice, "acme:works_at", "Acme"),
@@ -278,7 +278,7 @@ fn retraction_tombstones_matching_current_claims_at_or_below_the_memory_tier() {
         memory(3),
         LATER,
         DerivedGraph::new(
-            vec![entity(0x44, "brain:Person", "Alice Johnson")],
+            vec![entity(0x44, "fixture:Person", "Alice Johnson")],
             vec![text_fact(0x54, alice, "acme:works_at", "Google")],
             vec![],
         )
@@ -328,7 +328,7 @@ fn an_unproven_fuzzy_attach_keeps_the_surface_distinct() {
             first,
             DerivedGraph::new(
                 vec![
-                    entity(0x41, "brain:Person", "Priya Nair"),
+                    entity(0x41, "fixture:Person", "Priya Nair"),
                     entity(0x42, "acme:Widget", "Sprocket"),
                 ],
                 vec![],
@@ -349,15 +349,15 @@ fn an_unproven_fuzzy_attach_keeps_the_surface_distinct() {
             DerivedGraph::new(
                 vec![
                     resolved(
-                        entity(0x43, "brain:Person", "Priya"),
+                        entity(0x43, "fixture:Person", "Priya"),
                         FuzzyVerdict::Attach(priya),
                     ),
                     resolved(
-                        entity(0x44, "brain:Person", "Ravi"),
+                        entity(0x44, "fixture:Person", "Ravi"),
                         FuzzyVerdict::Attach(eid(0x99)),
                     ),
                     resolved(
-                        entity(0x45, "brain:Organization", "Sprocket Labs"),
+                        entity(0x45, "fixture:Organization", "Sprocket Labs"),
                         FuzzyVerdict::Attach(priya),
                     ),
                     resolved(
@@ -408,7 +408,7 @@ fn an_unproven_fuzzy_attach_keeps_the_surface_distinct() {
             exact_memory,
             exact_at,
             DerivedGraph::new(
-                vec![entity(0x47, "brain:Person", "Priya Nair")],
+                vec![entity(0x47, "fixture:Person", "Priya Nair")],
                 vec![],
                 vec![],
             )
@@ -432,9 +432,9 @@ fn proposals_are_written_for_live_candidates_of_the_same_type() {
             first,
             DerivedGraph::new(
                 vec![
-                    entity(0x41, "brain:Person", "Alice Johnson"),
-                    entity(0x42, "brain:Person", "Alice Jones"),
-                    entity(0x47, "brain:Organization", "Alice Corp"),
+                    entity(0x41, "fixture:Person", "Alice Johnson"),
+                    entity(0x42, "fixture:Person", "Alice Jones"),
+                    entity(0x47, "fixture:Organization", "Alice Corp"),
                 ],
                 vec![],
                 vec![],
@@ -457,7 +457,7 @@ fn proposals_are_written_for_live_candidates_of_the_same_type() {
             LATER,
             DerivedGraph::new(
                 vec![resolved(
-                    entity(0x43, "brain:Person", "Alice"),
+                    entity(0x43, "fixture:Person", "Alice"),
                     FuzzyVerdict::Propose(vec![
                         (johnson, 6_000),
                         (eid(0x99), 9_000),
@@ -497,7 +497,7 @@ fn retraction_resolves_only_held_entities_and_creates_none() {
         &extraction(
             first,
             DerivedGraph::new(
-                vec![entity(0x41, "brain:Person", "Alice Johnson")],
+                vec![entity(0x41, "fixture:Person", "Alice Johnson")],
                 vec![text_fact(
                     0x51,
                     DerivedNode::Derived(0),
@@ -518,9 +518,9 @@ fn retraction_resolves_only_held_entities_and_creates_none() {
         LATER,
         DerivedGraph::new(
             vec![
-                entity(0x61, "brain:Concept", "Bob Smith"),
-                entity(0x62, "brain:Person", "Carol Diaz"),
-                entity(0x63, "brain:Person", "Alice Johnson"),
+                entity(0x61, "fixture:Concept", "Bob Smith"),
+                entity(0x62, "fixture:Person", "Carol Diaz"),
+                entity(0x63, "fixture:Person", "Alice Johnson"),
             ],
             vec![],
             vec![],

@@ -912,7 +912,10 @@ async fn verify_slot(
                 .iter()
                 .find(|label| label["id"] == *label_id)
                 .unwrap();
-            assert_eq!(json!(row.entity_type_id), label["entity_type"]);
+            assert_eq!(
+                u64::from(row.entity_type_id),
+                label["entity_type"].as_u64().unwrap_or(0)
+            );
         }
         (ValueKind::SourceRole, AssertionValueView::Entity { id, .. }, actual) => {
             let source = view
@@ -1395,26 +1398,39 @@ fn prompt_for(prompts: &Prompts, id: &str, locale: Option<&str>) -> Value {
         .clone()
 }
 
-async fn create_alias(
-    client: &mut Client,
-    scope: Space,
-    case: &Case,
-    place_prompt: &Value,
-) -> [u8; 16] {
-    let (name, alias, _) = case.script.alias.as_ref().unwrap();
-    let label = case
-        .script
-        .findings
+async fn create_alias(client: &mut Client, scope: Space, case: &Case) -> [u8; 16] {
+    let (name, alias, type_name) = case.script.alias.as_ref().unwrap();
+    let (_, upload) = client
+        .call(RequestBody::SchemaUpload(SchemaUploadRequest {
+            schema_document: format!(
+                "namespace {}\ndefine entity_type Place {{ gliner_label: \"named place\" }}",
+                scope.namespace
+            ),
+            dry_run: false,
+            act_as: authorized(scope, bits::SCHEMA_UPLOAD),
+            scope: SchemaScope::Space,
+        }))
+        .await;
+    assert!(
+        matches!(&upload, ResponseBody::SchemaUpload(response) if response.validation_errors.is_empty()),
+        "{upload:?}"
+    );
+    let (_, types) = client
+        .call(RequestBody::EntityTypeList(
+            brain_protocol::ops::entity::EntityTypeListRequest {
+                act_as: scope.act_as(OWNER),
+            },
+        ))
+        .await;
+    let ResponseBody::EntityTypeList(types) = types else {
+        panic!("list fixture types: {types:?}");
+    };
+    let type_id = types
+        .items
         .iter()
-        .find(|(_, quote)| quote == name)
-        .unwrap();
-    let active = place_prompt["labels"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["description"] == label.0)
-        .unwrap();
-    let type_id = decode(&active["entity_type"]);
+        .find(|item| item.type_qname == *type_name)
+        .expect("uploaded Place type")
+        .entity_type_id;
     let (_, response) = client
         .call(RequestBody::EntityCreate(EntityCreateRequest {
             entity_type_id: type_id,
@@ -1449,15 +1465,7 @@ async fn native_write_assertion_fixtures() {
     client.create_space(SIBLING, OWNER).await;
     for (id, case) in cases.iter().filter(|(id, _)| !id.starts_with("F13")) {
         let alias = if id == "F11" {
-            Some(
-                create_alias(
-                    &mut client,
-                    PRIMARY,
-                    case,
-                    &prompt_for(&prompts, "F01", None),
-                )
-                .await,
-            )
+            Some(create_alias(&mut client, PRIMARY, case).await)
         } else {
             None
         };

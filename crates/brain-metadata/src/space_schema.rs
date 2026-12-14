@@ -20,7 +20,7 @@ use brain_core::{
     MemoryId, NamespaceId, Predicate, PredicateId, RelationId, RequestId, StatementId,
     StatementKind,
 };
-use brain_protocol::schema::{render_schema, validator::validate_composed, Schema, SchemaItem};
+use brain_protocol::schema::{render_schema, Schema, SchemaItem};
 use brain_storage::wal::payload::{
     SchemaActivationRecord, SchemaActivationRecordError, SchemaScanStart, SpaceSchemaPayload,
 };
@@ -237,9 +237,23 @@ impl SpaceSchemaMode {
         prior: Option<&SpaceSchemaDecls>,
     ) -> Result<Cow<'a, SpaceSchemaDecls>, SpaceSchemaRefusal> {
         match self {
-            Self::Merge(declarations) => Ok(prior.map_or(Cow::Borrowed(declarations), |old| {
-                Cow::Owned(old.merged(declarations))
-            })),
+            Self::Merge(declarations) => {
+                let Some(old) = prior else {
+                    return Ok(Cow::Borrowed(declarations));
+                };
+                for (name, group) in declarations.label_groups() {
+                    if old
+                        .label_group(name)
+                        .is_some_and(|existing| existing != group)
+                    {
+                        return Err(SpaceSchemaRefusal::DeclarationConflict {
+                            kind: "label group",
+                            name: name.to_string(),
+                        });
+                    }
+                }
+                Ok(Cow::Owned(old.merged(declarations)))
+            }
             Self::Replace(declarations) => Ok(Cow::Borrowed(declarations)),
             Self::Drop { qualified_names } => prior
                 .ok_or_else(|| SpaceSchemaRefusal::NotDeclared(qualified_names[0].to_string()))?
@@ -481,12 +495,14 @@ pub fn apply_schema_activation(
 
     let current = CurrentSchema::load(&txn, record.identity(), scope, limits)?;
     current.require_version(sealed.expected_version())?;
-    if matches!(request.mode(), SpaceSchemaMode::Drop { .. })
-        && request
-            .mode
-            .resulting_overlay(current.declarations())?
-            .as_ref()
-            != &declarations
+    if matches!(
+        request.mode(),
+        SpaceSchemaMode::Merge(_) | SpaceSchemaMode::Drop { .. }
+    ) && request
+        .mode
+        .resulting_overlay(current.declarations())?
+        .as_ref()
+        != &declarations
     {
         return Err(SpaceSchemaCorruption::ActivationMismatch.into());
     }
@@ -887,6 +903,10 @@ fn check_vocabulary<'a>(
     let predicates = txn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
     let relations = txn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
     for item in prior.declarations() {
+        // The merge rule checks authored groups before composing the effective prompts.
+        if matches!(item, SchemaItem::DetectionLabelGroup(_)) {
+            continue;
+        }
         let (kind, name) = declaration_key(item);
         if next
             .get(&(kind, name))
@@ -1010,7 +1030,7 @@ fn publish_registry(
     }
     if let Some(overlay) = overlay {
         let system = system_declarations()?;
-        let validated = validate_composed(overlay, system.schema().as_schema())
+        let validated = active::validate_registry_overlay(overlay, system.schema().as_schema())
             .map_err(ActiveSchemaError::Validation)?;
         apply_schema_definitions(
             txn,

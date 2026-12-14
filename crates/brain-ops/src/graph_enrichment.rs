@@ -330,10 +330,10 @@ mod tests {
         MemoryId::from(n)
     }
 
-    /// A fresh metadata DB. `MetadataDb::open` seeds the system schema, so
-    /// the Person entity type and every catalog table already exist.
     fn fresh_db(dir: &tempfile::TempDir) -> MetadataDb {
-        MetadataDb::open(dir.path().join("meta.redb")).expect("open metadata")
+        let db = MetadataDb::open(dir.path().join("meta.redb")).expect("open metadata");
+        assert_eq!(tenant_type(&db, "fixture", "Person"), EntityType::PERSON_ID);
+        db
     }
 
     /// Give `memory_id` a mentioned entity, both the edge and the entity
@@ -508,7 +508,7 @@ mod tests {
     // RESPONSE carries it, which is the half no resolver test can cover.
 
     #[test]
-    fn a_built_in_type_reaches_the_response_as_a_qname() {
+    fn a_fixture_type_reaches_the_response_as_a_qname() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = fresh_db(&dir);
         mention(&db, mem(1), "Lina");
@@ -519,7 +519,7 @@ mod tests {
             .iter()
             .map(|e| e.type_qname.as_str())
             .collect();
-        assert_eq!(types, vec!["brain:Person"], "not the bare \"Person\"");
+        assert_eq!(types, vec!["fixture:Person"], "not the bare \"Person\"");
     }
 
     /// A tenant's own type and the built-in it shadows, in ONE enrichment.
@@ -527,7 +527,7 @@ mod tests {
     /// fix this response carried `["Person", "Person"]` — two extractions a
     /// consumer had no way to attribute.
     #[test]
-    fn an_override_and_its_built_in_are_distinguishable_in_one_response() {
+    fn equally_named_types_are_distinguishable_in_one_response() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = fresh_db(&dir);
         let acme_person = tenant_type(&db, "acme", "Person");
@@ -547,7 +547,7 @@ mod tests {
             .map(|e| e.type_qname.as_str())
             .collect();
         types.sort_unstable();
-        assert_eq!(types, vec!["acme:Person", "brain:Person"]);
+        assert_eq!(types, vec!["acme:Person", "fixture:Person"]);
     }
 
     /// No ids is not an error. The helper still opens its three tables, so

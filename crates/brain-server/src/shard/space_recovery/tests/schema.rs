@@ -21,13 +21,15 @@ fn record(fixture: &Fixture, encode: &SpaceEncodePayload) -> SpaceSchemaPayload 
         r#"
 namespace acme
 
+define entity_type Person {}
+
 define label_group terms {
     kind: Qualifier
     labels: [limit: "stated limit"]
 }
 define predicate role {
     kind: Attribute
-    subject: Entity<brain:Person>
+    subject: Entity<acme:Person>
     object: Value<text>
     stateful: true
     volatile: true

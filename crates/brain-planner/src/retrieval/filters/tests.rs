@@ -29,7 +29,7 @@ use crate::retrieval::router::{Retriever, TimeRange};
 // Fixtures.
 // ---------------------------------------------------------------------------
 
-const PERSON_TYPE: &str = "brain:Person";
+const PERSON_TYPE: &str = "fixture:Person";
 
 fn fresh() -> (TempDir, MetadataDb) {
     let dir = TempDir::new().expect("tempdir");

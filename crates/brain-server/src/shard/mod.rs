@@ -10497,20 +10497,12 @@ mod tests {
             .is_some(),
             "the tenant store holds the built-in schema",
         );
-        let resolves = |name: &str| {
-            matches!(
-                brain_metadata::entity::types::entity_type_lookup_rtxn(
-                    &rtxn,
-                    brain_metadata::TypeScope::base(brain_core::NamespaceId::SYSTEM.raw()),
-                    name,
-                ),
-                Ok(Some(_))
-            )
-        };
-        assert!(
-            resolves("brain:Person") || resolves("Person"),
-            "a tenant resolves the built-in brain:Person type",
-        );
+        assert!(brain_metadata::entity::types::entity_type_list_scoped(
+            &rtxn,
+            brain_metadata::TypeScope::base(acme.raw()),
+        )
+        .unwrap()
+        .is_empty());
     }
 
     /// Spawning a shard recovers the lexical indexes of every space of a

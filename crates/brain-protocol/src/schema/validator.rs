@@ -701,8 +701,8 @@ fn check_label_group<'a>(
             "duplicates another label key"
         } else if !valid_prompt(&label.prompt) || !prompts.insert(label.prompt.trim()) {
             "must have a nonempty, bounded prompt unique within its group"
-        } else if (group.kind == LabelGroupKind::Entity) != label.entity_type.is_some() {
-            "must declare an entity target exactly when the group kind is Entity"
+        } else if label.entity_type.is_some() && group.kind != LabelGroupKind::Entity {
+            "can declare an entity target only when the group kind is Entity"
         } else {
             if let Some(target) = &label.entity_type {
                 if names.entity(namespace, target).is_none() {

@@ -441,6 +441,10 @@ impl SpaceSchemaDecls {
         self.label_groups.iter()
     }
 
+    pub fn label_group(&self, name: &QualifiedName) -> Option<&DetectionLabelGroup> {
+        self.label_groups.get(name)
+    }
+
     pub fn predicates(&self) -> impl ExactSizeIterator<Item = &PredicateDecl> {
         self.predicates.values()
     }

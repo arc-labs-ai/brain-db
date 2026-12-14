@@ -399,7 +399,7 @@ mod tests {
             name: "person_mentions".into(),
             kind: ExtractorKindAst::Pattern,
             target: ExtractorTarget::Entity {
-                entity_type: "brain:Person".into(),
+                entity_type: "fixture:Person".into(),
             },
             fields: vec![
                 ExtractorField::Patterns(vec![r"\b([A-Z][a-z]+)\b".into()]),
@@ -414,7 +414,7 @@ mod tests {
             name: "basic_ner".into(),
             kind: ExtractorKindAst::Classifier,
             target: ExtractorTarget::Entity {
-                entity_type: "brain:Person".into(),
+                entity_type: "fixture:Person".into(),
             },
             fields: vec![
                 ExtractorField::Model("brain-basic-ner".into()),
@@ -477,7 +477,7 @@ mod tests {
             name: "noop".into(),
             kind: ExtractorKindAst::Pattern,
             target: ExtractorTarget::Entity {
-                entity_type: "brain:Person".into(),
+                entity_type: "fixture:Person".into(),
             },
             fields: vec![ExtractorField::Confidence(0.7)],
         };

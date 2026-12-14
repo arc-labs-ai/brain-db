@@ -4,7 +4,7 @@ use super::*;
 /// with one fact about it under statement id `[id | 0x80; 16]`.
 fn named(memory_id: MemoryId, id: u8, name: &str) -> SpaceDerivation {
     let graph = DerivedGraph::new(
-        vec![entity(id, "brain:Person", name)],
+        vec![entity(id, "fixture:Person", name)],
         vec![DerivedStatement::new(
             StatementId::from_bytes([id | 0x80; 16]),
             StatementKind::Fact,
@@ -220,7 +220,7 @@ fn folded_derivation_round_trip_queues_one_vector_per_write() {
     let keys = keys();
     let make_member = |memory_id, base: u8| {
         let entities = (0..4)
-            .map(|index| entity(base + index, "brain:Person", &format!("Person {index}")))
+            .map(|index| entity(base + index, "fixture:Person", &format!("Person {index}")))
             .collect();
         let statements = (0..4)
             .map(|index| {

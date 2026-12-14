@@ -154,7 +154,7 @@ fn extraction_reply(seed: usize) -> String {
     for i in 0..6 {
         let name = format!("Subject{}_{i}", seed % 64);
         entities.push(format!(
-            r#"{{"name":"{name}","type":"brain:Person","confidence":0.9}}"#
+            r#"{{"name":"{name}","type":"fixture:Person","confidence":0.9}}"#
         ));
         statements.push(format!(
             r#"{{"subject":"{name}","predicate":"brain:works_on","object":"Project{i}","kind":1,"confidence":0.88}}"#

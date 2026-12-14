@@ -39,12 +39,12 @@
 use redb::ReadableTable;
 use std::collections::HashSet;
 
-use brain_core::nodes::entity::EntityType;
 use brain_core::nodes::statement::{Statement, StatementObject, SubjectRef};
-use brain_core::{EdgeKindRef, EntityId, EntityTypeId, MemoryId, NodeRef, StatementId};
+use brain_core::{EdgeKindRef, EntityId, MemoryId, NodeRef, StatementId};
 
 use crate::statement::statement_get;
 use crate::tables::edge::walk_outgoing;
+use crate::tables::entity_type::ENTITY_TYPES_TABLE;
 use crate::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
 use crate::RowScope;
 
@@ -171,8 +171,8 @@ pub fn subject_is_entity(subject: SubjectRef) -> bool {
 /// or concepts provide no second person to be confused with. Callers must
 /// classify resolved anchors before applying the gate.
 #[must_use]
-pub const fn type_is_person(entity_type: EntityTypeId) -> bool {
-    entity_type.raw() == EntityType::PERSON_ID.raw()
+pub fn type_is_person(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Person")
 }
 
 /// Keep only anchors whose stored entities can carry person-aboutness.
@@ -188,17 +188,18 @@ pub fn person_anchors(
     rtxn: &redb::ReadTransaction,
     anchors: &HashSet<EntityId>,
 ) -> HashSet<EntityId> {
+    let Ok(types) = rtxn.open_table(ENTITY_TYPES_TABLE) else {
+        return HashSet::new();
+    };
     anchors
         .iter()
         .copied()
         .filter(|id| {
-            // The identity row answers this: the gate reads the
-            // entity's TYPE, which is on the row, and never its name,
-            // which is not.
             crate::entity::ops::entity_identity_get(rtxn, *id)
                 .ok()
                 .flatten()
-                .is_some_and(|row| type_is_person(row.entity_type()))
+                .and_then(|row| types.get(row.entity_type().raw()).ok().flatten())
+                .is_some_and(|definition| type_is_person(&definition.value().name))
         })
         .collect()
 }
@@ -402,15 +403,8 @@ mod tests {
 
     #[test]
     fn only_the_person_type_anchors_attribution() {
-        assert!(type_is_person(EntityType::PERSON_ID));
-        for entity_type in [
-            EntityTypeId(2),
-            EntityTypeId(3),
-            EntityTypeId(4),
-            EntityTypeId(5),
-            EntityTypeId(6),
-            EntityTypeId(7),
-        ] {
+        assert!(type_is_person("Person"));
+        for entity_type in ["Place", "Vehicle", "Event", "Medication"] {
             assert!(!type_is_person(entity_type));
         }
     }

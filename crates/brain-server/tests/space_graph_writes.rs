@@ -50,7 +50,7 @@ const SIBLING: &str = "space-sibling";
 const UNCREATED: &str = "space-uncreated";
 const SUBJECT: &str = "user-alice";
 const OTHER_SUBJECT: &str = "user-bob";
-/// The built-in `brain:Person` entity type.
+/// ID of the first type declared in each fixture space.
 const PERSON: u32 = 1;
 /// No space declares or inherits this entity type.
 const UNKNOWN_TYPE: u32 = 999_999;
@@ -235,7 +235,7 @@ async fn service_connection(server: &support_harness::Server) -> Client {
     let token = server.mint_with_may_act(
         "svc",
         rid(),
-        bits::ACT_AS | bits::STANDARD_SPACE,
+        bits::ACT_AS | bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD,
         vec![NAMESPACE.to_owned(), NEVER_CREATED_NAMESPACE.to_owned()],
     );
     Client::connect(server, &token).await
@@ -261,6 +261,23 @@ async fn create_space(client: &mut Client, space: &str) {
         }
         (opcode, other) => panic!("SPACE_CREATE {space} failed: opcode={opcode} body={other:?}"),
     }
+    let mut identity = act_as(space).unwrap();
+    identity.grant = bits::SCHEMA_UPLOAD;
+    let (_, response) = client
+        .call_keyed((
+            rid(),
+            RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+                schema_document: format!("namespace {NAMESPACE}\ndefine entity_type Person {{}}"),
+                dry_run: false,
+                act_as: Some(identity),
+                scope: brain_protocol::SchemaScope::Space,
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(&response, ResponseBody::SchemaUpload(upload) if upload.validation_errors.is_empty()),
+        "fixture type upload failed: {response:?}"
+    );
 }
 
 async fn encode(client: &mut Client, space: &str, text: &str) -> u128 {
@@ -1018,7 +1035,7 @@ async fn an_entity_is_invisible_from_a_sibling_space() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_created_space_offers_the_built_in_entity_types() {
+async fn a_created_space_offers_its_declared_entity_types() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data_dir.path()).await;
     let mut svc = service_connection(&server).await;
@@ -1033,9 +1050,8 @@ async fn a_created_space_offers_the_built_in_entity_types() {
         (opcode, body) => panic!("ENTITY_TYPE_LIST: opcode={opcode:#06x} body={body:?}"),
     };
     assert!(
-        types
-            .iter()
-            .any(|item| item.entity_type_id == PERSON && item.type_qname == "brain:Person"),
+        types.iter().any(|item| item.entity_type_id == PERSON
+            && item.type_qname == format!("{NAMESPACE}:Person")),
         "a new space can name a Person: {types:?}"
     );
 

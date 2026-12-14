@@ -16,23 +16,23 @@
     "D29:6": {
       "findings": [
         [
-          "identifiable person",
+          "named person",
           "Joanna"
         ],
         [
-          "identifiable animal, pet or group of animals",
+          "named thing or product",
           "turtles"
         ],
         [
-          "identifiable location or site",
+          "named place",
           "beach"
         ],
         [
-          "identifiable location or site",
+          "named place",
           "Tampa"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "yesterday"
         ]
       ],
@@ -202,11 +202,11 @@
     "F01": {
       "findings": [
         [
-          "identifiable location or site",
+          "named place",
           "Charles River trail"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "this morning"
         ]
       ],
@@ -286,11 +286,11 @@
     "F02": {
       "findings": [
         [
-          "object, order or batch identified by a name or identifier",
+          "named thing or product",
           "order #A-7731"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "yesterday"
         ]
       ],
@@ -400,23 +400,23 @@
     "F03": {
       "findings": [
         [
-          "identifiable product or service",
+          "named thing or product",
           "payments-api"
         ],
         [
-          "identifiable product or service",
+          "named thing or product",
           "checkout"
         ],
         [
-          "identifiable person",
+          "named person",
           "Marco"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "at 02:10 UTC"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "about forty minutes later"
         ]
       ],
@@ -570,11 +570,11 @@
     "F04": {
       "findings": [
         [
-          "identifiable person",
+          "named person",
           "Jorge Ruiz"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "for the past two weeks"
         ]
       ],
@@ -664,11 +664,11 @@
     "F05": {
       "findings": [
         [
-          "identifiable location or site",
+          "named place",
           "unit 4B"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "starting October 1st"
         ]
       ],
@@ -780,7 +780,7 @@
     "F06": {
       "findings": [
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "during the first contract year"
         ]
       ],
@@ -864,15 +864,15 @@
     "F07": {
       "findings": [
         [
-          "identifiable person",
+          "named person",
           "Ana"
         ],
         [
-          "identifiable organization",
+          "named organisation or group",
           "Stripe"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "last Friday"
         ]
       ],
@@ -969,35 +969,35 @@
     "F08": {
       "findings": [
         [
-          "identifiable vehicle",
+          "named thing or product",
           "Truck 12"
         ],
         [
-          "identifiable location or site",
+          "named place",
           "Memphis depot"
         ],
         [
-          "identifiable location or site",
+          "named place",
           "Memphis"
         ],
         [
-          "identifiable organization",
+          "named organisation or group",
           "Acme"
         ],
         [
-          "identifiable location or site",
+          "named place",
           "Dallas warehouse"
         ],
         [
-          "identifiable location or site",
+          "named place",
           "Dallas"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "at noon"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "tomorrow"
         ]
       ],
@@ -1227,23 +1227,23 @@
     "F09": {
       "findings": [
         [
-          "identifiable location or site",
+          "named place",
           "cabin in Tahoe"
         ],
         [
-          "identifiable location or site",
+          "named place",
           "Tahoe"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "last spring"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "in June"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "after Mom's surgery in June"
         ]
       ],
@@ -1500,19 +1500,19 @@
     "F10": {
       "findings": [
         [
-          "object, order or batch identified by a name or identifier",
+          "named thing or product",
           "Batch 7"
         ],
         [
-          "object, order or batch identified by a name or identifier",
+          "named thing or product",
           "batch 5"
         ],
         [
-          "object, order or batch identified by a name or identifier",
+          "named thing or product",
           "batch 8"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "next week"
         ]
       ],
@@ -1647,19 +1647,19 @@
     "F11": {
       "findings": [
         [
-          "identifiable location or site",
+          "named place",
           "Harbor Terminal"
         ],
         [
-          "identifiable location or site",
+          "named place",
           "Halifax"
         ],
         [
-          "identifiable location or site",
+          "named place",
           "HT@2"
         ],
         [
-          "identifiable location or site",
+          "named place",
           "North Quay"
         ]
       ],
@@ -1721,13 +1721,13 @@
       "alias": [
         "Harbor Terminal",
         "HT",
-        "brain:Place"
+        "clinic:Place"
       ]
     },
     "F12": {
       "findings": [
         [
-          "identifiable animal, pet or group of animals",
+          "named thing or product",
           "Juniper"
         ]
       ],
@@ -1874,19 +1874,19 @@
     "stage-controls": {
       "findings": [
         [
-          "identifiable location or site",
+          "named place",
           "7 Puerto de las Islas del Frente del Sur"
         ],
         [
-          "identifiable location or site",
+          "named place",
           "Puerto Azul"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "ayer"
         ],
         [
-          "date, time, duration or temporal reference",
+          "date or time expression",
           "etiqueta final"
         ]
       ],

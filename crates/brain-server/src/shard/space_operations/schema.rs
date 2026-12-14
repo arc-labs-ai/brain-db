@@ -823,6 +823,7 @@ mod tests {
 
     const ROLES: &str = r#"
 namespace acme
+define entity_type Person {}
 define entity_type Team {
     gliner_label: "team"
 }
@@ -837,7 +838,7 @@ define predicate role {
     volatile: true
 }
 define relation_type member_of {
-    from: brain:Person
+    from: acme:Person
     to: Team
     cardinality: many-to-one
 }

@@ -1,5 +1,31 @@
 namespace assertions
 
+define entity_type Person {}
+define entity_type Organization {}
+define entity_type Animal {}
+define entity_type Place {}
+define entity_type Item {}
+define entity_type Product {}
+define entity_type Vehicle {}
+define entity_type Work {}
+define entity_type Event {}
+
+define label_group fixture_referents {
+    kind: Entity
+    labels: [person: "fixture person" -> Person, place: "fixture place" -> Place,
+             animal: "fixture animal" -> Animal, item: "fixture item" -> Item]
+}
+
+define label_group fixture_states {
+    kind: ActionState
+    labels: [state: "fixture state"]
+}
+
+define label_group fixture_conditions {
+    kind: Qualifier
+    labels: [condition: "fixture condition"]
+}
+
 define relation_type owns {
     from: Any
     to: Any
@@ -19,8 +45,8 @@ define predicate owns {
     object: Entity<Any>
     fact_types: [Relationship]
     roles: [
-        owner: required Entity<brain:Person> | Entity<brain:Organization>,
-        holding: required Entity<brain:Animal> | Entity<brain:Place> | Entity<brain:Item> | Entity<brain:Product> | Entity<brain:Vehicle> | Entity<brain:Work>
+        owner: required Entity<Person> | Entity<Organization> slot subject,
+        holding: required Entity<Animal> | Entity<Place> | Entity<Item> | Entity<Product> | Entity<Vehicle> | Entity<Work> slot object
     ]
     aliases: ["has ownership of"]
     inverse: { predicate: owned_by roles: [owner, holding] }
@@ -32,8 +58,8 @@ define predicate owned_by {
     object: Entity<Any>
     fact_types: [Relationship]
     roles: [
-        holding: required Entity<brain:Animal> | Entity<brain:Place> | Entity<brain:Item> | Entity<brain:Product> | Entity<brain:Vehicle> | Entity<brain:Work>,
-        owner: required Entity<brain:Person> | Entity<brain:Organization>
+        holding: required Entity<Animal> | Entity<Place> | Entity<Item> | Entity<Product> | Entity<Vehicle> | Entity<Work> slot subject,
+        owner: required Entity<Person> | Entity<Organization> slot object
     ]
     aliases: ["belongs to owner"]
     inverse: { predicate: owns roles: [holding, owner] }
@@ -41,25 +67,25 @@ define predicate owned_by {
 }
 
 define relation_type located_in {
-    from: brain:Place
-    to: brain:Place
+    from: Place
+    to: Place
     cardinality: many-to-many
     description: "Location from the situated place to its enclosing place."
 }
 
 define relation_type contains_place {
-    from: brain:Place
-    to: brain:Place
+    from: Place
+    to: Place
     cardinality: many-to-many
     description: "Location from the enclosing place to its situated place."
 }
 
 define predicate located_in {
     kind: Relation
-    subject: Entity<brain:Place>
-    object: Entity<brain:Place>
+    subject: Entity<Place>
+    object: Entity<Place>
     fact_types: [Relationship]
-    roles: [site: required Entity<brain:Place>, enclosure: required Entity<brain:Place>]
+    roles: [site: required Entity<Place> slot subject, enclosure: required Entity<Place> slot object]
     aliases: ["situated in"]
     inverse: { predicate: contains_place roles: [site, enclosure] }
     relation: { relation_type: located_in from_role: site to_role: enclosure }
@@ -67,10 +93,10 @@ define predicate located_in {
 
 define predicate contains_place {
     kind: Relation
-    subject: Entity<brain:Place>
-    object: Entity<brain:Place>
+    subject: Entity<Place>
+    object: Entity<Place>
     fact_types: [Relationship]
-    roles: [enclosure: required Entity<brain:Place>, site: required Entity<brain:Place>]
+    roles: [enclosure: required Entity<Place> slot subject, site: required Entity<Place> slot object]
     inverse: { predicate: located_in roles: [enclosure, site] }
     relation: { relation_type: contains_place from_role: enclosure to_role: site }
 }
@@ -87,8 +113,8 @@ define predicate part_of {
     object: Entity<Any>
     fact_types: [Relationship]
     roles: [
-        part: required Entity<brain:Place> | Entity<brain:Item> | Entity<brain:Product> | Entity<brain:Work>,
-        whole: required Entity<brain:Place> | Entity<brain:Item> | Entity<brain:Product> | Entity<brain:Work>
+        part: required Entity<Place> | Entity<Item> | Entity<Product> | Entity<Work> slot subject,
+        whole: required Entity<Place> | Entity<Item> | Entity<Product> | Entity<Work> slot object
     ]
     aliases: ["is a constituent of"]
     relation: { relation_type: part_of from_role: part to_role: whole }
@@ -99,13 +125,13 @@ define predicate move {
     object: Any
     fact_types: [Event]
     roles: [
-        mover: required Entity<brain:Person> | Entity<brain:Animal> | Entity<brain:Vehicle> | Entity<brain:Item>,
-        movement: required text,
-        patient: optional Entity<brain:Animal> | Entity<brain:Person> | Entity<brain:Item> | text,
-        origin: optional Entity<brain:Place> | text,
-        destination: optional Entity<brain:Place> | text,
-        recipient: optional Entity<brain:Person> | Entity<brain:Organization> | text,
-        condition: optional text
+        mover: required Entity<Person> | Entity<Animal> | Entity<Vehicle> | Entity<Item> slot subject,
+        movement: required text slot qualifiers,
+        patient: optional Entity<Animal> | Entity<Person> | Entity<Item> | text slot object,
+        origin: optional Entity<Place> | text slot origin,
+        destination: optional Entity<Place> | text slot destination,
+        recipient: optional Entity<Person> | Entity<Organization> | text slot recipient,
+        condition: optional text slot condition
     ]
     description: "A change of place by a mover, possibly carrying a patient."
 }
@@ -115,10 +141,10 @@ define predicate affect {
     object: Value<text>
     fact_types: [State]
     roles: [
-        cause: required Entity<brain:Animal> | Entity<brain:Person> | Entity<brain:Event> | Entity<brain:Product> | Entity<brain:Item>,
-        effect: required text,
-        experiencer: optional Entity<brain:Person> | Entity<brain:Animal> | Entity<brain:Item> | text,
-        condition: optional text
+        cause: required Entity<Animal> | Entity<Person> | Entity<Event> | Entity<Product> | Entity<Item> slot subject,
+        effect: required text slot object,
+        experiencer: optional Entity<Person> | Entity<Animal> | Entity<Item> | text slot recipient,
+        condition: optional text slot condition
     ]
     description: "An explicitly attributed effect on an experiencer or observed state."
 }

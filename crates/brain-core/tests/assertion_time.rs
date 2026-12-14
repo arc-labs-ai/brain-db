@@ -1145,6 +1145,7 @@ fn assertion_rejects_split_utf8_citations() {
             Value::Entity {
                 id: EntityId::from_bytes([1; 16]),
                 text: Some("é".into()),
+                open_type: None,
             },
             Value::Literal("é".into()),
             Value::Literal("Descriptive phrase".into()),
@@ -1498,6 +1499,7 @@ fn assertion_preserves_structural_order_and_checks_cardinality_and_citations() {
         Value::Entity {
             id: EntityId::from_bytes([1; 16]),
             text: Some("Ada".into()),
+            open_type: None,
         },
         Citation::Creator,
     ))];

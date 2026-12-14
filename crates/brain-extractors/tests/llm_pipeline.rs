@@ -99,7 +99,7 @@ const EXT_ID_RAW: u32 = 7777;
 
 fn target() -> ExtractorTarget {
     ExtractorTarget::Entity {
-        entity_type: "brain:Person".into(),
+        entity_type: "fixture:Person".into(),
     }
 }
 
@@ -681,9 +681,9 @@ fn cache_key_folds_declared_entity_types() {
     let reg = ExtractorRegistry::new();
     let mem = memory("Alice met Bob");
     assert_ne!(
-        ext.cache_input_hash(&ctx_full(&reg, 1, Some("- brain:Person")), &mem),
+        ext.cache_input_hash(&ctx_full(&reg, 1, Some("- fixture:Person")), &mem),
         ext.cache_input_hash(
-            &ctx_full(&reg, 1, Some("- brain:Person\n- brain:Org")),
+            &ctx_full(&reg, 1, Some("- fixture:Person\n- brain:Org")),
             &mem
         ),
         "different declared entity types must not share a cache entry",

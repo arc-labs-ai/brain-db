@@ -77,6 +77,16 @@ pub fn write_memory(
     Ok(id)
 }
 
+/// Register a fixture's own entity declaration in its test namespace.
+pub fn fixture_entity_type(
+    txn: &redb::WriteTransaction,
+    namespace: u32,
+    name: &str,
+) -> brain_core::EntityTypeId {
+    crate::entity_type_intern(txn, crate::TypeScope::base(namespace), name, Vec::new(), 0)
+        .expect("register fixture entity type")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

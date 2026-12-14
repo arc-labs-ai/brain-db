@@ -906,6 +906,7 @@ mod tests {
         let wtxn = db.write_txn().unwrap();
         crate::test_support::write_memory(&wtxn, scope, evidence).unwrap();
         seed_citation(&wtxn, evidence);
+        crate::test_support::fixture_entity_type(&wtxn, scope.namespace_id, "Person");
         put_entity(&wtxn, scope, SUBJECT, "priya");
         put_entity(&wtxn, scope, OBJECT, "acme");
         wtxn.commit().unwrap();

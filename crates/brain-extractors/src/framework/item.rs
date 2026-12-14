@@ -53,7 +53,7 @@ impl ExtractedItem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityMention {
-    /// Canonical type qname e.g. `"brain:Person"`. Resolver
+    /// Canonical type qname e.g. `"fixture:Person"`. Resolver
     /// converts to `EntityTypeId` at persistence time.
     pub entity_type_qname: String,
     /// The matched text. UTF-8 slice of `memory.text[start..end]`.
@@ -145,9 +145,10 @@ pub mod composition {
         ProposedTimeUse, SpanId, TimeRejectionPath, MAX_DERIVATION_CANDIDATES,
     };
     use brain_core::nodes::{
-        AnchorOffset, AnchorRelation, AssertionKind, AssertionPredicate, AssertionTime,
-        AssertionTimeError, AttributionBasis, LinkKind, Modality, Polarity, PredicateResolution,
-        QuantityUnit, QuantityValue, Question, Recurrence, StructuralSlot, Zone,
+        AnchorOffset, AnchorRelation, AssertionEntityType, AssertionKind, AssertionPredicate,
+        AssertionTime, AssertionTimeError, AttributionBasis, EntityTypeResolution, LinkKind,
+        Modality, Polarity, PredicateResolution, QuantityUnit, QuantityValue, Question, Recurrence,
+        StructuralSlot, Zone,
     };
     use brain_core::time::{Span, TimePrecision, ZoneOffset};
     use brain_core::PredicateId;
@@ -532,7 +533,7 @@ pub mod composition {
     #[derive(Deserialize)]
     #[serde(rename_all = "snake_case", deny_unknown_fields)]
     enum SlotValue {
-        Entity(Entity),
+        Entity(EntitySlot),
         Literal(Literal),
         Quantity(Box<Quantity>),
         Time(Box<Time>),
@@ -557,11 +558,7 @@ pub mod composition {
             }
         })?;
         match slot {
-            SlotValue::Entity(entity) => Ok(CandidateSlot::Entity(CandidateEntity {
-                reference: entity.into_reference(),
-                proposed_type: None,
-                unnamed: false,
-            })),
+            SlotValue::Entity(entity) => Ok(CandidateSlot::Entity(entity.bind()?)),
             SlotValue::Literal(value) => Ok(CandidateSlot::Literal {
                 text: value.text,
                 citation: value.citation.bind(input)?,
@@ -606,6 +603,66 @@ pub mod composition {
     enum Entity {
         Finding(FindingQuote),
         Source(SourceRole),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum EntitySlot {
+        Finding(EntityFinding),
+        Source(EntitySource),
+        SourceRole(SourceRole),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EntityFinding {
+        span_id: u32,
+        proposed_type: Option<ProposedEntityType>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EntitySource {
+        source_role: SourceRole,
+        proposed_type: ProposedEntityType,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ProposedEntityType {
+        base_form: Box<str>,
+        definition: Box<str>,
+    }
+
+    impl EntitySlot {
+        fn bind(self) -> Result<CandidateEntity, ComposeReason> {
+            let (reference, proposed_type) = match self {
+                Self::Finding(row) => (
+                    CandidateEntityRef::Finding(SpanId(row.span_id)),
+                    row.proposed_type,
+                ),
+                Self::Source(row) => (
+                    CandidateEntityRef::Source(row.source_role.into()),
+                    Some(row.proposed_type),
+                ),
+                Self::SourceRole(role) => (CandidateEntityRef::Source(role.into()), None),
+            };
+            let proposed_type = proposed_type
+                .map(|kind| {
+                    AssertionEntityType::new(
+                        kind.base_form,
+                        kind.definition,
+                        EntityTypeResolution::Open,
+                    )
+                    .map_err(|_| ComposeReason::InvalidSlot)
+                })
+                .transpose()?;
+            Ok(CandidateEntity {
+                reference,
+                proposed_type,
+                unnamed: false,
+            })
+        }
     }
 
     impl Entity {
@@ -976,7 +1033,7 @@ mod tests {
 
     fn em() -> EntityMention {
         EntityMention {
-            entity_type_qname: "brain:Person".into(),
+            entity_type_qname: "fixture:Person".into(),
             text: "Alice".into(),
             start: 0,
             end: 5,

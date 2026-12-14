@@ -2548,12 +2548,10 @@ pub mod tests {
     /// anchor set emptied that way leaves the gate inactive.
     #[test]
     fn only_a_person_anchor_can_carry_the_comparison() {
-        use brain_core::nodes::entity::EntityType;
-        use brain_core::EntityTypeId;
         use brain_metadata::attribution::type_is_person;
 
-        assert!(type_is_person(EntityType::PERSON_ID));
-        for not_a_person in [EntityTypeId(2), EntityTypeId(3), EntityTypeId(4)] {
+        assert!(type_is_person("Person"));
+        for not_a_person in ["Venue", "Conference", "Organisation"] {
             assert!(!type_is_person(not_a_person));
         }
     }

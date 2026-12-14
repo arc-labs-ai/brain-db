@@ -62,24 +62,24 @@ namespace fixture
 
 define predicate catalogued {
     kind: Event
-    subject: Entity<brain:Person>
+    subject: Entity<fixture:Person>
     object: Value<text>
     roles: [
-        subject: required Entity<brain:Person>,
+        subject: required Entity<fixture:Person>,
         object: required Value<text>,
-        project: optional Entity<brain:Project>,
-        place: optional Entity<brain:Place>
+        project: optional Entity<fixture:Project>,
+        place: optional Entity<fixture:Place>
     ]
 }
 define relation_type assigned_to {
-    from: brain:Person
-    to: brain:Organization
+    from: fixture:Person
+    to: fixture:Organization
     cardinality: many-to-many
 }
 define predicate joined {
     kind: Fact
-    subject: Entity<brain:Person>
-    object: Entity<brain:Organization>
+    subject: Entity<fixture:Person>
+    object: Entity<fixture:Organization>
     relation: { relation_type: assigned_to from_role: subject to_role: object }
     fact_types: [Relationship]
 }

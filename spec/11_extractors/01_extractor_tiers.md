@@ -305,21 +305,12 @@ Output is aligned to input order: `result[i]` is the result for `mems[i]`.
 
 ### 15. The built-in classifier uses zero-shot inference
 
-There is one, seeded as `brain:classifier`, and it is zero-shot: the label set is
-the active schema's entity-type qnames, passed per call. It has no fixed output
-vocabulary — no `PER` / `ORG` / `LOC` / `O` class list — and no bundled
-distilled-BERT weights compiled into the binary.
-
-The label a qname becomes is **not** the qname itself. `classifier_label` strips
-the namespace and splits camel case, so `brain:Person` is presented as
-`Person` and a user type `acme:CloneEnv` as `Clone Env`; the returned label is
-mapped back to the qname afterwards. The split matters because a zero-shot
-tagger matches its labels as natural language, and `CloneEnv` is a
-near-meaningless token to it — without the split, custom schema types were
-never tagged. Single-word names come through unchanged, so the six built-in
-nouns behave exactly as before. If two qnames collapse onto the same label, the
-whole set falls back to a colon-substituted spelling (`brain_Person`) so the
-reverse mapping stays unambiguous.
+The zero-shot classifier, `brain:classifier`, receives the effective schema's
+prompt groups with each detection attempt. The worker returns scored UTF-8
+spans against the labels supplied for that attempt. Default prompts identify
+named referents, date and time expressions, and quantities. The composer
+uses those spans as evidence and can propose a bounded open type for an
+entity. Active user declarations supply declared types when they match.
 
 Spans below the threshold carried in the worker request are dropped.
 

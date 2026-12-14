@@ -1099,7 +1099,7 @@ fn sample_entity_type_list() -> EntityTypeListResponseFrame {
         items: vec![
             EntityTypeListItem {
                 entity_type_id: 1,
-                type_qname: "brain:Person".into(),
+                type_qname: "org:Person".into(),
                 declared: true,
                 created_at_unix_nanos: 1_700_000_000_000_000_000,
             },
@@ -1227,6 +1227,7 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
                 value: Value::Entity {
                     id: EntityId::from_bytes(EID),
                     text: Some("niraj".into()),
+                    open_type: None,
                 },
                 citation: Citation::Span(Span::new(0, 5).unwrap()),
                 schema_role: None,
@@ -1393,13 +1394,13 @@ fn sample_graph_fetch_response() -> GraphFetchResponseFrame {
                 id: EID,
                 kind: 0,
                 label: "Sarah Chen".into(),
-                type_qname: "brain:Person".into(),
+                type_qname: "org:Person".into(),
             },
             GraphNode {
                 id: RID,
                 kind: 0,
                 label: "Aurora Robotics".into(),
-                type_qname: "brain:Organization".into(),
+                type_qname: "org:Organization".into(),
             },
             GraphNode {
                 id: MEM_A,
@@ -1801,7 +1802,7 @@ define entity_type Instrument {
 }
 define label_group instruments {
     kind: Entity
-    labels: [instrument: "observing instrument" -> Instrument]
+    labels: [instrument: "observing instrument" -> Instrument, site: "named observing site"]
 }
 define predicate calibrated {
     kind: Event

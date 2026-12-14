@@ -7115,7 +7115,7 @@ mod tests {
             with_target(&fixture, |identity, db, _, keys| {
                 let created = DerivedEntity::new(
                     entity,
-                    QualifiedName::parse("brain:Concept").unwrap(),
+                    QualifiedName::parse("fixture:Concept").unwrap(),
                     "Acme Corporation".into(),
                     Vec::new(),
                     0.9,
@@ -7476,7 +7476,7 @@ mod tests {
         .unwrap();
         let entity = DerivedEntity::new(
             EntityId::from_bytes(INTERLEAVED_ENTITY),
-            QualifiedName::parse("brain:Concept").unwrap(),
+            QualifiedName::parse("fixture:Concept").unwrap(),
             INTERLEAVED_SPELLING.into(),
             Vec::new(),
             0.9,

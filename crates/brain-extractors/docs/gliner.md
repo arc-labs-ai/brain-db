@@ -6,10 +6,11 @@ Candle and `gliner-rs`. The packaged checkpoint stores encoder weights in F16
 and task-head weights in F32. The extraction worker loads the configured model on the first batch and
 runs inference on its CPU pool.
 
-An entity prediction carries the input label, the exact source text, a
-half-open UTF-8 byte range and confidence. The extractor projects labels back
-to their active schema qnames, such as `brain:Person`. A schema change supplies
-its updated labels on the next extraction cycle.
+A prediction carries the prompt label, the exact source text, a half-open
+UTF-8 byte range and confidence. The extractor binds the returned label to
+its active-schema label ID. A default label such as `person` is span evidence.
+A user label may also identify an entity type declared in that space. A schema
+change supplies the updated labels on the next extraction cycle.
 
 ## Classifier interface
 
@@ -22,7 +23,7 @@ let config = ClassifierConfig::with_model_path(PathBuf::from("/models/gliner2.5-
 let model = LocalClassifier::load(&config)?;
 let spans = model.predict(
     "Alice Wong works at Acme Corp.",
-    &["Person", "Organization"],
+    &["named person", "named organisation or group"],
 )?;
 ```
 

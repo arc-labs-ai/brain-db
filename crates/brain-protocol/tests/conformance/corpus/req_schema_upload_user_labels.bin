@@ -1,11 +1,11 @@
- £oschema_documenty0namespace observatory
+ £oschema_documentyNnamespace observatory
 define entity_type Instrument {
     gliner_label: "observing instrument"
     attributes {}
 }
 define label_group instruments {
     kind: Entity
-    labels: [instrument: "observing instrument" -> Instrument]
+    labels: [instrument: "observing instrument" -> Instrument, site: "named observing site"]
 }
 define predicate calibrated {
     kind: Event

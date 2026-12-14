@@ -48,7 +48,7 @@ use support_occurrence::{PREDICATE, SIBLING, SPACE, SUBJECT};
 
 const LEFT: &str = "Avery";
 const RIGHT: &str = "Blair";
-const PERSON: &str = "brain:Person";
+const PERSON: &str = "fixture:Person";
 const VALUE: EventProjectionWire = EventProjectionWire::Value { schema_type: None };
 const EVENT_ID: EventProjectionWire = EventProjectionWire::EventId {};
 const WINDOW_START: u64 = 1_700_000_000_000_000_000;

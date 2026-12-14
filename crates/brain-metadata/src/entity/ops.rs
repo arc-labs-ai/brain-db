@@ -1347,7 +1347,7 @@ pub fn entity_lookup_by_name_tag(
 }
 
 /// Resolve a free-text candidate to entities by exact tag match across
-/// **every** registered entity type. The tag index is keyed `(type_id,
+/// every declared entity type and the open-entity index. The tag index is keyed `(type_id,
 /// tag)`, so a bare cue with no type hint needs one point lookup per
 /// registered type — the registry is small (a few hundred entries at
 /// most). Returns the distinct EntityIds that matched (0, 1, or more);
@@ -1360,7 +1360,7 @@ pub fn entity_resolve_canonical_all_types(
     candidate: &str,
 ) -> Result<Vec<EntityId>, EntityOpError> {
     let mut out: Vec<EntityId> = Vec::new();
-    for tid in registered_type_ids(rtxn)? {
+    for tid in indexed_type_ids(rtxn)? {
         if let Some(id) =
             entity_lookup_by_name_tag(rtxn, keys, scope, EntityTypeId::from(tid), candidate)?
         {
@@ -1388,7 +1388,7 @@ pub fn entity_resolve_alias_all_types(
     candidate: &str,
 ) -> Result<Vec<EntityId>, EntityOpError> {
     let mut out: Vec<EntityId> = Vec::new();
-    for tid in registered_type_ids(rtxn)? {
+    for tid in indexed_type_ids(rtxn)? {
         for id in entity_lookup_by_alias(rtxn, keys, scope, EntityTypeId::from(tid), candidate)? {
             if !out.contains(&id) {
                 out.push(id);
@@ -1484,7 +1484,7 @@ pub fn entity_resolve_scored(
         return Ok(Vec::new());
     }
 
-    let type_ids = registered_type_ids(rtxn)?;
+    let type_ids = indexed_type_ids(rtxn)?;
 
     let live_candidate = |id| match resolve_survivor(rtxn, keys, id) {
         Ok(survivor) => Ok(Some(survivor)),
@@ -1607,7 +1607,7 @@ pub fn entity_resolve_canonical_all_types_wtxn(
     }
     let type_ids: Vec<u32> = {
         let types_t = wtxn.open_table(ENTITY_TYPES_TABLE)?;
-        let mut v = Vec::new();
+        let mut v = vec![OPEN_ASSERTION_ENTITY_TYPE.raw()];
         for entry in types_t.iter()? {
             let (k, _) = entry?;
             v.push(k.value());
@@ -1628,9 +1628,9 @@ pub fn entity_resolve_canonical_all_types_wtxn(
     Ok(out)
 }
 
-fn registered_type_ids(rtxn: &ReadTransaction) -> Result<Vec<u32>, EntityOpError> {
+fn indexed_type_ids(rtxn: &ReadTransaction) -> Result<Vec<u32>, EntityOpError> {
     let types_t = rtxn.open_table(ENTITY_TYPES_TABLE)?;
-    let mut v = Vec::new();
+    let mut v = vec![OPEN_ASSERTION_ENTITY_TYPE.raw()];
     for entry in types_t.iter()? {
         let (k, _) = entry?;
         v.push(k.value());
@@ -2130,7 +2130,35 @@ pub fn entity_put(
     mention: &MentionWrite,
 ) -> Result<(), EntityOpError> {
     require_entity_type_exists(wtxn, entity_type)?;
+    put_identity(wtxn, keys, scope, entity_id, entity_type, mention)
+}
 
+/// Graph rows use zero in the type index for assertion entities with open types.
+pub const OPEN_ASSERTION_ENTITY_TYPE: EntityTypeId = EntityTypeId(0);
+
+pub fn put_assertion_entity(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_id: EntityId,
+    entity_type: EntityTypeId,
+    mention: &MentionWrite,
+) -> Result<(), EntityOpError> {
+    if entity_type == OPEN_ASSERTION_ENTITY_TYPE {
+        put_identity(wtxn, keys, scope, entity_id, entity_type, mention)
+    } else {
+        entity_put(wtxn, keys, scope, entity_id, entity_type, mention)
+    }
+}
+
+fn put_identity(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_id: EntityId,
+    entity_type: EntityTypeId,
+    mention: &MentionWrite,
+) -> Result<(), EntityOpError> {
     let tag = keys.name_tag(entity_type, &normalize_name(&mention.payload.spelling))?;
     let tag_key: ByNameTagKey = (
         scope.namespace_id,
@@ -2248,11 +2276,16 @@ pub fn resolve_assertion_entity<'a>(
 ) -> Result<AssertionEntityResolution<'a>, EntityOpError> {
     let spelling = match evidence {
         AssertionEntityEvidence::Finding(id) => input.findings().get(id).and_then(|finding| {
-            let label = input.schema().detection_labels().get(finding.label)?;
-            (label.entity_type == Some(entity_type))
-                .then(|| finding.span.slice(input.text()).ok())
-                .flatten()
-                .filter(|text| text.len() <= MAX_SLOT_SPAN_BYTES)
+            let labels = input.schema().detection_labels();
+            let label = labels.get(finding.label)?;
+            (labels.kind(finding.label)
+                == Some(brain_core::nodes::assertion_derivation::LabelGroupKind::Entity)
+                && label
+                    .entity_type
+                    .is_none_or(|declared| declared == entity_type))
+            .then(|| finding.span.slice(input.text()).ok())
+            .flatten()
+            .filter(|text| text.len() <= MAX_SLOT_SPAN_BYTES)
         }),
     };
     let Some(spelling) = spelling.filter(|spelling| !spelling.trim().is_empty()) else {

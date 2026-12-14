@@ -352,7 +352,7 @@ mod tests {
 
     fn em(text: &str) -> ExtractedItem {
         ExtractedItem::EntityMention(EntityMention {
-            entity_type_qname: "brain:Person".into(),
+            entity_type_qname: "fixture:Person".into(),
             text: text.into(),
             start: 0,
             end: text.len(),

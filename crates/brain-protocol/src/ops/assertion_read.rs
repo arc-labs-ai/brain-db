@@ -302,7 +302,7 @@ pub enum AssertionValueView {
 impl From<&Value> for AssertionValueView {
     fn from(value: &Value) -> Self {
         match value {
-            Value::Entity { id, text } => Self::Entity {
+            Value::Entity { id, text, .. } => Self::Entity {
                 id: *id,
                 text: text.clone(),
             },

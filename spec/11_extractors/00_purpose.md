@@ -35,7 +35,11 @@ ENCODE → extract (pattern → classifier → LLM tiers per config)
              → drop silently (best-effort)
 ```
 
-The seeded `brain:` system namespace already declares **six** entity types — Person, Organization, Project, Event, Place and Concept, at ids 1 through 6 — and those are what the zero-shot classifier is asked about, so even a shard with no user `SCHEMA_UPLOAD` produces useful typed-graph rows. The label set is supplied per inference call rather than baked into the model, so the classifier tracks whatever the active schema declares with no retraining; the namespace is stripped and camel case split for the model's benefit (`Person`, `Clone Env`) and the result is mapped back to qnames on output. A user namespace declaring a seventh type extends the persisted set: user entity types are allocated from id 7 upward, and extracted Person candidates keep landing via `brain:Person` while the new type's candidates land via `acme:<Name>`.
+The system schema supplies span detector prompts for named people, organisations
+or groups, places, things or products, date or time expressions, and quantities.
+The detector reads the effective schema's prompts for each attempt. Users can
+add or override labels and declare entity types for their domain.
+
 
 ### All tiers are always-on (no gate)
 

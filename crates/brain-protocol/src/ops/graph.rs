@@ -110,7 +110,7 @@ pub struct GraphNode {
     /// Human-facing label: entity canonical name, `predicate: value` for a
     /// statement, or a memory text snippet.
     pub label: String,
-    /// Entity type qname (e.g. `brain:Person`); empty for non-entity nodes.
+    /// Entity type qname (e.g. `acme:Person`); empty for non-entity nodes.
     pub type_qname: String,
 }
 

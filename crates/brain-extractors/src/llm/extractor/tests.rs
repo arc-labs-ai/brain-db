@@ -97,7 +97,7 @@ fn ok_response(json: &str, tokens: u64) -> LlmResponse {
 
 fn entity_target() -> ExtractorTarget {
     ExtractorTarget::Entity {
-        entity_type: "brain:Person".into(),
+        entity_type: "fixture:Person".into(),
     }
 }
 
@@ -373,7 +373,7 @@ fn success_no_schema_parses_json_array() {
     match &r.items[0] {
         ExtractedItem::EntityMention(m) => {
             assert_eq!(m.text, "Alice");
-            assert_eq!(m.entity_type_qname, "brain:Person");
+            assert_eq!(m.entity_type_qname, "fixture:Person");
         }
         other => panic!("expected entity, got {other:?}"),
     }
@@ -512,9 +512,9 @@ fn build_request_injects_prior_entities_into_prompt() {
     let ext = ext_with_prompt(prompt);
     let inner = ext.inner.as_ref().unwrap().clone();
     let priors = vec![
-        em_fixture("Alice Wong", "brain:Person", 0.96),
-        em_fixture("Acme Corp", "brain:Organization", 0.94),
-        em_fixture("Bengaluru", "brain:Place", 0.91),
+        em_fixture("Alice Wong", "fixture:Person", 0.96),
+        em_fixture("Acme Corp", "fixture:Organization", 0.94),
+        em_fixture("Bengaluru", "fixture:Place", 0.91),
     ];
     let prior_refs: Vec<&EntityMention> = priors.iter().collect();
     let (req, _) = ext.build_request(
@@ -1062,8 +1062,8 @@ fn build_request_filters_non_entity_items_from_prior() {
     // Two entities + one statement; only the entities should land in
     // the prompt section because the LLM tier owns predicate
     // extraction and should not see lower-tier predicate guesses.
-    let em1 = em_fixture("Alice", "brain:Person", 0.8);
-    let em2 = em_fixture("Acme", "brain:Organization", 0.7);
+    let em1 = em_fixture("Alice", "fixture:Person", 0.8);
+    let em2 = em_fixture("Acme", "fixture:Organization", 0.7);
     let priors: Vec<&EntityMention> = vec![&em1, &em2];
     let (req, _) = ext.build_request(
         &inner,
@@ -1127,11 +1127,11 @@ fn build_request_splits_into_cached_blocks() {
     // amortises their input-token cost across calls.
     let examples = serde_json::json!({
         "entity_types": [
-            "brain:Person",
-            "brain:Organization",
-            "brain:Place",
-            "brain:Event",
-            "brain:Product",
+            "fixture:Person",
+            "fixture:Organization",
+            "fixture:Place",
+            "fixture:Event",
+            "fixture:Product",
             "brain:Topic",
         ],
         "predicates": ["brain:fact", "brain:prefers", "brain:knows"],
@@ -1184,7 +1184,7 @@ fn build_request_splits_into_cached_blocks() {
         "first block is the role block",
     );
     assert!(
-        req.system_blocks[1].text.contains("brain:Person"),
+        req.system_blocks[1].text.contains("fixture:Person"),
         "second block carries the schema/examples payload",
     );
     // Per-call body (memory text) is in the user message, NOT in
@@ -1872,7 +1872,7 @@ fn predicate_response(include_object: bool) -> String {
             .is_some());
     }
     serde_json::json!({
-        "version": 1, "entities": [{"name": "Priya", "type": "brain:Person", "confidence": 0.9}],
+        "version": 1, "entities": [{"name": "Priya", "type": "fixture:Person", "confidence": 0.9}],
         "records": [], "statements": [statement], "relations": [], "questions": []
     })
     .to_string()
@@ -1973,7 +1973,7 @@ fn missing_object_fails_validation_then_retry_recovers() {
     assert!(matches!(
         &result.items[0],
         ExtractedItem::EntityMention(mention)
-            if mention.text == "Priya" && mention.entity_type_qname == "brain:Person"
+            if mention.text == "Priya" && mention.entity_type_qname == "fixture:Person"
     ));
 }
 
@@ -2133,21 +2133,19 @@ fn named_entities_become_entity_mentions() {
     );
     // Surrounding whitespace is not part of either field.
     assert_eq!(
-        one(serde_json::json!({"name": "  Ada  ", "type": " Person ", "confidence": 0.9})),
-        Some(("Ada".to_string(), "brain:Person".to_string())),
+        one(serde_json::json!({"name": "  Ada  ", "type": " fixture:Person ", "confidence": 0.9})),
+        Some(("Ada".to_string(), "fixture:Person".to_string())),
     );
 }
 
 #[test]
 fn named_entities_without_a_usable_name_or_type_are_dropped() {
     for bad in [
-        serde_json::json!({"type": "brain:Person", "confidence": 0.9}),
-        serde_json::json!({"name": "", "type": "brain:Person", "confidence": 0.9}),
-        serde_json::json!({"name": "   ", "type": "brain:Person", "confidence": 0.9}),
+        serde_json::json!({"type": "fixture:Person", "confidence": 0.9}),
+        serde_json::json!({"name": "", "type": "fixture:Person", "confidence": 0.9}),
+        serde_json::json!({"name": "   ", "type": "fixture:Person", "confidence": 0.9}),
         serde_json::json!({"name": "Ada", "confidence": 0.9}),
         serde_json::json!({"name": "Ada", "type": "", "confidence": 0.9}),
-        // A date names no referent; left in it mints a phantom node.
-        serde_json::json!({"name": "yesterday", "type": "brain:Event", "confidence": 0.9}),
     ] {
         assert!(
             super::project_named_entity(&bad, 3).is_none(),

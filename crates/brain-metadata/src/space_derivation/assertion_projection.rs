@@ -11,7 +11,8 @@ use brain_core::{
             CandidateSourceRole, StageState, MAX_DERIVATION_CANDIDATES,
         },
         statement::{StatementObject, StatementValue},
-        Assertion, AttributionAgent, Citation, PredicateResolution, StructuralSlot, Value,
+        Assertion, AttributionAgent, Citation, PredicateResolution, QuantityOf, StructuralSlot,
+        Value,
     },
     time::Span,
     EntityId, EntityTypeId, PredicateId, RelationTypeId,
@@ -208,8 +209,16 @@ fn project_row<'a>(
         Ok(())
     };
     for (slot, filler) in fillers(assertion) {
-        if let Value::Entity { id, .. } = filler.value {
-            mention(id, Some(slot), filler.citation)?;
+        match &filler.value {
+            Value::Entity { id, .. } => mention(*id, Some(slot), filler.citation)?,
+            Value::Quantity(quantity) => {
+                if let (Some(QuantityOf::Entity(id)), Some(span)) =
+                    (quantity.of(), quantity.spans().of)
+                {
+                    mention(*id, Some(slot), Citation::Span(span))?;
+                }
+            }
+            _ => {}
         }
     }
     for step in assertion.attribution() {

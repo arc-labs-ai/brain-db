@@ -58,7 +58,10 @@ generation for detection, composition and admission.
 
 - A user group replaces a same-named default detector group. A user label key
   also replaces the same key in other default groups. The remaining default
-  detector groups and labels continue to supply span hints.
+  detector groups and labels continue to supply span hints. A declared type's
+  `gliner_label` contributes a typed detector prompt unless an explicit user
+  label already supplies that prompt. A user entity prompt also replaces an
+  identical default entity prompt.
 - A compatible user entity declaration supplies the declared type for a
   grounded referent. The open type or absence of a type remains available
   when no declaration fits.

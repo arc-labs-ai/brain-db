@@ -1,5 +1,6 @@
 # Assertions have a fixed structure and open entity and predicate vocabulary.
-# Matching user declarations override open types and senses within the fixed structure.
+# Detection labels locate evidence spans. Composition proposes open entity types, and
+# matching user declarations take precedence within the fixed structure.
 # No source content is dropped when a declaration cannot be applied. Open assertions
 # retain their supported structure, and unstructured fragments retain cited text.
 
@@ -27,7 +28,7 @@ define label_group referents {
         # organization identifies a named organization or group.
         # Email "Novum Ltd approved the quote." → organization="Novum Ltd".
         # Legal filing "Filed by the Northside Tenants Union." → organization="Northside Tenants Union".
-        organization: "named organization or group",
+        organization: "named organisation or group",
         # place identifies a named physical or logical place.
         # Chat "We met in Porto." → place="Porto".
         # Research note "Samples came from Lake Kivu." → place="Lake Kivu".

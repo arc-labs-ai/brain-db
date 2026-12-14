@@ -85,27 +85,8 @@ pub struct EntityType {
 }
 
 impl EntityType {
-    /// ID of the seeded `Person` type — the first entry in the system
-    /// schema, so this slot is stable across reopens.
+    /// ID used by tests that register Person as their first fixture type.
     pub const PERSON_ID: EntityTypeId = EntityTypeId(1);
-
-    /// Canonical name of the seeded `Person` type.
-    pub const PERSON_NAME: &'static str = "Person";
-
-    /// Build the canonical `Person` type record for a given creation
-    /// timestamp.
-    ///
-    /// No production call site: `MetadataDb::open` seeds entity types by
-    /// applying the embedded system schema, not through this constructor.
-    #[must_use]
-    pub fn person(created_at_unix_nanos: u64) -> Self {
-        Self {
-            id: Self::PERSON_ID,
-            name: Self::PERSON_NAME.to_owned(),
-            attribute_schema_blob: Vec::new(),
-            created_at_unix_nanos,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

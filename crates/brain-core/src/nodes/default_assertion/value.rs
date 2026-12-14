@@ -73,6 +73,11 @@ pub enum Value {
         /// - Email "M. Chen signed" → `text=M. Chen`.
         /// - Transaction "Acme refunded Li" → `text=Acme`.
         text: Option<Box<str>>,
+
+        /// A cited entity's proposed type when the active schema supplies no match.
+        /// - Chat "My neighbor Mia called" → `open_type=neighbor`.
+        /// - Ticket "Restart the Aster rig" → `open_type=calibration rig`.
+        open_type: Option<Box<EntityType>>,
     },
 
     /// A textual filler without entity identity.

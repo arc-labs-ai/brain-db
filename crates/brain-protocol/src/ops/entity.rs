@@ -460,8 +460,8 @@ pub struct EntityTypeListRequest {
 pub struct EntityTypeListItem {
     /// What every other entity op means by `entity_type_id`.
     pub entity_type_id: u32,
-    /// `<namespace>:<Name>` — `brain:Person` for a built-in, the caller's
-    /// own namespace for a type they declared or the extractor coined.
+    /// Qualified declaration name, such as `acme:Person`. Open entity
+    /// types have no declaration name.
     pub type_qname: String,
     /// False when the type was coined from a write rather than declared in
     /// a schema document. Both are usable; only a declared type survives a

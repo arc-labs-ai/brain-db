@@ -7,17 +7,8 @@
 //! Entity types are scoped by [`TypeScope`] — `(namespace_id, space)` —
 //! and addressed by a bare name within it.
 //!
-//! Two namespaces may therefore both declare `Builder` without seeing
-//! or colliding with each other. The six built-ins (`Person`,
-//! `Organization`, `Project`, `Event`, `Place`, `Concept`) stay under
-//! `NamespaceId::SYSTEM` and remain visible to every tenant, so a
-//! namespace resolves its own name first and falls back to the shared
-//! one.
-//!
-//! The LABEL surface is deliberately unchanged: types are still offered
-//! to the classifier as `brain:<Name>` regardless of owner, because that
-//! is the format the classifier was tuned against. Scoping is a registry
-//! concern, not a prompt one.
+//! Declarations sharing a local name resolve in their own scope. The exact
+//! space is searched before its tenant's namespace.
 
 use std::collections::HashMap;
 
@@ -49,20 +40,8 @@ pub enum EntityTypeOpError {
     },
 }
 
-/// Look up an entity_type visible to `(namespace_id, space)`: the space's
-/// own overlay first, then the namespace's base declaration, then the
-/// shared system built-in.
-///
-/// THE ORDER IS THE WHOLE POINT. Each step may shadow the one after it:
-/// a tenant that declares `Person` gets THEIR `Person` rather than the
-/// built-in; a space that declares `Person` gets ITS `Person` rather than
-/// the tenant's. Consulting any of them earlier would let a more general
-/// declaration silently shadow a more specific one, which is backwards —
-/// the narrower scope is the one that was chosen deliberately.
-///
-/// Pass [`crate::tables::scope::SPACE_BASE`] to ask the namespace-wide
-/// question, which is what
-/// every caller that has no space in hand should do.
+/// Look up an entity type in scope order, with the exact space first.
+/// Use `SPACE_BASE` when the caller is resolving a namespace declaration.
 pub fn entity_type_lookup(
     wtxn: &WriteTransaction,
     scope: TypeScope,
@@ -510,10 +489,10 @@ mod tests {
     }
 
     #[test]
-    fn a_built_in_type_is_prefixed_with_the_system_namespace() {
+    fn a_system_scoped_row_is_prefixed_with_the_system_namespace() {
         let (_d, db) = open_db();
-        let person = intern(&db, NamespaceId::SYSTEM.raw(), SPACE_BASE, "Person");
-        assert_eq!(qname(&db, person), "brain:Person");
+        let volunteer = intern(&db, NamespaceId::SYSTEM.raw(), SPACE_BASE, "Volunteer");
+        assert_eq!(qname(&db, volunteer), "brain:Volunteer");
     }
 
     #[test]
@@ -524,18 +503,18 @@ mod tests {
         assert_eq!(qname(&db, cart), "acme:Cart");
     }
 
-    /// A tenant's `Person` and the built-in it shadows are different types
+    /// A tenant's `Volunteer` and the built-in it shadows are different types
     /// with different ids, and the qname is what tells them apart.
     #[test]
     fn an_override_is_distinguishable_from_the_built_in_it_shadows() {
         let (_d, db) = open_db();
         seed_ns(&db, NS_ACME, "acme");
-        let built_in = intern(&db, NamespaceId::SYSTEM.raw(), SPACE_BASE, "Person");
-        let own = intern(&db, NS_ACME, SPACE_BASE, "Person");
+        let built_in = intern(&db, NamespaceId::SYSTEM.raw(), SPACE_BASE, "Volunteer");
+        let own = intern(&db, NS_ACME, SPACE_BASE, "Volunteer");
 
         assert_ne!(built_in, own, "an override gets its own id");
-        assert_eq!(qname(&db, built_in), "brain:Person");
-        assert_eq!(qname(&db, own), "acme:Person");
+        assert_eq!(qname(&db, built_in), "brain:Volunteer");
+        assert_eq!(qname(&db, own), "acme:Volunteer");
     }
 
     #[test]
@@ -564,8 +543,8 @@ mod tests {
         drop(rtxn);
         assert_eq!(row, None, "the system namespace has no registry row");
 
-        let person = intern(&db, NamespaceId::SYSTEM.raw(), SPACE_BASE, "Person");
-        assert_eq!(qname(&db, person), "brain:Person");
+        let volunteer = intern(&db, NamespaceId::SYSTEM.raw(), SPACE_BASE, "Volunteer");
+        assert_eq!(qname(&db, volunteer), "brain:Volunteer");
     }
 
     /// The cache is an optimisation, so a hit answers identically to a miss.
@@ -746,7 +725,7 @@ mod tests {
             entity_type_intern(
                 &wtxn,
                 TypeScope::base(brain_core::NamespaceId::SYSTEM.raw()),
-                "Person",
+                "Volunteer",
                 Vec::new(),
                 NOW,
             )
@@ -762,7 +741,7 @@ mod tests {
             entity_type_intern(
                 &wtxn,
                 TypeScope::base(brain_core::NamespaceId::SYSTEM.raw()),
-                "Organization",
+                "Lab",
                 Vec::new(),
                 NOW,
             )
@@ -773,14 +752,14 @@ mod tests {
         let block = render_declared_entity_types_block(&rtxn).unwrap();
 
         // Every declared type appears as a `- brain:<Name>` bullet.
-        assert!(block.contains("- brain:Person\n"), "{block}");
+        assert!(block.contains("- brain:Volunteer\n"), "{block}");
         assert!(block.contains("- brain:Drug\n"), "{block}");
-        assert!(block.contains("- brain:Organization\n"), "{block}");
+        assert!(block.contains("- brain:Lab\n"), "{block}");
 
         // Lexicographic order regardless of id allocation order.
         let drug = block.find("brain:Drug").unwrap();
-        let org = block.find("brain:Organization").unwrap();
-        let person = block.find("brain:Person").unwrap();
+        let org = block.find("brain:Lab").unwrap();
+        let person = block.find("brain:Volunteer").unwrap();
         assert!(drug < org && org < person, "not sorted: {block}");
     }
 

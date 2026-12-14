@@ -7,10 +7,10 @@ use brain_core::nodes::assertion_derivation::{
     RoleValueKind, ScalarKind, SlotDowngrade,
 };
 use brain_core::nodes::{
-    Assertion, AssertionError, AssertionParts, AssertionPredicate, AssertionTime, Attribution,
-    AttributionAgent, Circumstance, Citation, CitedValue, Fallback, Link, PredicateResolution,
-    Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityValue, Role,
-    StructuralSlot, TimeAnchor, Value, ValueError,
+    Assertion, AssertionEntityType, AssertionError, AssertionParts, AssertionPredicate,
+    AssertionTime, Attribution, AttributionAgent, Circumstance, Citation, CitedValue, Fallback,
+    Link, PredicateResolution, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans,
+    QuantityValue, Role, StructuralSlot, TimeAnchor, Value, ValueError,
 };
 use brain_core::time::{CivilDateTime, Span};
 use brain_core::{EntityId, EntityTypeId, PredicateId};
@@ -38,6 +38,7 @@ pub trait AdmissionResolver {
         &self,
         input: &AdmissionInput<'_>,
         evidence: EntityEvidence<'_>,
+        proposed_type: Option<&AssertionEntityType>,
     ) -> Option<ResolvedEntity>;
 }
 
@@ -287,7 +288,8 @@ impl<'a> AdmissionBindings<'a> {
         let mut diagnostic = None;
         let value = match field.value() {
             CandidateSlot::Entity(reference) => {
-                let bound = self.bind_entity(reference.reference, span)?;
+                let bound =
+                    self.bind_entity(reference.reference, span, reference.proposed_type.as_ref())?;
                 entity_type = bound.entity_type;
                 downgrade = bound.downgrade;
                 bound.value
@@ -329,6 +331,7 @@ impl<'a> AdmissionBindings<'a> {
         &self,
         reference: CandidateEntityRef,
         span: Span,
+        proposed_type: Option<&AssertionEntityType>,
     ) -> Result<BoundEntity, AdmissionReason> {
         let (evidence, spelling, citation, mention) = match reference {
             CandidateEntityRef::Finding(id) => {
@@ -362,12 +365,27 @@ impl<'a> AdmissionBindings<'a> {
                 )
             }
         };
-        if let Some(entity) = self.resolver.resolve_entity(self.input, evidence) {
+        if let Some(entity) = self
+            .resolver
+            .resolve_entity(self.input, evidence, proposed_type)
+        {
+            let open_type = entity
+                .declared_type
+                .is_none()
+                .then(|| {
+                    proposed_type
+                        .filter(|kind| {
+                            kind.resolution() == brain_core::nodes::EntityTypeResolution::Open
+                        })
+                        .map(|kind| Box::new(kind.clone()))
+                })
+                .flatten();
             return Ok(BoundEntity {
                 value: cited(
                     Value::Entity {
                         id: entity.id,
                         text: mention.map(Into::into),
+                        open_type,
                     },
                     citation,
                 ),
@@ -413,7 +431,7 @@ impl<'a> AdmissionBindings<'a> {
         let agent_span = citation.map_or(span, |quote| quote.span());
         let agent = match &step.agent {
             CandidateAttributionAgent::Entity(reference) => {
-                match self.bind_entity(*reference, agent_span)?.value.value {
+                match self.bind_entity(*reference, agent_span, None)?.value.value {
                     Value::Entity { id, .. } => AttributionAgent::Entity(id),
                     Value::Literal(text) => AttributionAgent::Literal(text),
                     _ => return Err(AdmissionReason::IncompatibleValue),
@@ -453,15 +471,22 @@ impl<'a> AdmissionBindings<'a> {
         span: Span,
     ) -> Result<Quantity, AdmissionReason> {
         let parts = quantity.parts();
-        let of = match &parts.of {
+        let (of, entity_span) = match &parts.of {
             Some(CandidateQuantityOf::Entity(reference)) => {
-                match self.bind_entity(*reference, span)?.value.value {
-                    Value::Entity { id, .. } => Some(QuantityOf::Entity(id)),
+                let entity = self.bind_entity(*reference, span, None)?.value;
+                match entity.value {
+                    Value::Entity { id, .. } => (
+                        Some(QuantityOf::Entity(id)),
+                        match entity.citation {
+                            Citation::Span(span) => Some(span),
+                            _ => None,
+                        },
+                    ),
                     _ => return Err(AdmissionReason::IncompatibleValue),
                 }
             }
-            Some(CandidateQuantityOf::Role(role)) => Some(QuantityOf::Role(role.clone())),
-            None => None,
+            Some(CandidateQuantityOf::Role(role)) => (Some(QuantityOf::Role(role.clone())), None),
+            None => (None, None),
         };
         let subset_of = parts
             .subset_of
@@ -486,7 +511,7 @@ impl<'a> AdmissionBindings<'a> {
                 spans: QuantitySpans {
                     value: parts.spans.value.map(quote).transpose()?,
                     unit: parts.spans.unit.map(quote).transpose()?,
-                    of: parts.spans.of.map(quote).transpose()?,
+                    of: entity_span.or(parts.spans.of.map(quote).transpose()?),
                 },
             },
             self.input.text(),

@@ -246,7 +246,7 @@ mod derivation {
         let graph = DerivedGraph::new(
             vec![DerivedEntity::new(
                 EntityId::from_bytes([0x41; 16]),
-                qn("brain:Person"),
+                qn("fixture:Person"),
                 "Alice Johnson".into(),
                 Vec::new(),
                 0.9,

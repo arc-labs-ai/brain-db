@@ -7670,7 +7670,7 @@ mod object_normalize_tests {
     fn non_statement_items_pass_through() {
         let metrics = ExtractorMetrics::new();
         let items = vec![ExtractedItem::EntityMention(EntityMention {
-            entity_type_qname: "brain:Person".into(),
+            entity_type_qname: "fixture:Person".into(),
             text: "Caroline".into(),
             start: 0,
             end: 8,
@@ -8138,7 +8138,7 @@ mod tests {
                 ctx.entity_type_labels.map(<[String]>::to_vec),
             );
             let item = super::ExtractedItem::EntityMention(super::EntityMention {
-                entity_type_qname: "brain:Person".into(),
+                entity_type_qname: "fixture:Person".into(),
                 text: format!("m{}", mem.id.raw()),
                 start: 0,
                 end: 0,
@@ -8913,7 +8913,7 @@ mod tests {
         );
 
         let item = ExtractedItem::EntityMention(EntityMention {
-            entity_type_qname: "brain:Person".into(),
+            entity_type_qname: "fixture:Person".into(),
             text: "Alice".into(),
             start: 0,
             end: 5,
@@ -9358,7 +9358,7 @@ mod tests {
                 Box::pin(async move {
                     let items = vec![
                         TestExtractedItem::EntityMention(TestEntityMention {
-                            entity_type_qname: "brain:Person".into(),
+                            entity_type_qname: "fixture:Person".into(),
                             text: "Alice Wong".into(),
                             start: 0,
                             end: 10,
@@ -9366,7 +9366,7 @@ mod tests {
                             extractor_id: 7,
                         }),
                         TestExtractedItem::EntityMention(TestEntityMention {
-                            entity_type_qname: "brain:Organization".into(),
+                            entity_type_qname: "fixture:Organization".into(),
                             text: "Acme Corp".into(),
                             start: 20,
                             end: 29,
@@ -9689,7 +9689,7 @@ mod tests {
         use brain_extractors::StatementMention;
         let mention = |text: &str| {
             ExtractedItem::EntityMention(EntityMention {
-                entity_type_qname: "brain:Person".into(),
+                entity_type_qname: "fixture:Person".into(),
                 text: text.into(),
                 start: 0,
                 end: text.chars().count(),
@@ -10119,10 +10119,10 @@ mod tests {
             completed_tiers: HashMap::new(),
             provider: Default::default(),
             items: vec![
-                mention("Priya", "brain:Person"),
-                mention("Dana", "brain:Person"),
-                mention("Acme", "brain:Organization"),
-                mention("Melanie's kids", "brain:Person"),
+                mention("Priya", "fixture:Person"),
+                mention("Dana", "fixture:Person"),
+                mention("Acme", "fixture:Organization"),
+                mention("Melanie's kids", "fixture:Person"),
                 // Emitted as a statement with an open predicate. Even though
                 // `brain:reports_to` also exists as a seeded relation_type,
                 // open-vocab apply is axis-faithful: it writes the statement
@@ -10498,8 +10498,8 @@ mod tests {
             completed_tiers: HashMap::new(),
             provider: Default::default(),
             items: vec![
-                mention("李明", "brain:Person"),
-                mention("Sam", "brain:Person"),
+                mention("李明", "fixture:Person"),
+                mention("Sam", "fixture:Person"),
                 // Non-ASCII, open-vocab predicate — must persist, must not abort
                 // the whole memory.
                 stmt("李明", "brain:作用于", "warfarin", StatementKind::Fact),
@@ -10738,7 +10738,7 @@ mod tests {
         let mention = |text: &str| {
             let start = source.find(text).unwrap();
             ExtractedItem::EntityMention(EntityMention {
-                entity_type_qname: "brain:Person".into(),
+                entity_type_qname: "fixture:Person".into(),
                 text: text.into(),
                 start,
                 end: start + text.len(),
@@ -11052,8 +11052,8 @@ mod tests {
             retract: false,
         });
         let mut items = vec![
-            mention("Diego", "brain:Person"),
-            mention("billing team", "brain:Organization"),
+            mention("Diego", "fixture:Person"),
+            mention("billing team", "fixture:Organization"),
             joined,
         ];
         items.push(__memory_date(JAN_2026));
@@ -11188,7 +11188,7 @@ mod tests {
             provider: Default::default(),
             items: vec![
                 ExtractedItem::EntityMention(EntityMention {
-                    entity_type_qname: "brain:Person".into(),
+                    entity_type_qname: "fixture:Person".into(),
                     text: "Priya".into(),
                     start: 0,
                     end: 5,
@@ -11380,7 +11380,7 @@ mod tests {
     #[cfg(test)]
     fn __alice() -> ExtractedItem {
         ExtractedItem::EntityMention(EntityMention {
-            entity_type_qname: "brain:Person".into(),
+            entity_type_qname: "fixture:Person".into(),
             text: "Alice".into(),
             start: 0,
             end: 5,
@@ -13425,8 +13425,7 @@ define kind audit_entry {
         assert!(group_indices_by_namespace(&[]).is_empty());
     }
 
-    /// Namespace B never sees namespace A's schema entity types; A sees the
-    /// built-ins plus its own.
+    /// Schema entity types are visible to their own namespace.
     #[test]
     fn entity_vocab_is_scoped_to_memory_namespace() {
         let (_worker, ctx, metadata) = __join_env();
@@ -13443,8 +13442,13 @@ define kind audit_entry {
         );
         let has = |ns: &str, l: &str| vocab[ns].labels.iter().any(|x| x == l);
         for ns in ["mirror", "globex", "brain"] {
-            assert!(has(ns, "brain:Person"), "{ns} sees built-in Person");
-            assert!(vocab[ns].block.contains("- brain:Person\n"), "{ns}");
+            assert!(
+                vocab[ns]
+                    .labels
+                    .iter()
+                    .all(|label| !label.ends_with(":Person")),
+                "{ns}"
+            );
         }
         assert!(
             has("mirror", "brain:CloneEnv"),
@@ -13534,7 +13538,7 @@ define kind audit_entry {
                 );
                 // Tag the outcome with the memory id so batch order is checkable.
                 let item = ExtractedItem::EntityMention(EntityMention {
-                    entity_type_qname: "brain:Person".into(),
+                    entity_type_qname: "fixture:Person".into(),
                     text: format!("m{}", mem.id.raw()),
                     start: 0,
                     end: 0,
@@ -13574,9 +13578,9 @@ define kind audit_entry {
         let mut entity_vocab = HashMap::new();
         entity_vocab.insert(
             "mirror".to_string(),
-            vocab(&["brain:Person", "brain:CloneEnv"]),
+            vocab(&["fixture:Person", "brain:CloneEnv"]),
         );
-        entity_vocab.insert("globex".to_string(), vocab(&["brain:Person"]));
+        entity_vocab.insert("globex".to_string(), vocab(&["fixture:Person"]));
 
         let mems = vec![make_mem(20, "a"), make_mem(21, "b"), make_mem(22, "c")];
         let mem_namespaces = vec![
@@ -13622,9 +13626,9 @@ define kind audit_entry {
                             !block.contains("CloneEnv"),
                             "globex LLM prompt leaked: {block}"
                         );
-                        assert!(block.contains("brain:Person"), "{block}");
+                        assert!(block.contains("fixture:Person"), "{block}");
                     } else {
-                        assert_eq!(labels, vec!["brain:Person".to_string()], "globex labels");
+                        assert_eq!(labels, vec!["fixture:Person".to_string()], "globex labels");
                     }
                 } else if tier == "llm" {
                     assert!(
@@ -13736,7 +13740,7 @@ define kind audit_entry {
             Box::pin(async move {
                 let overlapped = gate.wait().await;
                 let item = ExtractedItem::EntityMention(EntityMention {
-                    entity_type_qname: "brain:Person".into(),
+                    entity_type_qname: "fixture:Person".into(),
                     text: format!("e{ext_id}/m{memory_id}/{summary}/{overlapped}"),
                     start: 0,
                     end: 0,
@@ -14075,7 +14079,7 @@ define kind audit_entry {
             let source = format!("• {name}");
             let start = "• ".len();
             let mut mention = EntityMention {
-                entity_type_qname: "brain:Organization".into(),
+                entity_type_qname: "fixture:Organization".into(),
                 text: name.into(),
                 start,
                 end: source.len(),
@@ -14132,7 +14136,7 @@ define kind audit_entry {
         __seed_memory_row(&metadata, memory_id, __ts());
         let outcome = __outcome(vec![
             ExtractedItem::EntityMention(EntityMention {
-                entity_type_qname: "brain:Organization".into(),
+                entity_type_qname: "fixture:Organization".into(),
                 text: "Mirror},{".into(),
                 start: 0,
                 end: 9,

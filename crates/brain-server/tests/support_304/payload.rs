@@ -7,9 +7,9 @@ pub fn extraction(malformed: bool, organized: bool) -> Value {
     json!({
         "version": 1, "records": [],
         "entities": [
-            {"name": "Alice", "type": "brain:Person", "confidence": 0.99},
-            {"name": "family", "type": "brain:Concept", "confidence": 0.99},
-            {"name": "family", "type": "brain:Organization", "confidence": 0.99}
+            {"name": "Alice", "type": "fixture:Person", "confidence": 0.99},
+            {"name": "family", "type": "fixture:Concept", "confidence": 0.99},
+            {"name": "family", "type": "fixture:Organization", "confidence": 0.99}
         ],
         "statements": [{
             "subject": "Zoë", "predicate": "brain:catalogued", "object": "cobalt",

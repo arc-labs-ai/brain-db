@@ -300,7 +300,7 @@ impl AssertionSchema {
                 limits.charge_text(&label.key)?;
                 limits.charge_text(&label.prompt)?;
                 if usize::from(label.id.0) != by_ordinal.len()
-                    || (group.kind == LabelGroupKind::Entity) != label.entity_type.is_some()
+                    || (label.entity_type.is_some() && group.kind != LabelGroupKind::Entity)
                 {
                     return Err(DerivationError::SchemaShape);
                 }

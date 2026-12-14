@@ -54,8 +54,7 @@ const OWNER_BUSY_MAX_RETRIES: u32 = 400;
 const OWNER_BUSY_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(100);
 /// Even, so a resent request keeps an odd (client-initiated) stream id.
 const OWNER_BUSY_STREAM_STEP: u32 = 1_000_000;
-/// The seeded `brain:Person` entity type. A user namespace with no uploaded
-/// schema interns entity creates open-vocab, so any type id is accepted.
+/// ID of the first declaration in each exact-space fixture.
 const PERSON_TYPE_ID: u32 = 1;
 
 // ---------------------------------------------------------------------------
@@ -103,7 +102,13 @@ async fn round_trip_once(
             opcode,
             FLAG_EOS,
             stream_id,
-            support_harness::operation_payload(&req, None),
+            support_harness::operation_payload(
+                &req,
+                match req {
+                    RequestBody::SchemaUpload(_) => Some(*uuid::Uuid::now_v7().as_bytes()),
+                    _ => None,
+                },
+            ),
         ),
     )
     .await;
@@ -191,7 +196,7 @@ async fn handshake_authok(client: &mut TcpStream, token: &[u8]) -> AuthOkPayload
 /// Create the space this connection's key is bound to, in the key's
 /// namespace. Brain refuses every memory read and write in a space it has not
 /// created.
-async fn create_space(client: &mut TcpStream, stream_id: u32) {
+async fn create_space(client: &mut TcpStream, stream_id: u32, namespace: &str) {
     let response = round_trip(
         client,
         stream_id,
@@ -205,6 +210,21 @@ async fn create_space(client: &mut TcpStream, stream_id: u32) {
         matches!(&response, (opcode, ResponseBody::SpaceCreate(created))
             if *opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
         "SPACE_CREATE failed: {response:?}"
+    );
+    let (_, response) = round_trip(
+        client,
+        stream_id + 2,
+        RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+            schema_document: format!("namespace {namespace}\ndefine entity_type Person {{}}"),
+            dry_run: false,
+            act_as: None,
+            scope: brain_protocol::SchemaScope::Space,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&response, ResponseBody::SchemaUpload(upload) if upload.validation_errors.is_empty()),
+        "fixture type upload failed: {response:?}"
     );
 }
 
@@ -340,8 +360,8 @@ async fn distinct_namespaces_are_isolated_end_to_end() {
 
     // Each tenant creates the same space id in its own namespace: two
     // distinct (namespace, space) units.
-    create_space(&mut acme, 9).await;
-    create_space(&mut globex, 9).await;
+    create_space(&mut acme, 9, "acme").await;
+    create_space(&mut globex, 9, "globex").await;
 
     // The write path is accepted under a real (non-SYSTEM) namespace; a
     // namespace-less or SYSTEM-resolving caller is rejected before this point.
@@ -406,7 +426,7 @@ async fn same_tenant_is_reachable_by_a_second_key() {
     let authok1 = handshake_authok(&mut conn1, &key1).await;
     assert_eq!(authok1.namespace, "acme");
     // Only the first key creates the space; the second key must reach it.
-    create_space(&mut conn1, 9).await;
+    create_space(&mut conn1, 9, "acme").await;
     let entity = create_entity(&mut conn1, 1, "Acme Vault").await;
 
     // A fresh connection with a DIFFERENT key for the SAME (namespace, space).

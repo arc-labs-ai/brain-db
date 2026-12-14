@@ -126,7 +126,7 @@ proptest! {
     /// merging behaviour).
     #[test]
     fn replay_on_fresh_db_is_deterministic(
-        seq in pvec(("[a-zA-Z ]{2,12}", prop::sample::select(vec!["brain:Person", "brain:Organization"])), 1..16)
+        seq in pvec(("[a-zA-Z ]{2,12}", prop::sample::select(vec!["fixture:Person", "fixture:Organization"])), 1..16)
     ) {
         let seq: Vec<(String, &str)> = seq.into_iter().collect();
         let a = replay(&seq);
@@ -139,7 +139,7 @@ proptest! {
     #[test]
     fn same_surface_form_resolves_to_same_id(
         sf in "[a-zA-Z]{3,10}( [a-zA-Z]{3,10})?",
-        qname in prop::sample::select(vec!["brain:Person", "brain:Organization"])
+        qname in prop::sample::select(vec!["fixture:Person", "fixture:Organization"])
     ) {
         let (_dir, db) = open_db();
         let wtxn = db.write_txn().unwrap();
@@ -185,7 +185,7 @@ proptest! {
         let mut ids = Vec::new();
         for (i, v) in variants.iter().enumerate() {
             if normalize_name(v).is_empty() { continue; }
-            let r = resolve_or_create(&wtxn, &mctx(&keys()), test_scope(), v, "brain:Person", 0.9, NOW + i as u64).unwrap();
+            let r = resolve_or_create(&wtxn, &mctx(&keys()), test_scope(), v, "fixture:Person", 0.9, NOW + i as u64).unwrap();
             ids.push(r.entity_id);
         }
         wtxn.commit().unwrap();
@@ -295,7 +295,7 @@ fn alias_lookup_normalises_case() {
             &mctx(&keys()),
             test_scope(),
             variant,
-            "brain:Person",
+            "fixture:Person",
             0.7,
             NOW + 1,
         )
@@ -317,7 +317,7 @@ proptest! {
     fn whitespace_only_surface_forms_are_rejected(ws in "[ \\t\\n]{1,16}") {
         let (_dir, db) = open_db();
         let wtxn = db.write_txn().unwrap();
-        let res = resolve_or_create(&wtxn, &mctx(&keys()), test_scope(), &ws, "brain:Person", 0.5, NOW);
+        let res = resolve_or_create(&wtxn, &mctx(&keys()), test_scope(), &ws, "fixture:Person", 0.5, NOW);
         prop_assert!(res.is_err(), "whitespace-only surface form must error, not panic");
     }
 }

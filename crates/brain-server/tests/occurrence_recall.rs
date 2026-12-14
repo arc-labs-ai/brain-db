@@ -21,7 +21,7 @@ async fn bounded_occurrence_complements() {
     let (server, mut client) = boot(data.path(), &provider).await;
     client.create_space(SPACE, SUBJECT).await;
     let mut events = Subscription::open(&server, SPACE).await;
-    let alice = ("Alice", "brain:Person");
+    let alice = ("Alice", "fixture:Person");
     let mut sources = Vec::new();
     for (text, role) in [
         ("Alice finished the inventory of amber.", "actor"),
@@ -167,7 +167,7 @@ async fn occurrence_postings_bound() {
             script.lock().expect("fixture script").insert(
                 text.clone(),
                 payload(
-                    &[("Alice", "brain:Person")],
+                    &[("Alice", "fixture:Person")],
                     vec![record(0, &text, "occurrence", &[("actor", "Alice")])],
                 ),
             );
@@ -227,7 +227,7 @@ async fn occurrence_walk_runs_with_large_baseline() {
     let (server, mut client) = boot(data.path(), &provider).await;
     client.create_space(SPACE, SUBJECT).await;
     let mut events = Subscription::open(&server, SPACE).await;
-    let alice = ("Alice", "brain:Person");
+    let alice = ("Alice", "fixture:Person");
     let mut sources = Vec::new();
     for (text, role) in [
         ("Alice inventory inventory inventory.", "actor"),
@@ -412,10 +412,10 @@ async fn warm_occurrence_p99_at_10k() {
             let records = (0..RECORDS_PER_TURN)
                 .map(|id| record(id as u16, &text, "occurrence", &[("actor", "Alice")]))
                 .collect();
-            script
-                .lock()
-                .expect("fixture script")
-                .insert(text.clone(), payload(&[("Alice", "brain:Person")], records));
+            script.lock().expect("fixture script").insert(
+                text.clone(),
+                payload(&[("Alice", "fixture:Person")], records),
+            );
             text
         });
         let sources = encode_batch(&mut client, texts).await;

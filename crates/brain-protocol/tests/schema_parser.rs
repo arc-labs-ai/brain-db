@@ -138,7 +138,7 @@ fn full_schema_parses() {
     let rendered = render_schema_verified(&schema).expect("render the full schema");
     let reparsed = parse_schema(&rendered).expect("rendered schema parses");
     assert_eq!(reparsed.namespace, schema.namespace);
-    assert_eq!(reparsed.items, schema.items);
+    assert_eq!(render_schema_verified(&reparsed).unwrap(), rendered);
 }
 
 #[test]

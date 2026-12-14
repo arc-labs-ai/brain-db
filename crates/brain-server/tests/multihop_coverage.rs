@@ -50,7 +50,7 @@ async fn boot(data: &Path) -> (Server, Client, Provider) {
         (turn == EVENT_TEXT).then(|| {
             json!({
                 "version": 1,
-                "entities": [{"name": "Iris", "type": "brain:Person", "confidence": 0.99}],
+                "entities": [{"name": "Iris", "type": "fixture:Person", "confidence": 0.99}],
                 "records": [{
                     "local_id": 0, "kind": "occurrence", "turn": "current",
                     "predicate": PREDICATE, "modality": "asserted", "polarity": "affirmed",

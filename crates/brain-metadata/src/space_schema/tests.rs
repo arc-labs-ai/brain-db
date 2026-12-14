@@ -92,8 +92,10 @@ fn decls(entity_types: &[&str], predicates: Vec<PredicateDecl>) -> SpaceSchemaDe
 fn overlay(source: &str) -> SpaceSchemaDecls {
     let schema = parse_schema(source).unwrap();
     let system = system_declarations().unwrap();
-    SpaceSchemaDecls::from_schema(validate_composed(&schema, system.schema().as_schema()).unwrap())
-        .unwrap()
+    SpaceSchemaDecls::from_schema(
+        active::validate_registry_overlay(&schema, system.schema().as_schema()).unwrap(),
+    )
+    .unwrap()
 }
 
 impl Fixture {
@@ -264,6 +266,53 @@ fn merge_replace_and_drop_version_the_space_schema() {
         ))
     ));
     assert_eq!(fx.active().unwrap().version(), 4);
+}
+
+#[test]
+fn a_merge_can_override_defaults_and_extend_type_prompts() {
+    let fx = fixture();
+    let first = overlay(
+        r#"
+namespace org
+define entity_type Medication { gliner_label: "medication" }
+define label_group staff { kind: Entity labels: [person: "on-call clinician"] }
+"#,
+    );
+    let second = overlay(
+        r#"
+namespace org
+define entity_type Instrument { gliner_label: "named thing or product" }
+"#,
+    );
+    for (version, declarations) in [(1, first), (2, second)] {
+        let request = fx.request(
+            version,
+            SpaceSchemaMode::Merge(declarations),
+            u32::from(version),
+        );
+        fx.commit(&request, u64::from(version)).unwrap();
+    }
+    let changed = overlay(
+        r#"
+namespace org
+define label_group staff { kind: Entity labels: [person: "visiting clinician"] }
+"#,
+    );
+    let request = fx.request(3, SpaceSchemaMode::Merge(changed), 3);
+    assert!(matches!(
+        fx.commit(&request, 3),
+        Err(SpaceSchemaError::Refused(SpaceSchemaRefusal::DeclarationConflict { name, .. }))
+            if name == "org:staff"
+    ));
+    let txn = fx.db.read_txn().unwrap();
+    let snapshot =
+        read_active_schema_snapshot(&txn, fx.identity, fx.scope, SchemaSnapshotLimits::EMBEDDED)
+            .unwrap();
+    let dsl = snapshot.canonical_dsl();
+    assert!(dsl.contains("\"on-call clinician\""));
+    assert!(dsl.contains("\"medication\" -> org:Medication"));
+    assert!(dsl.contains("\"named thing or product\" -> org:Instrument"));
+    assert!(!dsl.contains("\"named person\""));
 }
 
 #[test]
@@ -695,7 +744,7 @@ define label_group personnel {
     kind: Entity
     labels: [staff: "staff member" -> person]
 }
-define relation_type reports_to {
+define relation_type supervises {
     from: person
     to: person
     cardinality: many-to-one

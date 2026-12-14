@@ -259,7 +259,17 @@ impl CitedValue {
             term(role, "schema role", MAX_PREDICATE_LEMMA_BYTES)?;
         }
         match &self.value {
-            Value::Entity { id, text } => {
+            Value::Entity {
+                id,
+                text,
+                open_type,
+            } => {
+                if open_type
+                    .as_ref()
+                    .is_some_and(|kind| kind.resolution() != EntityTypeResolution::Open)
+                {
+                    return Err(ValueError::Identity("open entity type"));
+                }
                 entity_identity(*id)?;
                 if self.citation == Citation::Inferred {
                     return Err(ValueError::InferredEntity);

@@ -649,7 +649,8 @@ async fn upload_validates_the_effective_schema_and_preserves_scope() {
             "UnknownSchemaReference",
         ),
         (
-            r#"define label_group broken { kind: Entity labels: [broken_sample: "exemple"] }"#,
+            r#"define entity_type Sample {}
+define label_group broken { kind: Quantity labels: [broken_sample: "exemple" -> Sample] }"#,
             "InvalidLabelGroup",
         ),
         ("define entity_type Bad {", "Syntax"),

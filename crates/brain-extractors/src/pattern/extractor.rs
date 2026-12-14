@@ -291,7 +291,7 @@ mod tests {
 
     fn entity_target() -> ExtractorTarget {
         ExtractorTarget::Entity {
-            entity_type: "brain:Person".into(),
+            entity_type: "fixture:Person".into(),
         }
     }
 
@@ -357,7 +357,7 @@ mod tests {
                 panic!("expected EntityMention");
             };
             assert_eq!(m.text, "Alice");
-            assert_eq!(m.entity_type_qname, "brain:Person");
+            assert_eq!(m.entity_type_qname, "fixture:Person");
             assert!((m.confidence - 0.7).abs() < 1e-6);
         }
         // First Alice at byte 0..5; second at byte 10..15.

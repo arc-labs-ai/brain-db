@@ -755,11 +755,12 @@ mod row {
         MAX_QUANTITY_UNIT_BYTES, MAX_SLOT_SPAN_BYTES,
     };
     use brain_core::nodes::{
-        AnchorOffset, AnchorRelation, AssertionKind, AssertionParts, AssertionPredicate,
-        AssertionTime, Attribution, AttributionAgent, AttributionBasis, Circumstance, Citation,
-        CitedValue, CreatedAt, Fallback, Link, LinkKind, Modality, Polarity, PredicateResolution,
-        Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit,
-        QuantityValue, Question, Recurrence, Role, TimeAnchor, Zone,
+        AnchorOffset, AnchorRelation, AssertionEntityType, AssertionKind, AssertionParts,
+        AssertionPredicate, AssertionTime, Attribution, AttributionAgent, AttributionBasis,
+        Circumstance, Citation, CitedValue, CreatedAt, EntityTypeResolution, Fallback, Link,
+        LinkKind, Modality, Polarity, PredicateResolution, Quantity, QuantityOf, QuantityParts,
+        QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, Role,
+        TimeAnchor, Zone,
     };
     use brain_core::time::{CivilDateTime, TimePoint, TimePrecision, ZoneOffset};
 
@@ -956,10 +957,19 @@ mod row {
             }
             self.optional(filler.schema_role.as_deref(), Self::text)?;
             match &filler.value {
-                Value::Entity { id, text } => {
-                    self.byte(0)?;
+                Value::Entity {
+                    id,
+                    text,
+                    open_type,
+                } => {
+                    self.byte(if open_type.is_some() { 5 } else { 0 })?;
                     self.put(&id.to_bytes())?;
-                    self.optional(text.as_deref(), Self::text)
+                    self.optional(text.as_deref(), Self::text)?;
+                    if let Some(kind) = open_type {
+                        self.text(kind.base_form())?;
+                        self.text(kind.definition())?;
+                    }
+                    Ok(())
                 }
                 Value::Literal(text) => {
                     self.byte(1)?;
@@ -1253,9 +1263,18 @@ mod row {
             };
             let schema_role = self.optional(|input| input.text(MAX_PREDICATE_LEMMA_BYTES))?;
             let value = match self.bytes.u8()? {
-                0 => Value::Entity {
+                tag @ (0 | 5) => Value::Entity {
                     id: EntityId::from_bytes(self.bytes.array16()?),
                     text: self.optional(|input| input.text(MAX_SLOT_SPAN_BYTES))?,
+                    open_type: if tag == 5 {
+                        Some(Box::new(AssertionEntityType::new(
+                            self.text(MAX_PREDICATE_LEMMA_BYTES)?,
+                            self.text(MAX_PREDICATE_GLOSS_BYTES)?,
+                            EntityTypeResolution::Open,
+                        )?))
+                    } else {
+                        None
+                    },
                 },
                 1 => Value::Literal(self.text(MAX_SLOT_SPAN_BYTES)?),
                 2 => Value::Quantity(Box::new(self.quantity()?)),

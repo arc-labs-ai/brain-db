@@ -14,9 +14,10 @@ use brain_core::nodes::assertion_derivation::{
 use brain_core::nodes::relation::RelationQualification;
 use brain_core::nodes::{
     statement::{CanonicalFact, EvidenceSpan},
-    AssertionKind, AssertionTimeBound, AssertionTimeBounds, AttributionAgent, EventContribution,
-    EventId, EventIdentity, EventParticipant, EventRecord, EventRole, EventSourceKey, EventTime,
-    EventTimes, Polarity as AssertionPolarity, UnresolvedEventTimeReason, Value,
+    AssertionEntityType, AssertionKind, AssertionTimeBound, AssertionTimeBounds, AttributionAgent,
+    EventContribution, EventId, EventIdentity, EventParticipant, EventRecord, EventRole,
+    EventSourceKey, EventTime, EventTimes, Polarity as AssertionPolarity,
+    UnresolvedEventTimeReason, Value,
 };
 use brain_core::truth::{Polarity, WriterChannel};
 #[cfg(test)]
@@ -37,9 +38,10 @@ use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use crate::assertion_ports::{prepare_set, AdmissionInput, OwnerRefusal, PreparedAssertionSet};
 use crate::entity::duplicates::{FuzzyVerdict, MAX_PROPOSALS_PER_ENTITY, SCORE_SCALE};
 use crate::entity::ops::{
-    entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record, entity_put,
-    entity_resolve_or_create, name_tag_of, normalize_name, resolve_assertion_entity,
-    AssertionEntityEvidence, AssertionEntityResolution, EntityOpError, MentionWrite,
+    entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
+    entity_resolve_or_create, name_tag_of, normalize_name, put_assertion_entity,
+    resolve_assertion_entity, AssertionEntityEvidence, AssertionEntityResolution, EntityOpError,
+    MentionWrite, OPEN_ASSERTION_ENTITY_TYPE,
 };
 use crate::entity::types::entity_type_lookup;
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
@@ -2852,7 +2854,7 @@ fn apply_prepared_assertion_set(
             payload: MentionPayload::named(spelling.to_owned()),
         };
         if let Some(creation) = &mention.creation {
-            match entity_put(
+            match put_assertion_entity(
                 txn,
                 keys,
                 scope,
@@ -2915,10 +2917,19 @@ fn apply_prepared_assertion_set(
         if let Some(effect) = effects.statement {
             let statement_id =
                 StatementId::from_bytes(projection_id(id, "brain:assertion-statement"));
-            let statement_kind = match kind {
-                AssertionKind::Event => StatementKind::Event,
-                AssertionKind::State => StatementKind::Fact,
+            let predicate = {
+                let predicates = txn.open_table(PREDICATES_TABLE)?;
+                let row = predicates
+                    .get(effect.predicate.raw())?
+                    .ok_or(OwnerRefusal::EffectsMismatch)?;
+                row.value()
             };
+            let statement_kind =
+                crate::tables::predicate::decode_kind_constraint(predicate.kind_constraint)
+                    .unwrap_or(match kind {
+                        AssertionKind::Event => StatementKind::Event,
+                        AssertionKind::State => StatementKind::Fact,
+                    });
             let polarity = match assertion.polarity() {
                 AssertionPolarity::Positive => Polarity::Affirmed,
                 AssertionPolarity::Negative => Polarity::Denied,
@@ -2979,16 +2990,12 @@ fn apply_prepared_assertion_set(
                 |entity| entity_name(txn, keys, entity),
                 |entity| entity_name(txn, keys, entity),
             )? {
-                let predicates = txn.open_table(PREDICATES_TABLE)?;
-                let predicate = predicates
-                    .get(effect.predicate.raw())?
-                    .ok_or(OwnerRefusal::EffectsMismatch)?;
                 rows.documents.push(SpaceStatementDocument {
                     space: derivation.identity.space(),
                     id: stored,
                     subject_name,
                     predicate_id: u64::from(effect.predicate.raw()),
-                    predicate_name: predicate.value().to_predicate().name,
+                    predicate_name: predicate.name,
                     object_text,
                     kind: statement_kind,
                     confidence: 1.0,
@@ -3166,6 +3173,7 @@ struct OwnerAdmission<'a> {
     source_types: &'a dyn Fn(CandidateSourceRole) -> Option<EntityTypeId>,
     subject: Option<SubjectId>,
     finding_entities: Vec<Option<EntityId>>,
+    finding_types: BTreeMap<(u32, u32), Option<EntityTypeId>>,
     creations: RefCell<BTreeMap<EntityId, EntityCreation>>,
     names: RefCell<BTreeMap<(EntityTypeId, NameTag), EntityId>>,
     error: Cell<Option<SpaceDerivationError>>,
@@ -3183,35 +3191,56 @@ impl AdmissionResolver for OwnerAdmission<'_> {
         &self,
         input: &AdmissionInput<'_>,
         evidence: EntityEvidence<'_>,
+        proposed_type: Option<&AssertionEntityType>,
     ) -> Option<ResolvedEntity> {
+        let proposed_declaration = || {
+            self.vocabulary
+                .resolve_entity_type(proposed_type?.base_form())
+        };
         let (id, entity_type) = match evidence {
-            EntityEvidence::Finding(finding) => (
-                *self.finding_entities.get(finding.id.0 as usize)?,
-                input
-                    .schema()
-                    .detection_labels()
-                    .get(finding.label)?
-                    .entity_type?,
-            ),
+            EntityEvidence::Finding(finding) => {
+                let label = input.schema().detection_labels().get(finding.label)?;
+                if let Some(declared) = label.entity_type {
+                    (*self.finding_entities.get(finding.id.0 as usize)?, declared)
+                } else {
+                    let entity_type = self
+                        .finding_types
+                        .get(&(finding.span.start(), finding.span.end()))
+                        .copied()
+                        .flatten()
+                        .or_else(proposed_declaration)
+                        .unwrap_or(OPEN_ASSERTION_ENTITY_TYPE);
+                    (
+                        self.resolve_identity(
+                            entity_type,
+                            AssertionEntityEvidence::Finding(finding.id),
+                        ),
+                        entity_type,
+                    )
+                }
+            }
             EntityEvidence::Source { role, identity } => {
-                let entity_type = (self.source_types)(role).or_else(|| {
-                    let labels = input.schema().detection_labels();
-                    let mut types = input.findings().as_slice().iter().filter_map(|finding| {
-                        (finding.span.slice(input.text()).ok()? == identity)
-                            .then(|| labels.get(finding.label)?.entity_type)
-                            .flatten()
-                    });
-                    let entity_type = types.next()?;
-                    types
-                        .all(|other| other == entity_type)
-                        .then_some(entity_type)
-                })?;
+                let entity_type = (self.source_types)(role)
+                    .or_else(|| {
+                        let labels = input.schema().detection_labels();
+                        let mut types = input.findings().as_slice().iter().filter_map(|finding| {
+                            (finding.span.slice(input.text()).ok()? == identity)
+                                .then(|| labels.get(finding.label)?.entity_type)
+                                .flatten()
+                        });
+                        let entity_type = types.next()?;
+                        types
+                            .all(|other| other == entity_type)
+                            .then_some(entity_type)
+                    })
+                    .or_else(proposed_declaration)
+                    .or_else(|| proposed_type.map(|_| OPEN_ASSERTION_ENTITY_TYPE))?;
                 (self.resolve_source(entity_type, identity), entity_type)
             }
         };
         Some(ResolvedEntity {
             id: id?,
-            declared_type: Some(entity_type),
+            declared_type: (entity_type != OPEN_ASSERTION_ENTITY_TYPE).then_some(entity_type),
         })
     }
 }
@@ -3325,11 +3354,29 @@ impl SpaceDerivation {
             source_types,
             subject: source.subject(),
             finding_entities: Vec::new(),
+            finding_types: BTreeMap::new(),
             creations: RefCell::default(),
             names: RefCell::default(),
             error: Cell::default(),
         };
         let labels = input.schema().detection_labels();
+        for finding in input.findings().as_slice() {
+            let Some(entity_type) = labels
+                .get(finding.label)
+                .and_then(|label| label.entity_type)
+            else {
+                continue;
+            };
+            resolver
+                .finding_types
+                .entry((finding.span.start(), finding.span.end()))
+                .and_modify(|current| {
+                    if *current != Some(entity_type) {
+                        *current = None;
+                    }
+                })
+                .or_insert(Some(entity_type));
+        }
         resolver.finding_entities = input
             .findings()
             .as_slice()
@@ -4414,6 +4461,11 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, crate::MetadataDb, MemoryId) {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        let txn = db.write_txn().unwrap();
+        for name in ["Person", "Organization", "Concept"] {
+            crate::test_support::fixture_entity_type(&txn, NAMESPACE.raw(), name);
+        }
+        txn.commit().unwrap();
         let id = memory(1);
         seed_memory(&db, id, Some(SUBJECT));
         (dir, db, id)
@@ -4437,8 +4489,8 @@ mod tests {
     fn graph() -> DerivedGraph {
         DerivedGraph::new(
             vec![
-                entity(0x41, "brain:Person", "Alice Johnson"),
-                entity(0x42, "brain:Organization", "Acme Corporation"),
+                entity(0x41, "fixture:Person", "Alice Johnson"),
+                entity(0x42, "fixture:Organization", "Acme Corporation"),
             ],
             vec![
                 DerivedStatement::new(
@@ -4715,7 +4767,7 @@ mod tests {
         ));
         assert_eq!(qn("acme:works_at").namespace(), "acme");
         assert_eq!(qn("acme:works_at").name(), "works_at");
-        let ty = || qn("brain:Person");
+        let ty = || qn("fixture:Person");
         assert!(matches!(
             DerivedEntity::new(EntityId::from_bytes([0; 16]), ty(), "a".into(), vec![], 0.5),
             Err(I::NilId)
@@ -4805,7 +4857,7 @@ mod tests {
             statement(StatementKind::Fact, DerivedNode::Derived(2), text(), None).unwrap();
         assert!(matches!(
             DerivedGraph::new(
-                vec![entity(1, "brain:Person", "a")],
+                vec![entity(1, "fixture:Person", "a")],
                 vec![out_of_range],
                 vec![]
             ),
@@ -4814,8 +4866,8 @@ mod tests {
         assert!(matches!(
             DerivedGraph::new(
                 vec![
-                    entity(1, "brain:Person", "a"),
-                    entity(1, "brain:Person", "b")
+                    entity(1, "fixture:Person", "a"),
+                    entity(1, "fixture:Person", "b")
                 ],
                 vec![],
                 vec![]
@@ -4944,8 +4996,8 @@ mod tests {
             DerivationSettlement::Graph(
                 DerivedGraph::new(
                     vec![
-                        entity(1, "brain:Person", "a"),
-                        entity(2, "brain:Person", "b"),
+                        entity(1, "fixture:Person", "a"),
+                        entity(2, "fixture:Person", "b"),
                     ],
                     vec![],
                     vec![DerivedRelation::new(
@@ -5298,8 +5350,8 @@ mod tests {
         let (_dir, db, memory_id) = fixture();
         let graph = DerivedGraph::new(
             vec![
-                entity(0x41, "brain:Person", "Alice Johnson"),
-                entity(0x43, "brain:Person", "  alice   JOHNSON "),
+                entity(0x41, "fixture:Person", "Alice Johnson"),
+                entity(0x43, "fixture:Person", "  alice   JOHNSON "),
             ],
             vec![],
             vec![],
@@ -5313,7 +5365,7 @@ mod tests {
         let second_memory = memory(2);
         seed_memory(&db, second_memory, Some(SUBJECT));
         let again = DerivedGraph::new(
-            vec![entity(0x44, "brain:Person", "The Alice Johnson")],
+            vec![entity(0x44, "fixture:Person", "The Alice Johnson")],
             vec![],
             vec![],
         )
@@ -5334,7 +5386,7 @@ mod tests {
             at,
             DerivationSettlement::Graph(
                 DerivedGraph::new(
-                    vec![entity(id, "brain:Person", "Alice Johnson")],
+                    vec![entity(id, "fixture:Person", "Alice Johnson")],
                     vec![],
                     vec![],
                 )
@@ -5532,8 +5584,8 @@ mod tests {
     fn reserved_relation(id: u8, relation_type: &str, evidence: Vec<MemoryId>) -> DerivedGraph {
         DerivedGraph::new(
             vec![
-                entity(id, "brain:Person", "Alice"),
-                entity(id + 1, "brain:Person", "Bob"),
+                entity(id, "fixture:Person", "Alice"),
+                entity(id + 1, "fixture:Person", "Bob"),
             ],
             vec![],
             vec![DerivedRelation::new(
@@ -5631,8 +5683,8 @@ mod tests {
         let missing = memory(40);
         let relation_graph = DerivedGraph::new(
             vec![
-                entity(0x41, "brain:Person", "Alice"),
-                entity(0x42, "brain:Person", "Bob"),
+                entity(0x41, "fixture:Person", "Alice"),
+                entity(0x42, "fixture:Person", "Bob"),
             ],
             vec![],
             vec![DerivedRelation::new(
@@ -5832,7 +5884,7 @@ mod tests {
         fn entity_n(i: usize) -> DerivedEntity {
             DerivedEntity::new(
                 EntityId::from_bytes(id16(1, i)),
-                qn("brain:Person"),
+                qn("fixture:Person"),
                 format!("person {i}"),
                 Vec::new(),
                 0.5,
@@ -6043,7 +6095,7 @@ mod tests {
             let spelling = |s: &str| {
                 DerivedEntity::new(
                     EntityId::from_bytes([1; 16]),
-                    qn("brain:Person"),
+                    qn("fixture:Person"),
                     s.into(),
                     vec![],
                     0.5,
@@ -6098,7 +6150,7 @@ mod tests {
             let entity = |c: f32| {
                 DerivedEntity::new(
                     EntityId::from_bytes([1; 16]),
-                    qn("brain:Person"),
+                    qn("fixture:Person"),
                     "a".into(),
                     vec![],
                     c,
@@ -6215,7 +6267,7 @@ mod tests {
             let e = || {
                 DerivedEntity::new(
                     EntityId::from_bytes(shared),
-                    qn("brain:Person"),
+                    qn("fixture:Person"),
                     "a".into(),
                     vec![],
                     0.5,
@@ -6691,7 +6743,7 @@ mod tests {
             commit(&db, &extraction(memory_id, graph()), 2).unwrap();
             seed_memory(&db, memory(2), Some(SUBJECT));
             let before = rows(&db);
-            let carol = || entity(0x49, "brain:Person", "Carol Danvers");
+            let carol = || entity(0x49, "fixture:Person", "Carol Danvers");
             let taken_statement = DerivedGraph::new(
                 vec![carol()],
                 vec![node_statement(

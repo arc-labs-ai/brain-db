@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use brain_core::nodes::assertion::{Modality, Polarity};
+use brain_core::nodes::assertion::Modality;
 use brain_core::nodes::{AssertionKind, SourceContext};
 use brain_core::time::Span;
 use brain_core::MemoryId;
@@ -31,6 +31,7 @@ use crate::support_harness::{self, KeywordDispatcher, ProviderKey, Server};
 
 pub const SPACE: Space = Space::new("assertions", "invariants");
 const SUBJECT: &str = "test-reader";
+const FIXTURE_SCHEMA: &str = include_str!("../fixtures/assertion-invariants.brain");
 
 type Completion = Box<dyn Fn(&Value) -> Vec<Value> + Send>;
 type Detections = Arc<Mutex<HashMap<String, Vec<ClassifiedSpan>>>>;
@@ -58,7 +59,18 @@ impl Script {
                 .find_map(|message| serde_json::from_str(message["content"].as_str()?).ok())?;
             let text = prompt["utterance"].as_str()?;
             let replies = replies.lock().unwrap();
-            Some(json!({"candidates": replies.get(text).expect(text)(&prompt)}))
+            let mut candidates = replies.get(text).expect(text)(&prompt);
+            for (index, candidate) in candidates.iter_mut().enumerate() {
+                let Some(row) = candidate.as_object_mut() else {
+                    continue;
+                };
+                row.insert("id".into(), json!(index + 1));
+                row.insert(
+                    "schema_generation".into(),
+                    prompt["schema_generation"].clone(),
+                );
+            }
+            Some(json!({"candidates": candidates}))
         })
         .await;
         Self {
@@ -76,15 +88,15 @@ impl Script {
         compose: impl Fn(&Value) -> Vec<Value> + Send + 'static,
     ) {
         let system = brain_metadata::system_schema::system_declarations().unwrap();
+        let fixture = brain_protocol::schema::parse_schema(FIXTURE_SCHEMA).unwrap();
         let spans = detections
             .iter()
             .map(|(surface, label_key)| {
                 let span = quote(text, surface);
-                let label = system
-                    .schema()
-                    .as_schema()
+                let label = fixture
                     .items
                     .iter()
+                    .chain(&system.schema().as_schema().items)
                     .filter_map(|item| match item {
                         SchemaItem::DetectionLabelGroup(group) => Some(&group.labels),
                         _ => None,
@@ -172,7 +184,7 @@ impl Script {
         act_as.grant = bits::SCHEMA_UPLOAD;
         let (_, uploaded) = schema_client
             .call(RequestBody::SchemaUpload(SchemaUploadRequest {
-                schema_document: include_str!("../fixtures/assertion-invariants.brain").into(),
+                schema_document: FIXTURE_SCHEMA.into(),
                 dry_run: false,
                 act_as: Some(act_as),
                 scope: SchemaScope::Space,
@@ -228,10 +240,6 @@ pub fn quote(text: &str, surface: &str) -> Span {
     .unwrap()
 }
 
-pub fn citation(text: &str, surface: &str) -> Value {
-    json!({"span": quote(text, surface)})
-}
-
 pub fn finding(prompt: &Value, surface: &str) -> Value {
     let span = quote(prompt["utterance"].as_str().unwrap(), surface);
     let row = prompt["findings"]
@@ -249,16 +257,21 @@ pub fn candidate(text: &str, surface: &str, kind: AssertionKind) -> Value {
         AssertionKind::State => "state",
     };
     json!({
-        "evidence": [citation(text, surface)],
-        "reporter": null,
-        "predicate_id": null,
-        "predicate_surface": citation(text, surface),
-        "fact_type": kind,
+        "text": text,
+        "span": {"start": 0, "end": text.len()},
+        "predicate": {
+            "base_form": surface, "definition": surface, "text": surface,
+            "span": quote(text, surface), "lang": "en", "resolution": "open"
+        },
+        "kind": kind,
         "roles": [],
-        "quantities": [],
-        "polarity": Polarity::Affirmed,
+        "circumstances": [],
+        "polarity": "positive",
         "modality": Modality::Actual,
-        "times": []
+        "recurrence": "single",
+        "attribution": [],
+        "links": [],
+        "nested": false
     })
 }
 
@@ -277,26 +290,42 @@ pub fn declared_candidate(
         .unwrap_or_else(|| panic!("active predicate {key}"));
     let text = prompt["utterance"].as_str().unwrap();
     let mut candidate = candidate(text, surface, kind);
-    candidate["predicate_id"] = declaration["id"].clone();
-    candidate["roles"] = Value::Array(
-        bindings
-            .iter()
-            .map(|(name, value)| {
-                let role = declaration["roles"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|row| row["name"] == *name)
-                    .unwrap_or_else(|| panic!("active role {name}"));
-                json!({"role": role["ordinal"], "value": value})
-            })
-            .collect(),
-    );
+    candidate["predicate"]["base_form"] = json!(key.split_once(':').unwrap().1);
+    candidate["predicate"]["resolution"] = json!({"declared": declaration["id"]});
+    let roles = declaration["roles"].as_array().unwrap();
+    for role in roles {
+        let name = role["name"].as_str().unwrap();
+        let Some((_, value)) = bindings.iter().find(|(candidate, _)| *candidate == name) else {
+            continue;
+        };
+        let slot = role["slot"].as_str().unwrap();
+        let mut filler = json!({"slot": slot, "value": value});
+        if slot == "qualifiers" {
+            filler["label"] = json!(name);
+        }
+        let field = if slot == "condition" {
+            "circumstances"
+        } else {
+            "roles"
+        };
+        candidate[field].as_array_mut().unwrap().push(filler);
+    }
     candidate
 }
 
 pub fn literal(text: &str, surface: &str) -> Value {
-    json!({"literal": {"citation": citation(text, surface), "value": "text"}})
+    json!({"literal": {"citation": quote(text, surface), "text": surface}})
+}
+
+pub fn entity_finding(prompt: &Value, surface: &str) -> Value {
+    json!({"entity": finding(prompt, surface)})
+}
+
+pub fn source_person(role: &str) -> Value {
+    json!({"entity": {
+        "source_role": role,
+        "proposed_type": {"base_form": "Person", "definition": "individual"}
+    }})
 }
 
 pub async fn encode(client: &mut Client, text: &str, context: Option<SourceContext>) -> MemoryId {

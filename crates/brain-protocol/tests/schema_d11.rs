@@ -9,7 +9,8 @@ use brain_protocol::schema::{
 const BASE: &str = "namespace brain\ndefine entity_type Workpiece {}";
 const LABELS: &str = r#"define label_group markings {
     kind: Entity
-    labels: [z_part: "pièce" -> brain:Workpiece, a_fixture: "gabarit" -> Fixture]
+    labels: [z_part: "pièce" -> brain:Workpiece, a_fixture: "gabarit" -> Fixture,
+             other: "named instrument"]
 }"#;
 const PREDICATE: &str = r#"define predicate measures {
     kind: Attribute
@@ -55,6 +56,7 @@ fn canonical_round_trip_preserves_role_and_label_order() {
         group.labels[0].entity_type.as_deref(),
         Some("brain:Workpiece")
     );
+    assert_eq!(group.labels[2].entity_type, None);
     assert_eq!(predicate.roles[0].name, "subject");
     assert_eq!(predicate.roles[1].name, "object");
     assert_eq!(predicate.roles[2].name, "unit");
@@ -70,7 +72,7 @@ fn d11_errors_keep_their_typed_codes() {
             "SchemaNameConflict",
         ),
         (
-            "define label_group invalid { kind: Entity labels: [sample: \"sample\"] }",
+            "define label_group invalid { kind: Quantity labels: [sample: \"sample\" -> brain:Workpiece] }",
             ValidationErrorCode::InvalidLabelGroup,
             "InvalidLabelGroup",
         ),

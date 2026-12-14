@@ -26,7 +26,7 @@ fn build_extractor() -> PatternExtractor {
         ExtractorId::from(1),
         "bench:extract".into(),
         ExtractorTarget::Entity {
-            entity_type: "brain:Person".into(),
+            entity_type: "fixture:Person".into(),
         },
         &raw,
         0.7,

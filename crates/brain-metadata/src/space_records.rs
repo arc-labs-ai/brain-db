@@ -2364,7 +2364,6 @@ mod space_encode_commit {
     }
 
     mod system_schema_seed {
-        use brain_core::EntityType;
         use redb::{Key, TableHandle, Value};
 
         use super::*;
@@ -2392,15 +2391,6 @@ mod space_encode_commit {
         use crate::{DeclScope, TypeScope};
 
         const SPACE: [u8; 16] = [7; 16];
-        const BUILT_IN_TYPES: [&str; 6] = [
-            "Person",
-            "Organization",
-            "Project",
-            "Event",
-            "Place",
-            "Concept",
-        ];
-
         type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
         fn rows<K: Key + 'static, V: Value + 'static>(
@@ -2408,9 +2398,12 @@ mod space_encode_commit {
             table: TableDefinition<K, V>,
         ) -> (String, Rows) {
             let name = table.name().to_owned();
-            let rows = txn
-                .open_table(table)
-                .unwrap()
+            let table = match txn.open_table(table) {
+                Ok(table) => table,
+                Err(redb::TableError::TableDoesNotExist(_)) => return (name, Vec::new()),
+                Err(error) => panic!("{error}"),
+            };
+            let rows = table
                 .iter()
                 .unwrap()
                 .map(|row| {
@@ -2447,8 +2440,7 @@ mod space_encode_commit {
             ]
         }
 
-        /// The built-in schema declares no kinds, so only the kind tables are
-        /// empty after seeding.
+        /// The built-in schema creates no entity type or custom kind rows.
         fn assert_seeded(rows: &[(String, Rows)]) {
             let empty: Vec<&str> = rows
                 .iter()
@@ -2458,6 +2450,9 @@ mod space_encode_commit {
             assert_eq!(
                 empty,
                 [
+                    ENTITY_TYPES_TABLE.name(),
+                    ENTITY_TYPES_BY_SCOPE_TABLE.name(),
+                    ENTITY_TYPE_ID_CURSOR_TABLE.name(),
                     KINDS_TABLE.name(),
                     KINDS_BY_BYTE_TABLE.name(),
                     KIND_BYTE_CURSOR_TABLE.name()
@@ -2482,42 +2477,10 @@ mod space_encode_commit {
             let scope = TypeScope::space(NAMESPACE.raw(), SPACE);
 
             let listed = type_ids(&txn, scope);
-            for name in BUILT_IN_TYPES {
-                assert!(
-                    listed.iter().any(|(_, listed)| listed == name),
-                    "{name} is missing from {listed:?}"
-                );
-            }
-            // The space resolves the same ids a namespace store seeds.
-            let control_dir = tempfile::tempdir().unwrap();
-            let control = MetadataDb::open(control_dir.path().join("metadata.redb")).unwrap();
-            let control_txn = control.read_txn().unwrap();
-            assert_eq!(
-                listed,
-                type_ids(&control_txn, TypeScope::base(NAMESPACE.raw()))
-            );
-
-            let by_id = |id: u32| {
-                listed
-                    .iter()
-                    .find(|(t, _)| *t == id)
-                    .map(|(_, n)| n.as_str())
-            };
-            assert_eq!(
-                by_id(EntityType::PERSON_ID.raw()),
-                Some(EntityType::PERSON_NAME)
-            );
-            assert_eq!(by_id(6), Some("Concept"));
-            let by_name = |name: &str| {
-                entity_type_lookup_rtxn(&txn, scope, name)
-                    .unwrap()
-                    .map(|row| (row.entity_type_id, row.namespace_id))
-            };
-            assert_eq!(
-                by_name("Person"),
-                Some((EntityType::PERSON_ID.raw(), NamespaceId::SYSTEM.raw()))
-            );
-            assert_eq!(by_name("Concept"), Some((6, NamespaceId::SYSTEM.raw())));
+            assert!(listed.is_empty());
+            assert!(entity_type_lookup_rtxn(&txn, scope, "Person")
+                .unwrap()
+                .is_none());
 
             let brain = DeclScope::space(SYSTEM_SCHEMA_NAMESPACE, SPACE);
             assert_eq!(schema_active(&txn, brain).unwrap(), Some(1));

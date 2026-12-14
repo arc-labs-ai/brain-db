@@ -68,7 +68,7 @@
     "items": [
       {
         "entity_type_id": 1,
-        "type_qname": "brain:Person",
+        "type_qname": "org:Person",
         "declared": true,
         "created_at_unix_nanos": 1700000000000000000
       },

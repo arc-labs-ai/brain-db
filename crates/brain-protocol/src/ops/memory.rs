@@ -1345,7 +1345,7 @@ pub struct EncodeTraceEntity {
     /// mention). A renderer that must print something chooses its own
     /// placeholder.
     pub name: Option<String>,
-    /// Human-readable `"namespace:typename"` — `"brain:Person"` for a
+    /// Human-readable `"namespace:typename"` — `"acme:Person"` for a
     /// built-in, `"acme:Cart"` for a type the tenant declared.
     ///
     /// Always qualified. The registry lets a tenant declare a name the system
@@ -2437,7 +2437,7 @@ pub struct EnrichedEntity {
     /// mention). A renderer that must print something chooses its own
     /// placeholder.
     pub name: Option<String>,
-    /// Human-readable `"namespace:typename"` — `"brain:Person"` for a
+    /// Human-readable `"namespace:typename"` — `"acme:Person"` for a
     /// built-in, `"acme:Cart"` for a type the tenant declared. The renderer
     /// prints this inline beside the entity name.
     ///

@@ -582,7 +582,7 @@ fn entity_vectors_of_an_erased_subject_converge_after_a_crash() {
             let created = derivation_record(fixture, |identity| {
                 let entity = DerivedEntity::new(
                     EntityId::from_bytes([0x45; 16]),
-                    QualifiedName::parse("brain:Concept").unwrap(),
+                    QualifiedName::parse("fixture:Concept").unwrap(),
                     "Acme Corporation".into(),
                     Vec::new(),
                     0.9,
@@ -706,7 +706,7 @@ fn subject_entity(fixture: &Fixture) -> SpaceRecord {
     derivation_record(fixture, |identity| {
         let entity = DerivedEntity::new(
             EntityId::from_bytes(ACME),
-            QualifiedName::parse("brain:Concept").unwrap(),
+            QualifiedName::parse("fixture:Concept").unwrap(),
             "Acme Corporation".into(),
             Vec::new(),
             0.9,
@@ -874,7 +874,7 @@ fn subject_entities(fixture: &Fixture) -> SpaceRecord {
         let entity = |id, name: &str| {
             DerivedEntity::new(
                 EntityId::from_bytes(id),
-                QualifiedName::parse("brain:Concept").unwrap(),
+                QualifiedName::parse("fixture:Concept").unwrap(),
                 name.into(),
                 Vec::new(),
                 0.9,

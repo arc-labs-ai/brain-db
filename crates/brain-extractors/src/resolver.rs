@@ -303,19 +303,13 @@ impl MentionContext<'_> {
     }
 }
 
-/// Map `"brain:Person"` style qnames to a bare type name. Returns the
+/// Map `"fixture:Person"` style qnames to a bare type name. Returns the
 /// whole input if the colon is absent.
 fn qname_to_type_name(qname: &str) -> &str {
     qname.split_once(':').map(|(_, n)| n).unwrap_or(qname)
 }
 
-/// The type a coined entity falls back to when the extractor proposed a
-/// name the schema could never declare.
-///
-/// `Concept` is the system schema's generic: "a thing worth knowing about,
-/// with nothing more specific established". Deliberately a real built-in
-/// rather than a sentinel, so the entity stays queryable and the row stays
-/// indistinguishable from any other Concept.
+/// The legacy extractor's implicit fallback for a type name outside the DSL grammar.
 const UNTYPED_FALLBACK: &str = "Concept";
 
 /// Whether a coined type name is one the schema DSL could have declared:
@@ -337,9 +331,7 @@ const UNTYPED_FALLBACK: &str = "Concept";
 /// `qname_to_type_name` returns `""` for both an empty qname (no `:`, so
 /// the whole empty string falls through) and one ending in `:`. Nothing
 /// checked it, `entity_type_intern` happily allocated an id for the empty
-/// name, and a Person who should have resolved to the built-in
-/// `brain:Person` was diverted into a nameless type that no schema upload
-/// can ever name, drop, or override.
+/// name. A nameless type cannot be named, dropped, or overridden in a schema.
 fn is_declarable_type_name(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
@@ -355,9 +347,7 @@ fn surface_type_is_person(entity_type_qname: &str) -> bool {
 }
 
 /// Look up (or auto-intern) the [`EntityTypeId`] for `qname`. New
-/// types get an empty schema blob — they're flagged as `ImplicitFromWrite`
-/// from the registry's standpoint (the bootstrap seeds Person at id=1
-/// so the common case never enters intern).
+/// types get an empty schema blob and the registry marks them as implicit.
 fn resolve_entity_type(
     wtxn: &WriteTransaction,
     namespace_id: u32,
@@ -382,7 +372,7 @@ fn resolve_entity_type(
             qname,
             fallback = UNTYPED_FALLBACK,
             "extractor proposed an entity type the schema could not declare; \
-             using the generic built-in instead of coining it",
+             using the implicit fallback type",
         );
         UNTYPED_FALLBACK
     };
@@ -637,7 +627,7 @@ impl std::fmt::Debug for EmbeddingDeps {
 ///     mention,
 ///     scope,
 ///     "Stripe Payments",
-///     "brain:Organization",
+///     "fixture:Organization",
 ///     0.9,
 ///     now,
 ///     Some(deps),
@@ -2180,7 +2170,7 @@ mod tests {
             &ctx,
             test_scope(),
             "P. Patel",
-            "brain:Organization",
+            "fixture:Organization",
             1.0,
             NOW + 2,
         )
@@ -2244,7 +2234,7 @@ mod tests {
                 &ctx,
                 scope,
                 spelling,
-                "brain:Person",
+                "fixture:Person",
                 1.0,
                 NOW + memory as u64,
             )
@@ -2293,7 +2283,7 @@ mod tests {
             &ctx,
             test_scope(),
             "P. Patel",
-            "brain:Person",
+            "fixture:Person",
             1.0,
             NOW + MAX_ENTITY_MENTIONS as u64,
         )
@@ -2329,7 +2319,7 @@ mod tests {
             &ctx,
             test_scope(),
             "Priya",
-            "brain:Person",
+            "fixture:Person",
             1.0,
             NOW + 2,
         )
@@ -2365,7 +2355,7 @@ mod tests {
                     &ctx,
                     test_scope(),
                     "Priya",
-                    "brain:Person",
+                    "fixture:Person",
                     1.0,
                     NOW + 2,
                 )
@@ -2424,7 +2414,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "linear-sandbox-8003",
-            "brain:Concept",
+            "fixture:Concept",
             0.9,
             1,
         )
@@ -2434,7 +2424,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "linear-sandbox-8004",
-            "brain:Concept",
+            "fixture:Concept",
             0.9,
             2,
         )
@@ -2450,7 +2440,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Northwind Labs",
-            "brain:Organization",
+            "fixture:Organization",
             0.9,
             3,
         )
@@ -2460,7 +2450,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Northwind Labs.",
-            "brain:Organization",
+            "fixture:Organization",
             0.9,
             4,
         )
@@ -2501,7 +2491,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Priya Patel",
-            "brain:Person",
+            "fixture:Person",
             0.9,
             NOW,
         )
@@ -2545,7 +2535,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "priya",
-            "brain:Person",
+            "fixture:Person",
             0.7,
             NOW,
         )
@@ -2590,7 +2580,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Niraj",
-            "brain:Person",
+            "fixture:Person",
             0.8,
             NOW + 1,
         )
@@ -2637,7 +2627,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Niraj",
-            "brain:Person",
+            "fixture:Person",
             0.8,
             NOW + 1,
         )
@@ -2686,7 +2676,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Mel",
-            "brain:Person",
+            "fixture:Person",
             0.8,
             NOW + 1,
         )
@@ -2731,7 +2721,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Mel",
-            "brain:Person",
+            "fixture:Person",
             0.8,
             NOW + 1,
         )
@@ -2780,7 +2770,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Mel",
-            "brain:Person",
+            "fixture:Person",
             0.8,
             NOW + 1,
         )
@@ -2809,7 +2799,7 @@ mod tests {
                 &mctx(&tkeys()),
                 test_scope(),
                 "Mel",
-                "brain:Person",
+                "fixture:Person",
                 0.8,
                 NOW,
             )
@@ -2824,7 +2814,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Melanie",
-            "brain:Person",
+            "fixture:Person",
             0.8,
             NOW + 1,
         )
@@ -2861,7 +2851,7 @@ mod tests {
                 &mctx(&tkeys()),
                 test_scope(),
                 "Mel",
-                "brain:Person",
+                "fixture:Person",
                 0.8,
                 NOW,
             )
@@ -2876,7 +2866,7 @@ mod tests {
                 &mctx(&tkeys()),
                 test_scope(),
                 "Melanie",
-                "brain:Person",
+                "fixture:Person",
                 0.8,
                 NOW + 1,
             )
@@ -2891,7 +2881,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Melissa",
-            "brain:Person",
+            "fixture:Person",
             0.8,
             NOW + 2,
         )
@@ -2946,7 +2936,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Melanie",
-            "brain:Person",
+            "fixture:Person",
             0.8,
             NOW + 1,
         )
@@ -2974,7 +2964,7 @@ mod tests {
                 &mctx(&tkeys()),
                 test_scope(),
                 "Mel Gibson",
-                "brain:Person",
+                "fixture:Person",
                 0.8,
                 NOW,
             )
@@ -2988,7 +2978,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Melanie",
-            "brain:Person",
+            "fixture:Person",
             0.8,
             NOW + 1,
         )
@@ -3015,7 +3005,7 @@ mod tests {
                 &mctx(&tkeys()),
                 test_scope(),
                 "Melanie",
-                "brain:Person",
+                "fixture:Person",
                 0.8,
                 NOW,
             )
@@ -3029,7 +3019,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Melissa",
-            "brain:Person",
+            "fixture:Person",
             0.8,
             NOW + 1,
         )
@@ -3095,7 +3085,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Priya  Patel",
-            "brain:Person",
+            "fixture:Person",
             0.8,
             NOW + 1,
         )
@@ -3112,7 +3102,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Priya Patell",
-            "brain:Person",
+            "fixture:Person",
             0.8,
             NOW + 2,
         )
@@ -3174,7 +3164,7 @@ mod tests {
                 &mctx(&tkeys()),
                 test_scope(),
                 "Priya",
-                "brain:Person",
+                "fixture:Person",
                 0.8,
                 NOW,
             )
@@ -3212,7 +3202,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Niraj",
-            "brain:Person",
+            "fixture:Person",
             0.8,
             NOW + 1,
         )
@@ -3231,7 +3221,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Brand New Name",
-            "brain:Person",
+            "fixture:Person",
             0.5,
             NOW,
         )
@@ -3250,7 +3240,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Brand New Name",
-            "brain:Person",
+            "fixture:Person",
             0.5,
             NOW + 1,
         )
@@ -3276,7 +3266,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "The Atlas",
-            "brain:Concept",
+            "fixture:Concept",
             0.9,
             NOW,
         )
@@ -3290,7 +3280,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Atlas",
-            "brain:Person",
+            "fixture:Person",
             0.9,
             NOW + 1,
         )
@@ -3420,7 +3410,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Apple",
-            "brain:Organization",
+            "fixture:Organization",
             0.9,
             NOW,
         )
@@ -3456,7 +3446,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Apple",
-            "brain:Event",
+            "fixture:Event",
             0.9,
             NOW + 1,
         )
@@ -3479,7 +3469,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "   ",
-            "brain:Person",
+            "fixture:Person",
             0.5,
             NOW,
         )
@@ -3497,7 +3487,7 @@ mod tests {
             &mctx(&tkeys()),
             test_scope(),
             "Acme Corp",
-            "brain:Organization",
+            "fixture:Organization",
             0.7,
             NOW,
         )
@@ -3709,7 +3699,7 @@ mod tests {
             &wtxn,
             test_scope(),
             "Stripe Payments",
-            "brain:Person",
+            "fixture:Person",
             0.9,
             NOW + 1,
             Some(&deps),
@@ -3758,7 +3748,7 @@ mod tests {
             &wtxn,
             test_scope(),
             "Bitcoin",
-            "brain:Person",
+            "fixture:Person",
             0.9,
             NOW + 1,
             Some(&deps),
@@ -3831,7 +3821,7 @@ mod tests {
             &wtxn,
             test_scope(),
             "Wong Group",
-            "brain:Person",
+            "fixture:Person",
             0.9,
             NOW + 1,
             Some(&deps),
@@ -3865,7 +3855,7 @@ mod tests {
             &wtxn,
             test_scope(),
             "Brand New Co",
-            "brain:Person",
+            "fixture:Person",
             0.9,
             NOW,
             Some(&deps),
@@ -3881,7 +3871,7 @@ mod tests {
             &wtxn,
             test_scope(),
             "Brand New Company",
-            "brain:Person",
+            "fixture:Person",
             0.9,
             NOW + 1,
             Some(&deps),
@@ -3929,7 +3919,7 @@ mod tests {
             &wtxn,
             test_scope(),
             "Acme Holdings",
-            "brain:Person",
+            "fixture:Person",
             0.9,
             NOW + 1,
             Some(&deps_holder),
@@ -3970,8 +3960,16 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
         let wtxn = d.write_txn().unwrap();
-        let res = resolve_and_publish(&wtxn, test_scope(), "Solo", "brain:Person", 0.9, NOW, None)
-            .unwrap();
+        let res = resolve_and_publish(
+            &wtxn,
+            test_scope(),
+            "Solo",
+            "fixture:Person",
+            0.9,
+            NOW,
+            None,
+        )
+        .unwrap();
         assert_eq!(res.tier, ResolutionTier::Created);
         wtxn.commit().unwrap();
     }

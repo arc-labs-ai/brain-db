@@ -22,7 +22,7 @@ use super::BrainGraphRetriever;
 // Setup helpers.
 // ---------------------------------------------------------------------------
 
-const PERSON_TYPE: &str = "brain:Person";
+const PERSON_TYPE: &str = "fixture:Person";
 
 fn ensure_person_type(metadata: &MetadataDb) -> EntityTypeId {
     let wtxn = metadata.write_txn().expect("wtxn");

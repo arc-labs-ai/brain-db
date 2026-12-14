@@ -27,7 +27,7 @@ use super::{RebuildError, RebuildReport, RebuildSnapshot};
 use brain_metadata::GenerationReadKeys;
 use std::sync::Arc;
 
-const PERSON_TYPE: &str = "brain:Person";
+const PERSON_TYPE: &str = "fixture:Person";
 
 /// The namespace these fixtures write into. A memory id packs its namespace,
 /// so the fixture ids and this constant must agree or the indexer routes the

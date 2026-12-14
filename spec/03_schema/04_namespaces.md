@@ -75,21 +75,21 @@ consulted — so neither the response nor a would-be version number can serve as
 an existence oracle for another tenant.
 
 The reserved `brain` namespace (§6) is **read-only to users**: it owns only the
-system schema's own type/registry rows and is never a valid owner of user
+system schema's registry rows and is never a valid owner of user
 data.
 
 **Owner namespace vs type namespace.** These are distinct and must not
 be conflated:
 - The **owner namespace** is the tenant that owns a data row.
 - The **type namespace** is the qname prefix on the *type* a row
-  references (`acme:Role`, or the shared `brain:Person`).
-A row owned by `acme` may reference a `brain:`-namespace system type; it
-is still owned by, and walled to, `acme`.
+  references (for example, `acme:Person`).
+A row owned by `acme` may reference a system relation declaration under
+`brain:`. Its owner is still `acme`.
 
 ## 2. Identifier resolution rules
 
-Within a schema document, type references resolve in the declaring
-namespace, with the shared `brain:` system namespace also referenceable:
+Within a schema document, entity type references resolve in the declaring
+namespace:
 
 ```
 namespace acme
@@ -102,9 +102,8 @@ define relation_type reports_to {
 ```
 
 A reference to another *user* namespace (`from: crm:Person`) is **not
-supported**: the validator rejects it → `UnresolvedTypeRef`. References to
-the shared `brain:` system types are permitted (every namespace may use
-the system vocabulary). Each schema is otherwise self-contained.
+supported**. The validator rejects an unresolved reference. The shared
+system vocabulary supplies detector labels and explicit graph relation declarations.
 
 ## 3. Wire-level qnames + scope derivation
 
@@ -113,7 +112,7 @@ a **type** is referenced:
 
 - `STATEMENT_CREATE.predicate: "acme:role"`.
 - `RELATION_CREATE.relation_type: "acme:reports_to"`.
-- `ENTITY_CREATE.entity_type: "acme:Person"` (or `"brain:Person"`).
+- `ENTITY_CREATE.entity_type_id` is the ID of a visible declaration such as `acme:Person`.
 
 The **owner** namespace of the resulting rows is NOT taken from these
 qnames — it is the caller's authenticated namespace, derived once at AUTH
@@ -170,19 +169,12 @@ Every read path filters to the caller's `(namespace, space)` scope:
 ## 6. Reserved namespace `brain`
 
 The `brain` namespace is reserved for the system schema (§06) and is
-**read-only to users**. Its seeded vocabulary — six entity types
-(`brain:Person`, `brain:Organization`, `brain:Project`, `brain:Event`,
-`brain:Place`, `brain:Concept`), five `behavior_*` predicates, four relation
-types (`brain:related_to`, `brain:reports_to`, `brain:co_authored`,
-`brain:family_of`) and three extractors — is written at `MetadataDb::open` and
-may be *referenced* by any namespace. A user `SCHEMA_UPLOAD` / `SCHEMA_REPLACE`
-declaring `namespace brain` is rejected, and no user data is ever *owned* by
-`brain` (`NamespaceId::SYSTEM`, id `0`, is reserved for the system's own
-registry rows).
-
-The reservation is on the namespace, not on the names: a user namespace may
-declare its own `Person` or `related_to`, because the qname carries the
-namespace and `acme:Person` is not `brain:Person`.
+**read-only to users**. The system schema provides detector label groups,
+authored behavior predicates, explicit graph relation types and extractor
+configuration. Fresh registries have zero declared entity types. A user
+`SCHEMA_UPLOAD` or `SCHEMA_REPLACE` declaring `namespace brain` is rejected.
+The reserved `NamespaceId::SYSTEM` (id `0`) owns system registry rows.
+User data is owned by its authenticated tenant.
 
 `brain` is also the one namespace other than its own that a caller may *read*:
 `SCHEMA_GET` accepts `namespace = "brain"` from everyone.

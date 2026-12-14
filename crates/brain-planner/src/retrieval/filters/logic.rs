@@ -849,7 +849,7 @@ mod record_time_tests {
         let type_id = entity_type_intern(
             &wtxn,
             TypeScope::base(NamespaceId::SYSTEM.raw()),
-            "brain:Person",
+            "fixture:Person",
             Vec::new(),
             0,
         )

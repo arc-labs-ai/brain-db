@@ -1422,9 +1422,6 @@ mod tests {
         })
     }
 
-    /// Open a fresh `MetadataDb`, which seeds the Person type at id=1 via
-    /// the system-schema bootstrap — so `entity_put`'s
-    /// `require_entity_type_exists` check passes without manual seeding.
     use crate::tables::scope::RowScope;
     fn test_scope() -> RowScope {
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
@@ -4277,6 +4274,7 @@ define predicate admires {
         let e = person_entity(canonical);
         let id = e.id;
         let wtxn = db.write_txn().unwrap();
+        crate::test_support::fixture_entity_type(&wtxn, test_scope().namespace_id, "Person");
         entity_put_named(
             &wtxn,
             &keys(),

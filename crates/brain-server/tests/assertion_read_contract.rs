@@ -709,6 +709,7 @@ fn seed_event_assertions(
                 value: Value::Entity {
                     id,
                     text: Some(surface.into()),
+                    open_type: None,
                 },
                 citation: Citation::Span(quoted_span(EVENT_TURN, surface)),
                 schema_role: None,

@@ -44,7 +44,7 @@ struct Entity {
 
 The `entity_type_id` is interned from the schema's entity-type declarations. The six built-in types (`Person` 1, `Organization` 2, `Project` 3, `Event` 4, `Place` 5, `Concept` 6) are seeded in the system schema; user types are allocated from 7 upward.
 
-**Owner scope (`namespace_id` + `space_id`).** Every entity is owned by exactly one `(namespace, space)` tenant pair, stamped from the caller's authenticated scope at create time (fail-closed by construction). This owner namespace is **distinct** from the qname namespace of `entity_type_id` — an entity owned by `acme` may have the shared `brain:Person` type. The reserved `brain` system namespace (id `0`) owns only seeded rows and is never a valid owner of user-written entities.
+**Owner scope (`namespace_id` + `space_id`).** Every entity is owned by exactly one `(namespace, space)` tenant pair, stamped from the caller's authenticated scope at create time (fail-closed by construction). This owner namespace is **distinct** from the qname namespace of `entity_type_id` — a declared type uses its own qualified name, such as `acme:Person`. The reserved `brain` system namespace (id `0`) owns only seeded rows and is never a valid owner of user-written entities.
 
 ### Identity
 
