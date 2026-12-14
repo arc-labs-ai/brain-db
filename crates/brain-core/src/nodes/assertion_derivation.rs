@@ -1,4 +1,5 @@
 mod candidates;
+mod time_path;
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -15,6 +16,8 @@ pub use candidates::{
     ComposedCandidate, DetectFindings, DetectedMatch, DetectedSpan, DetectedSpans, ProposedTime,
     ProposedTimeUse, QuantityInputError, SpanId, VerifiedCitation,
 };
+
+pub use time_path::{TimeRejectionPath, MAX_TIME_PROPOSALS};
 
 pub const MAX_DERIVATION_CANDIDATES: usize = 512;
 pub const MAX_DETECTED_SPANS: usize = 4096;

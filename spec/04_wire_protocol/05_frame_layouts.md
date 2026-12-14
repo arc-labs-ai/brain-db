@@ -970,7 +970,10 @@ Each collection is a map with `rows` (at most 64), `total` and `returned`
 (u32). `returned` equals the array length. `total` is the count before
 response limits. Sample truncation does not change the recorded stage
 outcome. Each candidate has a recorded admission disposition, including
-typed drops for compose rejections such as `malformed_time`.
+typed drops for compose rejections such as `malformed_time`. A compose row
+rejected with `malformed_time` may include `time_path`, a bounded field path
+relative to that candidate, such as `times[0].relative.offset`. The path contains
+only contract field names and a proposal index.
 
 ### 38. ENCODE_VECTOR_DIRECT_RESP (0xAA)
 

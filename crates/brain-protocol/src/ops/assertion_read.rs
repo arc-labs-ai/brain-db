@@ -9,7 +9,7 @@ use brain_core::nodes::assertion::{
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, AdmitFailure, AssertionId, AssertionRowRef,
     ComposeDisposition, ComposeFailure, ComposeReason, DetectFailure, DowngradeReason,
-    SchemaGenerationId,
+    SchemaGenerationId, TimeRejectionPath,
 };
 use brain_core::time::{Span, SpanError, TimeAnchor, TimeInterval, TimePrecision};
 use serde::de::{self, SeqAccess, Visitor};
@@ -220,6 +220,8 @@ pub struct ComposeReceiptRowView {
     pub ordinal: u32,
     #[serde(with = "ComposeDispositionCodec")]
     pub outcome: ComposeDisposition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_path: Option<TimeRejectionPath>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -462,6 +464,8 @@ enum ComposeReasonCodec {
     MalformedCandidate,
     MalformedCitation,
     MalformedTime,
+    #[serde(skip)]
+    MalformedTimeAt(TimeRejectionPath),
     MalformedQuantity,
     LimitExceeded,
 }

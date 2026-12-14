@@ -1081,6 +1081,7 @@ fn sample_assertion_inspect(assertions: Vec<Assertion>) -> AssertionInspectView 
                     .map(|row| ComposeReceiptRowView {
                         ordinal: row.ordinal,
                         outcome: row.outcome,
+                        time_path: None,
                     })
                     .collect(),
                 total,
@@ -5152,6 +5153,30 @@ fn trace_sample<T>(observed: u64, rows: Vec<T>) -> TraceSection<T> {
     }
 }
 
+#[test]
+fn compose_time_path_roundtrips_with_stable_reason() {
+    use brain_core::nodes::assertion_derivation::{ComposeReason, TimeRejectionPath};
+
+    let row = ComposeReceiptRowView {
+        ordinal: 2,
+        outcome: ComposeDisposition::Rejected(ComposeReason::MalformedTime),
+        time_path: Some(TimeRejectionPath::for_proposal(0, "relative.offset")),
+    };
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&row, &mut bytes).unwrap();
+    let wire = wire_map(&bytes);
+    assert_wire_text(&wire, &["outcome", "rejected"], "malformed_time");
+    assert_wire_text(&wire, &["time_path"], "times[0].relative.offset");
+    assert_eq!(
+        ciborium::from_reader::<ComposeReceiptRowView, _>(bytes.as_slice()).unwrap(),
+        row
+    );
+    let invalid = with_wire_field(wire, "time_path", Cbor::Text("times[0].bad_field".into()));
+    bytes.clear();
+    ciborium::into_writer(&invalid, &mut bytes).unwrap();
+    assert!(ciborium::from_reader::<ComposeReceiptRowView, _>(bytes.as_slice()).is_err());
+}
+
 fn multihop_diagnostic_matrix() {
     let mut inspect = golden_request(
         Opcode::MemoryInspectReq,
@@ -5286,6 +5311,7 @@ fn multihop_diagnostic_matrix() {
     compose_rows.push(ComposeReceiptRowView {
         ordinal: 2,
         outcome: ComposeDisposition::Decoded,
+        time_path: None,
     });
     *outcomes = ReceiptRows::new(compose_rows, 2).unwrap();
     let AdmitReceiptView::Completed { outcomes, .. } = &mut receipt.admit else {

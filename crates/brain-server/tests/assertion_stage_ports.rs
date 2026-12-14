@@ -13,7 +13,7 @@ use brain_core::nodes::assertion_derivation::{
     CitationRef, ComposeDisposition, ComposeLimits, ComposeReason, ComposeReceiptRow,
     ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationGeneration,
     DerivationKey, DetectFailure, DetectedMatch, DetectedSpans, DowngradeReason, ProposedTime,
-    ProposedTimeUse, SlotDowngrade, SpanId, StageState,
+    ProposedTimeUse, SlotDowngrade, SpanId, StageState, TimeRejectionPath,
 };
 use brain_core::time::{
     Alignment, AnchorFailure, Bound, CivilDateTime, Direction, EventTime, RelativeAnchor, Span,
@@ -611,6 +611,7 @@ impl LlmClient for ProviderScript {
             for (id, text) in ["Lúna", "R7", "2040-03-10"].into_iter().enumerate() {
                 let citation = quote(text);
                 assert_eq!(findings[id]["span_id"], id);
+                assert_eq!(findings[id]["text"], text);
                 assert_eq!(findings[id]["start"], citation.start());
                 assert_eq!(findings[id]["end"], citation.end());
             }
@@ -623,7 +624,14 @@ impl LlmClient for ProviderScript {
             assert_eq!(predicate["id"], json!(self.predicate));
             assert_eq!(predicate["relation"]["from_role"], json!(SlotRole::new(0)));
             assert_eq!(predicate["relation"]["to_role"], json!(SlotRole::new(1)));
-            assert!(request.response_schema.is_some());
+            let contract = request.response_schema.as_ref().unwrap();
+            let [system] = request.system_blocks.as_slice() else {
+                panic!("expected one composition instruction");
+            };
+            let (instruction, schema) =
+                system.text.split_once("\nResponse JSON Schema:\n").unwrap();
+            assert!(instruction.contains(r#"its value must be the object {"span_id": ID}"#));
+            assert_eq!(serde_json::from_str::<Value>(schema).unwrap(), *contract);
             Ok(LlmResponse {
                 content: self.response.to_string(),
                 truncated: false,
@@ -696,7 +704,7 @@ fn compose_grounds_ordered_relationship_roles_and_receipts_malformed_time() {
     let mut malformed = relation.clone();
     malformed["times"] = json!([{"relative": {
         "anchor": RelativeAnchor::SaidAt, "offset": -1, "unit": TimeUnit::Day,
-        "align": Alignment::None, "direction": Direction::Past, "extent": "point",
+        "align": Alignment::None, "direction": Direction::Past, "span": "point",
         "approximate": false, "use_as": "event", "quote": {"span_id": 2}
     }}]);
     let (composed, findings) = compose(&owner, vec![relation, malformed]);
@@ -712,7 +720,9 @@ fn compose_grounds_ordered_relationship_roles_and_receipts_malformed_time() {
             },
             ComposeReceiptRow {
                 ordinal: 1,
-                outcome: ComposeDisposition::Rejected(ComposeReason::MalformedTime)
+                outcome: ComposeDisposition::Rejected(ComposeReason::MalformedTimeAt(
+                    TimeRejectionPath::for_proposal(0, "relative.offset")
+                ))
             },
         ]
     );

@@ -5,6 +5,7 @@ use super::{
     DerivationError, DetectionLabelId, DetectionLabels, MAX_DERIVATION_CANDIDATES,
     MAX_DETECTED_SPANS,
 };
+use super::{TimeRejectionPath, MAX_TIME_PROPOSALS};
 use crate::nodes::assertion::{
     AssertionError, AssertionLiteral, FactType, Modality, Polarity, Quantity, SlotRole, SourceRole,
     MAX_EVIDENCE_SPANS, MAX_QUANTITIES,
@@ -346,6 +347,8 @@ pub enum ComposeReason {
     MalformedCitation,
     #[error("time expression is malformed")]
     MalformedTime,
+    #[error("time expression is malformed at {0}")]
+    MalformedTimeAt(TimeRejectionPath),
     #[error("quantity is malformed")]
     MalformedQuantity,
     #[error("candidate exceeds its limit")]
@@ -381,7 +384,7 @@ impl AssertionCandidate {
         if evidence.len() > MAX_EVIDENCE_SPANS
             || quantities.len() > MAX_QUANTITIES
             || roles.len() > usize::from(u16::MAX) + 1
-            || times.len() > 3
+            || times.len() > MAX_TIME_PROPOSALS
         {
             return Err(ComposeReason::LimitExceeded);
         }

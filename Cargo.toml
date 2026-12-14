@@ -130,6 +130,8 @@ serde_bytes = "0.11"
 # protocol from the spec alone; rkyv stays for internal on-disk storage.
 ciborium = "0.2"
 serde_json = "1"
+schemars = "1.2.3"
+serde_path_to_error = "0.1.20"
 toml = "0.8"
 # Schema DSL parser — PEG grammar for `schema.brain`.
 pest = "2.7"

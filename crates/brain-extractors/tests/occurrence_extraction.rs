@@ -250,7 +250,7 @@ fn extractor_role_time_attribution() {
     duration["times"] = json!([{ "relative": {
         "anchor": RelativeAnchor::SaidAt, "offset": 0, "unit": TimeUnit::Year,
         "align": Alignment::None, "direction": Direction::Within,
-        "extent": { "duration": { "amount": 5, "unit": TimeUnit::Year } },
+        "span": { "duration": { "amount": 5, "unit": TimeUnit::Year } },
         "approximate": false, "use_as": "event", "quote": { "span": span(TURN, "5 years") }
     } }]);
     let mut elliptical = record(
@@ -262,7 +262,7 @@ fn extractor_role_time_attribution() {
     );
     elliptical["times"] = json!([{ "relative": {
         "anchor": RelativeAnchor::SaidAt, "offset": 1, "unit": TimeUnit::Day,
-        "align": Alignment::None, "direction": Direction::Past, "extent": "point",
+        "align": Alignment::None, "direction": Direction::Past, "span": "point",
         "approximate": false, "use_as": "event", "quote": { "span": span(TURN, "Yesterday") }
     } }]);
 
@@ -396,7 +396,7 @@ fn occurrence_unresolved_time_reference() {
         &[],
     );
     let quote_span = span(TURN, "Yesterday");
-    assertion["times"] = json!([{ "unanchored": { "quote": { "span": quote_span } } }]);
+    assertion["times"] = json!([{ "unknown": { "quote": { "span": quote_span } } }]);
     let (records, findings) = extract(TURN, &source(None), &[], vec![assertion]);
     assert_eq!(records.as_slice().len(), 1);
     let [ProposedTime::Unanchored { quote }] = decoded(&records, 0).times() else {

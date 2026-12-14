@@ -4,8 +4,8 @@ use brain_core::nodes::assertion_derivation::{
     AssertionSetRows, ComposeDisposition, ComposeFailure, ComposeReason, ComposeReceiptRow,
     ComposeRows, DerivationError, DerivationGeneration, DerivationKey, DerivationReceipt,
     DetectFailure, DetectFindings, DetectedSpan, DetectionLabelId, DowngradeReason,
-    SchemaGenerationId, SlotDowngrade, SpanId, StageState, MAX_DERIVATION_CANDIDATES,
-    MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
+    SchemaGenerationId, SlotDowngrade, SpanId, StageState, TimeRejectionPath,
+    MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::time::{Span, SpanError};
 
@@ -243,7 +243,7 @@ impl<'a> ReceiptRows<'a> {
                 AdmissionDisposition::Dropped(reason) => {
                     out.put(&[1, admission_tag(reason)])?;
                     if let AdmissionReason::ComposeRejected(reason) = reason {
-                        out.byte(compose_tag(reason))?;
+                        write_compose_reason(out, reason)?;
                     }
                 }
             }
@@ -282,7 +282,10 @@ fn encode_compose(compose: &ComposeRows, out: &mut Writer) -> CodecResult<()> {
         out.put(&row.ordinal.to_le_bytes())?;
         match row.outcome {
             ComposeDisposition::Decoded => out.byte(0)?,
-            ComposeDisposition::Rejected(reason) => out.put(&[1, compose_tag(reason)])?,
+            ComposeDisposition::Rejected(reason) => {
+                out.byte(1)?;
+                write_compose_reason(out, reason)?;
+            }
         }
     }
     Ok(())
@@ -525,13 +528,47 @@ reason_tags!(admit_failure_tag, read_admit_failure, AdmitFailure, "admit failure
     0 => Deferred, 1 => Deadline, 2 => StaleAttempt, 3 => OwnerRefused,
 );
 
-reason_tags!(compose_tag, read_compose_reason, ComposeReason, "compose reason";
-    0 => MalformedCandidate,
-    1 => MalformedCitation,
-    2 => MalformedTime,
-    3 => MalformedQuantity,
-    4 => LimitExceeded,
-);
+fn write_compose_reason(out: &mut Writer, reason: ComposeReason) -> CodecResult<()> {
+    let tag = match reason {
+        ComposeReason::MalformedCandidate => 0,
+        ComposeReason::MalformedCitation => 1,
+        ComposeReason::MalformedTime => 2,
+        ComposeReason::MalformedQuantity => 3,
+        ComposeReason::LimitExceeded => 4,
+        ComposeReason::MalformedTimeAt(path) => {
+            out.byte(5)?;
+            return out.put(&path.to_bytes());
+        }
+    };
+    out.byte(tag)
+}
+
+fn read_compose_reason(r: &mut Reader<'_>) -> CodecResult<ComposeReason> {
+    let reason = match r.u8()? {
+        0 => ComposeReason::MalformedCandidate,
+        1 => ComposeReason::MalformedCitation,
+        2 => ComposeReason::MalformedTime,
+        3 => ComposeReason::MalformedQuantity,
+        4 => ComposeReason::LimitExceeded,
+        5 => {
+            let row = r.u8()?;
+            let field = r.u8()?;
+            let path =
+                TimeRejectionPath::from_bytes([row, field]).ok_or(AssertionSetCodecError::Tag {
+                    section: "malformed time field path",
+                    tag: field,
+                })?;
+            ComposeReason::MalformedTimeAt(path)
+        }
+        tag => {
+            return Err(AssertionSetCodecError::Tag {
+                section: "compose reason",
+                tag,
+            })
+        }
+    };
+    Ok(reason)
+}
 
 reason_tags!(downgrade_tag, read_downgrade_reason, DowngradeReason, "downgrade reason";
     0 => MissingEntityEvidence,
@@ -986,5 +1023,28 @@ mod row {
         ) -> CodecResult<V::Value> {
             de::Deserializer::deserialize_tuple(self, fields.len(), visitor)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_time_rejection_path_roundtrips_and_rejects_invalid_codes() {
+        let path = TimeRejectionPath::for_proposal(2, "relative.span.duration.amount");
+        let reason = ComposeReason::MalformedTimeAt(path);
+        let mut out = Writer {
+            bytes: Vec::new(),
+            max: 3,
+        };
+        write_compose_reason(&mut out, reason).unwrap();
+        assert_eq!(
+            read_compose_reason(&mut Reader::new(&out.bytes)).unwrap(),
+            reason
+        );
+        assert!(read_compose_reason(&mut Reader::new(&[5, 4, 0])).is_err());
+        assert!(read_compose_reason(&mut Reader::new(&[5, 1, u8::MAX])).is_err());
+        assert!(read_compose_reason(&mut Reader::new(&out.bytes[..2])).is_err());
     }
 }

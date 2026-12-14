@@ -615,6 +615,85 @@ fn build_request_anchor_date_empty_when_absent() {
 }
 
 #[test]
+fn compose_message_includes_citable_finding_surfaces() {
+    use brain_core::nodes::assertion_derivation::{
+        DetectedMatch, DetectionLabel, DetectionLabelGroup, DetectionLabelId, LabelGroupKind,
+    };
+    use brain_core::time::Span;
+
+    let schema = AssertionSchema::new(
+        SchemaGenerationId::from_bytes([1; 32]),
+        Box::new([DetectionLabelGroup {
+            key: "time".into(),
+            kind: LabelGroupKind::TimeExpression,
+            labels: Box::new([DetectionLabel {
+                id: DetectionLabelId(0),
+                key: "date".into(),
+                prompt: "temporal reference".into(),
+                entity_type: None,
+            }]),
+        }]),
+        Box::new([]),
+        SchemaViewLimits {
+            max_entries: 16,
+            max_text_bytes: 1024,
+        },
+    )
+    .unwrap();
+    let render = |text: &str, span: Span| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let findings = DetectInput {
+            memory_id: memory(text).id,
+            text,
+            schema: &schema,
+            deadline,
+            limits: DetectLimits {
+                max_group_windows: 1,
+                max_findings: 1,
+            },
+        }
+        .complete(vec![DetectedMatch {
+            label: DetectionLabelId(0),
+            span,
+            score: 0.875,
+        }])
+        .unwrap();
+        let input = ComposeInput::new(
+            text,
+            None,
+            &findings,
+            &schema,
+            deadline,
+            ComposeStageLimits {
+                max_document_bytes: 1024,
+                candidates: ComposeLimits {
+                    max_candidates: 4,
+                    max_roles: 4,
+                },
+            },
+        )
+        .unwrap();
+        super::compose_message(&input)
+    };
+    let prompt: Value =
+        serde_json::from_str(&render("Élan moved yesterday.", Span::new(12, 21).unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(
+        prompt["findings"],
+        serde_json::json!([{
+            "span_id": 0, "label": 0, "start": 12, "end": 21, "score": 0.875,
+            "text": "yesterday"
+        }])
+    );
+    let oversized = "x".repeat((LLM_INPUT_TOKEN_BUDGET * 4 + 1) as usize);
+    let span = Span::new(0, oversized.len().try_into().unwrap()).unwrap();
+    assert_eq!(
+        render(&oversized, span),
+        Err(brain_core::nodes::assertion_derivation::ComposeFailure::LimitExceeded)
+    );
+}
+
+#[test]
 fn compose_input_preserves_said_at_and_omission() {
     let said_at = SourceTime::Instant {
         nanos: 1_684_540_800_000_000_000,

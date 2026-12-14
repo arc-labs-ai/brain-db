@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Shared types for the Brain cognitive substrate."
 
 [dependencies]
+schemars.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 serde.workspace = true

@@ -271,6 +271,41 @@ fn detect_passes_declared_prompts_in_group_order() {
 }
 
 #[test]
+fn detect_retains_temporal_finding_with_active_label_and_threshold() {
+    const PROMPT: &str = "date, time, duration or temporal reference";
+    let text = "Élan moved yesterday.";
+    let start = text.find("yesterday").unwrap();
+    let model = Arc::new(LabelCaptureModel::new(vec![span(
+        PROMPT,
+        "yesterday",
+        start,
+        0.925,
+    )]));
+    let schema = schema(
+        1,
+        &[(
+            "temporal",
+            LabelGroupKind::TimeExpression,
+            &[("when", PROMPT)],
+        )],
+    );
+    let accepted = detect(
+        &detector(model.clone(), DEFAULT_CLASSIFIER_THRESHOLD),
+        &schema,
+        text,
+    )
+    .unwrap();
+    let [finding] = accepted.value().as_slice() else {
+        panic!("expected the time expression");
+    };
+    assert_eq!(finding.span.slice(text).unwrap(), "yesterday");
+    assert_eq!(finding.label, DetectionLabelId(0));
+    let filtered = detect(&detector(model.clone(), 0.95), &schema, text).unwrap();
+    assert!(filtered.value().as_slice().is_empty());
+    assert_eq!(*model.seen.lock(), [[PROMPT], [PROMPT]]);
+}
+
+#[test]
 fn each_attempt_uses_its_current_schema_label_snapshot() {
     let model = Arc::new(LabelCaptureModel::new(Vec::new()));
     let ext = detector(model.clone(), 0.5);

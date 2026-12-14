@@ -3,6 +3,7 @@ mod resolve;
 
 use std::num::NonZeroU32;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use region::Hemisphere;
@@ -33,7 +34,7 @@ pub enum SpanError {
 }
 
 /// A nonempty half-open byte range in the source utterance.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "SpanBounds")]
 pub struct Span {
     start: u32,
@@ -67,7 +68,8 @@ impl Span {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 struct SpanBounds {
     start: u32,
     end: u32,
@@ -82,7 +84,9 @@ impl TryFrom<SpanBounds> for Span {
 }
 
 /// A Gregorian date and clock reading in a local civil frame.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "CivilDateTimeFields")]
 pub struct CivilDateTime {
     year: i32,
@@ -94,7 +98,8 @@ pub struct CivilDateTime {
     nanosecond: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 struct CivilDateTimeFields {
     year: i32,
     month: u8,
@@ -246,7 +251,9 @@ impl TimeInterval {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize, JsonSchema,
+)]
 pub enum TimePrecision {
     Year,
     Season,
@@ -326,13 +333,13 @@ impl SourceTime {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum RelativeAnchor {
     SaidAt,
     Assertion(u32),
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum TimeUnit {
     Day,
     Week,
@@ -355,7 +362,7 @@ impl TimeUnit {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum Alignment {
     None,
     Weekday(u8),
@@ -364,7 +371,7 @@ pub enum Alignment {
     Month(u8),
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum PartOfDay {
     Morning,
     Afternoon,
@@ -372,7 +379,7 @@ pub enum PartOfDay {
     Night,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum Season {
     Spring,
     Summer,
@@ -380,7 +387,7 @@ pub enum Season {
     Winter,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum Direction {
     Past,
     Future,

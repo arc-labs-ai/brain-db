@@ -5,6 +5,7 @@ use std::time::Duration;
 use brain_core::nodes::assertion::{FactType, Predicate, SlotCitation, SlotRole, SlotValue};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason, DowngradeReason,
+    TimeRejectionPath,
 };
 use brain_core::nodes::source_context::{
     SourceAttachment, SourceContext, SourceDocument, SourceIdentity,
@@ -75,7 +76,7 @@ fn relative(text: &str, surface: &str, align: Alignment) -> Value {
     json!({"relative": {
         "anchor": RelativeAnchor::SaidAt,
         "offset": 1, "unit": TimeUnit::Day, "align": align,
-        "direction": Direction::Past, "extent": "point", "approximate": false,
+        "direction": Direction::Past, "span": "point", "approximate": false,
         "use_as": "event", "quote": citation(text, surface)
     }})
 }
@@ -97,7 +98,9 @@ fn movement(prompt: &Value) -> Value {
         D29,
         "I took my turtles to the beach in Tampa yesterday"
     )]);
-    row["times"] = json!([relative(D29, "yesterday", Alignment::None)]);
+    let mut time = relative(D29, "yesterday", Alignment::None);
+    time["relative"]["quote"] = finding(prompt, "yesterday");
+    row["times"] = json!([time]);
     row
 }
 
@@ -185,6 +188,34 @@ async fn assertion_times_anchor_on_said_at() {
     };
     assert_eq!(*row.time.event_time(), expected);
     assert_eq!(row.time.validity(), None);
+    let receipt = assertions(&inspected).receipt.as_ref().unwrap();
+    let DetectReceiptView::Completed { findings } = &receipt.detect else {
+        panic!("expected completed detection");
+    };
+    let time_finding = findings
+        .rows()
+        .iter()
+        .find(|finding| finding.span == quote(D29, "yesterday"))
+        .unwrap();
+    assert_eq!(time_finding.label, 17);
+    let ComposeReceiptView::Completed {
+        used,
+        unused,
+        outcomes,
+    } = &receipt.compose
+    else {
+        panic!("expected completed composition");
+    };
+    assert_eq!(used.rows(), &[0, 1, time_finding.id]);
+    assert_eq!(unused.rows(), &[2]);
+    assert_eq!(outcomes.rows()[0].outcome, ComposeDisposition::Decoded);
+    let AdmitReceiptView::Completed { outcomes, .. } = &receipt.admit else {
+        panic!("expected completed admission");
+    };
+    assert_eq!(
+        outcomes.rows()[0].disposition,
+        AdmissionDisposition::Admitted(row.assertion_id)
+    );
     let event_memory = memory;
     let event_assertion = row.assertion_id;
 
@@ -203,7 +234,7 @@ async fn assertion_times_anchor_on_said_at() {
             "relative": {
                 "anchor": RelativeAnchor::SaidAt, "offset": 1, "unit": TimeUnit::Year,
                 "align": Alignment::Season(Season::Spring), "direction": Direction::Past,
-                "extent": "point", "approximate": false,
+                "span": "point", "approximate": false,
                 "use_as": "event", "quote": citation(UNKNOWN, "last spring")
             }
         }]);
@@ -293,7 +324,7 @@ async fn every_candidate_is_admitted_or_receipted() {
         &[("yesterday", "time_expression"), ("awning", "place")],
         |prompt| {
             let mut good = candidate(TEXT, "moved", FactType::Event);
-            good["times"] = json!([{"unanchored": {"quote": finding(prompt, "yesterday")}}]);
+            good["times"] = json!([{"unknown": {"quote": finding(prompt, "yesterday")}}]);
             let mut malformed = good.clone();
             malformed["times"] = json!([{"relative": {"quote": citation(TEXT, "yesterday")}}]);
             let mut bad_ref = good.clone();
@@ -357,6 +388,11 @@ async fn every_candidate_is_admitted_or_receipted() {
             ),
         ]
     );
+    assert_eq!(
+        outcomes.rows()[1].time_path,
+        Some(TimeRejectionPath::for_proposal(0, "relative.anchor"))
+    );
+    assert!(outcomes.rows()[0].time_path.is_none());
     let AdmitReceiptView::Completed {
         outcomes,
         downgrades,

@@ -194,7 +194,9 @@ impl AdmissionCounts {
             AdmissionReason::ComposeRejected(reason) => match reason {
                 ComposeReason::MalformedCandidate => &mut self.malformed_candidate,
                 ComposeReason::MalformedCitation => &mut self.malformed_citation,
-                ComposeReason::MalformedTime => &mut self.malformed_time,
+                ComposeReason::MalformedTime | ComposeReason::MalformedTimeAt(_) => {
+                    &mut self.malformed_time
+                }
                 ComposeReason::MalformedQuantity => &mut self.malformed_quantity,
                 ComposeReason::LimitExceeded => &mut self.limit_exceeded,
             },
