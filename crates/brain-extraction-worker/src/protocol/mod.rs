@@ -1,11 +1,14 @@
+use std::collections::BTreeSet;
 use std::io::{self, Cursor};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
-const MAX_LABELS: usize = 256;
+const MAX_MEMORY_LABELS: usize = 256;
+const MAX_BATCH_LABELS: usize = 4096;
 const MAX_LABEL_BYTES: usize = 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -13,12 +16,18 @@ const MAX_LABEL_BYTES: usize = 1024;
 pub struct Request {
     pub batch_id: u64,
     pub model: String,
-    pub labels: Vec<String>,
     pub threshold: f32,
+    pub timeout_ms: u32,
     pub items: Vec<Input>,
+    #[serde(skip, default = "Instant::now")]
+    received_at: Instant,
 }
 
 impl Request {
+    pub fn deadline(&self) -> Instant {
+        self.received_at + Duration::from_millis(u64::from(self.timeout_ms))
+    }
+
     pub fn validate_for(&self, model: &str, batch_max: usize) -> Result<(), Failure> {
         if self.model != model {
             return Err(Failure::bad_request(
@@ -31,58 +40,129 @@ impl Request {
         if !(0.0..=1.0).contains(&self.threshold) {
             return Err(Failure::bad_request("invalid threshold"));
         }
-        if self.labels.len() > MAX_LABELS
+        let mut memory_ids = BTreeSet::new();
+        let mut remaining = MAX_BATCH_LABELS;
+        for item in &self.items {
+            if !memory_ids.insert(item.memory_id) {
+                return Err(Failure::bad_request("duplicate memory ID"));
+            }
+            remaining = remaining
+                .checked_sub(item.validate_groups()?)
+                .ok_or_else(|| Failure::bad_request("batch label groups exceed limit"))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn fixture(batch_id: u64, model: String, items: Vec<Input>) -> Self {
+        Self {
+            batch_id,
+            model,
+            threshold: 0.75,
+            timeout_ms: 5_000,
+            items,
+            received_at: Instant::now(),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Input {
+    #[serde(with = "serde_bytes")]
+    pub memory_id: [u8; 16],
+    pub text: String,
+    pub groups: Vec<LabelGroup>,
+}
+
+impl Input {
+    fn validate_groups(&self) -> Result<usize, Failure> {
+        if self.groups.len() > MAX_MEMORY_LABELS {
+            return Err(Failure::bad_request("memory label groups exceed limit"));
+        }
+        let mut group_ids = BTreeSet::new();
+        let mut label_ids = BTreeSet::new();
+        let mut work = 0;
+        for group in &self.groups {
+            if !group_ids.insert(group.group_id) {
+                return Err(Failure::bad_request("duplicate label group ID"));
+            }
+            work += group.labels.len().max(1);
+            if work > MAX_MEMORY_LABELS {
+                return Err(Failure::bad_request("memory labels exceed limit"));
+            }
+            for label in &group.labels {
+                if !label_ids.insert(label.label_id) {
+                    return Err(Failure::bad_request("duplicate detection label ID"));
+                }
+            }
+        }
+        Ok(work)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelGroup {
+    pub group_id: u16,
+    pub labels: Vec<Label>,
+}
+
+impl LabelGroup {
+    pub fn validate_prompts(&self) -> Result<(), Failure> {
+        if self.labels.is_empty()
             || self
                 .labels
                 .iter()
-                .any(|label| label.trim().is_empty() || label.len() > MAX_LABEL_BYTES)
+                .any(|label| label.prompt.trim().is_empty() || label.prompt.len() > MAX_LABEL_BYTES)
         {
-            return Err(Failure::bad_request("invalid labels"));
+            return Err(Failure::bad_request("invalid label group prompts"));
         }
         Ok(())
     }
 }
 
 #[derive(Deserialize, Serialize)]
-pub struct Input {
-    #[serde(with = "serde_bytes")]
-    pub memory_id: [u8; 16],
-    pub text: String,
+#[serde(deny_unknown_fields)]
+pub struct Label {
+    pub label_id: u16,
+    pub prompt: String,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Output {
     #[serde(with = "serde_bytes")]
     memory_id: [u8; 16],
+    groups: Vec<GroupOutput>,
+}
+
+impl Output {
+    pub fn new(memory_id: [u8; 16], groups: Vec<GroupOutput>) -> Self {
+        Self { memory_id, groups }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct GroupOutput {
+    group_id: u16,
     #[serde(flatten)]
-    result: ItemResult,
+    result: GroupResult,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum ItemResult {
+enum GroupResult {
     Spans(Vec<Span>),
     Err(Failure),
 }
 
-impl Output {
-    pub fn new(memory_id: [u8; 16], spans: Vec<Span>) -> Self {
-        Self {
-            memory_id,
-            result: ItemResult::Spans(spans),
-        }
-    }
-
-    pub fn refused(memory_id: [u8; 16]) -> Self {
-        Self {
-            memory_id,
-            result: ItemResult::Err(Failure {
-                code: Code::MemoryLimit,
-                retryable: true,
-                message: "one classifier window exceeds its activation budget",
-                cause: None,
-            }),
-        }
+impl GroupOutput {
+    pub fn new(group_id: u16, result: Result<Vec<Span>, Failure>) -> Self {
+        let result = match result {
+            Ok(spans) => GroupResult::Spans(spans),
+            Err(error) => GroupResult::Err(error),
+        };
+        Self { group_id, result }
     }
 }
 
@@ -90,7 +170,7 @@ impl Output {
 pub struct Span {
     pub start: u32,
     pub end: u32,
-    pub label: String,
+    pub label_id: u16,
     pub score: f32,
 }
 
@@ -98,6 +178,7 @@ pub struct Span {
 #[serde(rename_all = "snake_case")]
 enum Code {
     Overloaded,
+    Deadline,
     MemoryLimit,
     BadRequest,
     Internal,
@@ -130,6 +211,31 @@ fn serialize_cause<S: serde::Serializer>(
 }
 
 impl Failure {
+    pub fn check_deadline(deadline: Instant) -> Result<(), Self> {
+        if Instant::now() >= deadline {
+            return Err(Self::deadline());
+        }
+        Ok(())
+    }
+
+    pub fn deadline() -> Self {
+        Self {
+            code: Code::Deadline,
+            retryable: true,
+            message: "worker deadline elapsed",
+            cause: None,
+        }
+    }
+
+    pub fn window_memory_limit() -> Self {
+        Self {
+            code: Code::MemoryLimit,
+            retryable: true,
+            message: "one classifier window exceeds its activation budget",
+            cause: None,
+        }
+    }
+
     pub fn model_unavailable(cause: Arc<ModelLoadCause>) -> Self {
         Self {
             code: Code::ModelUnavailable,
@@ -265,6 +371,33 @@ pub async fn write_frame(
 mod tests {
     use super::*;
 
+    fn grouped_request(batch_id: u64) -> Request {
+        Request::fixture(
+            batch_id,
+            crate::model::ModelSelection::default().name().into(),
+            vec![Input {
+                memory_id: [23; 16],
+                text: "東京".into(),
+                groups: vec![
+                    LabelGroup {
+                        group_id: 4,
+                        labels: vec![Label {
+                            label_id: 10,
+                            prompt: "organization".into(),
+                        }],
+                    },
+                    LabelGroup {
+                        group_id: 8,
+                        labels: vec![Label {
+                            label_id: 11,
+                            prompt: "place".into(),
+                        }],
+                    },
+                ],
+            }],
+        )
+    }
+
     #[tokio::test]
     async fn foreign_request_field_is_refused() {
         #[derive(Serialize)]
@@ -276,16 +409,7 @@ mod tests {
 
         let batch_id = 42;
         let request = ForeignRequest {
-            request: Request {
-                batch_id,
-                model: crate::model::ModelSelection::default().name().into(),
-                labels: vec!["organization".into()],
-                threshold: 0.5,
-                items: vec![Input {
-                    memory_id: [23; 16],
-                    text: "東京".into(),
-                }],
-            },
+            request: grouped_request(batch_id),
             foreign: true,
         };
         let mut body = Vec::new();
@@ -300,16 +424,7 @@ mod tests {
 
     #[tokio::test]
     async fn frame_encode_decode() {
-        let request = Request {
-            batch_id: u64::MAX,
-            model: crate::model::ModelSelection::default().name().into(),
-            labels: vec!["organization".into()],
-            threshold: 0.5,
-            items: vec![Input {
-                memory_id: [23; 16],
-                text: "東京".into(),
-            }],
-        };
+        let request = grouped_request(u64::MAX);
         let mut body = Vec::new();
         ciborium::into_writer(&request, &mut body).expect("serialize request");
         let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
@@ -322,9 +437,18 @@ mod tests {
         assert_eq!(decoded.batch_id, request.batch_id);
         assert_eq!(decoded.items[0].memory_id, request.items[0].memory_id);
         assert_eq!(decoded.items[0].text, request.items[0].text);
+        assert_eq!(decoded.timeout_ms, request.timeout_ms);
+        assert_eq!(decoded.items[0].groups[1].group_id, 8);
+        assert_eq!(decoded.items[0].groups[1].labels[0].label_id, 11);
         let response = Response::new(
             decoded.batch_id,
-            Ok(vec![Output::new(decoded.items[0].memory_id, vec![])]),
+            Ok(vec![Output::new(
+                decoded.items[0].memory_id,
+                vec![
+                    GroupOutput::new(4, Ok(Vec::new())),
+                    GroupOutput::new(8, Err(Failure::window_memory_limit())),
+                ],
+            )]),
         );
         let mut wire = Vec::new();
         write_frame(&mut wire, &response)
@@ -346,7 +470,15 @@ mod tests {
                 .clone()
         };
         let items = lookup(&lookup(&decoded, "ok"), "items");
-        let id = lookup(&items.as_array().expect("items")[0], "memory_id");
+        let item = &items.as_array().expect("items")[0];
+        let id = lookup(item, "memory_id");
         assert_eq!(id.as_bytes().expect("CBOR bytes"), &[23; 16]);
+        let groups = lookup(item, "groups");
+        let groups = groups.as_array().expect("groups");
+        assert!(lookup(&groups[0], "spans").as_array().unwrap().is_empty());
+        assert_eq!(
+            lookup(&lookup(&groups[1], "err"), "code").as_text(),
+            Some("memory_limit")
+        );
     }
 }

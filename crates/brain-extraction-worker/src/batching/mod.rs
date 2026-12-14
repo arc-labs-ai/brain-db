@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{oneshot, watch, Mutex, Notify, Semaphore};
+use tokio::sync::{oneshot, watch, Mutex, Semaphore};
 use tracing::{Instrument, Span};
 
 use crate::config::Config;
@@ -45,9 +45,11 @@ impl Scheduler {
         progress: watch::Sender<()>,
     ) {
         let batch_id = request.batch_id;
-        if let Err(error) =
+        let deadline = request.deadline();
+        let validation = Failure::check_deadline(deadline).and_then(|()| {
             request.validate_for(self.config.model().name(), self.config.batch_max())
-        {
+        });
+        if let Err(error) = validation {
             reply(send, Response::new(batch_id, Err(error)));
             return;
         }
@@ -60,26 +62,24 @@ impl Scheduler {
         tokio::spawn(
             async move {
                 let model = tokio::select! {
+                    biased;
                     () = progress.closed() => return,
+                    () = tokio::time::sleep_until(deadline.into()) => {
+                        reply(send, Response::new(batch_id, Err(Failure::deadline())));
+                        return;
+                    }
                     model = Arc::clone(&worker.model).lock_owned() => model,
                 };
                 let span = Span::current();
-                let finished = Arc::new(Notify::new());
-                let done = Arc::clone(&finished);
-                let batch_progress = BatchProgress::new(progress.clone());
                 rayon::spawn_fifo(move || {
+                    let _slot = slot;
+                    let _active = active;
                     span.in_scope(|| {
+                        let batch_progress = BatchProgress::new(progress);
                         let result = worker.run_batch(model, request, &batch_progress);
                         reply(send, Response::new(batch_id, result));
-                        drop(active);
-                        done.notify_one();
                     })
                 });
-                tokio::select! {
-                    () = progress.closed() => {}
-                    () = finished.notified() => {}
-                }
-                drop(slot);
             }
             .instrument(tracing::debug_span!("extraction worker batch", batch_id)),
         );
@@ -92,6 +92,8 @@ impl Scheduler {
         progress: &BatchProgress,
     ) -> Result<Vec<protocol::Output>, Failure> {
         progress.check_connected()?;
+        let deadline = request.deadline();
+        Failure::check_deadline(deadline)?;
         if let ModelState::Unavailable(cause) = &*model {
             return Err(Failure::model_unavailable(Arc::clone(cause)));
         }
@@ -116,6 +118,8 @@ impl Scheduler {
                 }
             }
         }
+        progress.check_connected()?;
+        Failure::check_deadline(deadline)?;
         match &*model {
             ModelState::Loaded(model) => model.extract(request, &self.rss, progress),
             _ => unreachable!("worker loaded model"),
@@ -157,16 +161,21 @@ mod tests {
             let (send, receive) = oneshot::channel();
             let (progress, _changes) = watch::channel(());
             scheduler.submit(
-                Request {
+                Request::fixture(
                     batch_id,
-                    model: model.clone(),
-                    labels: vec!["Person".into()],
-                    threshold: 0.75,
-                    items: vec![protocol::Input {
+                    model.clone(),
+                    vec![protocol::Input {
                         memory_id: [0; 16],
                         text: "Ada".into(),
+                        groups: vec![protocol::LabelGroup {
+                            group_id: 0,
+                            labels: vec![protocol::Label {
+                                label_id: 0,
+                                prompt: "Person".into(),
+                            }],
+                        }],
                     }],
-                },
+                ),
                 send,
                 progress,
             );

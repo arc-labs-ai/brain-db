@@ -1,22 +1,21 @@
-//! The tables holding each space's active schema.
-//!
-//! `__space_schemas`: key `(namespace u32, space [u8; 16])`, value
-//! `TAG | version u32 | entity types | predicates | relation types`, each
-//! category a `u16` count of entries. A name is a `u16` length and its UTF-8
-//! bytes; a predicate adds its cardinality, volatile and kind bytes; a
-//! relation type adds its two endpoints, an empty one meaning any type.
-//!
-//! `__space_schema_predicates`: key `(namespace u32, space [u8; 16], qname)`,
-//! value `[cardinality, volatile, kind]`, one row per predicate of the active
-//! schema, so a claim's predicate is looked up without decoding the schema.
+//! Atomic storage of the exact-space user overlay and authored-claim predicate rows.
 
+use std::io::{self, Write};
+use std::sync::Arc;
+
+use brain_core::nodes::assertion_derivation::SchemaViewLimits;
 use brain_core::StatementKind;
+use brain_protocol::schema::ast::SchemaItem;
+use brain_storage::wal::payload::MAX_SPACE_SCHEMA_BODY;
 use redb::{ReadableTable, TableDefinition, WriteTransaction};
+use serde::{de::DeserializeOwned, Serialize};
 
 use super::decl::{
-    PredicateCardinality, PredicateDecl, QualifiedName, RelationTypeDecl, SpaceSchemaDecls,
+    PredicateCardinality, PredicateDecl, QualifiedName, SpaceSchemaDecls, MAX_SPACE_ENTITY_TYPES,
+    MAX_SPACE_LABEL_GROUPS, MAX_SPACE_PREDICATES, MAX_SPACE_RELATION_TYPES,
 };
-use super::{SpaceSchemaCorruption, SpaceSchemaError};
+use super::{ActiveSchemaSnapshot, SpaceSchemaCorruption, SpaceSchemaError, SpaceSchemaInvalid};
+use crate::schema::declared::{ActiveVocabulary, DeclaredSchemaIds, VocabularyError};
 use crate::tables::scope::RowScope;
 
 pub const SCHEMAS: TableDefinition<(u32, [u8; 16]), &[u8]> =
@@ -24,7 +23,6 @@ pub const SCHEMAS: TableDefinition<(u32, [u8; 16]), &[u8]> =
 pub const PREDICATES: TableDefinition<(u32, [u8; 16], &str), [u8; 3]> =
     TableDefinition::new("__space_schema_predicates");
 
-const TAG: [u8; 4] = *b"BSSC";
 const SINGLE: u8 = 1;
 const MULTI: u8 = 2;
 /// The kind byte for a predicate that admits every kind; a constrained one
@@ -46,6 +44,17 @@ impl ActiveSpaceSchema {
     #[must_use]
     pub fn decls(&self) -> &SpaceSchemaDecls {
         &self.decls
+    }
+}
+
+impl ActiveSchemaSnapshot {
+    /// Builds the shared worker and admission index before publishing this snapshot.
+    pub fn compile_vocabulary(
+        &self,
+        ids: &DeclaredSchemaIds,
+        limits: SchemaViewLimits,
+    ) -> Result<Arc<ActiveVocabulary>, VocabularyError> {
+        ActiveVocabulary::from_snapshot(self, ids, limits).map(Arc::new)
     }
 }
 
@@ -110,6 +119,7 @@ pub fn write(
     version: u32,
     next: &SpaceSchemaDecls,
 ) -> Result<(), SpaceSchemaError> {
+    let encoded = encode(version, next)?;
     let (namespace, space) = key(scope);
     {
         let mut predicates = wtxn.open_table(PREDICATES)?;
@@ -124,7 +134,7 @@ pub fn write(
         }
     }
     let mut schemas = wtxn.open_table(SCHEMAS)?;
-    schemas.insert(&(namespace, space), encode(version, next).as_slice())?;
+    schemas.insert(&(namespace, space), encoded.as_slice())?;
     Ok(())
 }
 
@@ -164,49 +174,99 @@ fn kind_from_u8(byte: u8) -> Option<Option<StatementKind>> {
     }
 }
 
-fn encode(version: u32, decls: &SpaceSchemaDecls) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&TAG);
-    bytes.extend_from_slice(&version.to_be_bytes());
-    put_decls(&mut bytes, decls);
-    bytes
+fn encode(version: u32, decls: &SpaceSchemaDecls) -> Result<Vec<u8>, SpaceSchemaInvalid> {
+    let mut bytes = version.to_le_bytes().to_vec();
+    put_decls(&mut bytes, decls)?;
+    Ok(bytes)
 }
 
-/// Appends `decls`: each category a `u16` count of entries, a name a `u16`
-/// length and its UTF-8 bytes, a predicate followed by its row bytes and a
-/// relation type by its two endpoints.
-pub fn put_decls(bytes: &mut Vec<u8>, decls: &SpaceSchemaDecls) {
-    let count = |n: usize| u16::try_from(n).expect("category bounds fit u16");
-    bytes.extend_from_slice(&count(decls.entity_types().count()).to_be_bytes());
-    for name in decls.entity_types() {
-        put_name(bytes, name.as_str());
-    }
-    bytes.extend_from_slice(&count(decls.predicates().count()).to_be_bytes());
-    for decl in decls.predicates() {
-        put_name(bytes, decl.name().as_str());
-        bytes.extend_from_slice(&predicate_row(decl));
-    }
-    bytes.extend_from_slice(&count(decls.relation_types().count()).to_be_bytes());
-    for decl in decls.relation_types() {
-        put_name(bytes, decl.name().as_str());
-        put_name(bytes, decl.from().unwrap_or(""));
-        put_name(bytes, decl.to().unwrap_or(""));
+/// Appends the four typed declaration categories in qualified-key order.
+pub fn put_decls(bytes: &mut Vec<u8>, decls: &SpaceSchemaDecls) -> Result<(), SpaceSchemaInvalid> {
+    decls.validate_bounds()?;
+    let mut output = OverlayWriter(bytes);
+    output.category(decls.entity_definitions())?;
+    output.category(decls.label_groups())?;
+    output.category(
+        decls
+            .predicates()
+            .map(|decl| (decl.name(), decl.definition())),
+    )?;
+    output.category(
+        decls
+            .relation_types()
+            .map(|decl| (decl.name(), decl.definition())),
+    )?;
+    Ok(())
+}
+
+struct OverlayWriter<'a>(&'a mut Vec<u8>);
+
+impl OverlayWriter<'_> {
+    fn category<'a, T: Serialize + 'a>(
+        &mut self,
+        entries: impl ExactSizeIterator<Item = (&'a QualifiedName, &'a T)>,
+    ) -> Result<(), SpaceSchemaInvalid> {
+        self.write_all(&(entries.len() as u32).to_le_bytes())
+            .map_err(|_| overlay_limit())?;
+        for (name, definition) in entries {
+            self.write_all(&(name.as_str().len() as u16).to_le_bytes())
+                .map_err(|_| overlay_limit())?;
+            self.write_all(name.as_str().as_bytes())
+                .map_err(|_| overlay_limit())?;
+            let length_at = self.0.len();
+            self.write_all(&[0; 4]).map_err(|_| overlay_limit())?;
+            let payload_at = self.0.len();
+            serde_json::to_writer(&mut *self, definition).map_err(|error| {
+                if error.is_io() {
+                    overlay_limit()
+                } else {
+                    SpaceSchemaInvalid::Name {
+                        name: name.to_string(),
+                        reason: format!("cannot be encoded: {error}"),
+                    }
+                }
+            })?;
+            let length = (self.0.len() - payload_at) as u32;
+            self.0[length_at..payload_at].copy_from_slice(&length.to_le_bytes());
+        }
+        Ok(())
     }
 }
 
-pub fn put_name(bytes: &mut Vec<u8>, name: &str) {
+fn overlay_limit() -> SpaceSchemaInvalid {
+    SpaceSchemaInvalid::TooMany {
+        kind: "encoded schema bytes",
+        limit: MAX_SPACE_SCHEMA_BODY,
+    }
+}
+
+impl Write for OverlayWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_SPACE_SCHEMA_BODY.saturating_sub(self.0.len()) {
+            return Err(io::Error::other("schema body exceeds its byte limit"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn put_name(bytes: &mut Vec<u8>, name: &str) -> Result<(), SpaceSchemaInvalid> {
     let len = u16::try_from(name.len()).expect("validated names fit u16");
-    bytes.extend_from_slice(&len.to_be_bytes());
-    bytes.extend_from_slice(name.as_bytes());
+    let mut writer = OverlayWriter(bytes);
+    writer
+        .write_all(&len.to_le_bytes())
+        .map_err(|_| overlay_limit())?;
+    writer
+        .write_all(name.as_bytes())
+        .map_err(|_| overlay_limit())
 }
 
-/// Decodes a stored schema, re-validating every declaration; `None` when any
-/// byte is out of place.
 fn decode(bytes: &[u8]) -> Option<ActiveSpaceSchema> {
     let mut reader = Reader::new(bytes);
-    if reader.take(4)? != TAG {
-        return None;
-    }
     let version = reader.u32()?;
     let decls = read_decls(&mut reader)?;
     if !reader.is_empty() || version == 0 {
@@ -215,39 +275,26 @@ fn decode(bytes: &[u8]) -> Option<ActiveSpaceSchema> {
     Some(ActiveSpaceSchema { version, decls })
 }
 
-/// Reads what [`put_decls`] wrote, re-validating every declaration; `None`
-/// when any byte is out of place.
 pub fn read_decls(reader: &mut Reader<'_>) -> Option<SpaceSchemaDecls> {
-    let mut entity_types = Vec::new();
-    for _ in 0..reader.u16()? {
-        entity_types.push(QualifiedName::new(reader.name()?).ok()?);
+    if reader.0.len() > MAX_SPACE_SCHEMA_BODY {
+        return None;
     }
-    let mut predicates = Vec::new();
-    for _ in 0..reader.u16()? {
-        let name = QualifiedName::new(reader.name()?).ok()?;
-        let [cardinality, volatile, kind]: [u8; 3] = reader.take(3)?.try_into().ok()?;
-        predicates.push(
-            PredicateDecl::new(
-                name,
-                cardinality_from_u8(cardinality)?,
-                flag_from_u8(volatile)?,
-                kind_from_u8(kind)?,
-            )
-            .ok()?,
-        );
-    }
-    let mut relation_types = Vec::new();
-    for _ in 0..reader.u16()? {
-        let name = QualifiedName::new(reader.name()?).ok()?;
-        let endpoint = |name: &str| (!name.is_empty()).then(|| name.to_owned());
-        let from = endpoint(reader.name()?);
-        let to = endpoint(reader.name()?);
-        relation_types.push(RelationTypeDecl::new(name, from.as_deref(), to.as_deref()).ok()?);
-    }
-    SpaceSchemaDecls::new(entity_types, predicates, relation_types).ok()
+    let mut decls = SpaceSchemaDecls::default();
+    reader.declarations(MAX_SPACE_ENTITY_TYPES, &mut decls, SchemaItem::EntityType)?;
+    reader.declarations(
+        MAX_SPACE_LABEL_GROUPS,
+        &mut decls,
+        SchemaItem::DetectionLabelGroup,
+    )?;
+    reader.declarations(MAX_SPACE_PREDICATES, &mut decls, SchemaItem::Predicate)?;
+    reader.declarations(
+        MAX_SPACE_RELATION_TYPES,
+        &mut decls,
+        SchemaItem::RelationType,
+    )?;
+    Some(decls)
 }
 
-/// A cursor over encoded schema bytes.
 pub struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -275,15 +322,34 @@ impl<'a> Reader<'a> {
     }
 
     pub fn u16(&mut self) -> Option<u16> {
-        Some(u16::from_be_bytes(self.take(2)?.try_into().ok()?))
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
     }
 
     pub fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
 
     pub fn name(&mut self) -> Option<&'a str> {
         let len = usize::from(self.u16()?);
         std::str::from_utf8(self.take(len)?).ok()
+    }
+
+    fn declarations<T: DeserializeOwned>(
+        &mut self,
+        limit: usize,
+        decls: &mut SpaceSchemaDecls,
+        item: impl Fn(T) -> SchemaItem,
+    ) -> Option<()> {
+        let count = self.u32()? as usize;
+        if count > limit {
+            return None;
+        }
+        for _ in 0..count {
+            let name = QualifiedName::new(self.name()?).ok()?;
+            let len = self.u32()? as usize;
+            let definition = serde_json::from_slice(self.take(len)?).ok()?;
+            decls.insert(name, item(definition)).ok()?;
+        }
+        Some(())
     }
 }

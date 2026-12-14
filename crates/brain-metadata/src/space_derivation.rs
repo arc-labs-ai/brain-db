@@ -72,6 +72,9 @@ use crate::tables::statement::{
     STATEMENTS_BY_CELL_TABLE,
 };
 
+#[expect(dead_code)]
+mod admission_bind;
+mod assertion_projection;
 mod batch;
 mod documents;
 mod receipts;

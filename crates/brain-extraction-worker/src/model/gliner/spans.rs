@@ -1,12 +1,17 @@
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
 use super::inference_failure;
-use crate::protocol::{Failure, Output, Span};
+use crate::protocol::{Failure, GroupOutput, Input, Output, Span, MAX_FRAME};
+
+const MAX_MEMORY_SPANS: usize = 4096;
+const SPAN_FRAME_BYTES: usize = 48;
 
 pub struct Window<'a> {
     row: usize,
+    prompt: usize,
     offset: usize,
     tokens: usize,
     text: &'a str,
@@ -26,9 +31,10 @@ struct RawSpan {
 }
 
 impl<'a> Window<'a> {
-    pub fn new(row: usize, offset: usize, tokens: usize, text: &'a str) -> Self {
+    pub fn new(row: usize, prompt: usize, offset: usize, tokens: usize, text: &'a str) -> Self {
         Self {
             row,
+            prompt,
             offset,
             tokens,
             text,
@@ -43,6 +49,10 @@ impl<'a> Window<'a> {
         self.tokens
     }
 
+    pub fn prompt(&self) -> usize {
+        self.prompt
+    }
+
     pub fn text(&self) -> &'a str {
         self.text
     }
@@ -50,6 +60,7 @@ impl<'a> Window<'a> {
     pub fn decode(
         &self,
         prediction: serde_json::Value,
+        labels: &BTreeMap<&str, Vec<u16>>,
         predictions: &mut Predictions,
     ) -> Result<(), Failure> {
         let raw: RawEntities = serde_json::from_value(prediction)
@@ -62,6 +73,9 @@ impl<'a> Window<'a> {
             .collect();
         let chars = offsets.len() - 1;
         for (label, entities) in raw.entities {
+            let ids = labels
+                .get(label.as_str())
+                .ok_or_else(|| inference_failure("prediction label"))?;
             for entity in entities {
                 let appended = entity.end == chars + 1 && !self.text.ends_with(['.', '!', '?']);
                 if appended && entity.start == chars && entity.text == "." {
@@ -81,109 +95,146 @@ impl<'a> Window<'a> {
                 if !(0.0..=1.0).contains(&entity.confidence) {
                     return Err(inference_failure("span score"));
                 }
-                predictions.push(
-                    self.row,
-                    Span {
-                        start: (self.offset + start) as u32,
-                        end: (self.offset + end) as u32,
-                        label: label.clone(),
-                        score: entity.confidence,
-                    },
-                )?;
+                for &label_id in ids {
+                    predictions.push(
+                        self.row,
+                        (self.offset + start) as u32,
+                        (self.offset + end) as u32,
+                        label_id,
+                        entity.confidence,
+                    )?;
+                }
             }
         }
         Ok(())
     }
 }
 
-struct Prediction {
+struct MemoryPrediction {
     memory_id: [u8; 16],
-    spans: Option<Vec<Span>>,
+    group_count: usize,
+    remaining_spans: usize,
+}
+
+type SpanKey = (u32, u32, u16);
+
+struct GroupPrediction {
+    group_id: u16,
+    memory: usize,
+    spans: Result<BTreeMap<SpanKey, f32>, Failure>,
 }
 
 pub struct Predictions {
-    items: Vec<Prediction>,
+    items: Vec<MemoryPrediction>,
+    groups: Vec<GroupPrediction>,
     remaining_bytes: usize,
 }
 
 impl Predictions {
-    pub fn new(ids: impl Iterator<Item = [u8; 16]>) -> Self {
-        Self {
-            items: ids
-                .map(|memory_id| Prediction {
-                    memory_id,
-                    spans: Some(Vec::new()),
-                })
-                .collect(),
-            remaining_bytes: crate::protocol::MAX_FRAME,
+    pub fn new(items: &[Input]) -> Result<Self, Failure> {
+        let group_count = items.iter().map(|item| item.groups.len()).sum::<usize>();
+        // A response reserves space for every memory and group, including group errors.
+        let envelope_bytes = 64 + 64 * items.len() + 192 * group_count;
+        let remaining_bytes = MAX_FRAME
+            .checked_sub(envelope_bytes)
+            .ok_or_else(|| Failure::bad_request("prediction groups exceed the frame limit"))?;
+        let mut predictions = Self {
+            items: Vec::with_capacity(items.len()),
+            groups: Vec::with_capacity(group_count),
+            remaining_bytes,
+        };
+        for (memory, item) in items.iter().enumerate() {
+            predictions.items.push(MemoryPrediction {
+                memory_id: item.memory_id,
+                group_count: item.groups.len(),
+                remaining_spans: MAX_MEMORY_SPANS,
+            });
+            predictions
+                .groups
+                .extend(item.groups.iter().map(|group| GroupPrediction {
+                    group_id: group.group_id,
+                    memory,
+                    spans: Ok(BTreeMap::new()),
+                }));
         }
+        Ok(predictions)
     }
 
     pub fn refuse(&mut self, row: usize) {
-        if let Some(spans) = self.items[row].spans.take() {
-            self.remaining_bytes += spans.iter().map(encoded_span_bytes).sum::<usize>();
+        self.fail(row, Failure::window_memory_limit());
+    }
+
+    pub fn fail(&mut self, row: usize, failure: Failure) {
+        let group = &mut self.groups[row];
+        if group.spans.is_ok() {
+            let spans = std::mem::replace(&mut group.spans, Err(failure)).unwrap();
+            self.remaining_bytes += spans.len() * SPAN_FRAME_BYTES;
+            self.items[group.memory].remaining_spans += spans.len();
         }
     }
 
     pub fn is_refused(&self, row: usize) -> bool {
-        self.items[row].spans.is_none()
+        self.groups[row].spans.is_err()
     }
 
     pub fn finish(self) -> Vec<Output> {
+        let mut groups = self.groups.into_iter().map(GroupPrediction::finish);
         self.items
             .into_iter()
-            .map(|item| match item.spans {
-                Some(mut spans) => {
-                    merge_spans(&mut spans);
-                    Output::new(item.memory_id, spans)
-                }
-                None => Output::refused(item.memory_id),
+            .map(|item| {
+                Output::new(
+                    item.memory_id,
+                    groups.by_ref().take(item.group_count).collect(),
+                )
             })
             .collect()
     }
 
-    fn push(&mut self, row: usize, span: Span) -> Result<(), Failure> {
-        // Bound retained spans by their label bytes and CBOR field overhead.
-        self.remaining_bytes = self
-            .remaining_bytes
-            .checked_sub(encoded_span_bytes(&span))
-            .ok_or_else(|| Failure::bad_request("predictions exceed the frame limit"))?;
-        self.items[row]
-            .spans
-            .as_mut()
-            .expect("admitted row")
-            .push(span);
+    fn push(
+        &mut self,
+        row: usize,
+        start: u32,
+        end: u32,
+        label_id: u16,
+        score: f32,
+    ) -> Result<(), Failure> {
+        let group = &mut self.groups[row];
+        let memory = &mut self.items[group.memory];
+        let spans = group.spans.as_mut().expect("admitted group");
+        match spans.entry((start, end, label_id)) {
+            Entry::Occupied(mut entry) => {
+                if score.total_cmp(entry.get()).is_gt() {
+                    entry.insert(score);
+                }
+            }
+            Entry::Vacant(entry) => {
+                if memory.remaining_spans == 0 || self.remaining_bytes < SPAN_FRAME_BYTES {
+                    return Err(Failure::bad_request("predictions exceed the result limit"));
+                }
+                memory.remaining_spans -= 1;
+                self.remaining_bytes -= SPAN_FRAME_BYTES;
+                entry.insert(score);
+            }
+        }
         Ok(())
     }
 }
 
-fn encoded_span_bytes(span: &Span) -> usize {
-    48 + span.label.len()
-}
-
-fn merge_spans(spans: &mut Vec<Span>) {
-    spans.sort_unstable_by(|a, b| {
-        a.label
-            .cmp(&b.label)
-            .then_with(|| b.score.total_cmp(&a.score))
-            .then_with(|| (a.start, a.end).cmp(&(b.start, b.end)))
-    });
-    let mut label = String::new();
-    let mut kept = BTreeMap::new();
-    spans.retain(|span| {
-        if label != span.label {
-            label.clone_from(&span.label);
-            kept.clear();
-        }
-        if kept
-            .range(..span.end)
-            .next_back()
-            .is_some_and(|(_, &end)| end > span.start)
-        {
-            return false;
-        }
-        kept.insert(span.start, span.end);
-        true
-    });
-    spans.sort_unstable_by(|a, b| (a.start, a.end, &a.label).cmp(&(b.start, b.end, &b.label)));
+impl GroupPrediction {
+    fn finish(self) -> GroupOutput {
+        GroupOutput::new(
+            self.group_id,
+            self.spans.map(|spans| {
+                spans
+                    .into_iter()
+                    .map(|((start, end, label_id), score)| Span {
+                        start,
+                        end,
+                        label_id,
+                        score,
+                    })
+                    .collect()
+            }),
+        )
+    }
 }

@@ -3,29 +3,354 @@
 #[path = "boundary.rs"]
 mod boundary;
 
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use brain_core::nodes::assertion_derivation::{
+    DetectedMatch, DetectionLabelId, SchemaGenerationId, MAX_DETECTED_SPANS,
+};
+use brain_core::time::Span;
+use brain_core::MemoryId;
+
 use super::config::ClassifierConfig;
+use crate::framework::assertion_stages::DetectInput;
 use crate::framework::extractor::ExtractorError;
+
+// The classifier worker admits at most one frame of request or response bytes.
+pub const CLASSIFIER_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const CLASSIFIER_MAX_INPUT_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+pub struct GroupedClassifyLabel {
+    pub id: DetectionLabelId,
+    pub prompt: Box<str>,
+}
+
+/// One memory's utterance and ordered active-schema prompts.
+#[derive(Debug)]
+pub struct GroupedClassifyRequest {
+    memory_id: MemoryId,
+    schema_generation_id: SchemaGenerationId,
+    text: String,
+    groups: Vec<Vec<GroupedClassifyLabel>>,
+    input_bytes: usize,
+    max_group_windows: usize,
+    max_findings: usize,
+    deadline: Instant,
+    progress: Option<GroupedClassifyProgress>,
+}
+
+impl GroupedClassifyRequest {
+    pub fn new(
+        input: &DetectInput<'_>,
+        progress: Option<GroupedClassifyProgress>,
+    ) -> Result<Self, ExtractorError> {
+        if input.text.len() > CLASSIFIER_MAX_INPUT_BYTES {
+            return Err(classifier_limit("classifier utterance bytes"));
+        }
+        let labels = input.labels().groups();
+        let mut bytes = charge(size_of::<Self>(), input.text.len(), CLASSIFIER_FRAME_BYTES)?;
+        for group in labels {
+            bytes = charge(
+                bytes,
+                size_of::<Vec<GroupedClassifyLabel>>(),
+                CLASSIFIER_FRAME_BYTES,
+            )?;
+            for label in &group.labels {
+                bytes = charge(
+                    bytes,
+                    size_of::<GroupedClassifyLabel>(),
+                    CLASSIFIER_FRAME_BYTES,
+                )?;
+                bytes = charge(bytes, label.prompt.len(), CLASSIFIER_FRAME_BYTES)?;
+            }
+        }
+        if !input.text.trim().is_empty() && labels.len() > input.limits.max_group_windows {
+            return Err(classifier_limit("classifier group windows"));
+        }
+        Ok(Self {
+            memory_id: input.memory_id,
+            schema_generation_id: input.schema.schema_generation_id(),
+            text: input.text.to_owned(),
+            groups: labels
+                .iter()
+                .map(|group| {
+                    group
+                        .labels
+                        .iter()
+                        .map(|label| GroupedClassifyLabel {
+                            id: label.id,
+                            prompt: label.prompt.clone(),
+                        })
+                        .collect()
+                })
+                .collect(),
+            input_bytes: bytes,
+            max_group_windows: input.limits.max_group_windows,
+            max_findings: input.limits.max_findings.min(MAX_DETECTED_SPANS),
+            deadline: input.deadline,
+            progress,
+        })
+    }
+
+    pub fn memory_id(&self) -> MemoryId {
+        self.memory_id
+    }
+
+    pub fn schema_generation_id(&self) -> SchemaGenerationId {
+        self.schema_generation_id
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn groups(&self) -> &[Vec<GroupedClassifyLabel>] {
+        &self.groups
+    }
+
+    pub fn max_group_windows(&self) -> usize {
+        self.max_group_windows
+    }
+
+    pub fn max_findings(&self) -> usize {
+        self.max_findings
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub fn reservation_bytes(&self) -> usize {
+        let group_bytes = self.groups.len() * size_of::<Vec<DetectedMatch>>();
+        let result_bytes = self.max_findings * size_of::<DetectedMatch>();
+        // Each admitted request can retain one progress value and one response.
+        self.input_bytes + 2 * (size_of::<GroupedClassifyProgress>() + group_bytes + result_bytes)
+    }
+
+    pub fn defer(&mut self) -> GroupedClassifyOutcome {
+        GroupedClassifyOutcome::Deferred(self.progress.take())
+    }
+
+    pub fn validate_outcome(&self, outcome: &GroupedClassifyOutcome) -> Result<(), ExtractorError> {
+        let GroupedClassifyOutcome::Complete(groups) = outcome else {
+            return Ok(());
+        };
+        if groups.len() != self.groups.len() {
+            return Err(invalid_group_output());
+        }
+        let mut remaining = self.max_findings;
+        for (spans, labels) in groups.iter().zip(&self.groups) {
+            remaining = remaining
+                .checked_sub(spans.len())
+                .ok_or_else(|| classifier_limit("classifier findings"))?;
+            for span in spans {
+                if !(0.0..=1.0).contains(&span.score)
+                    || span.span.slice(&self.text).is_err()
+                    || !labels.iter().any(|label| label.id == span.label)
+                {
+                    return Err(invalid_group_output());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn identity(&self, model: &str) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new_derive_key("Brain grouped classifier progress");
+        hasher.update(&self.memory_id.raw().to_be_bytes());
+        hasher.update(self.schema_generation_id.as_bytes());
+        hash_part(&mut hasher, self.text.as_bytes());
+        hash_part(&mut hasher, model.as_bytes());
+        hasher.update(&(self.max_group_windows as u64).to_le_bytes());
+        hasher.update(&(self.max_findings as u64).to_le_bytes());
+        for group in &self.groups {
+            hasher.update(&(group.len() as u64).to_le_bytes());
+            for label in group {
+                hasher.update(&label.id.0.to_le_bytes());
+                hash_part(&mut hasher, label.prompt.as_bytes());
+            }
+        }
+        *hasher.finalize().as_bytes()
+    }
+}
+
+/// Completed groups and the current window cursor for a single memory and snapshot.
+#[derive(Debug)]
+pub struct GroupedClassifyProgress {
+    identity: [u8; 32],
+    groups: Vec<Vec<DetectedMatch>>,
+    pending: GroupWindowProgress,
+    windows: usize,
+}
+
+#[derive(Debug, Default)]
+struct GroupWindowProgress {
+    prompt: usize,
+    window: usize,
+    spans: Vec<DetectedMatch>,
+}
+
+impl GroupedClassifyProgress {
+    fn resume(request: &mut GroupedClassifyRequest, model: &str) -> Self {
+        let identity = request.identity(model);
+        request
+            .progress
+            .take()
+            .filter(|state| state.identity == identity)
+            .unwrap_or(Self {
+                identity,
+                groups: Vec::new(),
+                pending: GroupWindowProgress::default(),
+                windows: 0,
+            })
+    }
+
+    fn finish(self, budget: &ClassifyBudget) -> GroupedClassifyOutcome {
+        if budget.is_spent() {
+            GroupedClassifyOutcome::Deferred(Some(self))
+        } else {
+            GroupedClassifyOutcome::Complete(self.groups)
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum GroupedClassifyOutcome {
+    /// One span vector per requested group, in group order.
+    Complete(Vec<Vec<DetectedMatch>>),
+    Deferred(Option<GroupedClassifyProgress>),
+}
+
+fn hash_part(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn classifier_limit(limit: &'static str) -> ExtractorError {
+    ExtractorError::ResourceLimit { index: 0, limit }
+}
+
+fn invalid_group_output() -> ExtractorError {
+    ExtractorError::OutputDecodeFailed {
+        reason: "invalid classifier group result".into(),
+    }
+}
+
+struct GroupFindings {
+    spans: BTreeMap<(u32, u32, DetectionLabelId), DetectedMatch>,
+    limit: usize,
+}
+
+impl GroupFindings {
+    fn new(limit: usize) -> Self {
+        Self {
+            spans: BTreeMap::new(),
+            limit,
+        }
+    }
+
+    fn push(&mut self, finding: DetectedMatch) -> Result<(), ExtractorError> {
+        let full = self.spans.len() >= self.limit;
+        match self
+            .spans
+            .entry((finding.span.start(), finding.span.end(), finding.label))
+        {
+            Entry::Occupied(mut entry) => {
+                if finding.score > entry.get().score {
+                    entry.insert(finding);
+                }
+            }
+            Entry::Vacant(entry) => {
+                if full {
+                    return Err(classifier_limit("classifier findings"));
+                }
+                entry.insert(finding);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Vec<DetectedMatch> {
+        self.spans.into_values().collect()
+    }
+
+    fn push_span(
+        &mut self,
+        labels: &[GroupedClassifyLabel],
+        prompt: &str,
+        start: usize,
+        end: usize,
+        score: f32,
+        text: &str,
+    ) -> Result<(), ExtractorError> {
+        let start = u32::try_from(start).map_err(|_| invalid_group_output())?;
+        let end = u32::try_from(end).map_err(|_| invalid_group_output())?;
+        let span = Span::new(start, end).map_err(|_| invalid_group_output())?;
+        if !(0.0..=1.0).contains(&score) || span.slice(text).is_err() {
+            return Err(invalid_group_output());
+        }
+        let mut matches = labels
+            .iter()
+            .filter(|label| label.prompt.as_ref() == prompt)
+            .peekable();
+        if matches.peek().is_none() {
+            return Err(invalid_group_output());
+        }
+        for label in matches {
+            self.push(DetectedMatch {
+                label: label.id,
+                span,
+                score,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn charge(used: usize, added: usize, max: usize) -> Result<usize, ExtractorError> {
+    used.checked_add(added)
+        .filter(|&total| total <= max)
+        .ok_or_else(|| classifier_limit("classifier bytes"))
+}
 
 /// Deadline and shared cancellation signal for a classification batch.
 #[derive(Debug, Clone)]
 pub struct ClassifyBudget {
     deadline: Instant,
     cancel: Arc<AtomicBool>,
+    abandoned: Option<Arc<AtomicBool>>,
 }
 
 impl ClassifyBudget {
     /// Create a budget that expires at the deadline or when the cancel flag is set.
     pub fn new(deadline: Instant, cancel: Arc<AtomicBool>) -> Self {
-        Self { deadline, cancel }
+        Self {
+            deadline,
+            cancel,
+            abandoned: None,
+        }
+    }
+
+    pub fn with_abandonment(mut self, abandoned: Arc<AtomicBool>) -> Self {
+        self.abandoned = Some(abandoned);
+        self
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.deadline
     }
 
     /// Return whether the deadline has elapsed or cancellation was requested.
     pub fn is_spent(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+        self.cancel.load(Ordering::Relaxed)
+            || self
+                .abandoned
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || Instant::now() >= self.deadline
     }
 }
 
@@ -228,6 +553,47 @@ impl ClassifyOutcome {
 }
 
 pub trait ClassifierModel: Send + Sync {
+    /// Classify a memory's ordered prompt groups. Windowed models account for every
+    /// prompt window. Scripted models consume one window per nonempty group.
+    fn predict_grouped(
+        &self,
+        request: &mut GroupedClassifyRequest,
+        budget: &ClassifyBudget,
+    ) -> Result<GroupedClassifyOutcome, ExtractorError> {
+        let mut state = GroupedClassifyProgress::resume(request, self.version());
+        let mut remaining = request.max_findings - state.groups.iter().map(Vec::len).sum::<usize>();
+        let empty = request.text.trim().is_empty();
+        for labels in &request.groups[state.groups.len()..] {
+            if budget.is_spent() {
+                return Ok(GroupedClassifyOutcome::Deferred(Some(state)));
+            }
+            if empty {
+                state.groups.push(Vec::new());
+                continue;
+            }
+            if state.windows >= request.max_group_windows {
+                return Err(classifier_limit("classifier group windows"));
+            }
+            state.windows += 1;
+            let prompts: Vec<_> = labels.iter().map(|label| label.prompt.as_ref()).collect();
+            let mut findings = GroupFindings::new(remaining);
+            for span in self.predict(&request.text, &prompts)? {
+                findings.push_span(
+                    labels,
+                    &span.label,
+                    span.char_start,
+                    span.char_end,
+                    span.confidence,
+                    &request.text,
+                )?;
+            }
+            let findings = findings.finish();
+            remaining -= findings.len();
+            state.groups.push(findings);
+        }
+        Ok(state.finish(budget))
+    }
+
     /// Run NER with the given label set. Labels are the plain (de-prefixed)
     /// entity type names the active schema declared, e.g. `["Person",
     /// "Organization"]`. Returned spans carry the same plain label; the
@@ -379,6 +745,14 @@ impl LocalClassifier {
 }
 
 impl ClassifierModel for LocalClassifier {
+    fn predict_grouped(
+        &self,
+        request: &mut GroupedClassifyRequest,
+        budget: &ClassifyBudget,
+    ) -> Result<GroupedClassifyOutcome, ExtractorError> {
+        self.model.predict_grouped(request, budget)
+    }
+
     fn predict(&self, text: &str, labels: &[&str]) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
         Ok(self
             .model

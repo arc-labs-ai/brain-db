@@ -1,5 +1,5 @@
-//! CausalEdgeWorker — derives `Caused` substrate edges from extractor-
-//! produced causal statements (`caused_by`, `triggered`, `led_to`, …).
+//! CausalEdgeWorker derives `Caused` substrate edges from committed
+//! extractor statements with explicitly configured predicates.
 //!
 //! ## Why this exists
 //!
@@ -33,13 +33,9 @@
 //!
 //! ## Predicate-whitelist resolver
 //!
-//! Predicates are deployment-shaped: a no-schema build never
-//! declares `brain:caused_by`, so the worker must gracefully no-op on
-//! deployments without a causal vocabulary. On first cycle the worker
-//! opens a read txn and runs `predicate_lookup_by_qname` for each
-//! configured qname; the resolved set is cached in a `OnceLock<…>` so
-//! subsequent cycles skip the lookup. An empty resolved set means the
-//! worker drains the queue and skips every entry with
+//! Only explicitly configured predicates that resolve against the schema
+//! qualify for causal inference. An empty resolved set means the worker
+//! drains the queue and skips every entry with
 //! `CausalSkipReason::NonCausalPredicate`.
 //!
 //! The worker derives edges from direct extractor assertions. Superseding a
@@ -80,9 +76,9 @@ use crate::worker::Worker;
 /// `plans/causal-edge-worker-impl.md`.
 #[derive(Clone, Debug)]
 pub struct CausalEdgeKnobs {
-    /// Predicate qnames whose presence triggers causal-edge derivation.
-    /// Each entry is a `(namespace, name)` pair. Substrate-only
-    /// deployments leave this empty and the worker no-ops by design.
+    /// Explicitly configured predicate qnames eligible for causal-edge
+    /// derivation. Each entry is a `(namespace, name)` pair. An empty
+    /// list permits no causal-edge derivation.
     pub whitelist_qnames: Vec<(String, String)>,
     /// Minimum statement confidence. Below this, no edge — causal
     /// inference at low confidence produces more noise than signal.
@@ -104,25 +100,10 @@ pub const DEFAULT_MAX_EFFECT_MEMORIES: usize = 3;
 pub const DEFAULT_MAX_CAUSE_MEMORIES: usize = 3;
 pub const DEFAULT_MAX_RELATED_STATEMENTS: usize = 5;
 
-/// The starter whitelist. Operators who declare these predicates in
-/// their schema get causal-edge inference for free. Brain ships these
-/// as defaults because they're the predicate names extractors most
-/// commonly emit for English causal phrasing.
-pub const DEFAULT_WHITELIST_QNAMES: &[(&str, &str)] = &[
-    ("brain", "caused_by"),
-    ("brain", "triggered"),
-    ("brain", "led_to"),
-    ("brain", "resulted_in"),
-    ("brain", "because_of"),
-];
-
 impl Default for CausalEdgeKnobs {
     fn default() -> Self {
         Self {
-            whitelist_qnames: DEFAULT_WHITELIST_QNAMES
-                .iter()
-                .map(|(ns, name)| ((*ns).to_owned(), (*name).to_owned()))
-                .collect(),
+            whitelist_qnames: Vec::new(),
             min_confidence: DEFAULT_MIN_CONFIDENCE,
             max_effect_memories_per_statement: DEFAULT_MAX_EFFECT_MEMORIES,
             max_cause_memories_per_statement: DEFAULT_MAX_CAUSE_MEMORIES,
@@ -137,9 +118,8 @@ pub struct CausalEdgeWorker {
     queue: crate::worker::ReadyQueue<CausalEdgeEnqueue>,
     metrics: Arc<CausalEdgeMetrics>,
     /// Cached predicate-id set, resolved lazily on the first cycle.
-    /// An empty resolved set is a valid steady state when no schema
-    /// has declared any causal predicate — the worker drains the queue
-    /// without writing.
+    /// The worker drains the queue without writing when no configured
+    /// predicate resolves.
     resolved: OnceLock<HashSet<PredicateId>>,
 }
 
@@ -308,8 +288,7 @@ async fn do_causal_edge_cycle(
         };
         processed += 1;
         if whitelist.is_empty() {
-            // No causal vocabulary on this deployment — drain and
-            // skip. Substrate-only steady state.
+            // No configured predicate resolved, so skip every entry.
             worker
                 .metrics
                 .inc_skip(CausalSkipReason::NonCausalPredicate);
@@ -728,16 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn default_whitelist_starts_at_five_brain_predicates() {
-        let knobs = CausalEdgeKnobs::default();
-        assert_eq!(
-            knobs.whitelist_qnames.len(),
-            DEFAULT_WHITELIST_QNAMES.len(),
-            "default whitelist matches DEFAULT_WHITELIST_QNAMES"
-        );
-        for (ns, name) in &knobs.whitelist_qnames {
-            assert_eq!(ns, "brain");
-            assert!(!name.is_empty());
-        }
+    fn default_whitelist_is_empty() {
+        assert!(CausalEdgeKnobs::default().whitelist_qnames.is_empty());
     }
 }

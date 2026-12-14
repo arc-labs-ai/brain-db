@@ -8,8 +8,8 @@ use super::*;
 #[derive(Deserialize)]
 struct Received {
     batch_id: u64,
-    labels: Vec<String>,
     threshold: f32,
+    timeout_ms: u32,
     items: Vec<ReceivedInput>,
 }
 
@@ -18,6 +18,19 @@ struct ReceivedInput {
     #[serde(with = "serde_bytes")]
     memory_id: [u8; 16],
     text: String,
+    groups: Vec<ReceivedGroup>,
+}
+
+#[derive(Deserialize)]
+struct ReceivedGroup {
+    group_id: u16,
+    labels: Vec<ReceivedLabel>,
+}
+
+#[derive(Deserialize)]
+struct ReceivedLabel {
+    label_id: u16,
+    prompt: String,
 }
 
 fn fixture(batch_max: NonZeroUsize) -> (tempfile::TempDir, UnixListener, ExtractionWorkerClient) {
@@ -82,13 +95,21 @@ fn reply(stream: TimedStream, request: Received) {
                 .rev()
                 .map(|item| Output {
                     memory_id: item.memory_id,
-                    spans: Some(vec![Span {
-                        start: 0,
-                        end: u32::try_from(item.text.len()).unwrap(),
-                        label: request.labels[0].clone(),
-                        score: request.threshold,
-                    }]),
-                    err: None,
+                    groups: item
+                        .groups
+                        .into_iter()
+                        .rev()
+                        .map(|group| GroupOutput {
+                            group_id: group.group_id,
+                            spans: Some(vec![Span {
+                                start: 0,
+                                end: u32::try_from(item.text.len()).unwrap(),
+                                label_id: group.labels[0].label_id,
+                                score: request.threshold,
+                            }]),
+                            err: None,
+                        })
+                        .collect(),
                 })
                 .collect(),
         }),
@@ -135,17 +156,21 @@ fn extraction_worker_client_preserves_siblings_of_oversized_item() {
                         .items
                         .into_iter()
                         .enumerate()
-                        .map(|(index, item)| {
-                            let err = (index == 1).then_some(Failure {
-                                code: Code::MemoryLimit,
-                                retryable: true,
-                                _message: "window exceeds budget".into(),
-                            });
-                            Output {
-                                memory_id: item.memory_id,
-                                spans: err.is_none().then(Vec::new),
-                                err,
-                            }
+                        .map(|(index, item)| Output {
+                            memory_id: item.memory_id,
+                            groups: item
+                                .groups
+                                .into_iter()
+                                .map(|group| GroupOutput {
+                                    group_id: group.group_id,
+                                    spans: (index != 1).then(Vec::new),
+                                    err: (index == 1).then(|| Failure {
+                                        code: Code::MemoryLimit,
+                                        retryable: true,
+                                        _message: "window exceeds budget".into(),
+                                    }),
+                                })
+                                .collect(),
                         })
                         .collect(),
                 }),
@@ -180,6 +205,73 @@ fn extraction_worker_client_preserves_siblings_of_oversized_item() {
     ));
     assert!(rows.is_finished(2) && rows.failure(2).is_none());
     server.join().unwrap();
+}
+
+#[test]
+fn grouped_response_requires_complete_groups_and_valid_source_spans() {
+    let prompts = [
+        [Label {
+            label_id: 7,
+            prompt: "shared",
+        }],
+        [Label {
+            label_id: 8,
+            prompt: "shared",
+        }],
+    ];
+    let input = Input::new(MemoryId::from_raw(1), "東京", prompts).unwrap();
+    let first = || GroupOutput {
+        group_id: 0,
+        spans: Some(Vec::new()),
+        err: None,
+    };
+    let second = |group_id, label_id, end, score| GroupOutput {
+        group_id,
+        spans: Some(vec![Span {
+            start: 0,
+            end,
+            label_id,
+            score,
+        }]),
+        err: None,
+    };
+    let decode = |groups| decode_groups(groups, &input, 1, |finding, _, _| finding);
+
+    let complete = decode(vec![second(1, 8, 3, 0.9), first()]).unwrap();
+    assert!(complete[0].is_empty());
+    assert_eq!(complete[1][0].label, DetectionLabelId(8));
+    assert_eq!(complete[1][0].span.slice(input.text).unwrap(), "東");
+
+    for malformed in [
+        vec![first()],
+        vec![first(), second(0, 8, 3, 0.9)],
+        vec![first(), second(2, 8, 3, 0.9)],
+        vec![first(), second(1, 7, 3, 0.9)],
+        vec![first(), second(1, 8, 2, 0.9)],
+        vec![first(), second(1, 8, 7, 0.9)],
+        vec![first(), second(1, 8, 3, f32::NAN)],
+    ] {
+        assert!(matches!(
+            decode(malformed),
+            Err(ExtractorError::ClassifierUnavailable { .. })
+        ));
+    }
+
+    assert!(matches!(
+        decode(vec![
+            first(),
+            GroupOutput {
+                group_id: 1,
+                spans: None,
+                err: Some(Failure {
+                    code: Code::BadRequest,
+                    retryable: false,
+                    _message: "invalid group".into(),
+                }),
+            },
+        ]),
+        Err(ExtractorError::InferenceFailed { .. })
+    ));
 }
 
 fn classify_one(client: &ExtractionWorkerClient) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
@@ -246,7 +338,16 @@ fn batching_preserves_memory_ids_and_input_order() {
         for expected in [&[1_u128, 2][..], &[3, 4], &[5]] {
             let (stream, bytes) = receive(&listener);
             let request: Received = ciborium::from_reader(bytes.as_slice()).unwrap();
-            assert_eq!(request.labels, labels);
+            for item in &request.items {
+                let [group] = item.groups.as_slice() else {
+                    panic!("expected one group");
+                };
+                assert_eq!(group.group_id, 0);
+                assert_eq!(group.labels[0].label_id, 0);
+                assert_eq!(group.labels[0].prompt, labels[0]);
+                assert_eq!(group.labels.len(), labels.len());
+            }
+            assert!(request.timeout_ms > 0);
             assert_eq!(request.threshold.to_bits(), 0.9_f32.to_bits());
             let ids: Vec<_> = request
                 .items
@@ -477,15 +578,13 @@ async fn real_worker_batch_timeout_restarts() {
         let request = Request {
             model: &client.inner.config.model,
             batch_id: 1,
-            labels: PROBE_LABELS,
             threshold: 0.75,
-            items: vec![Input {
-                memory_id: 1_u128.to_be_bytes(),
-                text: PROBE_CORPUS[0],
-            }],
+            items: vec![
+                Input::single_group(MemoryId::from_raw(1), PROBE_CORPUS[0], PROBE_LABELS).unwrap(),
+            ],
         };
         assert!(matches!(
-            client.inner.exchange(&request),
+            client.inner.exchange(&request, None),
             Err(ExchangeError::ProgressStall)
         ));
     });
@@ -805,13 +904,9 @@ fn slow_worker_progress_extends_exchange_past_thirty_seconds() {
     let batch = Request {
         batch_id: 1,
         model: &client.inner.config.model,
-        labels: &["Person"],
         threshold: 0.75,
         items: (1_u128..=16)
-            .map(|id| Input {
-                memory_id: id.to_be_bytes(),
-                text: "Ada",
-            })
+            .map(|id| Input::single_group(MemoryId::from_raw(id), "Ada", &["Person"]).unwrap())
             .collect(),
     };
     thread::scope(|scope| {
@@ -827,7 +922,7 @@ fn slow_worker_progress_extends_exchange_past_thirty_seconds() {
             reply(stream, request);
         });
         let started = Instant::now();
-        let rows = client.inner.exchange(&batch).unwrap().items;
+        let rows = client.inner.exchange(&batch, None).unwrap().items;
         assert!(started.elapsed() > Duration::from_secs(30));
         assert_eq!(rows.len(), 16);
     });

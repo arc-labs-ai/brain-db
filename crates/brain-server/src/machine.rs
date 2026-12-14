@@ -25,6 +25,18 @@
 
 mod stats_scans;
 
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
+
+use brain_core::bounds::{MachineBounds, WAL_RECORD_BUDGET_BYTES};
+use brain_core::nodes::assertion_derivation::SchemaViewLimits;
+use brain_core::{CacheConsumer, CacheGrant, CacheRefusal, MemoryBudget};
+use brain_metadata::space_schema::{ActiveSchemaError, SchemaSnapshotLimits, SystemSchemaBaseline};
+use brain_metadata::system_schema::SYSTEM_SCHEMA_SOURCE;
+use brain_protocol::schema::{parse_schema_with_limits, ParseError, SchemaItem, SchemaParseLimits};
+use brain_storage::wal::payload::{SchemaPageSource, MAX_SCHEMA_PAGE_ROWS};
+use brain_storage::wal::record::{FOOTER_LEN, HEADER_LEN, MAX_PAYLOAD};
+
 pub use stats_scans::{
     StatsScanExecutor, StatsScanFailure, StatsScanStartError, StatsScanSubmitError,
 };
@@ -314,12 +326,274 @@ pub fn space_graph_budget(bounds: &brain_core::bounds::MachineBounds) -> usize {
 #[derive(Debug)]
 pub struct BootMemory {
     budget: brain_core::MemoryBudget,
+    derivation: MemoryBudget,
     _fixed_grants: Vec<brain_core::CacheGrant>,
     runtime: Vec<[(brain_core::CacheConsumer, brain_core::MemoryBudget); 5]>,
-    bounds: brain_core::bounds::MachineBounds,
+    bounds: MachineBounds,
+}
+
+/// Limits resolved from the installed detector and composer.
+#[derive(Clone, Copy, Debug)]
+pub struct SchemaExtractorLimits {
+    pub label_groups: NonZeroUsize,
+    pub labels: NonZeroUsize,
+    pub labels_per_group: NonZeroUsize,
+    pub prompt_tokens: NonZeroUsize,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SchemaBudgetError {
+    #[error("schema resource allocation does not fit the boot ledger")]
+    Allocation,
+    #[error("schema derivation reservation: {0}")]
+    Reservation(#[from] CacheRefusal),
+    #[error("embedded system schema could not be parsed: {0}")]
+    BaselineParse(#[from] ParseError),
+    #[error("embedded system schema could not be admitted: {0}")]
+    Baseline(#[from] ActiveSchemaError),
+}
+
+/// The immutable limits shared by snapshot construction, validation and paging.
+#[derive(Clone, Copy, Debug)]
+pub struct SchemaResourceLimits {
+    parser: SchemaParseLimits,
+    snapshot: SchemaSnapshotLimits,
+    wal_payload_bytes: usize,
+    page_rows: usize,
+}
+
+impl SchemaResourceLimits {
+    pub fn parser(self) -> SchemaParseLimits {
+        self.parser
+    }
+
+    pub fn snapshot(self) -> SchemaSnapshotLimits {
+        self.snapshot
+    }
+
+    pub fn check_wal_payload(self, bytes: usize) -> Result<(), ActiveSchemaError> {
+        if bytes > self.wal_payload_bytes {
+            return Err(ActiveSchemaError::BudgetExceeded {
+                resource: "WAL payload bytes",
+                limit: self.wal_payload_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn page_rows(
+        self,
+        queue_seats: usize,
+        queue_bytes: usize,
+        worker_admits: usize,
+    ) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(
+            self.page_rows
+                .min(queue_seats)
+                .min(queue_bytes / std::mem::size_of::<SchemaPageSource>())
+                .min(worker_admits),
+        )
+    }
+}
+
+/// One system schema and its reservation, shared across the shards.
+#[derive(Debug)]
+pub struct SchemaBaseline {
+    compiled: Arc<SystemSchemaBaseline>,
+    _memory: CacheGrant,
+}
+
+impl SchemaBaseline {
+    pub fn compiled(&self) -> &Arc<SystemSchemaBaseline> {
+        &self.compiled
+    }
+}
+
+/// The shard's part of the derivation reservation. One owner consumes it.
+#[derive(Debug)]
+pub struct SchemaShardBudget {
+    limits: SchemaResourceLimits,
+    baseline: Arc<SchemaBaseline>,
+    ledger: MemoryBudget,
+    validation_slots: NonZeroUsize,
+}
+
+impl SchemaShardBudget {
+    pub fn limits(&self) -> SchemaResourceLimits {
+        self.limits
+    }
+
+    pub fn baseline(&self) -> &Arc<SchemaBaseline> {
+        &self.baseline
+    }
+
+    pub fn validation_slots(&self) -> NonZeroUsize {
+        self.validation_slots
+    }
+
+    pub fn reserve_preparation(&self) -> Result<CacheGrant, CacheRefusal> {
+        self.reserve(self.limits.snapshot().max_preparation_bytes)
+    }
+
+    /// The snapshot retains its grant for as long as any reader holds it.
+    pub fn reserve_snapshot(&self) -> Result<CacheGrant, CacheRefusal> {
+        self.reserve(self.limits.snapshot().max_snapshot_bytes)
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<CacheGrant, CacheRefusal> {
+        self.ledger
+            .reserve(CacheConsumer::DerivationInFlight, bytes as u64)
+    }
+}
+
+/// The derivation reservation split between the schema owners and worker work.
+#[derive(Debug)]
+pub struct SchemaBootBudget {
+    worker: CacheGrant,
+    shards: Vec<SchemaShardBudget>,
+}
+
+impl SchemaBootBudget {
+    pub fn into_parts(self) -> (CacheGrant, Vec<SchemaShardBudget>) {
+        (self.worker, self.shards)
+    }
 }
 
 impl BootMemory {
+    /// The baseline's checked charge must fit the same limits as an activation.
+    pub fn schema_budget(
+        &self,
+        extractor: SchemaExtractorLimits,
+    ) -> Result<SchemaBootBudget, SchemaBudgetError> {
+        let bounds = &self.bounds;
+        let shards = u64::try_from(bounds.shards).map_err(|_| SchemaBudgetError::Allocation)?;
+        let residents =
+            brain_core::bounds::space_registry_bounds(bounds, bounds.requests_per_shard)
+                .max_resident();
+        let resident_slots = u64::try_from(residents)
+            .ok()
+            .and_then(|residents| residents.checked_mul(shards))
+            .filter(|slots| *slots != 0)
+            .ok_or(SchemaBudgetError::Allocation)?;
+        let worker_admits =
+            NonZeroUsize::new(bounds.inflight_memories).ok_or(SchemaBudgetError::Allocation)?;
+        let validation_slots = NonZeroUsize::new(
+            bounds
+                .blocking_pool_width
+                .saturating_sub(1)
+                .max(1)
+                .min(worker_admits.get()),
+        )
+        .ok_or(SchemaBudgetError::Allocation)?;
+
+        let derivation_bytes = self.granted(CacheConsumer::DerivationInFlight);
+        let worker_share = derivation_bytes / shards;
+        let schema_share =
+            NonZeroU64::new(worker_share / 4).ok_or(SchemaBudgetError::Allocation)?;
+        let schema_bytes = schema_share
+            .get()
+            .checked_mul(shards)
+            .ok_or(SchemaBudgetError::Allocation)?;
+        let worker_bytes = derivation_bytes
+            .checked_sub(schema_bytes)
+            .ok_or(SchemaBudgetError::Allocation)?;
+        let shard_bytes =
+            usize::try_from(schema_share.get()).map_err(|_| SchemaBudgetError::Allocation)?;
+        let preparation_bytes = shard_bytes / 2 / validation_slots;
+        let retained_slots = residents
+            .checked_add(2)
+            .ok_or(SchemaBudgetError::Allocation)?;
+        let resident_bytes = self.granted(CacheConsumer::ResidentSpaces) / resident_slots;
+        let worker_bytes_per_memory =
+            (worker_share - schema_share.get()) / worker_admits.get() as u64;
+        let snapshot_bytes = (shard_bytes / 2 / retained_slots)
+            .min(
+                usize::try_from(resident_bytes.min(worker_bytes_per_memory))
+                    .map_err(|_| SchemaBudgetError::Allocation)?,
+            )
+            .min(preparation_bytes / 2);
+
+        let mut parser = SchemaParseLimits::default();
+        // Preparation holds the source and parser, AST and verification allocations.
+        parser.max_bytes = parser
+            .max_bytes
+            .min(brain_ops::handlers::limits::SCHEMA_DOCUMENT_MAX_BYTES)
+            .min(preparation_bytes / 16);
+        parser.max_work = parser.max_work.min(preparation_bytes / 64);
+
+        let wal_payload_bytes = bounds
+            .wal_batch_bytes
+            .checked_sub(WAL_RECORD_BUDGET_BYTES + HEADER_LEN + FOOTER_LEN)
+            .ok_or(SchemaBudgetError::Allocation)?
+            .min(MAX_PAYLOAD as usize);
+        // Each staged page holds its selected sources and one encoded WAL payload.
+        const PAGE_ENVELOPE_BYTES: usize = 1024;
+        const PAGE_SOURCE_BYTES: usize = 16 + 8;
+        let page_rows = (wal_payload_bytes.saturating_sub(PAGE_ENVELOPE_BYTES) / PAGE_SOURCE_BYTES)
+            .min(
+                preparation_bytes.saturating_sub(PAGE_ENVELOPE_BYTES)
+                    / (std::mem::size_of::<SchemaPageSource>() + PAGE_SOURCE_BYTES),
+            )
+            .min(worker_admits.get())
+            .min(MAX_SCHEMA_PAGE_ROWS);
+        if snapshot_bytes == 0 || parser.max_work == 0 || page_rows == 0 {
+            return Err(SchemaBudgetError::Allocation);
+        }
+
+        let limits = SchemaResourceLimits {
+            parser,
+            snapshot: SchemaSnapshotLimits {
+                view: SchemaViewLimits {
+                    max_entries: snapshot_bytes / std::mem::size_of::<SchemaItem>(),
+                    max_text_bytes: snapshot_bytes,
+                },
+                max_label_groups: extractor.label_groups.get(),
+                max_labels: extractor.labels.get().min(usize::from(u16::MAX) + 1),
+                max_labels_per_group: extractor.labels_per_group.get(),
+                max_prompt_tokens: extractor.prompt_tokens.get(),
+                max_canonical_bytes: snapshot_bytes
+                    .min(brain_ops::handlers::limits::MERGED_SCHEMA_SOURCE_MAX_BYTES),
+                max_snapshot_bytes: snapshot_bytes,
+                max_preparation_bytes: preparation_bytes,
+            },
+            wal_payload_bytes,
+            page_rows,
+        };
+        // The baseline retains both the system document and the qualified snapshot.
+        let baseline_bytes = u64::try_from(snapshot_bytes)
+            .ok()
+            .and_then(|bytes| bytes.checked_mul(2))
+            .ok_or(SchemaBudgetError::Allocation)?;
+        let worker_bytes = worker_bytes
+            .checked_sub(baseline_bytes)
+            .filter(|bytes| *bytes > 0)
+            .ok_or(SchemaBudgetError::Allocation)?;
+        let baseline_grant = self
+            .derivation
+            .reserve(CacheConsumer::DerivationInFlight, baseline_bytes)?;
+        let baseline = parse_schema_with_limits(SYSTEM_SCHEMA_SOURCE, limits.parser())?;
+        let baseline = Arc::new(SchemaBaseline {
+            compiled: Arc::new(SystemSchemaBaseline::new(&baseline, limits.snapshot())?),
+            _memory: baseline_grant,
+        });
+        let worker = self
+            .derivation
+            .reserve(CacheConsumer::DerivationInFlight, worker_bytes)?;
+        let shards = (0..bounds.shards)
+            .map(|_| {
+                Ok(SchemaShardBudget {
+                    limits,
+                    baseline: Arc::clone(&baseline),
+                    ledger: self
+                        .derivation
+                        .reserve_envelope(CacheConsumer::DerivationInFlight, schema_share)?,
+                    validation_slots,
+                })
+            })
+            .collect::<Result<_, CacheRefusal>>()?;
+        Ok(SchemaBootBudget { worker, shards })
+    }
+
     pub fn memory_ceiling(&self) -> Option<u64> {
         self.budget.ceiling().bytes()
     }
@@ -481,13 +755,16 @@ pub fn reserve_boot_memory(
         bounds.text_writer_heap_bytes,
         bounds.text_writers_per_shard as u64,
     )?;
+    let derivation = budget.reserve_envelope(
+        C::DerivationInFlight,
+        budget.instance_capacity(C::DerivationInFlight, bounds.derivation_budget_bytes, 1)?,
+    )?;
     let fixed_grants = vec![
         budget.reserve(C::ApiKeysPageCache, bounds.api_keys_cache_bytes_per_store)?,
         budget.reserve(
             C::ErasureReceiptsPageCache,
             bounds.erasure_receipts_cache_bytes_per_store,
         )?,
-        budget.reserve(C::DerivationInFlight, bounds.derivation_budget_bytes)?,
         budget.reserve_instances(
             C::MetadataPageCaches,
             bounds.shard_metadata_cache_bytes_per_store,
@@ -530,6 +807,7 @@ pub fn reserve_boot_memory(
         .collect::<Result<Vec<_>, brain_core::CacheRefusal>>()?;
     Ok(BootMemory {
         budget,
+        derivation,
         _fixed_grants: fixed_grants,
         runtime: envelopes,
         bounds: *bounds,

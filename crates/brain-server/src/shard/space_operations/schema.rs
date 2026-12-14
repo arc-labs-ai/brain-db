@@ -41,6 +41,7 @@ use brain_metadata::space_schema::{
 };
 use brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use brain_metadata::DeclScope;
+use brain_ops::dispatch::blocking_storage;
 use brain_ops::handlers::limits::{check_byte_len, SCHEMA_DOCUMENT_MAX_BYTES};
 use brain_ops::handlers::schema_wire;
 use brain_ops::writer::WalSinkError;
@@ -50,8 +51,8 @@ use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::schema::ops::schema_drop_target;
 use brain_protocol::schema::{
-    parse_schema, validate_located_with, validate_namespace, DeclaredContext, Schema, SchemaItem,
-    StatementKindAst, SubjectTypeDecl,
+    parse_schema_with_limits, validate_located_with, validate_namespace, DeclaredContext, Schema,
+    SchemaItem, SchemaParseLimits, StatementKindAst, SubjectTypeDecl,
 };
 use brain_protocol::{
     SchemaDropResponse, SchemaReplaceResponse, SchemaScope, SchemaUploadResponse,
@@ -62,7 +63,7 @@ use brain_storage::wal::Lsn;
 use super::errors::{unavailable, use_refusal};
 use super::registry::JobClass;
 use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError};
-use super::{now_unix_nanos, require_scope, SpaceOperations};
+use super::{now_unix_nanos, require_scope, SchemaPreparation, SpaceOperations};
 
 /// The domain separation of a schema request's digest.
 const DIGEST_CONTEXT: &str = "brain-db space schema request";
@@ -94,16 +95,24 @@ impl SpaceOperations {
         brain_ops::dispatch::authorize_native_request(&caller, &request)?;
         require_scope(&caller)?;
         let preparing = caller.clone();
-        let span = tracing::Span::current();
-        let prepared = glommio::executor()
-            .spawn_blocking(move || span.in_scope(|| SchemaWrite::prepare(&preparing, request)))
-            .await?;
+        let prepare = move |limits| SchemaWrite::prepare(&preparing, request, limits);
+        let (prepared, reservation, deadline) = if let Some(admission) = &self.schema_admission {
+            let deadline = self.wait_until(None);
+            let (prepared, reservation) = admission
+                .prepare(deadline, move |limits, _, _| prepare(limits.parser()))
+                .await?;
+            (prepared, Some(reservation), Some(deadline))
+        } else {
+            let prepared = blocking_storage(move || prepare(SchemaParseLimits::default())).await?;
+            (prepared, None, None)
+        };
         let write = match prepared {
             PreparedSchema::Answer(answer) => return Ok(answer),
-            PreparedSchema::Write(write) => write,
+            PreparedSchema::Write(write) => write.with_reservation(reservation),
         };
         let key = self.slot_key(&caller).await?;
-        self.submit(key, write, JobClass::Foreground, None).await
+        self.submit(key, write, JobClass::Foreground, deadline)
+            .await
     }
 }
 
@@ -136,6 +145,7 @@ pub struct SchemaWrite {
     request_id: RequestId,
     digest: [u8; 32],
     change: Change,
+    reservation: Option<SchemaPreparation>,
 }
 
 /// A schema request answered before the space's lane, or the write it becomes.
@@ -148,6 +158,7 @@ pub enum PreparedSchema {
 pub struct PendingSchema {
     request: SpaceSchemaRequest,
     answer: Answered,
+    _reservation: Option<SchemaPreparation>,
 }
 
 /// How a staged change answers once it holds a version.
@@ -242,6 +253,11 @@ fn rejected(
 }
 
 impl SchemaWrite {
+    fn with_reservation(mut self, reservation: Option<SchemaPreparation>) -> Self {
+        self.reservation = reservation;
+        self
+    }
+
     /// Parse `request` and bind it to the caller's namespace. A request at
     /// `scope = namespace` is refused. A document that does not parse, or
     /// whose namespace declaration is malformed, is answered with its
@@ -250,6 +266,7 @@ impl SchemaWrite {
     pub fn prepare(
         caller: &RequestCaller,
         request: RequestBody,
+        limits: SchemaParseLimits,
     ) -> Result<PreparedSchema, OpError> {
         if request_scope(&request) != Some(SchemaScope::Space) {
             return Err(OpError::InvalidRequest(
@@ -264,6 +281,7 @@ impl SchemaWrite {
                     &namespace,
                     &request.schema_document,
                     DocumentRequest::Upload,
+                    limits,
                 )? {
                     Ok(schema) => schema,
                     Err(answer) => return Ok(PreparedSchema::Answer(answer)),
@@ -287,6 +305,7 @@ impl SchemaWrite {
                     &namespace,
                     &request.schema_document,
                     DocumentRequest::Replace,
+                    limits,
                 )? {
                     Ok(schema) => schema,
                     Err(answer) => return Ok(PreparedSchema::Answer(answer)),
@@ -304,6 +323,7 @@ impl SchemaWrite {
                     &namespace,
                     &request.schema_document,
                     DocumentRequest::Validate,
+                    limits,
                 )? {
                     Ok(schema) => schema,
                     Err(answer) => return Ok(PreparedSchema::Answer(answer)),
@@ -363,6 +383,7 @@ impl SchemaWrite {
             request_id: RequestId::from(request_id),
             digest,
             change,
+            reservation: None,
         }))
     }
 
@@ -509,7 +530,11 @@ impl SchemaWrite {
         })?;
         Ok(Stage::Append {
             record: record.wal_record(),
-            pending: PendingSchema { request, answer },
+            pending: PendingSchema {
+                request,
+                answer,
+                _reservation: self.reservation,
+            },
         })
     }
 }
@@ -647,6 +672,7 @@ fn parse_document(
     namespace: &str,
     document: &str,
     request: DocumentRequest,
+    limits: SchemaParseLimits,
 ) -> Result<Result<Schema, ResponseBody>, OpError> {
     if document.is_empty() {
         return Err(OpError::InvalidRequest(
@@ -654,7 +680,7 @@ fn parse_document(
         ));
     }
     check_byte_len("schema_document", document.len(), SCHEMA_DOCUMENT_MAX_BYTES)?;
-    let schema = match parse_schema(document) {
+    let schema = match parse_schema_with_limits(document, limits) {
         Ok(schema) => schema,
         Err(error) => {
             return Ok(Err(rejected(
@@ -922,6 +948,7 @@ fn removed(prior: &SpaceSchemaDecls, next: &SpaceSchemaDecls) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_protocol::schema::parse_schema;
 
     fn parsed(document: &str) -> Schema {
         parse_schema(document).expect("document parses")

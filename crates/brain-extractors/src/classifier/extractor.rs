@@ -184,14 +184,6 @@ impl ClassifierExtractor {
                 Some(qname) => span.label = qname.clone(),
                 None => continue,
             }
-            // Drop non-referential spans the model tags as entities:
-            // pronouns ("I", "you", "they"), bare determiners, and
-            // single-character noise. These resolve to junk entities and
-            // pollute the entity graph (and its Mentions edges) without
-            // naming a real referent.
-            if is_non_referential_span(&span.text) {
-                continue;
-            }
             // Drop temporal spans ("Last Friday", "yesterday") the model
             // tags as entities: a date/relative-time phrase names no
             // referent, so it must not become a Person / entity node.
@@ -213,20 +205,7 @@ impl ClassifierExtractor {
                 continue;
             }
             if let Some(item) = self.project(span) {
-                match item {
-                    // The model frequently tags conjoined names ("Alice and
-                    // Carol") as a single Person span, collapsing multiple
-                    // people into one entity and killing relations between
-                    // them. Split those into one mention per name. The split
-                    // is conservative (Person-only, ≥2 name-like parts), so
-                    // the common single-name case passes through unchanged.
-                    ExtractedItem::EntityMention(m) => {
-                        for split in split_person_conjunction(m) {
-                            items.push(ExtractedItem::EntityMention(split));
-                        }
-                    }
-                    other => items.push(other),
-                }
+                items.push(item);
             }
         }
         items
@@ -446,70 +425,6 @@ impl ClassifierExtractor {
     }
 }
 
-/// True for spans that name no real referent and must not become
-/// entities: a span with no alphabetic character (pure punctuation/digits),
-/// or a closed-class function word. The closed-class check is the shared
-/// `brain_core::is_non_referential_surface` backstop (one source of truth with
-/// the apply path). Conservative — exact whole-surface match — so real names
-/// like "Ian" or "Al" pass.
-fn is_non_referential_span(text: &str) -> bool {
-    let t = text.trim();
-    if !t.chars().any(|c| c.is_alphabetic()) {
-        return true;
-    }
-    brain_core::is_non_referential_surface(t)
-}
-
-/// Split a Person mention whose text is a conjunction of names
-/// ("Alice and Carol", "Alice, Bob, and Carol") into one mention per
-/// name. Conservative on purpose:
-///
-/// - Person entities only — conjoined Org/Concept names ("Research and
-///   Development") must stay whole, and the model tags those as non-Person,
-///   so scoping to Person avoids the false splits.
-/// - Only splits when ≥2 non-empty, alphabetic parts result; otherwise
-///   the original mention is returned unchanged (the common single-name
-///   path allocates nothing extra beyond the one-element Vec).
-///
-/// Each name keeps its own UTF-8 byte range within the source text.
-fn split_person_conjunction(m: EntityMention) -> Vec<EntityMention> {
-    // First-colon split (`namespace:name`), consistent with every other qname
-    // parse site; `name` is colon-free so this equals the last segment.
-    let type_name = m
-        .entity_type_qname
-        .split_once(':')
-        .map_or(m.entity_type_qname.as_str(), |(_, n)| n);
-    if type_name != "Person" {
-        return vec![m];
-    }
-    let parts: Vec<&str> = m
-        .text
-        .split([',', '&'])
-        .flat_map(|p| p.split(" and "))
-        .map(str::trim)
-        .filter(|p| !p.is_empty() && p.chars().any(char::is_alphabetic))
-        .collect();
-    if parts.len() < 2 {
-        return vec![m];
-    }
-    let mention_address = m.text.as_ptr().addr();
-    parts
-        .into_iter()
-        .map(|name| {
-            // Each trimmed name is a slice of the original mention text.
-            let start = m.start + (name.as_ptr().addr() - mention_address);
-            EntityMention {
-                entity_type_qname: m.entity_type_qname.clone(),
-                text: name.to_string(),
-                start,
-                end: start + name.len(),
-                confidence: m.confidence,
-                extractor_id: m.extractor_id,
-            }
-        })
-        .collect()
-}
-
 impl Extractor for ClassifierExtractor {
     fn id(&self) -> ExtractorId {
         self.id
@@ -700,121 +615,39 @@ mod projection_tests {
     }
 
     #[test]
-    fn project_emits_brain_qname_verbatim_from_span_label() {
+    fn project_spans_preserves_model_ranges_labels_and_scores() {
         let ext = ClassifierExtractor::new(
             ExtractorId::from(1),
             "brain:classifier".into(),
             ExtractorTarget::Entity {
-                entity_type: "brain:Person".into(),
+                entity_type: "brain:Organization".into(),
             },
             0.5,
             Arc::new(UnusedModel),
             Arc::new(vec!["brain:Person".into(), "brain:Organization".into()]),
         );
-        let span = ClassifiedSpan {
-            label: "brain:Organization".into(),
-            text: "Acme".into(),
-            char_start: 0,
-            char_end: 4,
-            confidence: 0.9,
-        };
-        let item = ext.project(span).expect("entity span projects");
-        match item {
-            ExtractedItem::EntityMention(em) => {
-                assert_eq!(em.entity_type_qname, "brain:Organization");
-                assert_eq!(em.text, "Acme");
-            }
-            other => panic!("expected EntityMention, got {other:?}"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod conjunction_tests {
-    use super::{is_non_referential_span, split_person_conjunction};
-    use crate::framework::item::EntityMention;
-
-    fn mention(qname: &str, text: &str) -> EntityMention {
-        EntityMention {
-            entity_type_qname: qname.to_string(),
-            text: text.to_string(),
-            start: 0,
-            end: text.len(),
-            confidence: 0.9,
-            extractor_id: 2,
-        }
-    }
-
-    fn texts(ms: Vec<EntityMention>) -> Vec<String> {
-        ms.into_iter().map(|m| m.text).collect()
-    }
-
-    #[test]
-    fn non_referential_spans_are_rejected() {
-        // Pronouns / determiners / non-alpha noise → dropped.
-        for junk in [
-            "I", "you", "We", "they", "It", "the", "this", "Their", "someone", "  ", "123", "-",
+        let (_, qname_by_label) = ext.resolve_labels(ext.target_labels());
+        let source = "🙂 Met Élodie, 林, and Élodie. ID 73.";
+        for (range, label, qname) in [
+            (9..34, "Person", "brain:Person"),
+            (39..41, "Organization", "brain:Organization"),
         ] {
-            assert!(
-                is_non_referential_span(junk),
-                "{junk:?} should be rejected as non-referential"
-            );
-        }
-        // Real names — including short ones — pass.
-        for name in ["Alice", "Ian", "Al", "Phoenix Project", "Caroline"] {
-            assert!(
-                !is_non_referential_span(name),
-                "{name:?} should pass as a real referent"
-            );
-        }
-    }
-
-    #[test]
-    fn splits_two_names() {
-        let out = split_person_conjunction(mention("brain:Person", "Alice and Carol"));
-        assert_eq!(texts(out), vec!["Alice", "Carol"]);
-    }
-
-    #[test]
-    fn splits_oxford_list() {
-        let out = split_person_conjunction(mention("brain:Person", "Alice, Bob, and Carol"));
-        assert_eq!(texts(out), vec!["Alice", "Bob", "Carol"]);
-    }
-
-    #[test]
-    fn keeps_single_multiword_name() {
-        let out = split_person_conjunction(mention("brain:Person", "Priya Sharma"));
-        assert_eq!(texts(out), vec!["Priya Sharma"]);
-    }
-
-    #[test]
-    fn does_not_split_non_person() {
-        // A conjoined Org/Concept name must stay whole — the split is
-        // Person-scoped precisely to avoid wrecking these.
-        let out = split_person_conjunction(mention("brain:Concept", "Research and Development"));
-        assert_eq!(texts(out), vec!["Research and Development"]);
-    }
-
-    #[test]
-    fn offsets_track_each_name() {
-        let out = split_person_conjunction(mention("brain:Person", "Alice and Carol"));
-        assert_eq!((out[0].start, out[0].end), (0, 5)); // "Alice"
-        assert_eq!((out[1].start, out[1].end), (10, 15)); // "Carol"
-    }
-
-    #[test]
-    fn offsets_track_each_occurrence_in_utf8_source() {
-        let source = "🙂 Met Élodie, 林, and Élodie.";
-        let mut input = mention("brain:Person", "Élodie, 林, and Élodie");
-        input.start = "🙂 Met ".len();
-        input.end += input.start;
-
-        let out = split_person_conjunction(input);
-
-        assert_eq!(out.len(), 3);
-        for (split, range) in out.iter().zip([9..16, 18..21, 27..34]) {
-            assert_eq!(split.start..split.end, range);
-            assert_eq!(source.get(range), Some(split.text.as_str()));
+            let surface = &source[range.clone()];
+            let span = ClassifiedSpan {
+                label: label.into(),
+                text: surface.into(),
+                char_start: range.start,
+                char_end: range.end,
+                confidence: 0.9,
+            };
+            let items = ext.project_spans(vec![span], &qname_by_label);
+            let [ExtractedItem::EntityMention(mention)] = items.as_slice() else {
+                panic!("expected exactly one entity mention for the model span");
+            };
+            assert_eq!(mention.entity_type_qname, qname);
+            assert_eq!(mention.text, surface);
+            assert_eq!(mention.start..mention.end, range);
+            assert_eq!(mention.confidence, 0.9);
         }
     }
 }

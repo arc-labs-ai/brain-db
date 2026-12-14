@@ -16,8 +16,8 @@ const DEADLINE: Duration = Duration::from_secs(120);
 struct Request<'a> {
     batch_id: u64,
     model: &'a str,
-    labels: &'a [&'a str],
     threshold: f32,
+    timeout_ms: u32,
     items: Vec<Input<'a>>,
 }
 
@@ -26,6 +26,19 @@ struct Input<'a> {
     #[serde(with = "serde_bytes")]
     memory_id: [u8; 16],
     text: &'a str,
+    groups: [LabelGroup<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct LabelGroup<'a> {
+    group_id: u16,
+    labels: &'a [Label<'a>],
+}
+
+#[derive(Serialize)]
+struct Label<'a> {
+    label_id: u16,
+    prompt: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -38,7 +51,7 @@ struct Response {
 
 #[derive(Deserialize)]
 struct Success {
-    items: Vec<Output>,
+    items: Vec<WireOutput>,
 }
 
 #[derive(Deserialize)]
@@ -47,14 +60,35 @@ struct Failure {
     message: String,
 }
 
-#[derive(Deserialize)]
 pub struct Output {
-    #[serde(with = "serde_bytes")]
-    memory_id: [u8; 16],
     pub spans: Vec<Span>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireOutput {
+    #[serde(with = "serde_bytes")]
+    memory_id: [u8; 16],
+    groups: [GroupOutput; 1],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupOutput {
+    group_id: u16,
+    spans: Option<Vec<WireSpan>>,
+    err: Option<Failure>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireSpan {
+    start: usize,
+    end: usize,
+    label_id: u16,
+    score: f32,
+}
+
 pub struct Span {
     pub start: usize,
     pub end: usize,
@@ -131,17 +165,31 @@ fn exchange(
 ) -> Result<Vec<Output>> {
     let deadline = Instant::now() + DEADLINE;
     stream.set_write_timeout(Some(DEADLINE))?;
+    let prompts = labels
+        .iter()
+        .enumerate()
+        .map(|(id, prompt)| {
+            Ok(Label {
+                label_id: u16::try_from(id)?,
+                prompt,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let request = Request {
         batch_id: 1,
         model: MODEL,
-        labels,
         threshold,
+        timeout_ms: u32::try_from(time_left(deadline)?.as_millis())?,
         items: texts
             .iter()
             .enumerate()
             .map(|(index, text)| Input {
                 memory_id: (index as u128).to_be_bytes(),
                 text,
+                groups: [LabelGroup {
+                    group_id: 0,
+                    labels: &prompts,
+                }],
             })
             .collect(),
     };
@@ -182,17 +230,60 @@ fn exchange(
         }
         (Some(Success { items }), None) => {
             ensure!(
-                items.len() == request.items.len()
-                    && items
-                        .iter()
-                        .zip(request.items)
-                        .all(|(output, input)| { output.memory_id == input.memory_id }),
-                "unexpected parity response items"
+                items.len() == request.items.len(),
+                "incomplete parity response items"
             );
-            Ok(items)
+            items
+                .into_iter()
+                .zip(request.items)
+                .map(|(output, input)| decode_item(output, input))
+                .collect()
         }
         _ => bail!("invalid parity response envelope"),
     }
+}
+
+fn decode_item(output: WireOutput, input: Input<'_>) -> Result<Output> {
+    ensure!(
+        output.memory_id == input.memory_id,
+        "unexpected parity response memory ID"
+    );
+    let [group] = output.groups;
+    let [expected] = input.groups;
+    ensure!(
+        group.group_id == expected.group_id,
+        "unexpected parity response group"
+    );
+    let spans = match (group.spans, group.err) {
+        (Some(spans), None) => spans,
+        (None, Some(Failure { code, message })) => {
+            bail!("extraction parity worker group: {code}: {message}")
+        }
+        _ => bail!("invalid parity response group outcome"),
+    };
+    let spans = spans
+        .into_iter()
+        .map(|span| {
+            ensure!(
+                (0.0..=1.0).contains(&span.score)
+                    && input
+                        .text
+                        .get(span.start..span.end)
+                        .is_some_and(|text| !text.is_empty()),
+                "invalid parity response span"
+            );
+            let label = expected
+                .labels
+                .get(usize::from(span.label_id))
+                .context("unexpected parity response label")?;
+            Ok(Span {
+                start: span.start,
+                end: span.end,
+                label: label.prompt.to_owned(),
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Output { spans })
 }
 
 fn time_left(deadline: Instant) -> Result<Duration> {

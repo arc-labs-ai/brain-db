@@ -1,6 +1,11 @@
+#[path = "space_derivation/admission_graph.rs"]
+mod admission_graph;
+
+use brain_core::nodes::assertion::AssertionTime;
 use brain_core::nodes::assertion_derivation::{
-    AssertionSchema, AssertionSetRows, ComposedAssertions, DerivationAttemptContext,
-    DerivationError, DerivationGeneration, DerivationKey, DetectedSpans, SchemaGenerationId,
+    AdmissionReason, AssertionSchema, AssertionSetRows, ComposedAssertions,
+    DerivationAttemptContext, DerivationError, DerivationGeneration, DerivationKey, DetectedSpans,
+    SchemaGenerationId,
 };
 use brain_core::nodes::source_context::SourceContext;
 use brain_core::NamespaceId;
@@ -76,6 +81,16 @@ impl<'a> AdmissionInput<'a> {
     pub const fn composed(&self) -> &'a ComposedAssertions {
         self.composed
     }
+}
+
+/// A candidate refused during admission cannot supply time to another candidate.
+#[expect(dead_code)]
+pub fn prepare_candidate_times(
+    input: &AdmissionInput<'_>,
+    check_admission: impl FnMut(u32, &AssertionTime) -> Result<(), AdmissionReason>,
+) -> Vec<(u32, Result<AssertionTime, AdmissionReason>)> {
+    admission_graph::ValidatedCandidateGraph::new(input.composed(), input.text(), input.findings())
+        .resolve_times(input.source_context(), check_admission)
 }
 
 /// Encoded resolved entity and projection mutations for one assertion generation.

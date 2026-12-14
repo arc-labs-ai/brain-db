@@ -17,7 +17,9 @@ use serde_json::Value;
 
 use super::super::{config::ClassifierConfig, DEFAULT_MAX_SEQ_LEN};
 use super::{
-    ClassifiedSpan, ClassifyBudget, ClassifyCompletion, ClassifyOutcome, ClassifyProgress,
+    classifier_limit, ClassifiedSpan, ClassifyBudget, ClassifyCompletion, ClassifyOutcome,
+    ClassifyProgress, GroupFindings, GroupedClassifyOutcome, GroupedClassifyProgress,
+    GroupedClassifyRequest, CLASSIFIER_MAX_INPUT_BYTES,
 };
 use crate::framework::extractor::ExtractorError;
 
@@ -28,8 +30,6 @@ const TOKENIZER: &str = "tokenizer.json";
 const CONFIG_LIMIT: u64 = 1024 * 1024;
 const TOKENIZER_LIMIT: u64 = 64 * 1024 * 1024;
 const WEIGHTS_HEADER_LIMIT: u64 = 16 * 1024 * 1024;
-/// Classify only the first 64 KiB of each input, cutting at a word boundary when available.
-const CLASSIFIER_MAX_INPUT_BYTES: usize = 64 * 1024;
 const MAX_WINDOW_BYTES: usize = 4096;
 const MAX_WORD_BYTES: usize = 1024;
 const OVERLAP_WORDS: usize = 32;
@@ -150,6 +150,104 @@ impl BoundaryClassifier {
 
     pub fn version(&self) -> &str {
         &self.fingerprint
+    }
+
+    pub fn predict_grouped(
+        &self,
+        request: &mut GroupedClassifyRequest,
+        budget: &ClassifyBudget,
+    ) -> Result<GroupedClassifyOutcome> {
+        let text = request.text();
+        if text.trim().is_empty() {
+            return Ok(GroupedClassifyOutcome::Complete(vec![
+                Vec::new();
+                request.groups().len()
+            ]));
+        }
+
+        let mut state = GroupedClassifyProgress::resume(request, &self.progress_identity);
+        let text = request.text();
+        let mut remaining =
+            request.max_findings() - state.groups.iter().map(Vec::len).sum::<usize>();
+        for labels in &request.groups()[state.groups.len()..] {
+            let mut findings = GroupFindings::new(remaining);
+            for finding in std::mem::take(&mut state.pending.spans) {
+                findings.push(finding)?;
+            }
+            let labels_ref: Vec<_> = labels.iter().map(|label| label.prompt.as_ref()).collect();
+            let labels_ref = checked_labels(&labels_ref)?;
+            let mut prompt_index = 0;
+            let completion = visit_label_prompts(
+                &labels_ref,
+                self.max_tokens,
+                Some(budget),
+                |schema| self.encoded_len("", schema),
+                |prompt, schema, _| {
+                    let current_prompt = prompt_index;
+                    prompt_index += 1;
+                    if current_prompt < state.pending.prompt {
+                        return Ok(ClassifyCompletion::Complete);
+                    }
+                    let mut window_index = 0;
+                    let completion = visit_windows(
+                        text,
+                        self.model.word_splitter(),
+                        self.max_tokens,
+                        Some(budget),
+                        |slice| self.encoded_len(slice, schema),
+                        |range, _| {
+                            let current_window = window_index;
+                            window_index += 1;
+                            if current_window >= state.pending.window {
+                                if state.windows >= request.max_group_windows() {
+                                    return Err(classifier_limit("classifier group windows"));
+                                }
+                                let slice = &text[range.clone()];
+                                let result = self
+                                    .model
+                                    .extract(slice, schema, &self.options)
+                                    .map_err(|error| {
+                                        inference(format!("classifier inference: {error:#}"))
+                                    })?;
+                                visit_decoded_spans(
+                                    result,
+                                    prompt,
+                                    slice,
+                                    self.options.threshold,
+                                    |label, start, end, score| {
+                                        findings.push_span(
+                                            labels,
+                                            label,
+                                            range.start + start,
+                                            range.start + end,
+                                            score,
+                                            text,
+                                        )
+                                    },
+                                )?;
+                                state.windows += 1;
+                                state.pending.window = window_index;
+                            }
+                            Ok(ClassifyCompletion::Complete)
+                        },
+                    )?;
+                    if completion == ClassifyCompletion::Complete {
+                        state.pending.prompt = prompt_index;
+                        state.pending.window = 0;
+                    }
+                    Ok(completion)
+                },
+            )?;
+            let findings = findings.finish();
+            if completion == ClassifyCompletion::Partial {
+                state.pending.spans = findings;
+                return Ok(GroupedClassifyOutcome::Deferred(Some(state)));
+            }
+            remaining -= findings.len();
+            state.groups.push(findings);
+            state.pending = Default::default();
+        }
+        Ok(state.finish(budget))
     }
 
     pub fn predict_batch(&self, inputs: &[(&str, &[&str])]) -> Result<Vec<Vec<ClassifiedSpan>>> {
@@ -1069,6 +1167,33 @@ fn decode_spans(
     offset: usize,
     threshold: f32,
 ) -> Result<Vec<ClassifiedSpan>> {
+    let mut spans = Vec::new();
+    visit_decoded_spans(
+        value,
+        labels,
+        text,
+        threshold,
+        |label, start, end, confidence| {
+            spans.push(ClassifiedSpan {
+                label: label.to_owned(),
+                text: text[start..end].to_owned(),
+                char_start: offset + start,
+                char_end: offset + end,
+                confidence,
+            });
+            Ok(())
+        },
+    )?;
+    Ok(spans)
+}
+
+fn visit_decoded_spans(
+    value: Value,
+    labels: &[&str],
+    text: &str,
+    threshold: f32,
+    mut visit: impl FnMut(&str, usize, usize, f32) -> Result<()>,
+) -> Result<()> {
     let raw: RawEntities = serde_json::from_value(value)
         .map_err(|error| decode(format!("invalid GLiNER2.5 prediction: {error}")))?;
     if raw.entities.len() != labels.len()
@@ -1092,7 +1217,6 @@ fn decode_spans(
     let codepoints = offsets
         .as_ref()
         .map_or(text.len(), |offsets| offsets.len() - 1);
-    let mut spans = Vec::new();
     for (label, entities) in raw.entities {
         for entity in entities {
             if !(0.0..=1.0).contains(&entity.confidence) {
@@ -1119,17 +1243,11 @@ fn decode_spans(
                     ))
                 })?;
             if entity.confidence >= threshold {
-                spans.push(ClassifiedSpan {
-                    label: label.clone(),
-                    text: text[start..end].to_owned(),
-                    char_start: offset + start,
-                    char_end: offset + end,
-                    confidence: entity.confidence,
-                });
+                visit(&label, start, end, entity.confidence)?;
             }
         }
     }
-    Ok(spans)
+    Ok(())
 }
 
 fn merge_spans(spans: &mut Vec<ClassifiedSpan>) {

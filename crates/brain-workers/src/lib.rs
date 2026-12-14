@@ -71,7 +71,7 @@ pub use workers::cache_evict::{
 };
 pub use workers::causal_edge::{
     CausalEdgeKnobs, CausalEdgeWorker, DEFAULT_MAX_CAUSE_MEMORIES, DEFAULT_MAX_EFFECT_MEMORIES,
-    DEFAULT_MAX_RELATED_STATEMENTS, DEFAULT_WHITELIST_QNAMES,
+    DEFAULT_MAX_RELATED_STATEMENTS,
 };
 pub use workers::confidence_sweep::{ConfidenceSweepKnobs, ConfidenceSweepWorker};
 pub use workers::counter_reconcile::CounterReconcileWorker;

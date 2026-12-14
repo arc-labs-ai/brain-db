@@ -4,11 +4,11 @@
 //! namespace, the request id and the staging time. The body carries the rest
 //! of the request: digest (32 bytes), expected revision (u32), mode (u8),
 //! and declarations. Merge and replace carry typed declarations. Drop carries
-//! a u16 count followed by qualified names.
+//! a u32 count followed by qualified names.
 
 use brain_storage::wal::payload::{SpaceRequestPayloadError, SpaceSchemaPayload};
 
-use super::decl::QualifiedName;
+use super::decl::{QualifiedName, SpaceSchemaDecls, MAX_SPACE_DROP_NAMES};
 use super::store::{put_decls, put_name, read_decls, Reader};
 use super::{
     SpaceSchemaInvalid, SpaceSchemaMode, SpaceSchemaModeKind, SpaceSchemaOrigin, SpaceSchemaRequest,
@@ -31,17 +31,17 @@ impl SpaceSchemaRequest {
     pub fn to_record(&self) -> Result<SpaceSchemaPayload, SpaceSchemaBodyError> {
         let mut body = Vec::new();
         body.extend_from_slice(&self.origin.request_digest);
-        body.extend_from_slice(&self.expected_version.to_be_bytes());
+        body.extend_from_slice(&self.expected_version.to_le_bytes());
         body.push(self.mode.kind().as_u8());
         match &self.mode {
             SpaceSchemaMode::Merge(decls) | SpaceSchemaMode::Replace(decls) => {
-                put_decls(&mut body, decls);
+                put_decls(&mut body, decls)?;
             }
             SpaceSchemaMode::Drop { qualified_names } => {
-                let count = u16::try_from(qualified_names.len()).expect("drop name bound fits u16");
-                body.extend_from_slice(&count.to_be_bytes());
+                let count = u32::try_from(qualified_names.len()).expect("drop name bound fits u32");
+                body.extend_from_slice(&count.to_le_bytes());
                 for name in qualified_names {
-                    put_name(&mut body, name.as_str());
+                    put_name(&mut body, name.as_str())?;
                 }
             }
         }
@@ -76,8 +76,11 @@ impl SpaceSchemaRequest {
                 read_decls(&mut reader).ok_or(SpaceSchemaBodyError::Malformed)?,
             ),
             SpaceSchemaModeKind::Drop => {
-                let count = reader.u16().ok_or(SpaceSchemaBodyError::Malformed)?;
-                let mut qualified_names = Vec::with_capacity(usize::from(count));
+                let count = reader.u32().ok_or(SpaceSchemaBodyError::Malformed)? as usize;
+                if count == 0 || count > MAX_SPACE_DROP_NAMES {
+                    return Err(SpaceSchemaInvalid::DropNames.into());
+                }
+                let mut qualified_names = Vec::new();
                 for _ in 0..count {
                     let name = reader.name().ok_or(SpaceSchemaBodyError::Malformed)?;
                     qualified_names.push(QualifiedName::new(name)?);
@@ -96,5 +99,23 @@ impl SpaceSchemaRequest {
             at_unix_nanos: record.at_unix_nanos(),
         };
         Ok(Self::new(origin, mode, expected_version)?)
+    }
+}
+
+impl SpaceSchemaDecls {
+    /// Encodes the typed overlay carried by a sealed schema activation.
+    pub fn encode_overlay(&self) -> Result<Vec<u8>, SpaceSchemaBodyError> {
+        let mut bytes = Vec::new();
+        put_decls(&mut bytes, self)?;
+        Ok(bytes)
+    }
+
+    pub fn decode_overlay(bytes: &[u8]) -> Result<Self, SpaceSchemaBodyError> {
+        let mut reader = Reader::new(bytes);
+        let declarations = read_decls(&mut reader).ok_or(SpaceSchemaBodyError::Malformed)?;
+        if !reader.is_empty() {
+            return Err(SpaceSchemaBodyError::Malformed);
+        }
+        Ok(declarations)
     }
 }

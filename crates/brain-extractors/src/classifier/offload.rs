@@ -1,12 +1,12 @@
-//! Handing the classifier's forward pass to a thread that is not the
-//! caller's.
+//! Classifier dispatch outside the caller's executor thread.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
 
 use super::model::{
     ClassifiedSpan, ClassifierModel, ClassifyBudget, ClassifyOutcome, ClassifyProgress,
+    GroupedClassifyOutcome, GroupedClassifyRequest,
 };
 use crate::framework::extractor::ExtractorError;
 
@@ -27,30 +27,29 @@ pub type ClassifiedOutcome = Result<ClassifyOutcome, ExtractorError>;
 pub type ClassifiedOutcomeFuture =
     Pin<Box<dyn Future<Output = ClassifiedOutcome> + Send + 'static>>;
 
-/// Runs [`ClassifierModel::predict_batch`] somewhere other than the calling
-/// thread.
-///
-/// Local classifier inference is an uninterruptible CPU forward pass with no await
-/// point in it: 3.82 s per micro-batch, 97% of one extraction cycle. The
-/// tier is driven from a worker that shares its shard's reactor thread with
-/// every request served by that shard, so running the pass on the calling
-/// thread stalls all of them for its full duration — against a 1.80 ms
-/// median, two writes in a ten-second window took 3.93 s and 3.86 s, one per
-/// one-second tick. Moving the pass does not make it cheaper; what it buys
-/// back is the shard's ability to answer while the pass runs.
-///
-/// Injected as a trait because this crate must not know which executor the
-/// pass is handed to: a shard's implementation lives next to the equivalent
-/// handoff for statement embedding, and a caller with no reactor to protect
-/// (a test, a benchmark, an offline tool) supplies none and the pass runs
-/// inline.
+pub type GroupedClassifiedFuture =
+    Pin<Box<dyn Future<Output = Result<GroupedClassifyOutcome, ExtractorError>> + Send + 'static>>;
+
+/// A dispatch either runs off the calling executor or refuses admission.
 pub trait ClassifierOffload: Send + Sync {
+    fn predict_grouped(
+        &self,
+        _model: Arc<dyn ClassifierModel>,
+        _request: GroupedClassifyRequest,
+        _cancel: Arc<AtomicBool>,
+    ) -> GroupedClassifiedFuture {
+        Box::pin(std::future::ready(Err(
+            ExtractorError::ClassifierUnavailable {
+                code: "group_dispatch_unavailable",
+                reason: "classifier offload does not provide grouped dispatch".into(),
+            },
+        )))
+    }
+
     /// Classify each of `texts` against the shared `labels`, off the calling
     /// thread.
     ///
-    /// Everything is owned: a thread pool outlives the call that fed it, so
-    /// it cannot borrow the caller's buffers. A few kilobytes of copies
-    /// against a multi-second matmul.
+    /// The offload owns the inputs until dispatch completes.
     fn predict_batch(
         &self,
         model: Arc<dyn ClassifierModel>,

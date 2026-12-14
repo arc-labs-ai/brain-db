@@ -1,118 +1,227 @@
-//! Where a shard runs the classifier tier's forward pass.
-//!
-//! A shard's workers are `glommio::spawn_local` tasks on the same reactor
-//! thread that serves every request routed to that shard. The model forward
-//! pass behind the classifier tier is 3.82 s of uninterruptible CPU work per
-//! micro-batch — 97% of one extraction cycle — with no await point inside it,
-//! so a pass run on that thread holds every request on the shard for its full
-//! length: against a 1.80 ms median, two writes in a ten-second window took
-//! 3.93 s and 3.86 s, one per one-second tick. Budgeted calls pass the cycle
-//! deadline and cancellation signal to the model.
-//!
-//! Glommio's blocking pool is where [`crate::statement_embed`] already sends
-//! its embedder batch, for the same reason and with the same shape.
-//!
-//! ## Why the result returns over a channel
-//!
-//! The future `glommio::executor().spawn_blocking` hands back carries an `Rc`
-//! into the reactor's blocking-thread queue, so it is not `Send`, while
-//! `Extractor::run_batch` owes its caller a `Send` future. The handoff
-//! therefore lives in its own local task and the `Send` future waits on a
-//! one-slot channel for what that task produces.
+//! Bounded blocking-pool dispatch for the shard's classifier jobs.
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use brain_extractors::classifier::model::{ClassifyBudget, ClassifyProgress};
-use brain_extractors::classifier::offload::ClassifiedOutcomeFuture;
-
+use brain_extractors::classifier::model::{
+    ClassifyBudget, ClassifyProgress, GroupedClassifyOutcome, GroupedClassifyRequest,
+    CLASSIFIER_FRAME_BYTES,
+};
+use brain_extractors::classifier::offload::{ClassifiedOutcomeFuture, GroupedClassifiedFuture};
 use brain_extractors::{ClassifiedBatchFuture, ClassifierModel, ClassifierOffload, ExtractorError};
 use parking_lot::Mutex;
 use tracing::Instrument;
 
 type OffloadFuture<T> = Pin<Box<dyn Future<Output = Result<T, ExtractorError>> + Send + 'static>>;
 
-/// Runs the classifier's batched forward pass on glommio's blocking pool,
-/// leaving the shard's reactor free to answer requests while it runs.
-///
-/// Must be called from a task on a glommio executor — which is where the
-/// extractor worker that drives the tier runs.
+/// Runs admitted classifier work on the shard's blocking pool.
 #[derive(Debug)]
 pub struct GlommioClassifierOffload {
-    admission: Mutex<Option<flume::Sender<()>>>,
+    admission: Arc<Mutex<Admission>>,
     active: flume::Receiver<()>,
+}
+
+#[derive(Debug)]
+struct Admission {
+    open: Option<flume::Sender<()>>,
+    max_jobs: usize,
+    max_bytes: usize,
+    jobs: usize,
+    bytes: usize,
+}
+
+struct Reservation {
+    admission: Arc<Mutex<Admission>>,
+    bytes: usize,
+}
+
+struct Admitted {
+    active: flume::Sender<()>,
+    reservation: Reservation,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut admission = self.admission.lock();
+        admission.jobs -= 1;
+        admission.bytes -= self.bytes;
+    }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Default for GlommioClassifierOffload {
     fn default() -> Self {
+        let bounds = brain_core::bounds::active();
         let (admission, active) = flume::bounded(0);
         Self {
-            admission: Mutex::new(Some(admission)),
+            admission: Arc::new(Mutex::new(Admission {
+                open: Some(admission),
+                max_jobs: bounds.blocking_pool_width.min(bounds.inflight_memories),
+                max_bytes: usize::try_from(bounds.derivation_budget_bytes / bounds.shards as u64)
+                    .unwrap_or(usize::MAX),
+                jobs: 0,
+                bytes: 0,
+            })),
             active,
         }
     }
 }
 
 impl GlommioClassifierOffload {
-    /// Close admission and wait for the reactor to collect every admitted result.
-    ///
-    /// Callers set the cancel flag for every admitted budget before draining.
-    /// Budgeted calls stop at their next window boundary.
+    /// Close admission and wait for all admitted blocking work to finish.
     pub async fn drain(&self) {
-        drop(self.admission.lock().take());
+        drop(self.admission.lock().open.take());
         let _ = self.active.recv_async().await;
     }
 
+    fn reserve(&self, bytes: usize) -> Result<Admitted, ExtractorError> {
+        let mut admission = self.admission.lock();
+        let active = admission
+            .open
+            .as_ref()
+            .ok_or_else(|| unavailable("offload_draining", "classifier offload is draining"))?;
+        if bytes > admission.max_bytes {
+            return Err(ExtractorError::ResourceLimit {
+                index: 0,
+                limit: "classifier offload bytes",
+            });
+        }
+        if admission.jobs >= admission.max_jobs || bytes > admission.max_bytes - admission.bytes {
+            return Err(unavailable(
+                "overloaded",
+                "classifier offload capacity is occupied",
+            ));
+        }
+        let active = active.clone();
+        admission.jobs += 1;
+        admission.bytes += bytes;
+        Ok(Admitted {
+            active,
+            reservation: Reservation {
+                admission: Arc::clone(&self.admission),
+                bytes,
+            },
+        })
+    }
+
     fn offload<T: Send + 'static>(
+        Admitted {
+            active,
+            reservation,
+        }: Admitted,
+        predict: impl FnOnce() -> Result<T, ExtractorError> + Send + 'static,
+    ) -> OffloadFuture<T> {
+        let (tx, rx) = flume::bounded(1);
+        let span = tracing::Span::current();
+        let classify = async move {
+            let classified = glommio::executor()
+                .spawn_blocking(move || span.in_scope(predict))
+                .await;
+            let _ = tx.try_send((classified, reservation));
+            drop(active);
+        };
+        glommio::spawn_local(classify.in_current_span()).detach();
+
+        Box::pin(async move {
+            let (classified, _reservation) = rx.recv_async().await.map_err(|_| {
+                unavailable(
+                    "offload_ended",
+                    "classifier offload ended before returning a result",
+                )
+            })?;
+            classified
+        })
+    }
+
+    fn offload_batch<T: Send + 'static>(
         &self,
         texts: Vec<String>,
         labels: Vec<String>,
         predict: impl FnOnce(&[(&str, &[&str])]) -> Result<T, ExtractorError> + Send + 'static,
     ) -> OffloadFuture<T> {
-        let Some(lease) = self.admission.lock().as_ref().cloned() else {
-            return Box::pin(std::future::ready(Err(ExtractorError::InferenceFailed {
-                reason: "classifier offload is draining".into(),
-            })));
+        let bytes = texts
+            .iter()
+            .chain(&labels)
+            .fold(CLASSIFIER_FRAME_BYTES, |bytes, text| {
+                bytes
+                    .saturating_add(size_of::<String>())
+                    .saturating_add(text.capacity())
+            });
+        let admitted = match self.reserve(bytes) {
+            Ok(admitted) => admitted,
+            Err(error) => return Box::pin(std::future::ready(Err(error))),
         };
-        let (tx, rx) = flume::bounded(1);
-        let span = tracing::Span::current();
-        let classify = async move {
-            let classified = glommio::executor()
-                .spawn_blocking(move || {
-                    span.in_scope(|| {
-                        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-                        let inputs: Vec<(&str, &[&str])> = texts
-                            .iter()
-                            .map(|text| (text.as_str(), label_refs.as_slice()))
-                            .collect();
-                        predict(&inputs)
-                    })
-                })
-                .await;
-            let _ = tx.send_async(classified).await;
-            drop(lease);
-        };
-        glommio::spawn_local(classify.in_current_span()).detach();
-
-        Box::pin(async move {
-            rx.recv_async().await.unwrap_or_else(|_| {
-                Err(ExtractorError::InferenceFailed {
-                    reason: "classifier offload task ended without returning a result".into(),
-                })
-            })
+        Self::offload(admitted, move || {
+            let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let inputs: Vec<(&str, &[&str])> = texts
+                .iter()
+                .map(|text| (text.as_str(), label_refs.as_slice()))
+                .collect();
+            predict(&inputs)
         })
     }
 }
 
+fn unavailable(code: &'static str, reason: &str) -> ExtractorError {
+    ExtractorError::ClassifierUnavailable {
+        code,
+        reason: reason.into(),
+    }
+}
+
 impl ClassifierOffload for GlommioClassifierOffload {
+    fn predict_grouped(
+        &self,
+        model: Arc<dyn ClassifierModel>,
+        mut request: GroupedClassifyRequest,
+        cancel: Arc<AtomicBool>,
+    ) -> GroupedClassifiedFuture {
+        let abandonment = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+        let budget = ClassifyBudget::new(request.deadline(), cancel)
+            .with_abandonment(Arc::clone(&abandonment.0));
+        if budget.is_spent() {
+            return Box::pin(std::future::ready(Ok(request.defer())));
+        }
+        let admitted = match self.reserve(request.reservation_bytes()) {
+            Ok(admitted) => admitted,
+            Err(ExtractorError::ClassifierUnavailable { .. }) => {
+                return Box::pin(std::future::ready(Ok(request.defer())));
+            }
+            Err(error) => return Box::pin(std::future::ready(Err(error))),
+        };
+        let result = Self::offload(admitted, move || {
+            if budget.is_spent() {
+                return Ok(request.defer());
+            }
+            let outcome = model.predict_grouped(&mut request, &budget)?;
+            if matches!(outcome, GroupedClassifyOutcome::Complete(_)) && budget.is_spent() {
+                return Ok(request.defer());
+            }
+            request.validate_outcome(&outcome)?;
+            Ok(outcome)
+        });
+        Box::pin(async move {
+            let _abandonment = abandonment;
+            result.await
+        })
+    }
+
     fn predict_batch(
         &self,
         model: Arc<dyn ClassifierModel>,
         texts: Vec<String>,
         labels: Vec<String>,
     ) -> ClassifiedBatchFuture {
-        self.offload(texts, labels, move |inputs| model.predict_batch(inputs))
+        self.offload_batch(texts, labels, move |inputs| model.predict_batch(inputs))
     }
 
     fn predict_batch_within(
@@ -122,7 +231,7 @@ impl ClassifierOffload for GlommioClassifierOffload {
         labels: Vec<String>,
         budget: ClassifyBudget,
     ) -> ClassifiedOutcomeFuture {
-        self.offload(texts, labels, move |inputs| {
+        self.offload_batch(texts, labels, move |inputs| {
             model.predict_batch_within(inputs, &budget)
         })
     }
@@ -135,7 +244,7 @@ impl ClassifierOffload for GlommioClassifierOffload {
         progress: Vec<Option<ClassifyProgress>>,
         budget: ClassifyBudget,
     ) -> ClassifiedOutcomeFuture {
-        self.offload(texts, labels, move |inputs| {
+        self.offload_batch(texts, labels, move |inputs| {
             model.predict_batch_resumable_within(inputs, &progress, &budget)
         })
     }
@@ -253,9 +362,10 @@ mod tests {
                 assert!(drain_waited, "drain returned with an active prediction");
                 assert_eq!(
                     rejected,
-                    Some(Err(ExtractorError::InferenceFailed {
-                        reason: "classifier offload is draining".into(),
-                    })),
+                    Some(Err(unavailable(
+                        "offload_draining",
+                        "classifier offload is draining"
+                    ))),
                 );
             })
             .unwrap()

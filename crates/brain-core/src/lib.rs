@@ -67,7 +67,6 @@ pub use nodes::{
 };
 pub use resolution::{
     confidence::{aggregate_confidence, ConfidenceConfig},
-    referential::is_non_referential_surface,
     trigrams::{extract_trigrams, jaccard},
 };
 pub use truth::{

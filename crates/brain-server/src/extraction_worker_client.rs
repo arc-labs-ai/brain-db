@@ -6,8 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use brain_core::nodes::assertion_derivation::{DetectedMatch, DetectionLabelId};
+use brain_core::time::Span as SourceSpan;
 use brain_core::MemoryId;
-use brain_extractors::classifier::model::{ClassifyBudget, ClassifyOutcome, ClassifyProgress};
+use brain_extractors::classifier::model::{
+    ClassifyBudget, ClassifyOutcome, ClassifyProgress, GroupedClassifyOutcome,
+    GroupedClassifyRequest,
+};
 use brain_extractors::{ClassifiedSpan, ClassifierModel, ExtractorError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -23,6 +28,8 @@ use crate::metrics::exposition::{emit_header, emit_histogram, emit_scalar};
 use crate::metrics::histogram::Histogram;
 
 const MAX_FRAME: usize = 2 * 1024 * 1024;
+const MAX_MEMORY_LABELS: usize = 256;
+const MAX_BATCH_LABELS: usize = 4096;
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(1);
 const RESTART_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(8);
@@ -31,9 +38,15 @@ const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(8);
 struct Request<'a> {
     batch_id: u64,
     model: &'a str,
-    labels: &'a [&'a str],
     threshold: f32,
     items: Vec<Input<'a>>,
+}
+
+#[derive(Serialize)]
+struct TimedRequest<'a> {
+    #[serde(flatten)]
+    request: &'a Request<'a>,
+    timeout_ms: u32,
 }
 
 #[derive(Serialize)]
@@ -41,6 +54,80 @@ struct Input<'a> {
     #[serde(with = "serde_bytes")]
     memory_id: [u8; 16],
     text: &'a str,
+    groups: Vec<LabelGroup<'a>>,
+}
+
+#[derive(Serialize)]
+struct LabelGroup<'a> {
+    group_id: u16,
+    labels: Vec<Label<'a>>,
+}
+
+#[derive(Serialize)]
+struct Label<'a> {
+    label_id: u16,
+    prompt: &'a str,
+}
+
+impl Input<'_> {
+    fn frame_bytes(&self) -> usize {
+        self.groups
+            .iter()
+            .fold(64_usize.saturating_add(self.text.len()), |bytes, group| {
+                group
+                    .labels
+                    .iter()
+                    .fold(bytes.saturating_add(32), |bytes, label| {
+                        bytes.saturating_add(32).saturating_add(label.prompt.len())
+                    })
+            })
+    }
+}
+
+impl<'a> Input<'a> {
+    fn new(
+        id: MemoryId,
+        text: &'a str,
+        groups: impl IntoIterator<Item = impl IntoIterator<Item = Label<'a>>>,
+    ) -> Result<Self, ExtractorError> {
+        let mut remaining = MAX_MEMORY_LABELS;
+        let mut input = Self {
+            memory_id: id.raw().to_be_bytes(),
+            text,
+            groups: Vec::new(),
+        };
+        let limit = || ExtractorError::ResourceLimit {
+            index: 0,
+            limit: "classifier memory labels",
+        };
+        for group in groups {
+            let mut labels = Vec::new();
+            for label in group {
+                remaining = remaining.checked_sub(1).ok_or_else(limit)?;
+                labels.push(label);
+            }
+            if labels.is_empty() {
+                remaining = remaining.checked_sub(1).ok_or_else(limit)?;
+            }
+            input.groups.push(LabelGroup {
+                group_id: input.groups.len() as u16,
+                labels,
+            });
+        }
+        Ok(input)
+    }
+
+    fn single_group(
+        id: MemoryId,
+        text: &'a str,
+        prompts: &'a [&'a str],
+    ) -> Result<Self, ExtractorError> {
+        let labels = prompts.iter().enumerate().map(|(index, prompt)| Label {
+            label_id: index as u16,
+            prompt,
+        });
+        Self::new(id, text, (!prompts.is_empty()).then_some(labels))
+    }
 }
 
 #[cfg_attr(test, derive(Serialize))]
@@ -54,25 +141,38 @@ struct Response {
 
 #[cfg_attr(test, derive(Serialize))]
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Success {
     items: Vec<Output>,
 }
 
 #[cfg_attr(test, derive(Serialize))]
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Output {
     #[serde(with = "serde_bytes")]
     memory_id: [u8; 16],
+    groups: Vec<GroupOutput>,
+}
+
+#[cfg_attr(test, derive(Serialize))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupOutput {
+    group_id: u16,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
     spans: Option<Vec<Span>>,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
     err: Option<Failure>,
 }
 
 #[cfg_attr(test, derive(Serialize))]
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Span {
     start: u32,
     end: u32,
-    label: String,
+    label_id: u16,
     score: f32,
 }
 
@@ -81,6 +181,7 @@ struct Span {
 #[serde(rename_all = "snake_case")]
 enum Code {
     Overloaded,
+    Deadline,
     MemoryLimit,
     BadRequest,
     Internal,
@@ -91,6 +192,7 @@ impl Code {
     fn as_str(self) -> &'static str {
         match self {
             Self::Overloaded => "overloaded",
+            Self::Deadline => "deadline",
             Self::MemoryLimit => "memory_limit",
             Self::BadRequest => "bad_request",
             Self::Internal => "internal",
@@ -587,7 +689,11 @@ impl Inner {
         }
     }
 
-    fn exchange(&self, request: &Request<'_>) -> Result<Success, ExchangeError> {
+    fn exchange(
+        &self,
+        request: &Request<'_>,
+        deadline: Option<Instant>,
+    ) -> Result<Success, ExchangeError> {
         let _admission = self
             .metrics
             .active
@@ -600,9 +706,10 @@ impl Inner {
         let item_budget = u64::from(self.config.batch_item_budget_sec.get());
         let batch_budget =
             Duration::from_secs(item_budget.saturating_mul(request.items.len() as u64));
-        let deadline = started.checked_add(batch_budget).ok_or_else(|| {
+        let batch_deadline = started.checked_add(batch_budget).ok_or_else(|| {
             unavailable("internal", "classifier batch budget exceeds clock range")
         })?;
+        let deadline = deadline.map_or(batch_deadline, |deadline| deadline.min(batch_deadline));
         let result = self.exchange_admitted(request, deadline);
         self.metrics.refresh_admission();
         self.metrics.report_availability(&result);
@@ -617,11 +724,20 @@ impl Inner {
         request: &Request<'_>,
         deadline: Instant,
     ) -> Result<Success, ExchangeError> {
+        let timeout_ms = remaining(deadline)
+            .map_err(|_| ExchangeError::BatchDeadline)?
+            .as_millis()
+            .min(u128::from(u32::MAX)) as u32;
         let mut frame = Vec::new();
-        ciborium::into_writer(request, &mut frame).map_err(|e| {
-            ExtractorError::InferenceFailed {
-                reason: e.to_string(),
-            }
+        ciborium::into_writer(
+            &TimedRequest {
+                request,
+                timeout_ms,
+            },
+            &mut frame,
+        )
+        .map_err(|e| ExtractorError::InferenceFailed {
+            reason: e.to_string(),
         })?;
         if frame.len() > MAX_FRAME {
             return Err(ExtractorError::InferenceFailed {
@@ -819,7 +935,7 @@ pub struct ExtractionWorkerClient {
     threshold: f32,
 }
 
-type ClassifyRow = Result<Vec<ClassifiedSpan>, ExtractorError>;
+type ClassifyRow<T> = Result<Vec<Vec<T>>, ExtractorError>;
 
 impl ExtractionWorkerClient {
     pub fn new(
@@ -909,58 +1025,75 @@ impl ExtractionWorkerClient {
         &self,
         inputs: &[(&str, &[&str])],
         budget: Option<&ClassifyBudget>,
-    ) -> Result<Vec<ClassifyRow>, ExtractorError> {
+    ) -> Result<Vec<ClassifyRow<ClassifiedSpan>>, ExtractorError> {
         if self.ids.len() != inputs.len() {
             return Err(ExtractorError::InferenceFailed {
                 reason: "classifier memory IDs are not aligned with the batch".into(),
             });
         }
         let mut rows = Vec::with_capacity(inputs.len());
-        let mut pending = inputs;
-        while let Some((_, labels)) = pending.first() {
+        let mut pending = self.ids.iter().copied().zip(inputs).peekable();
+        let batch_max = self.inner.config.batch_max.get();
+        while pending.peek().is_some() {
             if budget.is_some_and(ClassifyBudget::is_spent) {
                 break;
             }
-            let count = frame_width(
-                pending,
-                labels,
-                &self.inner.config.model,
-                self.inner.config.batch_max.get(),
-            )?;
-            let (group, rest) = pending.split_at(count);
+            let mut bytes = 128_usize.saturating_add(self.inner.config.model.len());
+            let mut label_count = 0;
+            let mut items = Vec::new();
+            while let Some(&(id, &(text, labels))) = pending.peek() {
+                let item = Input::single_group(id, text, labels)?;
+                bytes = bytes.saturating_add(item.frame_bytes());
+                label_count += labels.len();
+                if bytes > MAX_FRAME || label_count > MAX_BATCH_LABELS {
+                    break;
+                }
+                items.push(item);
+                pending.next();
+                if items.len() == batch_max {
+                    break;
+                }
+            }
+            if items.is_empty() {
+                return Err(ExtractorError::InferenceFailed {
+                    reason: "classifier row exceeds frame limit".into(),
+                });
+            }
             let request = Request {
                 batch_id: self.inner.next_batch.fetch_add(1, Relaxed),
                 model: &self.inner.config.model,
-                labels,
                 threshold: self.threshold,
-                items: group
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (text, _))| Input {
-                        memory_id: self.ids[rows.len() + index].raw().to_be_bytes(),
-                        text,
-                    })
-                    .collect(),
+                items,
             };
-            self.classify_group(request, &mut rows)?;
-            pending = rest;
+            self.classify_frame(
+                request,
+                budget.map(ClassifyBudget::deadline),
+                usize::MAX,
+                classified_span,
+                &mut rows,
+            )?;
         }
         Ok(rows)
     }
 
-    fn classify_group(
+    fn classify_frame<T>(
         &self,
         request: Request<'_>,
-        rows: &mut Vec<ClassifyRow>,
+        deadline: Option<Instant>,
+        max_findings: usize,
+        materialize: impl Fn(DetectedMatch, &str, &str) -> T,
+        rows: &mut Vec<ClassifyRow<T>>,
     ) -> Result<(), ExtractorError> {
         let mut pending = vec![request];
         let mut split = false;
         while let Some(mut request) = pending.pop() {
-            let mut response = match self.inner.exchange(&request) {
+            let mut response = match self.inner.exchange(&request, deadline) {
                 Ok(response) => response.items,
                 Err(error @ (ExchangeError::ProgressStall | ExchangeError::BatchDeadline)) => {
-                    if request.items.len() == 1 {
-                        rows.push(Err(error.into_error()));
+                    if request.items.len() == 1 || deadline.is_some_and(|end| Instant::now() >= end)
+                    {
+                        let error = error.into_error();
+                        rows.extend(request.items.iter().map(|_| Err(error.clone())));
                     } else {
                         self.inner.metrics.batch_splits.inc();
                         let right = request.items.split_off(request.items.len() / 2);
@@ -996,73 +1129,133 @@ impl ExtractionWorkerClient {
                 let index = response
                     .binary_search_by_key(&input.memory_id, |item| item.memory_id)
                     .map_err(|_| unavailable("internal", "classifier response omitted a memory"))?;
-                let item = &mut response[index];
-                let row = match (item.spans.take(), item.err.take()) {
-                    (Some(spans), None) => Ok(spans
-                        .into_iter()
-                        .map(|span| decode_span(span, input.text, request.labels))
-                        .collect::<Result<Vec<_>, _>>()?),
-                    (None, Some(error))
-                        if matches!(error.code, Code::MemoryLimit) && error.retryable =>
-                    {
-                        Err(error.into_error("item"))
-                    }
-                    _ => return Err(unavailable("internal", "invalid classifier item outcome")),
-                };
-                rows.push(row);
+                let groups = std::mem::take(&mut response[index].groups);
+                rows.push(decode_groups(groups, &input, max_findings, &materialize));
             }
         }
         Ok(())
     }
 }
 
-fn frame_width(
-    inputs: &[(&str, &[&str])],
-    labels: &[&str],
-    model: &str,
-    limit: usize,
-) -> Result<usize, ExtractorError> {
-    // Reserve space for the CBOR envelope, string headers, and row IDs.
-    let mut bytes = labels
-        .iter()
-        .fold(128_usize.saturating_add(model.len()), |size, label| {
-            size.saturating_add(9).saturating_add(label.len())
-        });
-    let width = inputs
-        .iter()
-        .take(limit)
-        .take_while(|(text, candidate)| {
-            bytes = bytes.saturating_add(64).saturating_add(text.len());
-            candidate == &labels && bytes <= MAX_FRAME
-        })
-        .count();
-    if width == 0 {
-        return Err(ExtractorError::InferenceFailed {
-            reason: "classifier row exceeds frame limit".into(),
-        });
+fn decode_groups<T>(
+    mut groups: Vec<GroupOutput>,
+    input: &Input<'_>,
+    max_findings: usize,
+    materialize: impl Fn(DetectedMatch, &str, &str) -> T,
+) -> ClassifyRow<T> {
+    if groups.len() != input.groups.len() {
+        return Err(unavailable(
+            "internal",
+            "incomplete classifier response groups",
+        ));
     }
-    Ok(width)
+    groups.sort_unstable_by_key(|group| group.group_id);
+    let mut findings = Vec::with_capacity(groups.len());
+    let mut remaining = max_findings;
+    for (group, expected) in groups.into_iter().zip(&input.groups) {
+        if group.group_id != expected.group_id {
+            return Err(unavailable(
+                "internal",
+                "unexpected classifier response group",
+            ));
+        }
+        let spans = match (group.spans, group.err) {
+            (Some(spans), None) => spans,
+            (None, Some(error)) => return Err(error.into_error("group")),
+            _ => return Err(unavailable("internal", "invalid classifier group outcome")),
+        };
+        remaining = remaining
+            .checked_sub(spans.len())
+            .ok_or(ExtractorError::ResourceLimit {
+                index: 0,
+                limit: "classifier findings",
+            })?;
+        findings.push(
+            spans
+                .into_iter()
+                .map(|span| decode_span(span, input.text, &expected.labels, &materialize))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
+    Ok(findings)
 }
 
-fn decode_span(span: Span, text: &str, labels: &[&str]) -> Result<ClassifiedSpan, ExtractorError> {
-    let start = span.start as usize;
-    let end = span.end as usize;
-    let surface = text.get(start..end).filter(|s| !s.is_empty());
-    let Some(surface) = surface
-        .filter(|_| labels.contains(&span.label.as_str()) && (0.0..=1.0).contains(&span.score))
-    else {
-        return Err(unavailable("internal", "invalid classifier response span"));
+fn ungroup(row: ClassifyRow<ClassifiedSpan>) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
+    row.map(|mut groups| groups.pop().unwrap_or_default())
+}
+
+fn decode_span<T>(
+    span: Span,
+    text: &str,
+    labels: &[Label<'_>],
+    materialize: impl Fn(DetectedMatch, &str, &str) -> T,
+) -> Result<T, ExtractorError> {
+    let invalid = || unavailable("internal", "invalid classifier response span");
+    let range = SourceSpan::new(span.start, span.end).map_err(|_| invalid())?;
+    let surface = range.slice(text).map_err(|_| invalid())?;
+    let label = labels
+        .binary_search_by_key(&span.label_id, |label| label.label_id)
+        .map_err(|_| invalid())?;
+    if !(0.0..=1.0).contains(&span.score) {
+        return Err(invalid());
+    }
+    let finding = DetectedMatch {
+        label: DetectionLabelId(span.label_id),
+        span: range,
+        score: span.score,
     };
-    Ok(ClassifiedSpan {
-        label: span.label,
+    Ok(materialize(finding, surface, labels[label].prompt))
+}
+
+fn classified_span(finding: DetectedMatch, surface: &str, prompt: &str) -> ClassifiedSpan {
+    ClassifiedSpan {
+        label: prompt.to_owned(),
         text: surface.to_owned(),
-        char_start: start,
-        char_end: end,
-        confidence: span.score,
-    })
+        char_start: finding.span.start() as usize,
+        char_end: finding.span.end() as usize,
+        confidence: finding.score,
+    }
 }
 
 impl ClassifierModel for ExtractionWorkerClient {
+    fn predict_grouped(
+        &self,
+        request: &mut GroupedClassifyRequest,
+        budget: &ClassifyBudget,
+    ) -> Result<GroupedClassifyOutcome, ExtractorError> {
+        if budget.is_spent() || Instant::now() >= request.deadline() {
+            return Ok(request.defer());
+        }
+        let input = Input::new(
+            request.memory_id(),
+            request.text(),
+            request.groups().iter().map(|group| {
+                group.iter().map(|label| Label {
+                    label_id: label.id.0,
+                    prompt: &label.prompt,
+                })
+            }),
+        )?;
+        let frame = Request {
+            batch_id: self.inner.next_batch.fetch_add(1, Relaxed),
+            model: &self.inner.config.model,
+            threshold: self.threshold,
+            items: vec![input],
+        };
+        let mut rows = Vec::with_capacity(1);
+        self.classify_frame(
+            frame,
+            Some(request.deadline().min(budget.deadline())),
+            request.max_findings(),
+            |finding, _, _| finding,
+            &mut rows,
+        )?;
+        let groups = rows
+            .pop()
+            .ok_or_else(|| unavailable("internal", "classifier response omitted a memory"))??;
+        Ok(GroupedClassifyOutcome::Complete(groups))
+    }
+
     fn predict(&self, text: &str, labels: &[&str]) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
         self.predict_batch(&[(text, labels)])
             .map(|mut rows| rows.remove(0))
@@ -1072,7 +1265,10 @@ impl ClassifierModel for ExtractionWorkerClient {
         &self,
         inputs: &[(&str, &[&str])],
     ) -> Result<Vec<Vec<ClassifiedSpan>>, ExtractorError> {
-        self.classify(inputs, None)?.into_iter().collect()
+        self.classify(inputs, None)?
+            .into_iter()
+            .map(ungroup)
+            .collect()
     }
 
     fn predict_batch_within(
@@ -1080,7 +1276,10 @@ impl ClassifierModel for ExtractionWorkerClient {
         inputs: &[(&str, &[&str])],
         budget: &ClassifyBudget,
     ) -> Result<ClassifyOutcome, ExtractorError> {
-        let mut rows = self.classify(inputs, Some(budget))?.into_iter();
+        let mut rows = self
+            .classify(inputs, Some(budget))?
+            .into_iter()
+            .map(ungroup);
         Ok(ClassifyOutcome::from_result_rows(
             inputs.iter().map(|_| rows.next()),
         ))

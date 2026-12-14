@@ -78,7 +78,6 @@ mod worker_defaults {
         DEFAULT_MAX_EFFECT_MEMORIES as MAX_EFFECT_MEMORIES,
         DEFAULT_MAX_RELATED_STATEMENTS as MAX_RELATED_STATEMENTS,
         DEFAULT_TEMPORAL_EDGE_TOPICAL_THRESHOLD as TEMPORAL_EDGE_TOPICAL_THRESHOLD,
-        DEFAULT_WHITELIST_QNAMES as WHITELIST_QNAMES,
     };
 }
 
@@ -116,13 +115,6 @@ mod worker_defaults {
     pub fn extractor_max_transient_attempts() -> u8 {
         48
     }
-    pub const WHITELIST_QNAMES: &[(&str, &str)] = &[
-        ("brain", "caused_by"),
-        ("brain", "triggered"),
-        ("brain", "led_to"),
-        ("brain", "resulted_in"),
-        ("brain", "because_of"),
-    ];
 }
 
 // ----------------------------------------------------------------------------
@@ -1704,11 +1696,10 @@ pub struct CausalEdgeWorkerConfig {
     /// signal.
     #[serde(default = "default_causal_edge_min_confidence")]
     pub min_confidence: f32,
-    /// Predicate qnames whose presence triggers causal derivation.
-    /// Each entry is `"namespace:name"`. No-schema deployments
-    /// inherit the brain defaults but resolve to an empty set against
-    /// their predicate table.
-    #[serde(default = "default_causal_edge_whitelist")]
+    /// Explicitly configured predicate qnames eligible for causal
+    /// derivation. Each entry is `"namespace:name"` and must resolve
+    /// against the schema. The list defaults to empty.
+    #[serde(default)]
     pub whitelist_qnames: Vec<String>,
     /// Per-statement cap on effect-side memories drawn from the
     /// causal statement's own evidence.
@@ -1735,7 +1726,7 @@ impl Default for CausalEdgeWorkerConfig {
             interval_ms: default_causal_edge_interval_ms(),
             batch_size: default_causal_edge_batch_size(),
             min_confidence: default_causal_edge_min_confidence(),
-            whitelist_qnames: default_causal_edge_whitelist(),
+            whitelist_qnames: Vec::new(),
             max_effect_memories_per_statement: default_causal_edge_max_effect_memories(),
             max_cause_memories_per_statement: default_causal_edge_max_cause_memories(),
             max_related_statements_per_entity: default_causal_edge_max_related_statements(),
@@ -1755,12 +1746,6 @@ fn default_causal_edge_batch_size() -> usize {
 }
 fn default_causal_edge_min_confidence() -> f32 {
     0.6
-}
-fn default_causal_edge_whitelist() -> Vec<String> {
-    worker_defaults::WHITELIST_QNAMES
-        .iter()
-        .map(|(ns, name)| format!("{ns}:{name}"))
-        .collect()
 }
 fn default_causal_edge_max_effect_memories() -> usize {
     worker_defaults::MAX_EFFECT_MEMORIES

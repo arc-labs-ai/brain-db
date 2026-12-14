@@ -11,9 +11,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::machine::StatsScanExecutor;
+use crate::machine::{SchemaResourceLimits, SchemaShardBudget, StatsScanExecutor};
 use crate::network::auth::AuthStore;
 use brain_core::{MemoryId, NamespaceId, RequestId, SessionId, SpaceId, TrustTier};
+use brain_metadata::space_schema::SystemSchemaBaseline;
 use brain_metadata::tables::memory::MemorySubject;
 use brain_metadata::{
     apply_transition, Obligation, PlacementState, ProgressChange, SpacePlacement, SpacePlacements,
@@ -45,6 +46,7 @@ use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 use brain_workers::workers::DerivationMemberOutcome;
 use redb::ReadableTable;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[cfg(test)]
 use {
     brain_core::{EntityId, ExtractorId, StatementId, StatementKind, SubjectId},
@@ -156,9 +158,68 @@ pub struct SpaceOperations {
     hints: SpaceWorkHints,
     statement_vectors: Option<Arc<StatementVectorShard>>,
     derivation_backlog: SpaceDerivationBacklog,
+    schema_admission: Option<SchemaAdmission>,
     recall_accesses: usage::RecallAccesses,
     #[cfg(feature = "wal-crash-test-hooks")]
     wal_sync_marker: Option<PathBuf>,
+}
+
+/// A shard's shared admission for schema mutation, snapshots and rebuild pages.
+struct SchemaAdmission {
+    budget: SchemaShardBudget,
+    validation: Arc<Semaphore>,
+}
+
+/// Retains the preparation charge until the caller disposes of its result.
+struct SchemaPreparation {
+    _seat: OwnedSemaphorePermit,
+    _memory: brain_core::CacheGrant,
+}
+
+impl SchemaAdmission {
+    fn new(budget: SchemaShardBudget) -> Self {
+        let validation = Arc::new(Semaphore::new(budget.validation_slots().get()));
+        Self { budget, validation }
+    }
+
+    async fn prepare<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        work: impl FnOnce(SchemaResourceLimits, &Arc<SystemSchemaBaseline>, Instant) -> Result<T, OpError>
+            + Send
+            + 'static,
+    ) -> Result<(T, SchemaPreparation), OpError> {
+        check_schema_deadline(deadline)?;
+        let seat = Arc::clone(&self.validation)
+            .try_acquire_owned()
+            .map_err(|_| OpError::Overloaded("schema validation is at capacity".into()))?;
+        let memory = self
+            .budget
+            .reserve_preparation()
+            .map_err(|error| OpError::Overloaded(error.to_string()))?;
+        let admission = SchemaPreparation {
+            _seat: seat,
+            _memory: memory,
+        };
+        let limits = self.budget.limits();
+        let baseline = Arc::clone(self.budget.baseline());
+        blocking_storage(move || {
+            check_schema_deadline(deadline)?;
+            let result = work(limits, baseline.compiled(), deadline);
+            check_schema_deadline(deadline)?;
+            Ok((result?, admission))
+        })
+        .await
+    }
+}
+
+fn check_schema_deadline(deadline: Instant) -> Result<(), OpError> {
+    if Instant::now() >= deadline {
+        return Err(OpError::Overloaded(
+            "schema preparation deadline elapsed".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Content facts prepared before embedding or memory identifier allocation.
@@ -344,10 +405,16 @@ impl SpaceOperations {
             hints: SpaceWorkHints::new(),
             statement_vectors: None,
             derivation_backlog: SpaceDerivationBacklog::default(),
+            schema_admission: None,
             recall_accesses: usage::RecallAccesses::default(),
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
         })
+    }
+
+    pub fn with_schema_budget(mut self, budget: SchemaShardBudget) -> Self {
+        self.schema_admission = Some(SchemaAdmission::new(budget));
+        self
     }
 
     #[cfg(feature = "wal-crash-test-hooks")]

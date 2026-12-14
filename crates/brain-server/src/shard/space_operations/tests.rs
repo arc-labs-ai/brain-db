@@ -1964,7 +1964,7 @@ fn spawn_two_namespace_shard(
         open_namespace_stores_per_shard: 2,
         ..*brain_core::bounds::active()
     };
-    super::super::spawn_shard_with_bounds(0, config, &bounds).unwrap()
+    super::super::spawn_shard_with_bounds(0, config, &bounds, None).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

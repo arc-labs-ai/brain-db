@@ -1,46 +1,44 @@
-//! The declarations a space schema holds and the bounds they live within.
+//! Typed declarations of an exact-space user overlay.
 
-use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::{Borrow, Cow};
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
 use std::fmt;
 
 use brain_core::StatementKind;
-use brain_protocol::schema::validator::{validate_predicate_name, validate_relation_type_name};
+use brain_protocol::schema::ast::{
+    AttributeDecl, CardinalityAst, DetectionLabelGroup, EntityTypeDef, LiteralValue,
+    ObjectTypeDecl, PredicateDef, RelationTypeDef, Schema, SchemaItem, StatementKindAst,
+};
+use brain_protocol::schema::validator::{
+    validate_predicate_name, validate_relation_type_name, ValidatedSchema,
+};
 
 use super::SpaceSchemaInvalid;
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 
-/// The most entity types one space schema declares.
 pub const MAX_SPACE_ENTITY_TYPES: usize = 256;
-/// The most predicates one space schema declares.
 pub const MAX_SPACE_PREDICATES: usize = 1024;
-/// The most relation types one space schema declares.
 pub const MAX_SPACE_RELATION_TYPES: usize = 256;
-/// The most names one drop removes: every declaration a schema can hold.
-pub const MAX_SPACE_DROP_NAMES: usize =
-    MAX_SPACE_ENTITY_TYPES + MAX_SPACE_PREDICATES + MAX_SPACE_RELATION_TYPES;
+pub const MAX_SPACE_LABEL_GROUPS: usize = u16::MAX as usize + 1;
+pub const MAX_SPACE_DROP_NAMES: usize = MAX_SPACE_ENTITY_TYPES
+    + MAX_SPACE_PREDICATES
+    + MAX_SPACE_RELATION_TYPES
+    + MAX_SPACE_LABEL_GROUPS;
 
-/// A declaration's `"<namespace>:<name>"`. The namespace is a valid namespace
-/// name other than the reserved system one; the name starts with a letter or
-/// digit and continues with letters, digits, `_` or `-`.
+/// A user declaration's qualified name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QualifiedName(String);
 
 impl QualifiedName {
     pub fn new(qualified: &str) -> Result<Self, SpaceSchemaInvalid> {
-        let invalid = |reason: String| SpaceSchemaInvalid::Name {
-            name: qualified.to_owned(),
-            reason,
-        };
-        let Some((namespace, name)) = qualified.split_once(':') else {
-            return Err(invalid("must be <namespace>:<name>".to_owned()));
-        };
-        brain_core::validate_namespace_name(namespace)
-            .map_err(|error| invalid(format!("namespace {error}")))?;
-        if namespace == SYSTEM_SCHEMA_NAMESPACE {
+        validate_qualified(qualified)?;
+        if qualified
+            .split_once(':')
+            .is_some_and(|(namespace, _)| namespace == SYSTEM_SCHEMA_NAMESPACE)
+        {
             return Err(SpaceSchemaInvalid::ReservedNamespace(qualified.to_owned()));
         }
-        validate_predicate_name(name).map_err(|error| invalid(format!("name {error}")))?;
         Ok(Self(qualified.to_owned()))
     }
 
@@ -49,13 +47,28 @@ impl QualifiedName {
         &self.0
     }
 
-    /// The part after the namespace.
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        self.0.split_once(':').expect("qualified name").0
+    }
+
     #[must_use]
     pub fn local_name(&self) -> &str {
-        self.0
-            .split_once(':')
-            .map_or(self.0.as_str(), |(_, name)| name)
+        self.0.split_once(':').expect("qualified name").1
     }
+}
+
+fn validate_qualified(qualified: &str) -> Result<(), SpaceSchemaInvalid> {
+    let invalid = |reason: String| SpaceSchemaInvalid::Name {
+        name: qualified.to_owned(),
+        reason,
+    };
+    let Some((namespace, name)) = qualified.split_once(':') else {
+        return Err(invalid("must be <namespace>:<name>".to_owned()));
+    };
+    brain_core::validate_namespace_name(namespace)
+        .map_err(|error| invalid(format!("namespace {error}")))?;
+    validate_predicate_name(name).map_err(|error| invalid(format!("name {error}")))
 }
 
 impl Borrow<str> for QualifiedName {
@@ -70,88 +83,144 @@ impl fmt::Display for QualifiedName {
     }
 }
 
-/// How many values a predicate holds per subject.
+/// The number of current values a predicate admits per subject.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PredicateCardinality {
-    /// One current value: a new claim supersedes the prior one. This is what
-    /// the predicate registry records as stateful.
     Single,
-    /// Values accumulate.
     Multi,
 }
 
-/// A predicate a space declares.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PredicateDecl {
-    name: QualifiedName,
-    cardinality: PredicateCardinality,
-    volatile: bool,
-    kind: Option<StatementKind>,
+impl PredicateCardinality {
+    pub fn of(definition: &PredicateDef) -> Self {
+        if definition.resolved_stateful() {
+            Self::Single
+        } else {
+            Self::Multi
+        }
+    }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PredicateDecl {
+    name: QualifiedName,
+    definition: PredicateDef,
+}
+
+impl Eq for PredicateDecl {}
+
 impl PredicateDecl {
-    /// `kind` constrains the predicate's claims to one built-in kind; `None`
-    /// admits every kind. A user-declared kind is refused.
     pub fn new(
         name: QualifiedName,
         cardinality: PredicateCardinality,
         volatile: bool,
         kind: Option<StatementKind>,
     ) -> Result<Self, SpaceSchemaInvalid> {
-        if let Some(kind) = kind {
-            if !kind.is_builtin() {
-                return Err(SpaceSchemaInvalid::CustomKind(kind.as_u8()));
-            }
-        }
-        Ok(Self {
-            name,
-            cardinality,
-            volatile,
+        let kind = match kind {
+            None => StatementKindAst::Any,
+            Some(StatementKind::Fact) => StatementKindAst::Fact,
+            Some(StatementKind::Preference) => StatementKindAst::Preference,
+            Some(StatementKind::Event) => StatementKindAst::Event,
+            Some(StatementKind::Attribute) => StatementKindAst::Attribute,
+            Some(StatementKind::Relation) => StatementKindAst::Relation,
+            Some(StatementKind::Directive) => StatementKindAst::Directive,
+            Some(StatementKind::Custom(byte)) => return Err(SpaceSchemaInvalid::CustomKind(byte)),
+        };
+        let definition = PredicateDef {
+            name: name.local_name().to_owned(),
             kind,
-        })
+            subject: None,
+            object: ObjectTypeDecl::Any,
+            roles: Vec::new(),
+            aliases: Vec::new(),
+            inverse: None,
+            relation: None,
+            fact_types: Vec::new(),
+            stateful: Some(cardinality == PredicateCardinality::Single),
+            volatile,
+            description: None,
+            retention: None,
+        };
+        Ok(Self { name, definition })
+    }
+
+    #[must_use]
+    pub fn definition(&self) -> &PredicateDef {
+        &self.definition
     }
 
     #[must_use]
     pub fn name(&self) -> &QualifiedName {
         &self.name
     }
+
     #[must_use]
     pub fn cardinality(&self) -> PredicateCardinality {
-        self.cardinality
+        PredicateCardinality::of(&self.definition)
     }
-    /// A single-valued predicate retires its prior claim on write.
+
     #[must_use]
     pub fn is_stateful(&self) -> bool {
-        self.cardinality == PredicateCardinality::Single
+        self.definition.resolved_stateful()
     }
-    /// The value legitimately changes over time, so a later `valid_from`
-    /// supersedes rather than contests.
+
     #[must_use]
     pub fn volatile(&self) -> bool {
-        self.volatile
+        self.definition.volatile
     }
+
     #[must_use]
     pub fn kind(&self) -> Option<StatementKind> {
-        self.kind
+        match self.definition.kind {
+            StatementKindAst::Any => None,
+            StatementKindAst::Fact => Some(StatementKind::Fact),
+            StatementKindAst::Preference => Some(StatementKind::Preference),
+            StatementKindAst::Event => Some(StatementKind::Event),
+            StatementKindAst::Attribute => Some(StatementKind::Attribute),
+            StatementKindAst::Relation => Some(StatementKind::Relation),
+            StatementKindAst::Directive => Some(StatementKind::Directive),
+        }
     }
 }
 
-/// A relation type a space declares. An absent endpoint admits any entity
-/// type; a named one is a type the space declares or a system type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RelationTypeDecl {
     name: QualifiedName,
-    from: Option<String>,
-    to: Option<String>,
+    definition: RelationTypeDef,
 }
 
+impl Eq for RelationTypeDecl {}
+
 impl RelationTypeDecl {
-    /// The local name matches `[a-z][a-z0-9_]*`; each named endpoint is a
-    /// qualified entity type name, a `brain:` one included.
     pub fn new(
         name: QualifiedName,
         from: Option<&str>,
         to: Option<&str>,
+    ) -> Result<Self, SpaceSchemaInvalid> {
+        let endpoint = |reference: Option<&str>| {
+            reference
+                .map(|reference| {
+                    validate_qualified(reference)?;
+                    Ok::<_, SpaceSchemaInvalid>(reference.to_owned())
+                })
+                .transpose()
+                .map(|reference| reference.unwrap_or_else(|| "Any".into()))
+        };
+        let definition = RelationTypeDef {
+            name: name.local_name().to_owned(),
+            from_type: endpoint(from)?,
+            to_type: endpoint(to)?,
+            cardinality: CardinalityAst::ManyToMany,
+            symmetric: false,
+            hierarchy: None,
+            properties: Vec::new(),
+            description: None,
+        };
+        Self::from_definition(name, definition)
+    }
+
+    fn from_definition(
+        name: QualifiedName,
+        definition: RelationTypeDef,
     ) -> Result<Self, SpaceSchemaInvalid> {
         validate_relation_type_name(name.local_name()).map_err(|error| {
             SpaceSchemaInvalid::Name {
@@ -159,57 +228,42 @@ impl RelationTypeDecl {
                 reason: format!("relation type {error}"),
             }
         })?;
-        Ok(Self {
-            name,
-            from: from.map(endpoint).transpose()?,
-            to: to.map(endpoint).transpose()?,
-        })
+        check_finite_defaults(&name, &definition.properties)?;
+        Ok(Self { name, definition })
+    }
+
+    #[must_use]
+    pub fn definition(&self) -> &RelationTypeDef {
+        &self.definition
     }
 
     #[must_use]
     pub fn name(&self) -> &QualifiedName {
         &self.name
     }
+
     #[must_use]
     pub fn from(&self) -> Option<&str> {
-        self.from.as_deref()
+        (self.definition.from_type != "Any").then_some(self.definition.from_type.as_str())
     }
+
     #[must_use]
     pub fn to(&self) -> Option<&str> {
-        self.to.as_deref()
-    }
-
-    fn endpoints(&self) -> impl Iterator<Item = &str> {
-        self.from.iter().chain(self.to.iter()).map(String::as_str)
+        (self.definition.to_type != "Any").then_some(self.definition.to_type.as_str())
     }
 }
 
-/// A relation endpoint: a system entity type or a valid space one.
-fn endpoint(name: &str) -> Result<String, SpaceSchemaInvalid> {
-    match name.split_once(':') {
-        Some((SYSTEM_SCHEMA_NAMESPACE, local)) => {
-            validate_predicate_name(local).map_err(|error| SpaceSchemaInvalid::Name {
-                name: name.to_owned(),
-                reason: format!("name {error}"),
-            })?;
-            Ok(name.to_owned())
-        }
-        _ => QualifiedName::new(name).map(|name| name.0),
-    }
-}
-
-/// A set of declarations, each name at most once per category and each
-/// category within its bound.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SpaceSchemaDecls {
-    entity_types: BTreeSet<QualifiedName>,
+    entity_types: BTreeMap<QualifiedName, EntityTypeDef>,
+    label_groups: BTreeMap<QualifiedName, DetectionLabelGroup>,
     predicates: BTreeMap<QualifiedName, PredicateDecl>,
     relation_types: BTreeMap<QualifiedName, RelationTypeDecl>,
 }
 
+impl Eq for SpaceSchemaDecls {}
+
 impl SpaceSchemaDecls {
-    /// Refuses a name repeated within a category and a category above its
-    /// bound.
     pub fn new(
         entity_types: Vec<QualifiedName>,
         predicates: Vec<PredicateDecl>,
@@ -217,73 +271,196 @@ impl SpaceSchemaDecls {
     ) -> Result<Self, SpaceSchemaInvalid> {
         let mut decls = Self::default();
         for name in entity_types {
-            if !decls.entity_types.insert(name.clone()) {
-                return Err(SpaceSchemaInvalid::Duplicate(name.0));
-            }
+            let definition = EntityTypeDef {
+                name: name.local_name().to_owned(),
+                ..Default::default()
+            };
+            insert_unique(&mut decls.entity_types, name, definition)?;
         }
         for decl in predicates {
-            if let Some(prior) = decls.predicates.insert(decl.name.clone(), decl) {
-                return Err(SpaceSchemaInvalid::Duplicate(prior.name.0));
-            }
+            insert_unique(&mut decls.predicates, decl.name.clone(), decl)?;
         }
         for decl in relation_types {
-            if let Some(prior) = decls.relation_types.insert(decl.name.clone(), decl) {
-                return Err(SpaceSchemaInvalid::Duplicate(prior.name.0));
-            }
+            insert_unique(&mut decls.relation_types, decl.name.clone(), decl)?;
         }
-        decls
-            .check_bounds()
-            .map_err(|(kind, limit)| SpaceSchemaInvalid::TooMany { kind, limit })?;
+        decls.validate_bounds()?;
         Ok(decls)
     }
 
+    /// Retains the typed vocabulary of one validated user document.
+    pub fn from_schema(schema: ValidatedSchema) -> Result<Self, SpaceSchemaInvalid> {
+        let Schema {
+            namespace, items, ..
+        } = schema.into_schema();
+        let mut decls = Self::default();
+        for item in items {
+            let local_name = match &item {
+                SchemaItem::EntityType(definition) => &definition.name,
+                SchemaItem::DetectionLabelGroup(definition) => &definition.name,
+                SchemaItem::Predicate(definition) => &definition.name,
+                SchemaItem::RelationType(definition) => &definition.name,
+                SchemaItem::Extractor(definition) => {
+                    return Err(unsupported_item(&namespace, &definition.name))
+                }
+                SchemaItem::Kind(definition) => {
+                    return Err(unsupported_item(&namespace, &definition.name))
+                }
+            };
+            decls.insert(
+                QualifiedName::new(&format!("{namespace}:{local_name}"))?,
+                item,
+            )?;
+        }
+        decls.validate_bounds()?;
+        Ok(decls)
+    }
+
+    /// Reconstructs the typed overlay of the owning namespace.
+    pub fn to_schema(&self, namespace: &str) -> Result<Schema, SpaceSchemaInvalid> {
+        for name in self
+            .entity_types
+            .keys()
+            .chain(self.label_groups.keys())
+            .chain(self.predicates.keys())
+            .chain(self.relation_types.keys())
+        {
+            if name.namespace() != namespace {
+                return Err(SpaceSchemaInvalid::Name {
+                    name: name.to_string(),
+                    reason: "is outside the overlay namespace".into(),
+                });
+            }
+        }
+        let items = self
+            .entity_types
+            .values()
+            .cloned()
+            .map(SchemaItem::EntityType)
+            .chain(
+                self.label_groups
+                    .values()
+                    .cloned()
+                    .map(SchemaItem::DetectionLabelGroup),
+            )
+            .chain(
+                self.predicates()
+                    .map(|decl| SchemaItem::Predicate(decl.definition.clone())),
+            )
+            .chain(
+                self.relation_types()
+                    .map(|decl| SchemaItem::RelationType(decl.definition.clone())),
+            )
+            .collect();
+        Ok(Schema {
+            namespace: namespace.to_owned(),
+            items,
+            source: None,
+        })
+    }
+
+    pub fn insert(
+        &mut self,
+        name: QualifiedName,
+        item: SchemaItem,
+    ) -> Result<(), SpaceSchemaInvalid> {
+        match item {
+            SchemaItem::EntityType(definition) if definition.name == name.local_name() => {
+                check_finite_defaults(&name, &definition.attributes)?;
+                insert_unique(&mut self.entity_types, name, definition)
+            }
+            SchemaItem::DetectionLabelGroup(definition) if definition.name == name.local_name() => {
+                insert_unique(&mut self.label_groups, name, definition)
+            }
+            SchemaItem::Predicate(definition) if definition.name == name.local_name() => {
+                insert_unique(
+                    &mut self.predicates,
+                    name.clone(),
+                    PredicateDecl { name, definition },
+                )
+            }
+            SchemaItem::RelationType(definition) if definition.name == name.local_name() => {
+                let decl = RelationTypeDecl::from_definition(name.clone(), definition)?;
+                insert_unique(&mut self.relation_types, name, decl)
+            }
+            _ => Err(SpaceSchemaInvalid::Name {
+                name: name.to_string(),
+                reason: "does not name its declaration".into(),
+            }),
+        }
+    }
+
     pub fn entity_types(&self) -> impl Iterator<Item = &QualifiedName> {
+        self.entity_types.keys()
+    }
+
+    pub fn entity_definitions(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&QualifiedName, &EntityTypeDef)> {
         self.entity_types.iter()
     }
-    pub fn predicates(&self) -> impl Iterator<Item = &PredicateDecl> {
+
+    pub fn label_groups(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&QualifiedName, &DetectionLabelGroup)> {
+        self.label_groups.iter()
+    }
+
+    pub fn predicates(&self) -> impl ExactSizeIterator<Item = &PredicateDecl> {
         self.predicates.values()
     }
-    pub fn relation_types(&self) -> impl Iterator<Item = &RelationTypeDecl> {
+
+    pub fn relation_types(&self) -> impl ExactSizeIterator<Item = &RelationTypeDecl> {
         self.relation_types.values()
     }
+
     #[must_use]
     pub fn predicate(&self, name: &str) -> Option<&PredicateDecl> {
         self.predicates.get(name)
     }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entity_types.is_empty() && self.predicates.is_empty() && self.relation_types.is_empty()
+        self.entity_types.is_empty()
+            && self.label_groups.is_empty()
+            && self.predicates.is_empty()
+            && self.relation_types.is_empty()
     }
 
-    /// `self` with every declaration of `other` added, a same-named one
-    /// replaced.
     #[must_use]
     pub fn merged(&self, other: &Self) -> Self {
         let mut merged = self.clone();
-        merged
-            .entity_types
-            .extend(other.entity_types.iter().cloned());
+        merged.entity_types.extend(
+            other
+                .entity_types
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        merged.label_groups.extend(
+            other
+                .label_groups
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
         merged.predicates.extend(
             other
                 .predicates
                 .iter()
-                .map(|(name, decl)| (name.clone(), decl.clone())),
+                .map(|(key, value)| (key.clone(), value.clone())),
         );
         merged.relation_types.extend(
             other
                 .relation_types
                 .iter()
-                .map(|(name, decl)| (name.clone(), decl.clone())),
+                .map(|(key, value)| (key.clone(), value.clone())),
         );
         merged
     }
 
-    /// `self` without the named declarations. A name no category holds is
-    /// returned as the error.
     pub fn without(&self, names: &[QualifiedName]) -> Result<Self, QualifiedName> {
         let mut kept = self.clone();
         for name in names {
-            let removed = kept.entity_types.remove(name)
+            let removed = kept.entity_types.remove(name).is_some()
+                | kept.label_groups.remove(name).is_some()
                 | kept.predicates.remove(name).is_some()
                 | kept.relation_types.remove(name).is_some();
             if !removed {
@@ -293,32 +470,92 @@ impl SpaceSchemaDecls {
         Ok(kept)
     }
 
-    /// The category above its bound, with the bound.
     pub fn check_bounds(&self) -> Result<(), (&'static str, usize)> {
-        if self.entity_types.len() > MAX_SPACE_ENTITY_TYPES {
-            return Err(("entity types", MAX_SPACE_ENTITY_TYPES));
-        }
-        if self.predicates.len() > MAX_SPACE_PREDICATES {
-            return Err(("predicates", MAX_SPACE_PREDICATES));
-        }
-        if self.relation_types.len() > MAX_SPACE_RELATION_TYPES {
-            return Err(("relation types", MAX_SPACE_RELATION_TYPES));
+        for (kind, count, limit) in [
+            (
+                "entity types",
+                self.entity_types.len(),
+                MAX_SPACE_ENTITY_TYPES,
+            ),
+            (
+                "label groups",
+                self.label_groups.len(),
+                MAX_SPACE_LABEL_GROUPS,
+            ),
+            ("predicates", self.predicates.len(), MAX_SPACE_PREDICATES),
+            (
+                "relation types",
+                self.relation_types.len(),
+                MAX_SPACE_RELATION_TYPES,
+            ),
+        ] {
+            if count > limit {
+                return Err((kind, limit));
+            }
         }
         Ok(())
     }
 
-    /// The first relation endpoint that names a space entity type this
-    /// schema does not declare, as `(relation, endpoint)`.
+    pub fn validate_bounds(&self) -> Result<(), SpaceSchemaInvalid> {
+        self.check_bounds()
+            .map_err(|(kind, limit)| SpaceSchemaInvalid::TooMany { kind, limit })
+    }
+
     pub fn undeclared_endpoint(&self) -> Option<(String, String)> {
-        self.relation_types.values().find_map(|relation| {
+        self.relation_types().find_map(|relation| {
             relation
-                .endpoints()
-                .find(|endpoint| {
-                    endpoint.split_once(':').map(|(namespace, _)| namespace)
-                        != Some(SYSTEM_SCHEMA_NAMESPACE)
-                        && !self.entity_types.contains(*endpoint)
+                .from()
+                .into_iter()
+                .chain(relation.to())
+                .find_map(|endpoint| {
+                    let qualified = if endpoint.contains(':') {
+                        Cow::Borrowed(endpoint)
+                    } else {
+                        Cow::Owned(format!("{}:{endpoint}", relation.name.namespace()))
+                    };
+                    (!qualified
+                        .split_once(':')
+                        .is_some_and(|(namespace, _)| namespace == SYSTEM_SCHEMA_NAMESPACE)
+                        && !self.entity_types.contains_key(qualified.as_ref()))
+                    .then(|| (relation.name.to_string(), qualified.into_owned()))
                 })
-                .map(|endpoint| (relation.name.0.clone(), endpoint.to_owned()))
         })
+    }
+}
+
+fn insert_unique<T>(
+    declarations: &mut BTreeMap<QualifiedName, T>,
+    name: QualifiedName,
+    declaration: T,
+) -> Result<(), SpaceSchemaInvalid> {
+    match declarations.entry(name) {
+        Entry::Vacant(entry) => {
+            entry.insert(declaration);
+            Ok(())
+        }
+        Entry::Occupied(entry) => Err(SpaceSchemaInvalid::Duplicate(entry.key().to_string())),
+    }
+}
+
+fn check_finite_defaults(
+    name: &QualifiedName,
+    attrs: &[AttributeDecl],
+) -> Result<(), SpaceSchemaInvalid> {
+    if attrs
+        .iter()
+        .any(|attr| matches!(attr.default, Some(LiteralValue::Number(value)) if !value.is_finite()))
+    {
+        return Err(SpaceSchemaInvalid::Name {
+            name: name.to_string(),
+            reason: "has a non-finite numeric default".into(),
+        });
+    }
+    Ok(())
+}
+
+fn unsupported_item(namespace: &str, name: &str) -> SpaceSchemaInvalid {
+    SpaceSchemaInvalid::Name {
+        name: format!("{namespace}:{name}"),
+        reason: "is outside the exact-space vocabulary".into(),
     }
 }

@@ -1026,8 +1026,8 @@ pub struct CausalEdgeSpawnConfig {
     pub interval_ms: u64,
     pub batch_size: usize,
     pub min_confidence: f32,
-    /// `(namespace, name)` pairs. Empty list → worker still spawns
-    /// but produces no edges (no causal vocabulary).
+    /// Explicit `(namespace, name)` pairs. An empty list permits no
+    /// causal-edge derivation.
     pub whitelist_qnames: Vec<(String, String)>,
     pub max_effect_memories_per_statement: usize,
     pub max_cause_memories_per_statement: usize,
@@ -1042,10 +1042,7 @@ impl Default for CausalEdgeSpawnConfig {
             interval_ms: 200,
             batch_size: 64,
             min_confidence: 0.6,
-            whitelist_qnames: brain_workers::DEFAULT_WHITELIST_QNAMES
-                .iter()
-                .map(|(ns, name)| ((*ns).to_owned(), (*name).to_owned()))
-                .collect(),
+            whitelist_qnames: Vec::new(),
             max_effect_memories_per_statement: brain_workers::DEFAULT_MAX_EFFECT_MEMORIES,
             max_cause_memories_per_statement: brain_workers::DEFAULT_MAX_CAUSE_MEMORIES,
             max_related_statements_per_entity: brain_workers::DEFAULT_MAX_RELATED_STATEMENTS,
@@ -5129,13 +5126,23 @@ pub fn spawn_shard(
     shard_id: ShardId,
     cfg: ShardSpawnConfig,
 ) -> Result<(ShardHandle, ShardJoiner), ShardError> {
-    spawn_shard_with_bounds(shard_id, cfg, brain_core::bounds::active())
+    spawn_shard_with_bounds(shard_id, cfg, brain_core::bounds::active(), None)
+}
+
+/// Start a shard with its own grant from the boot schema budget.
+pub fn spawn_shard_with_schema_budget(
+    shard_id: ShardId,
+    cfg: ShardSpawnConfig,
+    budget: crate::machine::SchemaShardBudget,
+) -> Result<(ShardHandle, ShardJoiner), ShardError> {
+    spawn_shard_with_bounds(shard_id, cfg, brain_core::bounds::active(), Some(budget))
 }
 
 fn spawn_shard_with_bounds(
     shard_id: ShardId,
     cfg: ShardSpawnConfig,
     bounds: &brain_core::bounds::MachineBounds,
+    schema_budget: Option<crate::machine::SchemaShardBudget>,
 ) -> Result<(ShardHandle, ShardJoiner), ShardError> {
     let init_started = std::time::Instant::now();
     let span = tracing::info_span!("shard", shard_id);
@@ -6059,7 +6066,13 @@ fn spawn_shard_with_bounds(
                 lexical_repair_faults,
                 stats_scans.clone(),
             )
-            .map(|operations| operations.with_statement_vectors(cfg.statement_vectors.clone()));
+            .map(|operations| {
+                let operations = operations.with_statement_vectors(cfg.statement_vectors.clone());
+                match schema_budget {
+                    Some(budget) => operations.with_schema_budget(budget),
+                    None => operations,
+                }
+            });
             let space_operations = match space_operations {
                 Ok(space_operations) => space_operations,
                 Err(error) => {
@@ -11324,7 +11337,7 @@ mod tests {
         let cfg = stub_spawn_config(dir.path())
             .with_key_sources(Arc::new(FixtureKeySources))
             .with_runtime_memory(&boot, 0);
-        let (handle, joiner) = spawn_shard_with_bounds(0, cfg, &bounds).expect("spawn");
+        let (handle, joiner) = spawn_shard_with_bounds(0, cfg, &bounds, None).expect("spawn");
         let stores = handle.namespace_stores.as_ref().unwrap();
         let namespaces: Vec<_> = (0..=capacity)
             .map(|n| {
@@ -11441,7 +11454,7 @@ mod tests {
         let (opened, opens) = flume::unbounded();
         let cfg = stub_spawn_config(dir.path()).with_key_sources(Arc::new(RecordingKeys(opened)));
         let bounds = fixture_namespace_bounds(2);
-        let (handle, joiner) = spawn_shard_with_bounds(7, cfg, &bounds).expect("spawn");
+        let (handle, joiner) = spawn_shard_with_bounds(7, cfg, &bounds, None).expect("spawn");
         let wait = std::time::Duration::from_secs(5);
         for _ in 0..expected {
             let thread = opens.recv_timeout(wait).expect("namespace open");

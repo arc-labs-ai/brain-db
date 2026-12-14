@@ -19,6 +19,7 @@
 //! claim in a space with an active schema must name a predicate that schema
 //! declares, with the kind it declares when it declares one.
 
+mod active;
 mod body;
 mod decl;
 mod rebuild;
@@ -44,6 +45,10 @@ use crate::statement::StatementOpError;
 use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::scope::{DeclScope, RowScope, SPACE_BASE};
 
+pub use active::{
+    ActiveSchemaError, ActiveSchemaSnapshot, PreparedSchemaActivation, SchemaSnapshotLimits,
+    SystemSchemaBaseline,
+};
 pub use body::SpaceSchemaBodyError;
 pub use decl::{
     PredicateCardinality, PredicateDecl, QualifiedName, RelationTypeDecl, SpaceSchemaDecls,

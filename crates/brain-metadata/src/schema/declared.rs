@@ -17,6 +17,24 @@
 //! namespace and only ever reads that namespace's schema row. Chained user
 //! vocabulary readers exclude the system `brain` namespace.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use brain_core::nodes::assertion::{FactType, SlotRole};
+use brain_core::nodes::assertion_derivation::{
+    AssertionPredicateDef, AssertionRole, AssertionSchema, DerivationError, DetectionLabel,
+    DetectionLabelGroup, DetectionLabelId, DetectionLabels, LabelGroupKind, RelationProjection,
+    RoleMultiplicity, RoleValueKind, ScalarKind, SchemaViewLimits,
+};
+use brain_core::{EntityTypeId, PredicateId, RelationTypeId};
+use brain_protocol::schema::ast::{
+    FactTypeAst, LabelGroupKind as GroupKindAst, RoleMultiplicity as MultiplicityAst,
+    RoleValueShape, SubjectTypeDecl,
+};
+use brain_protocol::schema::validator::{predicate_surface_key, SCHEMA_NAME_MAX_LEN};
+
+use crate::space_schema::{ActiveSchemaSnapshot, PredicateCardinality};
+
 use brain_protocol::schema::{
     AttrType, CardinalityAst, EntityTypeDef, ObjectTypeDecl, PredicateDef, RelationTypeDef, Schema,
     SchemaItem, StatementKindAst,
@@ -29,6 +47,489 @@ use crate::tables::schema_version::{
     SchemaVersionRow, SCHEMA_ACTIVE_VERSIONS_TABLE, SCHEMA_VERSIONS_TABLE,
 };
 use crate::tables::scope::DeclScope;
+
+/// Registry IDs assigned to the qualified keys of a checked activation.
+#[derive(Debug, Default)]
+pub struct DeclaredSchemaIds {
+    entities: BTreeMap<String, EntityTypeId>,
+    predicates: BTreeMap<String, PredicateId>,
+    relations: BTreeMap<String, RelationTypeId>,
+}
+
+impl DeclaredSchemaIds {
+    pub fn new(
+        entities: BTreeMap<String, EntityTypeId>,
+        predicates: BTreeMap<String, PredicateId>,
+        relations: BTreeMap<String, RelationTypeId>,
+    ) -> Self {
+        Self {
+            entities,
+            predicates,
+            relations,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum VocabularyError {
+    #[error("active declaration {0:?} has no canonical ID")]
+    MissingId(String),
+    #[error("active declaration {0:?} has a zero canonical ID")]
+    ZeroId(String),
+    #[error("active declarations share a canonical ID at {0:?}")]
+    DuplicateId(String),
+    #[error("predicate surface {0:?} is declared more than once")]
+    SurfaceConflict(String),
+    #[error("predicate {0:?} has a role shape the assertion model cannot represent")]
+    UnsupportedRole(String),
+    #[error(transparent)]
+    View(#[from] DerivationError),
+}
+
+/// A reciprocal declaration and the destination ordinal for each source role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InversePredicate {
+    predicate: PredicateId,
+    destinations: Box<[SlotRole]>,
+}
+
+impl InversePredicate {
+    pub const fn predicate(&self) -> PredicateId {
+        self.predicate
+    }
+
+    pub fn destinations(&self) -> &[SlotRole] {
+        &self.destinations
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PredicateMatch<'a> {
+    Declared {
+        definition: &'a AssertionPredicateDef,
+        cardinality: PredicateCardinality,
+        inverse: Option<&'a InversePredicate>,
+    },
+    Unresolved,
+}
+
+/// The worker and owner vocabulary for one published schema generation.
+#[derive(Debug)]
+pub struct ActiveVocabulary {
+    schema: Arc<AssertionSchema>,
+    surfaces: BTreeMap<String, PredicateId>,
+    options: BTreeMap<PredicateId, PredicateOptions>,
+}
+
+#[derive(Debug)]
+struct PredicateOptions {
+    cardinality: PredicateCardinality,
+    inverse: Option<InversePredicate>,
+}
+
+impl ActiveVocabulary {
+    pub fn schema(&self) -> &Arc<AssertionSchema> {
+        &self.schema
+    }
+
+    pub fn detection_labels(&self) -> &DetectionLabels {
+        self.schema.detection_labels()
+    }
+
+    pub fn resolve_predicate(&self, surface: &str) -> PredicateMatch<'_> {
+        let surface = surface.trim();
+        let (namespace, local) = match surface.split_once(':') {
+            Some((namespace, local)) => (Some(namespace), local.trim()),
+            None => (None, surface),
+        };
+        if local.len() > SCHEMA_NAME_MAX_LEN * char::len_utf8(char::MAX)
+            || namespace.is_some_and(|ns| ns.len() > brain_core::NAMESPACE_NAME_MAX_LEN)
+        {
+            return PredicateMatch::Unresolved;
+        }
+        let id = self
+            .surfaces
+            .get(local)
+            .or_else(|| self.surfaces.get(&predicate_surface_key(local)));
+        let Some(definition) = id.and_then(|id| self.schema.predicate(*id)) else {
+            return PredicateMatch::Unresolved;
+        };
+        if let Some(namespace) = namespace {
+            if !definition
+                .key
+                .split_once(':')
+                .is_some_and(|(owner, _)| owner == namespace)
+            {
+                return PredicateMatch::Unresolved;
+            }
+        }
+        let options = &self.options[&definition.id];
+        PredicateMatch::Declared {
+            definition,
+            cardinality: options.cardinality,
+            inverse: options.inverse.as_ref(),
+        }
+    }
+
+    pub fn inverse(&self, id: PredicateId) -> Option<&InversePredicate> {
+        self.options.get(&id)?.inverse.as_ref()
+    }
+
+    /// Binds only IDs whose qualified names are present in the validated snapshot.
+    pub fn from_snapshot(
+        snapshot: &ActiveSchemaSnapshot,
+        ids: &DeclaredSchemaIds,
+        limits: SchemaViewLimits,
+    ) -> Result<Self, VocabularyError> {
+        let mut budget = ViewBudget(limits);
+        let mut entities = BTreeMap::new();
+        let mut relation_ids = BTreeMap::new();
+        let mut predicates = BTreeMap::new();
+        let mut groups = Vec::new();
+        for item in snapshot.declarations() {
+            match item {
+                SchemaItem::EntityType(decl) => {
+                    budget.entry(&decl.name)?;
+                    entities.insert(decl.name.as_str(), canonical_id(&ids.entities, &decl.name)?);
+                }
+                SchemaItem::RelationType(decl) => {
+                    budget.entry(&decl.name)?;
+                    relation_ids.insert(
+                        decl.name.as_str(),
+                        canonical_id(&ids.relations, &decl.name)?,
+                    );
+                }
+                SchemaItem::Predicate(decl) => {
+                    budget.entry(&decl.name)?;
+                    predicates.insert(
+                        decl.name.as_str(),
+                        (canonical_id(&ids.predicates, &decl.name)?, decl),
+                    );
+                }
+                SchemaItem::DetectionLabelGroup(group) => groups.push(group),
+                SchemaItem::Extractor(_) | SchemaItem::Kind(_) => {}
+            }
+        }
+        check_canonical_ids(entities.iter().map(|(&key, &id)| (key, id.raw())))?;
+        check_canonical_ids(relation_ids.iter().map(|(&key, &id)| (key, id.raw())))?;
+        check_canonical_ids(predicates.iter().map(|(&key, &(id, _))| (key, id.raw())))?;
+
+        groups.sort_unstable_by_key(|group| group.name.as_str());
+        let mut ordinal = 0;
+        let mut detection = Vec::new();
+        for group in groups {
+            budget.entry(&group.name)?;
+            let mut labels = Vec::new();
+            for label in &group.labels {
+                budget.entry(&label.key)?;
+                budget.text(&label.prompt)?;
+                let id = DetectionLabelId(
+                    u16::try_from(ordinal).map_err(|_| DerivationError::SchemaLimit)?,
+                );
+                ordinal += 1;
+                let entity_type = label
+                    .entity_type
+                    .as_deref()
+                    .map(|name| active_id(&entities, name))
+                    .transpose()?;
+                labels.push(DetectionLabel {
+                    id,
+                    key: label.key.as_str().into(),
+                    prompt: label.prompt.as_str().into(),
+                    entity_type,
+                });
+            }
+            detection.push(DetectionLabelGroup {
+                key: group.name.as_str().into(),
+                kind: group_kind(group.kind),
+                labels: labels.into_boxed_slice(),
+            });
+        }
+
+        let mut definitions = Vec::new();
+        let mut surfaces = BTreeMap::new();
+        let mut options = BTreeMap::new();
+        for (&key, &(id, predicate)) in &predicates {
+            let (_, local) = key.split_once(':').ok_or(DerivationError::SchemaShape)?;
+            for surface in
+                std::iter::once(local).chain(predicate.aliases.iter().map(String::as_str))
+            {
+                let normalized = predicate_surface_key(surface);
+                budget.entry(&normalized)?;
+                if surfaces.insert(normalized.clone(), id).is_some() {
+                    return Err(VocabularyError::SurfaceConflict(normalized));
+                }
+            }
+            let roles = compile_roles(predicate, &entities, &mut budget)?;
+            let relation = predicate
+                .relation
+                .as_ref()
+                .map(|relation| {
+                    Ok::<_, VocabularyError>(RelationProjection {
+                        relation_type: active_id(&relation_ids, &relation.relation_type)?,
+                        from_role: role_ordinal(predicate, &relation.from_role)?,
+                        to_role: role_ordinal(predicate, &relation.to_role)?,
+                    })
+                })
+                .transpose()?;
+            let fact_types = predicate.resolved_fact_types();
+            budget.entries(fact_types.len())?;
+            budget.entries(1)?;
+            let inverse = if let Some(inverse) = &predicate.inverse {
+                budget.entries(1)?;
+                budget.entries(inverse.roles.len())?;
+                let &(target, target_decl) = predicates
+                    .get(inverse.predicate.as_str())
+                    .ok_or(DerivationError::SchemaShape)?;
+                let destinations = inverse
+                    .roles
+                    .iter()
+                    .map(|role| role_ordinal(target_decl, role))
+                    .collect::<Result<Box<[_]>, _>>()?;
+                Some(InversePredicate {
+                    predicate: target,
+                    destinations,
+                })
+            } else {
+                None
+            };
+            options.insert(
+                id,
+                PredicateOptions {
+                    cardinality: PredicateCardinality::of(predicate),
+                    inverse,
+                },
+            );
+            definitions.push(AssertionPredicateDef {
+                id,
+                key: key.into(),
+                roles,
+                fact_types: fact_types.iter().copied().map(fact_type).collect(),
+                relation,
+            });
+        }
+        let schema = AssertionSchema::new(
+            snapshot.generation_id(),
+            detection.into_boxed_slice(),
+            definitions.into_boxed_slice(),
+            limits,
+        )?;
+        Ok(Self {
+            schema: Arc::new(schema),
+            surfaces,
+            options,
+        })
+    }
+}
+
+fn canonical_id<T: Copy>(ids: &BTreeMap<String, T>, name: &str) -> Result<T, VocabularyError> {
+    ids.get(name)
+        .copied()
+        .ok_or_else(|| VocabularyError::MissingId(name.to_owned()))
+}
+
+fn active_id<T: Copy>(ids: &BTreeMap<&str, T>, name: &str) -> Result<T, VocabularyError> {
+    ids.get(name)
+        .copied()
+        .ok_or_else(|| VocabularyError::MissingId(name.to_owned()))
+}
+
+fn check_canonical_ids<'a>(
+    ids: impl Iterator<Item = (&'a str, u32)>,
+) -> Result<(), VocabularyError> {
+    let mut seen = BTreeSet::new();
+    for (key, id) in ids {
+        if id == 0 {
+            return Err(VocabularyError::ZeroId(key.to_owned()));
+        }
+        if !seen.insert(id) {
+            return Err(VocabularyError::DuplicateId(key.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+struct ViewBudget(SchemaViewLimits);
+
+impl ViewBudget {
+    fn entries(&mut self, count: usize) -> Result<(), DerivationError> {
+        self.0.max_entries = self
+            .0
+            .max_entries
+            .checked_sub(count)
+            .ok_or(DerivationError::SchemaLimit)?;
+        Ok(())
+    }
+
+    fn text(&mut self, text: &str) -> Result<(), DerivationError> {
+        self.0.max_text_bytes = self
+            .0
+            .max_text_bytes
+            .checked_sub(text.len())
+            .ok_or(DerivationError::SchemaLimit)?;
+        Ok(())
+    }
+
+    fn entry(&mut self, text: &str) -> Result<(), DerivationError> {
+        self.entries(1)?;
+        self.text(text)
+    }
+}
+
+fn role_ordinal(predicate: &PredicateDef, name: &str) -> Result<SlotRole, DerivationError> {
+    let index = if predicate.roles.is_empty() {
+        ["subject", "object"].iter().position(|role| *role == name)
+    } else {
+        predicate.roles.iter().position(|role| role.name == name)
+    };
+    let index = index.ok_or(DerivationError::SchemaShape)?;
+    Ok(SlotRole::new(
+        u16::try_from(index).map_err(|_| DerivationError::SchemaLimit)?,
+    ))
+}
+
+fn compile_roles(
+    predicate: &PredicateDef,
+    entities: &BTreeMap<&str, EntityTypeId>,
+    budget: &mut ViewBudget,
+) -> Result<Box<[AssertionRole]>, VocabularyError> {
+    if !predicate.roles.is_empty() {
+        return predicate
+            .roles
+            .iter()
+            .map(|role| {
+                budget.entry(&role.name)?;
+                let members = match &role.shape {
+                    RoleValueShape::Union(members) => members.as_slice(),
+                    shape => std::slice::from_ref(shape),
+                };
+                let value_kinds = members
+                    .iter()
+                    .map(|member| match member {
+                        RoleValueShape::Entity(target) => {
+                            budget.entries(1)?;
+                            Ok(RoleValueKind::Entity(active_id(entities, target)?))
+                        }
+                        RoleValueShape::Scalar(kind) => scalar_kind(kind, predicate, budget),
+                        RoleValueShape::Union(_) => Err(DerivationError::SchemaShape.into()),
+                    })
+                    .collect::<Result<Box<[_]>, _>>()?;
+                Ok(AssertionRole {
+                    name: role.name.as_str().into(),
+                    multiplicity: match role.multiplicity {
+                        MultiplicityAst::Required => RoleMultiplicity::Required,
+                        MultiplicityAst::Optional => RoleMultiplicity::Optional,
+                    },
+                    value_kinds,
+                })
+            })
+            .collect();
+    }
+    budget.entry("subject")?;
+    budget.entry("object")?;
+    let subject = match &predicate.subject {
+        Some(SubjectTypeDecl::Entity { entity_type }) => {
+            entity_kinds(entity_type, entities, budget)?
+        }
+        _ => entity_kinds("Any", entities, budget)?,
+    };
+    let object = match &predicate.object {
+        ObjectTypeDecl::Entity { entity_type } => entity_kinds(entity_type, entities, budget)?,
+        ObjectTypeDecl::Any if predicate.kind == StatementKindAst::Relation => {
+            entity_kinds("Any", entities, budget)?
+        }
+        ObjectTypeDecl::Any => Box::new([scalar_kind(&AttrType::Text, predicate, budget)?]),
+        ObjectTypeDecl::Value { value_type } => {
+            Box::new([scalar_kind(value_type, predicate, budget)?])
+        }
+        ObjectTypeDecl::Memory | ObjectTypeDecl::Statement => {
+            return Err(VocabularyError::UnsupportedRole(predicate.name.clone()))
+        }
+    };
+    Ok(Box::new([
+        AssertionRole {
+            name: "subject".into(),
+            multiplicity: RoleMultiplicity::Required,
+            value_kinds: subject,
+        },
+        AssertionRole {
+            name: "object".into(),
+            multiplicity: RoleMultiplicity::Required,
+            value_kinds: object,
+        },
+    ]))
+}
+
+fn entity_kinds(
+    target: &str,
+    entities: &BTreeMap<&str, EntityTypeId>,
+    budget: &mut ViewBudget,
+) -> Result<Box<[RoleValueKind]>, VocabularyError> {
+    if target == "Any" {
+        budget.entries(entities.len())?;
+        return Ok(entities
+            .values()
+            .copied()
+            .map(RoleValueKind::Entity)
+            .collect());
+    }
+    budget.entries(1)?;
+    Ok(Box::new([RoleValueKind::Entity(active_id(
+        entities, target,
+    )?)]))
+}
+
+fn scalar_kind(
+    kind: &AttrType,
+    predicate: &PredicateDef,
+    budget: &mut ViewBudget,
+) -> Result<RoleValueKind, VocabularyError> {
+    budget.entries(1)?;
+    let scalar = match kind {
+        AttrType::Text => ScalarKind::Text,
+        AttrType::Number => ScalarKind::Number,
+        AttrType::Bool => ScalarKind::Bool,
+        AttrType::Date => ScalarKind::Date,
+        AttrType::Timestamp => ScalarKind::Timestamp,
+        AttrType::Enum { variants } => {
+            budget.entries(variants.len())?;
+            for variant in variants {
+                budget.text(variant)?;
+            }
+            return Ok(RoleValueKind::Enum(
+                variants
+                    .iter()
+                    .map(|variant| variant.as_str().into())
+                    .collect(),
+            ));
+        }
+        AttrType::Ref { .. } => {
+            return Err(VocabularyError::UnsupportedRole(predicate.name.clone()))
+        }
+    };
+    Ok(RoleValueKind::Scalar(scalar))
+}
+
+const fn fact_type(kind: FactTypeAst) -> FactType {
+    match kind {
+        FactTypeAst::Event => FactType::Event,
+        FactTypeAst::State => FactType::State,
+        FactTypeAst::Preference => FactType::Preference,
+        FactTypeAst::Attribute => FactType::Attribute,
+        FactTypeAst::Relationship => FactType::Relationship,
+        FactTypeAst::Rule => FactType::Rule,
+    }
+}
+
+const fn group_kind(kind: GroupKindAst) -> LabelGroupKind {
+    match kind {
+        GroupKindAst::Entity => LabelGroupKind::Entity,
+        GroupKindAst::TimeExpression => LabelGroupKind::TimeExpression,
+        GroupKindAst::Quantity => LabelGroupKind::Quantity,
+        GroupKindAst::ActionState => LabelGroupKind::ActionState,
+        GroupKindAst::Qualifier => LabelGroupKind::Qualifier,
+    }
+}
 
 /// The predicates and relation types a namespace's ACTIVE user schema
 /// declares, each list sorted by local name (so lookups can binary-search

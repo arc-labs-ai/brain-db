@@ -3601,44 +3601,36 @@ async fn drain_batch_in_store(
                 decisions[idx] = StageDecision::Deferred;
                 continue;
             }
-            let decision = match apply_outcome_in_store(
-                worker,
-                ctx,
-                store,
-                memory_id,
-                namespace,
-                memory.space,
-                &outcome,
-            )
-            .await
-            {
-                Ok(applied) => StageDecision::Applied {
-                    counts: applied.counts,
-                    status_byte: applied.status_byte,
-                    retry_pending: applied.retry_pending,
-                    reason: applied.reason,
-                },
-                Err(ApplyError::Deferred) => StageDecision::Deferred,
-                Err(e) => {
-                    // A per-item data-shape problem is handled inside
-                    // `apply_outcome`; a returned Err is an infra failure that
-                    // is either deterministic and terminal immediately or
-                    // transient with bounded retries and widening backoff.
-                    // Retry attempts write no audit row so the idempotency gate
-                    // does not mistake an incomplete apply for grounding.
-                    let deterministic = apply_failure_is_deterministic(&e);
-                    warn!(
-                        memory_id = ?memory_id,
-                        error = %e,
-                        deterministic,
-                        "extractor apply failed; classifying for bounded retry",
-                    );
-                    StageDecision::AppliedFailed {
-                        reason: format!("extractor apply failed: {e}"),
-                        deterministic,
+            let decision =
+                match apply_outcome_in_store(worker, ctx, store, memory, namespace, &outcome).await
+                {
+                    Ok(applied) => StageDecision::Applied {
+                        counts: applied.counts,
+                        status_byte: applied.status_byte,
+                        retry_pending: applied.retry_pending,
+                        reason: applied.reason,
+                    },
+                    Err(ApplyError::Deferred) => StageDecision::Deferred,
+                    Err(e) => {
+                        // A per-item data-shape problem is handled inside
+                        // `apply_outcome`; a returned Err is an infra failure that
+                        // is either deterministic and terminal immediately or
+                        // transient with bounded retries and widening backoff.
+                        // Retry attempts write no audit row so the idempotency gate
+                        // does not mistake an incomplete apply for grounding.
+                        let deterministic = apply_failure_is_deterministic(&e);
+                        warn!(
+                            memory_id = ?memory_id,
+                            error = %e,
+                            deterministic,
+                            "extractor apply failed; classifying for bounded retry",
+                        );
+                        StageDecision::AppliedFailed {
+                            reason: format!("extractor apply failed: {e}"),
+                            deterministic,
+                        }
                     }
-                }
-            };
+                };
             decisions[idx] = decision;
         }
         crate::derivation_probe::record(
@@ -4910,67 +4902,16 @@ fn normalize_surface(text: &str) -> String {
     brain_metadata::normalize_name(text)
 }
 
-/// Reject obvious non-entity extractor proposals up front so they
-/// never reach resolution. The LLM tier occasionally emits long
-/// descriptive phrases ("the sharp spike in complaints about failed
-/// payments and duplicate charges") and pure quantity tokens
-/// ("180 people", "40 million dollars") as entity surfaces; these
-/// are prose / quantities, not entities, and accepting them pollutes
-/// the entity table + the entity HNSW. The three guards:
-///
-/// 1. **Non-empty after trim.** Pure-whitespace surfaces always
-///    drop.
-/// 2. **At most 6 whitespace-separated words** AND at most 50
-///    characters. Real entity names are short.
-/// 3. **Not a bare `<number> <word>` shape.** `180 people`,
-///    `40 million` etc. are quantities.
-/// 4. **Not a temporal expression.** "January 2026", "yesterday",
-///    "2020-01-15" name a TIME, not a thing. A date reaches the graph
-///    through a statement's `event_at` (its reified Time slot), never as
-///    a node of its own — an orphan date node has no referent, joins
-///    unrelated memories that merely share a month, and pollutes the
-///    entity HNSW. The tiers guard their own entity projections, but a
-///    date also arrives here as a coined statement subject / object /
-///    relation endpoint (via [`statement_subject_mintable`]), which no
-///    tier guard covers — so the apply layer, the last place before an
-///    entity row is minted, enforces it for every path at once.
 fn entity_mention_is_acceptable(text: &str) -> bool {
-    let t = text.trim();
-    if t.is_empty() {
-        return false;
-    }
-    if brain_extractors::is_temporal_expression_surface(t) {
-        return false;
-    }
-    if t.chars().count() > 50 {
-        return false;
-    }
-    // Serialization debris (`Mirror},{`) and internal identifiers
-    // (`space:<32 hex>`) are never real-world names.
-    if has_json_structural_fragment(t) || is_internal_selector_surface(t) {
-        return false;
-    }
-    let words: Vec<&str> = t.split_whitespace().collect();
-    if words.len() > 6 {
-        return false;
-    }
-    // Pure number-led shapes: first token is all digits (optionally
-    // grouped with `,`), and the surface has no later capital letter
-    // suggesting it's actually a code like `"R2D2 Robotics"`. The
-    // simpler heuristic — first token all-digit AND total ≤ 3 words —
-    // captures `"180 people"`, `"40 million dollars"`, `"2019 Boston"`
-    // without misfiring on `"Aurora Robotics 2019"` (Title-Case first
-    // token survives).
-    if let Some(first) = words.first() {
-        let only_digits_or_separator = !first.is_empty()
-            && first
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == ',' || c == '.');
-        if only_digits_or_separator && words.len() <= 3 {
-            return false;
-        }
-    }
-    true
+    let text = text.trim();
+    !text.is_empty() && !has_json_structural_fragment(text) && !is_internal_selector_surface(text)
+}
+
+fn classifier_mention_is_cited(mention: &EntityMention, source_text: &str) -> bool {
+    mention.text.len() <= brain_metadata::MAX_DERIVED_TEXT_BYTES
+        && (0.0..=1.0).contains(&mention.confidence)
+        && entity_mention_is_acceptable(&mention.text)
+        && source_text.get(mention.start..mention.end) == Some(mention.text.as_str())
 }
 
 /// True when an entity surface carries JSON / serialization structure a
@@ -4993,88 +4934,29 @@ fn has_json_structural_fragment(t: &str) -> bool {
     count('"') % 2 == 1
 }
 
-/// True for the internal space selector shape `space:<32 lowercase hex>` —
-/// the canonical name [`ensure_space_self_entity`] gives a space's
-/// self-entity. That row is materialized deliberately (first-person facts
-/// attach to it by id); an EXTRACTED surface of this shape is an identifier
-/// echoed back from context, never a name, and must not mint a second
-/// entity (or bind a coined subject to the self-entity by name).
+/// Internal space selectors are reserved identifiers.
 fn is_internal_selector_surface(t: &str) -> bool {
     t.strip_prefix("space:")
         .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// True if `candidate` is the better mention to keep for a surface
-/// than `current`: a typed mention (non-empty `entity_type_qname`)
-/// always beats an untyped one; among equally-typed mentions, higher
-/// confidence wins. This makes the classifier's typed span supersede
-/// the pattern tier's untyped capitalized-phrase guess.
-/// Which of two mentions of the same surface supplies its type. `*_rank` is
-/// the proposing tier (pattern 0 < classifier 1 < LLM 2, see
-/// [`extractor_tier_rank`]).
-///
-/// - A typed mention beats an untyped one.
-/// - Otherwise the higher tier wins: the LLM reads the whole memory and the
-///   namespace's schema, the classifier tags a span in isolation. Confidence
-///   used to decide this, and a zero-shot classifier is confidently wrong
-///   (a framework as a Person, the product "Mirror" as a Builder) — so its
-///   type beat the LLM's schema-aware one.
-/// - Except: an LLM offering only the generic `Concept` fallback does not
-///   override a specific BUILT-IN classifier type (a person stays a Person).
-///   For a type the memory's namespace DECLARES, though, the LLM is the
-///   authority: it was shown that exact list with each type's attributes, so
-///   when it typed the surface otherwise, the classifier's declared-type
-///   guess (the product "Mirror" as a `Builder`) loses.
-/// - Within a tier, confidence breaks the tie.
-fn mention_is_better(
-    candidate: &EntityMention,
-    cand_rank: u8,
-    current: &EntityMention,
-    cur_rank: u8,
-    is_declared: &dyn Fn(&str) -> bool,
-) -> bool {
-    let cand_typed = !candidate.entity_type_qname.is_empty();
-    let cur_typed = !current.entity_type_qname.is_empty();
-    match (cand_typed, cur_typed) {
-        (true, false) => return true,
-        (false, true) => return false,
-        (false, false) => return candidate.confidence > current.confidence,
-        (true, true) => {}
-    }
-    let generic = |m: &EntityMention| m.entity_type_qname == GENERIC_ENTITY_TYPE;
-    if cand_rank != cur_rank {
-        let (hi, lo) = if cand_rank > cur_rank {
-            (candidate, current)
-        } else {
-            (current, candidate)
-        };
-        let hi_wins = !(generic(hi) && !generic(lo) && !is_declared(&lo.entity_type_qname));
-        return hi_wins == (cand_rank > cur_rank);
-    }
-    candidate.confidence > current.confidence
-}
-
-/// The generic fallback entity type (a noun no schema type fits).
-const GENERIC_ENTITY_TYPE: &str = "brain:Concept";
-
-/// Precedence of the tier that proposed a mention, from the extractor
-/// registry's `kind` (0 pattern, 1 classifier, 2 llm). Unknown ids rank as
-/// pattern. Cached per apply pass.
-fn extractor_tier_rank(
+fn is_classifier_source(
     wtxn: &redb::WriteTransaction,
     extractor_id: u32,
-    cache: &mut HashMap<u32, u8>,
-) -> u8 {
-    if let Some(&r) = cache.get(&extractor_id) {
-        return r;
-    }
-    let rank = wtxn
-        .open_table(brain_metadata::tables::extractor::EXTRACTORS_TABLE)
-        .ok()
-        .and_then(|t| t.get(&extractor_id).ok().flatten().map(|g| g.value().kind))
-        .map_or(0, |kind| kind.min(2));
-    cache.insert(extractor_id, rank);
-    rank
+    cache: &mut HashMap<u32, bool>,
+) -> bool {
+    *cache.entry(extractor_id).or_insert_with(|| {
+        wtxn.open_table(brain_metadata::tables::extractor::EXTRACTORS_TABLE)
+            .ok()
+            .and_then(|table| {
+                table
+                    .get(&extractor_id)
+                    .ok()
+                    .flatten()
+                    .map(|row| row.value().kind)
+            })
+            == Some(brain_core::ExtractorKind::Classifier.as_u8())
+    })
 }
 
 /// Snapshot every memory's currently-accumulated items into
@@ -5287,11 +5169,11 @@ async fn apply_outcome_in_store(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     store: &MetadataStore,
-    memory_id: MemoryId,
+    memory: &CoreMemory,
     namespace: &str,
-    space: SpaceId,
     outcome: &PipelineOutcome,
 ) -> Result<ApplyOutcome, ApplyError> {
+    let memory_id = memory.id;
     // One clock for every pass, so a plan pass and its apply pass write
     // byte-identical timestamps.
     let now = now_unix_nanos();
@@ -5299,7 +5181,7 @@ async fn apply_outcome_in_store(
         let embedder = brain_ops::handlers::embed_credential::embedder_for(
             &ctx.ops,
             namespace,
-            space.into(),
+            memory.space.into(),
             brain_ops::handlers::embed_credential::EmbedUse::Read,
         )
         .await
@@ -5317,6 +5199,7 @@ async fn apply_outcome_in_store(
         store,
         memory_id,
         namespace,
+        source_text: memory.text.as_deref().unwrap_or_default(),
         outcome,
         tenant_embed_deps: tenant_embed_deps.as_ref(),
         now,
@@ -5625,6 +5508,7 @@ struct MemoryApply<'a> {
     /// declared vocabulary the extraction resolves onto and names the tenant
     /// every audit row and cost-ledger entry of this pass is billed to.
     namespace: &'a str,
+    source_text: &'a str,
     outcome: &'a PipelineOutcome,
     tenant_embed_deps: Option<&'a EmbeddingDeps>,
     now: u64,
@@ -5640,18 +5524,13 @@ fn run_apply_body(
         store,
         memory_id,
         namespace,
+        source_text,
         outcome,
         tenant_embed_deps,
         now,
     } = apply;
     let mut counts = ExtractorItemCounts::zero();
     let mut entity_map: HashMap<String, EntityId> = HashMap::new();
-    // Every entity this memory already has a `Mentions` edge to, written by
-    // this apply. Pass 1 fills it from the entity-mention loop; the endpoint
-    // resolver consults it so an entity that is genuinely mentioned by this
-    // memory gets exactly ONE mention edge, no matter how many statements or
-    // relations reference it (and none at all if pass 1 already linked it).
-    let mut mentioned: HashSet<EntityId> = HashSet::new();
     // Drained by the orchestrator after commit to fan out onto the
     // CausalEdgeWorker channel — never before commit, so a rolled-back txn
     // never produces phantom enqueues.
@@ -5685,30 +5564,6 @@ fn run_apply_body(
             .map(|entry| (entry.attempts, entry.item_attributable_failures))
             .unwrap_or((0, 0)),
         Err(_) => (0, 0),
-    };
-
-    // The writing space's self-entity. First-person statement subjects
-    // ("I prefer dark roast") resolve to `EntityId::from(space_id)` — the
-    // SAME identity `MATERIALIZE_PROCEDURAL` reads — so an space's facts
-    // about itself persist and stay queryable instead of being dropped as
-    // non-referential pronouns. Per-space by construction (the id is the
-    // space's), so multi-space deployments never collapse onto one node.
-    // A missing memory row (shouldn't happen for a queued memory) yields a
-    // zero space; first-person routing simply falls back to the drop path.
-    let self_entity_id: Option<EntityId> = {
-        use brain_metadata::tables::memory::MEMORIES_TABLE;
-        wtxn.open_table(MEMORIES_TABLE)
-            .ok()
-            // Copy the space bytes out while the table guard is still alive —
-            // returning the guard itself would borrow the dropped table.
-            .and_then(|t| {
-                t.get(&memory_id.to_be_bytes())
-                    .ok()
-                    .flatten()
-                    .map(|g| g.value().space_id_bytes)
-            })
-            .filter(|b| *b != [0u8; 16])
-            .map(EntityId::from)
     };
 
     // The source memory's `(namespace, space)` scope. Every typed-graph
@@ -5869,110 +5724,40 @@ fn run_apply_body(
     // statements + relations a populated `entity_map` to look up
     // surface forms against.
     let embed_deps = tenant_embed_deps;
-    // De-duplicate entity mentions by normalized surface BEFORE
-    // resolving. Multiple tiers routinely emit the same surface — the
-    // pattern tier's untyped capitalized-phrase guess and the
-    // classifier's typed span both yield "Priya Sharma" — and
-    // resolving each independently mints a second entity for the same
-    // real-world thing (and double-counts it). Keep the single best
-    // mention per surface: a typed mention beats an untyped one, and
-    // higher confidence breaks ties, so the classifier's typed span
-    // wins over the pattern guess. The resulting `counts.entities`
-    // reflects distinct entities, not raw mentions.
     let mut best_by_surface: HashMap<String, &EntityMention> = HashMap::new();
     let mut surface_order: Vec<String> = Vec::new();
-    let mut tier_ranks: HashMap<u32, u8> = HashMap::new();
-    let declared_types: HashSet<String> = declared_vocab
-        .map(|v| {
-            v.entity_types
-                .iter()
-                .map(|e| format!("brain:{}", e.name))
-                .collect()
-        })
-        .unwrap_or_default();
-    let is_declared = |q: &str| declared_types.contains(q);
-    // Surfaces the LLM tier used in this memory ONLY as a literal value
-    // (`object_is_entity: false`), never as a subject or an entity object.
-    // Having read the whole memory, it judged them values ("prefers
-    // Gymnasium", a job title), so a lower tier's TYPE for the same span —
-    // the span classifier tagging a framework or a role as a Person — is not
-    // trusted: the span is still minted (it was mentioned; see
-    // `apply_value_object_beats_a_prior_entity_mention_of_the_same_surface`),
-    // but under the generic type rather than a wrong specific one.
-    let llm_value_only: HashSet<String> = {
-        let mut values = HashSet::new();
-        let mut entities = HashSet::new();
-        for item in &outcome.items {
-            let ExtractedItem::StatementMention(sm) = item else {
-                continue;
-            };
-            if extractor_tier_rank(&wtxn, sm.extractor_id, &mut tier_ranks) < 2 {
-                continue;
-            }
-            if let Some(subj) = &sm.subject_text {
-                entities.insert(normalize_surface(subj));
-            }
-            if let Some(obj) = &sm.object_text {
-                let key = normalize_surface(obj);
-                if sm.object_is_entity {
-                    entities.insert(key);
-                } else {
-                    values.insert(key);
-                }
-            }
-        }
-        values.difference(&entities).cloned().collect()
-    };
-    let mentions: Vec<EntityMention> = outcome
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            ExtractedItem::EntityMention(em) => Some(em),
-            _ => None,
-        })
-        .map(|em| {
-            let mut em = em.clone();
-            if llm_value_only.contains(&normalize_surface(&em.text))
-                && extractor_tier_rank(&wtxn, em.extractor_id, &mut tier_ranks) < 2
-                && !em.entity_type_qname.is_empty()
-            {
-                trace!(
-                    memory_id = %format_args!("{:032x}", u128::from(memory_id)),
-                    was = %em.entity_type_qname,
-                    "entity type untrusted: the LLM tier used this surface only as a value",
-                );
-                em.entity_type_qname = GENERIC_ENTITY_TYPE.to_string();
-            }
-            em
-        })
-        .collect();
-    for em in &mentions {
+    let mut classifier_sources = HashMap::new();
+    let system_entity_types =
+        brain_metadata::declared_entity_type_names_wtxn(&wtxn, SYSTEM_NAMESPACE)
+            .unwrap_or_default();
+    for item in &outcome.items {
+        let ExtractedItem::EntityMention(em) = item else {
+            continue;
+        };
+        let declared_type = split_qname(&em.entity_type_qname).is_ok_and(|(_, name)| {
+            system_entity_types.contains(name)
+                || declared_vocab.is_some_and(|v| v.entity_types.iter().any(|ty| ty.name == name))
+        });
+        if !declared_type
+            || !is_classifier_source(&wtxn, em.extractor_id, &mut classifier_sources)
+            || !classifier_mention_is_cited(em, source_text)
         {
-            if !entity_mention_is_acceptable(&em.text) {
-                trace!(
-                    memory_id = %format_args!("{:032x}", u128::from(memory_id)),
-                    "extractor entity mention rejected by surface guards",
-                );
-                continue;
+            worker
+                .metrics
+                .inc_apply_dropped("entity_evidence_unresolved");
+            counts.dropped = counts.dropped.saturating_add(1);
+            continue;
+        }
+        let key = normalize_surface(&em.text);
+        match best_by_surface.get(key.as_str()) {
+            None => {
+                best_by_surface.insert(key.clone(), em);
+                surface_order.push(key);
             }
-            let key = normalize_surface(&em.text);
-            match best_by_surface.get(key.as_str()) {
-                None => {
-                    best_by_surface.insert(key.clone(), em);
-                    surface_order.push(key);
-                }
-                Some(existing)
-                    if {
-                        let cand = extractor_tier_rank(&wtxn, em.extractor_id, &mut tier_ranks);
-                        let cur =
-                            extractor_tier_rank(&wtxn, existing.extractor_id, &mut tier_ranks);
-                        mention_is_better(em, cand, existing, cur, &is_declared)
-                    } =>
-                {
-                    best_by_surface.insert(key, em);
-                }
-                Some(_) => {}
+            Some(existing) if em.confidence > existing.confidence => {
+                best_by_surface.insert(key, em);
             }
+            Some(_) => {}
         }
     }
     for key in &surface_order {
@@ -6032,10 +5817,10 @@ fn run_apply_body(
             .inc_resolver_outcome(resolution_tier_to_metric(tier));
         entity_map.insert(em.text.clone(), entity_id);
         write_mention_edge(&wtxn, memory_id, entity_id, em.confidence, now)?;
-        mentioned.insert(entity_id);
-        // One entity + one mention edge per distinct surface. A
-        // `Created` tier means a genuinely new entity row landed; the
-        // other tiers matched an existing entity.
+        counts.mention_edges = counts.mention_edges.saturating_add(1);
+        worker
+            .metrics
+            .add_items_written(ExtractorItemKind::Mention, 1);
         counts.entities = counts.entities.saturating_add(1);
         if !entity_type_is_declared(&wtxn, resolved_type_id, &declared_entity_types) {
             counts.entities_undeclared = counts.entities_undeclared.saturating_add(1);
@@ -6045,20 +5830,7 @@ fn run_apply_body(
                 .metrics
                 .add_items_written(ExtractorItemKind::Entity, 1);
         }
-        counts.mention_edges = counts.mention_edges.saturating_add(1);
-        worker
-            .metrics
-            .add_items_written(ExtractorItemKind::Mention, 1);
     }
-    // Watermark for the mention edges pass 1 wrote, so the endpoint-minted
-    // ones the apply loop adds below can be counted separately.
-    let mentions_after_pass_1 = mentioned.len();
-
-    // Normalize statement mentions before persisting: prune vague / sub-floor
-    // triples and split a compound VALUE object into atomic ones, so the typed
-    // graph holds queryable facts instead of prose fragments ("counseling and
-    // mental health jobs" → "counseling", "mental health jobs"). Entity mentions
-    // (already consumed by Pass 1) and relations pass through untouched.
     let normalized_items = normalize_statement_items(&outcome.items, &worker.metrics);
 
     // Pre-scan (first pass of a two-pass apply): the temporal extractor files
@@ -6118,12 +5890,7 @@ fn run_apply_body(
         }
     };
 
-    // Pass 2 — statements + relations. These reference entities by
-    // surface form; we look them up in `entity_map`. Items whose
-    // referenced surface form wasn't in the entity-mention pass are
-    // dropped with a trace (the LLM tier occasionally emits implicit
-    // entities; auto-creating them here would produce ghost entities
-    // without a mention edge).
+    // Statements and relations bind entity endpoints to cited classifier mentions.
     for item in &normalized_items {
         match item {
             ExtractedItem::EntityMention(_)
@@ -6149,25 +5916,11 @@ fn run_apply_body(
                 continue;
             }
             ExtractedItem::StatementMention(sm) => {
-                // Resolve the subject to an entity: prefer one already
-                // extracted from this memory; otherwise mint/resolve a coined
-                // subject ("Melanie's kids") so the fact persists as a
-                // queryable statement instead of being dropped. Non-referential
-                // junk subjects are rejected to keep the entity graph clean.
-                if let Some(subject) = resolve_statement_subject(
-                    &wtxn,
-                    &mention,
-                    source_scope,
-                    memory_id,
-                    sm,
-                    &mut entity_map,
-                    &mut mentioned,
-                    self_entity_id,
-                    embed_deps,
-                    &mut staged,
-                    disambiguation,
-                    now,
-                )? {
+                let subject = sm
+                    .subject_text
+                    .as_deref()
+                    .and_then(|text| entity_map.get(text).copied());
+                if let Some(subject) = subject {
                     // Open-vocab: the predicate is always interned, never
                     // gated against a whitelist. A clean graph now rests on
                     // canonical entities + a closed KIND taxonomy + embedded
@@ -6270,30 +6023,12 @@ fn run_apply_body(
                         )
                     };
 
-                    // Object axis: the predicate's declared object constraint
-                    // (Entity→mint / Value→text) wins; else the LLM's per-object
-                    // entity-vs-value flag. Only on the ENTITY axis is the
-                    // surface looked up — one already surfaced this memory links,
-                    // and a real entity not yet surfaced is minted best-effort
-                    // (cross-type reuse). A literal stays text even when some
-                    // earlier tier minted an entity for the same span.
-                    // A tier that emitted no object text at all (a malformed LLM
-                    // response that slipped past schema validation) has no fact
-                    // to persist — drop the triple rather than fabricate an
-                    // empty-string value.
                     let Some(object) = resolve_statement_object(
                         &wtxn,
-                        &mention,
-                        source_scope,
-                        memory_id,
                         sm,
                         resolved_predicate.map(|(pid, _)| pid),
-                        &mut entity_map,
-                        &mut mentioned,
-                        embed_deps,
-                        &mut staged,
-                        disambiguation,
-                        now,
+                        &entity_map,
+                        source_text,
                     )?
                     else {
                         worker.metrics.inc_apply_dropped("object_missing");
@@ -6795,59 +6530,24 @@ fn run_apply_body(
                         }
                     }
                 } else {
-                    // Subject was absent or non-referential (e.g. a bare
-                    // pronoun the LLM never coreferenced). The fact is real but
-                    // unanchorable here; coreference re-ingest can recover it.
-                    // Surface it as signal loss rather than swallowing silently.
                     worker.metrics.inc_apply_dropped("subject_unresolved");
                     counts.dropped = counts.dropped.saturating_add(1);
-                    warn!(
+                    debug!(
                         memory_id = %format_args!("{:032x}", u128::from(memory_id)),
-                        "statement subject unresolved; skipping triple (recoverable via coref re-ingest)",
+                        "statement subject unresolved",
                     );
                 }
             }
             ExtractedItem::RelationMention(rm) => {
-                // Resolve both endpoints, minting best-effort — symmetric with
-                // statement subjects — so a real relation isn't lost merely
-                // because an endpoint wasn't independently surfaced as an
-                // entity mention ("Priya mentored Sam" where only Priya was
-                // tagged). Non-referential endpoints are still rejected.
-                let from = resolve_relation_endpoint(
-                    &wtxn,
-                    &mention,
-                    source_scope,
-                    memory_id,
-                    &rm.subject_text,
-                    rm.confidence,
-                    &mut entity_map,
-                    &mut mentioned,
-                    embed_deps,
-                    &mut staged,
-                    disambiguation,
-                    now,
-                )?;
-                let to = resolve_relation_endpoint(
-                    &wtxn,
-                    &mention,
-                    source_scope,
-                    memory_id,
-                    &rm.object_text,
-                    rm.confidence,
-                    &mut entity_map,
-                    &mut mentioned,
-                    embed_deps,
-                    &mut staged,
-                    disambiguation,
-                    now,
-                )?;
+                let from = entity_map.get(rm.subject_text.as_str()).copied();
+                let to = entity_map.get(rm.object_text.as_str()).copied();
                 let (Some(from), Some(to)) = (from, to) else {
                     worker.metrics.inc_apply_dropped("endpoint_unresolved");
                     counts.dropped = counts.dropped.saturating_add(1);
-                    warn!(
+                    debug!(
                         memory_id = %format_args!("{:032x}", u128::from(memory_id)),
                         relation_type = %rm.relation_type_qname,
-                        "relation endpoint unresolved; skipping relation",
+                        "relation endpoint unresolved",
                     );
                     continue;
                 };
@@ -6933,20 +6633,6 @@ fn run_apply_body(
                 }
             }
         }
-    }
-
-    // Mention edges the apply loop wrote for entities that no tier filed as an
-    // entity mention — they only surfaced as a statement subject, a statement
-    // object, or a relation endpoint. They are real edges, so the audit row and
-    // the metric count them alongside pass 1's.
-    let coined_mentions = mentioned.len().saturating_sub(mentions_after_pass_1);
-    if coined_mentions > 0 {
-        counts.mention_edges = counts
-            .mention_edges
-            .saturating_add(coined_mentions.min(u32::MAX as usize) as u32);
-        worker
-            .metrics
-            .add_items_written(ExtractorItemKind::Mention, coined_mentions as u64);
     }
 
     // Audit the pipeline outcome inside the same txn so the audit
@@ -7323,41 +7009,6 @@ fn emit_resolution_audit(
             "resolution audit write failed; skipping (extraction unaffected)",
         );
     }
-}
-
-/// Append one resolution audit row for a cross-type exact-reuse resolution:
-/// a coined subject / relation endpoint that bound to an existing entity of a
-/// different type because exactly one entity carries this exact canonical name
-/// (see [`reuse_cross_type_exact`]). That reuse IS a mention→entity derivation
-/// even though it never passed through the tiered resolver, so "all derivations
-/// logged" requires a row. It is a deterministic exact-name match, so the
-/// outcome is `TIER_1_EXACT` at confidence 1.0. The `entity_type_id` is read
-/// back from the reused entity (its real type, not the coined generic), exactly
-/// as the sibling `emit_resolution_audit` call sites do. Best-effort: a failure
-/// is swallowed, never failing the extraction.
-fn emit_cross_type_reuse_audit(
-    wtxn: &redb::WriteTransaction,
-    mention: &brain_extractors::resolver::MentionContext<'_>,
-    scope: brain_metadata::RowScope,
-    candidate_name: &str,
-    reused: EntityId,
-    now: u64,
-) {
-    let resolved_type_id = entity_get_inside_wtxn(wtxn, mention.keys, reused)
-        .ok()
-        .flatten()
-        .map_or(0, |e| e.entity_type.raw());
-    emit_resolution_audit(
-        wtxn,
-        mention,
-        scope,
-        candidate_name,
-        resolved_type_id,
-        reused,
-        ResolutionTier::Exact,
-        1.0,
-        now,
-    );
 }
 
 /// Link `memory_id --Mentions--> entity_id`. Keyed by `(memory, Mentions,
@@ -8182,53 +7833,21 @@ fn predicate_declared_object_constraint_in_write_txn(
 }
 
 /// Resolve a statement's object to an `Entity` ref or a literal `Value`.
-/// Precedence: (1) the predicate's declared object constraint wins — `Entity`
-/// → mint best-effort, `Value` → keep text; (2) otherwise the mention's own
-/// `object_is_entity` flag decides. Only once the axis says ENTITY do we look
-/// the surface up: an object already surfaced as an entity this cycle links,
-/// and a real entity not yet surfaced is minted best-effort (reusing the
-/// relation-endpoint path: cross-type reuse + mintability guard). A literal —
-/// or a non-mintable surface — stays text, so values like "blue"/"200" never
-/// become junk entities. Returns `None` when
-/// the mention carries no object text at all (a malformed extraction that
-/// slipped past schema validation) — the caller drops the triple rather than
-/// have this fabricate an empty-string value (a core-invariant violation:
-/// never persist data that wasn't actually captured).
-#[allow(clippy::too_many_arguments)]
+/// Entity objects require a bound mention. An unbound proposal can retain cited text.
 fn resolve_statement_object(
     wtxn: &redb::WriteTransaction,
-    mention: &brain_extractors::resolver::MentionContext<'_>,
-    scope: brain_metadata::RowScope,
-    memory_id: MemoryId,
     sm: &StatementMention,
-    // The predicate this triple resolved to, when one has been interned.
-    // `None` when the mint was deferred because the triple looks headed
-    // for the relations table — there is no declared constraint to read in
-    // that case, so the axis falls to the mention's own flag, which is
-    // exactly what an un-constrained predicate would have produced.
     pid: Option<brain_core::PredicateId>,
-    entity_map: &mut HashMap<String, EntityId>,
-    mentioned: &mut HashSet<EntityId>,
-    embed_deps: Option<&EmbeddingDeps>,
-    staged: &mut StagedEntityVectors,
-    disambiguation: &mut Disambiguation<'_>,
-    now: u64,
+    entity_map: &HashMap<String, EntityId>,
+    source_text: &str,
 ) -> Result<Option<StatementObject>, ApplyError> {
-    let Some(text) = sm.object_text.as_deref() else {
+    let Some(text) = sm
+        .object_text
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    else {
         return Ok(None);
     };
-    // Decide the object AXIS before looking any surface up. Object constraint
-    // byte: 1 = Entity, 2 = Value (see brain-metadata predicate table). An
-    // open predicate (None) defers to the mention's own `object_is_entity`.
-    //
-    // The axis decision must precede the `entity_map` lookup. `object_is_entity`
-    // is a deliberate per-triple judgment the LLM makes under constrained
-    // decoding ("senior engineer" is a role VALUE, not a thing to hold facts
-    // about). An earlier tier having minted an entity for the same surface is
-    // evidence the span was MENTIONED — never evidence that this triple asserts
-    // about it. Consulting the map first let that incidental hit silently
-    // override both the explicit flag and a schema-declared `Value` constraint,
-    // binding literals as entity objects.
     let declared_object_constraint = match pid {
         Some(pid) => predicate_declared_object_constraint_in_write_txn(wtxn, pid)?,
         None => None,
@@ -8239,316 +7858,41 @@ fn resolve_statement_object(
         _ => sm.object_is_entity,
     };
     if want_entity {
-        // An object already surfaced as an entity this cycle links straight
-        // through. A first-person object the subject pass cached (the space
-        // self-entity) lands here too — a standalone first-person object
-        // ("report to me") is follow-up; the dominant first-person case is the
-        // subject ("I prefer …"), handled in `resolve_statement_subject`.
-        //
-        // No mention edge to write here: every site that populates `entity_map`
-        // (pass 1, `resolve_statement_subject`, `resolve_relation_endpoint`)
-        // links the entity to this memory as it inserts, so an `entity_map` hit
-        // is by construction already in `mentioned`. The gating above does not
-        // touch that invariant — the map is a strict subset of `mentioned`; it
-        // is simply not consulted for a triple whose object is a value.
         if let Some(id) = entity_map.get(text).copied() {
             return Ok(Some(StatementObject::Entity(id)));
         }
-        if let Some(id) = resolve_relation_endpoint(
-            wtxn,
-            mention,
-            scope,
-            memory_id,
-            text,
-            sm.confidence,
-            entity_map,
-            mentioned,
-            embed_deps,
-            staged,
-            disambiguation,
-            now,
-        )? {
-            return Ok(Some(StatementObject::Entity(id)));
+        if brain_metadata::SourceSpan::locate(source_text, text).is_err() {
+            return Ok(None);
         }
     }
     Ok(Some(StatementObject::Value(StatementValue::Text(
-        text.to_string(),
+        text.to_owned(),
     ))))
 }
 
-// ---------------------------------------------------------------------------
-// Statement-object normalization (pre-apply pass).
-//
-// The LLM tier occasionally emits verbose, compound, or vague object phrases
-// ("counseling and mental health jobs", "people to grow") that persist as
-// `Text(...)` values the grounded read path can neither match nor aggregate.
-// This pass runs once over the pipeline's items before Pass 2 apply: it prunes
-// vague / sub-floor statement mentions and splits a compound VALUE object into
-// one atomic statement per fragment, so the typed graph holds queryable facts.
-// ---------------------------------------------------------------------------
-
-/// Confidence floor applied to statement mentions at persist time. A mention
-/// below this is dropped rather than written — a low-signal triple pollutes the
-/// graph and can never win a grounded read. The LLM tier already gates at its
-/// projection threshold (0.7); this modest floor catches lower-tier statement
-/// mentions without fighting that gate.
 const APPLY_STATEMENT_MIN_CONFIDENCE: f32 = 0.35;
 
-/// Head nouns that make a value object un-queryable. A value whose head token
-/// is one of these ("people", "things", "someone") asserts nothing a read can
-/// retrieve — the vague residue of an over-eager extraction. Kept tight: only
-/// unambiguous placeholders, so the only false positives ("people skills") are
-/// themselves low-value.
-const GENERIC_OBJECT_HEADS: &[&str] = &[
-    "people",
-    "person",
-    "someone",
-    "somebody",
-    "something",
-    "anything",
-    "everything",
-    "nothing",
-    "thing",
-    "things",
-    "stuff",
-    "others",
-    "everyone",
-    "anyone",
-    "them",
-    "they",
-    "it",
-    "this",
-    "that",
-];
-
-/// Connectives ignored when deciding whether a value phrase is entirely
-/// generic. Not an exhaustive stopword list — just the glue words in a generic
-/// phrase ("a lot of stuff", "things to do").
-const OBJECT_FUNCTION_WORDS: &[&str] = &[
-    "a", "an", "the", "to", "of", "for", "and", "or", "with", "in", "on", "some", "lot", "more",
-];
-
-/// Separators a compound object phrase is split on. `&` and `/` are absent so
-/// proper names ("Ben & Jerry's", "AT&T", "TCP/IP") and ratios stay whole.
-const OBJECT_SPLIT_SEPARATORS: &[&str] = &[" and ", " or ", ",", ";"];
-
-/// Closed-class pronouns/possessives. Their presence anywhere in a VALUE
-/// object betrays a clause: a value ("charity race", "mental health") never
-/// carries a subject or object pronoun, whereas prose the LLM occasionally
-/// emits as an object does ("painting helps ME explore MY identity"). This is
-/// a grammatical function-word class, not a domain vocabulary list.
-const CLAUSE_PRONOUNS: &[&str] = &[
-    "i",
-    "me",
-    "my",
-    "mine",
-    "myself",
-    "you",
-    "your",
-    "yours",
-    "yourself",
-    "we",
-    "us",
-    "our",
-    "ours",
-    "ourselves",
-    "he",
-    "him",
-    "his",
-    "himself",
-    "she",
-    "her",
-    "hers",
-    "herself",
-    "they",
-    "them",
-    "their",
-    "theirs",
-    "themselves",
-    "who",
-    "whom",
-    "whose",
-];
-
-/// Closed-class WH-words / subordinators. A value object that LEADS with one of
-/// these opens a subordinate or interrogative clause ("how much I've grown",
-/// "that it matters", "because ...") rather than naming a value. Grammatical
-/// function words, not domain vocabulary.
-const CLAUSE_LEAD_MARKERS: &[&str] = &[
-    "how", "what", "why", "when", "where", "whether", "if", "that", "because", "since", "while",
-    "although", "though", "which", "who",
-];
-
-/// Delexical / light-verb gerunds. When one of these LEADS a multi-word phrase
-/// it opens a predicate ("being able to give a voice ...", "having a hard
-/// time") rather than naming an activity. A contentful gerund
-/// ("volunteering at the shelter", "giving back") is deliberately absent so
-/// legitimate activity values survive.
-const CLAUSE_LEAD_LIGHT_GERUNDS: &[&str] = &["being", "having", "doing", "getting", "going"];
-
-/// Word-count ceiling for a value object. A noun-phrase value is short; genuine
-/// values top out around four content-bearing words ("mental health support
-/// group"). Anything longer is almost always a clause the LLM emitted as an
-/// object. Conservative on purpose: 5+ words, not 4+, so ordinary compound
-/// noun phrases pass.
-const CLAUSE_MAX_WORDS: usize = 4;
-
-/// True when a VALUE object is sentence/clause-shaped rather than an atomic
-/// value or entity. The rule is purely STRUCTURAL — it inspects word count and
-/// closed-class grammatical markers, never domain vocabulary — so it collapses
-/// prose objects ("painting helps me explore my identity", "how much I've
-/// developed since coming out", "being able to give a voice to the trans
-/// community") while leaving legitimate short values untouched ("charity race",
-/// "LGBTQ support group", "mental health"). A value is a clause when ANY holds:
-///
-/// * it leads with a WH-word / subordinator, or
-/// * it leads (multi-word) with a delexical light-verb gerund, or
-/// * it contains any personal/relative pronoun, or
-/// * it exceeds [`CLAUSE_MAX_WORDS`] content tokens.
-///
-/// Runs per-fragment after compound splitting, so a clause that happens to
-/// contain " and " ("I like running and I enjoy swimming") is caught on each
-/// resulting fragment.
-fn is_clause_like(s: &str) -> bool {
-    let tokens = object_tokens(s);
-    let Some(head) = tokens.first() else {
-        return false;
-    };
-    if CLAUSE_LEAD_MARKERS.contains(&head.as_str()) {
-        return true;
-    }
-    if tokens.len() >= 2 && CLAUSE_LEAD_LIGHT_GERUNDS.contains(&head.as_str()) {
-        return true;
-    }
-    if tokens.iter().any(|t| CLAUSE_PRONOUNS.contains(&t.as_str())) {
-        return true;
-    }
-    tokens.len() > CLAUSE_MAX_WORDS
-}
-
-/// Lowercased alphanumeric tokens of `s`, splitting on any non-alphanumeric.
-fn object_tokens(s: &str) -> Vec<String> {
-    s.split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(str::to_lowercase)
-        .collect()
-}
-
-/// True when a value object carries no retrievable fact: empty, or its head
-/// token is a generic placeholder, or every meaningful token is generic.
-fn is_vague_object(s: &str) -> bool {
-    let tokens = object_tokens(s);
-    let Some(head) = tokens.first() else {
-        return true;
-    };
-    if GENERIC_OBJECT_HEADS.contains(&head.as_str()) {
-        return true;
-    }
-    let meaningful: Vec<&String> = tokens
-        .iter()
-        .filter(|t| !OBJECT_FUNCTION_WORDS.contains(&t.as_str()))
-        .collect();
-    !meaningful.is_empty()
-        && meaningful
-            .iter()
-            .all(|t| GENERIC_OBJECT_HEADS.contains(&t.as_str()))
-}
-
-/// Split a compound object phrase into atomic fragments, dropping vague and
-/// duplicate ones. A phrase with no separator yields a single fragment (or
-/// none, if it is vague). An all-vague compound yields an empty vec so the
-/// caller can drop the whole statement.
-fn split_compound_object(s: &str) -> Vec<String> {
-    // Rewrite every separator to one sentinel, then split once. `\u{1}` can't
-    // appear in a sane object phrase, so it's an unambiguous marker.
-    let mut work = s.to_string();
-    for sep in OBJECT_SPLIT_SEPARATORS {
-        work = work.replace(sep, "\u{1}");
-    }
-    let mut out: Vec<String> = Vec::new();
-    for frag in work.split('\u{1}') {
-        let frag = frag
-            .trim()
-            .trim_matches(|c: char| c == '.' || c == '"' || c == '\'')
-            .trim();
-        if frag.is_empty() || is_vague_object(frag) {
-            continue;
-        }
-        if !out.iter().any(|e| e.eq_ignore_ascii_case(frag)) {
-            out.push(frag.to_string());
-        }
-    }
-    out
-}
-
-/// Normalize a pipeline's extracted items before Pass 2 apply. Entity and
-/// relation mentions pass through untouched; statement mentions are pruned
-/// (vague object, sub-floor confidence, or a clause/sentence-shaped VALUE
-/// object) and a compound VALUE object is split into one atomic statement per
-/// fragment. Temporal (memory-subject) and
-/// retraction mentions pass through unchanged — their object is a timestamp or
-/// the exact prior value a retraction must match, neither of which may be
-/// split. Dropped mentions bump the `apply_dropped` metric so the loss is
-/// observable rather than silent.
-fn normalize_statement_items(
-    items: &[ExtractedItem],
+/// Statement confidence applies before graph projection. Temporal mentions
+/// and retractions have separate confidence rules.
+fn normalize_statement_items<'a>(
+    items: &'a [ExtractedItem],
     metrics: &ExtractorMetrics,
-) -> Vec<ExtractedItem> {
-    let mut out: Vec<ExtractedItem> = Vec::with_capacity(items.len());
-    for item in items {
-        let ExtractedItem::StatementMention(sm) = item else {
-            out.push(item.clone());
-            continue;
-        };
-        // Timestamps (temporal events) and retractions carry an object that
-        // must persist verbatim — never split or vague-prune them.
-        if sm.subject_is_memory || sm.retract {
-            out.push(item.clone());
-            continue;
-        }
-        if sm.confidence < APPLY_STATEMENT_MIN_CONFIDENCE {
-            metrics.inc_apply_dropped("statement_low_confidence");
-            continue;
-        }
-        let Some(obj) = sm.object_text.as_deref() else {
-            // No inline object text (Memory / Statement object kinds) — nothing
-            // to normalize.
-            out.push(item.clone());
-            continue;
-        };
-        if sm.object_is_entity {
-            // Proper-name object: don't split (would break "Ben & Jerry's" /
-            // "Johnson and Johnson"), but still prune a vague placeholder.
-            if is_vague_object(obj) {
-                metrics.inc_apply_dropped("vague_object");
-            } else {
-                out.push(item.clone());
+) -> Vec<&'a ExtractedItem> {
+    items
+        .iter()
+        .filter(|item| {
+            if let ExtractedItem::StatementMention(sm) = item {
+                if !sm.subject_is_memory
+                    && !sm.retract
+                    && !(APPLY_STATEMENT_MIN_CONFIDENCE..=1.0).contains(&sm.confidence)
+                {
+                    metrics.inc_apply_dropped("statement_low_confidence");
+                    return false;
+                }
             }
-            continue;
-        }
-        // Literal value object: split compound phrases into atomic values and
-        // drop vague fragments.
-        let fragments = split_compound_object(obj);
-        if fragments.is_empty() {
-            metrics.inc_apply_dropped("vague_object");
-            continue;
-        }
-        for frag in fragments {
-            // A clause/sentence object ("painting helps me explore my identity")
-            // names no atomic value the grounded read can match or embed
-            // cleanly. Without a POS model there is no reliable domain-general
-            // way to salvage the head noun phrase, so drop the triple rather
-            // than persist prose — counted so the loss stays observable.
-            if is_clause_like(&frag) {
-                metrics.inc_apply_dropped("clause_object");
-                continue;
-            }
-            let mut split = sm.clone();
-            split.object_text = Some(frag);
-            out.push(ExtractedItem::StatementMention(split));
-        }
-    }
-    out
+            true
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -8572,58 +7916,12 @@ mod object_normalize_tests {
         })
     }
 
-    fn objects(items: &[ExtractedItem]) -> Vec<String> {
-        items
-            .iter()
-            .filter_map(|i| match i {
-                ExtractedItem::StatementMention(m) => m.object_text.clone(),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn compound_value_object_splits_into_atomic_statements() {
-        let metrics = ExtractorMetrics::new();
-        let items = vec![stmt("counseling and mental health jobs", false, 0.9)];
-        let out = normalize_statement_items(&items, &metrics);
-        assert_eq!(objects(&out), vec!["counseling", "mental health jobs"]);
-        // Every other field is preserved on each split statement.
-        for i in &out {
-            let ExtractedItem::StatementMention(m) = i else {
-                panic!("expected statement");
-            };
-            assert_eq!(m.predicate_qname, "brain:keen_on");
-            assert_eq!(m.subject_text.as_deref(), Some("Caroline"));
-        }
-    }
-
-    #[test]
-    fn comma_and_or_separators_all_split() {
-        let metrics = ExtractorMetrics::new();
-        let items = vec![stmt("hiking, biking or swimming", false, 0.9)];
-        let out = normalize_statement_items(&items, &metrics);
-        assert_eq!(objects(&out), vec!["hiking", "biking", "swimming"]);
-    }
-
     #[test]
     fn clean_atomic_value_passes_through_unchanged() {
         let metrics = ExtractorMetrics::new();
         let items = vec![stmt("Senior Engineer", false, 0.9)];
         let out = normalize_statement_items(&items, &metrics);
-        assert_eq!(out, items);
-    }
-
-    #[test]
-    fn vague_value_object_is_pruned() {
-        let metrics = ExtractorMetrics::new();
-        let items = vec![
-            stmt("people", false, 0.9),
-            stmt("people to grow", false, 0.9),
-            stmt("things", false, 0.9),
-        ];
-        let out = normalize_statement_items(&items, &metrics);
-        assert!(out.is_empty(), "all vague objects should be pruned");
+        assert_eq!(out, items.iter().collect::<Vec<_>>());
     }
 
     #[test]
@@ -8632,27 +7930,6 @@ mod object_normalize_tests {
         let items = vec![stmt("counseling", false, 0.1)];
         let out = normalize_statement_items(&items, &metrics);
         assert!(out.is_empty());
-    }
-
-    #[test]
-    fn entity_object_is_not_split_but_vague_is_pruned() {
-        let metrics = ExtractorMetrics::new();
-        // A proper-name entity object with a conjunction stays whole.
-        let whole = vec![stmt("Johnson and Johnson", true, 0.9)];
-        let out = normalize_statement_items(&whole, &metrics);
-        assert_eq!(objects(&out), vec!["Johnson and Johnson"]);
-        // A vague entity object is still pruned.
-        let vague = vec![stmt("people", true, 0.9)];
-        let out = normalize_statement_items(&vague, &metrics);
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn compound_with_one_vague_fragment_keeps_the_specific_one() {
-        let metrics = ExtractorMetrics::new();
-        let items = vec![stmt("counseling and people", false, 0.9)];
-        let out = normalize_statement_items(&items, &metrics);
-        assert_eq!(objects(&out), vec!["counseling"]);
     }
 
     #[test]
@@ -8671,7 +7948,7 @@ mod object_normalize_tests {
             ExtractedItem::StatementMention(temporal),
         ];
         let out = normalize_statement_items(&items, &metrics);
-        assert_eq!(out, items, "retraction/temporal objects must not be split");
+        assert_eq!(out, items.iter().collect::<Vec<_>>());
     }
 
     #[test]
@@ -8686,89 +7963,7 @@ mod object_normalize_tests {
             extractor_id: 7,
         })];
         let out = normalize_statement_items(&items, &metrics);
-        assert_eq!(out, items);
-    }
-
-    #[test]
-    fn is_vague_object_unit() {
-        assert!(is_vague_object("people"));
-        assert!(is_vague_object("  things  "));
-        assert!(is_vague_object("people to grow"));
-        assert!(is_vague_object(""));
-        assert!(!is_vague_object("counseling"));
-        assert!(!is_vague_object("mental health"));
-        assert!(!is_vague_object("Senior Engineer"));
-    }
-
-    fn typed(qname: &str, conf: f32) -> EntityMention {
-        EntityMention {
-            entity_type_qname: qname.to_string(),
-            text: "x".to_string(),
-            start: 0,
-            end: 1,
-            confidence: conf,
-            extractor_id: 0,
-        }
-    }
-
-    #[test]
-    fn llm_type_beats_a_more_confident_classifier_type() {
-        const CLASSIFIER: u8 = 1;
-        const LLM: u8 = 2;
-        let none = |_: &str| false;
-        let classifier = typed("brain:Person", 0.95); // "Playwright" as a Person
-        let llm = typed("brain:Concept", 0.7);
-        let llm_schema = typed("brain:CloneEnv", 0.7);
-        // A schema type from the LLM wins despite lower confidence.
-        assert!(mention_is_better(
-            &llm_schema,
-            LLM,
-            &classifier,
-            CLASSIFIER,
-            &none
-        ));
-        assert!(!mention_is_better(
-            &classifier,
-            CLASSIFIER,
-            &llm_schema,
-            LLM,
-            &none
-        ));
-        // The LLM's generic Concept does not override a specific built-in type.
-        assert!(!mention_is_better(
-            &llm,
-            LLM,
-            &classifier,
-            CLASSIFIER,
-            &none
-        ));
-        assert!(mention_is_better(&classifier, CLASSIFIER, &llm, LLM, &none));
-        // ...but it does override the classifier's guess of a DECLARED type.
-        let declared = |q: &str| q == "brain:Builder";
-        let classifier_builder = typed("brain:Builder", 0.9); // "Mirror" as a Builder
-        assert!(mention_is_better(
-            &llm,
-            LLM,
-            &classifier_builder,
-            CLASSIFIER,
-            &declared
-        ));
-        // Within a tier, confidence decides; typed beats untyped.
-        let place = typed("brain:Place", 0.9);
-        assert!(mention_is_better(
-            &place,
-            1,
-            &typed("brain:Person", 0.8),
-            1,
-            &none
-        ));
-        assert!(mention_is_better(
-            &typed("brain:Place", 0.1),
-            0,
-            &typed("", 0.99),
-            2,
-            &none
-        ));
+        assert_eq!(out, items.iter().collect::<Vec<_>>());
     }
 
     #[test]
@@ -8789,369 +7984,11 @@ mod object_normalize_tests {
         ));
         assert!(!retraction_matches(&v("Gymnasium"), &v("Playwright")));
     }
-
-    #[test]
-    fn split_compound_object_dedupes_case_insensitively() {
-        assert_eq!(
-            split_compound_object("Coffee and coffee and tea"),
-            vec!["Coffee", "tea"]
-        );
-    }
-
-    #[test]
-    fn clause_value_objects_are_dropped() {
-        let metrics = ExtractorMetrics::new();
-        let items = vec![
-            // pronoun-bearing prose
-            stmt("painting helps me explore my identity", false, 0.9),
-            // leading WH-word
-            stmt("how much I've developed since coming out", false, 0.9),
-            // leading light-verb gerund + over-length
-            stmt(
-                "being able to give a voice to the trans community",
-                false,
-                0.9,
-            ),
-        ];
-        let out = normalize_statement_items(&items, &metrics);
-        assert!(out.is_empty(), "clause objects should be dropped: {out:?}");
-    }
-
-    #[test]
-    fn legitimate_short_values_survive_clause_filter() {
-        let metrics = ExtractorMetrics::new();
-        let items = vec![
-            stmt("charity race", false, 0.9),
-            stmt("LGBTQ support group", false, 0.9),
-            stmt("mental health", false, 0.9),
-            // contentful gerund activity — NOT a light-verb gerund
-            stmt("volunteering at shelter", false, 0.9),
-            // four content words is the ceiling, not over it
-            stmt("mental health support group", false, 0.9),
-        ];
-        let out = normalize_statement_items(&items, &metrics);
-        assert_eq!(
-            objects(&out),
-            vec![
-                "charity race",
-                "LGBTQ support group",
-                "mental health",
-                "volunteering at shelter",
-                "mental health support group",
-            ]
-        );
-    }
-
-    #[test]
-    fn entity_object_clause_is_left_untouched() {
-        let metrics = ExtractorMetrics::new();
-        // Entity (proper-name) objects bypass the value-object clause path
-        // entirely — only vague ones are pruned, and this one is not vague.
-        let items = vec![stmt("Doctors Without Borders", true, 0.9)];
-        let out = normalize_statement_items(&items, &metrics);
-        assert_eq!(objects(&out), vec!["Doctors Without Borders"]);
-    }
-
-    #[test]
-    fn compound_of_clause_and_value_keeps_only_the_value() {
-        let metrics = ExtractorMetrics::new();
-        // Splitting yields "coffee" and "it makes me happy"; the latter is a
-        // clause (pronoun) and is dropped, the former survives.
-        let items = vec![stmt("coffee and it makes me happy", false, 0.9)];
-        let out = normalize_statement_items(&items, &metrics);
-        assert_eq!(objects(&out), vec!["coffee"]);
-    }
-
-    #[test]
-    fn is_clause_like_unit() {
-        // clauses
-        assert!(is_clause_like("painting helps me explore my identity"));
-        assert!(is_clause_like("how much I've developed"));
-        assert!(is_clause_like("that it matters"));
-        assert!(is_clause_like("being able to give a voice"));
-        // over the word-count ceiling
-        assert!(is_clause_like("a really long phrase that runs on"));
-        // non-clauses
-        assert!(!is_clause_like("charity race"));
-        assert!(!is_clause_like("LGBTQ support group"));
-        assert!(!is_clause_like("mental health"));
-        assert!(!is_clause_like("volunteering at shelter"));
-        assert!(!is_clause_like("mental health support group"));
-        assert!(!is_clause_like("hiking")); // single gerund word
-        assert!(!is_clause_like("walking tour")); // gerund but not light-verb
-        assert!(!is_clause_like(""));
-    }
 }
 
-/// Default entity type for a coined statement subject the classifier never
-/// extracted (e.g. "Melanie's kids"). Generic on purpose — the subject is
-/// minted only so the fact persists as a queryable statement; its precise
-/// type isn't asserted by the LLM.
-const COINED_SUBJECT_ENTITY_TYPE: &str = "brain:Concept";
-
-/// Resolve a statement's subject to an entity. Prefers an entity already
-/// extracted from this memory (`entity_map`); otherwise mints/resolves a
-/// coined subject so the fact isn't dropped at persist. Returns `None` for
-/// an absent or non-referential subject (those statements are skipped).
-///
-/// A subject resolved here IS mentioned by this memory even when no tier filed
-/// it as an entity mention, so — exactly as for a relation endpoint — it also
-/// gets a `Mentions` edge. Readers enumerate a memory's entities by walking
-/// `Mentions`; without the edge the subject node is missing from that list and
-/// the statement's own `from` end renders against a node nobody listed.
-/// `mentioned` carries the entities already linked this apply, so the edge is
-/// written once per entity and never for one an earlier pass covered.
-#[allow(clippy::too_many_arguments)]
-fn resolve_statement_subject(
-    wtxn: &redb::WriteTransaction,
-    mention: &brain_extractors::resolver::MentionContext<'_>,
-    scope: brain_metadata::RowScope,
-    memory_id: MemoryId,
-    sm: &StatementMention,
-    entity_map: &mut HashMap<String, EntityId>,
-    mentioned: &mut HashSet<EntityId>,
-    self_entity_id: Option<EntityId>,
-    embed_deps: Option<&EmbeddingDeps>,
-    staged: &mut StagedEntityVectors,
-    disambiguation: &mut Disambiguation<'_>,
-    now: u64,
-) -> Result<Option<EntityId>, ApplyError> {
-    let Some(text) = sm.subject_text.as_deref() else {
-        return Ok(None);
-    };
-    let entity_id = if let Some(id) = entity_map.get(text).copied() {
-        id
-    } else if let Some(self_id) = self_entity_id.filter(|_| sm.subject_is_self) {
-        // First person ("I prefer …") refers to the writing space — route to
-        // its self-entity rather than dropping it as a non-referential pronoun.
-        // The judgment is the LLM's (`subject_is_self`), so it holds across any
-        // language with NO hardcoded pronoun list — "I", "yo", "私", "ich" all
-        // flow through the same flag. Must precede the non-referential drop (a
-        // bare first-person surface would otherwise be discarded). Cached so a
-        // later object/endpoint reuses the same id.
-        //
-        // statement_create requires the subject entity to exist, so
-        // materialize the space's self-entity row on first use (idempotent).
-        ensure_space_self_entity(wtxn, mention, scope, self_id, now)?;
-        entity_map.insert(text.to_string(), self_id);
-        self_id
-    } else if !statement_subject_mintable(text) {
-        return Ok(None);
-    } else if let Some(id) = reuse_cross_type_exact(wtxn, mention, scope, text)? {
-        // Cross-type reuse before minting a generic node: if exactly one
-        // already existing entity (of any type) matches this exact canonical
-        // name, it is almost certainly the same referent — reuse it so a coined
-        // Concept doesn't permanently split from a correctly-typed entity
-        // ("aspirin" the Drug). 0 or >1 matches fall through to the normal
-        // type-scoped mint.
-        //
-        // This reuse is a genuine mention→entity derivation (the surface bound
-        // to an existing entity across a type boundary), so log it: an exact
-        // canonical-name match, hence TIER_1_EXACT at full (1.0) confidence.
-        // It runs only on an entity_map miss and then caches `id`, so a repeat
-        // surface this memory hits the cache branch above and never double-logs.
-        emit_cross_type_reuse_audit(wtxn, mention, scope, text, id, now);
-        entity_map.insert(text.to_string(), id);
-        id
-    } else {
-        let res = resolve_or_create_with_deps(
-            wtxn,
-            mention,
-            scope,
-            text,
-            COINED_SUBJECT_ENTITY_TYPE,
-            sm.confidence,
-            now,
-            embed_deps,
-            staged,
-            disambiguation,
-        )
-        .map_err(ApplyError::from)?;
-        // Coined-subject resolution is a mention→entity derivation not covered
-        // by the pass-1 entity-mention loop (this surface was never filed as an
-        // EntityMention), so log it here. The other unlogged branches above are
-        // an entity_map cache hit (already audited when first resolved) and a
-        // self-entity routing (deterministic, not a tier decision); the
-        // cross-type exact-reuse branch logs its own TIER_1_EXACT row inline.
-        let resolved_type_id = entity_get_inside_wtxn(wtxn, mention.keys, res.entity_id)
-            .ok()
-            .flatten()
-            .map_or(0, |e| e.entity_type.raw());
-        emit_resolution_audit(
-            wtxn,
-            mention,
-            scope,
-            text,
-            resolved_type_id,
-            res.entity_id,
-            res.tier,
-            res.confidence,
-            now,
-        );
-        entity_map.insert(text.to_string(), res.entity_id);
-        res.entity_id
-    };
-    if mentioned.insert(entity_id) {
-        write_mention_edge(wtxn, memory_id, entity_id, sm.confidence, now)?;
-    }
-    Ok(Some(entity_id))
-}
-
-/// Idempotently materialize the writing space's self-entity row so that
-/// first-person statements (which use `EntityId::from(space_id)` as their
-/// subject) pass `statement_create`'s subject-existence check. The canonical
-/// name is the space's own id in hex (`space:<32 hex>`) — globally unique per
-/// space, so multi-space self-entities never collide, and it can never clash
-/// with a real extracted person's name. Typed `Person`: the space/user is a
-/// person-like referent. A no-op when the row already exists.
-fn ensure_space_self_entity(
-    wtxn: &redb::WriteTransaction,
-    mention: &brain_extractors::resolver::MentionContext<'_>,
-    scope: brain_metadata::RowScope,
-    self_id: EntityId,
-    now: u64,
-) -> Result<(), ApplyError> {
-    let exists = {
-        use brain_metadata::tables::entity::ENTITIES_TABLE;
-        let t = wtxn
-            .open_table(ENTITIES_TABLE)
-            .map_err(|e| ApplyError::storage("open ENTITIES", &e))?;
-        let present = t
-            .get(&self_id.to_bytes())
-            .map_err(|e| ApplyError::storage("get self entity", &e))?
-            .is_some();
-        present
-        // `t` drops here so entity_put can reopen ENTITIES_TABLE mutably below.
-    };
-    if exists {
-        return Ok(());
-    }
-    let canonical = format!("space:{:032x}", u128::from_be_bytes(self_id.to_bytes()));
-    // The self-entity is created by a mention like any other entity: the row
-    // carries the name tag and the spelling is sealed onto the mention under
-    // the asserting subject's data key. The subject is the one whose memory
-    // spoke in the first person, which is exactly what `mention` carries.
-    brain_metadata::entity::ops::entity_put(
-        wtxn,
-        mention.keys,
-        scope,
-        self_id,
-        brain_core::EntityType::PERSON_ID,
-        &mention.mention(&canonical, now),
-    )
-    .map_err(|e| ApplyError::storage_opaque("entity_put(self)", e))?;
-    Ok(())
-}
-
-/// Reuse an existing entity for a coined surface when exactly one entity of
-/// any type carries this exact canonical name. A single cross-type hit is a
-/// strong same-referent signal; 0 or >1 returns `None` so the caller mints
-/// under the generic coined type rather than risk a wrong merge.
-fn reuse_cross_type_exact(
-    wtxn: &redb::WriteTransaction,
-    mention: &brain_extractors::resolver::MentionContext<'_>,
-    scope: brain_metadata::RowScope,
-    text: &str,
-) -> Result<Option<EntityId>, ApplyError> {
-    let hits =
-        brain_metadata::entity_resolve_canonical_all_types_wtxn(wtxn, mention.keys, scope, text)
-            .map_err(|e| ApplyError::storage_opaque("cross-type resolve", e))?;
-    Ok(if hits.len() == 1 { Some(hits[0]) } else { None })
-}
-
-/// Resolve one endpoint of a relation to an entity. Prefers an entity already
-/// surfaced this memory (`entity_map`); otherwise mints/resolves it
-/// best-effort — symmetric with [`resolve_statement_subject`] — so a real
-/// relation isn't dropped just because one endpoint wasn't independently
-/// tagged. Returns `None` for an empty or non-referential surface (those
-/// endpoints can't anchor a relation). A genuine resolver error propagates so
-/// the cycle can retry rather than permanently abandon the memory.
-///
-/// An endpoint resolved here IS mentioned by this memory even though no tier
-/// filed it as an entity mention, so it also gets a `Mentions` edge — without
-/// one the entity is invisible to every reader that enumerates a memory's
-/// entities by walking `Mentions` (graph enrichment, encode artifacts), and a
-/// relation would render pointing at a node that doesn't appear. `mentioned`
-/// carries the entities already linked this apply, so the edge is written once
-/// per entity and never for one pass 1 already covered.
-#[allow(clippy::too_many_arguments)]
-fn resolve_relation_endpoint(
-    wtxn: &redb::WriteTransaction,
-    mention: &brain_extractors::resolver::MentionContext<'_>,
-    scope: brain_metadata::RowScope,
-    memory_id: MemoryId,
-    text: &str,
-    confidence: f32,
-    entity_map: &mut HashMap<String, EntityId>,
-    mentioned: &mut HashSet<EntityId>,
-    embed_deps: Option<&EmbeddingDeps>,
-    staged: &mut StagedEntityVectors,
-    disambiguation: &mut Disambiguation<'_>,
-    now: u64,
-) -> Result<Option<EntityId>, ApplyError> {
-    let entity_id = if let Some(id) = entity_map.get(text).copied() {
-        id
-    } else if !statement_subject_mintable(text) {
-        return Ok(None);
-    } else if let Some(id) = reuse_cross_type_exact(wtxn, mention, scope, text)? {
-        // Cross-type exact reuse of an existing entity for this endpoint is a
-        // deterministic exact canonical-name match across a type boundary — a
-        // real mention→entity derivation, logged as TIER_1_EXACT at full (1.0)
-        // confidence (same rationale as `resolve_statement_subject`). Cached
-        // straight after, so a repeat surface hits the cache branch, not here.
-        emit_cross_type_reuse_audit(wtxn, mention, scope, text, id, now);
-        entity_map.insert(text.to_string(), id);
-        id
-    } else {
-        let res = resolve_or_create_with_deps(
-            wtxn,
-            mention,
-            scope,
-            text,
-            COINED_SUBJECT_ENTITY_TYPE,
-            confidence,
-            now,
-            embed_deps,
-            staged,
-            disambiguation,
-        )
-        .map_err(ApplyError::from)?;
-        // A relation / statement-object endpoint resolved through the gauntlet
-        // is a mention→entity derivation; log it (same rationale and branch
-        // exclusions as `resolve_statement_subject`).
-        let resolved_type_id = entity_get_inside_wtxn(wtxn, mention.keys, res.entity_id)
-            .ok()
-            .flatten()
-            .map_or(0, |e| e.entity_type.raw());
-        emit_resolution_audit(
-            wtxn,
-            mention,
-            scope,
-            text,
-            resolved_type_id,
-            res.entity_id,
-            res.tier,
-            res.confidence,
-            now,
-        );
-        entity_map.insert(text.to_string(), res.entity_id);
-        res.entity_id
-    };
-    if mentioned.insert(entity_id) {
-        write_mention_edge(wtxn, memory_id, entity_id, confidence, now)?;
-    }
-    Ok(Some(entity_id))
-}
-
-/// Whether a coined subject is worth minting as an entity. Reuses the
-/// entity-mention surface guards and the shared non-referential backstop
-/// (`brain_core::is_non_referential_surface`) so a lone pronoun the LLM emits
-/// can't repollute the graph.
+/// Validates the spelling of a derived payload name.
 pub fn statement_subject_mintable(text: &str) -> bool {
-    if !entity_mention_is_acceptable(text) {
-        return false;
-    }
-    !brain_core::is_non_referential_surface(text)
+    entity_mention_is_acceptable(text)
 }
 
 fn split_qname(q: &str) -> Result<(&str, &str), String> {
@@ -10067,6 +8904,29 @@ mod tests {
         .await
     }
 
+    fn fixture_classifier_id(store: &MetadataStore) -> u32 {
+        let rtxn = store.read_txn().unwrap();
+        brain_metadata::extractor_list(&rtxn)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.kind == brain_core::ExtractorKind::Classifier.as_u8())
+            .expect("system classifier is registered")
+            .extractor_id
+    }
+
+    fn seed_cited_memory(store: &MetadataStore, id: MemoryId, text: &str) {
+        __seed_memory_row(store, id, __ts());
+        let wtxn = store.write_txn().unwrap();
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            store.subject_keys(),
+            id,
+            text.as_bytes(),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+    }
+
     /// Resolves the memory's owning namespace exactly as the derivation pass
     /// does — against the shard registry — so a test applies under the name
     /// production would use and a memory with no registry row fails the test
@@ -10078,7 +8938,10 @@ mod tests {
         outcome: &PipelineOutcome,
     ) -> Result<ApplyOutcome, ApplyError> {
         let store = wrapper_store(ctx);
-        let live = vec![(0usize, memory_id, Arc::<str>::from(""))];
+        let text = load_memory_text(&store, memory_id)
+            .unwrap()
+            .unwrap_or_default();
+        let live = [(0, memory_id, text)];
         let row_facts = load_row_facts_in_store(&store, &live);
         let namespace = resolve_namespace_names(
             &ctx.ops.executor.stores,
@@ -10088,16 +8951,8 @@ mod tests {
         .pop()
         .flatten()
         .expect("memory's owning namespace must carry a registry row");
-        apply_outcome_in_store(
-            worker,
-            ctx,
-            &store,
-            memory_id,
-            &namespace,
-            row_facts[&memory_id].space,
-            outcome,
-        )
-        .await
+        let memories = build_extraction_core_memories(&live, &row_facts);
+        apply_outcome_in_store(worker, ctx, &store, &memories[0], &namespace, outcome).await
     }
 
     async fn build_candidate_predicate_map(
@@ -11672,14 +10527,17 @@ mod tests {
         let (_tx, rx) = flume::unbounded();
         let worker = ExtractorWorker::new(rx);
 
+        let source = "Priya reports to Dana and partners with Acme. Melanie's kids like dinosaurs.";
+        let classifier = fixture_classifier_id(&metadata);
         let mention = |text: &str, qn: &str| {
+            let start = source.find(text).unwrap();
             ExtractedItem::EntityMention(EntityMention {
                 entity_type_qname: qn.into(),
                 text: text.into(),
-                start: 0,
-                end: text.chars().count(),
+                start,
+                end: start + text.len(),
                 confidence: 0.95,
-                extractor_id: 2,
+                extractor_id: classifier,
             })
         };
         let outcome = PipelineOutcome {
@@ -11694,6 +10552,7 @@ mod tests {
                 mention("Priya", "brain:Person"),
                 mention("Dana", "brain:Person"),
                 mention("Acme", "brain:Organization"),
+                mention("Melanie's kids", "brain:Person"),
                 // Emitted as a statement with an open predicate. Even though
                 // `brain:reports_to` also exists as a seeded relation_type,
                 // open-vocab apply is axis-faithful: it writes the statement
@@ -11744,11 +10603,7 @@ mod tests {
                     confidence: 0.9,
                     extractor_id: 3,
                 }),
-                // Coined subject not in the entity mentions above — must be
-                // minted so the fact persists. The mention kind is Fact (what
-                // the LLM projection always emits), but `likes` is a
-                // Preference-kind predicate: the worker must stamp the declared
-                // kind so the create-time kind_constraint check accepts it.
+                // The schema declares the kind of this predicate.
                 ExtractedItem::StatementMention(StatementMention {
                     kind: statement_kind_to_byte(StatementKind::Fact),
                     subject_text: Some("Melanie's kids".into()),
@@ -11763,7 +10618,7 @@ mod tests {
                     subject_is_self: false,
                     retract: false,
                 }),
-                // Pronoun subject — must be rejected (no entity minted).
+                // This subject has no classifier evidence.
                 ExtractedItem::StatementMention(StatementMention {
                     kind: StatementKind::Fact.as_u8(),
                     subject_text: Some("they".into()),
@@ -11791,7 +10646,7 @@ mod tests {
         };
 
         let memory_id = MemoryId::pack(0, 1, 1);
-        __seed_memory_row(&metadata, memory_id, __ts());
+        seed_cited_memory(&metadata, memory_id, source);
         let _ = futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -11926,9 +10781,7 @@ mod tests {
             "entity↔entity link must not also persist as a statement"
         );
 
-        // (c) A coined subject the classifier never extracted ("Melanie's
-        // kids") is minted as an entity so its fact persists; a pronoun
-        // subject ("they") is rejected so junk can't pollute the graph.
+        // A cited subject keeps its fact under the schema-declared kind.
         let likes_id = {
             let wtxn = metadata.write_txn().unwrap();
             let p = predicate_intern_or_get(
@@ -11949,11 +10802,7 @@ mod tests {
             "Melanie's kids",
         )
         .unwrap();
-        assert_eq!(
-            kids.len(),
-            1,
-            "coined subject 'Melanie's kids' should be minted"
-        );
+        assert_eq!(kids.len(), 1, "the cited subject should resolve once");
         let kids_stmts = statement_list(
             &rtxn,
             __ts(),
@@ -11964,7 +10813,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(kids_stmts.len(), 1, "the coined-subject fact must persist");
+        assert_eq!(kids_stmts.len(), 1, "the cited subject’s fact must persist");
         assert!(
             brain_metadata::entity_resolve_canonical_all_types(
                 &rtxn,
@@ -11974,7 +10823,7 @@ mod tests {
             )
             .unwrap()
             .is_empty(),
-            "pronoun subject 'they' must not be minted"
+            "a subject without entity evidence must stay unresolved"
         );
     }
 
@@ -11986,8 +10835,7 @@ mod tests {
     ///   (event_at = None) — the reader answers "when" from the memory time,
     ///   so a dateless action keeps its Time slot instead of being flattened,
     ///   (requires the data model to accept an Event with no event_at),
-    /// - a relation whose object endpoint wasn't separately surfaced is minted
-    ///   best-effort and persists (A5).
+    /// - an entity relation persists when both endpoints are cited.
     #[test]
     fn apply_is_domain_agnostic_and_lossless() {
         use std::sync::atomic::AtomicBool;
@@ -12040,14 +10888,17 @@ mod tests {
         let (_tx, rx) = flume::unbounded();
         let worker = ExtractorWorker::new(rx);
 
+        let source = "李明 collaborates with Sam, works with warfarin and traveled to Shanghai.";
+        let classifier = fixture_classifier_id(&metadata);
         let mention = |text: &str, qn: &str| {
+            let start = source.find(text).unwrap();
             ExtractedItem::EntityMention(EntityMention {
                 entity_type_qname: qn.into(),
                 text: text.into(),
-                start: 0,
-                end: text.chars().count(),
+                start,
+                end: start + text.len(),
                 confidence: 0.95,
-                extractor_id: 2,
+                extractor_id: classifier,
             })
         };
         let stmt = |subject: &str, predicate: &str, object: &str, kind: StatementKind| {
@@ -12078,6 +10929,7 @@ mod tests {
             provider: Default::default(),
             items: vec![
                 mention("李明", "brain:Person"),
+                mention("Sam", "brain:Person"),
                 // Non-ASCII, open-vocab predicate — must persist, must not abort
                 // the whole memory.
                 stmt("李明", "brain:作用于", "warfarin", StatementKind::Fact),
@@ -12090,11 +10942,9 @@ mod tests {
                     "Shanghai",
                     StatementKind::Event,
                 ),
-                // Pronoun subject — un-anchorable; skipped + counted, must not
-                // abort the others.
+                // An unresolved subject leaves the other candidates eligible.
                 stmt("they", "brain:likes", "noise", StatementKind::Fact),
-                // Relation whose object endpoint ("Sam") was not separately
-                // surfaced — minted best-effort, relation persists.
+                // Both endpoints have classifier evidence.
                 ExtractedItem::RelationMention(RelationMention {
                     relation_type_qname: "brain:collaborates_with".into(),
                     subject_text: "李明".into(),
@@ -12115,7 +10965,7 @@ mod tests {
         };
 
         let memory_id = MemoryId::pack(0, 1, 1);
-        __seed_memory_row(&metadata, memory_id, __ts());
+        seed_cited_memory(&metadata, memory_id, source);
         let applied =
             futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
                 .expect("apply_outcome must not error on per-item problems");
@@ -12124,7 +10974,7 @@ mod tests {
         assert_eq!(applied.counts.statements, 2, "both real facts must persist");
         assert_eq!(
             applied.counts.relations, 1,
-            "object-only relation must persist"
+            "a relation with cited endpoints must persist"
         );
 
         let (zuoyongyu, traveled_to, collaborates) = {
@@ -12210,7 +11060,7 @@ mod tests {
             "no distinct date resolved; the reader supplies the memory-time fallback"
         );
 
-        // Object-only relation endpoint minted; relation persisted.
+        // The cited endpoint is available to the relation.
         assert!(
             !brain_metadata::entity_resolve_canonical_all_types(
                 &rtxn,
@@ -12220,7 +11070,7 @@ mod tests {
             )
             .unwrap()
             .is_empty(),
-            "object-only relation endpoint 'Sam' must be minted"
+            "the cited endpoint must resolve"
         );
         let rels = relation_list_from(
             &rtxn,
@@ -12232,9 +11082,13 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(rels.len(), 1, "object-only relation must persist");
+        assert_eq!(
+            rels.len(),
+            1,
+            "a relation with cited endpoints must persist"
+        );
 
-        // The pronoun subject was skipped + counted as signal loss, not minted.
+        // An unresolved subject is counted.
         assert!(
             brain_metadata::entity_resolve_canonical_all_types(
                 &rtxn,
@@ -12244,18 +11098,17 @@ mod tests {
             )
             .unwrap()
             .is_empty(),
-            "pronoun subject must not be minted"
+            "a subject without entity evidence must stay unresolved"
         );
         let dropped = worker.metrics().snapshot().apply_dropped_total;
         assert!(
             dropped.get("subject_unresolved").copied().unwrap_or(0) >= 1,
-            "the dropped pronoun triple must be counted, not silent: {dropped:?}"
+            "an unresolved subject must be counted: {dropped:?}"
         );
     }
 
     /// Object axis (#1) + entity-subject event time (#2):
-    /// - an entity object the LLM flags (`object_is_entity`) but that wasn't
-    ///   separately surfaced is minted and linked as an `Entity` object;
+    /// - an entity object with classifier evidence links as an `Entity` object;
     /// - a literal object stays a text `Value` (never minted as junk);
     /// - an entity-subject Event WITH a resolved time persists as an Event
     ///   carrying `event_at`; one WITHOUT a time stays an Event with
@@ -12310,14 +11163,17 @@ mod tests {
         let (_tx, rx) = flume::unbounded();
         let worker = ExtractorWorker::new(rx);
 
+        let source = "Alice traveled to Tokyo, visited Berlin, likes blue and ran a charity race.";
+        let classifier = fixture_classifier_id(&metadata);
         let mention = |text: &str| {
+            let start = source.find(text).unwrap();
             ExtractedItem::EntityMention(EntityMention {
                 entity_type_qname: "brain:Person".into(),
                 text: text.into(),
-                start: 0,
-                end: text.chars().count(),
+                start,
+                end: start + text.len(),
                 confidence: 0.95,
-                extractor_id: 2,
+                extractor_id: classifier,
             })
         };
         #[allow(clippy::too_many_arguments)]
@@ -12352,9 +11208,9 @@ mod tests {
             provider: Default::default(),
             items: vec![
                 mention("Alice"),
-                // Entity object (Tokyo) the LLM flags but that wasn't separately
-                // surfaced → minted + linked as an Entity object. Also an Event
-                // WITH a resolved time → persists as an Event carrying event_at.
+                mention("Tokyo"),
+                mention("Berlin"),
+                // A cited entity object and a resolved event time.
                 stmt(
                     "brain:traveled_to",
                     "Tokyo",
@@ -12397,7 +11253,7 @@ mod tests {
         };
 
         let memory_id = MemoryId::pack(0, 1, 1);
-        __seed_memory_row(&metadata, memory_id, __ts());
+        seed_cited_memory(&metadata, memory_id, source);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -12769,259 +11625,6 @@ mod tests {
         );
     }
 
-    /// Both halves of "a date is a TIME, not a thing", asserted on one input:
-    /// "Diego joined the billing team in January 2026." must persist the
-    /// `brain:joined` statement with `event_at = 2026-01-01` AND mint no
-    /// entity node for the date.
-    ///
-    /// The two properties are one mechanism seen from two ends, and each has
-    /// broken on its own: dropping the date's entity mention is what keeps the
-    /// node out, while the memory-date join is what puts the timestamp on the
-    /// fact — a change that suppresses the date early enough to lose the join
-    /// buys the first property with the second. So this feeds apply the
-    /// unguarded shapes a tier can still produce (a typed `January 2026`
-    /// entity mention AND a statement whose OBJECT is the date surface, which
-    /// no tier-level projection guard covers because it isn't an entity
-    /// mention) alongside the real temporal mention, and requires both
-    /// properties to hold simultaneously.
-    #[test]
-    fn apply_date_is_stamped_as_event_time_and_never_minted_as_an_entity() {
-        use std::sync::atomic::AtomicBool;
-        use std::sync::Arc;
-
-        use brain_core::{
-            EntityType, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId, StatementKind,
-        };
-        use brain_embed::{Dispatcher, VECTOR_DIM};
-
-        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
-        use brain_metadata::schema::predicate::predicate_intern_or_get;
-        use brain_metadata::statement::{statement_list, StatementListFilter};
-        use brain_metadata::tables::entity::ENTITIES_TABLE;
-
-        use redb::ReadableTable;
-
-        use brain_extractors::{
-            ExtractionContext, Extractor, ExtractorRegistry, StatementMention, TemporalExtractor,
-        };
-
-        use crate::context::WorkerContext;
-
-        struct ZeroDispatcher;
-        impl Dispatcher for ZeroDispatcher {
-            fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
-                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
-            }
-            fn embed_batch<'a>(&'a self, t: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
-                Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; t.len()]) })
-            }
-            fn query_prefix(&self) -> &str {
-                ""
-            }
-            fn fingerprint(&self) -> [u8; 16] {
-                [0xDE; 16]
-            }
-        }
-
-        const TEXT: &str = "Diego joined the billing team in January 2026.";
-        const DATE_SURFACE: &str = "January 2026";
-        /// 2026-01-01T00:00:00Z.
-        const JAN_2026: u64 = 1_767_225_600_000_000_000;
-        /// 2026-07-20T00:00:00Z — the ingest anchor, a different day.
-        const INGEST: u64 = 1_784_505_600_000_000_000;
-
-        // The real pattern tier resolves the date off the real sentence.
-        let registry = ExtractorRegistry::new();
-        let memory = Memory {
-            speaker: None,
-            id: MemoryId::pack(0, 1, 1),
-            space: SpaceId::new(),
-            session_id: SessionId(0),
-            kind: MemoryKind::Episodic,
-            salience: Salience::default(),
-            text: Some(TEXT.to_string()),
-            created_at_unix_ms: INGEST / 1_000_000,
-            last_accessed_at_unix_ms: 0,
-            occurred_at_unix_nanos: None,
-        };
-        let ectx = ExtractionContext {
-            memory_namespaces: None,
-            schema_version: 1,
-            now_unix_nanos: INGEST,
-            registry: &registry,
-            prior_tier_items: None,
-            extractor_context: None,
-            declared_entity_types: None,
-            candidate_predicates: None,
-            declared_kinds: None,
-            entity_type_labels: None,
-            llm_cache: None,
-        };
-        let temporal_items =
-            futures_lite::future::block_on(TemporalExtractor::new().run(&ectx, &memory)).items;
-
-        let tempdir = tempfile::tempdir().unwrap();
-
-        let fx = crate::test_support::shard_fixture(
-            tempdir.path(),
-            Arc::new(ZeroDispatcher) as Arc<dyn Dispatcher>,
-        );
-        // The store the sweep reaches, not the shard store.
-        let metadata = fx.tenant.clone();
-        let executor = fx.executor;
-
-        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
-        let ctx = WorkerContext {
-            ops,
-            shutdown: Arc::new(AtomicBool::new(false)),
-        };
-        let (_tx, rx) = flume::unbounded();
-        let worker = ExtractorWorker::new(rx);
-
-        let mention = |text: &str, ty: &str| {
-            ExtractedItem::EntityMention(EntityMention {
-                entity_type_qname: ty.into(),
-                text: text.into(),
-                start: 0,
-                end: text.chars().count(),
-                confidence: 0.95,
-                extractor_id: 2,
-            })
-        };
-        let stmt = |predicate: &str, object: &str, object_is_entity: bool| {
-            ExtractedItem::StatementMention(StatementMention {
-                kind: statement_kind_to_byte(StatementKind::Event),
-                subject_text: Some("Diego".into()),
-                subject_is_memory: false,
-                predicate_qname: predicate.into(),
-                object_text: Some(object.into()),
-                confidence: 0.9,
-                extractor_id: 3,
-                is_stateful: false,
-                object_is_entity,
-                event_at_unix_nanos: None,
-                subject_is_self: false,
-                retract: false,
-            })
-        };
-        let mut items = vec![
-            mention("Diego", "brain:Person"),
-            mention("billing team", "brain:Organization"),
-            // A tier that failed to suppress the date surface files it as a
-            // typed entity mention …
-            mention(DATE_SURFACE, "brain:Event"),
-            stmt("brain:joined", "billing team", true),
-            // … and as a statement object, the shape no tier-level entity
-            // projection guard sees at all.
-            stmt("brain:joined_on", DATE_SURFACE, true),
-        ];
-        items.extend(temporal_items.iter().cloned());
-        let outcome = PipelineOutcome {
-            classification: Default::default(),
-            pattern_run: tier_status::ABSENT,
-            classifier_progress: HashMap::new(),
-            classifier_seen: HashSet::new(),
-            classifier_completed: HashSet::new(),
-            completed_tiers: HashMap::new(),
-            provider: Default::default(),
-            items,
-            pattern: tier_status::RAN,
-            classifier: tier_status::RAN,
-            llm: tier_status::RAN,
-            pattern_audit: None,
-            classifier_audit: None,
-            llm_audit: None,
-            failure_reason: None,
-            llm_failure_class: ExtractionFailureClass::Unclassified,
-            llm_cost_micro_usd: 0,
-        };
-
-        let memory_id = MemoryId::pack(0, 1, 1);
-        __seed_memory_row_occurred_at(&metadata, memory_id, __ts(), INGEST);
-        futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
-            .expect("apply_outcome");
-
-        let joined_pid = {
-            let wtxn = metadata.write_txn().unwrap();
-            let p = predicate_intern_or_get(
-                &wtxn,
-                brain_metadata::DeclScope::base("brain"),
-                "joined",
-                0,
-                0,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-            p
-        };
-        let rtxn = metadata.read_txn().unwrap();
-
-        // Property 1 — the date is nowhere in the entity table, under any
-        // type. Scanned rather than looked up by (type, name): the point is
-        // that NO node names the date, whichever type a tier proposed.
-        // The row carries no name, so the scan renders each entity from the
-        // mentions it can open. An entity whose mentions are unreadable
-        // renders unnamed and names no date either, which is the same answer.
-        let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
-        let entities = rtxn.open_table(ENTITIES_TABLE).unwrap();
-        let ids: Vec<brain_core::EntityId> = entities
-            .iter()
-            .unwrap()
-            .flatten()
-            .map(|(k, _)| brain_core::EntityId::from(k.value()))
-            .collect();
-        drop(entities);
-        let named: Vec<String> = ids
-            .into_iter()
-            .filter_map(|id| {
-                brain_metadata::entity::ops::entity_rendered_name(&rtxn, &keys, id)
-                    .ok()
-                    .flatten()
-                    .map(|n| n.canonical_name)
-            })
-            .collect();
-        let date_key = brain_metadata::normalize_name(DATE_SURFACE);
-        assert!(
-            !named
-                .iter()
-                .any(|n| brain_metadata::normalize_name(n) == date_key),
-            "{DATE_SURFACE:?} must not be an entity node; entities present: {named:?}"
-        );
-
-        // Property 2 — the same date IS the statement's event time.
-        let diego = entity_lookup_by_name_tag(
-            &rtxn,
-            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
-            EntityType::PERSON_ID,
-            "Diego",
-        )
-        .unwrap()
-        .expect("Diego minted");
-        let stmts = statement_list(
-            &rtxn,
-            __ts(),
-            &StatementListFilter {
-                subject: Some(diego),
-                predicate: Some(joined_pid),
-                ..StatementListFilter::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(stmts.len(), 1, "the joined statement must persist");
-        assert_eq!(
-            stmts[0].event_at_unix_nanos,
-            Some(JAN_2026),
-            "the date must reach the statement as its event time"
-        );
-    }
-
-    /// A `StatementMention` with `object_text: None` (an LLM response that
-    /// slipped past schema validation with the `"object"` key missing) must
-    /// be dropped, not persisted as a fabricated empty-string `Value` —
-    /// `resolve_statement_object` returning `None` is the defense-in-depth
-    /// backstop for exactly this case (core invariant: never persist data
-    /// that wasn't actually captured).
     #[test]
     fn apply_object_missing_drops_not_fabricates() {
         use std::sync::atomic::AtomicBool;
@@ -13172,332 +11775,29 @@ mod tests {
         );
     }
 
-    /// An entity that only ever surfaces as a statement's entity object or a
-    /// relation endpoint is minted by the endpoint resolver — and the source
-    /// memory must also record that it MENTIONS it. Every reader that
-    /// enumerates a memory's entities does so by walking `Mentions` (graph
-    /// enrichment, the encode write-trace artifacts), so without that edge the
-    /// minted node is invisible and an edge pointing at it renders against a
-    /// node nobody listed. Also pins the dedup: one edge per entity, and none
-    /// re-written for an entity pass 1 already linked.
     #[test]
-    fn apply_minted_endpoint_gets_a_mention_edge() {
-        use brain_core::{EdgeKindRef, EntityType, MemoryId, NodeRef, StatementKind};
-        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
-        use brain_metadata::tables::edge::walk_outgoing;
-
-        let (worker, ctx, metadata) = __join_env();
-        let memory_id = MemoryId::pack(0, 1, 1);
-        __seed_memory_row(&metadata, memory_id, __ts());
-
-        let outcome = __outcome(vec![
-            // The only surface any tier filed as an entity mention.
-            __alice(),
-            // Entity object never surfaced as a mention → minted inside
-            // `resolve_statement_object` -> `resolve_relation_endpoint`.
-            __entity_stmt(
-                "brain:manages",
-                "billing platform team",
-                true,
-                StatementKind::Fact,
-                None,
-            ),
-            // Relation endpoint never surfaced either → minted by
-            // `resolve_relation_endpoint` on the direct relation path.
-            ExtractedItem::RelationMention(brain_extractors::RelationMention {
-                relation_type_qname: "brain:works_at".into(),
-                subject_text: "Alice".into(),
-                object_text: "Stripe".into(),
-                confidence: 0.9,
-                extractor_id: 3,
-            }),
-        ]);
-
-        futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
-            .expect("apply_outcome");
-
-        let rtxn = metadata.read_txn().unwrap();
-        let alice = entity_lookup_by_name_tag(
-            &rtxn,
-            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
-            EntityType::PERSON_ID,
-            "Alice",
-        )
-        .unwrap()
-        .expect("Alice minted from the entity mention");
-        let minted = |name: &str| {
-            let hits = brain_metadata::entity_resolve_canonical_all_types(
-                &rtxn,
-                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                __ts(),
-                name,
-            )
-            .unwrap_or_default();
-            assert_eq!(hits.len(), 1, "'{name}' must be minted exactly once");
-            hits[0]
+    fn unresolved_entity_object_requires_cited_text() {
+        let (_, _, metadata) = __join_env();
+        let wtxn = metadata.write_txn().unwrap();
+        let ExtractedItem::StatementMention(statement) = __entity_stmt(
+            "brain:manages",
+            "billing platform team",
+            true,
+            StatementKind::Fact,
+            None,
+        ) else {
+            unreachable!()
         };
-        let team = minted("billing platform team");
-        let stripe = minted("Stripe");
-
-        let mention_targets: Vec<brain_core::EntityId> = walk_outgoing(
-            &rtxn,
-            NodeRef::Memory(memory_id),
-            Some(EdgeKindRef::Mentions),
-        )
-        .unwrap()
-        .into_iter()
-        .filter_map(|(_, to, _, _)| match to {
-            NodeRef::Entity(e) => Some(e),
-            _ => None,
-        })
-        .collect();
-
-        for (id, name) in [
-            (alice, "Alice"),
-            (team, "billing platform team"),
-            (stripe, "Stripe"),
-        ] {
-            assert!(
-                mention_targets.contains(&id),
-                "'{name}' must be reachable from the memory via a Mentions edge, got {mention_targets:?}"
-            );
-        }
-        // Exactly three: one per distinct entity, no duplicate for "Alice"
-        // (already linked by pass 1, then reused as the relation's `from`).
+        let entities = HashMap::new();
+        let resolve =
+            |source| resolve_statement_object(&wtxn, &statement, None, &entities, source).unwrap();
         assert_eq!(
-            mention_targets.len(),
-            3,
-            "one Mentions edge per distinct entity, got {mention_targets:?}"
+            resolve("Alice manages the billing platform team"),
+            Some(StatementObject::Value(StatementValue::Text(
+                "billing platform team".into()
+            ))),
         );
-    }
-
-    /// The sibling of the endpoint case: a COINED SUBJECT — a subject surface
-    /// no tier filed as an entity mention ("Melanie's kids") — is minted so the
-    /// fact persists, and must likewise be recorded as mentioned by the source
-    /// memory. Otherwise the statement's own `from` end names an entity absent
-    /// from the memory's entity list, the exact shape that renders as a
-    /// zero id.
-    #[test]
-    fn apply_coined_subject_gets_a_mention_edge() {
-        use brain_core::{EdgeKindRef, EntityType, MemoryId, NodeRef, StatementKind};
-        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
-        use brain_metadata::tables::edge::walk_outgoing;
-
-        let (worker, ctx, metadata) = __join_env();
-        let memory_id = MemoryId::pack(0, 1, 1);
-        __seed_memory_row(&metadata, memory_id, __ts());
-
-        let outcome = __outcome(vec![
-            // The one surface a tier filed as an entity mention.
-            __alice(),
-            // Subject never surfaced as a mention → minted by
-            // `resolve_statement_subject`. Value object, so the OBJECT axis
-            // mints nothing: this pins the subject path on its own.
-            ExtractedItem::StatementMention(brain_extractors::StatementMention {
-                kind: statement_kind_to_byte(StatementKind::Preference),
-                subject_text: Some("Melanie's kids".into()),
-                subject_is_memory: false,
-                predicate_qname: "brain:likes".into(),
-                object_text: Some("ice cream".into()),
-                confidence: 0.9,
-                extractor_id: 3,
-                is_stateful: false,
-                object_is_entity: false,
-                event_at_unix_nanos: None,
-                subject_is_self: false,
-                retract: false,
-            }),
-        ]);
-
-        futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
-            .expect("apply_outcome");
-
-        let rtxn = metadata.read_txn().unwrap();
-        let alice = entity_lookup_by_name_tag(
-            &rtxn,
-            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
-            EntityType::PERSON_ID,
-            "Alice",
-        )
-        .unwrap()
-        .expect("Alice minted from the entity mention");
-        let kids = brain_metadata::entity_resolve_canonical_all_types(
-            &rtxn,
-            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
-            "Melanie's kids",
-        )
-        .unwrap_or_default();
-        assert_eq!(kids.len(), 1, "the coined subject must be minted once");
-
-        let mention_targets: Vec<brain_core::EntityId> = walk_outgoing(
-            &rtxn,
-            NodeRef::Memory(memory_id),
-            Some(EdgeKindRef::Mentions),
-        )
-        .unwrap()
-        .into_iter()
-        .filter_map(|(_, to, _, _)| match to {
-            NodeRef::Entity(e) => Some(e),
-            _ => None,
-        })
-        .collect();
-
-        assert!(
-            mention_targets.contains(&kids[0]),
-            "the coined subject must be reachable from the memory via a Mentions edge, got {mention_targets:?}"
-        );
-        assert!(
-            mention_targets.contains(&alice),
-            "pass 1's edge must remain"
-        );
-        // No literal-object entity, no duplicates.
-        assert_eq!(
-            mention_targets.len(),
-            2,
-            "one Mentions edge per distinct entity, got {mention_targets:?}"
-        );
-    }
-
-    /// The mention's own entity-vs-value decision outranks an incidental
-    /// `entity_map` hit. The classifier tier tags noun-phrase spans liberally —
-    /// "senior engineer" in "Diego joined the billing team as a senior engineer"
-    /// comes back as a Person span and gets minted in pass 1 — while the LLM
-    /// deliberately emits the role as a VALUE (`object_is_entity: false`) under
-    /// constrained decoding. Resolving the object against `entity_map` first let
-    /// that incidental mint win, so a literal role bound as an entity object and
-    /// the fact became a link between two "people".
-    ///
-    /// The entity itself is NOT unminted: the span really was mentioned, so it
-    /// keeps its `Mentions` edge and stays a queryable node future writes can
-    /// attach to — it is "mentioned but not asserted about", not dangling.
-    #[test]
-    fn apply_value_object_beats_a_prior_entity_mention_of_the_same_surface() {
-        use brain_core::{
-            EdgeKindRef, EntityType, MemoryId, NodeRef, StatementKind, StatementObject,
-            StatementValue,
-        };
-        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
-        use brain_metadata::schema::predicate::predicate_intern_or_get;
-        use brain_metadata::statement::{statement_list, StatementListFilter};
-        use brain_metadata::tables::edge::walk_outgoing;
-
-        let (worker, ctx, metadata) = __join_env();
-        let memory_id = MemoryId::pack(0, 1, 1);
-        __seed_memory_row(&metadata, memory_id, __ts());
-
-        let outcome = __outcome(vec![
-            __alice(),
-            // The classifier's span for the role — minted as an entity in pass 1,
-            // which puts "senior engineer" into `entity_map`.
-            ExtractedItem::EntityMention(EntityMention {
-                entity_type_qname: "brain:Person".into(),
-                text: "senior engineer".into(),
-                start: 0,
-                end: 15,
-                confidence: 0.9,
-                extractor_id: 2,
-            }),
-            // The LLM's explicit decision: the role is a VALUE, not a thing.
-            __entity_stmt(
-                "brain:role",
-                "senior engineer",
-                false,
-                StatementKind::Fact,
-                None,
-            ),
-        ]);
-
-        futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
-            .expect("apply_outcome");
-
-        let role = {
-            let wtxn = metadata.write_txn().unwrap();
-            let p = predicate_intern_or_get(
-                &wtxn,
-                brain_metadata::DeclScope::base("brain"),
-                "role",
-                0,
-                0,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-            p
-        };
-        let rtxn = metadata.read_txn().unwrap();
-        let alice = entity_lookup_by_name_tag(
-            &rtxn,
-            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
-            EntityType::PERSON_ID,
-            "Alice",
-        )
-        .unwrap()
-        .expect("Alice minted");
-        let rows = statement_list(
-            &rtxn,
-            __ts(),
-            &StatementListFilter {
-                subject: Some(alice),
-                predicate: Some(role),
-                ..StatementListFilter::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(rows.len(), 1, "exactly one role statement");
-        assert!(
-            matches!(
-                &rows[0].object,
-                StatementObject::Value(StatementValue::Text(t)) if t == "senior engineer"
-            ),
-            "an explicit value object must stay a Value even when an earlier tier \
-             minted an entity for the same surface, got {:?}",
-            rows[0].object
-        );
-
-        // The pass-1 entity survives and keeps its mention edge: the span WAS
-        // mentioned; nothing is asserted about it by this write.
-        let role_entity = brain_metadata::entity_resolve_canonical_all_types(
-            &rtxn,
-            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
-            "senior engineer",
-        )
-        .unwrap();
-        assert_eq!(role_entity.len(), 1, "the classifier's span stays minted");
-        // ...but not under the classifier's Person guess: the LLM used the
-        // surface only as a value, so the type falls back to the generic one.
-        let minted = brain_metadata::entity::ops::entity_get(
-            &rtxn,
-            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            role_entity[0],
-        )
-        .unwrap()
-        .expect("minted entity row");
-        assert_ne!(
-            minted.entity_type,
-            EntityType::PERSON_ID,
-            "a literal the LLM judged a value must not stay a Person"
-        );
-        let mention_targets: Vec<brain_core::EntityId> = walk_outgoing(
-            &rtxn,
-            NodeRef::Memory(memory_id),
-            Some(EdgeKindRef::Mentions),
-        )
-        .unwrap()
-        .into_iter()
-        .filter_map(|(_, to, _, _)| match to {
-            NodeRef::Entity(e) => Some(e),
-            _ => None,
-        })
-        .collect();
-        assert!(
-            mention_targets.contains(&role_entity[0]),
-            "the minted span keeps its Mentions edge, so it is mentioned-but-unasserted \
-             rather than dangling, got {mention_targets:?}"
-        );
+        assert_eq!(resolve("Alice manages operations"), None);
     }
 
     // ----- Deterministic apply-time date->fact join (Change 2). -----
@@ -16263,7 +14563,27 @@ define kind audit_entry {
         assert_eq!(drained, 2, "the cycle counts only what actually ran");
     }
 
-    // ----- Entity-name guards. -----
+    #[test]
+    fn classifier_identity_accepts_numeric_leading_cited_spans() {
+        for name in [
+            "42 東京",
+            "42 東京 International Advanced Systems Research and Development Center",
+        ] {
+            let source = format!("• {name}");
+            let start = "• ".len();
+            let mut mention = EntityMention {
+                entity_type_qname: "brain:Organization".into(),
+                text: name.into(),
+                start,
+                end: source.len(),
+                confidence: 0.9,
+                extractor_id: 2,
+            };
+            assert!(classifier_mention_is_cited(&mention, &source));
+            mention.start = start + "42 ".len() + 1;
+            assert!(!classifier_mention_is_cited(&mention, &source));
+        }
+    }
 
     #[test]
     fn entity_guard_rejects_json_fragments_and_selector_ids() {
