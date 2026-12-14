@@ -1,445 +1,186 @@
-# 03.05 Schema Versioning and Merge Semantics
+# 03.05 Schema Activation and Re-derivation
 
-How `SCHEMA_UPLOAD` merges declarations into a namespace's active
-state, increments the namespace's version when something changes,
-persists the parsed document, and exposes the active version for
-downstream validation. Also covers the destructive `SCHEMA_REPLACE`
-opcode (§9 below).
+An exact space owns one user overlay. Its active vocabulary is the union of the
+immutable system schema and the overlay by qualified declaration key
+`(kind, namespace:name)`. A space with an empty overlay uses the system
+vocabulary. Each space composes its own snapshot. Its sibling spaces, prior
+namespace declarations and persistent registry rows supply no extraction
+vocabulary.
 
-Cross-references:
-- [`./04_namespaces.md`](./04_namespaces.md) §4 — per-namespace
-  version counter storage.
-- [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md)
-  §2 — `SCHEMA_UPLOAD` wire shape.
-- [`../02_data_model/00_purpose.md`](../02_data_model/00_purpose.md)
-  — `schema_version: u32` on every write.
+## 1. Native operations and scope
 
-## 1. The lifecycle
+The native opcode IDs and response envelopes are defined in
+[typed graph administration](../04_wire_protocol/09_typed_graph_admin.md).
+The following permissions apply after the existing effective-identity
+resolution, including authorized `act_as`.
 
-```text
-SCHEMA_UPLOAD(text or programmatic) →
-    parse → AST
-    validate → ValidatedSchema
-    classify_schema_merge(rtxn, &validated):
-        for each declared item:
-            existing = lookup in current active namespace
-            match (existing, declared) on byte-equal constraints:
-                None             → Insert
-                Some & match     → Idempotent
-                Some & mismatch  → Conflict → abort upload
-        if all Idempotent and a current version exists → return it
-                                                          (no bump)
-    schema_upload(wtxn, &validated_schema, now):
-        lookup current active version for namespace
-        new_version = current + 1
-        write SCHEMA_VERSIONS_TABLE row (namespace, new_version)
-        write SCHEMA_ACTIVE_VERSIONS_TABLE (namespace -> new_version)
-        write / adopt entity_type / kind / predicate / relation_type /
-          extractor rows for new definitions, through the same intern
-          paths the system-schema seed uses
-        commit
-    emit SchemaUpdated event
-    return new_version
-```
+| Operation | Request / response opcode | Permission | Response fields |
+|---|---|---|---|
+| `SCHEMA_UPLOAD` | `0x0120` / `0x01A0` | `SCHEMA_UPLOAD` | `namespace`, `schema_version`, `validation_errors` |
+| `SCHEMA_GET` | `0x0121` / `0x01A1` | `RECALL` | `namespace`, `schema_version`, `schema_document`, `uploaded_at_unix_nanos` |
+| `SCHEMA_LIST` | `0x0122` / `0x01A2` | `RECALL` | `namespace`, `items`, `total`, `next_cursor`, `is_final` |
+| `SCHEMA_VALIDATE` | `0x0123` / `0x01A3` | `RECALL` | `namespace`, `would_be_version`, `validation_errors` |
+| `SCHEMA_DROP` | `0x0125` / `0x01A5` | `SCHEMA_ADMIN` | `namespace`, `schema_version`, `target_kind`, `target_name`, `dropped`, `live_rows`, `validation_errors` |
+| `SCHEMA_REPLACE` | `0x0127` / `0x01A7` | `SCHEMA_ADMIN` | `namespace`, `schema_version`, `dropped_count`, `validation_errors` |
 
-`schema_upload` is the one transactional path. On failure (parser
-error, validator error, storage error) **nothing changes**:
+Exact-space mutations require `scope = space`. Omitted validation scope
+resolves to the effective space on this route. A request from an exact-space
+caller naming namespace scope is refused. The document namespace must match
+the caller's effective namespace. `SCHEMA_GET` selects the active revision with
+`version = 0` and renders the selected declarations as DSL. `SCHEMA_LIST` uses
+the existing scoped pagination envelope. These administrative reads and the
+`schema_version` and `would_be_version` fields describe administrative
+revisions. Extraction uses the effective schema generation.
 
-- Version counter doesn't bump.
-- Definitions table doesn't gain a row.
-- No event emitted.
+## 2. Proposals, refusals and receipts
 
-This is the atomicity contract — partial state from a failed
-upload is impossible.
+- **Upload** adds declarations to the space's overlay. An equivalent
+  declaration under the same key contributes no effective change. A
+  conflicting declaration requires authorized replacement. A conflict refuses
+  the whole proposal and follows the existing `SchemaConflict` operation error
+  (`InvalidArgument`, `0x0040`). Collisions within a proposed effective schema,
+  including reserved system names and ambiguous aliases, are validation issues
+  with code `SchemaNameConflict`.
+- **Validate and upload dry run** prepare the same additive proposal as upload,
+  including merge conflicts, reference closure and composed resource checks.
+  They report the administrative revision the upload would apply without
+  writing a receipt, changing the active schema or scheduling a rebuild.
+  Upload dry run uses `schema_version` and `SCHEMA_VALIDATE` uses
+  `would_be_version`.
+- **Replace** installs the supplied overlay in full and requires
+  `force_drop_existing: true`. Omitted declarations leave the overlay.
+  References must resolve with the replacement and system declarations.
+  `dropped_count` reports removed declarations.
+- **Drop** narrows the overlay by a predicate (`target_kind = 0`) or a relation
+  type (`target_kind = 1`). A missing overlay target returns `dropped = false`
+  and `schema_version = 0` without applying a change. Validate the narrowed
+  overlay as a whole, so a drop that would leave a dangling declaration
+  returns `dropped = false` and typed issues. Replace and drop protect explicit
+  non-derived records that still reference the vocabulary being changed.
+  Derived records retain their recorded IDs and generation until replacement.
+  The drop request retains its `force` field, and its response retains
+  `live_rows` and the target fields.
 
-## 1a. Merge semantics
+All document paths share the [parser](./01_grammar.md) and
+[composed checks](./03_validator.md). An invalid proposal returns bounded
+`validation_errors` and zero proposed or applied version. Scope and authorization
+refusals, hard frame or input limits, conflicts on request identity and
+retryable backpressure retain their operation error envelopes. The owner
+rechecks exact-space identity and expected administrative revision in its
+serialized lane before WAL append. A failed check leaves the schema and rebuild
+target intact.
 
-`SCHEMA_UPLOAD` is **additive-merge**, not replace. Each upload
-classifies its declarations against the current persisted state
-for the same namespace and falls into one of three outcomes per
-item:
+A committed mutation has a durable receipt scoped to the exact owner and
+request ID, with the operation and request digest, administrative revision,
+effective epoch and schema generation ID. An exact replay returns the
+original response from the receipt even after a later activation. Reusing a
+request ID with a different operation or digest produces an idempotency
+conflict. An exact replay appends no duplicate activation and preserves any
+newer rebuild target.
 
-| Outcome | Predicate | Effect |
-|---|---|---|
-| **Match** | byte-equal constraints with the active row | idempotent no-op; the row retains its schema revision |
-| **Insert** | no prior declaration in the namespace | adds the row at `new_version = current + 1` |
-| **Conflict** | prior declaration exists with **incompatible constraints** | upload aborts with `SchemaConflict { kind, name, namespace, conflict }`; nothing commits |
+A fresh valid mutation follows the administrative revision and receipt rules,
+including when its effective declaration set is already active. Equal
+canonical snapshot bytes preserve the effective epoch, generation ID and
+rebuild state. A semantic change advances the effective epoch once.
 
-The classification is **all-or-nothing per upload**. A single
-conflict aborts the entire transaction — the prior active version
-stays untouched and no items from the upload land. This keeps the
-operator's view simple: an upload either fully applies or fully
-rejects; never half-merges.
+## 3. Effective schema identity
 
-### What "byte-equal" means per declaration kind
+The embedded baseline is checked and shared immutably at boot. Canonical
+effective schema rendering includes that baseline and the user overlay.
+It sorts declarations by kind and qualified key and sorts unordered aliases,
+value alternatives and applicable fact types. Rendering qualifies resolved
+references and preserves role order, group label order, inverse mappings and
+other ordinal-bearing sequences. Formatting, comments and diagnostic spans
+are excluded. Upload and read documents use their own namespace with local
+declaration names. The canonical effective snapshot uses the system
+namespace header and qualified declaration keys throughout.
 
-| Kind | Compared fields |
+The checked `SchemaGenerationId` is the 32-byte BLAKE3 digest of the following
+concatenated bytes in order.
+
+1. ASCII domain tag `brain.active-schema.v1\0`, including the terminating NUL.
+2. Namespace UUID bytes (16).
+3. Space UUID bytes (16).
+4. Placement generation UUID bytes (16).
+5. Effective activation epoch as big-endian `u64` (8).
+6. Canonical effective DSL length in UTF-8 bytes as big-endian `u32` (4).
+7. The canonical effective DSL bytes.
+
+The initial system-only snapshot has epoch zero. A later change back to the
+system-only vocabulary takes the next epoch. Epoch or revision exhaustion
+refuses the proposal before WAL append.
+
+## 4. Durable activation and bounded replacement
+
+A checked schema WAL action seals the exact owner, the typed overlay, target
+generation and initial scan bounds. It is synced before the exact-space owner
+makes the active snapshot, mutation receipt and durable rebuild target visible
+in one transaction. The response acknowledges activation. A target with no
+eligible earlier input is complete at activation. Other targets progress in
+the background.
+
+- **Scan.** Indexed reads capture the upper memory key and accepted write
+  cutoff. One newest target is kept per exact space. A bounded keyset cursor
+  visits eligible pre-cutoff memories and skips new, superseded, forgotten or
+  already-current input. Page limits come from remaining background queue
+  seats and bytes, worker admits and checked WAL bytes per page, with the
+  existing foreground allowance reserved. Scheduling uses the existing work
+  hint, single background lane seat, round-robin space scheduling and bounded
+  worker queue. Clearing a hint requires a lane-serialized check for both
+  fresh work and rebuild work.
+- **Queue.** A typed schema-page WAL operation carries the selected memory IDs
+  and cursor. Cursor advancement and ticket insertion commit together. Both
+  pages and tickets are fenced by the target generation. A later activation
+  replaces the scan target in constant work. Obsolete tickets drain in bounded
+  batches. Replay restores the durable cursor and discovers cold work from
+  the hint.
+- **Publish.** Each attempt captures one immutable snapshot for detect and
+  compose. Admission checks the exact owner, live source revision, derivation
+  generation and active schema generation. A stale result is discarded and
+  retried against the current schema if its source is still live. A successful
+  replacement publishes the assertion set, stage receipts, statements,
+  events, edges, postings, documents and ticket outcome in one owner
+  transaction. A successful empty assertion set is a publication. Forget and
+  supersession remove or skip the ticket in the same owner mutation. Terminal
+  retry exhaustion records a failed ticket outcome.
+
+Reads keep each memory's last complete assertion set during rebuild, so one
+read snapshot can contain memories derived under different schema generations.
+Every assertion row and its set header carry the generation used to derive it.
+Traced inspection exposes that ID on the rows and the set or receipt header,
+including a completed empty set. Stable registry IDs and the stored generation
+preserve the meaning of settled rows during the transition. An absent derived
+set remains distinguishable from a completed empty set. WAL and checkpoint
+recovery retain the recorded ID and publish the stored rows atomically.
+
+## 5. Progress
+
+The existing authorized `SPACE_STATUS` read (`0x0060` / `0x00E0`) returns a
+required `schema_rederivation` object for the current target in one snapshot.
+
+| Field | Meaning |
 |---|---|
-| Predicate | `kind_constraint`, `object_type_constraint_byte`, `description`, `is_stateful` |
-| Relation type | `cardinality`, `is_symmetric`, `description` (`from` / `to` entity-type ids re-resolve at apply time; divergent type names trip there) |
-| Extractor | `kind` byte (pattern / classifier / llm); the encoded `ExtractorDef` blob is compared at apply time |
-| Entity type | the stored `schema_blob` (empty, so the check is "no prior non-empty blob"). Scoped like every other declaration — see §1c |
-
-### Idempotent re-upload
-
-An upload is a no-op only when **both** halves of the test pass: every item
-classifies as **Match**, *and* the scope's stored source already carries the
-document. Then `SCHEMA_UPLOAD` returns the current version without bumping, so
-operators can safely re-apply the same DSL after a deployment without
-producing a new version row.
-
-The second half is load-bearing. `all_idempotent` is judged against the
-interned definition rows alone, and `SCHEMA_DROP` (§9a) narrows the stored
-source without touching every row the dropped item shared a registry with.
-Without the source test, re-uploading the full schema over a narrowed source
-classified as idempotent and was skipped, so the source stayed narrowed
-forever.
-
-### Adoption of implicit definitions
-
-When an upload declares a predicate or relation_type qname that
-already exists in the registry with `SchemaOrigin::ImplicitFromWrite`
-(interned by a prior `STATEMENT_CREATE` / `RELATION_CREATE`), the
-existing id is **preserved** and its origin flips to
-`SchemaDeclared { version: new_version }`. This is the merge path
-for the open-vocabulary writes that landed before the schema.
-
-## 1b. `SchemaConflict` error shape
-
-The conflict carries enough detail for an operator to fix the offending
-declaration without inspecting storage. It is a server-side error variant, not
-a wire code of its own: it reaches the client as `InvalidArgument` (0x0040)
-with these parts in the message.
-
-```rust
-SchemaConflict {
-    kind:       &'static str,   // "predicate" | "relation_type" |
-                                // "extractor" | "entity_type"
-    name:       String,         // local item name (unqualified)
-    namespace:  String,         // namespace the upload targeted
-    conflict:   String,         // comma-separated field diffs
-                                // e.g. "kind: stored=Fact new=Event,
-                                //       object_type: stored=1 new=2"
-}
-```
-
-A conflict aborts the upload before any writer txn opens; nothing
-commits. The first conflicting declaration wins — classification stops there
-rather than accumulating every conflict in the document.
-
-## 1c. Entity-type scope
-
-Entity types are scoped exactly as every other declaration is: the
-registry index `entity_types_by_scope` is keyed
-`(namespace_id, space, name)`, and lookup walks
-`(ns, space) → (ns, base) → (SYSTEM, base)`, narrowest first.
-
-- A user upload to namespace `acme` declaring `Person` gets its own
-  row, independent of a later `crm` upload declaring the same name.
-  The merge predicate is "is there an existing row with this name
-  **in this scope**?". The built-ins (`Person`, `Organization`, …)
-  live under the system namespace at the base, so every scope still
-  resolves them.
-- `SCHEMA_REPLACE` (§9) and `SCHEMA_DROP` (§9a) do **not** remove
-  entity types: entity types have no tombstone path, and their
-  interned ids are referenced by live entity rows, so dropping one
-  would orphan them.
-
-## 2. The redb rows
-
-### 2.1 `SCHEMA_VERSIONS_TABLE`
-
-```rust
-pub const SCHEMA_VERSIONS_TABLE:
-    TableDefinition<'static, (&str, [u8; 16], u32), SchemaVersionRow>;
-
-pub struct SchemaVersionRow {
-    pub namespace: String,
-    pub version: u32,
-    pub uploaded_at_unix_nanos: u64,
-    pub source: Vec<u8>,                  // serde_json::to_vec(&Schema)
-    pub source_text: Option<String>,      // original DSL text if uploaded as such
-}
-```
-
-The `source` field carries the **parsed** AST as JSON
-(`serde_json::to_vec(&Schema)`); only the row envelope is rkyv, and the field is
-opaque bytes to redb. `source_text` is verbatim DSL source for round-trips back
-through the validator (e.g., re-validate under a newer validator version).
-
-The row carries no `space` field: the scope the document was uploaded at lives
-in the key, which is what keeps two spaces from overwriting each other's
-active pointer while their registries stay correctly separate.
-
-### 2.2 `SCHEMA_ACTIVE_VERSIONS_TABLE`
-
-```rust
-pub const SCHEMA_ACTIVE_VERSIONS_TABLE:
-    TableDefinition<'static, (&str, [u8; 16]), u32>;
-```
-
-Single-row-per-scope lookup, keyed `(namespace, space_id)`. The all-zero
-`space_id` is the namespace base; a non-zero space is an overlay with its own
-version counter, so a space's first upload is version 1 even when the base is
-at 7. `schema_active(rtxn, ns, space)` reads this directly; no scan.
-
-### 2.3 Existing rows carry `schema_version`
-
-`EntityMetadata`, `PredicateDefinition`, `RelationTypeDefinition`,
-`StatementMetadata` and `RelationMetadata` each carry a
-`schema_version: u32`. The
-`schema_upload` path stamps newly-interned definitions with the
-**new** version; pre-existing definitions retain their original
-version (the field reflects "the version that first registered
-this definition", not "the current namespace version").
-
-## 3. Declaration validation
-
-Admission parses and validates the typed schema document. The committed
-revision defines the vocabulary for subsequent writes.
-
-### 3.5 Adoption of implicit definitions
-
-When a `SCHEMA_UPLOAD` declares a predicate or relation-type
-qname that already exists in the registry with
-`SchemaOrigin::ImplicitFromWrite` /
-`RelationTypeOrigin::ImplicitFromWrite` (interned by a prior
-`STATEMENT_CREATE` / `RELATION_CREATE` in open-vocabulary mode),
-`schema_upload` adopts the existing id:
-
-- The `PredicateId` / `RelationTypeId` is **preserved** — no new
-  id is allocated.
-- The origin tag flips to `SchemaDeclared { version: new_version }`.
-- Schema-declared constraints (`kind_constraint`,
-  `object_type_constraint`, `from_type` / `to_type`,
-  `cardinality`) take effect for **subsequent** writes against
-  that id. Previously written rows are not retroactively
-  validated.
-
-When requested, statement classification checks the predicate against the
-active schema at read time. Statements retain their query behavior and
-their extraction schema revision.
-
-## 4. Built-in versions
-
-The system schema (§06) ships at version `1` for the `brain:`
-namespace on a fresh deployment. Subsequent user schemas in user
-namespaces start at version `1` for that namespace. The system
-schema cannot be re-uploaded; the validator rejects user uploads
-of `namespace brain`.
-
-## 5. `SCHEMA_VALIDATE` semantics
-
-`SCHEMA_VALIDATE` (`0x0123`) runs **parse + validate** without
-persisting. Useful for client-side checks before commit. Doesn't
-bump the version counter; doesn't write any rows.
-
-If validation succeeds, returns the would-be next version number
-(`current + 1`) so the caller can reason about what `SCHEMA_UPLOAD`
-would assign. If validation fails, returns the error list with
-`would_be_version = 0`.
-
-It predicts the real upload rather than validating in a vacuum. It binds to the
-caller's own namespace before touching persisted state; it resolves the
-declaration space the same way an upload would; it resolves type references
-against that scope's already-declared types (so an incremental document is not
-refused for a type the server has); and it applies the same merged-source cap,
-under the same "a covered document grows nothing" guard. A dry run therefore
-never reports a document the upload would reject.
-
-`SCHEMA_UPLOAD` carries its own `dry_run` flag with the same effect, and that
-path additionally runs the merge classification first — a dry run that returned
-before classifying would report a conflicting document as an accepted next
-version. The flag differs from this opcode in one respect: an all-idempotent
-document reports the *current* version through `dry_run`, where
-`SCHEMA_VALIDATE` reports `current + 1`.
-
-## 6. Canonical form
-
-Two schemas that produce the same parsed AST + same `namespace`
-+ same item order may have different source text (whitespace,
-comments). The persisted `SchemaVersionRow.source_text` carries
-the original; `SchemaVersionRow.source` carries the canonical
-parsed form.
-
-A round-trip `validate(parse(source_text)) == validate(parse(source_text'))`
-holds when the two texts only differ in whitespace / comments /
-trailing-comma punctuation.
-
-Two consecutive uploads of an identical document do **not** bump the version
-twice: the second is classified a no-op and returns the current version
-unchanged, under the two-part test in §1a. What is not deduped is two
-*different* source texts that parse to the same AST — the source test compares
-what the stored source declares, not its bytes, so a reformatted re-upload of
-an already-covered document is still a no-op, while a document adding anything
-bumps.
-
-## 7. Wire surface
-
-Per [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md):
-
-- `SCHEMA_UPLOAD` (`0x0120`): additive-merge upload; returns the new version,
-  or validation errors in the response body, or `InvalidArgument` carrying a
-  merge conflict.
-- `SCHEMA_GET` (`0x0121`): `(namespace, version)` → full
-  `SchemaView` (parsed + canonical text).
-- `SCHEMA_LIST` (`0x0122`): `namespace` → version history (newest
-  first).
-- `SCHEMA_VALIDATE` (`0x0123`): dry-run; returns errors or
-  would-be-version.
-- `SCHEMA_REPLACE` (`0x0127`): destructive namespace reset;
-  admin-only; requires `force_drop_existing: true`. See §9.
-
-## 8. Tests
-
-This section verifies:
-
-- First upload to a fresh scope (namespace base, or a space overlay) → version 1.
-- Second upload → version 2.
-- Upload that fails validation → no version bump.
-- Active version persists across reopen.
-- `schema_get(ns, v)` returns the exact uploaded AST.
-- `schema_list(ns)` returns versions newest-first.
-- `SCHEMA_VALIDATE` returns errors without persisting.
-- Two namespaces; versions independent.
-- `brain:` upload rejected.
-
-## 9. `SCHEMA_REPLACE` — destructive counterpart
-
-`SCHEMA_REPLACE` (`0x0127` request, `0x01A7` response) is the rare
-destructive opcode for "wipe this namespace's declarations and
-re-apply against a clean slate". The merge-only `SCHEMA_UPLOAD`
-path cannot express this — by design — so removing a declaration,
-narrowing a constraint, or changing an extractor kind requires the
-explicit replace path.
-
-### Semantics
-
-Inside a single redb wtxn:
-
-1. Drop every schema-declared predicate, relation_type, and
-   extractor row whose namespace matches the request.
-2. Run the supplied DSL through the same parse / validate / apply
-   pipeline `SCHEMA_UPLOAD` uses. With the prior declared rows
-   gone, the apply runs against a clean slate.
-3. Bump the namespace version, write the new
-   `SCHEMA_VERSIONS_TABLE` row, update
-   `SCHEMA_ACTIVE_VERSIONS_TABLE`.
-4. Commit. If the new schema's apply step fails (e.g. an
-   `Any`-target relation_type pointing at a missing entity type),
-   the whole wtxn drops and the previous schema state survives.
-
-What is **not** dropped:
-
-- **Implicit-from-write rows.** Predicates / relation_types
-  interned by prior `STATEMENT_CREATE` / `RELATION_CREATE` with
-  origin `ImplicitFromWrite` stay put — they are not part of the
-  declared vocabulary.
-- **Entity types.** They have no drop path (see §1c). Dropping one
-  would orphan the live entity rows holding its interned id.
-- **Existing statements / relations rows.** Rows that referenced a
-  now-dropped predicate / relation_type remain in storage. Reads
-  still return them. Statement classification checks the active predicate set.
-
-### Confirmation flag
-
-The request body carries `force_drop_existing: bool`. The handler
-rejects with `InvalidRequest` if the flag is not exactly `true`.
-The flag is the wire contract's explicit-confirmation step for an
-irreversible operation — a typo in a client cannot accidentally
-wipe a deployment's schema.
-
-### Permission
-
-`SCHEMA_REPLACE` is admin-only at the dispatch layer.
-`SCHEMA_UPLOAD` (additive-merge) is the operator-routine path;
-`SCHEMA_REPLACE` is the explicit destructive escape hatch.
-
-### Response shape
-
-```rust
-SchemaReplaceResponse {
-    namespace:        String,
-    schema_version:   u32,    // 0 on validation error
-    dropped_count:    u32,    // # of declared rows removed
-    validation_errors: Vec<SchemaValidationErrorWire>,
-}
-```
-
-Parse / validate errors ride in `validation_errors` (mirroring the
-`SCHEMA_UPLOAD` response shape), not as `OpError`.
-
-## 9a. `SCHEMA_DROP` — targeted narrowing
-
-Where `SCHEMA_REPLACE` wipes a namespace's whole declared vocabulary,
-`SCHEMA_DROP` (`0x0125`) removes exactly **one** declared item — a predicate
-or a relation_type — and re-versions the narrowed document. Entity types have
-no drop path (§1c) and are never removed.
-
-### Semantics
-
-1. Resolve the target in the active version's document by `(target_kind,
-   target_name)`. `target_kind`: `0 = predicate`, `1 = relation_type`.
-2. **Not-declared → no-op success.** No active version, or the target isn't in
-   the document, returns `dropped = false` with the version unchanged (mirrors
-   FORGET's leniency on an already-absent target). This is also what a *re-drop*
-   of an already-removed target returns.
-3. **In-use safety gate.** Count live (non-tombstoned) rows keyed on the target
-   (statements-by-predicate / relations-by-type). If any exist and `force` is
-   unset, reject with `Conflict` and mutate nothing; with `force`, drop it and
-   leave those rows as orphans.
-4. Remove the declared row from the typed-graph tables, narrow the document
-   (the removed item is dropped so the re-apply can't re-create it), re-validate,
-   and commit the next schema revision. Statement classification uses that revision on read.
-5. **Re-validation failure is a refusal, not a fault.** Dropping a predicate
-   that a relation type still references leaves the narrowed document invalid.
-   That answers `dropped = false` with the validator's findings in
-   `validation_errors` — the same shape the not-declared case uses — and
-   mutates nothing. It is emphatically **not** an internal error: the caller's
-   request caused it, and the response field exists to carry the reasons. A
-   generic engine fault here sends whoever debugs it hunting a fault that is
-   not there, with the real message reachable only in the server's log.
-
-### Re-validating a narrowed document
-
-Re-validation runs against the narrowed document plus the entity types the
-scope resolves, not against the namespace's own declarations alone. Entity
-types survive a drop (§1c), so a narrowed document that still references `Person` is valid
-even though its own text never declares it. Validating the narrowed document in
-isolation reports every shared type as an unresolved reference and refuses a
-drop that was perfectly legal.
-
-Span information is honestly absent for a narrowed document: there is no source
-text the removed item was cut from, so the re-validated errors carry zeroed
-line/column/length rather than positions pointing into a document that no longer
-exists.
-
-### Durability + idempotency
-
-`SCHEMA_DROP` flows through the unified `submit(Write)` path (a
-`Phase::UpsertSchema` carrying the narrowed document plus the drop delta), so
-the mutation is WAL-durable and replayed on recovery like every other write
-(see [`../08_storage/02_wal.md`](../08_storage/02_wal.md) §21) — the narrowed
-document rides the record as serde_json (it has no DSL source to re-parse).
-Idempotency is the spec-standard **safe retry**: a same-`request_id` replay of a
-completed drop is a no-op success (the target is already gone), not a byte-cached
-echo; a same-`request_id` different-params replay conflicts. Admin-only.
-
-### Response shape
-
-```rust
-SchemaDropResponse {
-    namespace:        String,
-    schema_version:   u32,   // narrowed version; unchanged on a no-op drop
-    target_kind:      u8,
-    target_name:      String,
-    dropped:          bool,  // false = nothing to drop (idempotent no-op)
-    live_rows:        u32,   // orphaned rows the drop left, when forced
-    validation_errors: Vec<SchemaValidationErrorWire>,  // populated when re-validation refused the drop
-}
-```
-
-`validation_errors` is populated on exactly one path — a drop that would leave
-the document invalid — and empty on every other outcome. Each error carries a
-stable `code` alongside its human `message`, so a client branches on the code
-rather than on prose.
+| `schema_generation_id` | Current target, an exact 32-byte CBOR byte string |
+| `state` | `idle` for the initial baseline, `running` while scanning or draining, `complete` after scan exhaustion and drainage with zero failures, or `failed` after exhaustion and drainage with one or more terminal failures |
+| `scan_complete` | Whether the bounded scan is exhausted |
+| `examined` | Pre-cutoff candidates visited |
+| `replaced`, `skipped`, `failed` | Distinct outcomes for the current target |
+| `pending` | Eligible queued or in-flight tickets |
+
+Counters are checked `u64` values. Pending work counts tickets already queued;
+unscanned input has yet to contribute. A target with failures stays
+`running` while it is still scanning or has pending work. HTTP GET status maps
+the ID to 64 lowercase hex characters and counters to decimal strings. HEAD
+keeps its head-only behavior. Ordinary write settlement and `WAIT_SETTLED`
+are independent of schema re-derivation progress.
+
+The owner emits one structured activation summary and one terminal rebuild
+summary per target. Per-page progress is logged at DEBUG with space and shard
+context. The summaries and page events omit source and model text.
+
+## 6. Contract coverage
+
+The `schema_d11` target covers DSL round-trips, reference closure and typed
+diagnostics. The `schema_rederivation` target covers authorized exact-space
+activation, dry run and replay, bounded progress, generation fencing and
+crash-safe replacement.

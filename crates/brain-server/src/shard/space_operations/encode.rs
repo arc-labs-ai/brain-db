@@ -6,8 +6,12 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use brain_core::nodes::assertion_derivation::SchemaGenerationId;
 use brain_core::{MemoryId, NamespaceId, RequestId, SubjectId, TrustTier, VECTOR_DIM};
-use brain_metadata::{tables::memory::MemorySubject, GenerationRootKeys, SpaceEncodeReceipt};
+use brain_metadata::{
+    tables::memory::MemorySubject, GenerationRootKeys, MetadataDb, SpaceEncodeReceipt,
+    SpaceRecordsError,
+};
 use brain_ops::handlers::encode::{encode_ack, PreparedNativeEncode, ValidatedNativeEncode};
 use brain_ops::index::text_indexer::LexicalChange;
 #[cfg(test)]
@@ -176,10 +180,10 @@ impl EncodeStages {
     }
 }
 
-#[derive(Default)]
 struct EncodeSchema {
-    version: Option<u32>,
-    has_declarations: bool,
+    generation: SchemaGenerationId,
+    revision: Option<u32>,
+    has_user_declarations: bool,
 }
 
 pub enum AppliedEncode {
@@ -521,13 +525,22 @@ impl SpaceOperations {
         let preflight_read = read.clone();
         let (replay, has_active_schema) = glommio::executor()
             .spawn_blocking(move || {
-                let has_active_schema = encode_schema(preflight_read.records()).has_declarations;
                 let replay = store.scoped_encode_replay(
                     txn_id,
                     &authority_for_preflight,
                     request_id,
                     request_hash,
                 )?;
+                let has_active_schema =
+                    preflight_read
+                        .records()
+                        .with_scoped_snapshot(unavailable, |txn, scope| {
+                            brain_metadata::space_schema::read_space_schema(txn, scope)
+                                .map(|overlay| {
+                                    overlay.is_some_and(|schema| !schema.decls().is_empty())
+                                })
+                                .map_err(unavailable)
+                        })?;
                 Ok::<_, OpError>((replay, has_active_schema))
             })
             .await?;
@@ -696,7 +709,8 @@ impl EncodeWrite {
                         OpError::Conflict("ENCODE memory slot version has changed".into()).into(),
                     );
                 }
-                stage_intent(ctx, &intent, subject, EncodeSchema::default())
+                let schema = encode_schema(ctx.reader())?;
+                stage_intent(ctx, &intent, subject, schema)
             }
         }
     }
@@ -751,10 +765,13 @@ impl PendingEncode {
             Ok(lsn) => lsn,
             Err(error) => return unresolved("space ENCODE", request_id, error),
         };
-        match ctx
-            .records()
-            .commit_encode(ctx.placement(), lsn, &payload, &keys)
-        {
+        match ctx.records().commit_stamped_encode(
+            ctx.placement(),
+            lsn,
+            &payload,
+            &keys,
+            schema.generation,
+        ) {
             Ok(receipt) => {
                 ctx.measure_backlog();
                 (
@@ -764,7 +781,7 @@ impl PendingEncode {
                     },
                     Ok(AppliedEncode::Inserted {
                         receipt,
-                        schema_version: schema.version,
+                        schema_version: schema.revision,
                     }),
                 )
             }
@@ -800,9 +817,10 @@ fn probe(
     {
         return Ok(Probe::Receipt(receipt));
     }
-    let schema = encode_schema(ctx.reader());
+    let schema = encode_schema(ctx.reader())?;
     if let Some(query) = facts.query {
-        if let Some(receipt) = bind_content(ctx, &query.with_schema(schema.has_declarations))? {
+        if let Some(receipt) = bind_content(ctx, &query.with_schema(schema.has_user_declarations))?
+        {
             return Ok(Probe::Receipt(receipt));
         }
     }
@@ -903,7 +921,9 @@ fn stage_intent(
     };
     let payload = space_encode_to_wal_payload(intent, &keys)
         .map_err(unavailable)?
-        .with_effects(SpaceEncodeEffects::derivations(schema.has_declarations));
+        .with_effects(SpaceEncodeEffects::derivations(
+            schema.has_user_declarations,
+        ));
     let record = payload.wal_record();
     ctx.mark_derivation()?;
     ctx.mark_links()?;
@@ -919,24 +939,24 @@ fn stage_intent(
     })
 }
 
-/// The schema selected for this ENCODE in the owning generation.
-fn encode_schema(operation: &ResidentSpaceRead) -> EncodeSchema {
-    let presence = operation.with_scoped_snapshot(
-        |error| error.to_string(),
-        |txn, scope| {
-            brain_metadata::space_schema::read_space_schema(txn, scope)
-                .map(|schema| {
-                    schema.map_or_else(EncodeSchema::default, |schema| EncodeSchema {
-                        version: Some(schema.version()),
-                        has_declarations: !schema.decls().is_empty(),
-                    })
-                })
-                .map_err(|error| error.to_string())
-        },
-    );
-    presence.unwrap_or_else(|error| {
-        tracing::warn!(%error, "space schema presence unresolved for ENCODE");
-        EncodeSchema::default()
+/// The generation stamp and user declaration receipt fields share one owner snapshot.
+fn encode_schema(operation: &ResidentSpaceRead) -> Result<EncodeSchema, OpError> {
+    operation.with_scoped_snapshot(unavailable, |txn, scope| {
+        let generations = txn
+            .open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)
+            .map_err(unavailable)?;
+        let (_, generation) = generations
+            .get(())
+            .map_err(unavailable)?
+            .ok_or_else(|| unavailable(SpaceRecordsError::SchemaGenerationMismatch))?
+            .value();
+        let overlay =
+            brain_metadata::space_schema::read_space_schema(txn, scope).map_err(unavailable)?;
+        Ok(EncodeSchema {
+            generation: SchemaGenerationId::from_bytes(generation),
+            revision: overlay.as_ref().map(|schema| schema.version()),
+            has_user_declarations: overlay.is_some_and(|schema| !schema.decls().is_empty()),
+        })
     })
 }
 

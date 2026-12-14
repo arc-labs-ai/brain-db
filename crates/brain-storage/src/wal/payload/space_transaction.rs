@@ -7,6 +7,7 @@ use crate::{NamespaceUuid, SpaceIdentity};
 
 use super::super::kinds::WalRecordKind;
 use super::super::record::{Lsn, WalRecord, MAX_PAYLOAD};
+use super::schema_page::{decode_schema_page, encode_schema_page, SchemaPage, SchemaPageError};
 use super::{
     ForgetMode, ForgetPayload, LinkPayload, Reader, RestorePayload, SpaceEncodePayload,
     UnlinkPayload, WalPayload,
@@ -29,6 +30,8 @@ pub enum SpaceTransactionOperationPayload {
     Restore(RestorePayload),
     /// Puts the selected memories of this space back on its derivation queue.
     Requeue(DerivationRequeuePayload),
+    /// Advances the active rebuild cursor and queues the page's sealed selection.
+    SchemaPage(SchemaPage),
     /// Forgets the listed memories of one session of this space, each as a
     /// FORGET in `mode`. The owner selects `memories` when it stages the
     /// record, so a replay forgets exactly the same set. The apply forgets a
@@ -378,6 +381,20 @@ impl SpaceTransactionOperation {
         )
     }
 
+    /// A rebuild page uses the request ID of its exact owner, target and expected cursor.
+    pub fn schema_page(
+        page: SchemaPage,
+        created_at_unix_nanos: u64,
+    ) -> Result<Self, SpaceTransactionPayloadError> {
+        let request_id = page.request_id();
+        Self::new(
+            request_id,
+            schema_page_request_hash(request_id, &encode_schema_page(&page)),
+            created_at_unix_nanos,
+            SpaceTransactionOperationPayload::SchemaPage(page),
+        )
+    }
+
     pub fn link(
         payload: LinkPayload,
         request_id: RequestId,
@@ -571,6 +588,7 @@ impl SpaceTransactionOperation {
             SpaceTransactionOperationPayload::Unlink(payload) => payload.namespace_id,
             SpaceTransactionOperationPayload::Restore(payload) => payload.namespace_id,
             SpaceTransactionOperationPayload::Requeue(payload) => payload.namespace_id,
+            SpaceTransactionOperationPayload::SchemaPage(page) => page.namespace(),
             SpaceTransactionOperationPayload::ForgetSession { namespace_id, .. }
             | SpaceTransactionOperationPayload::CreateSession { namespace_id, .. }
             | SpaceTransactionOperationPayload::DeleteSession { namespace_id, .. } => *namespace_id,
@@ -585,6 +603,7 @@ impl SpaceTransactionOperation {
             SpaceTransactionOperationPayload::Unlink(payload) => payload.space_id,
             SpaceTransactionOperationPayload::Restore(payload) => payload.space_id,
             SpaceTransactionOperationPayload::Requeue(payload) => payload.space_id,
+            SpaceTransactionOperationPayload::SchemaPage(page) => page.identity().space(),
             SpaceTransactionOperationPayload::ForgetSession { space_id, .. }
             | SpaceTransactionOperationPayload::CreateSession { space_id, .. }
             | SpaceTransactionOperationPayload::DeleteSession { space_id, .. } => *space_id,
@@ -607,6 +626,7 @@ impl SpaceTransactionOperation {
                 (4, WalPayload::RestoreMemory(*payload).encode_to_bytes())
             }
             SpaceTransactionOperationPayload::Requeue(payload) => (5, payload.encode_to_bytes()),
+            SpaceTransactionOperationPayload::SchemaPage(page) => (9, encode_schema_page(page)),
             SpaceTransactionOperationPayload::DeleteSession {
                 namespace_id,
                 space_id,
@@ -764,6 +784,17 @@ impl SpaceTransactionOperation {
             6 => decode_forget_session(nested)?,
             7 => decode_create_session(nested)?,
             8 => decode_delete_session(nested)?,
+            9 => {
+                let page = decode_schema_page(nested)?;
+                if request_id != page.request_id()
+                    || request_hash != schema_page_request_hash(request_id, nested)
+                {
+                    return Err(SpaceTransactionPayloadError::Invalid(
+                        "schema page wrapper differs from its nested request facts",
+                    ));
+                }
+                SpaceTransactionOperationPayload::SchemaPage(page)
+            }
             _ => {
                 return Err(SpaceTransactionPayloadError::Invalid(
                     "unknown operation tag",
@@ -772,6 +803,13 @@ impl SpaceTransactionOperation {
         };
         Self::new(request_id, request_hash, created_at_unix_nanos, payload)
     }
+}
+
+fn schema_page_request_hash(request_id: RequestId, body: &[u8]) -> [u8; 32] {
+    let mut digest = [0; 32];
+    digest[..16].copy_from_slice(request_id.0.as_bytes());
+    digest[16..].copy_from_slice(Uuid::new_v5(&request_id.0, body).as_bytes());
+    digest
 }
 
 /// One bounded ordered transaction for exactly one physical space generation.
@@ -935,6 +973,13 @@ impl SpaceTransactionPayload {
                                 "REQUEUE memory belongs to another namespace",
                             ));
                         }
+                    }
+                }
+                SpaceTransactionOperationPayload::SchemaPage(page) => {
+                    if page.identity() != identity {
+                        return Err(SpaceTransactionPayloadError::Invalid(
+                            "schema page belongs to another physical generation",
+                        ));
                     }
                 }
                 SpaceTransactionOperationPayload::ForgetSession {
@@ -1183,6 +1228,8 @@ pub enum SpaceTransactionPayloadError {
     TooLarge(usize),
     #[error("nested space ENCODE payload is invalid: {0}")]
     Nested(String),
+    #[error("nested schema page payload is invalid: {0}")]
+    SchemaPage(#[from] SchemaPageError),
 }
 
 #[cfg(test)]

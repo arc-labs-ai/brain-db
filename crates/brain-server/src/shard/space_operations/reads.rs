@@ -7,10 +7,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use brain_core::nodes::assertion_derivation::SchemaGenerationId;
 use brain_core::{MemoryId, SubjectId};
 use brain_crypto::SealedSecret;
+use brain_metadata::space_schema::{SchemaRebuildState, SchemaScan};
 use brain_metadata::{
-    Failure, FailureCause, GenerationPayloadKey, MentionKeyError, RowAad, Stage, SubjectDataKeys,
+    Failure, FailureCause, GenerationPayloadKey, MentionKeyError, MetadataDb, RowAad,
+    SpaceRecordsError, Stage, SubjectDataKeys,
 };
 use brain_ops::dispatch::blocking_storage;
 use brain_ops::handlers::capabilities::space_schema_namespaces;
@@ -21,12 +24,15 @@ use brain_planner::executor::{
     QueryDeadline, QueryInterrupted, RecallReadPolicy, StatementVectorAdmission,
 };
 use brain_protocol::ops::memory::{EventIncompleteReasonWire, RecallRequest, RecallResponseFrame};
-use brain_protocol::ops::space_state::{SpaceStatusFailure, SpaceStatusResponse};
+use brain_protocol::ops::space_state::{
+    SchemaRederivationStatus, SpaceStatusFailure, SpaceStatusResponse,
+};
 use brain_protocol::shared::enums::{LifecycleFailureCause, LifecycleStage};
 use brain_protocol::{
     MemoryInspectRequest, MemoryInspectResponse, QueryExplainRequest, QueryExplainResponse,
     ServerRequestId,
 };
+use redb::ReadableTable;
 use zeroize::Zeroizing;
 
 use super::errors::unavailable;
@@ -239,26 +245,58 @@ impl SpaceOperations {
             .acquire_read(key, self.wait_until(None), None)
             .await?;
         blocking_storage(move || {
-            read.records().with_scoped_snapshot(unavailable, |txn, _| {
-                let status = brain_metadata::read_status(txn).map_err(unavailable)?;
-                let vectors = status.counts(Stage::StatementVectors);
-                Ok(SpaceStatusResponse {
-                    accepted_write_lsn: status.accepted_write_lsn(),
-                    settled_through_lsn: status.settled_through_lsn(),
-                    settled: status.settled(),
-                    extraction_pending: status.counts(Stage::Extraction).pending(),
-                    entity_resolution_pending: status.counts(Stage::EntityResolution).pending(),
-                    statement_indexing_pending: status.counts(Stage::StatementIndexing).pending(),
-                    lexical_publication_pending: status.counts(Stage::LexicalPublication).pending(),
-                    statement_vectors_queued: vectors.queued(),
-                    statement_vectors_in_flight: vectors.running(),
-                    auto_edges_pending: status.counts(Stage::AutoEdges).pending(),
-                    temporal_edges_pending: status.counts(Stage::TemporalEdges).pending(),
-                    failed_writes: status.failed_writes(),
-                    first_failure: status.first_failure().map(status_failure),
-                    latest_failure: status.latest_failure().map(status_failure),
+            read.records()
+                .with_scoped_snapshot(unavailable, |txn, scope| {
+                    let status = brain_metadata::read_status(txn).map_err(unavailable)?;
+                    let vectors = status.counts(Stage::StatementVectors);
+                    let generations = txn
+                        .open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)
+                        .map_err(unavailable)?;
+                    let (epoch, id) = generations
+                        .get(())
+                        .map_err(unavailable)?
+                        .ok_or_else(|| unavailable(SpaceRecordsError::SchemaGenerationMismatch))?
+                        .value();
+                    let generation = SchemaGenerationId::from_bytes(id);
+                    let rebuild =
+                        SchemaRebuildState::load_for_owner(txn, read.records().identity(), scope)
+                            .map_err(unavailable)?;
+                    let schema_rederivation = match rebuild {
+                        None if epoch == 0 => SchemaRederivationStatus::idle(generation),
+                        Some(state) if epoch != 0 => SchemaRederivationStatus::new(
+                            generation,
+                            state.scan() == SchemaScan::Exhausted,
+                            state.examined(),
+                            state.replaced(),
+                            state.skipped(),
+                            state.pending(),
+                            state.failed(),
+                        )
+                        .map_err(unavailable)?,
+                        _ => return Err(unavailable(SpaceRecordsError::SchemaGenerationMismatch)),
+                    };
+                    Ok(SpaceStatusResponse {
+                        accepted_write_lsn: status.accepted_write_lsn(),
+                        settled_through_lsn: status.settled_through_lsn(),
+                        settled: status.settled(),
+                        extraction_pending: status.counts(Stage::Extraction).pending(),
+                        entity_resolution_pending: status.counts(Stage::EntityResolution).pending(),
+                        statement_indexing_pending: status
+                            .counts(Stage::StatementIndexing)
+                            .pending(),
+                        lexical_publication_pending: status
+                            .counts(Stage::LexicalPublication)
+                            .pending(),
+                        statement_vectors_queued: vectors.queued(),
+                        statement_vectors_in_flight: vectors.running(),
+                        auto_edges_pending: status.counts(Stage::AutoEdges).pending(),
+                        temporal_edges_pending: status.counts(Stage::TemporalEdges).pending(),
+                        failed_writes: status.failed_writes(),
+                        first_failure: status.first_failure().map(status_failure),
+                        latest_failure: status.latest_failure().map(status_failure),
+                        schema_rederivation,
+                    })
                 })
-            })
         })
         .await
     }

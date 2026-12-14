@@ -9,8 +9,8 @@ The validator checks the typed document structurally.
 
 Cross-references:
 - [`./02_ast.md`](./02_ast.md) — AST shapes validation runs over.
-- [`./05_versioning.md`](./05_versioning.md) §3 — when the
-  validator runs at `SCHEMA_UPLOAD` time.
+- [Schema proposals](./05_versioning.md#2-proposals-refusals-and-receipts) —
+  when the owner validates an exact-space change.
 - [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md)
   §5 — `SCHEMA_VALIDATE` opcode (parses + validates without
   persisting).
@@ -20,6 +20,8 @@ Cross-references:
 ```rust
 pub fn validate(schema: &Schema) -> Result<ValidatedSchema, ValidationErrors>;
 pub fn validate_with(schema: &Schema, ctx: &DeclaredContext)
+    -> Result<ValidatedSchema, ValidationErrors>;
+pub fn validate_composed(overlay: &Schema, system: &Schema)
     -> Result<ValidatedSchema, ValidationErrors>;
 pub fn validate_system_schema(schema: &Schema)
     -> Result<ValidatedSchema, ValidationErrors>;
@@ -33,31 +35,30 @@ pub struct DeclaredContext {
 
 `ValidatedSchema` is a thin newtype proving the validator passed —
 storage code that accepts only validated schemas takes
-`&ValidatedSchema`, not `&Schema`. These three entry points are its only
-constructors.
+`&ValidatedSchema`.
 
 - **`validate`** is `validate_with` against an empty context: the document must
   be self-contained. Callers validating a standalone document use it.
-- **`validate_with`** resolves type references against the names the target
-  scope already declares, in addition to the document's own. `SCHEMA_UPLOAD` is
-  additive, so an incremental document legitimately names a type an earlier
-  upload — or the seeded `brain` schema — declared. Validating such a document
-  in isolation refuses it for a type the server demonstrably has, `Person`
-  included. Every other check stays document-local, so errors still point at
-  the uploaded text.
+- **`validate_with`** adds declared entity and relation names to document-local
+  checks. The context carries names only. Relation projections and reciprocal
+  inverses require complete declarations.
+- **`validate_composed`** checks the complete proposed exact-space overlay and
+  the embedded system schema together. Upload, validation and upload dry run
+  check the proposed merged overlay. Replace and drop check the proposed
+  replacement or narrowed overlay. The owner also checks merged resource use
+  before accepting the proposal.
 - **`validate_system_schema`** is the same rule set with one exception:
   `namespace brain` is permitted. It is restricted to the substrate's own seed
-  path. User uploads of `namespace brain` go through `validate` and are
-  refused.
+  path. User validation reserves `brain` for the embedded schema.
 - **`validate_namespace`** runs only the `namespace` declaration's own checks,
   for a caller that must bind a request to its tenant before consulting
   persisted state. A reserved or malformed namespace is a mistake in the
   document, so it has to surface as a validation error rather than as an
   authorization failure.
 
-`ValidationErrors` is a `Vec<ValidationError>` — validation
-returns **all** errors, not the first one. Useful for surfacing
-multiple problems to the caller in a single round-trip.
+`ValidationErrors` is a `Vec<ValidationError>`. Structural checks may collect
+multiple issues within the parser and verifier budgets. The wire response has
+its own diagnostic limits.
 
 ```rust
 pub struct ValidationError {
@@ -87,6 +88,11 @@ pub enum ValidationErrorCode {
     DefaultIncompatibleWithType,
     NameInvalidIdentifier,
     NameTooLong,
+    SchemaBudgetExceeded,
+    InvalidLabelGroup,
+    InvalidRoleShape,
+    UnknownSchemaReference,
+    SchemaNameConflict,
 }
 ```
 
@@ -96,9 +102,7 @@ pub enum ValidationErrorCode {
 
 - A schema MUST declare a `namespace`. Missing namespace →
   `NamespaceMissing`.
-- The namespace identifier MUST match `[a-z][a-z0-9_]*`, max 32
-  chars. Same grammar as predicate / relation-type namespaces
-  (see [`../02_data_model/00_purpose.md`](../02_data_model/00_purpose.md)).
+- The namespace identifier MUST match `[a-z0-9][a-z0-9_-]*` and fit 64 bytes.
 - The `brain:` namespace is **reserved** for the system schema
   (§06). User schemas MUST NOT declare `namespace brain`. →
   `NamespaceInvalidIdentifier`.
@@ -108,6 +112,7 @@ pub enum ValidationErrorCode {
 Each declaration kind is checked in its own name space within one document:
 
 - No two `EntityTypeDef` with the same name.
+- No two `DetectionLabelGroup` with the same name.
 - No two `PredicateDef` with the same name.
 - No two `RelationTypeDef` with the same name.
 - No two `ExtractorDef` with the same name.
@@ -116,24 +121,47 @@ Each declaration kind is checked in its own name space within one document:
 A predicate and a relation type may share a name; two predicates may not.
 Duplicate → `DuplicateDefinition`, positioned at the second declaration.
 
-### 2.3 Type-reference resolution
+### 2.3 Effective namespace references
 
-Every entity-type name referenced in a `RelationTypeDef.from_type /
-to_type`, `PredicateDef.subject`, `ObjectTypeDecl::Entity { entity_type }`, or
-`ExtractorTarget::Entity { ... }` MUST resolve to either:
+Within the proposed effective schema, an unqualified reference resolves in the
+declaring document's namespace, then in `brain`. A qualified reference must
+resolve to a visible declaration of the required kind in one of those
+namespaces. Declarations in the same upload are visible in either source order.
+Persistent registry rows, another space's overlay and prior namespace
+declarations do not provide active-schema references. `Any` is a wildcard only
+in the compact subject/object and relation endpoint positions that admit it.
 
-- An `EntityTypeDef` in the same document.
-- A name the target scope already declares, passed in `DeclaredContext` — an
-  earlier upload's type, or one of the seeded `brain:` types.
-- The special `Any` literal (case-sensitive).
+Resolve label targets, role entity types, relation bindings and inverse
+predicates in this scope. A missing, invisible or wrong-kind reference in these
+fields yields `UnknownSchemaReference`. Existing type-reference checks on
+compact subject/object constraints, relation endpoints and extractor targets
+also expose `UnresolvedTypeRef`.
 
-An `ExtractorTarget::Relation { ... }` resolves the same way against relation
-type names. An `ExtractorTarget::Statement` or `EntityOrStatement` names no
-type and is never refused here.
+### 2.3a Detection groups and roles
 
-Cross-namespace references are NOT supported. References
-without explicit qualification resolve only within the current
-schema's namespace. → `UnresolvedTypeRef`.
+- A detection group needs a valid name and at least one label. Keys are unique
+  across the effective schema. Prompts must have nonempty trimmed text, contain
+  no control characters and fit 1,024 UTF-8 bytes. Trimmed prompts are unique
+  within a group. Entity-type `gliner_label` strings follow the same prompt
+  checks and are unique among entity-type labels. A group entry supplies an
+  entity type exactly when the group kind is `Entity`. Shape violations yield
+  `InvalidLabelGroup`.
+- Role names are distinct within the predicate. Each role has one supported
+  value shape or a flat union of distinct alternatives. An enum shape needs
+  distinct, valid variants. Entity references in role shapes use `Entity<T>`.
+  The subject and object projections require distinct, required roles that
+  agree with the compact subject and object constraints. Repeated applicable
+  fact types also fail with `InvalidRoleShape`.
+- A relation projection requires applicability to `Relationship` and two
+  required entity roles in the relation's declared endpoint order. An inverse
+  needs a reciprocal one-to-one role permutation with matching shapes,
+  multiplicity and applicability and reversed projection endpoints. Invalid
+  bindings or permutations yield `InvalidRoleShape`.
+- A predicate surface has one canonical target. The collision key lowercases
+  the surface, joins segments with underscores and treats whitespace, hyphens
+  and underscores as separators. Canonical names and aliases must be unique
+  under this key across the effective schema. Conflicts yield
+  `SchemaNameConflict`.
 
 ### 2.4 Predicate kind / object consistency
 
@@ -172,11 +200,7 @@ and belongs in a `relation_type`.
   `DefaultIncompatibleWithType`.
 - Attribute names MUST match `[a-z][a-z0-9_]*`, max 64 bytes. →
   `NameInvalidIdentifier` / `NameTooLong`.
-- A declared type name — entity type, predicate, relation type or extractor —
-  is at most 128 bytes. → `NameTooLong`. These names are interned as redb keys,
-  so an unbounded name would let a caller write a multi-megabyte key. The
-  bound sits above the attribute cap to leave room for descriptive compound
-  names.
+- A declared type name is at most 64 Unicode code points. → `NameTooLong`.
 - A relation type's `properties` block is checked by the same attribute rules.
 
 ### 2.6a Kind rules
@@ -211,31 +235,44 @@ what they will do at runtime. Where that leaves each one:
 
 ### 2.8 The reserved namespace
 
-The reservation is on the namespace, not on a list of names. `validate`
-refuses any document declaring `namespace brain`, whatever it contains, and
-that single check is the whole rule — there is no per-name reserved list, and
-the validator never consults what the system schema declared.
+The system namespace is reserved. A user declaration may refer to the system
+vocabulary. Composing the overlay also checks for shadowing of system
+declaration keys and predicate surfaces, including aliases and inverse names.
+These checks use the embedded declarations. Reusing a reserved name in the
+overlay yields `SchemaNameConflict`.
 
-The consequence is that a user namespace may freely declare `Person`,
-`related_to` or `behavior_tone` of its own: the qname carries the namespace, so
-`acme:Person` and `brain:Person` are different types. The seeded `brain:`
-vocabulary is referenceable from every namespace and redeclarable by none
-(§06).
+### 2.9 Parser and composed resource limits
+
+Authorization and effective scope resolution precede parsing. Bounded blocking
+preparation checks the request and frame ceilings, then checks document bytes,
+nesting and parser work before collecting declarations. The checks account for
+syntax that can grow parser work, including condition operators. The parser
+applies caller-supplied limits clamped to the protocol ceilings.
+
+The resource check applies to the entire proposed `system ∘ user` snapshot,
+including existing overlay declarations. It charges declaration counts,
+identifier and label bytes, alias and inverse edges, role entries, canonical
+stored bytes, index memory and verifier scratch. It also checks composed prompt
+token estimates, the worker's group, window and activation envelope, and the
+largest persisted payload. Structural format ceilings, including the `u16`
+label and role ordinals, clamp these limits.
+
+The resolved per-space cap uses the smallest applicable budget from the
+resident-space schema reservation, admitted derivation workspace, installed
+extractor capacity and WAL and frame ceilings. Boot reservations and configured
+shard, resident and worker concurrency determine aggregate validation and
+retained snapshot permits. Preparation, old and new snapshots, and in-flight
+readers draw from the same ledger during activation. Budget arithmetic is
+checked and preparation shares a single deadline. The shared embedded
+baseline is checked at boot and startup fails if its minimum charge cannot fit.
 
 ## 3. Error reporting
 
-The validator itself emits every error with no span: the AST carries none,
-because it is persisted as JSON and adding them would change the stored bytes.
-Spans are filled in afterwards. When the DSL text is at hand — which it is for
-every `SCHEMA_UPLOAD`, `SCHEMA_VALIDATE` and `SCHEMA_REPLACE` —
-`validate_located` resolves each span-less error against that text, locating
-the offending declaration and, where the message names one, the offending
-field. Programmatic `SchemaBuilder` uploads carry no source text, so their
-errors keep zeroed positions.
-
-That positioning reads the messages the validator produces. It is an internal,
-tested contract rather than user text: every error code has a test, so a
-reworded message fails loudly instead of silently losing its span.
+Parser diagnostics supply their location when available. Structural diagnostics
+use the submitted DSL to locate the offending declaration and field when these
+can be identified. An issue without a source location, such as a dangling
+reference in a narrowed overlay without submitted DSL, has zeroed location
+fields. The typed issue determines the code independently of its message.
 
 ```text
 ValidationError {
@@ -246,17 +283,23 @@ ValidationError {
 }
 ```
 
-The wire-side `SCHEMA_UPLOAD` / `SCHEMA_VALIDATE` responses carry
-a `Vec<ValidationErrorWire>` with a wire-friendly representation —
-see [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md) §5.
+`validation_errors` carries the first 64 issues in validator order, each with
+`code`, `message`, `line`, `column`, `length` and `severity`. Messages are
+limited to 1,024 UTF-8 bytes. Located issues use 1-based line and column, and
+length is zero when only a point is available. Parser and composed resource
+budget violations use `SchemaBudgetExceeded`. Syntax errors use `Syntax` and
+named parser failures retain their codes, including `MissingField`,
+`InvalidNumber`, `InvalidJson`, `InvalidDuration` and `InvalidCost`.
+
+An invalid proposal carries zero in the proposed or applied schema version
+field. Authorization and scope errors, request-ID conflicts and configured hard
+frame or input refusals use the operation error envelope. Temporary lack of a
+validation permit uses the existing retryable backpressure envelope.
 
 ## 4. Severity
 
-All validation errors are **errors** — none are warnings. A
-schema that produces any `ValidationError` is rejected; no partial
-acceptance. This trades flexibility for clarity (the user sees
-"fix everything before re-upload" rather than "Brain accepted half
-of it").
+Every validation issue has severity `2` (error). An invalid proposal leaves
+the active declarations, generation and rebuild progress intact.
 
 ## 5. Tests
 
@@ -285,4 +328,5 @@ This section verifies:
   `llm` extractor missing `model:` or `prompt:` → the same.
 - Two `model:` fields in one extractor → `ExtractorDuplicateField`.
 - `confidence_threshold: 1.5` → `ExtractorInvalidConfig`.
-- Every error code resolves to a span when the DSL source is supplied.
+- `schema_d11` covers valid typed role shapes, unknown references, reserved
+  names, composed resource limits and the bounded diagnostic envelope.

@@ -1,16 +1,24 @@
-//! Exact recall vocabulary in a pinned generation.
+//! Declaration and recall lookups in a pinned generation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use brain_core::{
-    EntityId, EntityTypeId, MemoryId, PredicateId, RelationTypeId, SessionId, SubjectId,
+    EntityId, EntityTypeId, MemoryId, NamespaceId, PredicateId, RelationTypeId, SessionId,
+    SubjectId,
 };
+use brain_protocol::schema::SchemaItem;
+use brain_storage::SpaceIdentity;
 use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition};
 
 use crate::entity::ops::{fold_name, EntityOpError};
 use crate::entity::subject_names::{subject_name_tag_normalized, SubjectNames};
-use crate::space_schema::{read_space_schema, SpaceSchemaError};
-use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
+use crate::schema::declared::{ActiveVocabulary, DeclaredSchemaIds};
+use crate::space_schema::{
+    read_space_schema, ActiveSchemaSnapshot, PredicateDecl, RelationTypeDecl, SchemaSnapshotLimits,
+    SpaceSchemaCorruption, SpaceSchemaError,
+};
+use crate::system_schema::{system_declarations, SYSTEM_SCHEMA_NAMESPACE};
 use crate::tables::entity::ENTITIES_TABLE;
 use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
@@ -18,6 +26,7 @@ use crate::tables::namespace::NAMESPACES_TABLE;
 use crate::tables::predicate::{PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE};
 use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
 use crate::tables::scope::{RowScope, TypeScope, SPACE_BASE};
+use crate::{MetadataDb, SpaceRecordsError};
 
 use super::{
     citations_for_mention_bounds, mentions_of_entity_bounds, EntityKeys, EntityMentionRow,
@@ -111,6 +120,116 @@ pub enum InventoryLookupError {
     Mention(#[from] MentionStorageError),
     #[error(transparent)]
     Schema(#[from] SpaceSchemaError),
+    #[error(transparent)]
+    Records(#[from] SpaceRecordsError),
+}
+
+impl ActiveVocabulary {
+    /// Build the write-time vocabulary from the effective schema of this exact owner.
+    pub fn read_exact(
+        txn: &ReadTransaction,
+        scope: RowScope,
+        identity: SpaceIdentity,
+        limits: SchemaSnapshotLimits,
+    ) -> Result<Self, InventoryLookupError> {
+        if scope.space() != identity.space() {
+            return Err(SpaceRecordsError::WrongGeneration.into());
+        }
+        let (epoch, stamp) = txn
+            .open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)?
+            .get(())?
+            .ok_or(SpaceRecordsError::SchemaGenerationMismatch)?
+            .value();
+        let stored = read_space_schema(txn, scope)?;
+        let overlay = stored
+            .as_ref()
+            .map(|row| {
+                let declarations = row.decls();
+                let first = declarations
+                    .entity_types()
+                    .next()
+                    .or_else(|| declarations.label_groups().next().map(|(name, _)| name))
+                    .or_else(|| declarations.predicates().next().map(PredicateDecl::name))
+                    .or_else(|| {
+                        declarations
+                            .relation_types()
+                            .next()
+                            .map(RelationTypeDecl::name)
+                    });
+                first
+                    .map(|name| declarations.to_schema(name.namespace()))
+                    .transpose()
+            })
+            .transpose()
+            .map_err(SpaceSchemaError::from)?
+            .flatten();
+        let system = system_declarations().map_err(SpaceSchemaError::from)?;
+        let baseline = system.baseline();
+        let snapshot = match (epoch, overlay.as_ref()) {
+            (0, None) => baseline.initial(identity),
+            (_, overlay) => ActiveSchemaSnapshot::compose(
+                identity,
+                epoch,
+                Arc::clone(baseline),
+                overlay,
+                limits,
+            ),
+        }
+        .map_err(SpaceSchemaError::from)?;
+        if snapshot.generation_id().as_bytes() != &stamp {
+            return Err(SpaceRecordsError::SchemaGenerationMismatch.into());
+        }
+
+        let types = txn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?;
+        let predicates = txn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
+        let relations = txn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
+        let mut type_ids = BTreeMap::new();
+        let mut predicate_ids = BTreeMap::new();
+        let mut relation_ids = BTreeMap::new();
+        for declaration in snapshot.declarations() {
+            let name = match declaration {
+                SchemaItem::EntityType(definition) => &definition.name,
+                SchemaItem::Predicate(definition) => &definition.name,
+                SchemaItem::RelationType(definition) => &definition.name,
+                _ => continue,
+            };
+            let (owner, local) = name.split_once(':').ok_or(SpaceSchemaError::from(
+                SpaceSchemaCorruption::SchemaEncoding,
+            ))?;
+            let (namespace, space) = if owner == SYSTEM_SCHEMA_NAMESPACE {
+                (NamespaceId::SYSTEM.raw(), SPACE_BASE)
+            } else {
+                (scope.namespace_id, scope.space_id_bytes)
+            };
+            let missing = || SpaceRecordsError::SchemaDeclarationMissing(name.clone());
+            match declaration {
+                SchemaItem::EntityType(_) => {
+                    let id = types
+                        .get((namespace, space, local))?
+                        .ok_or_else(missing)?
+                        .value();
+                    type_ids.insert(name.clone(), EntityTypeId::from(id));
+                }
+                SchemaItem::Predicate(_) => {
+                    let id = predicates
+                        .get((space, name.as_str()))?
+                        .ok_or_else(missing)?
+                        .value();
+                    predicate_ids.insert(name.clone(), PredicateId::from(id));
+                }
+                SchemaItem::RelationType(_) => {
+                    let id = relations
+                        .get((space, name.as_str()))?
+                        .ok_or_else(missing)?
+                        .value();
+                    relation_ids.insert(name.clone(), RelationTypeId::from(id));
+                }
+                _ => {}
+            }
+        }
+        let ids = DeclaredSchemaIds::new(type_ids, predicate_ids, relation_ids);
+        Ok(Self::from_snapshot(&snapshot, &ids, limits.view).map_err(SpaceRecordsError::from)?)
+    }
 }
 
 /// A recall inventory borrows the same snapshot, keys, and visibility as the caller.

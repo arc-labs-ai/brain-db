@@ -11,13 +11,14 @@ use brain_core::{
     EntityId, EntityTypeId, ExtractorId, MemoryId, MemoryKind, NamespaceId, RelationId, RequestId,
     SessionId, SpaceId, StatementId, StatementKind, SubjectId,
 };
+use brain_metadata::space_schema::{SchemaRebuildState, SchemaScan};
 use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::{
-    read_space_derivation_receipt, AdmissionInput, DerivationOrigin, DerivationSettlement,
-    DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys, MetadataDb,
-    QualifiedName, SpaceAssertionTable, SpaceDerivation, SpaceDerivationApplied, SpaceWork,
-    TextReader, MAX_DERIVATIONS_PER_RECORD,
+    extraction_queue_len, read_space_derivation_receipt, AdmissionInput, DerivationOrigin,
+    DerivationSettlement, DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys,
+    ExtractionQueueError, MetadataDb, QualifiedName, SpaceAssertionTable, SpaceDerivation,
+    SpaceDerivationApplied, SpaceWork, TextReader, MAX_DERIVATIONS_PER_RECORD,
 };
 use brain_metadata::{GenerationRootKeys, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
@@ -105,9 +106,7 @@ pub struct PendingDerivations {
     answers: Vec<MemberAnswer>,
 }
 
-/// Clears the space's hint of one kind of work when that work's queue is
-/// empty. Answers whether the hint was cleared: a write that queued work
-/// since the caller saw the queue empty keeps it.
+/// Clears the space's hint only when the owner sees no work of that kind.
 pub struct HintClear {
     kind: SpaceWork,
 }
@@ -305,8 +304,7 @@ impl SpaceOperations {
     }
 
     /// At most `limit` queued memories of the target's generation, with their
-    /// plaintext. An empty answer means the queue is drained; the space's
-    /// pending hint is then cleared unless a write queued a memory since.
+    /// plaintext. An empty batch checks whether the owner can clear the hint.
     pub async fn derivation_inputs(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
@@ -1060,13 +1058,11 @@ impl PendingDerivations {
 }
 
 impl HintClear {
-    /// Observe the hint, then re-read its queue under the space's writer and
-    /// clear the hint only when the queue is still empty and no mark came
-    /// since the observation. A cleared derivation hint also clears the
-    /// space's derivation backlog.
+    /// Clear the observed hint under the space's writer only if its work is
+    /// drained. A cleared derivation hint also clears the space's backlog.
     pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<bool, std::convert::Infallible> {
         let observation = ctx.observe_hint(self.kind);
-        let cleared = match queue_empty(ctx.records(), self.kind) {
+        let cleared = match queue_empty(ctx, self.kind) {
             Ok(true) => ctx.clear_hint(observation),
             Ok(false) => Ok(false),
             Err(error) => Err(error),
@@ -1078,13 +1074,10 @@ impl HintClear {
     }
 }
 
-/// Whether the generation holds no queued work of `kind`.
-fn queue_empty(records: &ResidentSpaceUse, kind: SpaceWork) -> Result<bool, OpError> {
+fn queue_empty(ctx: &LaneCtx<'_>, kind: SpaceWork) -> Result<bool, OpError> {
+    let records = ctx.records();
     match kind {
-        SpaceWork::Derivation => records
-            .derivation_queue(1)
-            .map(|queued| queued.is_empty())
-            .map_err(unavailable),
+        SpaceWork::Derivation => derivation_work_pending(ctx).map(|pending| !pending),
         SpaceWork::Links => records.with_scoped_snapshot(unavailable, |txn, _| {
             brain_metadata::link_queue(txn, 1)
                 .map(|queued| queued.is_empty())
@@ -1106,6 +1099,19 @@ fn queue_empty(records: &ResidentSpaceUse, kind: SpaceWork) -> Result<bool, OpEr
                 .map_err(unavailable)
         }),
     }
+}
+
+fn derivation_work_pending(ctx: &LaneCtx<'_>) -> Result<bool, OpError> {
+    ctx.records().with_scoped_snapshot(unavailable, |txn, _| {
+        match extraction_queue_len(txn) {
+            Ok(0) | Err(ExtractionQueueError::Table(redb::TableError::TableDoesNotExist(_))) => {}
+            Ok(_) => return Ok(true),
+            Err(error) => return Err(unavailable(error)),
+        }
+        let rebuild = SchemaRebuildState::load(txn).map_err(unavailable)?;
+        Ok(rebuild
+            .is_some_and(|state| state.scan() != SchemaScan::Exhausted || state.pending() > 0))
+    })
 }
 
 /// Whether applying `members` can queue entities for a vector: some member

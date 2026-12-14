@@ -3,8 +3,10 @@
 //! Key: `namespace u32 | space id (16) | request id (16)`, so a space's
 //! receipts are one contiguous range and a purge erases them by that range.
 //! Value: `TAG | identity (48) | namespace u32 | request id (16) |
-//! digest (32) | lsn u64 | mode u8 | version u32`.
+//! digest (32) | lsn u64 | mode u8 | version u32 | effective epoch u64 |
+//! schema generation id (32)`.
 
+use brain_core::nodes::assertion_derivation::SchemaGenerationId;
 use brain_core::{NamespaceId, RequestId, SpaceId};
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
@@ -19,9 +21,9 @@ pub const RECEIPTS: TableDefinition<[u8; KEY_LEN], &[u8]> =
     TableDefinition::new("__space_schema_receipts");
 const KEY_LEN: usize = 4 + 16 + 16;
 const TAG: [u8; 4] = *b"BSSR";
-const LEN: usize = 4 + 48 + 4 + 16 + 32 + 8 + 1 + 4;
+const LEN: usize = 4 + 48 + 4 + 16 + 32 + 8 + 1 + 4 + 8 + 32;
 
-/// Durable binding between a schema request and the version it created.
+/// The administrative version and effective schema that a request committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpaceSchemaReceipt {
     identity: SpaceIdentity,
@@ -31,6 +33,8 @@ pub struct SpaceSchemaReceipt {
     lsn: Lsn,
     mode: SpaceSchemaModeKind,
     version: u32,
+    effective_epoch: u64,
+    schema_generation_id: SchemaGenerationId,
 }
 
 impl SpaceSchemaReceipt {
@@ -64,6 +68,14 @@ impl SpaceSchemaReceipt {
     pub fn version(&self) -> u32 {
         self.version
     }
+    #[must_use]
+    pub fn effective_epoch(&self) -> u64 {
+        self.effective_epoch
+    }
+    #[must_use]
+    pub fn schema_generation_id(&self) -> SchemaGenerationId {
+        self.schema_generation_id
+    }
 }
 
 /// Reads a schema receipt only when its owner and request key match the
@@ -80,13 +92,12 @@ pub fn read_space_schema_receipt(
         .transpose()
 }
 
-/// The version `request` created when its request id is already on record
-/// with the same digest and mode; any other content under that id is
-/// corruption.
+/// The original receipt for a request repeated with the same digest and mode.
+/// A request id repeated with different content is corruption.
 pub fn repeat_version(
     txn: &WriteTransaction,
     request: &SpaceSchemaRequest,
-) -> Result<Option<u32>, SpaceSchemaError> {
+) -> Result<Option<SpaceSchemaReceipt>, SpaceSchemaError> {
     let origin = &request.origin;
     let table = txn.open_table(RECEIPTS)?;
     let Some(row) = table.get(key(
@@ -106,15 +117,17 @@ pub fn repeat_version(
     if receipt.request_digest != origin.request_digest || receipt.mode != request.mode.kind() {
         return Err(SpaceSchemaCorruption::ConflictingRepeat.into());
     }
-    Ok(Some(receipt.version))
+    Ok(Some(receipt))
 }
 
-/// Records that `request` committed at `lsn`, creating `version`.
+/// Records the administrative version and effective schema at commit.
 pub fn write(
     txn: &WriteTransaction,
     request: &SpaceSchemaRequest,
     lsn: Lsn,
     version: u32,
+    effective_epoch: u64,
+    schema_generation_id: SchemaGenerationId,
 ) -> Result<(), SpaceSchemaError> {
     let origin: &SpaceSchemaOrigin = &request.origin;
     let mut bytes = Vec::with_capacity(LEN);
@@ -128,6 +141,8 @@ pub fn write(
     bytes.extend_from_slice(&lsn.raw().to_be_bytes());
     bytes.push(request.mode.kind().as_u8());
     bytes.extend_from_slice(&version.to_be_bytes());
+    bytes.extend_from_slice(&effective_epoch.to_be_bytes());
+    bytes.extend_from_slice(schema_generation_id.as_bytes());
     let mut table = txn.open_table(RECEIPTS)?;
     table.insert(
         key(origin.namespace, origin.identity.space(), origin.request_id),
@@ -186,6 +201,10 @@ fn decode(
     if lsn.raw() == 0 || request_digest == [0; 32] || version == 0 {
         return Err(encoding.into());
     }
+    let effective_epoch =
+        u64::from_be_bytes(field(117..125).try_into().expect("fixed receipt range"));
+    let schema_generation_id =
+        SchemaGenerationId::from_bytes(field(125..157).try_into().expect("fixed receipt range"));
     Ok(SpaceSchemaReceipt {
         identity: owner,
         namespace: stored_namespace,
@@ -194,5 +213,7 @@ fn decode(
         lsn,
         mode,
         version,
+        effective_epoch,
+        schema_generation_id,
     })
 }

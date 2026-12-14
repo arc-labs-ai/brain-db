@@ -22,6 +22,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use brain_core::bounds::SlotStoreBounds;
+use brain_core::nodes::assertion_derivation::SchemaGenerationId;
 use brain_core::{
     CacheGrant, EdgeKind, EdgeKindRef, EntityId, MemoryId, NamespaceId, NodeRef, RelationId,
     RequestId, SessionId, SlotIndex, SpaceId, TxnId, MAX_SLOT_INDEX, VECTOR_DIM,
@@ -31,9 +32,12 @@ use brain_metadata::space_edit::{
     SpaceEditError, SpaceEditOutcome,
 };
 use brain_metadata::space_schema::{
-    check_space_schema, commit_space_schema, SpaceSchemaCorruption, SpaceSchemaError,
-    SpaceSchemaOutcome, SpaceSchemaRequest,
+    apply_schema_activation, prepare_schema_activation, SchemaSnapshotLimits,
+    SpaceSchemaCorruption, SpaceSchemaError, SpaceSchemaOutcome, SpaceSchemaPreparation,
+    SpaceSchemaRequest,
 };
+#[cfg(test)]
+use brain_metadata::space_schema::{check_space_schema, commit_space_schema};
 use brain_metadata::space_stats::{
     StatsRebuildError, StatsRebuildProgress, StatsRebuildScan, StatsRebuildWriter, StatsReconcile,
 };
@@ -70,7 +74,7 @@ use brain_storage::frames::SegmentHandles;
 use brain_storage::layout::SpacePaths;
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::{
-    payload::{SpaceEncodePayload, SpaceTransactionPayload},
+    payload::{SpaceEncodePayload, SpaceSchemaPayload, SpaceTransactionPayload},
     Lsn,
 };
 use brain_storage::{
@@ -1400,32 +1404,50 @@ impl ResidentSpaceUse {
         )
     }
 
-    /// Answers what committing `request` would answer, and writes nothing. A
-    /// request naming another generation or namespace is refused.
-    pub fn check_schema(
+    /// Seals the activation against the current placement and accepted write frontier.
+    pub fn prepare_schema(
         &self,
+        active: SpacePlacement,
         request: &SpaceSchemaRequest,
-    ) -> Result<SpaceSchemaOutcome, ResidentSpaceRecordsError> {
-        check_schema_in(
-            &self.records.db,
+        limits: SchemaSnapshotLimits,
+    ) -> Result<SpaceSchemaPreparation, ResidentSpaceRecordsError> {
+        let origin = request.origin();
+        require_schema_owner(
             self.identity(),
             self.records.namespace,
+            origin.identity,
+            origin.namespace,
+        )?;
+        let txn = self.owned_write_txn(active)?;
+        let next = txn
+            .open_table(NEXT_LSN_TABLE)?
+            .get(())?
+            .map_or(0, |row| row.value());
+        let accepted_frontier = Lsn(next.saturating_sub(1));
+        Ok(prepare_schema_activation(
+            &txn,
             request,
-        )
+            limits,
+            accepted_frontier,
+        )?)
     }
 
-    /// Applies a synced schema change and its receipt at `lsn` in one write
-    /// transaction of the held generation, once the generation is proven to
-    /// still own `active`. A refusal commits nothing. The caller retains
-    /// lifecycle custody through the commit.
+    /// Applies the synced activation, rebuild target and receipt in the active placement.
     pub fn commit_schema(
         &self,
         active: SpacePlacement,
         lsn: Lsn,
-        request: &SpaceSchemaRequest,
+        record: &SpaceSchemaPayload,
+        limits: SchemaSnapshotLimits,
     ) -> Result<SpaceSchemaOutcome, ResidentSpaceRecordsError> {
+        require_schema_owner(
+            self.identity(),
+            self.records.namespace,
+            record.identity(),
+            record.local_namespace(),
+        )?;
         let txn = self.owned_write_txn(active)?;
-        commit_schema_in(txn, self.identity(), self.records.namespace, request, lsn)
+        Ok(apply_schema_activation(txn, record, lsn, limits)?)
     }
 
     /// Up to `limit` usage rows of this space in ascending memory order,
@@ -1639,6 +1661,39 @@ impl ResidentSpaceUse {
         )?)
     }
 
+    /// Apply fresh ENCODE under the observed schema. Its synced LSN is the
+    /// admission point used by the historical rebuild cutoff.
+    pub fn commit_stamped_encode(
+        &self,
+        active: SpacePlacement,
+        lsn: Lsn,
+        payload: &SpaceEncodePayload,
+        keys: &dyn SubjectDataKeys,
+        generation: SchemaGenerationId,
+    ) -> Result<SpaceEncodeReceipt, ResidentSpaceRecordsError> {
+        let txn = self.owned_write_txn(active)?;
+        {
+            let generations = txn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)?;
+            let current = generations.get(())?.map(|row| row.value().1);
+            if current != Some(*generation.as_bytes()) {
+                return Err(SpaceRecordsError::SchemaGenerationMismatch.into());
+            }
+        }
+        let analyzer = postings::ProcessLexicalAnalyzer;
+        let lexical = LexicalIndexing::new(&analyzer, keys);
+        let receipt = self.records.pin.write_space_encode(
+            &self.records.db,
+            &txn,
+            self.records.namespace,
+            lsn,
+            payload,
+            keys,
+            Some(&lexical),
+        )?;
+        txn.commit().map_err(MetadataDbError::from)?;
+        Ok(receipt)
+    }
+
     /// Apply a synced consolidation step in the held generation. Its memory,
     /// when its sources are still fresh, is written under `keys` with its text
     /// filed in the generation's postings; `keys` is `None` only when the
@@ -1665,8 +1720,8 @@ impl ResidentSpaceUse {
         )?)
     }
 
-    /// Apply a synced exact-generation ENCODE group atomically in the held
-    /// generation records database.
+    /// Apply the synced transaction, including schema-page requeues, in the
+    /// records of the active exact placement.
     pub fn commit_transaction(
         &self,
         active: SpacePlacement,
@@ -2418,28 +2473,31 @@ fn commit_edit_in(
 fn require_schema_owner(
     identity: SpaceIdentity,
     namespace: NamespaceId,
-    request: &SpaceSchemaRequest,
+    requested_identity: SpaceIdentity,
+    requested_namespace: NamespaceId,
 ) -> Result<(), ResidentSpaceRecordsError> {
-    let origin = request.origin();
-    if origin.identity != identity || origin.namespace != namespace {
+    if requested_identity != identity || requested_namespace != namespace {
         return Err(SpaceSchemaError::from(SpaceSchemaCorruption::WrongOwner).into());
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn check_schema_in(
     db: &MetadataDb,
     identity: SpaceIdentity,
     namespace: NamespaceId,
     request: &SpaceSchemaRequest,
 ) -> Result<SpaceSchemaOutcome, ResidentSpaceRecordsError> {
-    require_schema_owner(identity, namespace, request)?;
+    let origin = request.origin();
+    require_schema_owner(identity, namespace, origin.identity, origin.namespace)?;
     let txn = db.statement_write_txn().map_err(MetadataDbError::from)?;
     let outcome = check_space_schema(&txn, request)?;
     drop(txn);
     Ok(outcome)
 }
 
+#[cfg(test)]
 fn commit_schema_in(
     txn: StatementWriteTransaction,
     identity: SpaceIdentity,
@@ -2447,7 +2505,8 @@ fn commit_schema_in(
     request: &SpaceSchemaRequest,
     lsn: Lsn,
 ) -> Result<SpaceSchemaOutcome, ResidentSpaceRecordsError> {
-    require_schema_owner(identity, namespace, request)?;
+    let origin = request.origin();
+    require_schema_owner(identity, namespace, origin.identity, origin.namespace)?;
     Ok(commit_space_schema(txn, request, lsn)?)
 }
 

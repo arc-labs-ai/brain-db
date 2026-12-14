@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 #[cfg(target_os = "linux")]
-use crate::space_derivation::admit_memory_write;
+use crate::space_derivation::{admit_memory_write, apply_schema_page};
 #[cfg(target_os = "linux")]
 use crate::space_session_index::refile_session_memory;
 #[cfg(target_os = "linux")]
@@ -358,6 +358,7 @@ fn verify_range_transaction(
             | SpaceTransactionOperationPayload::Forget(_)
             | SpaceTransactionOperationPayload::Restore(_)
             | SpaceTransactionOperationPayload::Requeue(_)
+            | SpaceTransactionOperationPayload::SchemaPage(_)
             | SpaceTransactionOperationPayload::ForgetSession { .. }
             | SpaceTransactionOperationPayload::CreateSession { .. }
             | SpaceTransactionOperationPayload::DeleteSession { .. } => {}
@@ -535,6 +536,7 @@ impl SpaceTransactionEffects {
                     }
                 }
                 SpaceTransactionOperationPayload::Requeue(_)
+                | SpaceTransactionOperationPayload::SchemaPage(_)
                 | SpaceTransactionOperationPayload::CreateSession { .. }
                 | SpaceTransactionOperationPayload::DeleteSession { .. } => {}
             }
@@ -1198,6 +1200,7 @@ impl FingerprintLedger {
                 SpaceTransactionOperationPayload::Link(_)
                 | SpaceTransactionOperationPayload::Unlink(_)
                 | SpaceTransactionOperationPayload::Requeue(_)
+                | SpaceTransactionOperationPayload::SchemaPage(_)
                 | SpaceTransactionOperationPayload::CreateSession { .. }
                 | SpaceTransactionOperationPayload::DeleteSession { .. } => {}
             }
@@ -1898,7 +1901,7 @@ impl PublishedSpaceRecords {
         Ok(receipt)
     }
 
-    /// Commit every ENCODE member of one synced transaction group under a
+    /// Commit every member of one synced transaction group under a
     /// single redb write transaction. A failed commit can leave orphan vector
     /// frame bytes, but no row, receipt, pointer, or checkpoint is partially
     /// published.
@@ -2149,6 +2152,10 @@ impl PublishedSpaceRecords {
                         )
                         .map_err(transient)?;
                     }
+                    SpaceTransactionOperationPayload::SchemaPage(page) => {
+                        apply_schema_page(&txn, page, member.created_at_unix_nanos())
+                            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+                    }
                     SpaceTransactionOperationPayload::Link(payload) => {
                         MetadataDb::apply_space_transaction_link(
                             &txn,
@@ -2296,6 +2303,7 @@ pub fn cascade_space_forget(
 }
 
 #[cfg(target_os = "linux")]
+/// Source withdrawal settles its rebuild ticket with the projection cascade.
 fn apply_source_forget(
     txn: &StatementWriteTransaction,
     scope: RowScope,

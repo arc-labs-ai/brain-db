@@ -358,7 +358,9 @@ mod settlement {
         api_keys::bits, apply_transition, read_status, FailureCause, MetadataDb, Obligation,
         ProgressChange, Stage, Transition, WriteKey,
     };
-    use brain_protocol::ops::space_state::{SpaceStatusRequest, SpaceStatusResponse};
+    use brain_protocol::ops::space_state::{
+        SchemaRederivationStatus, SpaceStatusRequest, SpaceStatusResponse,
+    };
     use brain_protocol::shared::enums::{LifecycleFailureCause, LifecycleStage};
     use brain_protocol::ActAs;
     use std::path::{Path, PathBuf};
@@ -601,6 +603,16 @@ mod settlement {
         assert!(!first.settled);
         assert!(!second.settled);
         assert!(remote.settled);
+        let [first_generation, second_generation, remote_generation] = [&first, &second, &remote]
+            .map(|status| {
+                let progress = &status.schema_rederivation;
+                let generation = progress.schema_generation_id();
+                assert_eq!(progress, &SchemaRederivationStatus::idle(generation));
+                generation
+            });
+        assert_ne!(first_generation, second_generation);
+        assert_ne!(first_generation, remote_generation);
+        assert_ne!(second_generation, remote_generation);
         server.stop().await;
     }
 
@@ -645,7 +657,8 @@ mod settlement {
         let mut bound =
             Client::connect_with_token(&server, &server.mint(NAMESPACE, SPACE.id(), bits::RECALL))
                 .await;
-        assert!(status(&mut bound, None).await.settled);
+        let bound_status = status(&mut bound, None).await;
+        assert!(bound_status.settled);
         let mut denied =
             Client::connect_with_token(&server, &server.mint(NAMESPACE, SPACE.id(), bits::ENCODE))
                 .await;
@@ -660,7 +673,8 @@ mod settlement {
         let mut delegated = Client::connect_with_token(&server, &token).await;
         let mut selector = SPACE.act_as(SUBJECT).unwrap();
         selector.grant = bits::RECALL;
-        assert!(status(&mut delegated, Some(selector.clone())).await.settled);
+        let delegated_status = status(&mut delegated, Some(selector.clone())).await;
+        assert_eq!(delegated_status, bound_status);
         selector.grant = bits::ENCODE;
         refusal(
             &mut delegated,

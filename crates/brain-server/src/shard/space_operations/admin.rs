@@ -1,5 +1,4 @@
-//! Operator writes to one exact space: restoring a soft-forgotten memory and
-//! requeueing memories for derivation.
+//! Restore, manual requeue and schema rebuild writes to one exact space.
 //!
 //! Each names its space by `(namespace, space)` and reaches no other: a
 //! namespace, space or memory this shard does not hold answers not found.
@@ -8,8 +7,10 @@
 //! and replay applies it again to the same end state.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, SpaceId, TxnId};
+use brain_metadata::space_schema::{SchemaRebuildError, SchemaRebuildState, SchemaScan};
 use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{preview_space_derivation_requeue, DerivationRequeueOutcome, RowScope};
 use brain_ops::index::text_indexer::LexicalChange;
@@ -17,18 +18,21 @@ use brain_ops::writer::WalSinkError;
 use brain_ops::{AdminRestoreOutcome, OpError};
 use brain_planner::executor::ResidentSpaceUse;
 use brain_storage::wal::payload::{
-    DerivationRequeuePayload, DerivationRequeueSelector, RestorePayload, SpaceTransactionOperation,
-    SpaceTransactionPayload,
+    DerivationRequeuePayload, DerivationRequeueSelector, RestorePayload, SchemaPage,
+    SchemaPageNext, SpaceTransactionOperation, SpaceTransactionPayload,
 };
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 use redb::ReadableTable;
 use uuid::Uuid;
 
+use super::errors::use_refusal;
 use super::registry::{JobClass, SlotKey};
 use super::transaction::{PendingTransaction, SettledTransaction};
 use super::writes::{Effect, LaneCtx, Stage, StageError};
-use super::{now_unix_nanos, unavailable, SpaceOperations};
+use super::{
+    check_schema_deadline, now_unix_nanos, unavailable, SchemaPreparation, SpaceOperations,
+};
 
 const RESTORE_DOMAIN: &[u8] = b"brain:space-admin-restore";
 const REQUEUE_DOMAIN: &[u8] = b"brain:space-admin-requeue";
@@ -72,6 +76,21 @@ pub struct RequeueWrite {
 pub struct PendingRequeue {
     transaction: PendingTransaction,
     answer: SpaceRequeueOutcome,
+}
+
+/// An admitted page for one schema rebuild cursor.
+pub struct SchemaPageWrite {
+    page: SchemaPage,
+    deadline: Instant,
+    reservation: SchemaPreparation,
+}
+
+pub struct PendingSchemaPage {
+    transaction: PendingTransaction,
+    examined: u32,
+    selected: usize,
+    scan_complete: bool,
+    _reservation: SchemaPreparation,
 }
 
 impl SpaceOperations {
@@ -303,6 +322,131 @@ impl PendingRequeue {
         let answer = settled.and_then(admin_settled).map(|()| self.answer);
         (effect, answer)
     }
+}
+
+impl SchemaPageWrite {
+    pub fn new(page: SchemaPage, deadline: Instant, reservation: SchemaPreparation) -> Self {
+        Self {
+            page,
+            deadline,
+            reservation,
+        }
+    }
+
+    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<(), PendingSchemaPage> {
+        self.try_stage(ctx).into()
+    }
+
+    fn try_stage(self, ctx: &mut LaneCtx<'_>) -> Result<Stage<(), PendingSchemaPage>, StageError> {
+        let Self {
+            page,
+            deadline,
+            reservation,
+        } = self;
+        check_schema_deadline(deadline)?;
+        let identity = ctx.identity();
+        if page.identity() != identity || page.namespace() != ctx.namespace() {
+            return Err(OpError::Overloaded("schema page owner has changed".into()).into());
+        }
+
+        let transaction_id = TxnId(page.request_id().0);
+        let receipt = ctx
+            .records()
+            .transaction_receipt(transaction_id)
+            .map_err(use_refusal)?;
+        if receipt.is_none() {
+            check_schema_page_cursor(ctx, &page)?;
+        }
+        let examined = page.examined();
+        let selected = page.selected().len();
+        let scan_complete = page.next() == SchemaPageNext::Exhausted;
+        let now = match receipt {
+            Some(receipt) => receipt.committed_at_unix_nanos(),
+            None => now_unix_nanos()?,
+        };
+        let member = SpaceTransactionOperation::schema_page(page, now).map_err(unavailable)?;
+        let transaction =
+            SpaceTransactionPayload::new_group(identity, transaction_id, now, vec![member])
+                .map_err(unavailable)?;
+        let record = transaction.wal_record();
+        if let Some(receipt) = receipt {
+            if *blake3::hash(&record.payload).as_bytes() != receipt.payload_digest() {
+                return Err(
+                    OpError::Conflict("schema page request has different contents".into()).into(),
+                );
+            }
+            return Ok(Stage::Answer(Ok(())));
+        }
+
+        if selected != 0 {
+            ctx.mark_derivation()?;
+        }
+        check_schema_deadline(deadline)?;
+        Ok(Stage::Append {
+            record,
+            pending: PendingSchemaPage {
+                transaction: PendingTransaction::admin(transaction),
+                examined,
+                selected,
+                scan_complete,
+                _reservation: reservation,
+            },
+        })
+    }
+}
+
+impl PendingSchemaPage {
+    pub fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Effect, Result<(), OpError>) {
+        let (effect, settled) = self.transaction.finish(ctx, outcome);
+        let answer = settled.and_then(admin_settled);
+        if let Effect::Applied { lsn, .. } = &effect {
+            tracing::debug!(
+                wal_lsn = lsn.raw(),
+                examined = self.examined,
+                selected = self.selected,
+                scan_complete = self.scan_complete,
+                "schema rebuild page committed"
+            );
+        }
+        (effect, answer)
+    }
+}
+
+fn check_schema_page_cursor(ctx: &LaneCtx<'_>, page: &SchemaPage) -> Result<(), OpError> {
+    ctx.records()
+        .with_scoped_snapshot(use_refusal, |txn, scope| {
+            let mut state = SchemaRebuildState::load_for_owner(txn, page.identity(), scope)
+                .map_err(unavailable)?
+                .ok_or_else(|| {
+                    OpError::Overloaded(SchemaRebuildError::ScanExhausted.to_string())
+                })?;
+            let next_after = match page.next() {
+                SchemaPageNext::After(after) => Some(after),
+                SchemaPageNext::Exhausted => None,
+            };
+            state
+                .advance_page(
+                    page.target(),
+                    SchemaScan::Scanning {
+                        upper: page.upper(),
+                        cutoff_lsn: page.cutoff_lsn(),
+                        after: page.expected_after(),
+                    },
+                    next_after,
+                    u64::from(page.examined()),
+                    page.selected().len() as u64,
+                )
+                .map_err(|error| match error {
+                    SchemaRebuildError::StaleTarget
+                    | SchemaRebuildError::ScanExhausted
+                    | SchemaRebuildError::StaleCursor => OpError::Overloaded(error.to_string()),
+                    other => unavailable(other),
+                })
+        })
 }
 
 fn admin_settled(settled: SettledTransaction) -> Result<(), OpError> {

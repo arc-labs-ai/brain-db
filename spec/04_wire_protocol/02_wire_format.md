@@ -328,10 +328,38 @@ payload is two CBOR empty maps (`a0 a0`).
 | `statement_vectors_queued`, `statement_vectors_in_flight` | uint, up to 64 bits each |
 | `auto_edges_pending`, `temporal_edges_pending`, `failed_writes` | uint, up to 64 bits each |
 | `first_failure`, `latest_failure` | failure map or CBOR null, each key present |
+| `schema_rederivation` | required map |
 
 A failure map has `write_lsn` (uint64), `member` (uint32), `stage` (uint8),
 and `cause` (uint8). The stage and cause codes are shared with the
 [subscription lifecycle](../05_operations/05_subscribe.md#3-lifecycle-events).
+
+The response reports settlement and schema re-derivation from one authorized
+snapshot of the caller's effective space. `SPACE_STATUS` requires RECALL
+permission for that space. Every field in the `schema_rederivation` map is
+required.
+
+| Re-derivation keys in encoder order | CBOR type | Meaning |
+|---|---|---|
+| `schema_generation_id` | byte string, exactly 32 bytes | Active schema generation of the effective space |
+| `state` | text string | `idle`, `running`, `complete`, or `failed` |
+| `scan_complete` | bool | The rebuild scan has exhausted its range |
+| `examined` | uint, up to 64 bits | Pre-cutoff candidates visited |
+| `replaced` | uint, up to 64 bits | Candidates whose derived set was replaced |
+| `skipped` | uint, up to 64 bits | Candidates recorded as skipped |
+| `pending` | uint, up to 64 bits | Eligible tickets queued or in flight |
+| `failed` | uint, up to 64 bits | Tickets that reached terminal failure |
+
+`idle` denotes the initial system schema baseline, with all counters zero
+and `scan_complete` false. An active rebuild remains `running` while the
+scan is open or any tickets are pending. Once the scan is exhausted and
+`pending` is zero, the state is `complete` if `failed` is zero and `failed`
+otherwise. An effective schema change with an empty pre-cutoff population
+reaches `complete` at activation. The sum of `replaced`, `skipped`, `pending`
+and `failed` must fit in a uint64 and be at most `examined`. The settlement
+watermarks, `settled` and `WAIT_SETTLED` track write settlement independently
+of schema re-derivation.
+
 Integer widths are value bounds. CBOR uses the shortest encoding for the
 actual value. Zero counters are encoded as unsigned zero.
 

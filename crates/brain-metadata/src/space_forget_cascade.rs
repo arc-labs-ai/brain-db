@@ -16,6 +16,8 @@
 //!   none is tombstoned.
 //! - its active assertion set and receipt leave the live table. A soft FORGET
 //!   retains the sealed set for a restore during grace.
+//! - its pending schema rebuild ticket is canceled. The extraction queue row
+//!   survives only while the original write still owes extraction settlement.
 //!
 //! Memory-to-memory edges stay: reads hide an edge whose endpoint is not
 //! active, and a restore brings it back with the memory.
@@ -37,6 +39,10 @@ use crate::cascade::{
 };
 use crate::entity::lifecycle::{entity_archive_memory, entity_forget_revert};
 use crate::entity::ops::EntityOpError;
+use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
+use crate::space_derivation::outstanding_extraction_write;
+use crate::space_schema::{SchemaRebuildError, SchemaRebuildState};
+use crate::space_settlement::SettlementError;
 use crate::statement::StatementOpError;
 use crate::tables::forget_undo::{forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE};
 use crate::tables::scope::RowScope;
@@ -120,6 +126,12 @@ pub enum SpaceForgetCascadeError {
     Entity(#[from] EntityOpError),
     #[error("cascade revert: {0}")]
     Revert(#[from] CascadeRevertError),
+    #[error("schema rebuild ticket: {0}")]
+    SchemaRebuild(#[from] SchemaRebuildError),
+    #[error("extraction queue: {0}")]
+    Queue(#[from] ExtractionQueueError),
+    #[error("extraction settlement: {0}")]
+    Settlement(#[from] SettlementError),
     #[error("redb table: {0}")]
     Table(#[from] redb::TableError),
     #[error("redb storage: {0}")]
@@ -138,6 +150,11 @@ pub fn apply_space_forget_cascade(
     transition: SpaceForgetTransition,
     forgot_at_unix_nanos: u64,
 ) -> Result<SpaceForgetCascade, SpaceForgetCascadeError> {
+    if SchemaRebuildState::cancel_ticket(wtxn, scope, memory_id)?
+        && outstanding_extraction_write(wtxn, memory_id)?.is_none()
+    {
+        extraction_queue_remove(wtxn, memory_id)?;
+    }
     let undo = match transition {
         SpaceForgetTransition::SoftFromActive => Some(UndoWriteCtx {
             grace_expiry_unix_nanos: forgot_at_unix_nanos

@@ -7,15 +7,24 @@
 //! generation as it stands, so the same requeue at the same LSN selects the
 //! same memories.
 
+use std::num::NonZeroUsize;
+use std::ops::Bound::{Excluded, Included};
+
 use brain_core::MemoryId;
-use brain_storage::wal::payload::DerivationRequeueSelector;
+use brain_storage::wal::payload::{
+    DerivationRequeueSelector, SchemaPage, SchemaPageError, SchemaPageNext, SchemaPageSource,
+    MAX_SCHEMA_PAGE_ROWS,
+};
+use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use super::{DerivationOrigin, RECEIPTS};
 use crate::extraction::queue::{extraction_queue_enqueue, ExtractionQueueError};
+use crate::space_schema::{SchemaRebuildError, SchemaRebuildState, SchemaScan};
 use crate::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
 use crate::tables::scope::RowScope;
+use crate::tables::SPACE_ASSERTION_SETS_TABLE;
 
 /// What a requeue selected.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,6 +53,126 @@ pub enum DerivationRequeueError {
     Table(#[from] redb::TableError),
     #[error("extraction queue: {0}")]
     Queue(#[from] ExtractionQueueError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SchemaPageRequeueError {
+    #[error(transparent)]
+    Rebuild(#[from] SchemaRebuildError),
+    #[error(transparent)]
+    Page(#[from] SchemaPageError),
+}
+
+/// Examines a bounded slice of the active target's exact-space memory index.
+pub fn preview_schema_page(
+    txn: &ReadTransaction,
+    scope: RowScope,
+    identity: SpaceIdentity,
+    limit: NonZeroUsize,
+) -> Result<Option<SchemaPage>, SchemaPageRequeueError> {
+    let Some(state) = SchemaRebuildState::load_for_owner(txn, identity, scope)? else {
+        return Ok(None);
+    };
+    let SchemaScan::Scanning {
+        upper,
+        cutoff_lsn,
+        after,
+    } = state.scan()
+    else {
+        return Ok(None);
+    };
+    let memories = txn
+        .open_table(MEMORIES_TABLE)
+        .map_err(SchemaRebuildError::from)?;
+    let members = txn
+        .open_table(MEMORIES_BY_SCOPE_TABLE)
+        .map_err(SchemaRebuildError::from)?;
+    let sets = txn
+        .open_table(SPACE_ASSERTION_SETS_TABLE)
+        .map_err(SchemaRebuildError::from)?;
+    let limit = limit.get().min(MAX_SCHEMA_PAGE_ROWS);
+    let key = |id: MemoryId| (scope.namespace_id, scope.space_id_bytes, id.to_be_bytes());
+    let low = after.map_or_else(|| Included(key(MemoryId::NULL)), |id| Excluded(key(id)));
+    let mut last = None;
+    let mut examined = 0;
+    let mut selected = Vec::new();
+    for entry in members
+        .range((low, Included(key(upper))))
+        .map_err(SchemaRebuildError::from)?
+        .take(limit)
+    {
+        let (member, _) = entry.map_err(SchemaRebuildError::from)?;
+        let memory_id = MemoryId::from_be_bytes(member.value().2);
+        last = Some(memory_id);
+        examined += 1;
+        if let Some(row) = schema_page_source(&memories, &sets, scope, memory_id, cutoff_lsn.raw())?
+        {
+            selected.push(SchemaPageSource {
+                memory_id,
+                source_revision: row.encoded_at_lsn,
+            });
+        }
+    }
+    let next = match last {
+        Some(last) if examined as usize == limit && last < upper => SchemaPageNext::After(last),
+        _ => SchemaPageNext::Exhausted,
+    };
+    Ok(Some(SchemaPage::new(
+        identity,
+        scope.namespace(),
+        state.target(),
+        upper,
+        cutoff_lsn,
+        after,
+        next,
+        examined,
+        selected,
+        limit,
+    )?))
+}
+
+/// Commits the exact WAL selection and its cursor inside the owner's transaction.
+pub fn apply_schema_page(
+    txn: &WriteTransaction,
+    page: &SchemaPage,
+    now_unix_nanos: u64,
+) -> Result<(), SchemaRebuildError> {
+    let scope = RowScope::from_bytes(page.namespace().raw(), page.identity().space().into());
+    let memories = txn.open_table(MEMORIES_TABLE)?;
+    let sets = txn.open_table(SPACE_ASSERTION_SETS_TABLE)?;
+    SchemaRebuildState::apply_page(txn, page, now_unix_nanos, |source| {
+        Ok(schema_page_source(
+            &memories,
+            &sets,
+            scope,
+            source.memory_id,
+            page.cutoff_lsn().raw(),
+        )?
+        .is_some_and(|row| row.encoded_at_lsn == source.source_revision))
+    })
+}
+
+fn schema_page_source(
+    memories: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    sets: &impl ReadableTable<[u8; 16], (u64, &'static [u8])>,
+    scope: RowScope,
+    memory: MemoryId,
+    cutoff: u64,
+) -> Result<Option<MemoryMetadata>, SchemaRebuildError> {
+    let key = memory.to_be_bytes();
+    let Some(row) = memories.get(key)?.map(|row| row.value()).filter(|row| {
+        row.memory_id_bytes == key
+            && owned_by(row, scope)
+            && is_live(row)
+            && (1..=cutoff).contains(&row.encoded_at_lsn)
+    }) else {
+        return Ok(None);
+    };
+    // Publication after the cutoff already used the active target.
+    if sets.get(key)?.is_some_and(|set| set.value().0 > cutoff) {
+        return Ok(None);
+    }
+    Ok(Some(row))
 }
 
 /// What [`apply_space_derivation_requeue`] would queue, read without writing.
@@ -120,6 +249,10 @@ fn owned_by(row: &MemoryMetadata, scope: RowScope) -> bool {
     RowScope::from_bytes(row.namespace_id, row.space_id_bytes) == scope
 }
 
+fn is_live(row: &MemoryMetadata) -> bool {
+    row.is_active() && !row.is_hard_forgotten()
+}
+
 fn empty_selection(selector: DerivationRequeueSelector) -> DerivationRequeueOutcome {
     match selector {
         DerivationRequeueSelector::Memory(_) => DerivationRequeueOutcome::MemoryNotFound,
@@ -146,7 +279,7 @@ fn select(
                 .is_some(),
             None => false,
         };
-        if !row.is_active() || row.is_hard_forgotten() || derived {
+        if !is_live(row) || derived {
             selected.skipped += 1;
             return Ok(());
         }

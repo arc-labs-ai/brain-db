@@ -2,7 +2,8 @@
 
 EBNF-style grammar for the typed-graph schema DSL. The authoritative form is
 the pest grammar at `crates/brain-protocol/src/schema/grammar.pest`; this file
-is the same language in EBNF shape.
+describes that language in EBNF. The embedded system schema and uploaded
+documents use this parser and the same declaration syntax.
 
 ## Top level
 
@@ -11,33 +12,41 @@ schema           := whitespace? (statement whitespace?)*
 statement        := namespace_decl
                   | use_decl
                   | entity_type_def
+                  | label_group_def
                   | kind_def
                   | predicate_def
                   | relation_type_def
                   | extractor_def
                   | comment
 
-comment          := "#" any_char* newline
+comment          := "#" any_char_except_newline* (newline | end_of_input)
 ```
 
 ## Namespace and imports
 
 ```ebnf
-namespace_decl   := "namespace" ws identifier
+namespace_decl   := "namespace" ws namespace_name
 
 use_decl         := "use" ws qualified_identifier
                     # e.g. `use brain.entity_mentions`
 
-qualified_identifier := identifier ("." identifier)*
+qualified_identifier := namespace_name ("." identifier)*
+schema_reference := (namespace_name ":")? identifier
+namespace_name   := [a-z0-9] [a-z0-9_-]*
 ```
+
+Declaration names are local identifiers. References may be local or qualified
+as `namespace:name`. Visibility is defined by the composed schema
+([validator](./03_validator.md#23-effective-namespace-references)).
 
 ## Entity types
 
 ```ebnf
-entity_type_def  := "define" ws "entity_type" ws identifier ws? "{" ws? 
-                       attributes_block? 
+entity_type_def  := "define" ws "entity_type" ws identifier ws? "{" ws?
+                       ((attributes_block | gliner_label) ws?)*
                     ws? "}"
 
+gliner_label     := "gliner_label:" ws? string_literal
 attributes_block := "attributes" ws? "{" ws? (attribute_decl ws?)* "}"
 
 attribute_decl   := identifier ":" ws? attr_type (ws modifier)*
@@ -47,11 +56,29 @@ attr_type        := "text"
                   | "date"
                   | "timestamp"
                   | "enum" ws? "[" ws? identifier_list ws? "]"
-                  | "ref" ws? "<" ws? identifier ws? ">"
+                  | "ref" ws? "<" ws? schema_reference ws? ">"
 modifier         := "required" | "optional" | "unique" | "indexed"
                   | "default" ws literal
 identifier_list  := identifier (ws? "," ws? identifier)* (ws? ",")?
 ```
+
+## Detection label groups
+
+```ebnf
+label_group_def   := "define" ws "label_group" ws identifier ws? "{"
+                       (ws? label_group_field)+ ws? "}"
+label_group_field := "kind:" ws? label_group_kind
+                   | "labels:" ws? "[" ws? detection_labels? ws? "]"
+label_group_kind  := "Entity" | "TimeExpression" | "Quantity" | "ActionState" | "Qualifier"
+detection_labels  := detection_label (ws? "," ws? detection_label)* (ws? ",")?
+detection_label   := identifier ":" ws? string_literal (ws? "->" ws? schema_reference)?
+```
+
+A group has one kind and one nonempty ordered label list. Each entry declares a
+stable key and a model prompt string. The `Entity` kind requires an entity-type
+reference after `->` for every label. Other kinds omit that reference. Prompt
+strings are quoted data. Detect takes its groups and labels from the active
+schema.
 
 ## Predicates
 
@@ -64,17 +91,37 @@ predicate_field  := "kind:" ws? statement_kind
                   | "subject:" ws? subject_type
                   | "object:" ws? object_type
                   | "stateful:" ws? bool_literal
+                  | "volatile:" ws? bool_literal
                   | "description:" ws? string_literal
                   | "retention:" ws? duration_literal
+                  | "roles:" ws? "[" ws? role_list ws? "]"
+                  | "aliases:" ws? "[" ws? alias_list? ws? "]"
+                  | "inverse:" ws? inverse_binding
+                  | "relation:" ws? relation_binding
+                  | "fact_types:" ws? "[" ws? fact_type_list ws? "]"
+
+role_list        := predicate_role (ws? "," ws? predicate_role)* (ws? ",")?
+predicate_role   := identifier ":" ws? ("required" | "optional") ws role_shape
+role_shape       := role_atom (ws? "|" ws? role_atom)*
+role_atom        := "Entity" ws? "<" ws? schema_reference ws? ">" | scalar_shape
+scalar_shape     := "text" | "number" | "bool" | "date" | "timestamp"
+                  | "enum" ws? "[" ws? identifier_list ws? "]"
+alias_list       := string_literal (ws? "," ws? string_literal)* (ws? ",")?
+inverse_binding  := "{" ws? "predicate:" ws? schema_reference ws?
+                       "roles:" ws? "[" ws? identifier_list ws? "]" ws? "}"
+relation_binding := "{" ws? "relation_type:" ws? schema_reference ws?
+                       "from_role:" ws? identifier ws? "to_role:" ws? identifier ws? "}"
+fact_type_list   := fact_type (ws? "," ws? fact_type)* (ws? ",")?
+fact_type        := "Event" | "State" | "Preference" | "Attribute" | "Relationship" | "Rule"
 
 statement_kind   := "Fact" | "Preference" | "Event"
                   | "Attribute" | "Relation" | "Directive" | "Any"
 
-subject_type     := "Entity" ws? "<" ws? identifier ws? ">"
+subject_type     := "Entity" ws? "<" ws? schema_reference ws? ">"
                   | "Any"     # the explicit spelling of the default
 
 object_type      := "Value" ws? "<" ws? attr_type ws? ">"
-                  | "Entity" ws? "<" ws? identifier ws? ">"
+                  | "Entity" ws? "<" ws? schema_reference ws? ">"
                   | "Memory"
                   | "Statement"
                   | "Any"     # stored as Value<text> at the storage layer
@@ -83,11 +130,14 @@ object_type      := "Value" ws? "<" ws? attr_type ws? ">"
 The fields are unordered and each may appear at most once; the name is a local
 identifier, and the qname is `{namespace}:{name}`.
 
-`subject` (optional) names the entity type that may carry this predicate.
-Omitted means `Any`. It is the one constraint `object` cannot express — a
-predicate could say "takes a text value" but not "and it belongs to a Person",
-so nothing stopped it landing on the wrong kind of thing. A `subject` naming an
-undeclared type fails at upload.
+`subject` defaults to `Any`. When `roles` is omitted, `subject` and `object`
+give the compact two-role declaration. An explicit list is ordered and each
+role name is unique. `|` declares alternative shapes for one value in that
+role. The projection roles must agree with `subject` and `object`. A
+`relation` selects these roles by name and gives their `from` → `to`
+orientation. The names in an `inverse` list are target roles in source role
+order. `fact_types` limits which assertions can use the predicate. When
+omitted, applicability comes from the predicate kind.
 
 `stateful` (optional) is the explicit per-predicate supersession flag. Set, a
 new statement on the same `(subject, predicate)` tombstones the prior active
@@ -116,11 +166,10 @@ object_kind_list := object_kind (ws? "," ws? object_kind)* (ws? ",")?
 `define kind` is how the statement-kind set is extended. It declares the
 *shape* of a class of facts — how many current values a `(subject, predicate)`
 pair may hold, how the kind relates to time, which object shapes it accepts,
-whether polarity is meaningful — plus a natural-language `hint` the extractor's
-kind classifier reads to decide when a fact belongs to it. A kind name matches
-`[a-z][a-z0-9_]*` and may not collide with a built-in kind name. Declaring a
-kind is the expansion lever; declaring predicates is not, because predicates
-are open-vocabulary and coined at write time.
+whether polarity is meaningful, and an optional `hint`. A kind name matches
+`[a-z][a-z0-9_]*` and must be distinct from built-in kind names. Exact-space
+assertion extraction uses the predicate and role vocabulary in the active
+schema ([activation](./05_versioning.md)).
 
 `retention` (optional) is an explicit time-to-live for statements of this predicate — distinct
 from confidence decay, which only dims a statement's confidence and never removes it. When set, a
@@ -142,13 +191,15 @@ statement expires until the operator sets `[workers.statement_reclaim] enabled
 
 ```ebnf
 relation_type_def := "define" ws "relation_type" ws identifier ws? "{" ws?
-                       "from:" ws? identifier ws?
-                       "to:" ws? identifier ws?
-                       ("cardinality:" ws? cardinality ws?)?
-                       ("symmetric:" ws? bool_literal ws?)?
-                       ("properties" ws? "{" ws? (attribute_decl ws?)* "}")?
-                       ("description:" ws? string_literal ws?)?
-                    "}"
+                       (relation_field ws?)+ "}"
+
+relation_field   := "from:" ws? schema_reference
+                  | "to:" ws? schema_reference
+                  | "cardinality:" ws? cardinality
+                  | "symmetric:" ws? bool_literal
+                  | "hierarchy:" ws? ("curated" | "asserted" | "observed" | "reported" | "false")
+                  | "properties" ws? "{" ws? (attribute_decl ws?)* "}"
+                  | "description:" ws? string_literal
 
 cardinality      := "one-to-one"
                   | "one-to-many"
@@ -168,9 +219,9 @@ extractor_def    := "define" ws "extractor" ws identifier ws? "{" ws?
 
 extractor_kind   := "pattern" | "classifier" | "llm"
 
-target_decl      := "entity" ws identifier                    # produces entities of this type
+target_decl      := "entity" ws schema_reference              # produces entities of this type
                   | "statement" ws statement_kind             # produces statements of this kind
-                  | "relation" ws identifier                  # produces relations of this type
+                  | "relation" ws schema_reference            # produces relations of this type
                   | "entity_or_statement"                     # produces either; type inferred
 
 extractor_field  := "kind:" ws? extractor_kind
@@ -264,13 +315,13 @@ literals do their own inner-character handling so the silent rules do not leak
 inside them. A `use` declaration parses and is discarded — nothing resolves
 through it.
 
-The AST carries no source spans. A validator error is positioned afterwards, by
-matching the error's message against the DSL text the document was parsed from
-(§03 §3); a document with no source text therefore carries no positions.
+Parsing checks document bytes, nesting and parser work before collecting the
+AST. The error envelope carries a stable code and source location where one
+is available ([validator](./03_validator.md#3-error-reporting)).
 
 ## What's NOT in the grammar
 
 - Comments inside JSON objects (use `description` field instead).
 - Procedural code blocks.
-- Imports of other schema files (single-file schema for the typed graph; multi-file is future versions).
+- Imports of other schema files.
 - Conditional compilation / preprocessor (no `if` / `else` at the schema level).

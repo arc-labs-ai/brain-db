@@ -170,33 +170,40 @@ mod tests {
     );
 
     const RESP_SPACE_STATUS_EMPTY: &str = concat!(
-        "42524e4600e0807a763858000000070001cd00df196b650000000000000000a2717365727665725f726571756573745f",
-        "696450000000000000000000000000000000016772656365697074a7626f701860657370616365501111111111111111",
-        "1111111111111111717365727665725f726571756573745f69645000000000000000000000000000000001687265706c",
-        "61796564f4697374616765735f7573a068746f74616c5f757300676f7574636f6d65a1646b696e64626f6bae72616363",
-        "65707465645f77726974655f6c736e0073736574746c65645f7468726f7567685f6c736e0067736574746c6564f57265",
-        "787472616374696f6e5f70656e64696e67007819656e746974795f7265736f6c7574696f6e5f70656e64696e6700781a",
-        "73746174656d656e745f696e646578696e675f70656e64696e6700781b6c65786963616c5f7075626c69636174696f6e",
-        "5f70656e64696e6700781873746174656d656e745f766563746f72735f71756575656400781b73746174656d656e745f",
-        "766563746f72735f696e5f666c6967687400726175746f5f65646765735f70656e64696e67007674656d706f72616c5f",
-        "65646765735f70656e64696e67006d6661696c65645f777269746573006d66697273745f6661696c757265f66e6c6174",
-        "6573745f6661696c757265f6",
+        "42524e4600e0805f67dcd1000000070002610099512db10000000000000000a2717365727665725f72657175657374",
+        "5f696450000000000000000000000000000000016772656365697074a7626f70186065737061636550111111111111",
+        "11111111111111111111717365727665725f726571756573745f696450000000000000000000000000000000016872",
+        "65706c61796564f4697374616765735f7573a068746f74616c5f757300676f7574636f6d65a1646b696e64626f6baf",
+        "7261636365707465645f77726974655f6c736e0073736574746c65645f7468726f7567685f6c736e0067736574746c",
+        "6564f57265787472616374696f6e5f70656e64696e67007819656e746974795f7265736f6c7574696f6e5f70656e64",
+        "696e6700781a73746174656d656e745f696e646578696e675f70656e64696e6700781b6c65786963616c5f7075626c",
+        "69636174696f6e5f70656e64696e6700781873746174656d656e745f766563746f72735f71756575656400781b7374",
+        "6174656d656e745f766563746f72735f696e5f666c6967687400726175746f5f65646765735f70656e64696e670076",
+        "74656d706f72616c5f65646765735f70656e64696e67006d6661696c65645f777269746573006d66697273745f6661",
+        "696c757265f66e6c61746573745f6661696c757265f673736368656d615f726564657269766174696f6ea874736368",
+        "656d615f67656e65726174696f6e5f6964582032323232323232323232323232323232323232323232323232323232",
+        "323232326573746174656469646c656d7363616e5f636f6d706c657465f4686578616d696e656400687265706c6163",
+        "65640067736b6970706564006770656e64696e6700666661696c656400",
     );
 
     const RESP_SPACE_STATUS_BOUNDARIES: &str = concat!(
-        "42524e4600e080713aa92d0000000700024e00e8bf75af0000000000000000a2717365727665725f726571756573745f",
-        "696450000000000000000000000000000000016772656365697074a7626f701860657370616365501111111111111111",
-        "1111111111111111717365727665725f726571756573745f69645000000000000000000000000000000001687265706c",
-        "61796564f4697374616765735f7573a068746f74616c5f757300676f7574636f6d65a1646b696e64626f6bae72616363",
-        "65707465645f77726974655f6c736e1bffffffffffffffff73736574746c65645f7468726f7567685f6c736e1b002000",
-        "000000000067736574746c6564f47265787472616374696f6e5f70656e64696e67177819656e746974795f7265736f6c",
-        "7574696f6e5f70656e64696e671818781a73746174656d656e745f696e646578696e675f70656e64696e6718ff781b6c",
-        "65786963616c5f7075626c69636174696f6e5f70656e64696e67190100781873746174656d656e745f766563746f7273",
-        "5f71756575656419ffff781b73746174656d656e745f766563746f72735f696e5f666c696768741a0001000072617574",
-        "6f5f65646765735f70656e64696e671b00000001000000007674656d706f72616c5f65646765735f70656e64696e671b",
-        "00200000000000016d6661696c65645f777269746573026d66697273745f6661696c757265a46977726974655f6c736e",
-        "1b0020000000000001666d656d6265721affffffff65737461676504656361757365016e6c61746573745f6661696c75",
-        "7265a46977726974655f6c736e1bffffffffffffffff666d656d62657218186573746167650365636175736502",
+        "42524e4600e080fd20e05e000000070002fa001762b32b0000000000000000a2717365727665725f72657175657374",
+        "5f696450000000000000000000000000000000016772656365697074a7626f70186065737061636550111111111111",
+        "11111111111111111111717365727665725f726571756573745f696450000000000000000000000000000000016872",
+        "65706c61796564f4697374616765735f7573a068746f74616c5f757300676f7574636f6d65a1646b696e64626f6baf",
+        "7261636365707465645f77726974655f6c736e1bffffffffffffffff73736574746c65645f7468726f7567685f6c73",
+        "6e1b002000000000000067736574746c6564f47265787472616374696f6e5f70656e64696e67177819656e74697479",
+        "5f7265736f6c7574696f6e5f70656e64696e671818781a73746174656d656e745f696e646578696e675f70656e6469",
+        "6e6718ff781b6c65786963616c5f7075626c69636174696f6e5f70656e64696e67190100781873746174656d656e74",
+        "5f766563746f72735f71756575656419ffff781b73746174656d656e745f766563746f72735f696e5f666c69676874",
+        "1a00010000726175746f5f65646765735f70656e64696e671b00000001000000007674656d706f72616c5f65646765",
+        "735f70656e64696e671b00200000000000016d6661696c65645f777269746573026d66697273745f6661696c757265",
+        "a46977726974655f6c736e1b0020000000000001666d656d6265721affffffff65737461676504656361757365016e",
+        "6c61746573745f6661696c757265a46977726974655f6c736e1bffffffffffffffff666d656d626572181865737461",
+        "6765036563617573650273736368656d615f726564657269766174696f6ea874736368656d615f67656e6572617469",
+        "6f6e5f69645820a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a56573746174656772",
+        "756e6e696e676d7363616e5f636f6d706c657465f5686578616d696e65641bffffffffffffffff687265706c616365",
+        "641a0001000067736b697070656418186770656e64696e671b0020000000000001666661696c656401",
     );
 
     const SUBSCRIBE_OPEN: &str = concat!(
@@ -283,8 +290,96 @@ mod tests {
         }
     }
 
+    fn check_malformed_schema_status(opcode: crate::Opcode, status: &crate::SpaceStatusResponse) {
+        use ciborium::Value;
+
+        let body = crate::cbor::to_cbor_bytes(status);
+        let (Value::Map(mut fields), _) =
+            crate::cbor::from_cbor_prefix(&body).expect("status CBOR map")
+        else {
+            panic!("expected status fields");
+        };
+        let index = fields
+            .iter()
+            .position(|(key, _)| key.as_text() == Some("schema_rederivation"))
+            .expect("schema re-derivation field");
+        let (key, Value::Map(progress)) = fields.remove(index) else {
+            panic!("expected schema re-derivation fields");
+        };
+        let decode = |fields| {
+            crate::ResponseBody::decode(opcode, &crate::cbor::to_cbor_bytes(&Value::Map(fields)))
+        };
+        assert!(decode(fields.clone()).is_err(), "missing progress map");
+        fields.insert(index, (key, Value::Null));
+        assert!(decode(fields.clone()).is_err(), "null progress map");
+
+        for (field, value, case) in [
+            ("schema_generation_id", None, "missing generation"),
+            (
+                "schema_generation_id",
+                Some(Value::Bytes(vec![0xa5; 31])),
+                "short generation",
+            ),
+            (
+                "schema_generation_id",
+                Some(Value::Bytes(vec![0xa5; 33])),
+                "long generation",
+            ),
+            (
+                "schema_generation_id",
+                Some(Value::Array(vec![Value::Integer(0u8.into()); 32])),
+                "array generation",
+            ),
+            (
+                "schema_generation_id",
+                Some(Value::Text("a5".repeat(32))),
+                "text generation",
+            ),
+            ("pending", None, "missing counter"),
+            (
+                "pending",
+                Some(Value::Integer((-1i8).into())),
+                "negative counter",
+            ),
+            (
+                "pending",
+                Some(Value::Tag(
+                    2,
+                    Box::new(Value::Bytes(vec![1, 0, 0, 0, 0, 0, 0, 0, 0])),
+                )),
+                "counter above uint64",
+            ),
+            (
+                "replaced",
+                Some(Value::Integer(u64::MAX.into())),
+                "overflowing counter sum",
+            ),
+            (
+                "state",
+                Some(Value::Text("complete".into())),
+                "complete with outstanding tickets",
+            ),
+        ] {
+            let mut malformed = progress.clone();
+            let entry = malformed
+                .iter()
+                .position(|(key, _)| key.as_text() == Some(field))
+                .expect("progress field");
+            if let Some(value) = value {
+                malformed[entry].1 = value;
+            } else {
+                malformed.remove(entry);
+            }
+            fields[index].1 = Value::Map(malformed);
+            assert!(decode(fields.clone()).is_err(), "{case}");
+        }
+    }
+
     #[test]
     fn space_status_wire_contract() {
+        use brain_core::nodes::assertion_derivation::SchemaGenerationId;
+
+        use crate::ops::space_state::{SchemaRederivationState, SchemaRederivationStatus};
         use crate::{
             ActAs, LaggedEvent, LifecycleEvent, LifecycleFailureCause, LifecycleObligation,
             LifecycleStage, LifecycleState, Opcode, RequestBody, RequestEnvelope, ResponseBody,
@@ -351,6 +446,9 @@ mod tests {
             failed_writes: 0,
             first_failure: None,
             latest_failure: None,
+            schema_rederivation: SchemaRederivationStatus::idle(SchemaGenerationId::from_bytes(
+                [0x32; 32],
+            )),
         };
         let populated = SpaceStatusResponse {
             accepted_write_lsn: u64::MAX,
@@ -377,8 +475,47 @@ mod tests {
                 stage: LifecycleStage::LexicalPublication,
                 cause: LifecycleFailureCause::PublicationFailed,
             }),
+            schema_rederivation: SchemaRederivationStatus::new(
+                SchemaGenerationId::from_bytes([0xa5; 32]),
+                true,
+                u64::MAX,
+                65_536,
+                24,
+                BIG,
+                1,
+            )
+            .expect("running rebuild with pending tickets and a terminal failure"),
         };
         let status_opcode = Opcode::from_u16(0x00e0).expect("status response opcode");
+        check_malformed_schema_status(status_opcode, &populated);
+        for (failed, state) in [
+            (0, SchemaRederivationState::Complete),
+            (1, SchemaRederivationState::Failed),
+        ] {
+            let schema_rederivation = SchemaRederivationStatus::new(
+                populated.schema_rederivation.schema_generation_id(),
+                true,
+                failed,
+                0,
+                0,
+                0,
+                failed,
+            )
+            .expect("drained rebuild");
+            let expected = SpaceStatusResponse {
+                schema_rederivation,
+                ..empty.clone()
+            };
+            let body = crate::cbor::to_cbor_bytes(&expected);
+            let ResponseBody::SpaceStatus(decoded) =
+                ResponseBody::decode(status_opcode, &body).expect("terminal status body")
+            else {
+                panic!("expected status response");
+            };
+            assert_eq!(decoded.schema_rederivation.state(), state);
+            assert_eq!(decoded, expected);
+        }
+
         for (golden, status) in [
             (RESP_SPACE_STATUS_EMPTY, empty),
             (RESP_SPACE_STATUS_BOUNDARIES, populated),

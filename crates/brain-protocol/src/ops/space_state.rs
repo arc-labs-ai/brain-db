@@ -41,6 +41,7 @@ pub struct SpaceStatusResponse {
     pub failed_writes: u64,
     pub first_failure: Option<SpaceStatusFailure>,
     pub latest_failure: Option<SpaceStatusFailure>,
+    pub schema_rederivation: SchemaRederivationStatus,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

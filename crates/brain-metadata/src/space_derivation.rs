@@ -52,10 +52,12 @@ use crate::space_assertion::{AssertionTableError, SpaceAssertionTable};
 use crate::space_edit::{EntitySpelling, ENTITY_SPELLINGS_MAX, ENTITY_SPELLING_MAX_BYTES};
 use crate::space_encode_receipt::{build_derivation_receipt, DerivationSummary};
 use crate::space_entity_vectors::entity_embed_enqueue;
-use crate::space_schema::SchemaRebuildTicket;
+use crate::space_schema::{
+    SchemaRebuildError, SchemaRebuildState, SchemaRebuildTicket, SchemaTicketOutcome,
+};
 use crate::space_settlement::{
-    apply_transition, FailureCause, Obligation, ProgressChange, SettlementError, Stage, Transition,
-    WriteKey,
+    apply_transition, has_outstanding_obligation, FailureCause, Obligation, ProgressChange,
+    SettlementError, Stage, Transition, WriteKey,
 };
 use crate::statement::{pack_evidence_ids, StatementOpError};
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
@@ -98,8 +100,9 @@ pub use documents::{
 };
 pub use receipts::project_derivation_receipt;
 pub use requeue::{
-    apply_space_derivation_requeue, preview_space_derivation_requeue, DerivationRequeue,
-    DerivationRequeueError, DerivationRequeueOutcome,
+    apply_schema_page, apply_space_derivation_requeue, preview_schema_page,
+    preview_space_derivation_requeue, DerivationRequeue, DerivationRequeueError,
+    DerivationRequeueOutcome,
 };
 
 pub const MAX_DERIVED_ENTITIES: usize = 64;
@@ -1720,6 +1723,17 @@ pub fn memory_obligation(root: WriteKey, memory_id: MemoryId, stage: Stage) -> O
     Obligation::new(stage, memory_id.to_be_bytes(), root.lsn())
 }
 
+pub fn outstanding_extraction_write(
+    txn: &WriteTransaction,
+    memory: MemoryId,
+) -> Result<Option<WriteKey>, SettlementError> {
+    let Some(root) = memory_write_root(txn, memory)? else {
+        return Ok(None);
+    };
+    let obligation = memory_obligation(root, memory, Stage::Extraction);
+    Ok(has_outstanding_obligation(txn, root, obligation)?.then_some(root))
+}
+
 fn derivation_settlement_error(error: SettlementError) -> SpaceDerivationError {
     match error {
         SettlementError::Table(error) => error.into(),
@@ -1860,6 +1874,7 @@ fn check_assertion_generation(
     {
         return Err(OwnerRefusal::ReservationExpired.into());
     }
+    check_active_schema(txn, set.rows.schema_generation_id())?;
     for assertion in set.rows.assertions() {
         assertion
             .validate_for_text(text)
@@ -1948,13 +1963,6 @@ fn apply_space_derivation_member(
             if source.encoded_at_lsn != failed.source_revision {
                 return Err(OwnerRefusal::StaleSourceRevision.into());
             }
-            if let Some(prior) = stored_derivation_receipt(txn, derivation)? {
-                if prior.body_digest == digest {
-                    return Ok(SpaceDerivationApplied::settled(
-                        SpaceDerivationOutcome::ExactRepeat(prior),
-                    ));
-                }
-            }
             let mut failed_receipts = txn.open_table(FAILED_RECEIPTS)?;
             if let Some(prior) = failed_receipts.get(memory.to_be_bytes())? {
                 let (previous_lsn, derived_at, sealed) = prior.value();
@@ -2000,6 +2008,7 @@ fn apply_space_derivation_member(
             {
                 return Err(OwnerRefusal::ReservationExpired.into());
             }
+            check_active_schema(txn, failed.schema_generation_id)?;
             if let StageState::Completed(findings) = failed.receipt.detect() {
                 for finding in findings.as_slice() {
                     finding
@@ -2017,6 +2026,23 @@ fn apply_space_derivation_member(
                     sealed.as_slice(),
                 ),
             )?;
+            if let Some(ticket) = schema_ticket_for_attempt(
+                txn,
+                derivation.identity,
+                derivation.namespace,
+                memory,
+                failed.schema_generation_id,
+                failed.source_revision,
+            )? {
+                SchemaRebuildState::account_ticket(
+                    txn,
+                    derivation.identity,
+                    derivation.namespace,
+                    &ticket,
+                    SchemaTicketOutcome::Failed,
+                )
+                .map_err(schema_rebuild_error)?;
+            }
             receipt.extraction_revision = Some(failed.source_revision);
             extraction_receipt = Some(failed.receipt.clone());
             GraphRows::default()
@@ -2060,7 +2086,7 @@ fn apply_space_derivation_member(
         extraction_queue_remove(txn, memory_id)?;
         if let Some(member) = member {
             if let Some(root) =
-                memory_write_root(txn, memory_id).map_err(derivation_settlement_error)?
+                outstanding_extraction_write(txn, memory_id).map_err(derivation_settlement_error)?
             {
                 let progress = DerivationProgress {
                     root,
@@ -2532,6 +2558,47 @@ fn check_projection_replacement(
     Ok(())
 }
 
+fn check_active_schema(
+    txn: &WriteTransaction,
+    generation: SchemaGenerationId,
+) -> Result<(), SpaceDerivationError> {
+    let table = txn.open_table(crate::MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)?;
+    if table
+        .get(())?
+        .is_some_and(|row| row.value().1 != *generation.as_bytes())
+    {
+        return Err(OwnerRefusal::StaleSchemaGeneration.into());
+    }
+    Ok(())
+}
+
+fn schema_rebuild_error(error: SchemaRebuildError) -> SpaceDerivationError {
+    match error {
+        SchemaRebuildError::Table(error) => error.into(),
+        SchemaRebuildError::Storage(error) => error.into(),
+        SchemaRebuildError::Queue(error) => error.into(),
+        error => OwnerRefusal::Publication(Box::new(error)).into(),
+    }
+}
+
+fn schema_ticket_for_attempt(
+    txn: &WriteTransaction,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    memory: MemoryId,
+    generation: SchemaGenerationId,
+    source_revision: u64,
+) -> Result<Option<SchemaRebuildTicket>, SpaceDerivationError> {
+    let ticket = SchemaRebuildState::load_ticket_in_txn(txn, identity, namespace, memory)
+        .map_err(schema_rebuild_error)?;
+    if ticket.as_ref().is_some_and(|ticket| {
+        ticket.target() == generation && ticket.source_revision() != source_revision
+    }) {
+        return Err(OwnerRefusal::TicketMismatch.into());
+    }
+    Ok(ticket)
+}
+
 fn apply_prepared_assertion_set(
     txn: &StatementWriteTransaction,
     derivation: &SpaceDerivation,
@@ -2544,6 +2611,20 @@ fn apply_prepared_assertion_set(
     check_projection_replacement(previous)?;
     let scope = derivation.scope();
     let memory = set.rows.key().memory_id();
+    let ticket = schema_ticket_for_attempt(
+        txn,
+        derivation.identity,
+        derivation.namespace,
+        memory,
+        set.rows.schema_generation_id(),
+        set.rows.source_revision(),
+    )?;
+    let current = ticket
+        .as_ref()
+        .filter(|ticket| ticket.target() == set.rows.schema_generation_id());
+    if set.ticket.as_ref() != current {
+        return Err(OwnerRefusal::TicketMismatch.into());
+    }
     let source_bytes = open_source_text(txn, keys, memory)?.ok_or(OwnerRefusal::SourceNotActive)?;
     let text = source_str(&source_bytes)?;
     let tier = source
@@ -2828,6 +2909,16 @@ fn apply_prepared_assertion_set(
         ASSERTION_LIMITS,
     )
     .put(txn, &set.rows, derivation.subject, lsn)?;
+    if let Some(ticket) = ticket {
+        SchemaRebuildState::account_ticket(
+            txn,
+            derivation.identity,
+            derivation.namespace,
+            &ticket,
+            SchemaTicketOutcome::Replaced,
+        )
+        .map_err(schema_rebuild_error)?;
+    }
     Ok(rows)
 }
 
@@ -3037,7 +3128,16 @@ impl SpaceDerivation {
             receipt,
         )
         .map_err(OwnerRefusal::from)?;
-        Ok(prepare_set(rows, effects, None)?)
+        let ticket = schema_ticket_for_attempt(
+            txn,
+            input.identity(),
+            input.namespace(),
+            key.memory_id(),
+            rows.schema_generation_id(),
+            rows.source_revision(),
+        )?
+        .filter(|ticket| ticket.target() == rows.schema_generation_id());
+        Ok(prepare_set(rows, effects, ticket)?)
     }
 }
 

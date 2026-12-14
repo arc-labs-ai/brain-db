@@ -97,8 +97,8 @@ use brain_protocol::ops::receipt_lookup::{
     ReceiptLookupBy, ReceiptLookupRequest, ReceiptLookupResponse,
 };
 use brain_protocol::ops::space_state::{
-    Known, SpaceCounts, SpaceStateRequest, SpaceStateResponse, SpaceStatusResponse,
-    StoreClassBytes, UnknownReason,
+    Known, SchemaRederivationStatus, SpaceCounts, SpaceStateRequest, SpaceStateResponse,
+    SpaceStatusResponse, StoreClassBytes, UnknownReason,
 };
 use brain_protocol::receipt::{Receipt, ReceiptOutcome};
 use brain_protocol::schema::validator::{SourceSpan, ValidationError, ValidationErrorCode};
@@ -2538,6 +2538,7 @@ define predicate calibrated {
         failed_writes: 0,
         first_failure: None,
         latest_failure: None,
+        schema_rederivation: SchemaRederivationStatus::idle(STORED_SCHEMA_GENERATION),
     };
     cases.push(resp_case(
         "resp_space_status",

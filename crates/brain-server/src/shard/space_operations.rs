@@ -171,7 +171,7 @@ struct SchemaAdmission {
 }
 
 /// Retains the preparation charge until the caller disposes of its result.
-struct SchemaPreparation {
+pub struct SchemaPreparation {
     _seat: OwnedSemaphorePermit,
     _memory: brain_core::CacheGrant,
 }

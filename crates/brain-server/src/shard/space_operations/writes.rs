@@ -32,7 +32,9 @@ use brain_workers::workers::space_consolidation::ConsolidationApplied;
 use brain_workers::workers::space_link::LinkCommit;
 use brain_workers::workers::SpaceDerivationTarget;
 
-use super::admin::{PendingRequeue, PendingRestore, RequeueWrite, RestoreWrite};
+use super::admin::{
+    PendingRequeue, PendingRestore, PendingSchemaPage, RequeueWrite, RestoreWrite, SchemaPageWrite,
+};
 use super::backlog::SpaceDerivationBacklog;
 use super::consolidation::{ConsolidationWrite, PendingConsolidation};
 use super::custody::NamespaceCustody;
@@ -102,8 +104,7 @@ pub enum SlotWrite {
     Edit(EditWrite, LaneReply<ResponseBody>),
     /// An extractor batch: one derivation record of up to 16 members.
     Derivations(DerivationBatch, LaneReply<BatchAnswer>),
-    /// The derivation hint's clear, decided on the queue as the writer sees
-    /// it; never a WAL record.
+    /// Clear a work hint when the exact-space writer sees no work for it.
     ClearHint(HintClear, LaneReply<bool>),
     /// MEMORY_FEEDBACK: one usage record counting the caller's verdicts.
     Usage(UsageWrite, LaneReply<MemoryFeedbackResponse>),
@@ -117,6 +118,7 @@ pub enum SlotWrite {
     SubjectErase(SubjectEraseWrite, LaneReply<SpaceSubjectErasure>),
     /// An operator requeue of memories for derivation.
     Requeue(RequeueWrite, LaneReply<SpaceRequeueOutcome>),
+    SchemaPage(SchemaPageWrite, LaneReply<()>),
     /// One batch of a SESSION_DELETE: a session FORGET of up to 1000 memories.
     SessionCreate(SessionCreateWrite, LaneReply<SessionCreateResponse>),
     SessionForget(SessionForgetWrite, LaneReply<SessionForgetBatch>),
@@ -237,6 +239,14 @@ impl SlotJob for RequeueWrite {
     }
 }
 
+impl SlotJob for SchemaPageWrite {
+    type Output = ();
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::SchemaPage(self, reply)
+    }
+}
+
 impl SlotJob for SessionCreateWrite {
     type Output = SessionCreateResponse;
 
@@ -302,6 +312,7 @@ impl SlotWrite {
             Self::Restore(_, reply) => Reply::Restore(reply, Err(refusal)),
             Self::SubjectErase(_, reply) => Reply::SubjectErase(reply, Err(refusal)),
             Self::Requeue(_, reply) => Reply::Requeue(reply, Err(refusal)),
+            Self::SchemaPage(_, reply) => Reply::SchemaPage(reply, Err(refusal)),
             Self::SessionCreate(_, reply) => Reply::SessionCreate(reply, Err(refusal)),
             Self::SessionForget(_, reply) => Reply::SessionForget(reply, Err(refusal)),
             Self::Links(_, reply) => Reply::Links(reply, Err(refusal)),
@@ -458,8 +469,8 @@ impl<'s> LaneCtx<'s> {
         self.published.vectors()
     }
 
-    /// Mark this space as holding memories awaiting derivation, durably,
-    /// before the write that queues them reaches the WAL.
+    /// Mark this space as holding derivation or schema rebuild work before
+    /// the write that creates it reaches the WAL.
     pub fn mark_derivation(&mut self) -> Result<(), OpError> {
         self.mark(SpaceWork::Derivation)?;
         self.notifications.extraction = true;
@@ -677,6 +688,7 @@ enum Reply {
         LaneReply<SpaceRequeueOutcome>,
         Result<SpaceRequeueOutcome, OpError>,
     ),
+    SchemaPage(LaneReply<()>, Result<(), OpError>),
     SessionCreate(
         LaneReply<SessionCreateResponse>,
         Result<SessionCreateResponse, OpError>,
@@ -727,6 +739,7 @@ impl Answer {
             Reply::Restore(reply, result) => reply.send(result),
             Reply::SubjectErase(reply, result) => reply.send(result),
             Reply::Requeue(reply, result) => reply.send(result),
+            Reply::SchemaPage(reply, result) => reply.send(result),
             Reply::SessionCreate(reply, result) => reply.send(result),
             Reply::SessionForget(reply, result) => reply.send(result),
             Reply::Links(reply, result) => reply.send(result),
@@ -766,6 +779,7 @@ pub enum PendingWrite {
     Restore(Box<PendingRestore>, LaneReply<AdminRestoreOutcome>),
     SubjectErase(Box<PendingSubjectErase>, LaneReply<SpaceSubjectErasure>),
     Requeue(Box<PendingRequeue>, LaneReply<SpaceRequeueOutcome>),
+    SchemaPage(Box<PendingSchemaPage>, LaneReply<()>),
     SessionCreate(Box<PendingSessionCreate>, LaneReply<SessionCreateResponse>),
     SessionForget(Box<PendingSessionForget>, LaneReply<SessionForgetBatch>),
     Links(Box<PendingLinks>, LaneReply<LinkCommit<SpaceLinkApplied>>),
@@ -833,6 +847,7 @@ fn marks_statement_vectors(write: &SlotWrite) -> bool {
         | SlotWrite::Usage(..)
         | SlotWrite::RecallUsage(..)
         | SlotWrite::Schema(..)
+        | SlotWrite::SchemaPage(..)
         | SlotWrite::SessionCreate(..)
         | SlotWrite::Links(..)
         | SlotWrite::Consolidation(..)
@@ -937,6 +952,12 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
                 PendingWrite::Requeue(Box::new(pending), reply)
             })
         }
+        SlotWrite::SchemaPage(job, reply) => attach(
+            job.stage(ctx),
+            reply,
+            Reply::SchemaPage,
+            |pending, reply| PendingWrite::SchemaPage(Box::new(pending), reply),
+        ),
         SlotWrite::SessionCreate(job, reply) => attach(
             job.stage(ctx),
             reply,
@@ -1088,6 +1109,13 @@ pub fn finish(
             Finished {
                 effect,
                 answer: Answer(Reply::Requeue(reply, result)),
+            }
+        }
+        PendingWrite::SchemaPage(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::SchemaPage(reply, result)),
             }
         }
         PendingWrite::SessionCreate(pending, reply) => {

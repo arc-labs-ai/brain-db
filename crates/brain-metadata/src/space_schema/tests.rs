@@ -1,6 +1,9 @@
 use super::*;
+use crate::tables::space::SpaceMetadata;
 use crate::tables::statement::{OpenStatementRows, STATEMENTS_BY_PREDICATE_ID_TABLE};
+use brain_core::nodes::assertion_derivation::SchemaGenerationId;
 use brain_core::{SpaceId, StatementKind};
+use brain_protocol::schema::{parse_schema, validator::ValidationErrorCode};
 use brain_storage::NamespaceUuid;
 
 use crate::schema::predicate::predicate_intern_or_get;
@@ -17,21 +20,52 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_in(NamespaceUuid::allocate())
+}
+
+fn fixture_in(namespace_uuid: NamespaceUuid) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let db = crate::MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
     let namespace = NamespaceId::from(7);
     let space = SpaceId::new();
-    let identity =
-        SpaceIdentity::new(NamespaceUuid::allocate(), space, uuid::Uuid::now_v7()).unwrap();
+    let identity = SpaceIdentity::new(namespace_uuid, space, uuid::Uuid::now_v7()).unwrap();
+    let scope = RowScope::new(namespace, space);
+    let system = system_declarations().unwrap();
+    let baseline = system.baseline().initial(identity).unwrap();
     let wtxn = db.write_txn().unwrap();
     materialize_space_schema_tables(&wtxn).unwrap();
+    let mut owner = [0; 64];
+    owner[..16].copy_from_slice(identity.namespace().as_bytes());
+    owner[16..32].copy_from_slice(identity.space().0.as_bytes());
+    owner[32..48].copy_from_slice(identity.generation().as_bytes());
+    wtxn.open_table(OWNER_TABLE)
+        .unwrap()
+        .insert(OWNER_KEY, owner.as_slice())
+        .unwrap();
+    wtxn.open_table(SPACES_TABLE)
+        .unwrap()
+        .insert(
+            space_key(scope.namespace_id, scope.space_id_bytes),
+            SpaceMetadata::new(T0, "org:fixture".into(), None),
+        )
+        .unwrap();
+    wtxn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)
+        .unwrap()
+        .insert(
+            (),
+            (
+                baseline.effective_epoch(),
+                *baseline.generation_id().as_bytes(),
+            ),
+        )
+        .unwrap();
     wtxn.commit().unwrap();
     Fixture {
         _dir: dir,
         db,
         identity,
         namespace,
-        scope: RowScope::new(namespace, space),
+        scope,
     }
 }
 
@@ -53,6 +87,13 @@ fn decls(entity_types: &[&str], predicates: Vec<PredicateDecl>) -> SpaceSchemaDe
         Vec::new(),
     )
     .unwrap()
+}
+
+fn overlay(source: &str) -> SpaceSchemaDecls {
+    let schema = parse_schema(source).unwrap();
+    let system = system_declarations().unwrap();
+    SpaceSchemaDecls::from_schema(validate_composed(&schema, system.schema().as_schema()).unwrap())
+        .unwrap()
 }
 
 impl Fixture {
@@ -89,12 +130,29 @@ impl Fixture {
         read_space_schema(&self.db.read_txn().unwrap(), self.scope).unwrap()
     }
 
+    fn activation(&self) -> (u64, SchemaGenerationId, Option<SchemaRebuildState>) {
+        let txn = self.db.read_txn().unwrap();
+        let (epoch, generation) = txn
+            .open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)
+            .unwrap()
+            .get(())
+            .unwrap()
+            .unwrap()
+            .value();
+        let rebuild = SchemaRebuildState::load_for_owner(&txn, self.identity, self.scope).unwrap();
+        (epoch, SchemaGenerationId::from_bytes(generation), rebuild)
+    }
+
     fn intern(&self, qualified: &str) -> PredicateId {
+        self.intern_in(self.scope, qualified)
+    }
+
+    fn intern_in(&self, scope: RowScope, qualified: &str) -> PredicateId {
         let (namespace, local) = qualified.split_once(':').unwrap();
         let wtxn = self.db.write_txn().unwrap();
         let id = predicate_intern_or_get(
             &wtxn,
-            DeclScope::space(namespace, self.scope.space_id_bytes),
+            DeclScope::space(namespace, scope.space_id_bytes),
             local,
             1,
             T0,
@@ -211,13 +269,19 @@ fn merge_replace_and_drop_version_the_space_schema() {
 #[test]
 fn a_repeat_is_exact_and_changes_nothing() {
     let fx = fixture();
-    let mode = SpaceSchemaMode::Merge(decls(&["org:person"], vec![]));
-    let request = fx.request(1, mode, 1);
+    let mode = SpaceSchemaMode::Merge(overlay("namespace org\ndefine entity_type person {}"));
+    let request = fx.request(1, mode.clone(), 1);
     assert_eq!(
         fx.commit(&request, 10).unwrap(),
         SpaceSchemaOutcome::Applied { version: 1 }
     );
     let before = fx.active().unwrap();
+    let activation = fx.activation();
+    assert_eq!(activation.0, 1);
+    assert_eq!(
+        activation.2,
+        Some(SchemaRebuildState::new(activation.1, SchemaScan::Exhausted).unwrap())
+    );
 
     let check_txn = fx.db.statement_write_txn().unwrap();
     assert_eq!(
@@ -230,6 +294,14 @@ fn a_repeat_is_exact_and_changes_nothing() {
         SpaceSchemaOutcome::ExactRepeat { version: 1 }
     );
     assert_eq!(fx.active().unwrap(), before);
+    assert_eq!(fx.activation(), activation);
+
+    let identical = fx.request(2, mode, 2);
+    assert_eq!(
+        fx.commit(&identical, 11).unwrap(),
+        SpaceSchemaOutcome::Applied { version: 2 }
+    );
+    assert_eq!(fx.activation(), activation);
 
     let rtxn = fx.db.read_txn().unwrap();
     let receipt =
@@ -240,6 +312,36 @@ fn a_repeat_is_exact_and_changes_nothing() {
     assert_eq!(receipt.lsn(), Lsn(10));
     assert_eq!(receipt.mode(), SpaceSchemaModeKind::Merge);
     assert_eq!(receipt.request_digest(), [1; 32]);
+    assert_eq!(receipt.effective_epoch(), activation.0);
+    assert_eq!(receipt.schema_generation_id(), activation.1);
+    let identical_receipt = read_space_schema_receipt(
+        &rtxn,
+        fx.identity,
+        fx.namespace,
+        identical.origin().request_id,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(identical_receipt.version(), 2);
+    assert_eq!(identical_receipt.effective_epoch(), activation.0);
+    assert_eq!(identical_receipt.schema_generation_id(), activation.1);
+    drop(rtxn);
+
+    let changed = fx.request(
+        3,
+        SpaceSchemaMode::Merge(overlay("namespace org\ndefine entity_type team {}")),
+        3,
+    );
+    fx.commit(&changed, 12).unwrap();
+    let newer = fx.activation();
+    assert_eq!(newer.0, 2);
+    assert_ne!(newer.1, activation.1);
+    assert_eq!(
+        fx.commit(&request, 13).unwrap(),
+        SpaceSchemaOutcome::ExactRepeat { version: 1 }
+    );
+    assert_eq!(fx.active().unwrap().version(), 3);
+    assert_eq!(fx.activation(), newer);
 }
 
 #[test]
@@ -339,9 +441,8 @@ fn bounds_refuse() {
     .unwrap();
     assert!(matches!(
         fx.commit(&fx.request(4, SpaceSchemaMode::Merge(dangling), 2), 12),
-        Err(SpaceSchemaError::Refused(
-            SpaceSchemaRefusal::UndeclaredEndpoint { .. }
-        ))
+        Err(SpaceSchemaError::Effective(ActiveSchemaError::Validation(issues)))
+            if issues.iter().any(|issue| issue.code == ValidationErrorCode::UnresolvedTypeRef)
     ));
 }
 
@@ -350,6 +451,10 @@ fn declared_predicates_take_the_overlay() {
     let fx = fixture();
     let role = fx.intern("org:role");
     let born = fx.intern("org:born_in");
+    let other_space = RowScope::new(fx.namespace, SpaceId::new());
+    let other_role = fx.intern_in(other_space, "org:role");
+    let base = RowScope::new(fx.namespace, SpaceId::NIL);
+    let base_role = fx.intern_in(base, "org:role");
     let declared = decls(
         &[],
         vec![
@@ -373,18 +478,17 @@ fn declared_predicates_take_the_overlay() {
     assert!(born_row.is_stateful);
     assert!(!born_row.volatile);
 
-    let other_space = RowScope::new(fx.namespace, SpaceId::new());
-    assert!(!fx.declared_in(other_space, role).is_stateful);
-    let base = RowScope::new(fx.namespace, SpaceId::NIL);
-    assert!(!fx.declared_in(base, role).is_stateful);
+    assert!(!fx.declared_in(other_space, other_role).is_stateful);
+    assert!(!fx.declared_in(base, base_role).is_stateful);
 
     let drop = SpaceSchemaMode::Drop {
         qualified_names: vec![name("org:role")],
     };
     fx.commit(&fx.request(2, drop, 2), 11).unwrap();
+    assert!(!fx.admits_in(fx.scope, "org:role"));
     let role_row = fx.declared(role);
-    assert!(!role_row.is_stateful);
-    assert!(!role_row.volatile);
+    assert!(role_row.is_stateful);
+    assert!(role_row.volatile);
     assert!(fx.declared(born).is_stateful);
 }
 
@@ -523,28 +627,9 @@ fn a_fresh_store_reads_no_schema() {
 }
 
 impl Fixture {
-    /// A request of `identity`'s space, a sibling of the fixture's space in
-    /// the same namespace.
-    fn request_in(
-        &self,
-        identity: SpaceIdentity,
-        id: u8,
-        mode: SpaceSchemaMode,
-        version: u32,
-    ) -> SpaceSchemaRequest {
-        let origin = SpaceSchemaOrigin {
-            identity,
-            namespace: self.namespace,
-            request_id: RequestId::from([id; 16]),
-            request_digest: [id.wrapping_add(100); 32],
-            at_unix_nanos: T0,
-        };
-        SpaceSchemaRequest::new(origin, mode, version).unwrap()
-    }
-
     fn sibling(&self) -> SpaceIdentity {
         SpaceIdentity::new(
-            NamespaceUuid::allocate(),
+            self.identity.namespace(),
             SpaceId::new(),
             uuid::Uuid::now_v7(),
         )
@@ -557,17 +642,17 @@ impl Fixture {
 #[test]
 fn a_request_id_is_scoped_to_its_space() {
     let fx = fixture();
-    let sibling = fx.sibling();
+    let sibling = fixture_in(fx.identity.namespace());
     let mine = fx.request(1, SpaceSchemaMode::Merge(decls(&["org:person"], vec![])), 1);
-    let theirs = fx.request_in(
-        sibling,
+    let theirs = sibling.request_with_digest(
         1,
+        [101; 32],
         SpaceSchemaMode::Replace(decls(&["org:team"], vec![])),
         1,
     );
     fx.commit(&mine, 10).unwrap();
     assert_eq!(
-        fx.commit(&theirs, 11).unwrap(),
+        sibling.commit(&theirs, 11).unwrap(),
         SpaceSchemaOutcome::Applied { version: 1 }
     );
 
@@ -577,9 +662,19 @@ fn a_request_id_is_scoped_to_its_space() {
         .unwrap()
         .unwrap();
     assert_eq!(own.mode(), SpaceSchemaModeKind::Merge);
-    let other = read_space_schema_receipt(&rtxn, sibling, fx.namespace, request_id)
-        .unwrap()
-        .unwrap();
+    assert!(
+        read_space_schema_receipt(&rtxn, sibling.identity, fx.namespace, request_id)
+            .unwrap()
+            .is_none()
+    );
+    let other = read_space_schema_receipt(
+        &sibling.db.read_txn().unwrap(),
+        sibling.identity,
+        sibling.namespace,
+        request_id,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(other.mode(), SpaceSchemaModeKind::Replace);
     assert_eq!(other.lsn(), Lsn(11));
 }
@@ -591,22 +686,34 @@ fn replay_repeat_exact() {
     use brain_storage::wal::payload::SpaceSchemaPayload;
 
     let fx = fixture();
-    let relation = RelationTypeDecl::new(name("org:reports_to"), Some("org:person"), None).unwrap();
-    let declared = SpaceSchemaDecls::new(
-        vec![name("org:person")],
-        vec![
-            PredicateDecl::new(
-                name("org:role"),
-                PredicateCardinality::Single,
-                true,
-                Some(StatementKind::Attribute),
-            )
-            .unwrap(),
-            predicate("org:skill", PredicateCardinality::Multi, false),
-        ],
-        vec![relation],
-    )
-    .unwrap();
+    let declared = overlay(
+        r#"
+namespace org
+
+define entity_type person {}
+define label_group personnel {
+    kind: Entity
+    labels: [staff: "staff member" -> person]
+}
+define relation_type reports_to {
+    from: person
+    to: person
+    cardinality: many-to-one
+}
+define predicate role {
+    kind: Attribute
+    subject: Entity<person>
+    object: Value<text>
+    stateful: true
+    volatile: true
+}
+define predicate skill {
+    kind: Fact
+    subject: Entity<person>
+    object: Value<text>
+}
+"#,
+    );
     let requests = [
         fx.request(1, SpaceSchemaMode::Merge(declared.clone()), 1),
         fx.request(2, SpaceSchemaMode::Replace(declared), 2),
@@ -618,55 +725,89 @@ fn replay_repeat_exact() {
             3,
         ),
     ];
-    for (lsn, request) in (10..).zip(&requests) {
-        let record = request.to_record().unwrap();
-        let replayed =
-            SpaceSchemaRequest::from_record(&SpaceSchemaPayload::decode(&record.encode()).unwrap())
-                .unwrap();
-        assert_eq!(&replayed, request);
-        let applied = fx.commit(request, lsn).unwrap();
+    for (index, request) in requests.iter().enumerate() {
+        let lsn = Lsn(10 + index as u64);
+        let limits = SchemaSnapshotLimits::EMBEDDED;
+        let txn = fx.db.statement_write_txn().unwrap();
+        let SpaceSchemaPreparation::Ready(prepared) =
+            prepare_schema_activation(&txn, request, limits, Lsn(lsn.raw() - 1)).unwrap()
+        else {
+            panic!("expected a new schema request");
+        };
+        let record = prepared.record();
+        let replayed = SpaceSchemaPayload::decode(&record.encode()).unwrap();
         assert_eq!(
-            fx.commit(&replayed, lsn).unwrap(),
-            SpaceSchemaOutcome::ExactRepeat {
-                version: match applied {
-                    SpaceSchemaOutcome::Applied { version } => version,
-                    SpaceSchemaOutcome::ExactRepeat { .. } => unreachable!(),
-                }
-            }
+            replayed.activation_record().unwrap(),
+            record.activation_record().unwrap()
         );
-    }
-    assert_eq!(fx.active().unwrap().version(), 3);
+        let (digest, sealed) = replayed.activation_record().unwrap();
+        let snapshot = prepared.activation().snapshot();
+        assert_eq!(digest, request.origin().request_digest);
+        assert_eq!(sealed.schema_generation_id(), snapshot.generation_id());
+        assert_eq!(sealed.effective_epoch(), snapshot.effective_epoch());
+        assert_eq!(sealed.rebuild(), None);
 
-    let record = requests[0].to_record().unwrap();
-    let rebuilt = |body: Vec<u8>| {
-        SpaceSchemaPayload::new(
+        let rebuilt = |body| {
+            SpaceSchemaPayload::new(
+                record.identity(),
+                record.local_namespace(),
+                record.request_id(),
+                record.at_unix_nanos(),
+                body,
+            )
+            .unwrap()
+        };
+        let truncated = record.body()[..record.body().len() - 1].to_vec();
+        assert!(rebuilt(truncated).activation_record().is_err());
+        let mut trailing = record.body().to_vec();
+        trailing.push(0);
+        assert!(rebuilt(trailing).activation_record().is_err());
+        let zero_revision = SchemaActivationRecord::new(
+            0,
+            sealed.effective_epoch(),
+            sealed.schema_generation_id(),
+            sealed.overlay().to_vec(),
+            sealed.rebuild(),
+        )
+        .unwrap();
+        let invalid = SpaceSchemaPayload::new_activation(
             record.identity(),
             record.local_namespace(),
             record.request_id(),
             record.at_unix_nanos(),
-            body,
+            digest,
+            &zero_revision,
         )
-        .unwrap()
-    };
-    let truncated = record.body()[..record.body().len() - 1].to_vec();
-    assert!(matches!(
-        SpaceSchemaRequest::from_record(&rebuilt(truncated)),
-        Err(SpaceSchemaBodyError::Malformed)
-    ));
-    let mut trailing = record.body().to_vec();
-    trailing.push(0);
-    assert!(matches!(
-        SpaceSchemaRequest::from_record(&rebuilt(trailing)),
-        Err(SpaceSchemaBodyError::Malformed)
-    ));
-    let mut zero_version = record.body().to_vec();
-    zero_version[32..36].copy_from_slice(&0u32.to_be_bytes());
-    assert!(matches!(
-        SpaceSchemaRequest::from_record(&rebuilt(zero_version)),
-        Err(SpaceSchemaBodyError::Invalid(
-            SpaceSchemaInvalid::ZeroVersion
-        ))
-    ));
+        .unwrap();
+        assert!(matches!(
+            open_activation(&invalid),
+            Err(SpaceSchemaError::Invalid(SpaceSchemaInvalid::ZeroVersion))
+        ));
+
+        let version = request.expected_version();
+        assert_eq!(
+            apply_schema_activation(txn, &replayed, lsn, limits).unwrap(),
+            SpaceSchemaOutcome::Applied { version }
+        );
+        let activation = fx.activation();
+        assert_eq!(
+            (activation.0, activation.1),
+            (sealed.effective_epoch(), sealed.schema_generation_id())
+        );
+        assert_eq!(
+            apply_schema_activation(fx.db.statement_write_txn().unwrap(), &replayed, lsn, limits)
+                .unwrap(),
+            SpaceSchemaOutcome::ExactRepeat { version }
+        );
+        assert_eq!(fx.activation(), activation);
+    }
+    let active = fx.active().unwrap();
+    assert_eq!(active.version(), 3);
+    let (group_name, group) = active.decls().label_groups().next().unwrap();
+    assert_eq!(group_name.as_str(), "org:personnel");
+    assert_eq!(group.labels.len(), 1);
+    assert_eq!(group.labels[0].key, "staff");
+    assert_eq!(group.labels[0].prompt, "staff member");
 }
 
 impl Fixture {
@@ -734,7 +875,7 @@ fn classification_follows_active_space_declarations() {
     let fx = fixture();
     let role = fx.intern("org:role");
     let hobby = fx.intern("org:hobby");
-    let other = fx.intern("misc:note");
+    let other = fx.intern("org:note");
     let role_row = fx.seed_statement(fx.scope, role);
     let hobby_row = fx.seed_statement(fx.scope, hobby);
     let other_row = fx.seed_statement(fx.scope, other);
@@ -755,7 +896,18 @@ fn classification_follows_active_space_declarations() {
     let drop = SpaceSchemaMode::Drop {
         qualified_names: vec![name("org:role")],
     };
-    fx.commit(&fx.request(2, drop, 2), 11).unwrap();
+    let drop = fx.request(2, drop, 2);
+    assert!(matches!(
+        fx.commit(&drop, 11),
+        Err(SpaceSchemaError::Refused(SpaceSchemaRefusal::VocabularyInUse {
+            kind: "predicate",
+            name,
+        })) if name == "org:role"
+    ));
+    let txn = fx.db.statement_write_txn().unwrap();
+    record_schema_projection(&txn, SchemaProjection::Statement(role_row.into())).unwrap();
+    txn.commit().unwrap();
+    fx.commit(&drop, 11).unwrap();
     assert!(fx.outside(role_row));
     assert!(fx.outside(hobby_row));
 

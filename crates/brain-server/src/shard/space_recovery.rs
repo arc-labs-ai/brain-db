@@ -56,6 +56,10 @@ use brain_metadata::{
     recovery::memory::{SpaceRangeRefusal, SpaceTransactionEffects},
     select_active_space,
     space_edit::{commit_space_edit, read_space_edit_receipt, SpaceEditError},
+    space_schema::{
+        apply_schema_activation, verify_schema_activation_receipt, SchemaSnapshotLimits,
+        SpaceSchemaError,
+    },
     space_usage::{
         commit_space_usage, read_space_usage_receipt, SpaceUsageBatch, SpaceUsageCorruption,
         SpaceUsageError,
@@ -84,8 +88,8 @@ use brain_storage::wal::{
     payload::{
         SpaceClaimPayload, SpaceDerivationOrigin, SpaceDerivationPayload, SpaceEditPayload,
         SpaceEncodePayload, SpaceEntityVectorsPayload, SpaceLinkPayload, SpaceRetirePayload,
-        SpaceSubjectErasePayload, SpaceTransactionOperationPayload, SpaceTransactionPayload,
-        SpaceUsagePayload,
+        SpaceSchemaPayload, SpaceSubjectErasePayload, SpaceTransactionOperationPayload,
+        SpaceTransactionPayload, SpaceUsagePayload,
     },
     record::Lsn,
     WalReader, WalRecord,
@@ -487,10 +491,7 @@ impl SpaceRecovery {
         let identity = transaction.identity();
         let namespace = transaction.local_namespace();
         let mut expected_subject = None;
-        for member in transaction.members() {
-            let SpaceTransactionOperationPayload::Encode(record) = member.payload() else {
-                continue;
-            };
+        for record in transaction.operations() {
             let body = record.body_for(identity, namespace).map_err(scope)?;
             match expected_subject {
                 Some(expected) if expected != body.subject => {
@@ -754,13 +755,12 @@ impl SpaceRecovery {
     }
 
     /// Replays one schema record into the generation that owns it. The
-    /// record's local namespace owns it, and its body rebuilds the request the
-    /// owner applied; a body that does not rebuild is corruption.
+    /// record's local namespace owns the sealed activation.
     pub fn apply_schema(
         &self,
         stores: &NamespaceStores,
         lsn: Lsn,
-        record: &brain_storage::wal::payload::SpaceSchemaPayload,
+        record: &SpaceSchemaPayload,
     ) -> Result<(), MetadataSinkError> {
         let Some(mut owner) =
             self.ensure_owner(stores, record.identity(), record.local_namespace(), lsn)?
@@ -1400,7 +1400,7 @@ impl ReplayGeneration {
     fn apply_schema(
         &mut self,
         lsn: Lsn,
-        record: &brain_storage::wal::payload::SpaceSchemaPayload,
+        record: &SpaceSchemaPayload,
     ) -> Result<(), MetadataSinkError> {
         if let Some(ceiling) = self.verify_through {
             if lsn.raw() > ceiling.raw() {
@@ -1408,50 +1408,21 @@ impl ReplayGeneration {
             }
         }
         let identity = self.pin.identity();
-        let request = brain_metadata::space_schema::SpaceSchemaRequest::from_record(record)
-            .map_err(|error| {
-                MetadataSinkError::Corruption(format!(
-                    "space schema at lsn {} refused by generation {}: {error}",
-                    lsn.raw(),
-                    identity.generation()
-                ))
-            })?;
         if self.verify_through.is_some() {
-            return self.verify_schema(lsn, &request);
+            let txn = self.db.read_txn().map_err(unavailable)?;
+            let committed = verify_schema_activation_receipt(&txn, record, lsn)
+                .map_err(|error| schema_refusal(identity, lsn, error))?;
+            return if committed {
+                Ok(())
+            } else {
+                Err(unproven("schema", identity, lsn))
+            };
         }
         let txn = self.db.statement_write_txn().map_err(unavailable)?;
         self.pin
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
-        brain_metadata::space_schema::commit_space_schema(txn, &request, lsn)
+        apply_schema_activation(txn, record, lsn, SchemaSnapshotLimits::EMBEDDED)
             .map_err(|error| schema_refusal(identity, lsn, error))?;
-        Ok(())
-    }
-
-    /// A schema record inside a pending repair must already hold its receipt,
-    /// with the record's digest and mode, at the record's LSN.
-    fn verify_schema(
-        &self,
-        lsn: Lsn,
-        request: &brain_metadata::space_schema::SpaceSchemaRequest,
-    ) -> Result<(), MetadataSinkError> {
-        let identity = self.pin.identity();
-        let origin = request.origin();
-        let txn = self.db.read_txn().map_err(unavailable)?;
-        let receipt = brain_metadata::space_schema::read_space_schema_receipt(
-            &txn,
-            identity,
-            self.namespace,
-            origin.request_id,
-        )
-        .map_err(|error| schema_refusal(identity, lsn, error))?;
-        let committed = receipt.is_some_and(|receipt| {
-            receipt.request_digest() == origin.request_digest
-                && receipt.mode() == request.mode().kind()
-                && receipt.lsn() == lsn
-        });
-        if !committed {
-            return Err(unproven("schema", identity, lsn));
-        }
         Ok(())
     }
 
@@ -1614,20 +1585,14 @@ impl ReplayGeneration {
     }
 
     /// Applies one transaction; answers 1 when it is left out because its
-    /// ENCODE subject's key is erased, else 0.
+    /// ENCODE subject's key is erased, else 0. Schema pages apply through the
+    /// exact owner without opening payload keys.
     fn apply_transaction(
         &mut self,
         lsn: Lsn,
         transaction: &SpaceTransactionPayload,
     ) -> Result<u64, MetadataSinkError> {
-        let encode_subject =
-            transaction
-                .members()
-                .iter()
-                .find_map(|member| match member.payload() {
-                    SpaceTransactionOperationPayload::Encode(record) => Some(record),
-                    _ => None,
-                });
+        let encode_subject = transaction.operations().first();
         let keys = if let Some(record) = encode_subject {
             let body = record
                 .body_for(self.pin.identity(), self.namespace)
@@ -2012,26 +1977,39 @@ fn usage_refusal(
 fn schema_refusal(
     identity: brain_storage::SpaceIdentity,
     lsn: Lsn,
-    error: brain_metadata::space_schema::SpaceSchemaError,
+    error: SpaceSchemaError,
 ) -> MetadataSinkError {
+    use brain_metadata::schema::apply::SchemaApplyError;
     use brain_metadata::schema::store::{EffectiveSchemaError, SchemaStoreError};
-    use brain_metadata::space_schema::SpaceSchemaError;
+    use brain_metadata::space_schema::SchemaRebuildError;
     let detail = format!(
         "space schema at lsn {} refused by generation {}: {error}",
         lsn.raw(),
         identity.generation()
     );
     match error {
-        SpaceSchemaError::Table(_) | SpaceSchemaError::Storage(_) | SpaceSchemaError::Commit(_) => {
-            MetadataSinkError::Transient(detail)
-        }
-        SpaceSchemaError::ActiveSchema(EffectiveSchemaError::Store(
+        SpaceSchemaError::Table(_)
+        | SpaceSchemaError::Storage(_)
+        | SpaceSchemaError::Commit(_)
+        | SpaceSchemaError::Registry(SchemaApplyError::Storage(_) | SchemaApplyError::Table(_))
+        | SpaceSchemaError::Rebuild(
+            SchemaRebuildError::Storage(_)
+            | SchemaRebuildError::Table(_)
+            | SchemaRebuildError::Queue(_),
+        )
+        | SpaceSchemaError::ActiveSchema(EffectiveSchemaError::Store(
             SchemaStoreError::Storage(_)
             | SchemaStoreError::Table(_)
             | SchemaStoreError::Transaction(_),
         )) => MetadataSinkError::Transient(detail),
         SpaceSchemaError::Refused(_)
         | SpaceSchemaError::ActiveSchema(_)
+        | SpaceSchemaError::Effective(_)
+        | SpaceSchemaError::System(_)
+        | SpaceSchemaError::Body(_)
+        | SpaceSchemaError::Activation(_)
+        | SpaceSchemaError::Rebuild(_)
+        | SpaceSchemaError::Registry(_)
         | SpaceSchemaError::Corruption(_)
         | SpaceSchemaError::UnknownPredicate(_)
         | SpaceSchemaError::Predicate(_)

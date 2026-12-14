@@ -6,7 +6,7 @@ use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, AssertionCandidate, AssertionSetRows, CandidateOutcome,
     CandidatePredicate, CandidateRole, CandidateSlot, CitationRef, ComposeLimits,
     ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationGeneration,
-    DerivationKey, DetectedMatch, DetectedSpans, SchemaViewLimits, StageState,
+    DerivationKey, DetectedMatch, DetectedSpans, StageState,
 };
 use brain_core::time::Span;
 use brain_protocol::schema::{parse_schema, validator::validate_composed, SchemaItem};
@@ -17,10 +17,11 @@ use crate::entity::merge::{merge_entity, MergeActor};
 use crate::entity::ops::{entity_identity_get, entity_tombstone};
 use crate::entity::types::entity_type_lookup_rtxn;
 use crate::relation::types::relation_type_lookup_by_qname;
+use crate::schema::apply::apply_schema_definitions;
 use crate::schema::declared::{ActiveVocabulary, DeclaredSchemaIds, PredicateMatch};
 use crate::schema::predicate::predicate_lookup_by_qname;
-use crate::schema::store::schema_upload;
-use crate::space_schema::{ActiveSchemaSnapshot, SchemaSnapshotLimits, SystemSchemaBaseline};
+use crate::space_schema::{ActiveSchemaSnapshot, SchemaSnapshotLimits, SpaceSchemaDecls};
+use crate::system_schema::system_declarations;
 use crate::tables::memory_payload::put_text;
 use crate::tables::statement::statement_from_metadata;
 
@@ -67,34 +68,43 @@ define predicate likes {
 "#;
 
 fn vocabulary(db: &crate::MetadataDb) -> Arc<ActiveVocabulary> {
-    let system = parse_schema(crate::system_schema::SYSTEM_SCHEMA_SOURCE).unwrap();
+    let system = system_declarations().unwrap();
     let overlay = parse_schema(OVERLAY).unwrap();
+    let limits = SchemaSnapshotLimits::EMBEDDED;
+    let decls = SpaceSchemaDecls::from_schema(
+        validate_composed(&overlay, system.schema().as_schema()).unwrap(),
+    )
+    .unwrap();
+    let overlay = decls.to_schema(&overlay.namespace).unwrap();
+    let snapshot = ActiveSchemaSnapshot::compose(
+        identity(),
+        1,
+        Arc::clone(system.baseline()),
+        Some(&overlay),
+        limits,
+    )
+    .unwrap();
     let txn = db.write_txn().unwrap();
-    schema_upload(
+    apply_schema_definitions(
         &txn,
-        &validate_composed(&overlay, &system).unwrap(),
+        &validate_composed(&overlay, system.schema().as_schema()).unwrap(),
         scope().space_id_bytes,
+        1,
         AT,
     )
     .unwrap();
+    txn.open_table(crate::MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)
+        .unwrap()
+        .insert(
+            (),
+            (
+                snapshot.effective_epoch(),
+                *snapshot.generation_id().as_bytes(),
+            ),
+        )
+        .unwrap();
     txn.commit().unwrap();
 
-    let limits = SchemaSnapshotLimits {
-        view: SchemaViewLimits {
-            max_entries: 512,
-            max_text_bytes: 64 * 1024,
-        },
-        max_label_groups: 16,
-        max_labels: 64,
-        max_labels_per_group: 16,
-        max_prompt_tokens: 64 * 1024,
-        max_canonical_bytes: 64 * 1024,
-        max_snapshot_bytes: 128 * 1024,
-        max_preparation_bytes: 256 * 1024,
-    };
-    let baseline = Arc::new(SystemSchemaBaseline::new(&system, limits).unwrap());
-    let snapshot =
-        ActiveSchemaSnapshot::compose(identity(), 1, baseline, Some(&overlay), limits).unwrap();
     let txn = db.read_txn().unwrap();
     let mut entities = BTreeMap::new();
     let mut predicates = BTreeMap::new();
@@ -285,6 +295,10 @@ impl<'a> FixtureExtraction<'a> {
         .unwrap();
         let prepared = prepare_assertion_set(&txn, &keys, self.vocabulary, input).unwrap();
         let rows = prepared.rows().clone();
+        assert_eq!(
+            rows.schema_generation_id(),
+            self.vocabulary.schema().schema_generation_id()
+        );
         let derivation = SpaceDerivation::new(
             identity(),
             NAMESPACE,

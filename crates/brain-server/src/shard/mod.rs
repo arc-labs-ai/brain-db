@@ -4525,6 +4525,7 @@ impl RecoverySinks for ShardRecoverySinks {
         if self.held(address) {
             return Err(brain_storage::recovery::MetadataSinkError::Held(address));
         }
+        // Schema rebuild pages share the exact-space replay and commit receipt.
         self.space
             .as_ref()
             .ok_or_else(|| {

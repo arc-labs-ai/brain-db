@@ -1,23 +1,5 @@
-//! Schema overlays declared per space.
-//!
-//! A space's schema lives in its own generation, scoped to that space, so the
-//! predicates its claims and extractions intern carry the cardinality and
-//! volatility the space declared. Each upload, replace or drop is one
-//! `SpaceSchema` WAL record carrying the typed schema declarations;
-//! replay applies those declarations.
-//!
-//! A record names the version it expects to create. The apply refuses when
-//! the space's next version is a different one, and a repeat of the request
-//! id is answered from its receipt: the same digest and mode is an exact
-//! repeat, anything else under that id is corruption.
-//!
-//! A space schema declares entity types, predicates and relation types under
-//! names outside the reserved `brain` namespace, each category within its
-//! bound. A declared predicate's cardinality and volatility override the
-//! predicate registry's for that space; an undeclared predicate keeps the
-//! registry's, which leaves an open-vocabulary predicate multi-valued. A
-//! claim in a space with an active schema must name a predicate that schema
-//! declares, with the kind it declares when it declares one.
+//! Exact-space schema activation, with the effective generation and initial
+//! rebuild state published in the same owner transaction.
 
 mod active;
 mod body;
@@ -30,20 +12,35 @@ mod store;
 mod tests;
 
 use crate::StatementWriteTransaction;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use brain_core::{NamespaceId, Predicate, PredicateId, RequestId, StatementKind};
+use brain_core::{
+    MemoryId, NamespaceId, Predicate, PredicateId, RelationId, RequestId, StatementId,
+    StatementKind,
+};
+use brain_protocol::schema::{render_schema, validator::validate_composed, Schema, SchemaItem};
+use brain_storage::wal::payload::{
+    SchemaActivationRecord, SchemaActivationRecordError, SchemaScanStart, SpaceSchemaPayload,
+};
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
-use crate::relation::ops::relation_reference_count_by_type;
-use crate::relation::types::relation_type_lookup_by_qname_wtxn;
-use crate::schema::predicate::predicate_id_by_qname;
-use crate::statement::crud::statement_any_reference_by_predicate;
+use crate::db::SPACE_RECORDS_OWNER_TABLE as OWNER_TABLE;
+use crate::schema::apply::{apply_schema_definitions, SchemaApplyError};
 use crate::statement::StatementOpError;
-use crate::tables::predicate::PREDICATES_TABLE;
+use crate::system_schema::{system_declarations, SystemDeclarationError, SYSTEM_SCHEMA_NAMESPACE};
+use crate::tables::memory::MEMORIES_BY_SCOPE_TABLE;
+use crate::tables::next_lsn::NEXT_LSN_TABLE;
+use crate::tables::predicate::{PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE};
+use crate::tables::relation::RELATION_METADATA_TABLE;
+use crate::tables::relation_type::RELATION_TYPES_BY_SCOPE_TABLE;
 use crate::tables::scope::{DeclScope, RowScope, SPACE_BASE};
+use crate::tables::space::{space_key, SpaceActivity, SPACES_TABLE};
+use crate::tables::statement::OpenStatementRows;
+use crate::MetadataDb;
 
 pub use active::{
     ActiveSchemaError, ActiveSchemaSnapshot, PreparedSchemaActivation, SchemaSnapshotLimits,
@@ -59,6 +56,8 @@ pub use rebuild::{
 };
 pub use receipt::{read_space_schema_receipt, SpaceSchemaReceipt};
 pub use store::ActiveSpaceSchema;
+
+const OWNER_KEY: &str = "generation";
 
 /// A schema request that is malformed on its own, before any row is read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -98,8 +97,6 @@ pub enum SpaceSchemaRefusal {
     DeclarationConflict { kind: &'static str, name: String },
     #[error("{kind} {name:?} still has referencing rows")]
     VocabularyInUse { kind: &'static str, name: String },
-    #[error("relation type {relation:?} names undeclared entity type {endpoint:?}")]
-    UndeclaredEndpoint { relation: String, endpoint: String },
 }
 
 /// Stored schema data is corrupt when a receipt is inconsistent with its key,
@@ -116,6 +113,8 @@ pub enum SpaceSchemaCorruption {
     RequestKeyMismatch,
     #[error("stored space schema encoding is invalid")]
     SchemaEncoding,
+    #[error("sealed schema activation does not match the owner snapshot or receipt")]
+    ActivationMismatch,
 }
 
 /// A schema request was refused or met a storage fault.
@@ -133,6 +132,18 @@ pub enum SpaceSchemaError {
     UnknownPredicate(PredicateId),
     #[error("active schema: {0}")]
     ActiveSchema(#[from] crate::schema::store::EffectiveSchemaError),
+    #[error("effective schema: {0}")]
+    Effective(#[from] ActiveSchemaError),
+    #[error("system schema: {0}")]
+    System(#[from] SystemDeclarationError),
+    #[error("schema overlay encoding: {0}")]
+    Body(#[from] SpaceSchemaBodyError),
+    #[error("sealed schema activation: {0}")]
+    Activation(#[from] SchemaActivationRecordError),
+    #[error("schema rebuild: {0}")]
+    Rebuild(#[from] SchemaRebuildError),
+    #[error("schema registry: {0}")]
+    Registry(#[from] SchemaApplyError),
     #[error("predicate registry: {0}")]
     Predicate(#[from] crate::schema::predicate::PredicateOpError),
     #[error("statement references: {0}")]
@@ -152,7 +163,7 @@ pub enum SpaceSchemaError {
 /// How a request combines with the space's active schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpaceSchemaMode {
-    /// Add the declarations, replacing same-named ones.
+    /// Add declarations without changing existing declarations.
     Merge(SpaceSchemaDecls),
     /// The declarations become the whole active schema.
     Replace(SpaceSchemaDecls),
@@ -184,6 +195,23 @@ impl SpaceSchemaMode {
                 }
                 Ok(())
             }
+        }
+    }
+
+    fn resulting_overlay<'a>(
+        &'a self,
+        prior: Option<&SpaceSchemaDecls>,
+    ) -> Result<Cow<'a, SpaceSchemaDecls>, SpaceSchemaRefusal> {
+        match self {
+            Self::Merge(declarations) => Ok(prior.map_or(Cow::Borrowed(declarations), |old| {
+                Cow::Owned(old.merged(declarations))
+            })),
+            Self::Replace(declarations) => Ok(Cow::Borrowed(declarations)),
+            Self::Drop { qualified_names } => prior
+                .ok_or_else(|| SpaceSchemaRefusal::NotDeclared(qualified_names[0].to_string()))?
+                .without(qualified_names)
+                .map(Cow::Owned)
+                .map_err(|name| SpaceSchemaRefusal::NotDeclared(name.to_string())),
         }
     }
 }
@@ -294,163 +322,653 @@ pub enum SpaceSchemaOutcome {
     ExactRepeat { version: u32 },
 }
 
-/// Runs `request` in `txn` and answers what committing it would answer. The
-/// caller rolls `txn` back. A request id already on record answers the
-/// version it created; under a different digest or mode it is corruption.
+/// The result of preparing a schema request on the exact-space owner.
+#[derive(Debug)]
+pub enum SpaceSchemaPreparation {
+    Ready(Box<SealedSchemaActivation>),
+    ExactRepeat(SpaceSchemaReceipt),
+}
+
+/// A checked effective result and the record that seals its publication.
+#[derive(Debug)]
+pub struct SealedSchemaActivation {
+    activation: PreparedSchemaActivation,
+    record: SpaceSchemaPayload,
+}
+
+impl SealedSchemaActivation {
+    pub fn activation(&self) -> &PreparedSchemaActivation {
+        &self.activation
+    }
+
+    pub fn record(&self) -> &SpaceSchemaPayload {
+        &self.record
+    }
+
+    pub fn into_record(self) -> SpaceSchemaPayload {
+        self.record
+    }
+}
+
+/// Checks the proposal without publishing schema, registry, or queue rows.
 pub fn check_space_schema(
     txn: &StatementWriteTransaction,
     request: &SpaceSchemaRequest,
 ) -> Result<SpaceSchemaOutcome, SpaceSchemaError> {
-    if let Some(version) = receipt::repeat_version(txn, request)? {
-        return Ok(SpaceSchemaOutcome::ExactRepeat { version });
+    let cutoff = Lsn(next_lsn(txn)?.saturating_sub(1));
+    match prepare_schema_activation(txn, request, SchemaSnapshotLimits::EMBEDDED, cutoff)? {
+        SpaceSchemaPreparation::Ready(sealed) => Ok(SpaceSchemaOutcome::Applied {
+            version: sealed.activation.revision(),
+        }),
+        SpaceSchemaPreparation::ExactRepeat(receipt) => Ok(SpaceSchemaOutcome::ExactRepeat {
+            version: receipt.version(),
+        }),
     }
-    apply(txn, request, Admission::Check).map(|version| SpaceSchemaOutcome::Applied { version })
 }
 
-/// Applies `request` and its receipt, advances the generation's next LSN past
-/// `lsn`, and commits `txn` as one atomic step. A refusal commits nothing. A
-/// request id already on record changes nothing but the next LSN.
+/// Prepares and commits a schema request in the same owner transaction.
 pub fn commit_space_schema(
     txn: StatementWriteTransaction,
     request: &SpaceSchemaRequest,
     lsn: Lsn,
 ) -> Result<SpaceSchemaOutcome, SpaceSchemaError> {
-    if lsn.raw() == 0 {
-        return Err(SpaceSchemaError::MissingLsn);
-    }
-    let outcome = match receipt::repeat_version(&txn, request)? {
-        Some(version) => SpaceSchemaOutcome::ExactRepeat { version },
-        None => {
-            let version = apply(&txn, request, Admission::Accepted)?;
-            receipt::write(&txn, request, lsn, version)?;
-            SpaceSchemaOutcome::Applied { version }
+    require_record_lsn(lsn)?;
+    let cutoff = Lsn(next_lsn(&txn)?.saturating_sub(1));
+    match prepare_schema_activation(&txn, request, SchemaSnapshotLimits::EMBEDDED, cutoff)? {
+        SpaceSchemaPreparation::Ready(sealed) => {
+            apply_schema_activation(txn, sealed.record(), lsn, SchemaSnapshotLimits::EMBEDDED)
         }
-    };
-    {
-        let mut table = txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?;
-        let current = table.get(&())?.map_or(0, |value| value.value());
-        table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
+        SpaceSchemaPreparation::ExactRepeat(receipt) => Ok(SpaceSchemaOutcome::ExactRepeat {
+            version: receipt.version(),
+        }),
     }
-    txn.commit()?;
-    Ok(outcome)
 }
 
-enum Admission {
-    Check,
-    Accepted,
-}
-
-/// Writes the schema `request` produces and returns its version. Every check
-/// runs before the first write.
-fn apply(
+/// Checks the current exact owner and revision before yielding a schema WAL record.
+/// The accepted write frontier comes from the same serialized owner snapshot.
+pub fn prepare_schema_activation(
     txn: &StatementWriteTransaction,
     request: &SpaceSchemaRequest,
-    admission: Admission,
-) -> Result<u32, SpaceSchemaError> {
+    limits: SchemaSnapshotLimits,
+    accepted_frontier: Lsn,
+) -> Result<SpaceSchemaPreparation, SpaceSchemaError> {
     let scope = request.scope();
-    let active = store::read(&txn.open_table(store::SCHEMAS)?, scope)?;
-    let next_version = active
-        .as_ref()
-        .map_or(1, |active| active.version().saturating_add(1));
-    if request.expected_version != next_version {
-        return Err(SpaceSchemaRefusal::VersionMismatch {
-            expected: request.expected_version,
-            next: next_version,
-        }
-        .into());
+    require_owner(txn, request.origin.identity, scope)?;
+    if let Some(receipt) = receipt::repeat_version(txn, request)? {
+        return Ok(SpaceSchemaPreparation::ExactRepeat(receipt));
     }
-    let prior = active.as_ref().map(ActiveSpaceSchema::decls);
-    let next = match &request.mode {
-        SpaceSchemaMode::Merge(decls) => prior.map_or_else(|| decls.clone(), |p| p.merged(decls)),
-        SpaceSchemaMode::Replace(decls) => decls.clone(),
-        SpaceSchemaMode::Drop { qualified_names } => prior
-            .ok_or_else(|| SpaceSchemaRefusal::NotDeclared(qualified_names[0].to_string()))?
-            .without(qualified_names)
-            .map_err(|name| SpaceSchemaRefusal::NotDeclared(name.to_string()))?,
-    };
-    next.check_bounds()
+
+    let current = CurrentSchema::load(txn, request.origin.identity, scope, limits)?;
+    current.require_version(request.expected_version)?;
+    let declarations = request.mode.resulting_overlay(current.declarations())?;
+    declarations
+        .check_bounds()
         .map_err(|(kind, limit)| SpaceSchemaRefusal::TooMany { kind, limit })?;
-    if let Some((relation, endpoint)) = next.undeclared_endpoint() {
-        return Err(SpaceSchemaRefusal::UndeclaredEndpoint { relation, endpoint }.into());
+    let overlay = overlay_document(&declarations)?;
+    let scan = scan_upper(txn, scope)?
+        .map(|upper| SchemaScanStart::new(upper, accepted_frontier))
+        .transpose()?;
+    let activation = current.prepare(request.expected_version, overlay.as_ref(), limits, scan)?;
+    let snapshot = activation.snapshot();
+    if activation.rebuild().is_some() {
+        check_vocabulary(txn, scope, request.mode.kind(), &current.snapshot, snapshot)?;
     }
-    if let (Admission::Check, Some(prior), false) = (
-        admission,
-        prior,
-        matches!(request.mode, SpaceSchemaMode::Drop { .. }),
-    ) {
-        check_vocabulary(txn, scope, &request.mode, prior, &next)?;
-    }
-    store::write(txn, scope, prior, next_version, &next)?;
-    Ok(next_version)
+    let scan = scan.filter(|_| activation.rebuild().is_some());
+    let record = seal_activation(request, &declarations, snapshot, scan)?;
+    Ok(SpaceSchemaPreparation::Ready(Box::new(
+        SealedSchemaActivation { activation, record },
+    )))
 }
 
-/// An additive change cannot redefine a declaration. A destructive change
-/// can remove or redefine vocabulary only while no rows reference it.
-fn check_vocabulary(
-    txn: &WriteTransaction,
-    scope: RowScope,
-    mode: &SpaceSchemaMode,
-    prior: &SpaceSchemaDecls,
-    next: &SpaceSchemaDecls,
-) -> Result<(), SpaceSchemaError> {
-    for predicate in prior.predicates() {
-        if next.predicate(predicate.name().as_str()) == Some(predicate) {
-            continue;
+/// Applies a synced activation. Replaying a previously committed request cannot
+/// restore its generation or move the owner's WAL position backward.
+pub fn apply_schema_activation(
+    txn: StatementWriteTransaction,
+    record: &SpaceSchemaPayload,
+    lsn: Lsn,
+    limits: SchemaSnapshotLimits,
+) -> Result<SpaceSchemaOutcome, SpaceSchemaError> {
+    let next = require_record_lsn(lsn)?;
+    let scope = RowScope::new(record.local_namespace(), record.identity().space());
+    require_owner(&txn, record.identity(), scope)?;
+    let (request, sealed, declarations) = open_activation(record)?;
+    if let Some(receipt) = receipt::repeat_version(&txn, &request)? {
+        if !receipt_matches_activation(&receipt, &request, &sealed, lsn) {
+            return Err(SpaceSchemaCorruption::ActivationMismatch.into());
         }
-        check_vocabulary_change(
-            scope,
-            mode,
-            "predicate",
-            predicate.name(),
-            |scope, local| match predicate_id_by_qname(txn, scope, local)? {
-                Some(id) => Ok(statement_any_reference_by_predicate(txn, id)?),
-                None => Ok(false),
-            },
-        )?;
+        return Ok(SpaceSchemaOutcome::ExactRepeat {
+            version: receipt.version(),
+        });
     }
-    let relations: BTreeMap<_, _> = next
-        .relation_types()
-        .map(|relation| (relation.name().as_str(), relation))
-        .collect();
-    for relation in prior.relation_types() {
-        if relations.get(relation.name().as_str()).copied() == Some(relation) {
-            continue;
+    let frontier = next_lsn(&txn)?;
+    if lsn.raw() < frontier {
+        return Err(SpaceSchemaCorruption::ActivationMismatch.into());
+    }
+
+    let current = CurrentSchema::load(&txn, record.identity(), scope, limits)?;
+    current.require_version(sealed.expected_version())?;
+    if matches!(request.mode(), SpaceSchemaMode::Drop { .. })
+        && request
+            .mode
+            .resulting_overlay(current.declarations())?
+            .as_ref()
+            != &declarations
+    {
+        return Err(SpaceSchemaCorruption::ActivationMismatch.into());
+    }
+    let overlay = overlay_document(&declarations)?;
+    let activation = current.prepare(
+        sealed.expected_version(),
+        overlay.as_ref(),
+        limits,
+        sealed.rebuild(),
+    )?;
+    let snapshot = activation.snapshot();
+    if snapshot.effective_epoch() != sealed.effective_epoch()
+        || snapshot.generation_id() != sealed.schema_generation_id()
+    {
+        return Err(SpaceSchemaCorruption::ActivationMismatch.into());
+    }
+    if let Some(rebuild) = activation.rebuild() {
+        let bound = sealed.rebuild();
+        if bound.map(SchemaScanStart::upper) != scan_upper(&txn, scope)?
+            || bound.is_some_and(|start| {
+                let cutoff = start.cutoff_lsn();
+                cutoff >= lsn || cutoff.raw() < frontier.saturating_sub(1)
+            })
+        {
+            return Err(SpaceSchemaCorruption::ActivationMismatch.into());
         }
-        check_vocabulary_change(
+        let retired = check_vocabulary(
+            &txn,
             scope,
-            mode,
-            "relation type",
-            relation.name(),
-            |scope, local| match relation_type_lookup_by_qname_wtxn(txn, scope, local)? {
-                Some(row) => Ok(relation_reference_count_by_type(txn, row.id, 1)? != 0),
-                None => Ok(false),
-            },
+            request.mode.kind(),
+            &current.snapshot,
+            snapshot,
         )?;
+        publish_registry(&txn, scope, &request, overlay.as_ref(), &retired)?;
+        txn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)?
+            .insert(
+                (),
+                (
+                    snapshot.effective_epoch(),
+                    *snapshot.generation_id().as_bytes(),
+                ),
+            )?;
+        rebuild.start(&txn, record.identity(), record.local_namespace())?;
+    } else if sealed.rebuild().is_some() {
+        return Err(SpaceSchemaCorruption::ActivationMismatch.into());
+    }
+
+    let version = activation.revision();
+    let prior = current.declarations();
+    let stored = if activation.rebuild().is_some() {
+        &declarations
+    } else {
+        prior.unwrap_or(&declarations)
+    };
+    store::write(&txn, scope, prior, version, stored)?;
+    receipt::write(
+        &txn,
+        &request,
+        lsn,
+        version,
+        snapshot.effective_epoch(),
+        snapshot.generation_id(),
+    )?;
+    txn.open_table(NEXT_LSN_TABLE)?.insert((), next)?;
+    txn.commit()?;
+    Ok(SpaceSchemaOutcome::Applied { version })
+}
+
+/// Verifies a sealed activation in a committed repair prefix without applying it.
+pub fn verify_schema_activation_receipt(
+    txn: &ReadTransaction,
+    record: &SpaceSchemaPayload,
+    lsn: Lsn,
+) -> Result<bool, SpaceSchemaError> {
+    let (request, sealed, _) = open_activation(record)?;
+    let receipt = read_space_schema_receipt(
+        txn,
+        record.identity(),
+        record.local_namespace(),
+        record.request_id(),
+    )?;
+    Ok(receipt.is_some_and(|receipt| receipt_matches_activation(&receipt, &request, &sealed, lsn)))
+}
+
+fn receipt_matches_activation(
+    receipt: &SpaceSchemaReceipt,
+    request: &SpaceSchemaRequest,
+    sealed: &SchemaActivationRecord,
+    lsn: Lsn,
+) -> bool {
+    receipt.request_digest() == request.origin().request_digest
+        && receipt.mode() == request.mode().kind()
+        && receipt.version() == sealed.expected_version()
+        && receipt.effective_epoch() == sealed.effective_epoch()
+        && receipt.schema_generation_id() == sealed.schema_generation_id()
+        && receipt.lsn() == lsn
+}
+
+fn require_record_lsn(lsn: Lsn) -> Result<u64, SpaceSchemaError> {
+    lsn.raw()
+        .checked_add(1)
+        .filter(|_| lsn != Lsn::ZERO)
+        .ok_or(SpaceSchemaError::MissingLsn)
+}
+
+fn next_lsn(txn: &WriteTransaction) -> Result<u64, SpaceSchemaError> {
+    Ok(txn
+        .open_table(NEXT_LSN_TABLE)?
+        .get(())?
+        .map_or(0, |row| row.value()))
+}
+
+fn require_owner(
+    txn: &WriteTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+) -> Result<(), SpaceSchemaError> {
+    let owners = txn.open_table(OWNER_TABLE)?;
+    let owner = owners
+        .get(OWNER_KEY)?
+        .ok_or(SpaceSchemaCorruption::WrongOwner)?;
+    let bytes = owner.value();
+    if bytes.len() != 64
+        || bytes.get(..16) != Some(identity.namespace().as_bytes())
+        || bytes.get(16..32) != Some(identity.space().0.as_bytes())
+        || bytes.get(32..48) != Some(identity.generation().as_bytes())
+    {
+        return Err(SpaceSchemaCorruption::WrongOwner.into());
+    }
+    let spaces = txn.open_table(SPACES_TABLE)?;
+    let key = space_key(scope.namespace_id, scope.space_id_bytes);
+    if !spaces
+        .get(key)?
+        .is_some_and(|row| row.value().activity == SpaceActivity::Active)
+    {
+        return Err(SpaceSchemaCorruption::WrongOwner.into());
     }
     Ok(())
 }
 
-fn check_vocabulary_change(
+fn scan_upper(
+    txn: &WriteTransaction,
     scope: RowScope,
-    mode: &SpaceSchemaMode,
-    kind: &'static str,
-    name: &QualifiedName,
-    in_use: impl FnOnce(DeclScope<'_>, &str) -> Result<bool, SpaceSchemaError>,
+) -> Result<Option<MemoryId>, SpaceSchemaError> {
+    let members = txn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
+    let lower = (scope.namespace_id, scope.space_id_bytes, [0; 16]);
+    let upper = (scope.namespace_id, scope.space_id_bytes, [u8::MAX; 16]);
+    let last = members.range(lower..=upper)?.next_back().transpose()?;
+    Ok(last.map(|(key, _)| MemoryId::from_be_bytes(key.value().2)))
+}
+
+struct CurrentSchema {
+    stored: Option<ActiveSpaceSchema>,
+    snapshot: ActiveSchemaSnapshot,
+}
+
+impl CurrentSchema {
+    fn load(
+        txn: &WriteTransaction,
+        identity: SpaceIdentity,
+        scope: RowScope,
+        limits: SchemaSnapshotLimits,
+    ) -> Result<Self, SpaceSchemaError> {
+        let stored = store::read(&txn.open_table(store::SCHEMAS)?, scope)?;
+        let generations = txn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)?;
+        let (epoch, id) = generations
+            .get(())?
+            .ok_or(SpaceSchemaCorruption::SchemaEncoding)?
+            .value();
+        let system = system_declarations()?;
+        let overlay = stored
+            .as_ref()
+            .map(|row| overlay_document(row.decls()))
+            .transpose()?
+            .flatten();
+        let snapshot = if epoch == 0 && overlay.is_none() {
+            system.baseline().initial(identity)?
+        } else {
+            ActiveSchemaSnapshot::compose(
+                identity,
+                epoch,
+                Arc::clone(system.baseline()),
+                overlay.as_ref(),
+                limits,
+            )?
+        };
+        if snapshot.generation_id().as_bytes() != &id {
+            return Err(SpaceSchemaCorruption::ActivationMismatch.into());
+        }
+        Ok(Self { stored, snapshot })
+    }
+
+    fn declarations(&self) -> Option<&SpaceSchemaDecls> {
+        self.stored.as_ref().map(ActiveSpaceSchema::decls)
+    }
+
+    fn version(&self) -> u32 {
+        self.stored.as_ref().map_or(0, ActiveSpaceSchema::version)
+    }
+
+    fn require_version(&self, expected: u32) -> Result<(), SpaceSchemaError> {
+        let next = self
+            .version()
+            .checked_add(1)
+            .ok_or(ActiveSchemaError::RevisionExhausted)?;
+        if expected != next {
+            return Err(SpaceSchemaRefusal::VersionMismatch { expected, next }.into());
+        }
+        Ok(())
+    }
+
+    fn prepare(
+        &self,
+        expected_version: u32,
+        overlay: Option<&Schema>,
+        limits: SchemaSnapshotLimits,
+        scan: Option<SchemaScanStart>,
+    ) -> Result<PreparedSchemaActivation, SpaceSchemaError> {
+        Ok(PreparedSchemaActivation::prepare(
+            &self.snapshot,
+            self.version(),
+            expected_version,
+            overlay,
+            limits,
+            scan,
+        )?)
+    }
+}
+
+fn overlay_document(declarations: &SpaceSchemaDecls) -> Result<Option<Schema>, SpaceSchemaError> {
+    let name = declarations
+        .entity_types()
+        .next()
+        .or_else(|| declarations.label_groups().next().map(|(name, _)| name))
+        .or_else(|| declarations.predicates().next().map(PredicateDecl::name))
+        .or_else(|| {
+            declarations
+                .relation_types()
+                .next()
+                .map(RelationTypeDecl::name)
+        });
+    name.map(|name| declarations.to_schema(name.namespace()))
+        .transpose()
+        .map_err(Into::into)
+}
+
+fn seal_activation(
+    request: &SpaceSchemaRequest,
+    declarations: &SpaceSchemaDecls,
+    snapshot: &ActiveSchemaSnapshot,
+    scan: Option<SchemaScanStart>,
+) -> Result<SpaceSchemaPayload, SpaceSchemaError> {
+    let mut overlay = vec![request.mode.kind().as_u8()];
+    if let SpaceSchemaMode::Drop { qualified_names } = &request.mode {
+        overlay.extend_from_slice(&(qualified_names.len() as u32).to_le_bytes());
+        for name in qualified_names {
+            store::put_name(&mut overlay, name.as_str())?;
+        }
+    }
+    store::put_decls(&mut overlay, declarations)?;
+    let sealed = SchemaActivationRecord::new(
+        request.expected_version,
+        snapshot.effective_epoch(),
+        snapshot.generation_id(),
+        overlay,
+        scan,
+    )?;
+    let origin = request.origin();
+    Ok(SpaceSchemaPayload::new_activation(
+        origin.identity,
+        origin.namespace,
+        origin.request_id,
+        origin.at_unix_nanos,
+        origin.request_digest,
+        &sealed,
+    )?)
+}
+
+fn open_activation(
+    record: &SpaceSchemaPayload,
+) -> Result<(SpaceSchemaRequest, SchemaActivationRecord, SpaceSchemaDecls), SpaceSchemaError> {
+    let (request_digest, sealed) = record.activation_record()?;
+    let mut reader = store::Reader::new(sealed.overlay());
+    let kind = reader
+        .u8()
+        .and_then(SpaceSchemaModeKind::from_u8)
+        .ok_or(SpaceSchemaBodyError::Malformed)?;
+    let qualified_names = if kind == SpaceSchemaModeKind::Drop {
+        let count = reader.u32().ok_or(SpaceSchemaBodyError::Malformed)? as usize;
+        if count == 0 || count > MAX_SPACE_DROP_NAMES {
+            return Err(SpaceSchemaInvalid::DropNames.into());
+        }
+        (0..count)
+            .map(|_| {
+                let name = reader.name().ok_or(SpaceSchemaBodyError::Malformed)?;
+                Ok(QualifiedName::new(name)?)
+            })
+            .collect::<Result<Vec<_>, SpaceSchemaError>>()?
+    } else {
+        Vec::new()
+    };
+    let declarations = store::read_decls(&mut reader).ok_or(SpaceSchemaBodyError::Malformed)?;
+    if !reader.is_empty() {
+        return Err(SpaceSchemaBodyError::Malformed.into());
+    }
+    let mode = match kind {
+        SpaceSchemaModeKind::Merge => SpaceSchemaMode::Merge(declarations.clone()),
+        SpaceSchemaModeKind::Replace => SpaceSchemaMode::Replace(declarations.clone()),
+        SpaceSchemaModeKind::Drop => SpaceSchemaMode::Drop { qualified_names },
+    };
+    let origin = SpaceSchemaOrigin {
+        identity: record.identity(),
+        namespace: record.local_namespace(),
+        request_id: record.request_id(),
+        request_digest,
+        at_unix_nanos: record.at_unix_nanos(),
+    };
+    let request = SpaceSchemaRequest::new(origin, mode, sealed.expected_version())?;
+    Ok((request, sealed, declarations))
+}
+
+#[derive(Default)]
+struct RetiredVocabulary<'a> {
+    predicates: BTreeMap<u32, &'a str>,
+    relations: BTreeMap<u32, &'a str>,
+}
+
+const PROJECTIONS: TableDefinition<[u8; 17], ()> =
+    TableDefinition::new("__space_schema_projections");
+
+/// A statement or relation owned by an assertion set.
+#[derive(Clone, Copy, Debug)]
+pub enum SchemaProjection {
+    Statement(StatementId),
+    Relation(RelationId),
+}
+
+impl SchemaProjection {
+    fn key(self) -> [u8; 17] {
+        let (tag, id) = match self {
+            Self::Statement(id) => (1, id.to_bytes()),
+            Self::Relation(id) => (2, id.to_bytes()),
+        };
+        let mut key = [0; 17];
+        key[0] = tag;
+        key[1..].copy_from_slice(&id);
+        key
+    }
+}
+
+/// Records assertion projection ownership alongside the row it describes.
+pub fn record_schema_projection(
+    txn: &WriteTransaction,
+    projection: SchemaProjection,
 ) -> Result<(), SpaceSchemaError> {
-    if matches!(mode, SpaceSchemaMode::Merge(_)) {
+    txn.open_table(PROJECTIONS)?.insert(projection.key(), ())?;
+    Ok(())
+}
+
+/// Releases assertion projection ownership when its row is physically removed.
+pub fn remove_schema_projection(
+    txn: &WriteTransaction,
+    projection: SchemaProjection,
+) -> Result<(), SpaceSchemaError> {
+    txn.open_table(PROJECTIONS)?.remove(projection.key())?;
+    Ok(())
+}
+
+fn check_vocabulary<'a>(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    mode: SpaceSchemaModeKind,
+    prior: &'a ActiveSchemaSnapshot,
+    next: &ActiveSchemaSnapshot,
+) -> Result<RetiredVocabulary<'a>, SpaceSchemaError> {
+    let mut retired = RetiredVocabulary::default();
+    let next: BTreeMap<_, _> = next
+        .declarations()
+        .iter()
+        .map(|item| (declaration_key(item), item))
+        .collect();
+    let predicates = txn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
+    let relations = txn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
+    for item in prior.declarations() {
+        let (kind, name) = declaration_key(item);
+        if next
+            .get(&(kind, name))
+            .is_some_and(|candidate| same_declaration(item, candidate))
+        {
+            continue;
+        }
+        check_vocabulary_change(mode, kind, name)?;
+        match item {
+            SchemaItem::Predicate(_) => {
+                let id = predicates
+                    .get((scope.space_id_bytes, name))?
+                    .ok_or(SpaceSchemaCorruption::SchemaEncoding)?;
+                retired.predicates.insert(id.value(), name);
+            }
+            SchemaItem::RelationType(_) => {
+                let id = relations
+                    .get((scope.space_id_bytes, name))?
+                    .ok_or(SpaceSchemaCorruption::SchemaEncoding)?;
+                retired.relations.insert(id.value(), name);
+            }
+            _ => {}
+        }
+    }
+
+    let projections = txn.open_table(PROJECTIONS)?;
+    if !retired.predicates.is_empty() {
+        for row in txn.open_statement_rows()?.iter()? {
+            let (id, row) = row?;
+            let Some(name) = retired.predicates.get(&row.value().predicate_id) else {
+                continue;
+            };
+            if projections
+                .get(SchemaProjection::Statement(id.value().into()).key())?
+                .is_none()
+            {
+                return Err(vocabulary_in_use("predicate", name));
+            }
+        }
+    }
+    if !retired.relations.is_empty() {
+        for row in txn.open_table(RELATION_METADATA_TABLE)?.iter()? {
+            let (id, row) = row?;
+            let Some(name) = retired.relations.get(&row.value().relation_type_id) else {
+                continue;
+            };
+            if projections
+                .get(SchemaProjection::Relation(id.value().into()).key())?
+                .is_none()
+            {
+                return Err(vocabulary_in_use("relation type", name));
+            }
+        }
+    }
+    Ok(retired)
+}
+
+fn declaration_key(item: &SchemaItem) -> (&'static str, &str) {
+    match item {
+        SchemaItem::EntityType(item) => ("entity type", &item.name),
+        SchemaItem::DetectionLabelGroup(item) => ("label group", &item.name),
+        SchemaItem::Predicate(item) => ("predicate", &item.name),
+        SchemaItem::RelationType(item) => ("relation type", &item.name),
+        SchemaItem::Extractor(item) => ("extractor", &item.name),
+        SchemaItem::Kind(item) => ("kind", &item.name),
+    }
+}
+
+fn same_declaration(prior: &SchemaItem, next: &SchemaItem) -> bool {
+    fn canonical(item: &SchemaItem) -> String {
+        render_schema(&Schema {
+            namespace: String::new(),
+            items: vec![item.clone()],
+            source: None,
+        })
+    }
+
+    prior == next || canonical(prior) == canonical(next)
+}
+
+fn check_vocabulary_change(
+    mode: SpaceSchemaModeKind,
+    kind: &'static str,
+    name: &str,
+) -> Result<(), SpaceSchemaError> {
+    if mode == SpaceSchemaModeKind::Merge {
         return Err(SpaceSchemaRefusal::DeclarationConflict {
             kind,
-            name: name.local_name().to_owned(),
+            name: name.to_owned(),
         }
         .into());
     }
-    let (namespace, local) = name.as_str().split_once(':').expect("qualified name");
-    if in_use(DeclScope::space(namespace, scope.space_id_bytes), local)? {
-        return Err(SpaceSchemaRefusal::VocabularyInUse {
-            kind,
-            name: name.as_str().to_owned(),
+    Ok(())
+}
+
+fn vocabulary_in_use(kind: &'static str, name: &str) -> SpaceSchemaError {
+    SpaceSchemaRefusal::VocabularyInUse {
+        kind,
+        name: name.to_owned(),
+    }
+    .into()
+}
+
+/// Retire lookup bindings while keeping their registry rows readable by ID.
+fn publish_registry(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    request: &SpaceSchemaRequest,
+    overlay: Option<&Schema>,
+    retired: &RetiredVocabulary<'_>,
+) -> Result<(), SpaceSchemaError> {
+    {
+        let mut predicates = txn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
+        for &name in retired.predicates.values() {
+            predicates.remove((scope.space_id_bytes, name))?;
         }
-        .into());
+        let mut relations = txn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
+        for &name in retired.relations.values() {
+            relations.remove((scope.space_id_bytes, name))?;
+        }
+    }
+    if let Some(overlay) = overlay {
+        let system = system_declarations()?;
+        let validated = validate_composed(overlay, system.schema().as_schema())
+            .map_err(ActiveSchemaError::Validation)?;
+        apply_schema_definitions(
+            txn,
+            &validated,
+            scope.space_id_bytes,
+            request.expected_version,
+            request.origin.at_unix_nanos,
+        )?;
     }
     Ok(())
 }
@@ -476,13 +994,17 @@ pub fn statement_outside_active_schema(
         .ok_or(SpaceSchemaError::UnknownPredicate(PredicateId::from(
             statement.predicate_id,
         )))?;
-    if predicate.namespace == "brain" {
+    if predicate.namespace == SYSTEM_SCHEMA_NAMESPACE {
         return Ok(false);
     }
     if scope.space_id_bytes != SPACE_BASE {
         if let Some(schema) = read_space_schema(rtxn, scope)? {
             let name = format!("{}:{}", predicate.namespace, predicate.name);
-            return Ok(schema.decls().predicate(&name).is_none());
+            let bindings = rtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
+            return Ok(schema.decls().predicate(&name).is_none()
+                || bindings
+                    .get((scope.space_id_bytes, name.as_str()))?
+                    .is_none_or(|id| id.value() != statement.predicate_id));
         }
     }
     let decl_scope = DeclScope::space(&predicate.namespace, scope.space_id_bytes);
@@ -506,8 +1028,15 @@ pub fn space_declared_predicate(
     if scope.space_id_bytes == SPACE_BASE {
         return Ok(predicate);
     }
-    let overlay = wtxn.open_table(store::PREDICATES)?;
     let qname = format!("{}:{}", predicate.namespace, predicate.name);
+    let bindings = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
+    if bindings
+        .get((scope.space_id_bytes, qname.as_str()))?
+        .is_none_or(|id| id.value() != predicate.id.raw())
+    {
+        return Ok(predicate);
+    }
+    let overlay = wtxn.open_table(store::PREDICATES)?;
     let declared = store::predicate(&overlay, scope, &qname).map_err(statement_error)?;
     if let Some(row) = declared {
         predicate.is_stateful = row.cardinality == PredicateCardinality::Single;
@@ -565,5 +1094,6 @@ fn statement_error(error: SpaceSchemaError) -> StatementOpError {
 pub fn materialize_space_schema_tables(wtxn: &WriteTransaction) -> Result<(), redb::TableError> {
     store::materialize(wtxn)?;
     wtxn.open_table(receipt::RECEIPTS)?;
+    wtxn.open_table(PROJECTIONS)?;
     Ok(())
 }

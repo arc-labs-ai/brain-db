@@ -406,10 +406,11 @@ fn writes_of_one_space_apply_in_admission_order() {
             let [member] = payload.members() else {
                 panic!("a LINK commits one member");
             };
-            assert!(matches!(
-                member.payload(),
-                SpaceTransactionOperationPayload::Link(_)
-            ));
+            let SpaceTransactionOperationPayload::Link(link) = member.payload() else {
+                panic!("a LINK transaction must carry a LINK member");
+            };
+            assert_eq!(link.namespace_id, fixture.namespace);
+            assert_eq!(link.space_id, a.space());
             assert_eq!(
                 member.request_id(),
                 RequestId::from([0x30 + index as u8; 16]),

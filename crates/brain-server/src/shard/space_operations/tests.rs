@@ -1594,7 +1594,7 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
     };
     use brain_ops::TxnStore;
     use brain_protocol::envelope::request::ForgetMode;
-    use brain_storage::wal::payload::SpaceTransactionOperationPayload;
+    use brain_storage::wal::payload::SpaceTransactionOperationPayload as WalOperation;
 
     let fixture = Fixture::new();
     run_on_shard(move || async move {
@@ -1734,31 +1734,33 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
             brain_storage::wal::payload::SpaceTransactionPayload::decode(&record.payload).unwrap();
         assert_eq!(payload.identity(), fixture.first);
         assert_eq!(payload.operations().len(), 2);
-        let [first, second, link, unlink, forget] = payload.members() else {
-            panic!("expected five transaction members");
-        };
-        for member in [first, second] {
-            let SpaceTransactionOperationPayload::Encode(encoded) = member.payload() else {
-                panic!("the first two members must be ENCODEs");
-            };
-            let body = encoded.body_for(fixture.first, fixture.namespace).unwrap();
-            assert!(body.sealed_source_context.is_empty());
+        assert_eq!(payload.members().len(), 5);
+        for (index, member) in payload.members().iter().enumerate() {
+            match (index, member.payload()) {
+                (0 | 1, WalOperation::Encode(encoded)) => {
+                    let body = encoded.body_for(fixture.first, fixture.namespace).unwrap();
+                    assert!(body.sealed_source_context.is_empty());
+                }
+                (2, WalOperation::Link(_)) => assert_eq!(member.created_at_unix_nanos(), 102),
+                (3, WalOperation::Unlink(_)) => assert_eq!(member.created_at_unix_nanos(), 103),
+                (4, WalOperation::Forget(_)) => assert_eq!(member.created_at_unix_nanos(), 104),
+                (
+                    _,
+                    WalOperation::Encode(_)
+                    | WalOperation::Link(_)
+                    | WalOperation::Unlink(_)
+                    | WalOperation::Forget(_)
+                    | WalOperation::Restore(_)
+                    | WalOperation::Requeue(_)
+                    | WalOperation::SchemaPage(_)
+                    | WalOperation::ForgetSession { .. }
+                    | WalOperation::CreateSession { .. }
+                    | WalOperation::DeleteSession { .. },
+                ) => {
+                    panic!("unexpected WAL operation at member {index}");
+                }
+            }
         }
-        assert!(matches!(
-            link.payload(),
-            SpaceTransactionOperationPayload::Link(_)
-        ));
-        assert!(matches!(
-            unlink.payload(),
-            SpaceTransactionOperationPayload::Unlink(_)
-        ));
-        assert!(matches!(
-            forget.payload(),
-            SpaceTransactionOperationPayload::Forget(_)
-        ));
-        assert_eq!(link.created_at_unix_nanos(), 102);
-        assert_eq!(unlink.created_at_unix_nanos(), 103);
-        assert_eq!(forget.created_at_unix_nanos(), 104);
         deliver(message, &owner, Lsn(1));
         let committed = committing.await.unwrap();
         assert_eq!(committed.txn_id, transaction_id);
