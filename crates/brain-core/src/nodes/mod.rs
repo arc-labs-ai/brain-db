@@ -5,6 +5,7 @@
 
 pub mod assertion;
 pub mod assertion_derivation;
+mod default_assertion;
 pub mod entity;
 mod event;
 pub mod kinds;
@@ -13,6 +14,17 @@ pub mod relation;
 pub mod source_context;
 pub mod statement;
 
+pub use default_assertion::{
+    Alias, AnchorOffset, AnchorRelation, Assertion, AssertionError, AssertionKind, AssertionParts,
+    AssertionTime, AssertionTimeBound, AssertionTimeBounds, AssertionTimeError, Attachment,
+    Attribution, AttributionAgent, AttributionBasis, AudienceMember, Circumstance, Citation,
+    CitedValue, CreatedAt, Entity as AssertionEntity, EntityType as AssertionEntityType,
+    EntityTypeResolution, Fallback, IngestedAt, Link, LinkKind, Modality, Polarity,
+    Predicate as AssertionPredicate, PredicateResolution, Quantity, QuantityOf, QuantityParts,
+    QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, Role,
+    SegmentSource, Source, SourceContext, SourceContextError, SourceContextParts, StructuralSlot,
+    TimeAnchor, Value, ValueError, Zone,
+};
 pub use entity::{Entity, EntityAttributes, EntityType};
 pub use event::{
     EpisodeId, EventContribution, EventDistinctKey, EventId, EventIdentity, EventInterval,
