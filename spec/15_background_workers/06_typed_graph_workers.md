@@ -271,7 +271,7 @@ The per-request budgets this is meant to fit inside are **targets, not measureme
 
 ### MemoryTextIndexer
 
-Input: `IndexableMemory { id: MemoryId, text: String, space_id: SpaceId, kind: MemoryKind, created_at_unix_ms: u64 }`.
+Each memory text update carries the Brain acceptance stamp `ingested_at` in Unix nanoseconds.
 
 Loop:
 
@@ -283,7 +283,7 @@ while let Some(item) = queue.recv().await {
         text => item.text,
         space_id => item.space_id.as_bytes(),
         kind => item.kind as u64,
-        created_at => item.created_at_unix_ms,
+        ingested_at => item.ingested_at,
     })?;
     batch_size += 1;
     if commit_due(batch_size, last_commit_at) {
@@ -387,8 +387,8 @@ Each is a separate shard-local queue; failures don't cascade (except text indexe
 
 Per [`../10_metadata/06_tantivy_layout.md`](../10_metadata/06_tantivy_layout.md):
 
-1. On shard spawn, the indexer reads its on-disk `meta.json` commit cursor (latest `created_at_unix_ms` indexed).
-2. Brain WAL is replayed up to its fsync watermark; the post-commit pipeline re-emits indexable events for any record whose `created_at_unix_ms` exceeds the indexer's commit cursor.
+1. On shard spawn, the indexer reads its committed WAL frontier from `meta.json`.
+2. Brain WAL is replayed up to its fsync watermark. Recovery projects indexable changes beyond the committed frontier.
 3. `delete_term + add_document` is idempotent at replay — an already-indexed memory is overwritten with the same data.
 
 If `Index::open` fails at startup, the indexer schedules the tantivy rebuild (see [`../10_metadata/06_tantivy_layout.md`](../10_metadata/06_tantivy_layout.md)) and the corresponding scope returns `IndexUnavailable` until the rebuild commits.

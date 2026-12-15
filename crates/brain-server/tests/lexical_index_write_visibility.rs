@@ -75,7 +75,7 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
 
 async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
-        client_id: "phase-22-exit".into(),
+        client_id: "lexical-visibility-test".into(),
         protocol_version: brain_protocol::PROTOCOL_VERSION,
         capabilities: HelloCapabilities { streaming: true },
     };

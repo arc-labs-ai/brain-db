@@ -23,12 +23,11 @@ struct MemoryMetadata {
     text_size: u32,                       // 4 bytes (in `texts` table)
 
     // Temporal
-    created_at: u64,                      // 8 bytes (unix nanoseconds)
+    ingested_at: u64,                     // 8 bytes (Unix nanoseconds at Brain acceptance)
     last_accessed_at: u64,                // 8 bytes
     forgot_at: Option<u64>,               // 8+1 bytes
     tombstoned_at: Option<u64>,           // 8+1 bytes
     consolidated_at: Option<u64>,         // 8+1 bytes (when promoted to Consolidated)
-    occurred_at: Option<u64>,             // 8+1 bytes; client EVENT time, distinct from created_at
 
     // Salience
     salience: f32,                        // 4 bytes (current)
@@ -53,9 +52,9 @@ struct MemoryMetadata {
 }
 ```
 
-Three fields are worth more than their byte count:
+Timestamp and write tracking fields:
 
-- **`occurred_at`** is the client-supplied **event** time — when the memory's content actually happened — and is deliberately a separate field from `created_at` (the server's write time). Collapsing the two would make "what happened last Tuesday" unanswerable for anything ingested later, and it is `occurred_at` that drives the recency ranking term.
+- **`ingested_at`** is Brain's acceptance time in Unix nanoseconds. Source creation time is carried in the sealed source context. Each assertion can carry its own event or state time.
 - **`content_hash`** is `Some` only when the write took the dedup path. It exists so a FORGET or a slot reclamation can evict the matching `fingerprints` row **in the same write transaction as the tombstone**, rather than leaving a dedup entry pointing at a memory that no longer exists. It is `None` on the dedup-off path so that path does not pay 32 bytes per row.
 - **`encoded_at_lsn`** is the WAL position of the ENCODE that created the row, surfaced to clients as `MemoryResult.lsn`. It is what lets a caller chain `recall → subscribe --from-lsn lsn+1` and follow one memory's downstream events from the moment it was written. `0` means unknown — a deployment with no WAL sink.
 
@@ -157,7 +156,7 @@ What a keyed scan gives you is slot order within one shard, which approximates c
 
 Time-bounded reads go through a field or an index instead:
 
-- `created_at_ms` on the row, which is what the vector lane's `created_at_ms` filter compares against.
+- `ingested_at` on the row. The vector lane's `created_at_ms` filter compares inclusive millisecond buckets of that stamp.
 - `memories_by_space_timeline`, the per-tenant timeline index, whose key is scope-prefixed and carries the timestamp.
 - `statements_by_event_time` for the statement side.
 

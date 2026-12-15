@@ -35,7 +35,7 @@ fn upsert_phase() -> Phase {
         session_id: SessionId::from(9),
         subject: None,
         tier: TrustTier::Observed,
-        ingested_at: 4_000_000_000,
+        ingested_at: 4_000_000_123,
         arena_slot: 3,
         embedding_model_fp: [0; 16],
         content_hash: None,
@@ -54,7 +54,7 @@ fn every_memory_phase_that_changes_indexed_fields_maps_to_its_change() {
             speaker: None,
             questions: Vec::new(),
             kind: MemoryKind::Semantic,
-            created_at_unix_ms: 4_000,
+            ingested_at: 4_000_000_123,
             session: 9,
         }),
     );

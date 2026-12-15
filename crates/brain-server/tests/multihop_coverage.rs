@@ -15,15 +15,15 @@ use brain_protocol::{
 use brain_server::config;
 use serde_json::json;
 
-#[allow(dead_code, unused_imports)]
-mod support_304;
 mod support_derived;
 mod support_exchange;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
-use support_304::Provider;
 use support_derived::{memory_bytes, Client, Space, POLL_DEADLINE, POLL_INTERVAL};
 use support_exchange::{encode, exchange, hit, request};
+use support_extraction_provider::Provider;
 use support_harness::{KeywordDispatcher, ProviderKey, Server};
 
 const SPACE: Space = Space::new("tenant_coverage", "exchanges");

@@ -248,12 +248,12 @@ impl SegmentSource {
 
 impl IngestedAt {
     #[must_use]
-    pub const fn from_commit_clock(unix_millis: u64) -> Self {
-        Self(unix_millis)
+    pub const fn from_commit_clock(unix_nanos: u64) -> Self {
+        Self(unix_nanos)
     }
 
     #[must_use]
-    pub const fn unix_millis(self) -> u64 {
+    pub const fn unix_nanos(self) -> u64 {
         self.0
     }
 }

@@ -423,6 +423,6 @@ The AST module's own test is a serde round-trip over a full document — one
 namespace carrying an entity type with a `required unique indexed` attribute,
 two predicates, a relation type and a pattern extractor — asserting
 `Schema -> JSON -> Schema` is an identity and that the item count survives.
-The `schema_d11` target covers shared parse/render/parse behavior and checks
+The `schema_declarations` target covers shared parse/render/parse behavior and checks
 that typed role mappings survive the DSL round-trip and that dangling references
 fail validation.

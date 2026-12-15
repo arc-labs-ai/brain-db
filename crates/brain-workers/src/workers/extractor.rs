@@ -2872,7 +2872,7 @@ fn load_row_facts_in_store(
                     m.insert(
                         *mid,
                         RowFacts {
-                            ingested_at: IngestedAt::from_commit_clock(row.ingested_at / 1_000_000),
+                            ingested_at: IngestedAt::from_commit_clock(row.ingested_at),
                             source: row
                                 .open_source_context(store.subject_keys(), text)
                                 .ok()
@@ -12212,6 +12212,43 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
         };
         (ctx, metadata, tempdir)
+    }
+
+    #[test]
+    fn extraction_core_memory_preserves_ingestion_nanoseconds() {
+        use brain_core::TrustTier;
+        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+
+        let (ctx, metadata, _tempdir) = __worker_fixture();
+        let id = MemoryId::pack(0, 42, 1);
+        let ingested_at = 1_700_000_000_123_456_789;
+        let scope = __ts();
+        let row = MemoryMetadata::new_active(
+            id,
+            scope.namespace(),
+            scope.space(),
+            SessionId::DEFAULT,
+            0,
+            0,
+            None,
+            TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            1.0,
+            5,
+            ingested_at,
+        );
+        let wtxn = metadata.write_txn().unwrap();
+        wtxn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(&id.to_be_bytes(), &row)
+            .unwrap();
+        wtxn.commit().unwrap();
+
+        let live = [(0, id, Arc::from("hello"))];
+        let facts = load_row_facts(&ctx, &live);
+        let memories = build_extraction_core_memories(&live, &facts);
+        assert_eq!(memories[0].ingested_at.unix_nanos(), ingested_at);
     }
 
     #[test]

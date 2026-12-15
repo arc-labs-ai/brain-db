@@ -155,7 +155,7 @@ fn build(tenants: usize) -> Corpus {
         victim_schema.get_field("memory_id").unwrap(),
         victim_schema.get_field("text").unwrap(),
         victim_schema.get_field("kind").unwrap(),
-        victim_schema.get_field("created_at").unwrap(),
+        victim_schema.get_field("ingested_at").unwrap(),
     );
     let neighbour_fields = neighbour.as_ref().map(|n| {
         let schema = n.memory_text.index.schema();
@@ -163,7 +163,7 @@ fn build(tenants: usize) -> Corpus {
             schema.get_field("memory_id").unwrap(),
             schema.get_field("text").unwrap(),
             schema.get_field("kind").unwrap(),
-            schema.get_field("created_at").unwrap(),
+            schema.get_field("ingested_at").unwrap(),
         )
     });
 
@@ -379,7 +379,7 @@ fn cross_tenant_read_timing_spread() {
             let mem_id = schema.get_field("memory_id").unwrap();
             let text = schema.get_field("text").unwrap();
             let kind = schema.get_field("kind").unwrap();
-            let created = schema.get_field("created_at").unwrap();
+            let created = schema.get_field("ingested_at").unwrap();
             let mut writer = neighbour
                 .memory_text
                 .index
@@ -461,7 +461,7 @@ fn victim_read_cost_versus_neighbour_volume() {
             victim_schema.get_field("memory_id").unwrap(),
             victim_schema.get_field("text").unwrap(),
             victim_schema.get_field("kind").unwrap(),
-            victim_schema.get_field("created_at").unwrap(),
+            victim_schema.get_field("ingested_at").unwrap(),
         );
         let neighbour_fields = neighbour.as_ref().map(|n| {
             let schema = n.memory_text.index.schema();
@@ -469,7 +469,7 @@ fn victim_read_cost_versus_neighbour_volume() {
                 schema.get_field("memory_id").unwrap(),
                 schema.get_field("text").unwrap(),
                 schema.get_field("kind").unwrap(),
-                schema.get_field("created_at").unwrap(),
+                schema.get_field("ingested_at").unwrap(),
             )
         });
 

@@ -152,7 +152,7 @@ pub struct ScopedDerivedDocument {
     identity: SpaceIdentity,
     document: DerivedSearchDocument,
     session: u64,
-    recorded_at_ms: u64,
+    recorded_at_unix_nanos: u64,
 }
 
 impl ScopedDerivedDocument {
@@ -413,7 +413,7 @@ impl StatementFields {
                 source: get("derived_source")?,
                 text: get("derived_text")?,
                 session: get("derived_session")?,
-                recorded_at: get("derived_recorded_at")?,
+                recorded_at: get("derived_recorded_at_unix_nanos")?,
             },
         })
     }
@@ -943,7 +943,10 @@ fn project_op(
             doc.add_bytes(fields.derived.source, &key.source().to_be_bytes());
             doc.add_text(fields.derived.text, projection.document.text());
             doc.add_u64(fields.derived.session, projection.session);
-            doc.add_u64(fields.derived.recorded_at, projection.recorded_at_ms);
+            doc.add_u64(
+                fields.derived.recorded_at,
+                projection.recorded_at_unix_nanos,
+            );
             ProjectedOp::upsert(Term::from_field_bytes(fields.derived.id, &bytes), doc)
         }
         StatementTextOp::DeleteDerived { space, key } => {
@@ -1274,7 +1277,7 @@ fn project_derived_row(
         scope,
         document,
         session: memory.session_id,
-        recorded_at_ms: memory.ingested_at / 1_000_000,
+        recorded_at_unix_nanos: memory.ingested_at,
     }))
 }
 

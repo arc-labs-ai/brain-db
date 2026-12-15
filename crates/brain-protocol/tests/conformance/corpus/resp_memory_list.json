@@ -90,7 +90,7 @@
         "text": "the sky is blue",
         "kind": 0,
         "state": 0,
-        "ingested_at": 1700000000123,
+        "ingested_at": 1700000000123000000,
         "created_at": {
           "value": {
             "Civil": {

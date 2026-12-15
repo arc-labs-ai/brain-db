@@ -49,7 +49,7 @@ fn memory_text_schema_matches_spec() {
         ("text", "text"),
         ("speaker", "text"),
         ("kind", "u64"),
-        ("created_at", "u64"),
+        ("ingested_at", "u64"),
         ("session", "u64"),
         ("record_time_ns", "u64"),
         ("event_time_ns", "u64"),
@@ -98,7 +98,7 @@ fn statements_schema_matches_spec() {
         ("derived_source", "bytes"),
         ("derived_text", "text"),
         ("derived_session", "u64"),
-        ("derived_recorded_at", "u64"),
+        ("derived_recorded_at_unix_nanos", "u64"),
     ];
 
     let actual: Vec<(String, &'static str)> = schema

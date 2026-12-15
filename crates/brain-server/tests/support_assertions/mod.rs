@@ -25,8 +25,8 @@ use redb::ReadableTable;
 use serde_json::{json, Value};
 
 use crate::config::{Config, KeystoreConfig};
-use crate::support_304::Provider;
 use crate::support_derived::{Client, Space, Subscription, POLL_DEADLINE, POLL_INTERVAL};
+use crate::support_extraction_provider::Provider;
 use crate::support_harness::{self, KeywordDispatcher, ProviderKey, Server};
 
 pub const SPACE: Space = Space::new("assertions", "invariants");

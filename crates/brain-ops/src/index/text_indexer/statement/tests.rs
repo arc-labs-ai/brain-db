@@ -532,7 +532,7 @@ fn statement_update_is_searchable_when_memory_holds_all_writer_permits() {
                     questions: Vec::new(),
                     space: SpaceId::from([0x10 + n as u8; 16]),
                     kind: MemoryKind::Episodic,
-                    created_at_unix_ms: 0,
+                    ingested_at: 0,
                     session: 0,
                 })
                 .await

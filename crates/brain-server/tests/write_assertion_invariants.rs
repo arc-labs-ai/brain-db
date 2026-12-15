@@ -22,10 +22,10 @@ use brain_protocol::ops::assertion_read::{
 use serde_json::{json, Value};
 
 use brain_server::config;
-#[allow(dead_code, unused_imports)]
-mod support_304;
 mod support_assertions;
 mod support_derived;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
 use support_assertions::{
@@ -35,7 +35,7 @@ use support_assertions::{
 };
 use support_derived::Space;
 
-const D29: &str = "Wow Joanna, that must have been so exciting! It's incredible when you get those moments of joy. Anyway, I took my turtles to the beach in Tampa yesterday! They always bring me peace in the craziness of life.";
+const BEACH_TRIP_TURN: &str = "Wow Joanna, that must have been so exciting! It's incredible when you get those moments of joy. Anyway, I took my turtles to the beach in Tampa yesterday! They always bring me peace in the craziness of life.";
 const SIBLING: Space = Space::new(SPACE.namespace, "sibling");
 
 fn date(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> CivilDateTime {
@@ -80,9 +80,9 @@ fn source(
     .unwrap()
 }
 
-fn d29_source() -> SourceContext {
+fn beach_trip_source() -> SourceContext {
     source(
-        D29,
+        BEACH_TRIP_TURN,
         Some(floating_created_at(date(2022, 11, 11, 0, 6))),
         Some("Nate"),
         Some("Joanna"),
@@ -123,13 +123,13 @@ fn movement(prompt: &Value) -> Value {
         AssertionKind::Event,
         &[
             ("mover", source_person("creator")),
-            ("movement", literal(D29, "took")),
+            ("movement", literal(BEACH_TRIP_TURN, "took")),
             ("patient", entity_finding(prompt, "turtles")),
             ("destination", entity_finding(prompt, "beach")),
         ],
     );
     row["span"] = json!(quote(
-        D29,
+        BEACH_TRIP_TURN,
         "I took my turtles to the beach in Tampa yesterday"
     ));
     row["circumstances"] = json!([time_slot(
@@ -165,7 +165,7 @@ fn ownership(prompt: &Value) -> Value {
     )
 }
 
-fn d29_detections() -> [(&'static str, &'static str); 4] {
+fn beach_trip_detections() -> [(&'static str, &'static str); 4] {
     [
         ("turtles", "animal"),
         ("beach", "place"),
@@ -183,8 +183,11 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
         ("peace", "state"),
         ("in the craziness of life", "condition"),
     ];
-    let detections: Vec<_> = d29_detections().into_iter().chain(detections).collect();
-    script.set(D29, &detections, |prompt| {
+    let detections: Vec<_> = beach_trip_detections()
+        .into_iter()
+        .chain(detections)
+        .collect();
+    script.set(BEACH_TRIP_TURN, &detections, |prompt| {
         let event = movement(prompt);
         let mut state = declared_candidate(
             prompt,
@@ -193,18 +196,21 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
             AssertionKind::State,
             &[
                 ("cause", entity_finding(prompt, "turtles")),
-                ("effect", literal(D29, "peace")),
+                ("effect", literal(BEACH_TRIP_TURN, "peace")),
                 ("experiencer", source_person("creator")),
-                ("condition", literal(D29, "in the craziness of life")),
+                (
+                    "condition",
+                    literal(BEACH_TRIP_TURN, "in the craziness of life"),
+                ),
             ],
         );
         state["span"] = json!(quote(
-            D29,
+            BEACH_TRIP_TURN,
             "They always bring me peace in the craziness of life"
         ));
         state["recurrence"] = json!("recurring");
         let mut possession = ownership(prompt);
-        possession["span"] = json!(quote(D29, "my turtles"));
+        possession["span"] = json!(quote(BEACH_TRIP_TURN, "my turtles"));
         vec![
             event,
             state,
@@ -233,7 +239,7 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
 
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
-    let memory = encode(&mut client, D29, Some(d29_source())).await;
+    let memory = encode(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let view = assertions(&inspected);
     let [event, state, possession, containment] = view.assertions() else {
@@ -250,19 +256,19 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
     assert_entity(&event.roles()[0], nate, Citation::Creator);
     assert!(event.roles().iter().any(|role| role.value
         == AssertionValueView::Literal("took".into())
-        && role.citation == Citation::Span(quote(D29, "took"))));
+        && role.citation == Citation::Span(quote(BEACH_TRIP_TURN, "took"))));
     for (id, text) in [(turtles, "turtles"), (beach, "beach")] {
         let field = event
             .roles()
             .iter()
             .chain(event.circumstances())
-            .find(|role| role.citation == Citation::Span(quote(D29, text)))
+            .find(|role| role.citation == Citation::Span(quote(BEACH_TRIP_TURN, text)))
             .unwrap();
-        assert_entity(field, id, Citation::Span(quote(D29, text)));
+        assert_entity(field, id, Citation::Span(quote(BEACH_TRIP_TURN, text)));
     }
     let time = event.time().expect("cited event time");
     assert_eq!(time.precision, TimePrecision::Day);
-    assert_eq!(time.span, Some(quote(D29, "yesterday")));
+    assert_eq!(time.span, Some(quote(BEACH_TRIP_TURN, "yesterday")));
     assert_eq!(
         time.validate().unwrap().resolve(|_| None).start(),
         AssertionTimeBound::Known(TimePoint::Civil(date(2022, 11, 10, 0, 0)))
@@ -287,7 +293,7 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
     let uncited = findings
         .rows()
         .iter()
-        .find(|row| row.span == quote(D29, "Joanna"))
+        .find(|row| row.span == quote(BEACH_TRIP_TURN, "Joanna"))
         .unwrap();
     assert!(unused.rows().contains(&uncited.id));
 
@@ -307,11 +313,13 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
 #[tokio::test]
 async fn fresh_space_encode_settles_when_composition_outlasts_the_cycle() {
     let script = Script::with_compose_delay(Duration::from_secs(6)).await;
-    script.set(D29, &d29_detections(), |prompt| vec![movement(prompt)]);
+    script.set(BEACH_TRIP_TURN, &beach_trip_detections(), |prompt| {
+        vec![movement(prompt)]
+    });
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
 
-    let ack = encode_ack(&mut client, D29, Some(d29_source())).await;
+    let ack = encode_ack(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
     events.wait_for_settlement(ack.lsn).await;
     let inspected = inspect(&mut client, MemoryId::from_raw(ack.memory_id)).await;
 
@@ -324,11 +332,13 @@ async fn fresh_space_encode_settles_when_composition_outlasts_the_cycle() {
 #[tokio::test]
 async fn assertion_times_anchor_on_source_creation() {
     let script = Script::new().await;
-    script.set(D29, &d29_detections(), |prompt| vec![movement(prompt)]);
+    script.set(BEACH_TRIP_TURN, &beach_trip_detections(), |prompt| {
+        vec![movement(prompt)]
+    });
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
-    let context = d29_source();
-    let memory = encode(&mut client, D29, Some(context.clone())).await;
+    let context = beach_trip_source();
+    let memory = encode(&mut client, BEACH_TRIP_TURN, Some(context.clone())).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let record = inspected.artifact.record.as_ref().unwrap();
     assert_eq!(record.created_at, context.created_at().map(Into::into));
@@ -343,7 +353,7 @@ async fn assertion_times_anchor_on_source_creation() {
     .unwrap();
     let time = row.time().expect("cited event time");
     assert_eq!(time.validate().unwrap().resolve(|_| None), interval);
-    assert_eq!(time.span, Some(quote(D29, "yesterday")));
+    assert_eq!(time.span, Some(quote(BEACH_TRIP_TURN, "yesterday")));
     assert_eq!(time.text.as_deref(), Some("yesterday"));
     assert_eq!(time.precision, TimePrecision::Day);
     assert!(!time.approximate);
@@ -354,7 +364,7 @@ async fn assertion_times_anchor_on_source_creation() {
     let time_finding = findings
         .rows()
         .iter()
-        .find(|finding| finding.span == quote(D29, "yesterday"))
+        .find(|finding| finding.span == quote(BEACH_TRIP_TURN, "yesterday"))
         .unwrap();
     let ComposeReceiptView::Completed {
         used,
@@ -374,7 +384,7 @@ async fn assertion_times_anchor_on_source_creation() {
             .find(|row| row.id == unused.rows()[0])
             .unwrap()
             .span,
-        quote(D29, "Tampa")
+        quote(BEACH_TRIP_TURN, "Tampa")
     );
     assert_eq!(outcomes.rows()[0].outcome, ComposeDisposition::Decoded);
     let AdmitReceiptView::Completed { outcomes, .. } = &receipt.admit else {
@@ -587,7 +597,7 @@ async fn every_candidate_is_admitted_or_receipted() {
 async fn literals_never_become_entities() {
     let script = Script::new().await;
     script.set(
-        D29,
+        BEACH_TRIP_TURN,
         &[
             ("turtles", "animal"),
             ("peace", "state"),
@@ -601,12 +611,15 @@ async fn literals_never_become_entities() {
                 AssertionKind::State,
                 &[
                     ("cause", entity_finding(prompt, "turtles")),
-                    ("effect", literal(D29, "peace")),
+                    ("effect", literal(BEACH_TRIP_TURN, "peace")),
                     ("experiencer", source_person("creator")),
-                    ("condition", literal(D29, "in the craziness of life")),
+                    (
+                        "condition",
+                        literal(BEACH_TRIP_TURN, "in the craziness of life"),
+                    ),
                 ],
             );
-            let mut unsupported = candidate(D29, "bring", AssertionKind::State);
+            let mut unsupported = candidate(BEACH_TRIP_TURN, "bring", AssertionKind::State);
             unsupported["roles"] = json!([
                 {"slot": "object", "value": entity_finding(prompt, "peace")}
             ]);
@@ -615,7 +628,7 @@ async fn literals_never_become_entities() {
     );
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
-    let memory = encode(&mut client, D29, Some(d29_source())).await;
+    let memory = encode(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let view = assertions(&inspected);
     let [row] = view.assertions() else {
@@ -631,7 +644,7 @@ async fn literals_never_become_entities() {
         .chain(row.circumstances())
         .filter_map(|slot| match (&slot.value, slot.citation) {
             (AssertionValueView::Literal(_), Citation::Span(span)) => {
-                Some(span.slice(D29).unwrap())
+                Some(span.slice(BEACH_TRIP_TURN).unwrap())
             }
             _ => None,
         })
@@ -848,7 +861,7 @@ async fn predicates_resolve_to_declared_vocabulary() {
 #[tokio::test]
 async fn directional_predicates_keep_role_order() {
     let script = Script::new().await;
-    script.set(D29, &d29_detections(), |prompt| {
+    script.set(BEACH_TRIP_TURN, &beach_trip_detections(), |prompt| {
         let mut part = relationship(
             prompt,
             "assertions:part_of",
@@ -869,7 +882,7 @@ async fn directional_predicates_keep_role_order() {
     });
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
-    let memory = encode(&mut client, D29, Some(d29_source())).await;
+    let memory = encode(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let beach = client.extracted_entity(SPACE, "beach").await.0;
     let tampa = client.extracted_entity(SPACE, "Tampa").await.0;
@@ -944,12 +957,12 @@ async fn directional_predicates_keep_role_order() {
 #[tokio::test]
 async fn derivations_follow_assertion_lifecycle() {
     let script = Script::new().await;
-    script.set(D29, &d29_detections(), |prompt| {
+    script.set(BEACH_TRIP_TURN, &beach_trip_detections(), |prompt| {
         vec![movement(prompt), ownership(prompt)]
     });
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
-    let memory = encode(&mut client, D29, Some(d29_source())).await;
+    let memory = encode(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
     let before = settled(&mut client, &mut events, memory).await;
     assert_eq!(assertions(&before).total_assertions(), 2);
     let tampa = client.extracted_entity(SPACE, "Tampa").await.0;
@@ -978,7 +991,7 @@ async fn derivations_follow_assertion_lifecycle() {
     std::fs::copy(records, &prior_records).unwrap();
 
     let calls = script.calls();
-    script.set(D29, &[], |_| vec![]);
+    script.set(BEACH_TRIP_TURN, &[], |_| vec![]);
     let (server, mut client) = script.boot(dir.path()).await;
     let recovered = inspect(&mut client, memory).await;
     assert_eq!(assertions(&recovered), assertions(&before));
@@ -1001,7 +1014,12 @@ async fn derivations_follow_assertion_lifecycle() {
     .await
     else {
         server.stop().await;
-        support_assertions::check_stalled_retry(dir.path(), &prior_records, memory, D29);
+        support_assertions::check_stalled_retry(
+            dir.path(),
+            &prior_records,
+            memory,
+            BEACH_TRIP_TURN,
+        );
         panic!("native inspection did not publish the replacement for {memory:?}");
     };
 
@@ -1026,11 +1044,11 @@ async fn derivations_follow_assertion_lifecycle() {
         assertions(&replaced)
     );
     assert_eq!(script.calls(), calls + 1);
-    script.set(D29, &d29_detections(), |prompt| {
+    script.set(BEACH_TRIP_TURN, &beach_trip_detections(), |prompt| {
         vec![movement(prompt), ownership(prompt)]
     });
     let mut events = support_derived::Subscription::open(&server, SPACE).await;
-    let populated = encode(&mut client, D29, Some(d29_source())).await;
+    let populated = encode(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
     let populated_inspection = settled(&mut client, &mut events, populated).await;
     assert_eq!(assertions(&populated_inspection).total_assertions(), 2);
     for id in [memory, populated] {
@@ -1039,7 +1057,13 @@ async fn derivations_follow_assertion_lifecycle() {
         support_assertions::forget_hard(&mut client, id).await;
     }
     server.stop().await;
-    support_assertions::replay_replacement(dir.path(), &prior_records, memory, populated, D29);
+    support_assertions::replay_replacement(
+        dir.path(),
+        &prior_records,
+        memory,
+        populated,
+        BEACH_TRIP_TURN,
+    );
 
     let (server, mut client) = script.boot(dir.path()).await;
     assert_hidden(&mut client, SPACE, memory).await;
@@ -1051,19 +1075,19 @@ async fn derivations_follow_assertion_lifecycle() {
 #[tokio::test]
 async fn memory_fields_not_in_text() {
     let script = Script::new().await;
-    script.set(D29, &[], |_| vec![]);
+    script.set(BEACH_TRIP_TURN, &[], |_| vec![]);
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
     client.create_space(SIBLING, "test-reader").await;
-    let context = d29_source();
-    let memory = encode(&mut client, D29, Some(context.clone())).await;
+    let context = beach_trip_source();
+    let memory = encode(&mut client, BEACH_TRIP_TURN, Some(context.clone())).await;
     let inspected = settled(&mut client, &mut events, memory).await;
-    assert_eq!(inspected.text, D29);
+    assert_eq!(inspected.text, BEACH_TRIP_TURN);
     let stored = inspected
         .source_context
         .as_ref()
         .unwrap()
-        .validate(D29)
+        .validate(BEACH_TRIP_TURN)
         .unwrap();
     assert_eq!(stored.creator(), context.creator());
     assert_eq!(stored.audience(), context.audience());
@@ -1071,7 +1095,7 @@ async fn memory_fields_not_in_text() {
     assert_eq!(stored.attachments(), context.attachments());
     assert_eq!(stored, context);
     let record = inspected.artifact.record.as_ref().unwrap();
-    assert_eq!(record.text_len as usize, D29.len());
+    assert_eq!(record.text_len as usize, BEACH_TRIP_TURN.len());
     assert_eq!(record.created_at, context.created_at().map(Into::into));
     assert!(record.ingested_at > 0);
     let memory_terms = &inspected
@@ -1087,9 +1111,9 @@ async fn memory_fields_not_in_text() {
     );
     assert_hidden(&mut client, SIBLING, memory).await;
 
-    let control = encode(&mut client, D29, None).await;
+    let control = encode(&mut client, BEACH_TRIP_TURN, None).await;
     let control = settled(&mut client, &mut events, control).await;
-    assert_eq!(control.text, D29);
+    assert_eq!(control.text, BEACH_TRIP_TURN);
     assert_eq!(control.source_context, None);
     let control_record = control.artifact.record.as_ref().unwrap();
     assert_eq!(control_record.created_at, None);
@@ -1099,7 +1123,10 @@ async fn memory_fields_not_in_text() {
         control.artifact.keyword_fields
     );
     assert_eq!(inspected.artifact.vector, control.artifact.vector);
-    assert_eq!(script.embedding_inputs(), [D29, D29]);
+    assert_eq!(
+        script.embedding_inputs(),
+        [BEACH_TRIP_TURN, BEACH_TRIP_TURN]
+    );
 
     const UTTERANCE: &str = "Maintenance log: Pump P7 shut down.";
     const EVIDENCE: &str = "Pump P7 shut down";

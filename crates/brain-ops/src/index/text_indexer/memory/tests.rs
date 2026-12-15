@@ -201,7 +201,7 @@ fn speaker_field_does_not_change_text_statistics() {
                     questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
-                    created_at_unix_ms: 0,
+                    ingested_at: 0,
                     session: 0,
                 })
                 .await
@@ -253,7 +253,7 @@ fn dispatch_upsert_then_query_returns_hit() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -292,7 +292,7 @@ fn question_terms_retrieve_the_memory_and_empty_questions_do_not() {
                 questions: vec!["Which nebula has the unusual designation?".into()],
                 space: home_space(),
                 kind: MemoryKind::Episodic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -313,7 +313,7 @@ fn question_terms_retrieve_the_memory_and_empty_questions_do_not() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -355,7 +355,7 @@ fn forget_removes_doc() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -410,7 +410,7 @@ fn hard_forget_purges_text_from_segments() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -423,7 +423,7 @@ fn hard_forget_purges_text_from_segments() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -473,7 +473,7 @@ fn soft_forget_tombstones_but_retains_bytes() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -486,7 +486,7 @@ fn soft_forget_tombstones_but_retains_bytes() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -531,7 +531,7 @@ fn commit_by_time_flushes_below_n() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -568,7 +568,7 @@ fn commit_by_count_flushes_at_n() {
                     questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
-                    created_at_unix_ms: 0,
+                    ingested_at: 0,
                     session: 0,
                 })
                 .await
@@ -612,7 +612,7 @@ fn commit_payload_survives_reopen() {
                     questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
-                    created_at_unix_ms: 0,
+                    ingested_at: 0,
                     session: 0,
                 })
                 .await
@@ -649,7 +649,7 @@ fn dispatching_without_drain_eventually_blocks() {
             questions: Vec::new(),
             space: home_space(),
             kind: MemoryKind::Episodic,
-            created_at_unix_ms: 0,
+            ingested_at: 0,
             session: 0,
         };
         dispatcher
@@ -696,7 +696,7 @@ fn upsert_round_trips_metadata_fields() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Semantic,
-                created_at_unix_ms: 1_700_000_000_000,
+                ingested_at: 1_700_000_000_000_000_123,
                 session: 0,
             })
             .await
@@ -718,7 +718,8 @@ fn upsert_round_trips_metadata_fields() {
             .expect("search");
         assert_eq!(top.len(), 1);
 
-        let doc: TantivyDocument = searcher.doc(top[0].1).expect("doc");
+        let addr = top[0].1;
+        let doc: TantivyDocument = searcher.doc(addr).expect("doc");
         let stored_id_bytes = doc
             .get_first(mem_id_field)
             .and_then(|v| v.as_bytes())
@@ -726,6 +727,15 @@ fn upsert_round_trips_metadata_fields() {
         let stored_id_arr: [u8; 16] = stored_id_bytes.try_into().expect("16 bytes");
         let stored_id = MemoryId::from_raw(u128::from_be_bytes(stored_id_arr));
         assert_eq!(stored_id, id);
+        assert_eq!(
+            searcher
+                .segment_reader(addr.segment_ord)
+                .fast_fields()
+                .u64("ingested_at")
+                .expect("ingestion timestamp fast field")
+                .first(addr.doc_id),
+            Some(1_700_000_000_000_000_123)
+        );
 
         // Suppress unused-path warning on macOS-non-linux builds
         let _ = Path::new(".");
@@ -756,7 +766,7 @@ fn reindex_with_questions_replaces_the_doc_without_duplicating_it() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Semantic,
-                created_at_unix_ms: 1_700_000_123_456,
+                ingested_at: 1_700_000_123_456_789_000,
                 session: 37,
             })
             .await
@@ -811,14 +821,14 @@ fn reindex_with_questions_replaces_the_doc_without_duplicating_it() {
         assert_eq!(count_kind_hits(&handle.index, kind_field, 1), 1);
         assert_eq!(count_kind_hits(&handle.index, kind_field, 0), 0);
 
-        // `created_at` and `session` are fast fields.
+        // `ingested_at` and `session` are fast fields.
         let segment = searcher.segment_reader(top[0].1.segment_ord);
         let fast = segment.fast_fields();
         assert_eq!(
-            fast.u64("created_at")
-                .expect("created_at fast")
+            fast.u64("ingested_at")
+                .expect("ingested_at fast")
                 .first(top[0].1.doc_id),
-            Some(1_700_000_123_456)
+            Some(1_700_000_123_456_789_000)
         );
         assert_eq!(
             fast.u64("session")
@@ -926,7 +936,7 @@ fn end_to_end_indexer_to_retriever() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -1009,7 +1019,7 @@ fn live_retriever_observes_commit_via_shared_generation() {
                     questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
-                    created_at_unix_ms: 0,
+                    ingested_at: 0,
                     session: 0,
                 })
                 .await
@@ -1121,7 +1131,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -1156,7 +1166,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
             doc.add_bytes(schema.get_field("memory_id").unwrap(), &2u128.to_be_bytes());
             doc.add_text(schema.get_field("text").unwrap(), "beta");
             doc.add_u64(schema.get_field("kind").unwrap(), 0);
-            doc.add_u64(schema.get_field("created_at").unwrap(), 0);
+            doc.add_u64(schema.get_field("ingested_at").unwrap(), 0);
             doc.add_u64(schema.get_field("session").unwrap(), 0);
             w.add_document(doc).expect("add beta");
             w.commit().expect("commit beta");
@@ -1184,7 +1194,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -1263,7 +1273,7 @@ fn a_space_whose_writer_cannot_be_built_does_not_stop_the_others() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -1280,7 +1290,7 @@ fn a_space_whose_writer_cannot_be_built_does_not_stop_the_others() {
                 questions: Vec::new(),
                 space: other.space(),
                 kind: MemoryKind::Episodic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -1329,7 +1339,7 @@ fn a_write_in_one_space_is_indexed_there_and_invisible_from_another() {
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Semantic,
-                created_at_unix_ms: 0,
+                ingested_at: 0,
                 session: 0,
             })
             .await
@@ -1422,7 +1432,7 @@ fn closing_a_space_releases_the_cache_and_preserves_files_until_retirement() {
                     questions: Vec::new(),
                     space,
                     kind: MemoryKind::Episodic,
-                    created_at_unix_ms: 0,
+                    ingested_at: 0,
                     session: 0,
                 })
                 .await

@@ -36,11 +36,11 @@ use brain_storage::SpaceIdentity;
 use redb::ReadableTable;
 use serde_json::{json, Value};
 
-#[allow(dead_code, unused_imports)]
-mod support_304;
 #[allow(dead_code)]
 mod support_assertions;
 mod support_derived;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
 use support_assertions::{
@@ -450,7 +450,7 @@ fn assert_atomic_replay(
 }
 
 #[tokio::test]
-async fn links_preserve_scoped_identity_and_order() {
+async fn assertion_links_preserve_scoped_identity_and_order() {
     let script = Script::new().await;
     script.set(VALID, &[], |_| vec![]);
     let dir = tempfile::tempdir().unwrap();
@@ -730,7 +730,7 @@ fn assert_scoped_replacement(
 }
 
 #[tokio::test]
-async fn links_refuse_invalid_targets() {
+async fn assertion_links_refuse_invalid_targets() {
     use AdmissionDisposition::{Admitted, Dropped};
     use AdmissionReason::{CyclicReference, InvalidLink, InvalidReference};
 

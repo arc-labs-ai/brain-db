@@ -38,16 +38,16 @@ use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-#[allow(dead_code, unused_imports)]
-mod support_304;
 #[allow(dead_code)]
 mod support_assertions;
 mod support_derived;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
-use support_304::Provider;
 use support_assertions::{compose_prompt, compose_response, declared_proposal};
 use support_derived::{read_one_frame, Space, FLAG_EOS, POLL_DEADLINE, POLL_INTERVAL};
+use support_extraction_provider::Provider;
 
 const NAMESPACE: &str = "tenant_rebuild";
 const TARGET: Space = Space::new(NAMESPACE, "target");

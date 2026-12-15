@@ -154,6 +154,7 @@ pub struct LexicalFilters {
     pub statement_kind: Option<StatementKind>,
     pub predicate_id: Option<u32>,
     pub confidence_bucket: Option<RangeInclusive<u8>>,
+    /// Inclusive Unix-millisecond buckets over the memory's ingestion stamp.
     pub created_at_ms: Option<RangeInclusive<u64>>,
     pub extracted_at_ms: Option<RangeInclusive<u64>>,
     /// An explicit normalized speaker name in memory text.
@@ -943,9 +944,9 @@ fn build_query(
             }
             if let Some(range) = f.created_at_ms.as_ref() {
                 let field = schema
-                    .get_field("created_at")
-                    .map_err(|e| LexicalError::Internal(format!("created_at field: {e}")))?;
-                clauses.push(filter_clause(range_query_u64(field, range)));
+                    .get_field("ingested_at")
+                    .map_err(|e| LexicalError::Internal(format!("ingested_at field: {e}")))?;
+                clauses.push(filter_clause(ingested_at_range_query(field, range)));
             }
             if !f.session_ids.is_empty() {
                 let field = schema
@@ -1209,6 +1210,21 @@ fn add_content_clauses(
             }
         }
     }
+}
+
+fn ingested_at_range_query(
+    field: tantivy::schema::Field,
+    millis: &RangeInclusive<u64>,
+) -> Box<dyn Query> {
+    const NANOS_PER_MILLI: u64 = 1_000_000;
+    let Some(start) = millis.start().checked_mul(NANOS_PER_MILLI) else {
+        return Box::new(EmptyQuery);
+    };
+    let end = millis
+        .end()
+        .saturating_mul(NANOS_PER_MILLI)
+        .saturating_add(NANOS_PER_MILLI - 1);
+    range_query_u64(field, &(start..=end))
 }
 
 fn range_query_u64(field: tantivy::schema::Field, range: &RangeInclusive<u64>) -> Box<dyn Query> {

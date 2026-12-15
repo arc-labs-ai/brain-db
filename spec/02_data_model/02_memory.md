@@ -73,19 +73,29 @@ through recovery.
   stays civil. An explicit Unix instant retains its absolute basis. A
   segment can supply its own `created_at` and `creator` over a cited span.
   Agreement among covering segment times supplies the segment time.
-  Conflicting covering times leave the anchor unresolved. With no covering
-  segment time the memory's source creation time applies, if supplied.
+  Conflicting covering times leave the source-clock reference unresolved.
+  With no covering segment time the memory's source creation time applies,
+  if supplied.
 - **Brain `ingested_at`** is the mandatory audit and timeline stamp in Unix
   nanoseconds, assigned when Brain accepts the write and preserved through
   replay. Missing source time remains absent. Ingest and extraction clocks
   never supply source or assertion time.
 - **Assertion `time`** describes when one fact happens or holds. An event
   can fall within an interval, and a state can hold over an interval. Each
-  assertion can have its own time with precision, zone, approximation,
-  source citation and an optional anchor to another assertion. Open and
-  unknown bounds are distinct. The source creation time can anchor a
-  relative expression, and an unresolved time retains its cited expression
-  and any recorded provenance.
+  assertion can have its own time with precision, zone, approximation and
+  source citation. Open and unknown bounds are distinct.
+
+A relative-time proposal such as “yesterday” can name `created_at` as its
+reference. This refers to the source creation time applicable to the
+citation, including a covering segment's time when supplied. The stored time
+retains the cited expression and any normalized value, with `anchor` null.
+When the time remains unresolved, `value` is null.
+
+An assertion-relative proposal such as “ten minutes after the backup”
+references another assertion. Its stored `TimeAnchor` carries the target's
+scoped assertion ID (memory, derivation generation and ordinal), the relation
+and any offset. The target must be a different assertion in the same memory
+derivation.
 
 See the [native source context layout](../04_wire_protocol/05_frame_layouts.md#11-source-context).
 

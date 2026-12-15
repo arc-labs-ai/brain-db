@@ -49,7 +49,7 @@ pub enum MemoryTextOp {
         questions: Vec<String>,
         space: SpaceId,
         kind: MemoryKind,
-        created_at_unix_ms: u64,
+        ingested_at: u64,
         /// Session/conversation scope tag indexed as a tantivy fast
         /// field so the read funnel can pre-filter on it.
         session: u64,
@@ -406,7 +406,7 @@ pub struct MemoryDocument {
     questions: Vec<String>,
     space: SpaceId,
     kind: MemoryKind,
-    created_at_unix_ms: u64,
+    ingested_at: u64,
     session: SessionId,
     record_time_ns: Option<u64>,
     entities: Vec<EntityId>,
@@ -455,7 +455,7 @@ impl MemoryDocument {
             questions: Vec::new(),
             space: SpaceId::from(meta.space_id_bytes),
             kind: kind_from_u64(u64::from(meta.kind))?,
-            created_at_unix_ms: meta.ingested_at / 1_000_000,
+            ingested_at: meta.ingested_at,
             session: SessionId(meta.session_id),
             record_time_ns: Some(meta.ingested_at),
             entities: memory_entities(txn, meta, entity_keys)?,
@@ -470,7 +470,7 @@ impl MemoryDocument {
             speaker: self.speaker,
             questions: self.questions,
             kind: self.kind,
-            created_at_unix_ms: self.created_at_unix_ms,
+            ingested_at: self.ingested_at,
             session: self.session.raw(),
         }
     }
@@ -583,7 +583,7 @@ pub struct MemoryDocumentFields {
     text: Field,
     speaker: Field,
     kind: Field,
-    created_at: Field,
+    ingested_at: Field,
     session: Field,
     record_time: Field,
     entity: Field,
@@ -602,7 +602,7 @@ impl MemoryDocumentFields {
             text: get("text")?,
             speaker: get("speaker")?,
             kind: get("kind")?,
-            created_at: get("created_at")?,
+            ingested_at: get("ingested_at")?,
             session: get("session")?,
             record_time: get("record_time_ns")?,
             entity: get("entity_id")?,
@@ -621,7 +621,7 @@ impl MemoryDocumentFields {
             }
         }
         doc.add_u64(self.kind, kind_to_u64(memory.kind));
-        doc.add_u64(self.created_at, memory.created_at_unix_ms);
+        doc.add_u64(self.ingested_at, memory.ingested_at);
         doc.add_u64(self.session, memory.session.raw());
         if let Some(time) = memory.record_time_ns {
             doc.add_u64(self.record_time, time);
@@ -1361,7 +1361,7 @@ fn apply_unstamped(
             questions,
             space,
             kind,
-            created_at_unix_ms,
+            ingested_at,
             session,
         } => {
             let document = MemoryDocument {
@@ -1371,7 +1371,7 @@ fn apply_unstamped(
                 questions,
                 space,
                 kind,
-                created_at_unix_ms,
+                ingested_at,
                 session: SessionId(session),
                 record_time_ns: None,
                 entities: Vec::new(),

@@ -2,9 +2,9 @@
 
 #[allow(dead_code, unused_imports)]
 mod receipt_support;
-#[allow(dead_code, unused_imports)]
-mod support_304;
 mod support_derived;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
 use std::collections::BTreeMap;
@@ -53,8 +53,8 @@ use brain_storage::wal::{Lsn, WalReader, WalRecordKind};
 use brain_storage::SpaceIdentity;
 use redb::{ReadableTable, ReadableTableMetadata};
 use serde_json::{json, Value};
-use support_304::Provider;
 use support_derived::{active_records, namespace_paths, Client, Space, POLL_DEADLINE};
+use support_extraction_provider::Provider;
 use support_harness::{KeywordDispatcher, ProviderKey, Server};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;

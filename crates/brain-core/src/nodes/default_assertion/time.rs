@@ -47,20 +47,25 @@ pub struct AssertionTime {
     /// - System event "Backup completed at 10:05Z" → `approximate=false`.
     approximate: bool,
 
-    /// An assertion-relative time constraint when supplied.
+    /// A stored temporal relation to another assertion.
+    ///
+    /// A source-clock proposal uses the applicable segment or memory `created_at`
+    /// as its reference. The stored time keeps the cited expression and any
+    /// normalized value, with this field unset.
     ///
     /// - Ticket "Deploy 10 min after backup" → `anchor.target=backup, anchor.relation=after`.
     /// - Clinical note "Pain until discharge" → `anchor.target=discharge, anchor.relation=until`.
     anchor: Option<TimeAnchor>,
 }
 
-/// A temporal relation to a scoped assertion, with an optional duration.
+/// A stored temporal relation to another assertion, with an optional duration.
 ///
 /// - Ticket "Deploy 10 min after backup" → `target=backup, relation=after, offset=exact(PT10M)`.
 /// - Clinical note "Pain until discharge" → `target=discharge, relation=until, offset=absent`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TimeAnchor {
     /// The scoped ID of the assertion that supplies the reference interval.
+    /// The ID carries the memory, derivation generation, and assertion ordinal.
     ///
     /// - Ticket "Deploy 10 min after backup" → `target=backup assertion`.
     /// - Clinical note "Pain until discharge" → `target=discharge assertion`.

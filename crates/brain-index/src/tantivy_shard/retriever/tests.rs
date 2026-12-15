@@ -71,9 +71,9 @@ fn write_memory(
     id: MemoryId,
     text: &str,
     kind: MemoryKind,
-    created_at_ms: u64,
+    ingested_at: u64,
 ) {
-    write_memory_in_session(shard, id, text, kind, created_at_ms, 0);
+    write_memory_in_session(shard, id, text, kind, ingested_at, 0);
 }
 
 /// Index a memory into one session. The production indexer stamps `session` on
@@ -85,14 +85,14 @@ fn write_memory_in_session(
     id: MemoryId,
     text: &str,
     kind: MemoryKind,
-    created_at_ms: u64,
+    ingested_at: u64,
     session: u64,
 ) {
     let schema = shard.memory_text.index.schema();
     let id_field = schema.get_field("memory_id").unwrap();
     let text_field = schema.get_field("text").unwrap();
     let kind_field = schema.get_field("kind").unwrap();
-    let created_field = schema.get_field("created_at").unwrap();
+    let ingested_at_field = schema.get_field("ingested_at").unwrap();
     let session_field = schema.get_field("session").unwrap();
 
     let mut writer = shard
@@ -111,7 +111,7 @@ fn write_memory_in_session(
             MemoryKind::Consolidated => 2,
         },
     );
-    doc.add_u64(created_field, created_at_ms);
+    doc.add_u64(ingested_at_field, ingested_at);
     doc.add_u64(session_field, session);
     writer.add_document(doc).expect("add doc");
     writer.commit().expect("commit");
@@ -515,21 +515,21 @@ fn created_at_range_filter_narrows() {
         MemoryId::pack(0, 1, 0),
         "hello",
         MemoryKind::Episodic,
-        100,
+        199_999_999,
     );
     write_memory(
         &shard,
         MemoryId::pack(0, 2, 0),
         "hello",
         MemoryKind::Episodic,
-        500,
+        800_999_999,
     );
     write_memory(
         &shard,
         MemoryId::pack(0, 3, 0),
         "hello",
         MemoryKind::Episodic,
-        900,
+        801_000_000,
     );
 
     let result = retriever
@@ -550,6 +550,7 @@ fn created_at_range_filter_narrows() {
         .expect("retrieve");
 
     assert_eq!(result.len(), 1, "exactly the middle doc should match");
+    assert!(matches!(result[0].id, RankedItemId::Memory(id) if id.slot() == 2));
 }
 
 // ---------------------------------------------------------------------------

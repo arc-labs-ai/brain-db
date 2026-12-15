@@ -10,14 +10,16 @@ How Brain restricts ANN search to a subset of memories, and what the closed set 
 - **`include_tombstoned`** — `false` on the RECALL path, which excludes soft-forgotten rows at the source.
 - **`space_ids`** — a set; empty admits every space on the shard.
 - **`memory_kind`** — one of Episodic, Semantic, Consolidated.
-- **`created_at_ms`** — an inclusive range over the row's creation time in milliseconds.
+- **`created_at_ms`** — an inclusive range of Unix-millisecond buckets for the
+  row's Brain acceptance stamp. The row stores `ingested_at` in Unix nanoseconds.
 - **`session_ids`** — a set of session ids; empty admits every session.
 
 Statement-scoped searches additionally carry `statement_kind`, `predicate_id`, `confidence_bucket` and `extracted_at_ms`. Naming one of those on a memory-scoped search is a `QueryParseFailed` refusal, not a silently ignored field — and the reverse holds for `memory_kind` on a statement scope.
 
 **What is not in this filter set.** There is no model-fingerprint filter anywhere: a memory's `embedding_model_fp` is stored on its row and in its arena slot, but no read path compares it to anything — cross-model exclusion is not implemented as a search filter.
 
-There is also no MemoryId-range filter, and there cannot be one keyed on time: a `MemoryId` packs `shard_id`, `slot_id` and `version` with no timestamp in it. Time filtering goes through `created_at_ms` against the row, which is a real field.
+A `MemoryId` packs `shard_id`, `slot_id` and `version`. Time filtering uses
+the row's `ingested_at` field.
 
 `RECALL` does carry a `salience_floor`, and `age_bound_unix_nanos` as an event-time lower bound — but neither reaches this lane. They are applied by the recall handler against the rows it has already retrieved, so they trim the answer rather than narrowing the graph walk.
 
@@ -44,7 +46,7 @@ The retriever opens one read transaction and one `memories` table handle, then b
 2. Not active and `include_tombstoned` is false → refuse.
 3. `space_filter` non-empty and the row's space is not in it → refuse.
 4. `kind_filter` set and the row's kind differs → refuse.
-5. `created_range` set and the row's creation millisecond falls outside → refuse.
+5. `created_range` set and the row's ingestion millisecond falls outside → refuse.
 6. `session_filter` non-empty and the row's session is not in it → refuse.
 
 A candidate whose row cannot be read at all is refused. One transaction serves the whole search, including the companion HyPE probe, which runs the same predicate over its own hits.
@@ -53,7 +55,7 @@ Cost is bounded by HNSW visits rather than by corpus size, which is what makes a
 
 ## 4. The session filter costs nothing extra
 
-The closure already reads the full `MemoryMetadata` row for the space, kind and created-at checks, so `session_id` is a field it already has in hand. There is no inverted session index in the metadata store and none is needed on this path.
+The closure already reads the full `MemoryMetadata` row for the space, kind and ingestion-time checks, so it has `session_id` in hand.
 
 On the lexical side, session **is** an indexed field: `memory_text.tantivy/`'s schema carries `session` as `INDEXED | FAST`, so the lexical lane narrows by session as a term filter before scoring (see [`../10_metadata/06_tantivy_layout.md`](../10_metadata/06_tantivy_layout.md) §2).
 

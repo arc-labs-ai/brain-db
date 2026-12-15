@@ -193,6 +193,7 @@ pub struct SemanticFilters {
     pub statement_kind: Option<StatementKind>,
     pub predicate_id: Option<PredicateId>,
     pub confidence_bucket: Option<RangeInclusive<u8>>,
+    /// Inclusive Unix-millisecond buckets over the memory's ingestion stamp.
     pub created_at_ms: Option<RangeInclusive<u64>>,
     pub extracted_at_ms: Option<RangeInclusive<u64>>,
     /// Front-gate scope tag: when non-empty, the closure restricts

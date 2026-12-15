@@ -86,7 +86,7 @@
           {
             "memory_id": 554597137599862185103829630976,
             "text": "What does Ana like?",
-            "ingested_at": 1700000000023,
+            "ingested_at": 1700000000023000000,
             "speaker": "Bo",
             "matched": false
           },
@@ -151,7 +151,7 @@
                 "text": "yesterday"
               }
             },
-            "ingested_at": 1700000000123,
+            "ingested_at": 1700000000123000000,
             "speaker": null,
             "matched": true
           }
@@ -179,7 +179,7 @@
           34
         ],
         "session_id": 1,
-        "ingested_at": 1700000000123,
+        "ingested_at": 1700000000123000000,
         "last_accessed_at_unix_nanos": 0,
         "edges": null,
         "contributing_retrievers": [

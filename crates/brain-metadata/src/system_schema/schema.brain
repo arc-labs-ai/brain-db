@@ -620,12 +620,17 @@ define extractor classifier {
 # time.approximate records whether the time is approximate.
 # Chat "Arrived around noon." → time.approximate=true.
 # System event "Starts at 14:05:03Z." → time.approximate=false.
-# TimeAnchor relates a cited time to another assertion or source creation.
-# Ticket "Deploy ten minutes after the backup." → anchor={target:backup,relation:after,offset:{exact:"PT10M"}}.
-# Chat "I left yesterday." with a known creation time → anchor.target=created_at.
-# anchor.target identifies the assertion or creation time used as the reference.
-# Clinical note "Retest after discharge." with discharge id 1 → anchor.target=1.
-# Email "We met yesterday." with a known message time → anchor.target=created_at.
+# A source-clock proposal names "created_at" to refer to the source time applicable to its citation.
+# The stored time keeps the citation and any normalized value. Its anchor is null.
+# proposal.anchor.target names the source clock when the relative expression refers to source creation.
+# Chat "I left yesterday." written on April 2, 2026 → proposal.anchor.target="created_at", stored time.value="2026-04-01", stored time.anchor=null when normalized.
+# Email "We met yesterday." with no source creation time → proposal.anchor.target="created_at", stored time.text="yesterday", stored time.value=null, stored time.anchor=null.
+# TimeAnchor stores a temporal relation to another assertion.
+# Ticket "Deploy ten minutes after the backup." → anchor={target:<backup assertion id>,relation:after,offset:{exact:"PT10M"}}.
+# Clinical note "Pain until discharge." → anchor={target:<discharge assertion id>,relation:until,offset:null}.
+# anchor.target is the scoped assertion ID, including memory, derivation generation and ordinal.
+# Clinical note "Retest after discharge." → anchor.target=<discharge assertion id>.
+# Email "Restart after the transfer." → anchor.target=<transfer assertion id>.
 # anchor.relation gives the temporal relationship to the reference.
 # Ticket "Deploy after the backup." → anchor.relation=after.
 # Research note "Measure during incubation." → anchor.relation=during.
@@ -672,9 +677,9 @@ define extractor classifier {
 # created_at.zone preserves the supplied zone when known.
 # Email "I approve." sent at 10:00+02:00 → created_at.zone=offset("+02:00").
 # Research note "Samples filed." stamped 14:00 Asia/Tokyo → created_at.zone=iana("Asia/Tokyo").
-# ingested_at is Brain's clock at memory acceptance, in Unix milliseconds.
-# System event "Backup completed." accepted at Unix millisecond 1775124000000 → ingested_at=1775124000000.
-# Transaction "Refund issued." accepted at Unix millisecond 1775124001000 → ingested_at=1775124001000.
+# ingested_at is Brain's clock at memory acceptance, in Unix nanoseconds.
+# System event "Backup completed." → ingested_at=1775124000000000123 at acceptance.
+# Transaction "Refund issued." → ingested_at=1775124001000000456 at acceptance.
 # SourceContext.creator identifies the original producer.
 # Email "I approve." authored by Mira → creator=Mira.
 # Sensor "Pressure 7 kPa." produced by Station 4 → creator=Station 4.

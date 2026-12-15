@@ -180,7 +180,7 @@ context. The summaries and page events omit source and model text.
 
 ## 6. Contract coverage
 
-The `schema_d11` target covers DSL round-trips, reference closure and typed
+The `schema_declarations` target covers DSL round-trips, reference closure and typed
 diagnostics. The `schema_rederivation` target covers authorized exact-space
 activation, dry run and replay, bounded progress, generation fencing and
 crash-safe replacement.

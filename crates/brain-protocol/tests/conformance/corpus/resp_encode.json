@@ -90,7 +90,7 @@
     ],
     "session_id": 1,
     "kind": 0,
-    "ingested_at": 1700000000123,
+    "ingested_at": 1700000000123000000,
     "edges_out_count": 1,
     "embedding_model_fp": [
       51,

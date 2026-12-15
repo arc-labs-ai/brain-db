@@ -1,9 +1,9 @@
 #![cfg(target_os = "linux")]
 
-#[allow(dead_code, unused_imports)]
-mod support_304;
 mod support_derived;
 mod support_exchange;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
 use std::collections::BTreeSet;
@@ -41,11 +41,11 @@ use brain_server::config;
 use ciborium::Value;
 use serde::Serialize;
 use serde_json::{json, Value as JsonValue};
-use support_304::Provider;
 use support_derived::{
     active_records, memory_bytes, read_one_frame, Client, Space, FLAG_EOS, POLL_DEADLINE,
     POLL_INTERVAL,
 };
+use support_extraction_provider::Provider;
 use support_harness::{operation_payload, KeywordDispatcher, ProviderKey, Server};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;

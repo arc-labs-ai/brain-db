@@ -192,7 +192,8 @@ const STORED_SCHEMA_GENERATION: SchemaGenerationId = SchemaGenerationId::from_by
 const INSPECT_MEMORY: MemoryId = MemoryId::pack(7, 42, 3);
 const INSPECT_TEXT: &str = "niraj works on brain";
 const INSPECT_FACT: &str = "Niraj works on Brain.";
-const INGESTED_AT: u64 = 1_700_000_000_123;
+// Fixed Brain acceptance time in Unix nanoseconds.
+const INGESTED_AT: u64 = 1_700_000_000_123_000_000;
 /// Fixed statement event time — 2026-01-01T00:00:00Z in unix nanos.
 const EVENT_AT: u64 = 1_767_225_600_000_000_000;
 
@@ -2058,7 +2059,7 @@ define predicate calibrated {
                     text: "What does Ana like?".into(),
                     created_at: None,
                     promoted_assertion: None,
-                    ingested_at: INGESTED_AT - 100,
+                    ingested_at: INGESTED_AT - 100_000_000,
                     speaker: Some("Bo".into()),
                     matched: false,
                 },
@@ -4995,7 +4996,7 @@ define predicate calibrated {
         space_id: SPACE,
         session_id: 9,
         kind: MemoryKindWire::Semantic,
-        ingested_at: INGESTED_AT + 77,
+        ingested_at: INGESTED_AT + 77_000_000,
         edges_out_count: 5,
         embedding_model_fp: FP,
         pending_stages: vec![StageKind::Extractor, StageKind::AutoEdge],

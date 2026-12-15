@@ -45,7 +45,7 @@ pub enum LexicalChange {
         speaker: Option<String>,
         questions: Vec<String>,
         kind: MemoryKind,
-        created_at_unix_ms: u64,
+        ingested_at: u64,
         session: u64,
     },
     /// A memory was forgotten. Its document is removed; a hard forget also
@@ -176,7 +176,7 @@ impl LexicalChange {
         text: String,
         speaker: Option<String>,
         kind: MemoryKind,
-        created_at_unix_nanos: u64,
+        ingested_at: u64,
         session: SessionId,
     ) -> Self {
         Self::MemoryWritten {
@@ -186,7 +186,7 @@ impl LexicalChange {
             speaker,
             questions: Vec::new(),
             kind,
-            created_at_unix_ms: created_at_unix_nanos / 1_000_000,
+            ingested_at,
             session: session.raw(),
         }
     }
@@ -390,7 +390,7 @@ impl LexicalUpdates {
                 speaker,
                 questions,
                 kind,
-                created_at_unix_ms,
+                ingested_at,
                 session,
             } => {
                 memory_op(MemoryTextOp::Upsert {
@@ -400,7 +400,7 @@ impl LexicalUpdates {
                     questions,
                     space,
                     kind,
-                    created_at_unix_ms,
+                    ingested_at,
                     session,
                 })
                 .await

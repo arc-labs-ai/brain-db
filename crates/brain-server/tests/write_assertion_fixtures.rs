@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 
-#[allow(dead_code, unused_imports)]
-mod support_304;
 mod support_derived;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,8 +51,8 @@ use brain_server::shard::{
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use support_304::Provider;
 use support_derived::{active_records, Client, Space, POLL_DEADLINE, POLL_INTERVAL};
+use support_extraction_provider::Provider;
 use support_harness::Server;
 
 const ORACLES: &str = include_str!("fixtures/write_assertions.json");
@@ -271,12 +271,12 @@ fn bundle() -> (BTreeMap<String, Case>, Value, String) {
     let single: Value = serde_json::from_str(&bundle.oracles["single"]).unwrap();
     let historical: Value = serde_json::from_str(&bundle.oracles["historical"]).unwrap();
     let clinic = sidecar["fixtures"].as_array().unwrap().last().unwrap();
-    let d29 = json!({
+    let beach_trip = json!({
         "id": "D29:6", "text": single["source"]["text"],
         "must_not_be_entities": single["must_not_be_entities"],
     });
     let controls = [
-        d29,
+        beach_trip,
         json!({"id": "stage-controls",
             "must_not_be_entities": ["Isla Gris", "ayer"]}),
         json!({"id": "F13-control", "text": clinic["text"], "must_not_be_entities": ["hives"]}),
@@ -1264,7 +1264,7 @@ async fn verify_relations(
     );
 }
 
-fn verify_d29_event(view: &MemoryInspectResponse, case: &Case, historical: &Value) {
+fn verify_grounded_beach_trip_event(view: &MemoryInspectResponse, case: &Case, historical: &Value) {
     let canonical = &asserted(view).assertions()[0];
     assert!(matches!(
         canonical.roles()[0].value,
@@ -1373,7 +1373,7 @@ async fn native_write_assertion_fixtures() {
         let prompt = prompt_for(&prompts, id, locale);
         check_view(&mut client, PRIMARY, case, &view, &prompt, false).await;
         if id == "D29:6" {
-            verify_d29_event(&view, case, &historical);
+            verify_grounded_beach_trip_event(&view, case, &historical);
         }
         if id == "F09" {
             let control = settled(&mut client, SIBLING, case, case.source(None)).await;

@@ -5,7 +5,7 @@ use brain_protocol::{EdgeKindWire, LinkRequest, RecallRequest, RequestBody, Resp
 
 use brain_server::config;
 
-mod support_304;
+mod support_extraction_provider;
 
 mod support_derived;
 mod support_exchange;
@@ -14,8 +14,8 @@ mod support_harness;
 use support_derived::{Client, Space, POLL_DEADLINE, POLL_INTERVAL};
 use support_harness::{KeywordDispatcher, Server};
 
-const SPACE: Space = Space::new("tenant_recall_304", "evidence");
-const SIBLING: Space = Space::new("tenant_recall_304", "sibling");
+const SPACE: Space = Space::new("tenant_recall_evidence", "evidence");
+const SIBLING: Space = Space::new("tenant_recall_evidence", "sibling");
 const SUBJECT: &str = "reader";
 const CUE: &str = "quasar";
 
@@ -89,7 +89,7 @@ async fn link(client: &mut Client, source: u128, target: u128) {
 }
 
 #[tokio::test]
-async fn graph_304_promotes_direct_candidate_and_scores_graph_only_peers() {
+async fn graph_recall_promotes_direct_candidates_and_scores_graph_only_peers() {
     let data = tempfile::tempdir().expect("isolated storage");
     let (server, mut client, _) = boot(data.path()).await;
     let strong = client
@@ -151,7 +151,7 @@ async fn graph_304_promotes_direct_candidate_and_scores_graph_only_peers() {
 }
 
 #[tokio::test]
-async fn graph_304_counts_deterministic_truncation() {
+async fn graph_recall_reports_deterministic_truncation() {
     let data = tempfile::tempdir().expect("isolated storage");
     let (server, mut client, _) = boot(data.path()).await;
     let seed = direct_corpus(&mut client, 1).await[0];
@@ -187,7 +187,7 @@ async fn graph_304_counts_deterministic_truncation() {
 }
 
 #[tokio::test]
-async fn trace_304_is_opt_in_and_scoped_to_the_requested_space() {
+async fn recall_trace_is_opt_in_and_scoped_to_the_requested_space() {
     let data = tempfile::tempdir().expect("isolated storage");
     let (server, mut client, _) = boot(data.path()).await;
     client.create_space(SIBLING, SUBJECT).await;
@@ -215,9 +215,9 @@ async fn trace_304_is_opt_in_and_scoped_to_the_requested_space() {
 }
 
 #[tokio::test]
-async fn recall_304_makes_no_model_calls() {
+async fn recall_uses_published_evidence_without_model_calls() {
     let data = tempfile::tempdir().expect("isolated storage");
-    let provider = support_304::Provider::start(false, false).await;
+    let provider = support_extraction_provider::Provider::start(false, false).await;
     let (server, mut client, embed) = boot_provider(data.path(), &provider).await;
     client.create_space(SPACE, SUBJECT).await;
     let mut events = support_derived::Subscription::open(&server, SPACE).await;
@@ -265,17 +265,22 @@ const CLAIM_CUE: &str = "cobalt";
 const RELATION_CUE: &str = "related";
 const EVIDENCE_QUERIES: [(&str, &str); 3] = [
     ("claim:", CLAIM_CUE),
-    ("question:", support_304::QUESTION),
+    ("question:", support_extraction_provider::QUESTION),
     ("relationship:", RELATION_CUE),
 ];
 
 async fn boot_provider(
     path: &std::path::Path,
-    provider: &support_304::Provider,
+    provider: &support_extraction_provider::Provider,
 ) -> (Server, Client, std::sync::Arc<KeywordDispatcher>) {
     support_harness::install_multi_namespace_bounds();
     let embed = KeywordDispatcher::new(&[("nebula", 0), ("observatory", 0)], [0x34; 16]);
-    embed.fail_texts(&[CUE, CLAIM_CUE, RELATION_CUE, support_304::QUESTION]);
+    embed.fail_texts(&[
+        CUE,
+        CLAIM_CUE,
+        RELATION_CUE,
+        support_extraction_provider::QUESTION,
+    ]);
     let server = support_harness::start_with_real_keystore_and_provider(
         path,
         embed.clone(),
@@ -284,7 +289,7 @@ async fn boot_provider(
             provider: "openai",
             base_url: &provider.base_url,
             model: "fixture-chat",
-            api_key: "sk-fixture-304",
+            api_key: "sk-fixture-recall-evidence",
         },
     )
     .await;
@@ -295,7 +300,7 @@ async fn boot_provider(
 async fn write_organized(server: &Server, client: &mut Client) -> u128 {
     let mut events = support_derived::Subscription::open(server, SPACE).await;
     let id = client
-        .encode(SPACE, SUBJECT, support_304::TURN)
+        .encode(SPACE, SUBJECT, support_extraction_provider::TURN)
         .await
         .memory_id;
     events.wait_for_extraction(&[id]).await;
@@ -425,7 +430,7 @@ fn indexed_documents(
     let dirs = support_harness::offline_lexical_dirs(stores, path);
     let indexes = Arc::new(LexicalIndexes::new(dirs, 1, WriterPermits::new(1)));
     let reader = TantivyLexicalRetriever::new(indexes);
-    [support_304::QUESTION, RELATION_CUE].map(|cue| {
+    [support_extraction_provider::QUESTION, RELATION_CUE].map(|cue| {
         reader
             .retrieve(
                 memory.namespace(),
@@ -443,9 +448,9 @@ fn indexed_documents(
 }
 
 #[tokio::test]
-async fn forget_304_excludes_all_derived_evidence() {
+async fn forget_excludes_all_derived_evidence_from_recall() {
     let data = tempfile::tempdir().expect("isolated storage");
-    let provider = support_304::Provider::start(false, true).await;
+    let provider = support_extraction_provider::Provider::start(false, true).await;
     let (server, mut client, embed) = boot_provider(data.path(), &provider).await;
     client.create_space(SPACE, SUBJECT).await;
     let source = write_organized(&server, &mut client).await;
@@ -457,7 +462,7 @@ async fn forget_304_excludes_all_derived_evidence() {
     expect_votes(&mut client, source).await;
     println!(
         "extraction completions=1, embedding calls carrying the turn={}",
-        embed.calls_matching(|text| text == support_304::TURN)
+        embed.calls_matching(|text| text == support_extraction_provider::TURN)
     );
 
     let seed = client
@@ -520,9 +525,9 @@ async fn forget_304_excludes_all_derived_evidence() {
 }
 
 #[tokio::test]
-async fn replay_304_rebuilds_identical_derived_evidence() {
+async fn replay_rebuilds_identical_derived_recall_evidence() {
     let data = tempfile::tempdir().expect("isolated storage");
-    let provider = support_304::Provider::start(false, true).await;
+    let provider = support_extraction_provider::Provider::start(false, true).await;
     let (server, mut client, _) = boot_provider(data.path(), &provider).await;
     client.create_space(SPACE, SUBJECT).await;
     server.stop().await;
@@ -549,9 +554,9 @@ async fn replay_304_rebuilds_identical_derived_evidence() {
 }
 
 #[tokio::test]
-async fn malformed_304_candidate_leaves_the_encoded_turn_recallable() {
+async fn malformed_assertion_candidate_leaves_the_encoded_turn_recallable() {
     let data = tempfile::tempdir().expect("isolated storage");
-    let provider = support_304::Provider::start(true, true).await;
+    let provider = support_extraction_provider::Provider::start(true, true).await;
     let (server, mut client, _) = boot_provider(data.path(), &provider).await;
     client.create_space(SPACE, SUBJECT).await;
     let source = write_organized(&server, &mut client).await;
@@ -561,7 +566,7 @@ async fn malformed_304_candidate_leaves_the_encoded_turn_recallable() {
         loop {
             let answer = recall(&mut client, evidence_request(CLAIM_CUE)).await;
             if let Some(hit) = answer.memories.iter().find(|hit| hit.memory_id == source) {
-                assert_eq!(hit.text, support_304::TURN);
+                assert_eq!(hit.text, support_extraction_provider::TURN);
                 assert!(!votes(&answer, "claim:", source));
                 assert!(hit.matched_statements.is_empty());
                 return;

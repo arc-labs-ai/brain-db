@@ -30,11 +30,11 @@ use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable};
 use serde_json::{json, Value};
 
-#[allow(dead_code, unused_imports)]
-mod support_304;
 #[allow(dead_code)]
 mod support_assertions;
 mod support_derived;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
 use support_assertions::{

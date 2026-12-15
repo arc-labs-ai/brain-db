@@ -412,13 +412,11 @@ Each opcode has one payload schema. Decode the complete value and refuse fields 
 
 `ENCODE` and `ENCODE_VECTOR_DIRECT` accept the closed
 [source context map](05_frame_layouts.md#11-source-context). An unknown key
-in either request body or its source context is `MalformedPayload`. This
-includes `ingested_at` at either level and retired source keys such as
-`said_at`, `occurred_at_unix_nanos`, `speaker`, `listener`, `document` and
-`locale`. The same rule applies to retired fields inside source submaps,
-including attachment `caption` and `kind`. Field shapes are checked at
-decode. Source constraints that depend on the utterance, such as segment
-span boundaries, are checked during request validation.
+in the request body, source context, or any source submap is
+`MalformedPayload`. Brain assigns `ingested_at` and refuses it as input.
+Field shapes are checked at decode. Source constraints that depend on the
+utterance, such as segment span boundaries, are checked during request
+validation.
 
 **Presence.** Omit an absent `source_context` on requests. A supplied map
 uses empty arrays for `audience`, `attachments` and `segments`, and null
@@ -495,7 +493,9 @@ An EDTF interval can retain open or unknown bounds. `zone` uses the
 discriminants above. `anchor` is null or `{target, relation, offset}` with
 `target` a scoped assertion ID, `relation` one of `before`, `after`,
 `during`, `starts`, `ends`, `until`, and `offset` null, `{exact: duration}`
-or `{at_most: duration}`. Durations are ISO 8601 text. The compact
+or `{at_most: duration}`. Durations are ISO 8601 text. A proposal relative
+to the source's `created_at` is represented here by the cited expression
+and any normalized value, with `anchor` null. The compact
 [promoted assertion time](05_frame_layouts.md#39-recall_resp-0xa1) carries
 posting bounds and citation at the original precision.
 

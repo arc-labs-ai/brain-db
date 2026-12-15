@@ -8,8 +8,8 @@ use brain_metadata::{MetadataDb, OccurrenceRole};
 use brain_protocol::{RecallRequest, RequestBody, ResponseBody};
 use serde_json::{json, Value};
 
-use crate::support_304::Provider;
 use crate::support_derived::{active_records, Client, Space, Subscription};
+use crate::support_extraction_provider::Provider;
 use crate::support_harness::{self, KeywordDispatcher, ProviderKey, Server};
 
 pub const SPACE: Space = Space::new("tenant_occurrence", "evidence");

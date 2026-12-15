@@ -72,7 +72,7 @@ fn build_memory_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<SpaceLexical>) {
     let mem_id = schema.get_field("memory_id").unwrap();
     let text = schema.get_field("text").unwrap();
     let kind = schema.get_field("kind").unwrap();
-    let created = schema.get_field("created_at").unwrap();
+    let created = schema.get_field("ingested_at").unwrap();
 
     let mut writer = lexical
         .memory_text

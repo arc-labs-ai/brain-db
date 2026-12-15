@@ -411,7 +411,7 @@ pub fn memory_text_schema() -> Schema {
     sb.add_text_field("text", TEXT);
     sb.add_text_field("speaker", STRING);
     sb.add_u64_field("kind", INDEXED);
-    sb.add_u64_field("created_at", INDEXED | FAST);
+    sb.add_u64_field("ingested_at", INDEXED | FAST);
     // Context (session/conversation) id — the read-path scope tag that
     // lets the front filter narrow a query to a single context before
     // any expensive stage runs. INDEXED for exact term filter, FAST
@@ -550,7 +550,7 @@ pub fn statements_schema() -> Schema {
     sb.add_bytes_field("derived_source", INDEXED | STORED);
     sb.add_text_field("derived_text", TEXT);
     sb.add_u64_field("derived_session", INDEXED | FAST);
-    sb.add_u64_field("derived_recorded_at", INDEXED | FAST);
+    sb.add_u64_field("derived_recorded_at_unix_nanos", INDEXED | FAST);
     sb.build()
 }
 

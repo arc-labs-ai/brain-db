@@ -194,15 +194,15 @@ pub struct SegmentSource {
     creator: Option<SourceIdentity>,
 }
 
-/// The Brain-owned timestamp of the memory's accepted write.
+/// Brain's acceptance timestamp in Unix nanoseconds.
 ///
 /// - System event "Backup completed" → `ingested_at=Brain commit time`.
 /// - Transaction "Refund issued" → `ingested_at=Brain commit time`.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct IngestedAt(
-    /// The commit clock stamp in milliseconds since the Unix epoch.
+    /// The commit clock stamp in nanoseconds since the Unix epoch.
     ///
-    /// - System event "Backup completed" → `ingested_at=1775124000000 at commit`.
-    /// - Transaction "Refund issued" → `ingested_at=1775124001000 at commit`.
+    /// - System event "Backup completed" → `ingested_at=1775124000000000123`.
+    /// - Transaction "Refund issued" → `ingested_at=1775124001000000456`.
     u64,
 );

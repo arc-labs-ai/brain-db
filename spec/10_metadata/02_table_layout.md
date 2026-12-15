@@ -101,7 +101,9 @@ There is no timestamp anywhere in it. What byte order gives you follows from the
 - **Shard-clustered**, because `shard_id` leads. Not space-clustered — a space's memories are scattered across a shard's slot space.
 - **Approximately creation-ordered within a shard**, because the leading field is constant there and slots come from a monotonic counter, so a later encode gets a higher slot. "Approximately" and not exactly: the counter is seeded from a boot-time high-water scan, and slot retirement leaves gaps.
 
-So a range scan by `MemoryId` approximates creation order within one shard, and that is the only ordering the key provides. "All memories created in the last hour" is **not** a key range — there is no timestamp to synthesize a bound from. It is the `created_at_ms` field on the row, or the `memories_by_space_timeline` index for a per-tenant timeline.
+A range scan by `MemoryId` approximates write order within a shard. To
+read memories accepted within a time range, use the row's Unix-nanosecond
+`ingested_at` field or the per-tenant `memories_by_space_timeline` index.
 
 Other identifiers are genuine UUIDv7s: `EntityId`, `StatementId`, `RelationId`, `AuditId`, `MergeId` and `EvidenceOverflowId`. For those, byte order really is time order.
 

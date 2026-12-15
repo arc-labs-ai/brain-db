@@ -961,7 +961,7 @@ fn compose_input_preserves_created_at_and_omission() {
     )
     .unwrap();
     let dated = Memory {
-        ingested_at: IngestedAt::from_commit_clock(1_700_000_000_000),
+        ingested_at: IngestedAt::from_commit_clock(1_700_000_000_000_000_123),
         source_context: Some(
             SourceContext::new(
                 SourceContextParts {
@@ -982,7 +982,7 @@ fn compose_input_preserves_created_at_and_omission() {
         ..memory("x")
     };
     let recorded_only = Memory {
-        ingested_at: IngestedAt::from_commit_clock(1_684_540_800_000),
+        ingested_at: IngestedAt::from_commit_clock(1_684_540_800_000_000_000),
         ..memory("x")
     };
 

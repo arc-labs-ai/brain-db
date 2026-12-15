@@ -125,7 +125,7 @@ fn assert_observed_on(row: &str, created_at: &SourceTime, midnight_utc: i128) {
 }
 
 #[test]
-fn f01_a1_this_morning() {
+fn this_morning_resolves_to_a_cited_interval() {
     let quote = citation(
         "Ran 5 km in 27 minutes this morning along the Charles River trail.",
         "this morning",
@@ -154,7 +154,7 @@ fn f01_a1_this_morning() {
 }
 
 #[test]
-fn f02_a1_arrival_and_a2_observed_damage() {
+fn arrival_and_observed_damage_resolve_independently() {
     let quote = citation(
         "My order #A-7731 arrived yesterday but the blender lid was cracked.",
         "yesterday",
@@ -179,7 +179,7 @@ fn f02_a1_arrival_and_a2_observed_damage() {
 }
 
 #[test]
-fn f03_a1_deploy_a2_validity_and_a3_approximate_rollback() {
+fn deployment_validity_and_approximate_rollback_keep_distinct_bounds() {
     let text = "The payments-api deploy at 02:10 UTC rolled out v4.2, and checkout error rates rose to 7% until Marco rolled it back about forty minutes later.";
     let created_at = created_at_utc(1_749_721_200);
     let deploy_quote = citation(text, "at 02:10 UTC");
@@ -247,7 +247,7 @@ fn f03_a1_deploy_a2_validity_and_a3_approximate_rollback() {
 }
 
 #[test]
-fn f04_a1_two_weeks_ending_at_created_at_and_a2_observation() {
+fn two_week_state_ends_at_source_creation_and_observation_keeps_its_own_time() {
     let quote = citation(
         "Patient Jorge Ruiz reports chest tightness for the past two weeks, worse when climbing stairs; denies fever.",
         "for the past two weeks",
@@ -282,7 +282,7 @@ fn f04_a1_two_weeks_ending_at_created_at_and_a2_observation() {
 }
 
 #[test]
-fn f05_a1_and_a2_share_an_open_validity_start() {
+fn related_states_share_an_open_validity_start() {
     let text = "Rent for unit 4B goes up from $1,850 to $1,920 starting October 1st, and the parking spot is no longer included.";
     let quote = citation(text, "starting October 1st");
     let created_at = created_at_utc(1_725_037_200);
@@ -346,7 +346,7 @@ fn f05_a1_and_a2_share_an_open_validity_start() {
 }
 
 #[test]
-fn f06_a1_undated_rule_and_a2_missing_agreement_start() {
+fn rules_without_dates_and_agreements_without_starts_stay_unresolved() {
     let text = "Either party may terminate this Agreement on 60 days' written notice, except that Supplier may not terminate during the first contract year.";
     let created_at = created_at_utc(1_684_108_800);
     let quote = citation(text, "during the first contract year");
@@ -375,7 +375,7 @@ fn f06_a1_undated_rule_and_a2_missing_agreement_start() {
 }
 
 #[test]
-fn f07_a1_previous_friday_and_a2_a3_undated_future() {
+fn previous_friday_resolves_while_unscheduled_future_events_stay_undated() {
     let quote = citation(
         "Ana turned down our offer last Friday — she's going with Stripe instead, but said she'd reconsider if we could match the remote policy.",
         "last Friday",
@@ -410,7 +410,7 @@ fn f07_a1_previous_friday_and_a2_a3_undated_future() {
 }
 
 #[test]
-fn f08_a1_noon_a2_undated_and_a3_tomorrow() {
+fn noon_and_tomorrow_resolve_while_uncited_time_stays_unknown() {
     let text = "Truck 12 left the Memphis depot at noon with 18 pallets; 3 of them were for Acme and will be dropped at their Dallas warehouse tomorrow.";
     let created_at = created_at_utc(1_733_157_000);
     let noon = citation(text, "at noon");
@@ -454,7 +454,7 @@ fn f08_a1_noon_a2_undated_and_a3_tomorrow() {
 }
 
 #[test]
-fn f09_a1_a2_shared_season_and_a3_ordered_after_a4_surgery() {
+fn shared_season_and_surgery_relative_order_preserve_uncertain_bounds() {
     let text = "My brother told me Dad didn't actually sell the cabin in Tahoe last spring like we thought — he only listed it, and pulled the listing after Mom's surgery in June.";
     let created_at = created_at_utc(1_694_288_700);
     let spring_quote = citation(text, "last spring");
@@ -550,7 +550,7 @@ fn f09_a1_a2_shared_season_and_a3_ordered_after_a4_surgery() {
 }
 
 #[test]
-fn f10_a1_a2_observations_and_a3_next_iso_week() {
+fn observations_and_next_iso_week_keep_distinct_bounds() {
     let quote = citation(
         "Batch 7 of the catalyst lost about 40% activity after two freeze–thaw cycles, unlike batch 5, which held steady; if this holds for batch 8 we'll switch storage to −80 °C next week.",
         "next week",
@@ -574,7 +574,7 @@ fn f10_a1_a2_observations_and_a3_next_iso_week() {
 }
 
 #[test]
-fn d29_6_preserves_civil_source_minute_and_a_prior_civil_day() {
+fn relative_event_keeps_civil_source_minute_and_prior_civil_day() {
     let text = "Wow Joanna, that must have been so exciting! It's incredible when you get those moments of joy. Anyway, I took my turtles to the beach in Tampa yesterday! They always bring me peace in the craziness of life.";
     let value = TimePoint::Civil(civil(2022, 11, 11, 0, 6));
     let memory = Memory {
@@ -584,7 +584,7 @@ fn d29_6_preserves_civil_source_minute_and_a_prior_civil_day() {
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         text: Some(text.into()),
-        ingested_at: IngestedAt::from_commit_clock(1_765_000_000_000),
+        ingested_at: IngestedAt::from_commit_clock(1_765_000_000_000_000_123),
         last_accessed_at_unix_ms: 0,
         source_context: Some(
             SourceContext::new(
@@ -598,7 +598,7 @@ fn d29_6_preserves_civil_source_minute_and_a_prior_civil_day() {
         ),
     };
     assert_eq!(memory.text.as_deref(), Some(text));
-    assert_eq!(memory.ingested_at.unix_millis(), 1_765_000_000_000);
+    assert_eq!(memory.ingested_at.unix_nanos(), 1_765_000_000_000_000_123);
     let created_at = memory
         .source_context
         .as_ref()

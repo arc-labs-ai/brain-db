@@ -41,14 +41,13 @@ use brain_server::shard::{
 };
 use serde_json::{json, Value};
 
-#[allow(dead_code, unused_imports)]
-mod support_304;
 #[allow(dead_code)]
 mod support_assertions;
 mod support_derived;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
-use support_304::Provider;
 use support_assertions::{
     assertions, candidate, compose_prompt, compose_response, entity_finding, inspect, inspect_in,
     keystore, literal, quote, relations_from, settled, SPACE,
@@ -56,6 +55,7 @@ use support_assertions::{
 use support_derived::{
     active_records, open_store, Client, Space, Subscription, POLL_DEADLINE, POLL_INTERVAL,
 };
+use support_extraction_provider::Provider;
 use support_harness::Server;
 
 const SUBJECT: &str = "test-reader";

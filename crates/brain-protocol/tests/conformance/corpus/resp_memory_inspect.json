@@ -78,7 +78,7 @@
         "memory_id": 554597137599862185103829696512,
         "kind": 0,
         "salience": 0.5,
-        "ingested_at": 1700000000123,
+        "ingested_at": 1700000000123000000,
         "created_at": {
           "value": {
             "Civil": {

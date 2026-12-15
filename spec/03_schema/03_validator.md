@@ -369,5 +369,5 @@ This section verifies:
   `llm` extractor missing `model:` or `prompt:` → the same.
 - Two `model:` fields in one extractor → `ExtractorDuplicateField`.
 - `confidence_threshold: 1.5` → `ExtractorInvalidConfig`.
-- `schema_d11` covers valid typed role shapes, unknown references, reserved
+- `schema_declarations` covers valid typed role shapes, unknown references, reserved
   names, composed resource limits and the bounded diagnostic envelope.

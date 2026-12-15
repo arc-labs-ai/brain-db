@@ -46,7 +46,7 @@ relies on the exact field set for filters.
 | `text` | text | `TEXT` (tokenized + stemmed + indexed for BM25). Uses the custom analyzer from [`../13_retrievers/02_lexical_retriever.md`](../13_retrievers/02_lexical_retriever.md). |
 | `space_id` | bytes | `INDEXED \| STORED` (16-byte UUID; indexed for exact-match filter; not tokenized). |
 | `kind` | u64 | `INDEXED` (memory kind enum). |
-| `created_at` | u64 | `INDEXED \| FAST`; unix-ms epoch. Range queries supported. |
+| `ingested_at` | u64 | `INDEXED \| FAST`; Brain acceptance time in Unix nanoseconds. Millisecond filter bounds include each bucket's full nanosecond range. |
 | `session` | u64 | `INDEXED \| FAST`. The session/conversation id — the read-path scope tag that lets the front filter narrow a query to one session before any expensive stage runs. `INDEXED` for the exact term filter, `FAST` for selectivity-driven set ops. |
 
 Six fields, in that order. The schema is the whole field set; `memory_text` carries no salience, no fingerprint and no event time.
@@ -71,7 +71,8 @@ Ten fields, in that order.
 Buckets at 0.1 resolution match the §00 binding and keep the
 index small without losing useful filter granularity.
 
-Exact-space question and relationship documents use this layout. Their
+Exact-space question and relationship documents carry their source memory's
+acceptance stamp in `derived_recorded_at_unix_nanos` (`INDEXED | FAST`). Their
 `object_text` contains the question or the searchable relationship text, and
 `predicate_name` identifies the document family. Both resolve through the source
 memory's evidence and liveness checks. When FORGET withdraws that source, its
@@ -176,7 +177,7 @@ Algorithm:
 3. Iterate the authoritative redb source for the scope:
    - Memory text scope: redb `MEMORIES_TABLE` joined with `TEXTS_TABLE` for
      the `text` field, plus the row's metadata fields (`space_id`, `kind`,
-     `created_at`, `session`). The text is **not** a column on the memory
+     `ingested_at`, `session`). The text is **not** a column on the memory
      row — `memories` carries only `text_size` (§03 §1).
    - Statement text scope: redb `STATEMENTS_TABLE` joined with
      `ENTITIES_TABLE.canonical_name` (for `subject_name`) and

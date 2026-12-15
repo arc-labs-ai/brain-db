@@ -152,7 +152,7 @@ BM25 query.
 `LexicalFilters` (memory scope):
 - `space_id: Option<SpaceId>` — exact match.
 - `kind: Option<MemoryKind>` — exact match.
-- `created_at: Option<RangeInclusive<u64>>` — unix-ms range.
+- `created_at_ms: Option<RangeInclusive<u64>>` selects inclusive Unix-millisecond buckets against the indexed `ingested_at` in Unix nanoseconds.
 
 `LexicalFilters` (statement scope):
 - `session_ids: Vec<u64>` — exact-match session/conversation ids; `0` means no session and is not admitted when a nonzero session is named.

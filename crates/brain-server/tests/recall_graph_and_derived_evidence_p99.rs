@@ -6,16 +6,16 @@ use brain_protocol::envelope::request::{TxnBeginRequest, TxnCommitRequest};
 use brain_protocol::{EncodeRequest, RequestBody, ResponseBody, WaitMode};
 use brain_server::config;
 
-mod support_304;
 mod support_derived;
 mod support_exchange;
+mod support_extraction_provider;
 mod support_harness;
 
-use support_304::{Provider, INPUT_TOKENS, OUTPUT_TOKENS, QUESTION, TURN};
 use support_derived::{Client, Space, Subscription, POLL_DEADLINE, POLL_INTERVAL};
+use support_extraction_provider::{Provider, INPUT_TOKENS, OUTPUT_TOKENS, QUESTION, TURN};
 use support_harness::{KeywordDispatcher, ProviderKey};
 
-const SPACE: Space = Space::new("tenant_measure_304", "recall");
+const SPACE: Space = Space::new("tenant_recall_latency", "recall");
 const SUBJECT: &str = "reader";
 const ROWS: usize = 10_000;
 const SAMPLES: usize = 1_000;
@@ -78,7 +78,7 @@ async fn measure(graph_and_documents: bool) -> (Duration, usize) {
             provider: "openai",
             base_url: &provider.base_url,
             model: "fixture-chat",
-            api_key: "sk-fixture-304",
+            api_key: "sk-fixture-recall-evidence",
         },
         |spawn| {
             let max_resident = brain_core::bounds::space_registry_bounds(
