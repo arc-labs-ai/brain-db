@@ -31,6 +31,8 @@ pub enum SourceContextError {
     InvalidRegion,
     #[error("created_at has an invalid zone for its time basis")]
     InvalidCreatedAtZone,
+    #[error("created_at requires a known point precision")]
+    InvalidCreatedAtPrecision,
     #[error("segment span must identify a UTF-8 byte range in the memory text")]
     InvalidSegmentSpan(#[source] SpanError),
 }
@@ -146,6 +148,12 @@ impl CreatedAt {
         precision: TimePrecision,
         zone: Option<Zone>,
     ) -> Result<Self, SourceContextError> {
+        if matches!(
+            precision,
+            TimePrecision::Unknown | TimePrecision::UnknownWithinRange
+        ) {
+            return Err(SourceContextError::InvalidCreatedAtPrecision);
+        }
         match zone.as_ref() {
             Some(Zone::Iana(name)) if !valid_zone_name(name) => {
                 return Err(SourceContextError::InvalidCreatedAtZone);

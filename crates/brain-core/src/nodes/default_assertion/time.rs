@@ -56,6 +56,18 @@ pub struct AssertionTime {
     /// - Ticket "Deploy 10 min after backup" → `anchor.target=backup, anchor.relation=after`.
     /// - Clinical note "Pain until discharge" → `anchor.target=discharge, anchor.relation=until`.
     anchor: Option<TimeAnchor>,
+
+    /// The stated precision marker and explanation of the time anchor.
+    ///
+    /// - Ticket "The restart happened during the window" → precision unknown_within_range.
+    /// - Email "Today the gate remains open" → anchor as of the source creation date.
+    explanation: Option<TimeExplanation>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TimeExplanation {
+    precision: Box<str>,
+    anchor: Option<Box<str>>,
 }
 
 /// A stored temporal relation to another assertion, with an optional duration.

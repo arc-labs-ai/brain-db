@@ -320,6 +320,7 @@ impl Relation {
             AssertionModality::Required => Modality::Required,
             AssertionModality::Permitted => Modality::Permitted,
             AssertionModality::Counterfactual => Modality::Counterfactual,
+            AssertionModality::Recommended => Modality::Recommended,
         };
         self
     }

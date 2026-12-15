@@ -6,16 +6,17 @@ use std::time::{Duration, Instant};
 use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::nodes::assertion_derivation::{
     AssertionSetRows, ComposeLimits, DerivationAttemptContext, DerivationGeneration, DerivationKey,
-    DetectedMatch, DetectedSpans, SchemaViewLimits,
+    DetectedMatch,
 };
 use brain_core::nodes::{Assertion, AssertionKind, AssertionTimeBound};
 use brain_core::time::{Span, TimePrecision};
 use brain_core::{
-    ExtractorId, Memory, MemoryId, MemoryKind, NamespaceId, Salience, SessionId, SpaceId,
-    SubjectId, TrustTier,
+    ExtractorId, Memory, MemoryId, MemoryKind, NamespaceId, RequestId, Salience, SessionId,
+    SpaceId, SubjectId, TrustTier,
 };
 use brain_extractors::framework::assertion_stages::{
-    ComposeInput, ComposePort, ComposeStageLimits, DetectInput, DetectLimits,
+    compose_windows, ComposeInput, ComposeStageLimits, ComposeWindowLimits, DetectInput,
+    DetectLimits,
 };
 use brain_extractors::llm::LlmComposer;
 use brain_extractors::{
@@ -23,29 +24,27 @@ use brain_extractors::{
 };
 use brain_llm::client::{model_id_hash, LlmFuture};
 use brain_llm::{FixedResolver, LlmClient, LlmRequest, LlmResponse};
-use brain_metadata::entity::{ops::entity_get, types::entity_type_lookup_rtxn};
-use brain_metadata::relation::{ops::relation_get, types::relation_type_lookup_by_qname};
-use brain_metadata::schema::{
-    declared::{ActiveVocabulary, DeclaredSchemaIds, PredicateMatch},
-    predicate::predicate_lookup_by_qname,
-    store::schema_upload,
-};
+use brain_metadata::db::SPACE_RECORDS_OWNER_TABLE;
+use brain_metadata::entity::ops::entity_get;
+use brain_metadata::namespace::namespace_intern_or_get;
+use brain_metadata::relation::ops::relation_get;
+use brain_metadata::schema::declared::ActiveVocabulary;
 use brain_metadata::space_schema::{
-    ActiveSchemaSnapshot, SchemaSnapshotLimits, SystemSchemaBaseline,
+    commit_space_schema, materialize_space_schema_tables, SchemaSnapshotLimits, SpaceSchemaDecls,
+    SpaceSchemaMode, SpaceSchemaOrigin, SpaceSchemaOutcome, SpaceSchemaRequest,
 };
-use brain_metadata::system_schema::SYSTEM_SCHEMA_SOURCE;
+use brain_metadata::system_schema::system_declarations;
 use brain_metadata::tables::{
     entity_mention::InMemoryEntityKeys,
     memory::{memory_scope_index_put, MemoryMetadata, MemorySubject, MEMORIES_TABLE},
     memory_payload::put_text,
+    space::{space_key, SpaceMetadata, SPACES_TABLE},
 };
 use brain_metadata::{
-    commit_space_derivation, extraction_queue_enqueue, AdmissionInput, DeclScope, DerivationOrigin,
-    DerivationSettlement, MetadataDb, RowScope, SpaceDerivation, SpaceDerivationApplied, TypeScope,
+    commit_space_derivation, extraction_queue_enqueue, AdmissionInput, DerivationOrigin,
+    DerivationSettlement, MetadataDb, RowScope, SpaceDerivation, SpaceDerivationApplied,
 };
-use brain_protocol::schema::{
-    parse_schema, validator::validate_composed, ExtractorTarget, SchemaItem,
-};
+use brain_protocol::schema::{parse_schema, validator::validate_composed, ExtractorTarget};
 use brain_storage::{wal::record::Lsn, NamespaceUuid, SpaceIdentity};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -60,13 +59,28 @@ const AT: u64 = 1_700_000_000_000_000_000;
 const OVERLAY: &str = r#"
 namespace fixture
 
+define entity_type Person {}
+define entity_type Project {}
+define entity_type Place {}
+define entity_type Organization {}
+
+define label_group evidence_referents {
+    kind: Entity
+    labels: [
+        evidence_person: "named person" -> Person,
+        evidence_project: "named project" -> Project,
+        evidence_place: "named place" -> Place,
+        evidence_organization: "named organization" -> Organization
+    ]
+}
+
 define predicate catalogued {
     kind: Event
     subject: Entity<fixture:Person>
     object: Value<text>
     roles: [
         subject: required Entity<fixture:Person>,
-        object: required Value<text>,
+        object: required text,
         project: optional Entity<fixture:Project>,
         place: optional Entity<fixture:Place>
     ]
@@ -97,10 +111,18 @@ impl LlmClient for Script {
             .iter()
             .any(|message| message.content.contains(TURN)));
         self.calls.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async {
+        let followup = request
+            .messages
+            .iter()
+            .any(|message| message.content.contains("\"target_mentions\""));
+        Box::pin(async move {
             Ok(LlmResponse {
                 truncated: false,
-                content: self.reply.clone(),
+                content: if followup {
+                    r#"{"assertions":[]}"#.into()
+                } else {
+                    self.reply.clone()
+                },
                 tokens_in: 137,
                 tokens_out: 89,
                 cache_creation_input_tokens: 0,
@@ -120,87 +142,69 @@ impl LlmClient for Script {
     }
 }
 
-fn active_vocabulary(db: &MetadataDb, identity: SpaceIdentity) -> Arc<ActiveVocabulary> {
-    let system = parse_schema(SYSTEM_SCHEMA_SOURCE).unwrap();
-    let overlay = parse_schema(OVERLAY).unwrap();
-    let scope = RowScope::new(NS, identity.space());
+fn active_vocabulary(db: &MetadataDb, identity: SpaceIdentity) -> (ActiveVocabulary, NamespaceId) {
+    let system = system_declarations().unwrap();
     let txn = db.write_txn().unwrap();
-    schema_upload(
-        &txn,
-        &validate_composed(&overlay, &system).unwrap(),
-        scope.space_id_bytes,
-        AT,
-    )
-    .unwrap();
+    let namespace = namespace_intern_or_get(&txn, "fixture", AT).unwrap();
+    let scope = RowScope::new(namespace, identity.space());
+    materialize_space_schema_tables(&txn).unwrap();
+    let mut owner = [0; 64];
+    owner[..16].copy_from_slice(identity.namespace().as_bytes());
+    owner[16..32].copy_from_slice(identity.space().0.as_bytes());
+    owner[32..48].copy_from_slice(identity.generation().as_bytes());
+    txn.open_table(SPACE_RECORDS_OWNER_TABLE)
+        .unwrap()
+        .insert("generation", owner.as_slice())
+        .unwrap();
+    txn.open_table(SPACES_TABLE)
+        .unwrap()
+        .insert(
+            space_key(namespace.raw(), scope.space_id_bytes),
+            SpaceMetadata::new(AT, "fixture".into(), None),
+        )
+        .unwrap();
+    let baseline = system.baseline().initial(identity).unwrap();
+    txn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)
+        .unwrap()
+        .insert(
+            (),
+            (
+                baseline.effective_epoch(),
+                *baseline.generation_id().as_bytes(),
+            ),
+        )
+        .unwrap();
     txn.commit().unwrap();
 
-    let limits = SchemaSnapshotLimits {
-        view: SchemaViewLimits {
-            max_entries: 512,
-            max_text_bytes: 64 * 1024,
+    let overlay = parse_schema(OVERLAY).unwrap();
+    let overlay = SpaceSchemaDecls::from_schema(
+        validate_composed(&overlay, system.schema().as_schema()).unwrap(),
+    )
+    .unwrap();
+    let upload = SpaceSchemaRequest::new(
+        SpaceSchemaOrigin {
+            identity,
+            namespace,
+            request_id: RequestId::from([1; 16]),
+            request_digest: *blake3::hash(OVERLAY.as_bytes()).as_bytes(),
+            at_unix_nanos: AT,
         },
-        max_label_groups: 16,
-        max_labels: 64,
-        max_labels_per_group: 16,
-        max_prompt_tokens: 64 * 1024,
-        max_canonical_bytes: 64 * 1024,
-        max_snapshot_bytes: 128 * 1024,
-        max_preparation_bytes: 256 * 1024,
-    };
-    let baseline = Arc::new(SystemSchemaBaseline::new(&system, limits).unwrap());
-    let snapshot =
-        ActiveSchemaSnapshot::compose(identity, 1, baseline, Some(&overlay), limits).unwrap();
-    let txn = db.read_txn().unwrap();
-    let mut entities = BTreeMap::new();
-    let mut predicates = BTreeMap::new();
-    let mut relations = BTreeMap::new();
-    for item in snapshot.declarations() {
-        match item {
-            SchemaItem::EntityType(decl) => {
-                let (_, name) = decl.name.split_once(':').unwrap();
-                let id = entity_type_lookup_rtxn(
-                    &txn,
-                    TypeScope::space(NS.raw(), scope.space_id_bytes),
-                    name,
-                )
-                .unwrap()
-                .unwrap()
-                .id();
-                entities.insert(decl.name.clone(), id);
-            }
-            SchemaItem::Predicate(decl) => {
-                let (namespace, name) = decl.name.split_once(':').unwrap();
-                let id = predicate_lookup_by_qname(
-                    &txn,
-                    DeclScope::space(namespace, scope.space_id_bytes),
-                    name,
-                )
-                .unwrap()
-                .unwrap()
-                .id;
-                predicates.insert(decl.name.clone(), id);
-            }
-            SchemaItem::RelationType(decl) => {
-                let (namespace, name) = decl.name.split_once(':').unwrap();
-                let id = relation_type_lookup_by_qname(
-                    &txn,
-                    DeclScope::space(namespace, scope.space_id_bytes),
-                    name,
-                )
-                .unwrap()
-                .unwrap()
-                .id;
-                relations.insert(decl.name.clone(), id);
-            }
-            _ => {}
-        }
-    }
-    snapshot
-        .compile_vocabulary(
-            &DeclaredSchemaIds::new(entities, predicates, relations),
-            limits.view,
-        )
-        .unwrap()
+        SpaceSchemaMode::Merge(overlay),
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        commit_space_schema(db.statement_write_txn().unwrap(), &upload, Lsn(1)).unwrap(),
+        SpaceSchemaOutcome::Applied { version: 1 }
+    );
+    let vocabulary = ActiveVocabulary::read_exact(
+        &db.read_txn().unwrap(),
+        scope,
+        identity,
+        SchemaSnapshotLimits::EMBEDDED,
+    )
+    .unwrap();
+    (vocabulary, namespace)
 }
 
 fn span(quote: &str) -> Span {
@@ -208,82 +212,29 @@ fn span(quote: &str) -> Span {
     Span::new(start as u32, (start + quote.len()) as u32).unwrap()
 }
 
-fn literal(quote: &str) -> Value {
-    json!({"literal": {"citation": {"span": span(quote)}, "value": "text"}})
-}
-
-fn response(
-    vocabulary: &ActiveVocabulary,
-    findings: &DetectedSpans,
-    malformed: bool,
-    organized: bool,
-) -> Value {
-    let finding = |text, label| {
-        let span = span(text);
-        let row = findings
-            .as_slice()
-            .iter()
-            .find(|row| {
-                row.span == span
-                    && vocabulary
-                        .detection_labels()
-                        .groups()
-                        .iter()
-                        .flat_map(|group| &group.labels)
-                        .any(|entry| entry.id == row.label && entry.key.as_ref() == label)
-            })
-            .unwrap();
-        json!({"span_id": row.id.0})
-    };
-    let predicate = |surface| match vocabulary.resolve_predicate(surface) {
-        PredicateMatch::Declared { definition, .. } => definition.id,
-        PredicateMatch::Unresolved => panic!("expected active predicate {surface}"),
-    };
-    let actor = if malformed {
-        json!({"unresolved": {"citation": {"span": {"start": TURN.len(), "end": TURN.len() + 3}}}})
-    } else {
-        finding("Alice", "person")
-    };
-    let mut candidates = vec![json!({
-        "evidence": [{"span": span(TURN)}],
-        "reporter": literal("Zoë"),
-        "predicate_id": predicate("catalogued"),
-        "predicate_surface": {"span": span("catalogued")},
-        "fact_type": "event",
-        "roles": [
-            {"role": 0, "value": actor},
-            {"role": 1, "value": literal("cobalt")},
-            {"role": 2, "value": finding("Atlas", "project")},
-            {"role": 3, "value": finding("Paris", "place")}
-        ],
-        "quantities": [],
-        "polarity": "affirmed",
-        "modality": "actual",
-        "times": [{"absolute": {
-            "value": {"civil": {"year": 2024, "month": 1, "day": 1, "hour": 0, "minute": 0, "second": 0, "nanosecond": 0}},
-            "precision": TimePrecision::Year,
-            "use_as": "event",
-            "quote": finding("2024", "time_expression")
-        }}]
+fn response(malformed: bool, organized: bool) -> Value {
+    let actor = if malformed { "missing actor" } else { "Alice" };
+    let mut assertions = vec![json!({
+        "id": null, "quote": "Zoë reports that Alice catalogued cobalt for Atlas in Paris in 2024",
+        "predicate": {"base_form": "catalogued", "definition": "record an item in a catalogue"},
+        "roles": [{"role": "subject", "quote": actor}, {"role": "object", "quote": "cobalt"},
+            {"role": "project", "quote": "Atlas"}],
+        "circumstances": [{"kind": "location", "quote": "Paris"}],
+        "polarity": "positive", "modality": "actual", "recurrence": "single",
+        "time": {"value": "2024", "precision": "year", "anchor": null, "quote": "2024"},
+        "source": {"who": "Zoë", "relayed_by": null}, "basis": "stated", "links": [],
     })];
     if organized {
-        candidates.push(json!({
-            "evidence": [{"span": span("Alice")}, {"span": span("joined Atlas")}],
-            "reporter": null,
-            "predicate_id": predicate("joined"),
-            "predicate_surface": {"span": span("joined")},
-            "fact_type": "relationship",
-            "roles": [
-                {"role": 0, "value": finding("Alice", "person")},
-                {"role": 1, "value": finding("Atlas", "organization")}
-            ],
-            "quantities": [],
-            "polarity": "affirmed",
-            "modality": "actual",
-            "times": []
+        assertions.push(json!({
+            "id": null, "quote": "joined Atlas.",
+            "predicate": {"base_form": "joined", "definition": "become a member of a group"},
+            "roles": [{"role": "subject", "value": "Alice"}, {"role": "object", "quote": "Atlas"}],
+            "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
+            "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+            "source": {"who": "Zoë", "relayed_by": null}, "basis": "stated", "links": [],
         }));
     }
-    json!({"candidates": candidates})
+    json!({"assertions": assertions})
 }
 
 struct Published {
@@ -302,16 +253,16 @@ fn derive(malformed: bool, organized: bool) -> Published {
         Uuid::from_bytes([2; 16]),
     )
     .unwrap();
-    let vocabulary = active_vocabulary(&db, identity);
+    let (vocabulary, namespace) = active_vocabulary(&db, identity);
     let schema = vocabulary.schema();
-    let memory_id = MemoryId::pack(NS.raw(), 1, 1);
+    let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
     let deadline = Instant::now() + Duration::from_secs(60);
     let labels = vocabulary.detection_labels();
     let matches = [
-        ("Alice", "person"),
-        ("Atlas", "project"),
-        ("Atlas", "organization"),
-        ("Paris", "place"),
+        ("Alice", "evidence_person"),
+        ("Atlas", "evidence_project"),
+        ("joined Atlas", "evidence_organization"),
+        ("Paris", "evidence_place"),
         ("2024", "time_expression"),
     ]
     .into_iter()
@@ -323,7 +274,12 @@ fn derive(malformed: bool, organized: bool) -> Published {
             .find(|entry| entry.key.as_ref() == label)
             .unwrap()
             .id,
-        span: span(text),
+        span: if text == "joined Atlas" {
+            let phrase = span(text);
+            Span::new(phrase.start() + "joined ".len() as u32, phrase.end()).unwrap()
+        } else {
+            span(text)
+        },
         score: 0.99,
     })
     .collect();
@@ -340,7 +296,7 @@ fn derive(malformed: bool, organized: bool) -> Published {
     .complete(matches)
     .unwrap();
     let script = Arc::new(Script {
-        reply: response(&vocabulary, findings.value(), malformed, organized).to_string(),
+        reply: response(malformed, organized).to_string(),
         calls: AtomicUsize::new(0),
     });
     let resolver = FixedResolver::new(script.clone());
@@ -360,17 +316,24 @@ fn derive(malformed: bool, organized: bool) -> Published {
         },
     )
     .unwrap();
-    let composed = futures_lite::future::block_on(composer.compose(input)).unwrap();
-    assert_eq!(script.calls.load(Ordering::Relaxed), 1);
+    let composed = futures_lite::future::block_on(compose_windows(
+        &composer,
+        input,
+        ComposeWindowLimits::for_prompt(4096, 1),
+        Duration::from_secs(60),
+        |_| std::future::pending(),
+    ))
+    .unwrap();
+    assert!((1..=2).contains(&script.calls.load(Ordering::Relaxed)));
 
-    let scope = RowScope::new(NS, identity.space());
+    let scope = RowScope::new(namespace, identity.space());
     let mut keys = InMemoryEntityKeys::new([0x5A; 32]);
     keys.admit_subject(SUBJECT, [0x33; 32]);
     let txn = db.statement_write_txn().unwrap();
     let session = SessionId(1);
     let row = MemoryMetadata::new_active(
         memory_id,
-        NS,
+        namespace,
         identity.space(),
         session,
         memory_id.slot(),
@@ -406,7 +369,7 @@ fn derive(malformed: bool, organized: bool) -> Published {
     .unwrap();
     let input = AdmissionInput::new(
         identity,
-        RowScope::new(NS, identity.space()),
+        RowScope::new(namespace, identity.space()),
         &attempt,
         TURN,
         findings.value(),
@@ -418,7 +381,7 @@ fn derive(malformed: bool, organized: bool) -> Published {
     let rows = prepared.rows().clone();
     let derivation = SpaceDerivation::new(
         identity,
-        NS,
+        namespace,
         DerivationOrigin::Extraction { memory_id },
         Some(SUBJECT),
         session,
@@ -462,7 +425,7 @@ fn event(result: &Published) -> &Assertion {
         .assertions()
         .iter()
         .find(|row| row.kind() == AssertionKind::Event)
-        .expect("accepted grounded event")
+        .unwrap_or_else(|| panic!("expected a grounded event: {:?}", result.rows.receipt()))
 }
 
 #[test]
@@ -484,8 +447,8 @@ fn roles_and_entity_identity() {
         panic!("named actor must become an entity");
     };
     assert_eq!(result.entity_names[&actor].0, "Alice");
-    for (filler, text) in slots.iter().zip(["Alice", "cobalt", "Atlas", "Paris"]) {
-        assert_eq!(slot_quote(filler), text);
+    for text in ["Alice", "cobalt", "Atlas", "Paris"] {
+        assert!(slots.iter().any(|filler| slot_quote(filler) == text));
     }
     assert_eq!(
         event.attribution()[0].span.unwrap().slice(TURN).unwrap(),

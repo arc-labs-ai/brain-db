@@ -1,218 +1,160 @@
 use serde_json::{json, Value};
 
-/// Encode the existing assertion fixture descriptions as one provider reply.
-pub fn lean_reply(prompt: &Value, candidates: Vec<Value>) -> Value {
-    let window_start = prompt["window"]["start"].as_u64().unwrap_or(0);
-    let utterance = prompt["utterance"].as_str().unwrap_or_default();
-    let ids: Vec<_> = candidates.iter().map(|row| row["id"].as_u64()).collect();
-    let mut predicates = Vec::new();
-    let assertions: Vec<_> = candidates
-        .into_iter()
-        .map(|mut row| {
-            let Some(fields) = row.as_object_mut() else {
-                return row;
-            };
-            let fact = fields.remove("span").unwrap_or_default();
-            let fact = if fact.get("span_id").is_some() {
-                prompt["findings"].as_array().into_iter().flatten()
-                    .find(|finding| finding["span_id"] == fact["span_id"])
-                    .map_or_else(|| json!({"start": 0, "end": 0}), |finding| {
-                        json!({"start": finding["start"], "end": finding["end"]})
-                    })
-            } else {
-                shifted(fact, window_start)
-            };
-            if fields.remove("text").as_ref().and_then(Value::as_str) == Some("") {
-                return Value::Null;
-            }
-            let mut predicate = fields.remove("predicate").unwrap_or_default();
-            let mut parts = Vec::new();
-            let key = if let Some(predicate) = predicate.as_object_mut() {
-                if predicate.contains_key("lemma") {
-                    fields.insert("lemma".into(), Value::Null);
-                }
-                if let Some(span) = predicate.remove("span").filter(|span| !span.is_null()) {
-                    let span = if span.get("span_id").is_some() {
-                        let finding = prompt["findings"].as_array().unwrap().iter()
-                            .find(|row| row["span_id"] == span["span_id"]).unwrap();
-                        json!({"start": finding["start"], "end": finding["end"]})
-                    } else {
-                        shifted(span, window_start)
-                    };
-                    parts.push(json!({"predicate_span": span}));
-                }
-                let mut sense = json!({"base_form": predicate["base_form"], "definition": predicate["definition"]});
-                if let Some(id) = predicate["resolution"].get("declared") {
-                    sense["declared_id"] = id.clone();
-                }
-                let index = predicates.iter().position(|entry| *entry == sense)
-                    .unwrap_or_else(|| {
-                        predicates.push(sense);
-                        predicates.len() - 1
-                    });
-                json!(index + 1)
-            } else {
-                Value::Null
-            };
-            for mut link in take_array(fields, "links") {
-                remap(&mut link["target"], &ids);
-                parts.push(json!({"link": link}));
-            }
-            for mut attribution in take_array(fields, "attribution") {
-                let span = shifted(attribution["span"].take(), window_start);
-                if let Some(text) = attribution["agent"].get_mut("literal") {
-                    *text = if surface(&span, utterance) == text.as_str() && !span.is_null() {
-                        span.clone()
-                    } else {
-                        json!({"text": text})
-                    };
-                }
-                attribution["span"] = span;
-                parts.push(json!({"attribution": attribution}));
-            }
-            if fields.remove("nested") == Some(Value::Bool(true)) {
-                parts.push(json!("nested"));
-            }
-            let mut slots = take_array(fields, "roles");
-            slots.extend(take_array(fields, "circumstances"));
-            for slot in &mut slots {
-                lean_slot(&mut slot["value"], window_start, utterance, &ids);
-            }
-            fields.remove("id");
-            fields.remove("schema_generation");
-            fields.insert("predicate_key".into(), key);
-            fields.insert("fact".into(), json!({"spans": [fact]}));
-            fields.insert("slots".into(), json!(slots));
-            fields.insert("parts".into(), json!(parts));
-            row
-        })
+pub fn fixture_prompt(request: &Value) -> Option<Value> {
+    read_prompt(
+        request["messages"]
+            .as_array()?
+            .iter()
+            .filter_map(|message| message["content"].as_str()),
+    )
+}
+
+pub fn read_prompt<'a>(messages: impl Iterator<Item = &'a str>) -> Option<Value> {
+    let parts: Vec<Value> = messages
+        .filter_map(|message| serde_json::from_str(message).ok())
         .collect();
-    for (index, row) in predicates.iter_mut().enumerate() {
-        row["key"] = json!(index + 1);
-    }
-    json!({"predicates": predicates, "assertions": assertions})
+    let memory = parts.iter().find(|value| value["sentences"].is_array())?;
+    let task = parts
+        .iter()
+        .find(|value| value["instruction"].is_string())?;
+    let text = memory["text"].as_str()?;
+    let bytes: Vec<_> = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let hints: Vec<_> = task["hints"].as_array().into_iter().flatten().enumerate().filter_map(|(index, hit)| {
+        let start = *bytes.get(hit["span"]["start"].as_u64()? as usize)?;
+        let end = *bytes.get(hit["span"]["end"].as_u64()? as usize)?;
+        Some(json!({
+            "span_id": index, "label": index, "start": start, "end": end, "text": hit["text"],
+            "score": hit["confidence"], "entity_type": hit["entity_type"], "group": hit["group"],
+        }))
+    }).collect();
+    let labels: Vec<_> = hints.iter().map(|hit| json!({"id": hit["label"], "entity_type": hit["entity_type"], "group": hit["group"]})).collect();
+    Some(json!({
+        "utterance": text, "source": memory,
+        "findings": hints, "labels": labels, "predicates": task["predicates"].as_array().cloned().unwrap_or_default(),
+        "followup": task["target_mentions"].is_array(),
+    }))
 }
 
-fn take_array(fields: &mut serde_json::Map<String, Value>, key: &str) -> Vec<Value> {
-    match fields.remove(key) {
-        Some(Value::Array(values)) => values,
-        _ => Vec::new(),
+/// Fixture declarations use native assertion fields. Provider replies use source quotes.
+pub fn quote_reply(prompt: &Value, candidates: Vec<Value>) -> Value {
+    if prompt["followup"] == true {
+        return json!({"assertions": []});
     }
-}
-
-fn shifted(mut span: Value, window_start: u64) -> Value {
-    if window_start > 0 && span.get("start").is_some() {
-        for key in ["start", "end"] {
-            if let Some(offset) = span[key].as_u64() {
-                span[key] = json!(offset
-                    .checked_sub(window_start)
-                    .unwrap_or(u64::from(u32::MAX)));
+    let text = prompt["utterance"].as_str().unwrap_or_default();
+    let creator = prompt["source"]["creator"]
+        .as_str()
+        .unwrap_or("unknown creator");
+    let assertions: Vec<_> = candidates.into_iter().map(|row| {
+        if !row.is_object() || row.get("quote").is_some() {
+            return row;
+        }
+        let quote = row["text"].as_str().or_else(|| reference_text(prompt, text, &row["span"])).unwrap_or_default();
+        let predicate = &row["predicate"];
+        let mut time = json!({
+            "value": null, "precision": "unknown", "anchor": "time unstated", "quote": null
+        });
+        let roles: Vec<_> = row["roles"].as_array().into_iter().flatten().filter_map(|slot| {
+            let label = slot["label"].as_str().or_else(|| slot["slot"].as_str())?;
+            let mut value = surface(prompt, text, &slot["value"])?;
+            value["role"] = json!(label);
+            Some(value)
+        }).collect();
+        let mut circumstances = Vec::new();
+        for slot in row["circumstances"].as_array().into_iter().flatten() {
+            if let Some(source) = slot["value"].get("time") {
+                time = json!({
+                    "value": source["value"],
+                    "precision": if source["value"].is_null() { json!("unknown") } else { source["precision"].clone() },
+                    "anchor": source["anchor"].as_str().or_else(|| source["value"].is_null().then_some("time unstated")),
+                    "quote": source["text"].as_str().or_else(|| reference_text(prompt, text, &source["span"])),
+                });
+            } else if let (Some(kind), Some(mut value)) = (slot["slot"].as_str(), surface(prompt, text, &slot["value"])) {
+                value["kind"] = json!(kind);
+                circumstances.push(value);
+                let quantity = &slot["value"]["quantity"];
+                if let Some(role) = quantity["of"]["role"].as_str() {
+                    circumstances.push(json!({"kind": "quantity_of", "value": role}));
+                    if let Some(quote) = reference_text(prompt, text, &quantity["spans"]["of"]) {
+                        circumstances.push(json!({"kind": "quantity_referent", "quote": quote}));
+                    }
+                }
             }
         }
-    }
-    span
-}
-
-fn remap(target: &mut Value, ids: &[Option<u64>]) -> bool {
-    if let Some(id) = target.as_u64() {
-        if let Some(index) = ids.iter().position(|found| *found == Some(id)) {
-            *target = json!(index + 1);
-            return true;
-        }
-    }
-    false
-}
-
-fn surface<'a>(span: &Value, text: &'a str) -> Option<&'a str> {
-    text.get(span["start"].as_u64()? as usize..span["end"].as_u64()? as usize)
-}
-
-fn lean_slot(value: &mut Value, base: u64, text: &str, ids: &[Option<u64>]) {
-    if let Some(entity) = value.get_mut("entity").and_then(Value::as_object_mut) {
-        if entity.contains_key("span_id") {
-            entity.entry("proposed_type").or_insert(Value::Null);
-        }
-    }
-    if let Some(literal) = value.get_mut("literal").filter(|value| value.is_object()) {
-        let citation = shifted(literal["citation"].take(), base);
-        let quoted = citation.is_object();
-        *literal = if quoted {
-            citation
-        } else {
-            json!({"text": literal["text"], "citation": citation})
-        };
-    }
-    if let Some(assertion) = value.get_mut("assertion").filter(|value| value.is_object()) {
-        assertion["citation"] = shifted(assertion["citation"].take(), base);
-        remap(&mut assertion["id"], ids);
-    }
-    if let Some(time) = value.get_mut("time").filter(|value| value.is_object()) {
-        let text = time
-            .as_object_mut()
-            .unwrap()
-            .remove("text")
-            .unwrap_or_default();
-        time["span"] = shifted(time["span"].take(), base);
-        let mut parts = Vec::new();
-        if time["span"].is_null() && !text.is_null() {
-            parts.push(json!({"text": text}));
-        }
-        let mut anchor = time
-            .as_object_mut()
-            .unwrap()
-            .remove("anchor")
-            .unwrap_or_default();
-        if anchor.is_object() {
-            let target = &mut anchor["target"];
-            if target.is_u64() && !remap(target, ids) && base > 0 {
-                *target = json!({"carried": target});
+        let mut who = creator;
+        let mut relayed_by = None;
+        let mut basis = "stated";
+        for step in row["attribution"].as_array().into_iter().flatten() {
+            if step["basis"] == "inferred" { basis = "inferred"; }
+            if let Some(name) = step["agent"]["literal"].as_str().or_else(|| reference_text(prompt, text, &step["agent"]["entity"])) {
+                who = name;
+                if creator != name && creator != "unknown creator" {
+                    relayed_by = Some(creator);
+                }
             }
         }
-        if !anchor.is_null() {
-            parts.push(json!({"anchor": anchor}));
-        }
-        time["parts"] = json!(parts);
+        let links: Vec<_> = row["links"].as_array().into_iter().flatten().filter_map(|link| {
+            Some(json!({"relation": link["kind"], "target": format!("local-{}", link["target"].as_u64()?)}))
+        }).collect();
+        json!({
+            "id": row["id"].as_u64().map(|id| format!("local-{id}")),
+            "quote": quote,
+            "predicate": {
+                "base_form": predicate["base_form"].as_str().unwrap_or("mention"),
+                "definition": predicate["definition"].as_str().unwrap_or("mention a subject"),
+            },
+            "roles": roles, "circumstances": circumstances, "time": time,
+            "source": {"who": who, "relayed_by": relayed_by},
+            "polarity": row["polarity"], "modality": row["modality"], "recurrence": row["recurrence"],
+            "basis": basis, "links": links,
+        })
+    }).collect();
+    json!({"assertions": assertions})
+}
+
+fn reference_text<'a>(prompt: &'a Value, text: &'a str, reference: &'a Value) -> Option<&'a str> {
+    if let Some(quote) = reference["quote"].as_str() {
+        return Some(quote);
     }
-    if let Some(quantity) = value.get_mut("quantity").filter(|value| value.is_object()) {
-        let mut spans = quantity
-            .as_object_mut()
-            .unwrap()
-            .remove("spans")
-            .unwrap_or_default();
-        let magnitude_span = shifted(spans["value"].take(), base);
-        let unit_span = shifted(spans["unit"].take(), base);
-        let unit = &mut quantity["unit"];
-        if unit.is_object() {
-            let unit_text = unit
-                .as_object_mut()
-                .unwrap()
-                .remove("text")
-                .unwrap_or_default();
-            unit["surface"] = if unit_span.is_object() {
-                unit_span
-            } else {
-                json!({"text": unit_text})
-            };
-        }
-        let fields = quantity.as_object_mut().unwrap();
-        if let Some(range) = fields.remove("range") {
-            fields.insert("magnitude".into(), json!({"range": range}));
-            fields.insert("value_span".into(), magnitude_span);
-        } else if let Some(value) = fields.remove("value") {
-            if magnitude_span.get("start").is_some()
-                && surface(&magnitude_span, text) == value.as_str()
-            {
-                fields.insert("magnitude".into(), json!({"span": magnitude_span}));
-                fields.insert("value_span".into(), Value::Null);
-            } else {
-                fields.insert("magnitude".into(), json!({"value": value}));
-                fields.insert("value_span".into(), magnitude_span);
+    if let Some(id) = reference["span_id"].as_u64() {
+        return prompt["findings"][id as usize]["text"].as_str();
+    }
+    text.get(reference["start"].as_u64()? as usize..reference["end"].as_u64()? as usize)
+}
+
+fn surface(prompt: &Value, text: &str, slot: &Value) -> Option<Value> {
+    if let Some(entity) = slot.get("entity") {
+        if let Some(role) = entity.as_str().or_else(|| entity["source_role"].as_str()) {
+            if role == "audience" {
+                let mut primary = prompt["source"]["audience"]
+                    .as_array()?
+                    .iter()
+                    .filter(|member| member["primary"] == true);
+                let name = primary.next()?["agent"].as_str()?;
+                return primary.next().is_none().then(|| json!({"value": name}));
             }
+            return prompt["source"][role]
+                .as_str()
+                .map(|name| json!({"value": name}));
         }
-        quantity["of_span"] = shifted(spans["of"].take(), base);
-        quantity["citation"] = shifted(quantity["citation"].take(), base);
-        if quantity["subset_of"].is_object() {
-            remap(&mut quantity["subset_of"]["assertion"], ids);
-        }
+        return reference_text(prompt, text, entity).map(|name| json!({"quote": name}));
     }
+    if let Some(literal) = slot.get("literal") {
+        return reference_text(prompt, text, &literal["citation"])
+            .map(|quote| json!({"quote": quote}))
+            .or_else(|| {
+                literal["text"]
+                    .as_str()
+                    .map(|value| json!({"value": value}))
+            });
+    }
+    if let Some(quantity) = slot.get("quantity") {
+        return reference_text(prompt, text, &quantity["citation"])
+            .map(|quote| json!({"quote": quote}))
+            .or_else(|| Some(json!({"value": format!("{} {}", quantity["value"].as_str()?, quantity["unit"]["text"].as_str()?)})));
+    }
+    None
 }

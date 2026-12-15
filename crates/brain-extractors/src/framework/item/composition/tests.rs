@@ -1,0 +1,416 @@
+use std::time::{Duration, Instant};
+
+use brain_core::nodes::assertion_derivation::{
+    AssertionSchema, ComposeLimits, SchemaGenerationId, SchemaViewLimits,
+};
+use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts, Zone};
+use brain_core::time::{TimePoint, TimePrecision, ZoneOffset};
+use brain_core::MemoryId;
+use serde_json::json;
+
+use super::*;
+use crate::framework::assertion_stages::{ComposeStageLimits, DetectInput, DetectLimits};
+
+fn fact(quote: &str) -> Value {
+    json!({
+        "id": null, "quote": quote, "predicate": {"base_form": "arrive", "definition": "reach a place"},
+        "roles": [], "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "source": {"who": "Ana", "relayed_by": null}, "basis": "stated", "links": []
+    })
+}
+
+fn fixture(text: &str, document: Value) -> ComposedAssertions {
+    let schema = AssertionSchema::new(
+        SchemaGenerationId::from_bytes([9; 32]),
+        Box::default(),
+        Box::default(),
+        SchemaViewLimits {
+            max_entries: 0,
+            max_text_bytes: 0,
+        },
+    )
+    .unwrap();
+    let mut source: SourceContextParts = SourceContextParts {
+        created_at: Some(
+            CreatedAt::new(
+                TimePoint::Instant(1_749_721_200_000_000_000),
+                TimePrecision::Minute,
+                Some(Zone::Offset(ZoneOffset::UTC)),
+            )
+            .unwrap(),
+        ),
+        creator: Some(
+            brain_core::nodes::source_context::SourceIdentity::new("Ana".into()).unwrap(),
+        ),
+        submitter: None,
+        audience: Vec::new(),
+        source: None,
+        attachments: Vec::new(),
+        lang: None,
+        region: None,
+        segments: Vec::new(),
+    };
+    if text.is_empty() {
+        source.creator = None;
+    }
+    let source = SourceContext::new(source, text).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let findings = DetectInput {
+        memory_id: MemoryId::NULL,
+        text,
+        schema: &schema,
+        deadline,
+        limits: DetectLimits {
+            max_group_windows: 1,
+            max_findings: 1,
+        },
+    }
+    .complete(Vec::new())
+    .unwrap();
+    let input = ComposeInput::new(
+        text,
+        Some(&source),
+        &findings,
+        &schema,
+        deadline,
+        ComposeStageLimits {
+            max_document_bytes: 8192,
+            candidates: ComposeLimits {
+                max_candidates: 32,
+                max_roles: 100,
+            },
+        },
+    )
+    .unwrap();
+    decode(input, &document.to_string()).unwrap().into_value()
+}
+
+fn rejections(output: &ComposedAssertions) -> Vec<ComposeReason> {
+    output
+        .as_slice()
+        .iter()
+        .filter_map(|row| match row.outcome {
+            CandidateOutcome::Rejected(refusal) => Some(refusal.reason()),
+            CandidateOutcome::Decoded(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn repair_and_partial_rejection_keep_the_admitted_fact_and_receipts() {
+    let mut row = fact("Ana arrived");
+    row["roles"] = json!(json!([{"role": "subject", "quote": "Ana"}]).to_string());
+    let payload = json!({"assertions": json!({"assertions": [row, fact("missing"), {"extra": 1}]}).to_string()});
+    let output = fixture("Ana arrived. Lee departed.", payload);
+    assert_eq!(
+        rejections(&output),
+        [ComposeReason::QuoteNotFound, ComposeReason::InvalidSchema]
+    );
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+        panic!()
+    };
+    assert_eq!(
+        candidate.fields().next().unwrap().value().citation(),
+        Some(CitationRef::Text(Span::new(0, 3).unwrap()))
+    );
+    assert!(output.diagnostics().iter().any(
+        |row| row.ordinal == 1 && row.kind == AdmissionDiagnosticKind::StringifiedFieldRepaired
+    ));
+}
+
+#[test]
+fn a_repeated_fact_quote_is_ambiguous_but_its_slot_can_be_scoped() {
+    let mut row = fact("Ana arrived");
+    row["roles"] = json!([{"role": "subject", "quote": "Ana"}]);
+    let output = fixture(
+        "Ana arrived. Ana left. Ana left.",
+        json!({"assertions": [fact("Ana left"), row]}),
+    );
+    assert_eq!(rejections(&output), [ComposeReason::QuoteAmbiguous]);
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[1].outcome else {
+        panic!()
+    };
+    assert_eq!(
+        candidate.fields().next().unwrap().value().citation(),
+        Some(CitationRef::Text(Span::new(0, 3).unwrap()))
+    );
+}
+
+#[test]
+fn required_fields_and_nonempty_predicate_source_and_unknown_time_are_checked() {
+    let mut rows = vec![];
+    for key in ["predicate", "source", "time", "basis"] {
+        let mut row = fact("Ana arrived");
+        row.as_object_mut().unwrap().remove(key);
+        rows.push(row);
+    }
+    let mut predicate = fact("Ana arrived");
+    predicate["predicate"]["base_form"] = json!(" ");
+    let mut source = fact("Ana arrived");
+    source["source"]["relayed_by"] = json!("Pat");
+    let mut time = fact("Ana arrived");
+    time["time"]["anchor"] = json!(null);
+    rows.extend([predicate, source, time]);
+    let output = fixture("Ana arrived.", json!({"assertions": rows}));
+    assert_eq!(
+        rejections(&output),
+        [
+            ComposeReason::InvalidSchema,
+            ComposeReason::InvalidSchema,
+            ComposeReason::InvalidSchema,
+            ComposeReason::InvalidSchema,
+            ComposeReason::InvalidPredicate,
+            ComposeReason::InvalidSource,
+            ComposeReason::InvalidFactTime,
+        ]
+    );
+}
+
+#[test]
+fn malformed_ordered_relays_are_refused_at_the_source_field() {
+    let mut blank = fact("Lee arrived.");
+    blank["source"] = json!({"who": "Lee", "relayed_by": ["Pat", " ", "Ana"]});
+    let mut repeated = blank.clone();
+    repeated["source"]["relayed_by"][1] = json!("lee");
+    let mut wrong_creator = blank.clone();
+    wrong_creator["source"]["relayed_by"] = json!(["Pat", "Jo"]);
+    let mut wrong_type = blank.clone();
+    wrong_type["source"]["relayed_by"][1] = json!(17);
+    let output = fixture(
+        "Lee arrived.",
+        json!({"assertions": [blank, repeated, wrong_creator, wrong_type]}),
+    );
+    for (row, reason) in output.as_slice().iter().zip([
+        ComposeReason::InvalidSource,
+        ComposeReason::InvalidSource,
+        ComposeReason::InvalidSource,
+        ComposeReason::InvalidSchema,
+    ]) {
+        let CandidateOutcome::Rejected(refusal) = row.outcome else {
+            panic!("{row:?}")
+        };
+        assert_eq!(refusal.reason(), reason);
+        assert_eq!(
+            refusal.path().to_string(),
+            format!("facts[{}].source.relayed_by", row.ordinal - 1)
+        );
+    }
+}
+
+#[test]
+fn source_inference_and_the_time_quote_are_preserved() {
+    let quote = "Lee says the lamp should stay on during June 1–3";
+    let mut row = fact(quote);
+    row["source"] = json!({"who": "Lee", "relayed_by": "Ana"});
+    row["basis"] = json!("inferred");
+    row["modality"] = json!("recommended");
+    row["time"] = json!({"value": "2025-06-01/2025-06-03", "precision": "unknown_within_range", "anchor": null, "quote": "June 1–3"});
+    let mut invalid = row.clone();
+    invalid["time"]["quote"] = json!("June 1–4");
+    let output = fixture(quote, json!({"assertions": [row, invalid]}));
+    assert_eq!(rejections(&output), [ComposeReason::QuoteNotFound]);
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+        panic!()
+    };
+    assert_eq!(candidate.parts().modality, Modality::Recommended);
+    assert_eq!(
+        candidate.parts().attribution[0].basis,
+        AttributionBasis::Inferred
+    );
+    assert_eq!(
+        candidate.parts().attribution[1].basis,
+        AttributionBasis::Reported
+    );
+    let CandidateSlot::Time(time) = candidate.parts().circumstances[0].value() else {
+        panic!()
+    };
+    assert_eq!(time.value().text(), Some("June 1–3"));
+}
+
+#[test]
+fn exact_duration_and_modality_are_checked_against_the_interval() {
+    let rows: Vec<_> = [
+        ("2025-05-01/2025-05-02", "actual", "2 days"),
+        ("2025-05-01/2025-05-03", "actual", "2 days"),
+        ("2025-05-01/2025-05-03", "actual", "around 2 days"),
+        ("2025-02-30", "actual", "2 days"),
+        ("2025-06-12/2025-06-13", "actual", "2 days"),
+        (
+            "2025-06-12T08:00Z/2025-06-12T10:00Z",
+            "scheduled",
+            "2 hours",
+        ),
+        (
+            "2025-06-12T09:40Z/2025-06-12T10:00Z",
+            "intended",
+            "20 minutes",
+        ),
+    ]
+    .into_iter()
+    .map(|(value, modality, duration)| {
+        let mut row = fact("Ana worked");
+        row["modality"] = json!(modality);
+        row["time"] = json!({"value": value, "precision": "day", "anchor": null, "quote": null});
+        row["circumstances"] = json!([{"kind": "quantity", "value": duration}]);
+        row
+    })
+    .collect();
+    let output = fixture("Ana worked.", json!({"assertions": rows}));
+    assert_eq!(
+        rejections(&output),
+        [
+            ComposeReason::DurationRangeMismatch,
+            ComposeReason::InvalidEdtf,
+            ComposeReason::ActualAfterCreatedAt,
+            ComposeReason::UnsplitTimeRange,
+        ]
+    );
+}
+
+#[test]
+fn duration_ranges_are_preserved_without_asserting_an_exact_elapsed_amount() {
+    let text = "Ana worked for 2–4 days.";
+    let mut row = fact(text);
+    row["time"] = json!({"value": "2025-05-01/2025-05-03", "precision": "day", "anchor": null, "quote": null});
+    row["circumstances"] = json!([{"kind": "quantity", "quote": "2–4 days"}]);
+    let output = fixture(text, json!({"assertions": [row]}));
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+        panic!()
+    };
+    let CandidateSlot::Quantity { value, citation } = candidate.parts().circumstances[0].value()
+    else {
+        panic!()
+    };
+    assert!(
+        matches!(&value.parts().value, brain_core::nodes::QuantityValue::Range { low, high } if low.as_ref() == "2" && high.as_ref() == "4")
+    );
+    assert!(
+        matches!(citation, CandidateCitation::Quote(CitationRef::Text(span)) if span.slice(text).unwrap() == "2–4 days")
+    );
+}
+
+#[test]
+fn measurement_quote_cites_amount_and_unit_after_multibyte_text() {
+    let text = "The café measured roughly −8.5 °C exhaust temperature.";
+    let quote = "roughly −8.5 °C exhaust temperature";
+    let mut row = fact(text);
+    row["circumstances"] = json!([{"kind": "measurement", "quote": quote}]);
+    let output = fixture(text, json!({"assertions": [row]}));
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+        panic!("the cited measurement should decode");
+    };
+    let CandidateSlot::Quantity { value, citation } = candidate.parts().circumstances[0].value()
+    else {
+        panic!("the measurement should bind structurally");
+    };
+    let cited = |reference| match reference {
+        Some(CitationRef::Text(span)) => span.slice(text).unwrap(),
+        _ => panic!("the quantity component should cite its source"),
+    };
+    let parts = value.parts();
+    assert_eq!(
+        parts.value,
+        brain_core::nodes::QuantityValue::Value("-8.5".into())
+    );
+    assert_eq!(parts.unit.text.as_ref(), "°C");
+    assert_eq!(parts.property.as_ref(), "exhaust temperature");
+    assert!(parts.approximate);
+    assert_eq!(cited(parts.spans.value), "−8.5");
+    assert_eq!(cited(parts.spans.unit), "°C");
+    assert!(
+        matches!(citation, CandidateCitation::Quote(CitationRef::Text(span)) if span.slice(text).unwrap() == quote)
+    );
+}
+
+#[test]
+fn a_measurement_without_a_stated_unit_keeps_its_quote() {
+    let text = "The operator set aside 3 of them.";
+    let mut row = fact(text);
+    row["circumstances"] = json!([{"kind": "quantity", "quote": "3 of them"}]);
+    let output = fixture(text, json!({"assertions": [row]}));
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+        panic!("the original measurement should be retained");
+    };
+    assert!(matches!(
+        candidate.parts().roles[0].value(),
+        CandidateSlot::Literal { text: surface, citation: CandidateCitation::Quote(CitationRef::Text(span)) }
+            if surface.as_ref() == "3 of them" && span.slice(text).unwrap() == "3 of them"
+    ));
+}
+
+fn assert_refusal(output: &ComposedAssertions, index: usize, reason: ComposeReason, path: &str) {
+    let CandidateOutcome::Rejected(refusal) = output.as_slice()[index].outcome else {
+        panic!("expected a candidate refusal")
+    };
+    assert_eq!(refusal.reason(), reason);
+    assert_eq!(refusal.path().to_string(), path);
+}
+
+#[test]
+fn a_bad_time_value_names_the_value_field() {
+    let mut row = fact("Ana arrived");
+    row["time"]["value"] = json!("2025-02-30");
+    let output = fixture(
+        "Ana arrived",
+        json!({"assertions": [fact("Ana arrived"), row]}),
+    );
+    assert_refusal(
+        &output,
+        1,
+        ComposeReason::InvalidEdtf,
+        "facts[1].time.value",
+    );
+}
+
+#[test]
+fn an_unfound_role_quote_names_the_original_role_index() {
+    let mut row = fact("Ana arrived");
+    row["roles"] = json!([{"role": "subject", "quote": "Ana"}, {"role": "object", "quote": "Pat"}]);
+    let output = fixture("Ana arrived", json!({"assertions": [row]}));
+    assert_refusal(
+        &output,
+        0,
+        ComposeReason::QuoteNotFound,
+        "facts[0].roles[1].quote",
+    );
+}
+
+#[test]
+fn an_ambiguous_fact_quote_names_the_fact_quote_field() {
+    let output = fixture(
+        "Ana arrived. Ana arrived.",
+        json!({"assertions": [fact("Ana arrived")]}),
+    );
+    assert_refusal(&output, 0, ComposeReason::QuoteAmbiguous, "facts[0].quote");
+}
+
+#[test]
+fn each_stringified_layer_reports_the_same_field_path() {
+    let mut row = fact("Ana arrived");
+    let encoded = json!(row["time"].to_string());
+    row["time"] = json!(encoded.to_string());
+    let output = fixture("Ana arrived", json!({"assertions": [row]}));
+    assert!(rejections(&output).is_empty());
+    let paths: Vec<_> = output
+        .diagnostics()
+        .iter()
+        .filter(|row| row.kind == AdmissionDiagnosticKind::StringifiedFieldRepaired)
+        .map(|row| row.path.unwrap().to_string())
+        .collect();
+    assert_eq!(paths, ["facts[0].time", "facts[0].time"]);
+}
+
+#[test]
+fn two_normalized_quotes_report_their_own_paths() {
+    let mut row = fact("Ana  Lee arrived");
+    row["roles"] = json!([{"role": "subject", "quote": "Ana  Lee"}]);
+    let output = fixture("Ana Lee arrived", json!({"assertions": [row]}));
+    let paths: Vec<_> = output
+        .diagnostics()
+        .iter()
+        .filter(|row| row.kind == AdmissionDiagnosticKind::QuoteNormalized)
+        .map(|row| row.path.unwrap().to_string())
+        .collect();
+    assert_eq!(paths, ["facts[0].quote", "facts[0].roles[0].quote"]);
+}

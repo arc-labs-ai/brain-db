@@ -1,13 +1,9 @@
 #![cfg(target_os = "linux")]
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason,
+    AdmissionDisposition, AdmissionReason, ComposeReason,
 };
-use brain_core::nodes::{
-    AssertionKind, Citation, QuantitySpans, QuantityUnit, QuantityValue, StructuralSlot,
-};
-use brain_core::time::Span;
-use brain_core::EntityId;
+use brain_core::nodes::{Citation, QuantityValue, StructuralSlot};
 use brain_protocol::ops::assertion_read::{
     AdmitReceiptView, AssertionInspectRow, AssertionValueView, ComposeReceiptView, QuantityOfView,
     QuantityRefView, QuantityView,
@@ -22,103 +18,87 @@ mod support_derived;
 mod support_extraction_provider;
 mod support_harness;
 
-use support_assertions::{
-    assertions, candidate, encode, finding, literal, quote, settled, Script, SPACE,
-};
+use support_assertions::{assertions, encode, quote, settled, Script, SPACE};
 
-fn quantity(source: &str, citation: &str, unit: &str, property: &str) -> Value {
+fn fact(text: &str, predicate: &str, circumstances: Value) -> Value {
     json!({
-        "unit": {"text": unit, "code": null},
-        "property": property,
-        "of": null,
-        "approximate": false,
-        "subset_of": null,
-        "inferred": false,
-        "derived": false,
-        "spans": {"value": null, "unit": quote(source, unit), "of": null},
-        "citation": quote(source, citation)
+        "id": null,
+        "quote": text,
+        "predicate": {"base_form": predicate, "definition": predicate},
+        "roles": [],
+        "circumstances": circumstances,
+        "polarity": "positive", "modality": "actual", "recurrence": "single",
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "source": {"who": "unknown creator", "relayed_by": null},
+        "basis": "stated",
+        "links": [],
     })
 }
 
-fn clause(source: &str, text: &str, predicate: &str, quantity: Value) -> Value {
-    let mut row = candidate(source, predicate, AssertionKind::State);
-    row["text"] = json!(text);
-    row["span"] = json!(quote(source, text));
-    row["circumstances"] = json!([{"slot": "quantity", "value": {"quantity": quantity}}]);
-    row
-}
-
-fn inspected_quantity<'a>(
-    row: &'a AssertionInspectRow,
-    source: &str,
-    citation: &str,
-) -> &'a QuantityView {
-    let [filler] = row.circumstances() else {
-        panic!("expected one quantity circumstance: {row:?}");
-    };
-    assert_eq!(filler.slot, StructuralSlot::Quantity);
-    assert_eq!(filler.citation, Citation::Span(quote(source, citation)));
+fn inspected_quantity(row: &AssertionInspectRow) -> (&QuantityView, Citation) {
+    let mut quantities = row
+        .circumstances()
+        .iter()
+        .filter(|filler| filler.slot == StructuralSlot::Quantity);
+    let filler = quantities.next().expect("quantity");
+    assert!(quantities.next().is_none());
     let AssertionValueView::Quantity(quantity) = &filler.value else {
         panic!("expected a typed quantity: {filler:?}");
     };
-    quantity
+    (quantity, filler.citation)
 }
 
 #[tokio::test]
 async fn quantity_preserves_n_of_m() {
+    const TOTAL: &str = "There were 1,200 tenants";
+    const RENEWED: &str = "46 renewed";
+    const CLEARANCE: &str = "Rotor R4 had about 0.125–0.250 millimetres of clearance";
+    const ALERT: &str = "The second alert sounded";
+    const REMAINING: &str = "Of 900 seats, 100 sold and the rest remained";
     const TEXT: &str = concat!(
         "There were 1,200 tenants, of whom 46 renewed. ",
         "Rotor R4 had about 0.125–0.250 millimetres of clearance. ",
         "The second alert sounded. Of 900 seats, 100 sold and the rest remained."
     );
-    const TOTAL: &str = "There were 1,200 tenants";
-    const RENEWED: &str = "46 renewed";
-    const CLEARANCE: &str = "Rotor R4 had about 0.125–0.250 millimetres of clearance";
-    const RANGE: &str = "0.125–0.250";
-    const ALERT: &str = "The second alert sounded";
-    const REMAINING: &str = "Of 900 seats, 100 sold and the rest remained";
 
     let script = Script::new().await;
-    script.set(TEXT, &[("Rotor R4", "item")], |prompt| {
-        let mut total = quantity(TEXT, "1,200 tenants", "tenants", "tenant count");
-        total["value"] = json!("1200");
-        total["of"] = json!({"role": "subject"});
-        total["spans"]["value"] = json!(quote(TEXT, "1,200"));
-        total["spans"]["of"] = json!(quote(TEXT, "tenants"));
-        let mut subset = total.clone();
-        subset["value"] = json!("46");
-        subset["spans"]["value"] = json!(quote(TEXT, "46"));
-        subset["citation"] = json!(quote(TEXT, RENEWED));
-        subset["subset_of"] = json!({"assertion": 1, "ordinal": 0});
-        let mut total = clause(TEXT, TOTAL, "were", total);
-        let mut subset = clause(TEXT, RENEWED, "renewed", subset);
-        let subject = json!([{"slot": "subject", "value": literal(TEXT, "tenants")}]);
-        total["roles"] = subject.clone();
-        subset["roles"] = subject;
-
-        let mut range = quantity(TEXT, "0.125–0.250 millimetres", "millimetres", "clearance");
-        range["range"] = json!({"low": "0.125", "high": "0.250"});
-        range["unit"]["code"] = json!("mm");
-        range["of"] = json!({"entity": finding(prompt, "Rotor R4")});
-        range["approximate"] = json!(true);
-        range["spans"]["value"] = json!(quote(TEXT, RANGE));
-        range["spans"]["of"] = json!(quote(TEXT, "Rotor R4"));
-
-        let mut inferred = quantity(TEXT, "second alert", "alert", "alert count");
-        inferred["value"] = json!("2");
-        inferred["inferred"] = json!(true);
-        inferred["spans"]["value"] = json!(quote(TEXT, "second"));
-
-        let mut derived = quantity(TEXT, REMAINING, "seats", "remaining capacity");
-        derived["value"] = json!("800");
-        derived["derived"] = json!(true);
-
+    script.set(TEXT, &[("Rotor R4", "item")], |_| {
+        let mut total = fact(
+            TOTAL,
+            "exist",
+            json!([{"kind": "quantity", "quote": "1,200 tenants"}]),
+        );
+        total["id"] = json!("all-tenants");
+        let mut subset = fact(
+            RENEWED,
+            "renew",
+            json!([{"kind": "quantity", "value": "46 tenants"}]),
+        );
+        subset["links"] = json!([{"relation": "subset_of", "target": "all-tenants"}]);
+        let mut range = fact(
+            CLEARANCE,
+            "have",
+            json!([
+                {"kind": "quantity", "quote": "about 0.125–0.250 millimetres of clearance"},
+                {"kind": "quantity_of", "value": "subject"},
+                {"kind": "quantity_referent", "quote": "Rotor R4"},
+            ]),
+        );
+        range["roles"] = json!([{"role": "subject", "quote": "Rotor R4"}]);
         vec![
             total,
             subset,
-            clause(TEXT, CLEARANCE, "had", range),
-            clause(TEXT, ALERT, "sounded", inferred),
-            clause(TEXT, REMAINING, "remained", derived),
+            range,
+            fact(
+                ALERT,
+                "sound",
+                json!([{"kind": "quantity", "value": "2 alerts"}]),
+            ),
+            fact(
+                REMAINING,
+                "remain",
+                json!([{"kind": "derived_quantity", "value": "800 seats"}]),
+            ),
         ]
     });
 
@@ -156,74 +136,58 @@ async fn quantity_preserves_n_of_m() {
         );
     }
 
-    for (row, value, surface, citation, subset_of) in [
-        (total, "1200", "1,200", "1,200 tenants", None),
-        (
-            subset,
-            "46",
-            "46",
-            RENEWED,
-            Some(QuantityRefView {
-                assertion: total.assertion_id,
-                ordinal: 0,
-            }),
-        ),
-    ] {
-        assert_eq!(
-            inspected_quantity(row, TEXT, citation),
-            &QuantityView {
-                value: QuantityValue::Value(value.into()),
-                unit: QuantityUnit {
-                    text: "tenants".into(),
-                    code: None
-                },
-                property: "tenant count".into(),
-                of: Some(QuantityOfView::Role("subject".into())),
-                approximate: false,
-                subset_of,
-                inferred: false,
-                derived: false,
-                spans: QuantitySpans {
-                    value: Some(quote(TEXT, surface)),
-                    unit: Some(quote(TEXT, "tenants")),
-                    of: Some(quote(TEXT, "tenants")),
-                },
-            }
-        );
-    }
+    let total_id = total.assertion_id;
+    let (total, citation) = inspected_quantity(total);
+    assert_eq!(citation, Citation::Span(quote(TEXT, "1,200 tenants")));
+    assert_eq!(total.value, QuantityValue::Value("1200".into()));
+    assert_eq!(total.unit.text.as_ref(), "tenants");
+    assert_eq!(total.spans.value, Some(quote(TEXT, "1,200")));
+    assert_eq!(total.spans.unit, Some(quote(TEXT, "tenants")));
+    assert_eq!(total.subset_of, None);
+    assert!(!total.inferred);
 
-    let rotor = EntityId::from_bytes(client.extracted_entity(SPACE, "Rotor R4").await.0);
+    let (subset, citation) = inspected_quantity(subset);
+    assert_eq!(citation, Citation::Inferred);
+    assert_eq!(subset.value, QuantityValue::Value("46".into()));
+    assert_eq!(subset.unit, total.unit);
+    assert_eq!(subset.property, total.property);
     assert_eq!(
-        inspected_quantity(range, TEXT, "0.125–0.250 millimetres"),
-        &QuantityView {
-            value: QuantityValue::Range {
-                low: "0.125".into(),
-                high: "0.250".into()
-            },
-            unit: QuantityUnit {
-                text: "millimetres".into(),
-                code: Some("mm".into())
-            },
-            property: "clearance".into(),
-            of: Some(QuantityOfView::Entity(rotor)),
-            approximate: true,
-            subset_of: None,
-            inferred: false,
-            derived: false,
-            spans: QuantitySpans {
-                value: Some(quote(TEXT, RANGE)),
-                unit: Some(quote(TEXT, "millimetres")),
-                of: Some(quote(TEXT, "Rotor R4")),
-            },
-        }
+        subset.subset_of,
+        Some(QuantityRefView {
+            assertion: total_id,
+            ordinal: 0
+        })
     );
 
-    let inferred = inspected_quantity(inferred, TEXT, "second alert");
+    let rotor = client.extracted_entity(SPACE, "Rotor R4").await.0;
+    assert!(
+        matches!(range.roles()[0].value, AssertionValueView::Entity { id, .. } if id.to_bytes() == rotor)
+    );
+    let (range, citation) = inspected_quantity(range);
+    assert_eq!(
+        citation,
+        Citation::Span(quote(TEXT, "about 0.125–0.250 millimetres of clearance"))
+    );
+    assert_eq!(
+        range.value,
+        QuantityValue::Range {
+            low: "0.125".into(),
+            high: "0.250".into()
+        }
+    );
+    assert_eq!(range.unit.text.as_ref(), "millimetres");
+    assert_eq!(range.property.as_ref(), "clearance");
+    assert_eq!(range.of, Some(QuantityOfView::Role("subject".into())));
+    assert_eq!(range.spans.value, Some(quote(TEXT, "0.125–0.250")));
+    assert_eq!(range.spans.unit, Some(quote(TEXT, "millimetres")));
+    assert_eq!(range.spans.of, Some(quote(TEXT, "Rotor R4")));
+    assert!(range.approximate);
+
+    let (inferred, _) = inspected_quantity(inferred);
     assert_eq!(inferred.value, QuantityValue::Value("2".into()));
-    assert_eq!(inferred.spans.value, Some(quote(TEXT, "second")));
     assert!(inferred.inferred);
     assert!(!inferred.derived);
-    let derived = inspected_quantity(derived, TEXT, REMAINING);
+    let (derived, _) = inspected_quantity(derived);
     assert_eq!(derived.value, QuantityValue::Value("800".into()));
     assert_eq!(derived.spans.value, None);
     assert!(derived.derived);
@@ -233,54 +197,59 @@ async fn quantity_preserves_n_of_m() {
 
 #[tokio::test]
 async fn quantity_rejects_bad_subset_reference() {
-    const TEXT: &str = concat!(
-        "Élan recorded 100 metres of cable, marked 101 metres and flagged 90 metres. ",
-        "The remaining estimates were 95, 96, 97, 98, 99 and 99.0 metres. ",
-        "The cable occupied 10–20 metres and weighed 7 kilograms."
-    );
     const TOTAL: &str = "recorded 100 metres of cable";
+    const TEXT: &str = concat!(
+        "Élan recorded 100 metres of cable, marked 101 metres of cable and flagged 90 metres of cable. ",
+        "The estimates were 95 metres of cable, 96 metres of width, 97 centimetres of cable, ",
+        "99 metres of cable and 99.0 metres of cable. The cable occupied 20–10 metres ",
+        "and weighed 7 kilograms of cable."
+    );
 
     let script = Script::new().await;
     script.set(TEXT, &[], |_| {
-        let mut total = quantity(TEXT, "100 metres", "metres", "length");
-        total["value"] = json!("100");
-        total["unit"]["code"] = json!("m");
-        total["spans"]["value"] = json!(quote(TEXT, "100"));
-        let subset = |value: &str, target, ordinal| {
-            let mut quantity = total.clone();
-            quantity["value"] = json!(value);
-            quantity["subset_of"] = json!({"assertion": target, "ordinal": ordinal});
-            quantity["spans"]["value"] = json!(quote(TEXT, value));
-            quantity["citation"] = json!(quote(TEXT, value));
-            quantity
+        let mut total = fact(
+            TOTAL,
+            "record",
+            json!([{"kind": "quantity", "quote": "100 metres of cable"}]),
+        );
+        total["id"] = json!("total");
+        let subset = |text: &str, target: &str| {
+            let mut row = fact(
+                text,
+                "measure",
+                json!([{"kind": "quantity", "quote": text}]),
+            );
+            row["links"] = json!([{"relation": "subset_of", "target": target}]);
+            row
         };
-        let mut property = subset("96", 1, 0);
-        property["property"] = json!("width");
-        let mut code = subset("97", 1, 0);
-        code["unit"]["code"] = json!("cm");
-        let mut unit = quantity(TEXT, "7 kilograms", "kilograms", "length");
-        unit["value"] = json!("7");
-        unit["subset_of"] = json!({"assertion": 1, "ordinal": 0});
-        unit["spans"]["value"] = json!(quote(TEXT, "7"));
-        let mut reversed = quantity(TEXT, "10–20 metres", "metres", "length");
-        reversed["range"] = json!({"low": "20", "high": "10"});
-        reversed["spans"]["value"] = json!(quote(TEXT, "10–20"));
-        let mut split_utf8 = quantity(TEXT, "Élan", "metres", "length");
-        split_utf8["value"] = json!("98");
-        split_utf8["spans"]["value"] = json!(Span::new(1, quote(TEXT, "Élan").end()).unwrap());
-
+        let mut without_amount = fact("The estimates were", "estimate", json!([]));
+        without_amount["id"] = json!("without-amount");
+        let mut first = subset("99 metres of cable and", "second");
+        first["circumstances"][0]["quote"] = json!("99 metres of cable");
+        first["id"] = json!("first");
+        let mut second = subset("99.0 metres of cable", "first");
+        second["id"] = json!("second");
         vec![
-            clause(TEXT, TOTAL, "recorded", total.clone()),
-            clause(TEXT, "marked 101 metres", "marked", subset("101", 1, 0)),
-            clause(TEXT, "flagged 90 metres", "flagged", subset("90", 99, 0)),
-            clause(TEXT, "95", "estimates", subset("95", 1, 1)),
-            clause(TEXT, "96", "estimates", property),
-            clause(TEXT, "97", "estimates", code),
-            clause(TEXT, "weighed 7 kilograms", "weighed", unit),
-            clause(TEXT, "99 and", "estimates", subset("99", 9, 0)),
-            clause(TEXT, "99.0 metres", "estimates", subset("99.0", 8, 0)),
-            clause(TEXT, "occupied 10–20 metres", "occupied", reversed),
-            clause(TEXT, "98", "estimates", split_utf8),
+            total,
+            subset("101 metres of cable", "total"),
+            subset("90 metres of cable", "missing"),
+            subset("95 metres of cable", "without-amount"),
+            subset("96 metres of width", "total"),
+            subset("97 centimetres of cable", "total"),
+            subset("7 kilograms of cable", "total"),
+            first,
+            second,
+            fact(
+                "20–10 metres",
+                "occupy",
+                json!([{"kind": "quantity", "quote": "20–10 metres"}]),
+            ),
+            fact(
+                "lan recorded",
+                "record",
+                json!([{"kind": "quantity", "quote": "Élan split"}]),
+            ),
+            without_amount,
         ]
     });
 
@@ -302,64 +271,55 @@ async fn quantity_rejects_bad_subset_reference() {
     else {
         panic!("expected completed admission: {receipt:?}");
     };
-    let total_id = view.assertions()[0].assertion_id;
+    let [total, without_amount] = view.assertions() else {
+        panic!("{view:?}");
+    };
+    let total_id = total.assertion_id;
     assert_eq!(total_id.ordinal(), 1);
     assert_eq!(total_id.memory_id(), memory);
-    assert_eq!(view.assertions()[0].text.as_ref(), TOTAL);
+    assert_eq!(total.text.as_ref(), TOTAL);
 
-    let invalid_reference =
-        AdmissionDisposition::Dropped(AdmissionReason::InvalidQuantityReference);
-    let cyclic_reference = AdmissionDisposition::Dropped(AdmissionReason::CyclicReference);
+    let invalid = (
+        None,
+        AdmissionDisposition::Dropped(AdmissionReason::InvalidQuantityReference),
+    );
+    let cyclic = (
+        None,
+        AdmissionDisposition::Dropped(AdmissionReason::CyclicReference),
+    );
     let rejected = |reason| {
         (
-            ComposeDisposition::Rejected(reason),
+            Some(reason),
             AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(reason)),
         )
     };
     let expected = [
         (
             "valid total",
-            (
-                ComposeDisposition::Decoded,
-                AdmissionDisposition::Admitted(total_id),
-            ),
+            (None, AdmissionDisposition::Admitted(total_id)),
         ),
-        (
-            "subset exceeds total",
-            (ComposeDisposition::Decoded, invalid_reference),
-        ),
+        ("subset exceeds total", invalid),
         (
             "missing assertion",
-            (ComposeDisposition::Decoded, invalid_reference),
+            rejected(ComposeReason::InvalidReference),
         ),
-        (
-            "missing quantity ordinal",
-            (ComposeDisposition::Decoded, invalid_reference),
-        ),
-        (
-            "mismatched property",
-            (ComposeDisposition::Decoded, invalid_reference),
-        ),
-        (
-            "mismatched unit code",
-            (ComposeDisposition::Decoded, invalid_reference),
-        ),
-        (
-            "mismatched unit text",
-            (ComposeDisposition::Decoded, invalid_reference),
-        ),
-        (
-            "first member of cycle",
-            (ComposeDisposition::Decoded, cyclic_reference),
-        ),
-        (
-            "second member of cycle",
-            (ComposeDisposition::Decoded, cyclic_reference),
-        ),
+        ("missing target quantity", invalid),
+        ("mismatched property", invalid),
+        ("mismatched metric unit", invalid),
+        ("mismatched unit text", invalid),
+        ("first member of cycle", cyclic),
+        ("second member of cycle", cyclic),
         ("reversed range", rejected(ComposeReason::MalformedQuantity)),
         (
-            "split UTF-8 span",
-            rejected(ComposeReason::MalformedCitation),
+            "missing Unicode value quote",
+            rejected(ComposeReason::QuoteNotFound),
+        ),
+        (
+            "ordinary fact without an amount",
+            (
+                None,
+                AdmissionDisposition::Admitted(without_amount.assertion_id),
+            ),
         ),
     ];
     for count in [
@@ -375,10 +335,14 @@ async fn quantity_rejects_bad_subset_reference() {
     {
         assert_eq!(composed.ordinal, ordinal, "{case}");
         assert_eq!(admitted.ordinal, ordinal, "{case}");
-        assert_eq!(composed.outcome, composition, "{case}");
+        assert_eq!(
+            composed.outcome.refusal().map(|refusal| refusal.reason()),
+            composition,
+            "{case}"
+        );
         assert_eq!(admitted.disposition, admission, "{case}");
     }
-    assert_eq!(view.total_assertions(), 1);
+    assert_eq!(view.total_assertions(), 2);
     assert!(!view.truncated());
     server.stop().await;
 }

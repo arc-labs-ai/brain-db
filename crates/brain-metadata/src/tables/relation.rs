@@ -658,6 +658,7 @@ mod qualification_codec {
         Expected,
         Required,
         Counterfactual,
+        Recommended,
     }
 
     impl From<ModalityTag> for Modality {
@@ -674,6 +675,7 @@ mod qualification_codec {
                 ModalityTag::Expected => Self::Expected,
                 ModalityTag::Required => Self::Required,
                 ModalityTag::Counterfactual => Self::Counterfactual,
+                ModalityTag::Recommended => Self::Recommended,
             }
         }
     }

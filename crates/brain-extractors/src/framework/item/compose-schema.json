@@ -1,0 +1,283 @@
+{
+  "type": "object",
+  "properties": {
+    "assertions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/assertion"
+      }
+    }
+  },
+  "required": [
+    "assertions"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "assertion": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "quote": {
+          "type": "string"
+        },
+        "predicate": {
+          "type": "object",
+          "properties": {
+            "base_form": {
+              "type": "string"
+            },
+            "definition": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "base_form",
+            "definition"
+          ],
+          "additionalProperties": false
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/role"
+          }
+        },
+        "circumstances": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/circumstance"
+          }
+        },
+        "polarity": {
+          "type": "string",
+          "enum": [
+            "positive",
+            "negative"
+          ]
+        },
+        "modality": {
+          "type": "string",
+          "enum": [
+            "actual",
+            "possible",
+            "expected",
+            "intended",
+            "scheduled",
+            "recommended",
+            "desired",
+            "required",
+            "permitted",
+            "counterfactual"
+          ]
+        },
+        "recurrence": {
+          "type": "string",
+          "enum": [
+            "single",
+            "recurring"
+          ]
+        },
+        "time": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "precision": {
+              "type": "string",
+              "description": "Precision of the value. Use unknown_within_range for bounding intervals and unknown for unresolved times."
+            },
+            "anchor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "quote": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "value",
+            "precision",
+            "anchor",
+            "quote"
+          ],
+          "additionalProperties": false
+        },
+        "source": {
+          "type": "object",
+          "properties": {
+            "who": {
+              "type": "string"
+            },
+            "relayed_by": {
+              "description": "Ordered relays after who, ending with the creator. Use a name for one relay or null for none.",
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {"type": "string"}
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "who",
+            "relayed_by"
+          ],
+          "additionalProperties": false
+        },
+        "basis": {
+          "type": "string",
+          "enum": [
+            "stated",
+            "inferred"
+          ]
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/link"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "quote",
+        "predicate",
+        "roles",
+        "circumstances",
+        "polarity",
+        "modality",
+        "recurrence",
+        "time",
+        "source",
+        "basis",
+        "links"
+      ],
+      "additionalProperties": false
+    },
+    "role": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "role": {
+              "type": "string"
+            },
+            "quote": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "role",
+            "quote"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "role": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "role",
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "circumstance": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "quote": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "quote"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "link": {
+      "type": "object",
+      "properties": {
+        "relation": {
+          "type": "string",
+          "description": "Use content, condition, or reason for a nested proposition. For a nested question use whether, or which_ followed by the structural slot it asks for (for example which_subject). The target is the local id of the nested proposition."
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "relation",
+        "target"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -289,11 +289,21 @@ fn receipt_sample(receipt: &DerivationReceiptView, source: u128) {
         panic!("expected completed composition");
     };
     let AdmitReceiptView::Completed {
-        outcomes: admit, ..
+        outcomes: admit,
+        diagnostics,
+        ..
     } = &receipt.admit
     else {
         panic!("expected completed admission");
     };
+    let repairs: Vec<_> = diagnostics.rows().iter().filter(|row| {
+        row.0.kind == brain_core::nodes::assertion_derivation::AdmissionDiagnosticKind::StringifiedFieldRepaired
+    }).collect();
+    assert_eq!(repairs.len(), 2);
+    for repair in repairs {
+        assert_eq!(repair.0.ordinal, 1);
+        assert_eq!(repair.0.path.unwrap().to_string(), "facts[0].time");
+    }
     let total = (INVALID_CANDIDATES + 1) as u32;
     assert_eq!(compose.total(), total);
     assert_eq!(admit.total(), total);
@@ -302,7 +312,7 @@ fn receipt_sample(receipt: &DerivationReceiptView, source: u128) {
     for (ordinal, (composed, admitted)) in compose.rows().iter().zip(admit.rows()).enumerate() {
         assert_eq!(
             (composed.ordinal, admitted.ordinal),
-            (ordinal as u32, ordinal as u32)
+            (ordinal as u32 + 1, ordinal as u32 + 1)
         );
         if ordinal == 0 {
             assert_eq!(composed.outcome, ComposeDisposition::Decoded);
@@ -312,14 +322,13 @@ fn receipt_sample(receipt: &DerivationReceiptView, source: u128) {
             assert_eq!(id.memory_id().raw(), source);
             assert_eq!(id.ordinal(), admitted.ordinal);
         } else {
-            assert_eq!(
-                composed.outcome,
-                ComposeDisposition::Rejected(ComposeReason::MalformedCandidate)
-            );
+            let refusal = composed.outcome.refusal().unwrap();
+            assert_eq!(refusal.reason(), ComposeReason::InvalidSchema);
+            assert_eq!(refusal.path().to_string(), format!("facts[{ordinal}]"));
             assert_eq!(
                 admitted.disposition,
                 AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-                    ComposeReason::MalformedCandidate
+                    ComposeReason::InvalidSchema
                 ))
             );
         }
@@ -427,7 +436,13 @@ async fn inspect_receipt_and_postings(
     }));
     let repeat = wire.call(inspect(SPACE, source, true)).await;
     let repeat = inspected(&repeat);
-    assert_eq!(repeat.artifact.receipt.as_ref(), Some(receipt));
+    assert_eq!(
+        repeat
+            .assertion_inspect
+            .as_ref()
+            .and_then(|view| view.receipt.as_ref()),
+        Some(receipt)
+    );
     let repeat = repeat.diagnostics.as_ref().unwrap();
     assert_eq!(repeat.posting_membership.as_ref(), Some(postings));
     assert_eq!(repeat.occurrences, diagnostics.occurrences);
@@ -665,11 +680,13 @@ async fn statement_stop(
     let citations = facts_lane(RecallTraceWork::DecodedCitations);
     assert_eq!(lookup.first_stop, stop);
     assert_eq!(citations.first_stop, None);
-    let expected_work = facts.min(FACT_LOOKUP_BUDGET);
-    assert_eq!(lookup.consumed, expected_work);
-    assert_eq!(citations.consumed, expected_work);
+    // Each cited fact reads the statement and its assertion projection.
+    let lookups_per_fact = 2;
+    let expected_lookups = (facts * lookups_per_fact).min(FACT_LOOKUP_BUDGET);
+    assert_eq!(lookup.consumed, expected_lookups);
+    assert_eq!(citations.consumed, expected_lookups / lookups_per_fact);
     if stop.is_some() {
-        assert_eq!(lookup.ceiling, expected_work);
+        assert_eq!(lookup.ceiling, expected_lookups);
         let dispositions = projection.dispositions.as_ref().unwrap();
         assert!(dispositions.observed >= facts);
         assert!(dispositions.truncated);
@@ -900,43 +917,25 @@ fn aggregate_trace_budget(identity: &RecallTraceIdentity) {
     }));
 }
 
-fn occurrence_candidates(prompt: &JsonValue, text: &str, evidence: &str) -> JsonValue {
-    let findings = prompt["findings"].as_array().unwrap();
-    let labels = prompt["labels"].as_array().unwrap();
+fn occurrence_candidates(evidence: &str) -> JsonValue {
     let roles: Vec<_> = NAMES
         .iter()
-        .map(|name| {
-            let start = evidence.find(name).unwrap();
-            let finding = findings
-                .iter()
-                .find(|finding| {
-                    finding["start"].as_u64() == Some(start as u64)
-                        && finding["end"].as_u64() == Some((start + name.len()) as u64)
-                        && labels.iter().any(|label| {
-                            label["id"] == finding["label"] && !label["entity_type"].is_null()
-                        })
-                })
-                .unwrap_or_else(|| panic!("expected entity evidence for {name}"));
-            json!({"slot": "participant", "value": {"entity": {"span_id": finding["span_id"]}}})
-        })
+        .map(|name| json!({"role": "participant", "quote": name}))
         .collect();
-    let predicate_start = text.find("reviewed").unwrap();
-    let occurrence = json!({
-        "fact": {"spans": [{"start": 0, "end": evidence.len()}]},
-        "kind": "event",
-        "predicate_key": 1,
-        "slots": roles,
-        "polarity": "positive",
-        "modality": "actual",
-        "recurrence": "single",
-        "parts": [{"predicate_span": {"start": predicate_start, "end": predicate_start + "reviewed".len()}}]
+    let mut occurrence = json!({
+        "id": null, "quote": evidence,
+        "predicate": {"base_form": "review", "definition": "examine the inventory"},
+        "roles": roles, "circumstances": [], "polarity": "positive",
+        "modality": "actual", "recurrence": "single",
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "source": {"who": "unknown creator", "relayed_by": null},
+        "basis": "stated", "links": [],
     });
-    let mut candidates = vec![occurrence];
-    candidates.extend(std::iter::repeat_n(JsonValue::Null, INVALID_CANDIDATES));
-    json!({
-        "predicates": [{"key": 1, "base_form": "review", "definition": "examine the inventory"}],
-        "assertions": candidates
-    })
+    let time = json!(occurrence["time"].to_string());
+    occurrence["time"] = json!(time.to_string());
+    let mut assertions = vec![occurrence];
+    assertions.extend(std::iter::repeat_n(JsonValue::Null, INVALID_CANDIDATES));
+    json!({"assertions": assertions})
 }
 
 #[tokio::test]
@@ -950,11 +949,17 @@ async fn native_trace_is_bounded_and_opt_in() {
     let evidence = format!("{} reviewed the inventory.", NAMES.join(" "));
     let text = format!("{evidence} {}", terms.join(" "));
     let occurrence_calls = Arc::new(AtomicUsize::new(0));
-    let provider = Provider::scripted({
+    let provider = Provider::scripted_with_delay(std::time::Duration::from_millis(100), {
         let text = text.clone();
         let evidence = evidence.clone();
         let occurrence_calls = occurrence_calls.clone();
         move |request| {
+            if request["messages"].as_array()?.iter().any(|message| {
+                serde_json::from_str::<JsonValue>(message["content"].as_str().unwrap_or_default())
+                    .is_ok_and(|task| task["target_mentions"].is_array())
+            }) {
+                return Some(json!({"assertions": []}));
+            }
             let prompt = request["messages"]
                 .as_array()?
                 .iter()
@@ -962,18 +967,18 @@ async fn native_trace_is_bounded_and_opt_in() {
                 .filter_map(|message| {
                     serde_json::from_str::<JsonValue>(message["content"].as_str()?).ok()
                 })
-                .find(|prompt| prompt["utterance"].is_string())?;
-            if prompt["utterance"] != text {
-                return Some(json!({"predicates": [], "assertions": []}));
+                .find(|prompt| prompt["sentences"].is_array())?;
+            if prompt["text"] != text {
+                return Some(json!({"assertions": []}));
             }
             occurrence_calls.fetch_add(1, Ordering::Relaxed);
-            Some(occurrence_candidates(&prompt, &text, &evidence))
+            Some(occurrence_candidates(&evidence))
         }
     })
     .await;
     let embed = KeywordDispatcher::new(&[(CUE, 0)], [0x34; 16]);
     embed.fail_texts(&[CUE, FACT_CUE]);
-    let server = support_harness::start_with_real_keystore_and_provider(
+    let server = support_harness::start_with_configured_provider(
         data.path(),
         embed,
         ProviderKey {
@@ -982,6 +987,12 @@ async fn native_trace_is_bounded_and_opt_in() {
             base_url: &provider.base_url,
             model: "fixture-chat",
             api_key: "sk-fixture-trace",
+        },
+        |spawn| {
+            spawn.with_fixture_classifier(Arc::new(support_harness::NamedDetections {
+                label: "named person",
+                names: &NAMES,
+            }))
         },
     )
     .await;
@@ -1091,7 +1102,10 @@ async fn native_trace_is_bounded_and_opt_in() {
         .unwrap();
     assert_eq!(occurrences.observed, 1);
     let [occurrence] = occurrences.rows.as_slice() else {
-        panic!("expected one occurrence");
+        panic!(
+            "expected one occurrence, got {occurrences:?}; omissions: {:?}",
+            inspected(&inspection).diagnostics.as_ref().unwrap().sieve
+        );
     };
     assert_eq!(occurrence.citation.memory_id, source);
     assert_eq!(

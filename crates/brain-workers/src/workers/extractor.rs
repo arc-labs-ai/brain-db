@@ -79,8 +79,8 @@ use brain_core::{StatementKind, StatementObject, StatementValue, SubjectRef};
 use brain_extractors::classifier::model::{ClassifyBudget, ClassifyProgress};
 use brain_extractors::classifier::ClassifierDetectionConfig;
 use brain_extractors::framework::assertion_stages::{
-    compose_windows, ComposeInput, ComposePort, ComposeStageLimits, ComposeWindowLimits,
-    ComposeWindowsError, DetectInput, DetectLimits, DetectPort, StageOutput,
+    extract_assertions, ComposePort, ComposeStageLimits, ComposeWindowLimits, ComposeWindowsError,
+    DetectInput, DetectLimits, DetectPort, ExtractionPlan, StageOutput,
 };
 use brain_extractors::framework::extractor::BatchRowOutcome;
 use brain_extractors::{
@@ -597,6 +597,13 @@ impl ExtractorWorker {
             space_backoff: Mutex::new(SpaceBackoff::default()),
             space_entity_index: None,
         }
+    }
+
+    pub fn with_compose_window_tokens(mut self, tokens: Option<std::num::NonZeroU32>) -> Self {
+        if let Some(tokens) = tokens {
+            self.space_stage_timeouts.window_tokens = tokens.get() as usize;
+        }
+        self
     }
 
     pub fn with_space_input(mut self, input: flume::Receiver<()>) -> Self {
@@ -1443,12 +1450,15 @@ const MAX_DETECT_GROUP_WINDOWS: usize = 4096;
 struct SpaceStageTimeouts {
     detect: Duration,
     compose: Duration,
+    window_tokens: usize,
 }
 
 impl SpaceStageTimeouts {
     const DEFAULT: Self = Self {
         detect: Duration::from_secs(60),
-        compose: Duration::from_secs(30),
+        compose: Duration::from_secs(900),
+        window_tokens: brain_extractors::framework::assertion_stages::DEFAULT_COMPOSE_WINDOW_TOKENS
+            as usize,
     };
 }
 
@@ -1530,59 +1540,46 @@ async fn derive_space_attempt(
 ) -> Result<(StageOutput<DetectedSpans>, StageOutput<ComposedAssertions>), SpaceStageFailure> {
     let attempt = input.attempt().expect("derivation input is active");
     let schema = attempt.schema();
-    let detector = detector.ok_or(SpaceStageFailure::Detect(DetectFailure::Provider))?;
-    let detect_deadline = Instant::now() + timeouts.detect;
-    let findings = detector
-        .detect(DetectInput {
-            memory_id: input.memory_id(),
-            text: input.text(),
-            schema,
-            deadline: detect_deadline,
-            limits: DetectLimits {
-                max_group_windows: MAX_DETECT_GROUP_WINDOWS,
-                max_findings: MAX_DETECTED_SPANS,
-            },
-        })
-        .or(async {
-            sleep(detect_deadline.saturating_duration_since(Instant::now())).await;
-            Err(DetectFailure::Deadline)
-        })
-        .await
-        .map_err(SpaceStageFailure::Detect)?;
-    let compose_deadline = Instant::now() + timeouts.compose;
-    let composed = match ComposeInput::new(
-        input.text(),
-        attempt.source_context(),
-        &findings,
-        schema,
-        compose_deadline,
-        ComposeStageLimits {
-            max_document_bytes: brain_protocol::MAX_PAYLOAD_BYTES,
-            candidates: ComposeLimits {
-                max_candidates: MAX_ASSERTION_CANDIDATES,
-                max_roles: MAX_SLOT_DOWNGRADES,
-            },
-        },
-    ) {
-        Ok(compose_input) => match composer {
-            Some(composer) => {
-                // Each window can cite anchors produced by preceding windows.
-                compose_windows(
-                    composer,
-                    compose_input,
-                    ComposeWindowLimits::for_prompt(
-                        brain_extractors::llm::LLM_INPUT_TOKEN_BUDGET as usize,
-                        1,
-                    ),
-                    timeouts.compose,
-                    sleep,
-                )
-                .await
-            }
-            None => Err(ComposeFailure::Provider.into()),
-        },
-        Err(failure) => Err(failure.into()),
+    let limits = DetectLimits {
+        max_group_windows: MAX_DETECT_GROUP_WINDOWS,
+        max_findings: MAX_DETECTED_SPANS,
     };
+    let detect = DetectInput {
+        memory_id: input.memory_id(),
+        text: input.text(),
+        schema,
+        deadline: Instant::now() + timeouts.detect,
+        limits,
+    };
+    let Some(composer) = composer else {
+        let findings = detect
+            .complete(Vec::new())
+            .map_err(SpaceStageFailure::Detect)?;
+        return Err(SpaceStageFailure::Compose(
+            findings.into_value().unavailable(DetectFailure::Provider),
+            ComposeFailure::Provider.into(),
+        ));
+    };
+    let (findings, composed) = extract_assertions(
+        detector,
+        detect,
+        composer,
+        attempt.source_context(),
+        ExtractionPlan {
+            compose: ComposeStageLimits {
+                max_document_bytes: brain_protocol::MAX_PAYLOAD_BYTES,
+                candidates: ComposeLimits {
+                    max_candidates: MAX_ASSERTION_CANDIDATES,
+                    max_roles: MAX_SLOT_DOWNGRADES,
+                },
+            },
+            windows: ComposeWindowLimits::for_prompt(timeouts.window_tokens, 1),
+            timeout: timeouts.compose,
+        },
+        sleep,
+    )
+    .await
+    .map_err(SpaceStageFailure::Detect)?;
     match composed {
         Ok(composed) => Ok((findings, composed)),
         Err(failure) => Err(SpaceStageFailure::Compose(findings.into_value(), failure)),
@@ -1622,7 +1619,7 @@ fn failed_attempt(
         SpaceStageFailure::Compose(findings, error) => {
             let (reason, windows) = error.into_parts();
             DerivationReceipt::new(
-                StageState::Completed(findings.into_findings()),
+                findings.into_receipt(),
                 StageState::Failed(reason),
                 StageState::NotRun,
             )
@@ -1638,7 +1635,7 @@ fn rolled_back_attempt(
 ) -> Result<DerivationReceipt, SpaceDerivationPortError> {
     let outcomes = composed.receipt_rows(findings).map_err(receipt_refusal)?;
     DerivationReceipt::new(
-        StageState::Completed(findings.clone().into_findings()),
+        findings.clone().into_receipt(),
         StageState::Completed(outcomes),
         StageState::Failed(AdmitFailure::OwnerRefused),
     )
@@ -1814,10 +1811,10 @@ impl CommitReceipt {
 }
 
 fn failed_attempt_reason(receipt: &DerivationReceipt) -> &'static str {
-    if matches!(receipt.detect(), StageState::Failed(_)) {
-        "assertion detection failed"
-    } else if matches!(receipt.compose(), StageState::Failed(_)) {
+    if matches!(receipt.compose(), StageState::Failed(_)) {
         "assertion composition failed"
+    } else if matches!(receipt.detect(), StageState::Failed(_)) {
+        "assertion detection failed"
     } else {
         "assertion admission failed"
     }
@@ -14232,10 +14229,11 @@ define kind audit_entry {
         use std::time::{Duration, Instant};
 
         use brain_core::nodes::assertion_derivation::{
-            AssertionSchema, CandidateOutcome, ComposeFailure, ComposeReason, ComposedAssertions,
-            ComposedCandidate, DerivationAttemptContext, DerivationGeneration, DerivationKey,
-            DetectFailure, DetectedMatch, DetectedSpans, DetectionLabel, DetectionLabelGroup,
-            DetectionLabelId, LabelGroupKind, SchemaGenerationId, SchemaViewLimits,
+            AssertionSchema, CandidateOutcome, ComposeFailure, ComposeReason, ComposeRefusal,
+            ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationGeneration,
+            DerivationKey, DetectFailure, DetectedMatch, DetectedSpans, DetectionLabel,
+            DetectionLabelGroup, DetectionLabelId, FactFieldPath, LabelGroupKind,
+            SchemaGenerationId, SchemaViewLimits,
         };
         use brain_core::time::Span;
         use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
@@ -14271,22 +14269,36 @@ define kind audit_entry {
         }
 
         fn input_with_text(slot: u64, text: impl Into<Arc<str>>) -> SpaceDerivationInput {
-            input_with_schema(slot, text.into(), 1)
+            input_with_schema(slot, text.into(), 1, LabelGroupKind::ActionState)
         }
 
-        fn input_with_schema(slot: u64, text: Arc<str>, schema_id: u8) -> SpaceDerivationInput {
+        fn classifier_input(slot: u64) -> SpaceDerivationInput {
+            input_with_schema(
+                slot,
+                format!("Alice met Bob ({slot})").into(),
+                1,
+                LabelGroupKind::Entity,
+            )
+        }
+
+        fn input_with_schema(
+            slot: u64,
+            text: Arc<str>,
+            schema_id: u8,
+            kind: LabelGroupKind,
+        ) -> SpaceDerivationInput {
             let memory_id = MemoryId::pack(7, slot, 1);
             let generation = DerivationGeneration::new(u64::from(schema_id)).unwrap();
             let key = DerivationKey::new(memory_id, generation).unwrap();
             let schema = AssertionSchema::new(
                 SchemaGenerationId::from_bytes([schema_id; 32]),
                 vec![DetectionLabelGroup {
-                    key: "actions".into(),
-                    kind: LabelGroupKind::ActionState,
+                    key: "fixture_group".into(),
+                    kind,
                     labels: vec![DetectionLabel {
                         id: DetectionLabelId(0),
-                        key: "action".into(),
-                        prompt: "action".into(),
+                        key: "fixture_label".into(),
+                        prompt: "fixture label".into(),
                         entity_type: None,
                     }]
                     .into_boxed_slice(),
@@ -14552,7 +14564,7 @@ define kind audit_entry {
                                 SpaceDerivationStages::Completed { findings, composed } => {
                                     assert_eq!(
                                         composed.as_slice()[0].outcome,
-                                        CandidateOutcome::Rejected(ComposeReason::MalformedTime)
+                                        fixture_rejected_row().outcome
                                     );
                                     (None, findings.as_slice().len())
                                 }
@@ -14625,9 +14637,9 @@ define kind audit_entry {
             }
         }
 
-        #[derive(Default)]
         struct RecordingDetectorModel {
             requests: parking_lot::Mutex<Vec<(MemoryId, usize)>>,
+            started: Option<flume::Sender<()>>,
             wait_for_deadline: bool,
         }
 
@@ -14653,6 +14665,11 @@ define kind audit_entry {
                 self.requests
                     .lock()
                     .push((request.memory_id(), request.groups().len()));
+                if let Some(started) = &self.started {
+                    started
+                        .try_send(())
+                        .expect("classifier request started once");
+                }
                 if self.wait_for_deadline {
                     while !budget.is_spent() {
                         std::thread::sleep(Duration::from_millis(1));
@@ -14679,27 +14696,100 @@ define kind audit_entry {
             }
         }
 
+        fn fixture_rejected_row() -> ComposedCandidate {
+            ComposedCandidate {
+                ordinal: 0,
+                outcome: CandidateOutcome::Rejected(ComposeRefusal::new(
+                    ComposeReason::MalformedTime,
+                    FactFieldPath::new(0, &[]).unwrap(),
+                )),
+            }
+        }
+
+        struct ClassifierFixtureComposer(flume::Receiver<()>);
+
+        impl ComposePort for ClassifierFixtureComposer {
+            fn compose<'a>(
+                &'a self,
+                input: ComposeInput<'a>,
+            ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>>
+            {
+                Box::pin(async move {
+                    if input.followup().is_some() {
+                        return input.complete(0, Vec::new());
+                    }
+                    self.0
+                        .recv_async()
+                        .await
+                        .expect("classifier dispatch observed");
+                    input.complete(1, vec![fixture_rejected_row()])
+                })
+            }
+        }
+
+        struct ClassifierFixtureDetector {
+            classifier: brain_extractors::ClassifierExtractor,
+            finished: flume::Sender<()>,
+        }
+
+        impl DetectPort for ClassifierFixtureDetector {
+            fn detect<'a>(
+                &'a self,
+                input: DetectInput<'a>,
+            ) -> StageFuture<'a, Result<StageOutput<DetectedSpans>, DetectFailure>> {
+                Box::pin(async move {
+                    let outcome = self.classifier.detect(input).await;
+                    self.finished
+                        .try_send(())
+                        .expect("classifier request completed once");
+                    outcome
+                })
+            }
+        }
+
         fn record_classifier(
             env: &mut Env,
-            model: Arc<RecordingDetectorModel>,
-        ) -> Arc<crate::GlommioClassifierOffload> {
+            wait_for_deadline: bool,
+        ) -> (
+            Arc<RecordingDetectorModel>,
+            Arc<crate::GlommioClassifierOffload>,
+        ) {
+            let (signal, observed) = flume::bounded(1);
+            let (started, finished) = if wait_for_deadline {
+                (Some(signal), None)
+            } else {
+                (None, Some(signal))
+            };
+            let model = Arc::new(RecordingDetectorModel {
+                requests: parking_lot::Mutex::new(Vec::new()),
+                started,
+                wait_for_deadline,
+            });
+            env.worker.space_composer = Some(Rc::new(ClassifierFixtureComposer(observed)));
+            env.worker.space_stage_timeouts.compose = Duration::from_secs(5);
             let offload = Arc::new(crate::GlommioClassifierOffload::default());
-            env.worker.space_detector = Some(Rc::new(brain_extractors::ClassifierExtractor::new(
-                model,
+            let classifier = brain_extractors::ClassifierExtractor::new(
+                model.clone(),
                 offload.clone(),
                 brain_extractors::classifier::ClassifierDetectionConfig::default(),
-            )));
-            offload
+            );
+            env.worker.space_detector = Some(match finished {
+                Some(finished) => Rc::new(ClassifierFixtureDetector {
+                    classifier,
+                    finished,
+                }),
+                None => Rc::new(classifier),
+            });
+            (model, offload)
         }
 
         #[test]
         fn derivation_drains_multiple_memories_with_one_grouped_request_each() {
             let mut env = setup(None);
-            let model = Arc::new(RecordingDetectorModel::default());
-            let offload = record_classifier(&mut env, model.clone());
+            let (model, offload) = record_classifier(&mut env, false);
             let port = FakePort::new(
                 env.running.clone(),
-                vec![(target(), (1..=5).map(input).collect())],
+                vec![(target(), (1..=5).map(classifier_input).collect())],
             );
             glommio::LocalExecutor::default().run(async {
                 assert_eq!(
@@ -14719,43 +14809,21 @@ define kind audit_entry {
         }
 
         #[test]
-        fn classifier_deadline_uses_the_attempt_retry_budget() {
+        fn slow_classifier_does_not_charge_the_compose_retry_budget() {
             let mut env = setup(None);
             env.worker.space_stage_timeouts.detect = Duration::from_millis(200);
-            env.worker.retry_policy.max_apply_attempts_per_memory = 2;
-            let model = Arc::new(RecordingDetectorModel {
-                wait_for_deadline: true,
-                ..Default::default()
-            });
-            let offload = record_classifier(&mut env, model.clone());
-            let memory = input(1).memory_id();
-            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
+            let (model, offload) = record_classifier(&mut env, true);
+            let input = classifier_input(1);
+            let memory = input.memory_id();
+            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input])]);
             glommio::LocalExecutor::default().run(async {
-                let first = run_phase(&env, &port, 8, 8, || 0).await;
-                assert_eq!(
-                    (first.settled, first.deferred, first.backing_off),
-                    (0, 0, 1)
-                );
-                assert_eq!(port.queued(target()), vec![memory]);
-                assert!(port.commits().is_empty());
-                offload.drain().await;
-
-                let offload = record_classifier(&mut env, model.clone());
-                let due = retry_due(&env, memory);
-                let exhausted = run_phase(&env, &port, 8, 8, || due).await;
-                assert_eq!((exhausted.settled, exhausted.abandoned), (1, 1));
+                let report = run_phase(&env, &port, 8, 8, || 0).await;
+                assert_eq!((report.settled, report.backing_off), (1, 0));
                 offload.drain().await;
             });
-            assert_eq!(
-                model.requests.lock().as_slice(),
-                &[(memory, 1), (memory, 1)]
-            );
             assert!(port.queued(target()).is_empty());
-            assert_eq!(
-                port.commits(),
-                vec![(memory, Some("assertion detection failed".into()), 0)]
-            );
-            assert_eq!(env.runs.load(Ordering::SeqCst), 0);
+            assert_eq!(port.commits(), vec![(memory, None, 0)]);
+            assert_eq!(model.requests.lock().as_slice(), &[(memory, 1)]);
         }
 
         #[test]
@@ -14845,17 +14913,11 @@ define kind audit_entry {
                     let attempt = self.runs.fetch_add(1, Ordering::SeqCst);
                     futures_lite::future::yield_now().await;
                     self.running.store(false, Ordering::SeqCst);
-                    assert_eq!(input.window_findings().len(), 2);
+
                     if let Some(reason) = self.failure.filter(|_| attempt < self.fail_first) {
                         return Err(reason);
                     }
-                    input.complete(
-                        1,
-                        vec![ComposedCandidate {
-                            ordinal: 0,
-                            outcome: CandidateOutcome::Rejected(ComposeReason::MalformedTime),
-                        }],
-                    )
+                    input.complete(1, vec![fixture_rejected_row()])
                 })
             }
         }
@@ -14964,35 +15026,19 @@ define kind audit_entry {
         }
 
         #[test]
-        fn a_detect_failure_leaves_composition_unrun() {
-            let mut env = setup_with_failures(None, 0, 2);
-            env.worker.retry_policy.max_apply_attempts_per_memory = 3;
+        fn failed_detection_allows_composition_and_settlement() {
+            let env = setup_with_failures(None, 0, 2);
             let id = input(1).memory_id();
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
             glommio::LocalExecutor::default().run(async {
-                let mut now = 0;
-                for attempt in 1..=2 {
-                    assert_eq!(run_phase(&env, &port, 32, 8, || now).await.backing_off, 1);
-                    assert_eq!(env.detector.runs.get(), attempt);
-                    assert_eq!(env.runs.load(Ordering::SeqCst), 0);
-                    assert!(port.commits().is_empty());
-                    let due = retry_due(&env, id);
-                    assert_eq!(
-                        due - now,
-                        super::super::apply_retry_backoff_nanos(attempt as u32)
-                    );
-                    assert_eq!(run_phase(&env, &port, 32, 8, || due - 1).await.settled, 0);
-                    assert_eq!(env.detector.runs.get(), attempt);
-                    now = due;
-                }
-                assert_eq!(run_phase(&env, &port, 32, 8, || now).await.settled, 1);
+                let report = run_phase(&env, &port, 32, 8, || 0).await;
+                assert_eq!((report.settled, report.backing_off), (1, 0));
+                assert_eq!(port.commits(), vec![(id, None, 0)]);
             });
-            assert_eq!(env.detector.runs.get(), 3);
+            assert_eq!(env.detector.runs.get(), 1);
             assert_eq!(env.runs.load(Ordering::SeqCst), 1);
         }
 
-        /// One cycle, through the worker's own entry point, commits every
-        /// loaded memory exactly once with the graph its pipeline planned.
         #[test]
         fn space_drain_one_cycle_commits_each_loaded_memory_once() {
             let mut env = setup(None);
@@ -15075,7 +15121,12 @@ define kind audit_entry {
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![original])]);
             port.stale_inputs.borrow_mut().insert(
                 id,
-                input_with_schema(1, "The transfer completed.".into(), 2),
+                input_with_schema(
+                    1,
+                    "The transfer completed.".into(),
+                    2,
+                    LabelGroupKind::ActionState,
+                ),
             );
             let stale = phase(&env, &port, 4, 1);
             assert_eq!((stale.settled, stale.deferred, stale.abandoned), (0, 1, 0));
@@ -15401,7 +15452,7 @@ define kind audit_entry {
                 );
                 port.commit_fault.set(Some(fault));
                 let budget = env.worker.retry_policy.max_apply_attempts_per_memory;
-                let abandonment_reason = fault().to_string();
+                let abandonment_reason = "assertion admission failed";
 
                 glommio::LocalExecutor::default().run(async {
                     let mut now = 0;
@@ -15415,7 +15466,7 @@ define kind audit_entry {
                                 } else {
                                     Member {
                                         memory_id: input(slot).memory_id(),
-                                        abandoned: Some(abandonment_reason.clone()),
+                                        abandoned: Some(abandonment_reason.into()),
                                         entities: 0,
                                     }
                                 }
@@ -15425,8 +15476,8 @@ define kind audit_entry {
                         port.take_calls();
                         assert_eq!(
                             env.runs.load(Ordering::SeqCst),
-                            count as usize,
-                            "the pattern tier runs once per memory; retries reuse its result"
+                            count as usize * (round + 1).min(budget) as usize,
+                            "active attempts compose once; abandonment retries only settle"
                         );
 
                         let space_due = now + (1u64 << round).min(60) * SECOND_NS;
@@ -15711,7 +15762,11 @@ define kind audit_entry {
                         run_phase(&env, &port, 1, 8, || due).await;
                         assert_eq!(
                             port.commits(),
-                            vec![(input(10).memory_id(), Some("pending".into()), 0)]
+                            vec![(
+                                input(10).memory_id(),
+                                Some("assertion detection failed".into()),
+                                0
+                            )]
                         );
                         assert_eq!(env.runs.load(Ordering::SeqCst), 0);
                         assert!(!env
@@ -15770,7 +15825,7 @@ define kind audit_entry {
                                     } else {
                                         Member {
                                             memory_id: input(slot).memory_id(),
-                                            abandoned: Some(fault().to_string()),
+                                            abandoned: Some("assertion admission failed".into()),
                                             entities: 0,
                                         }
                                     }
@@ -15779,8 +15834,8 @@ define kind audit_entry {
                             assert_eq!(port.batches(), vec![expected]);
                             assert_eq!(
                                 env.runs.load(Ordering::SeqCst),
-                                free as usize,
-                                "the pattern tier runs once per memory; retries reuse its result"
+                                free as usize * (round + 1).min(budget) as usize,
+                                "active attempts compose once; abandonment retries only settle"
                             );
                             port.take_calls();
                         }

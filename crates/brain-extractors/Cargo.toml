@@ -27,11 +27,9 @@ thiserror.workspace = true
 tracing.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_path_to_error.workspace = true
 # Pattern extractor uses the regex crate's DFA matcher.
 regex = { workspace = true }
-# Temporal-expressions extractor does civil-date math (calendar
-# month/year shifts, weekday resolution) via the `time` crate.
+# Fact time validation uses civil-date and timestamp arithmetic.
 time = { workspace = true }
 # The local GLiNER2.5 boundary classifier shares Candle with brain-embed.
 candle-core.workspace = true
@@ -52,6 +50,7 @@ futures-lite = { workspace = true }
 # turns a serial 8x-latency drain into ~1x. Already a workspace dep.
 futures-util = { workspace = true }
 unicode-segmentation = "1.13.2"
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -1,6 +1,6 @@
 use super::*;
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, AssertionCandidate, AssertionCandidateParts,
+    AdmissionDiagnosticKind, AdmissionDisposition, AssertionCandidate, AssertionCandidateParts,
     AssertionSetRows, CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateOutcome,
     CandidatePredicate, CandidateRole, CandidateSlot, CitationRef, ComposeLimits,
     ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationGeneration,
@@ -25,6 +25,7 @@ use crate::schema::predicate::predicate_lookup_by_qname;
 use crate::space_schema::{ActiveSchemaSnapshot, SchemaSnapshotLimits, SpaceSchemaDecls};
 use crate::system_schema::system_declarations;
 use crate::tables::memory_payload::put_text;
+use crate::tables::namespace::{NamespaceDefinition, NAMESPACES_TABLE, NAMESPACE_BY_NAME_TABLE};
 use crate::tables::statement::statement_from_metadata;
 
 const OVERLAY: &str = r#"
@@ -64,6 +65,7 @@ define predicate home_city {
     kind: Attribute
     subject: Entity<acme:Person>
     object: Value<text>
+    fact_types: [State]
 }
 define predicate likes {
     kind: Fact
@@ -90,6 +92,15 @@ fn vocabulary(db: &crate::MetadataDb) -> Arc<ActiveVocabulary> {
     )
     .unwrap();
     let txn = db.write_txn().unwrap();
+    let namespace = NamespaceDefinition::new(NAMESPACE, overlay.namespace.clone(), AT);
+    txn.open_table(NAMESPACES_TABLE)
+        .unwrap()
+        .insert(NAMESPACE.raw(), &namespace)
+        .unwrap();
+    txn.open_table(NAMESPACE_BY_NAME_TABLE)
+        .unwrap()
+        .insert(namespace.name.as_str(), NAMESPACE.raw())
+        .unwrap();
     apply_schema_definitions(
         &txn,
         &validate_composed(&overlay, system.schema().as_schema()).unwrap(),
@@ -222,11 +233,11 @@ impl<'a> FixtureExtraction<'a> {
                             text: (*quote).into(),
                         },
                         |finding| {
-                            CandidateSlot::Entity(CandidateEntity {
-                                reference: CandidateEntityRef::Finding(finding.id),
-                                proposed_type: None,
-                                unnamed: false,
-                            })
+                            CandidateSlot::Entity(CandidateEntity::new(
+                                CandidateEntityRef::Finding(finding.id),
+                                None,
+                                false,
+                            ))
                         },
                     );
                 CandidateRole::Slot { slot, value }
@@ -534,28 +545,36 @@ fn extraction_drops_what_names_an_entity_merged_into_a_deleted_one() {
     assert!(!queued(&db, memory(2)));
 }
 
-/// A candidate with a disallowed fact type is dropped. A candidate with an
-/// undeclared predicate remains cited and unresolved alongside the valid fact.
+/// A candidate whose kind cannot bind a declared predicate retains its cited open fact.
 #[test]
-fn extraction_drops_a_statement_of_an_undeclared_kind() {
+fn extraction_keeps_cited_facts_with_undeclared_predicates_or_incompatible_kinds() {
     let (_dir, db, first) = fixture();
     let vocabulary = vocabulary(&db);
     let text =
         "Alice home_city Lisbon. Alice home_city Porto. Alice likes tea. Alice enjoys coffee.";
     let mut input = FixtureExtraction::new(&vocabulary, text, &[("Alice", "individual")]);
-    input.candidate(AssertionKind::State, "home_city", &["Alice", "Lisbon"]);
+    input.candidate(AssertionKind::Event, "home_city", &["Alice", "Lisbon"]);
     input.candidate(AssertionKind::State, "home_city", &["Alice", "Porto"]);
     input.candidate(AssertionKind::State, "likes", &["Alice", "tea"]);
     input.candidate(AssertionKind::State, "enjoys", &["Alice", "coffee"]);
     let (applied, rows) = input.publish(&db, first, 10);
     let counts = applied.outcome().receipt().counts();
-    assert_eq!((counts.statements, counts.dropped), (2, 1));
+    assert_eq!((counts.statements, counts.dropped), (2, 0));
     let StageState::Completed(admission) = rows.receipt().admit() else {
         panic!("expected a completed admission");
     };
+    let incompatible = &admission.outcomes()[0];
+    assert!(matches!(
+        incompatible.disposition,
+        AdmissionDisposition::Admitted(_)
+    ));
+    assert!(admission.diagnostics().iter().any(|diagnostic| {
+        diagnostic.ordinal == incompatible.ordinal
+            && diagnostic.kind == AdmissionDiagnosticKind::DeclaredRoleMismatch
+    }));
     assert_eq!(
-        admission.outcomes()[0].disposition,
-        AdmissionDisposition::Dropped(AdmissionReason::InvalidRoleShape)
+        rows.assertions()[0].predicate().unwrap().resolution(),
+        PredicateResolution::Open
     );
     let city = stored(&db, &vocabulary, "home_city");
     assert_eq!(city.len(), 1);

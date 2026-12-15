@@ -1,446 +1,99 @@
-use std::collections::VecDeque;
-use std::time::Duration;
-
-use brain_core::nodes::assertion_derivation::{
-    ComposeWindowFailure, LabelGroupKind, MAX_COMPOSE_WINDOWS,
-};
-use futures_lite::future::or;
-use futures_util::future::join_all;
+use brain_core::nodes::assertion_derivation::{ComposeFailure, MAX_COMPOSE_WINDOWS};
+use brain_core::time::Span;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::*;
+pub const DEFAULT_COMPOSE_WINDOW_TOKENS: u32 = 4096;
 
-const MAX_PARALLEL_WINDOWS: usize = 4;
-const MAX_CARRIED_ENTITIES: usize = 12;
-const MAX_CARRIED_TIMES: usize = 8;
-const ORDINAL_STRIDE: u32 = MAX_DERIVATION_CANDIDATES as u32;
-const CARRIED_ID_START: u32 = MAX_COMPOSE_WINDOWS as u32 * ORDINAL_STRIDE;
-
+/// The source-token threshold for making sentence-aligned compose units.
 #[derive(Clone, Copy)]
 pub struct ComposeWindowLimits {
-    max_chars: usize,
-    max_findings: usize,
-    parallelism: usize,
+    tokens: usize,
+    max_windows: usize,
 }
 
 impl ComposeWindowLimits {
-    /// Reserve prompt capacity for the fixed schema, source and carried context.
     #[must_use]
-    pub fn for_prompt(input_tokens: usize, parallelism: usize) -> Self {
-        Self::new(input_tokens / 4, input_tokens / 160, parallelism)
-    }
-
-    #[must_use]
-    pub fn new(max_chars: usize, max_findings: usize, parallelism: usize) -> Self {
+    pub fn for_prompt(input_tokens: usize, _parallelism: usize) -> Self {
         Self {
-            max_chars: max_chars.max(1),
-            max_findings: max_findings.max(1),
-            parallelism: parallelism.clamp(1, MAX_PARALLEL_WINDOWS),
+            tokens: input_tokens.max(1),
+            max_windows: MAX_COMPOSE_WINDOWS,
         }
-    }
-
-    fn fits(self, chars: usize, findings: usize) -> bool {
-        chars <= self.max_chars && findings <= self.max_findings
-    }
-}
-
-#[derive(Debug)]
-pub struct ComposeWindowsError {
-    reason: ComposeFailure,
-    windows: Box<[ComposeWindowFailure]>,
-}
-
-impl ComposeWindowsError {
-    #[must_use]
-    pub const fn reason(&self) -> ComposeFailure {
-        self.reason
     }
 
     #[must_use]
-    pub fn into_parts(self) -> (ComposeFailure, Box<[ComposeWindowFailure]>) {
-        (self.reason, self.windows)
-    }
-
-    fn all_failed(failures: Vec<ComposeWindowFailure>) -> Self {
-        let reason = failures
-            .iter()
-            .map(|row| row.reason)
-            .find(|reason| {
-                !matches!(
-                    reason,
-                    ComposeFailure::LimitExceeded | ComposeFailure::Deferred
-                )
-            })
-            .or_else(|| {
-                failures
-                    .iter()
-                    .any(|row| row.reason == ComposeFailure::Deferred)
-                    .then_some(ComposeFailure::Deferred)
-            })
-            .unwrap_or(ComposeFailure::LimitExceeded);
+    pub fn new(tokens: usize, max_windows: usize, _parallelism: usize) -> Self {
         Self {
-            reason,
-            windows: failures.into_boxed_slice(),
+            tokens: tokens.max(1),
+            max_windows: max_windows.clamp(1, MAX_COMPOSE_WINDOWS),
         }
     }
 }
 
-impl From<ComposeFailure> for ComposeWindowsError {
-    fn from(reason: ComposeFailure) -> Self {
-        Self {
-            reason,
-            windows: Box::default(),
-        }
-    }
-}
-
-/// Compose one source in bounded groups. Entity findings are available in source order.
-/// Resolved times from settled groups can anchor later groups.
-pub async fn compose_windows<F: Future<Output = ()>>(
-    composer: &dyn ComposePort,
-    input: ComposeInput<'_>,
-    limits: ComposeWindowLimits,
-    timeout: Duration,
-    sleep: impl Fn(Duration) -> F,
-) -> Result<StageOutput<ComposedAssertions>, ComposeWindowsError> {
-    let text = input.text;
-    let findings = input.findings.as_slice();
-    if input.is_windowed() {
-        return Err(ComposeFailure::InvalidOutput.into());
-    }
-    if limits.fits(text.chars().count(), findings.len()) {
-        return request(composer, input, timeout, &sleep, 0, 1)
-            .await
-            .map_err(Into::into);
-    }
-
-    let windows = plan(text, findings, limits)?;
-    let window_count = windows.len();
-    let mut merged = Merged::new(input.limits.candidates);
-    let mut entities = VecDeque::with_capacity(MAX_CARRIED_ENTITIES);
-    let mut times = Vec::new();
-    let mut next = 0;
-    while next < windows.len() {
-        // Seed the carry with the first response before launching parallel windows.
-        let width = if next == 0 { 1 } else { limits.parallelism };
-        let end = (next + width).min(windows.len());
-        let group = &windows[next..end];
-        let contexts = group
-            .iter()
-            .map(|window| {
-                let local = &findings[window.first..window.end];
-                let carried = entities.iter().copied().collect::<Vec<_>>();
-                remember_entities(&input, &mut entities, local);
-                (local, carried)
-            })
-            .collect::<Vec<_>>();
-        let outputs = join_all(group.iter().zip(&contexts).enumerate().map(
-            |(index, (window, (local, carried)))| {
-                let sleep = &sleep;
-                let input = &input;
-                let times = &times;
-                async move {
-                    if !window.compose {
-                        return Err(ComposeFailure::LimitExceeded);
-                    }
-                    let window = ComposeWindowContext {
-                        span: window.span,
-                        findings: local,
-                        entities: carried,
-                        times,
-                    };
-                    request(
-                        composer,
-                        ComposeInput {
-                            window: Some(window),
-                            ..*input
-                        },
-                        timeout,
-                        sleep,
-                        next + index,
-                        window_count,
-                    )
-                    .await
-                }
-            },
-        ))
-        .await;
-        let mut refresh_times = false;
-        for (index, (window, output)) in (next..).zip(group.iter().zip(outputs)) {
-            match output.and_then(|output| merged.add(index as u32, &times, output.into_value())) {
-                Ok(has_times) => refresh_times |= has_times,
-                Err(reason) => merged.failures.push(ComposeWindowFailure {
-                    window: index as u32,
-                    span: window.span,
-                    reason,
-                }),
-            }
-        }
-        if refresh_times && end < windows.len() {
-            times = brain_metadata::preview_candidate_times(&merged.rows, text, input.findings)
-                .rev()
-                .take(MAX_CARRIED_TIMES)
-                .map(|(ordinal, event)| (CARRIED_ID_START + ordinal, event))
-                .collect();
-        }
-        next = end;
-    }
-    if merged.failures.len() == windows.len() {
-        return Err(ComposeWindowsError::all_failed(merged.failures));
-    }
-    Ok(StageOutput {
-        schema_generation_id: input.schema.schema_generation_id(),
-        value: ComposedAssertions::new(merged.rows, input.limits.candidates)
-            .and_then(|value| value.with_window_failures(merged.failures.into_boxed_slice()))
-            .map_err(|_| ComposeFailure::InvalidOutput)?,
+pub fn sentence_spans(text: &str) -> impl Iterator<Item = Span> + '_ {
+    let mut offset = 0;
+    text.split_sentence_bounds().filter_map(move |sentence| {
+        let start = offset + sentence.len() - sentence.trim_start().len();
+        let end = offset + sentence.trim_end().len();
+        offset += sentence.len();
+        Span::new(start.try_into().ok()?, end.try_into().ok()?).ok()
     })
 }
 
-async fn request<F: Future<Output = ()>>(
-    composer: &dyn ComposePort,
-    input: ComposeInput<'_>,
-    timeout: Duration,
-    sleep: &impl Fn(Duration) -> F,
-    window: usize,
-    window_count: usize,
-) -> Result<StageOutput<ComposedAssertions>, ComposeFailure> {
-    let started = Instant::now();
-    let deadline = started
-        .checked_add(timeout)
-        .ok_or(ComposeFailure::LimitExceeded)?;
-    let diagnostics = input
-        .failure_observer
-        .map(|_| ProviderCallDiagnostics::new(input.text()));
-    let observed_input = ComposeInput {
-        deadline,
-        provider_diagnostics: diagnostics.as_ref(),
-        ..input
-    };
-    let generation = input.schema.schema_generation_id();
-    let result = or(composer.compose(observed_input), async {
-        sleep(deadline.saturating_duration_since(Instant::now())).await;
-        Err(ComposeFailure::Deadline)
-    })
-    .await
-    .and_then(|output| {
-        if Instant::now() >= deadline {
-            return Err(ComposeFailure::Deadline);
-        }
-        if output.schema_generation_id() != generation {
-            return Err(ComposeFailure::InvalidOutput);
-        }
-        Ok(output)
-    });
-    if let (Some(observer), Some(diagnostics), Err(reason)) =
-        (input.failure_observer, diagnostics, &result)
-    {
-        observer(ComposeCallFailure {
-            window,
-            window_count,
-            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            reason: *reason,
-            provider: diagnostics.snapshot(),
-        });
-    }
-    result
-}
+pub struct CodePoints(Vec<usize>);
 
-fn remember_entities(
-    input: &ComposeInput<'_>,
-    entities: &mut VecDeque<DetectedSpan>,
-    local: &[DetectedSpan],
-) {
-    let labels = input.schema.detection_labels();
-    for finding in local {
-        if labels.kind(finding.label) != Some(LabelGroupKind::Entity) {
-            continue;
-        }
-        let surface = finding.span.slice(input.text).ok();
-        if let Some(index) = entities.iter().position(|row| {
-            row.label == finding.label && row.span.slice(input.text).ok() == surface
-        }) {
-            entities.remove(index);
-        } else if entities.len() == MAX_CARRIED_ENTITIES {
-            entities.pop_front();
-        }
-        entities.push_back(*finding);
+impl CodePoints {
+    pub fn new(text: &str) -> Self {
+        Self(
+            text.char_indices()
+                .map(|(index, _)| index)
+                .chain(std::iter::once(text.len()))
+                .collect(),
+        )
+    }
+
+    pub fn span(&self, span: Span) -> Option<[usize; 2]> {
+        Some([
+            self.0.binary_search(&(span.start() as usize)).ok()?,
+            self.0.binary_search(&(span.end() as usize)).ok()?,
+        ])
     }
 }
 
-struct Window {
-    span: Span,
-    first: usize,
-    end: usize,
-    compose: bool,
+pub fn contains(scope: Span, span: Span) -> bool {
+    span.start() >= scope.start() && span.end() <= scope.end()
 }
 
-#[derive(Clone, Copy, Default)]
-struct SentenceGroup {
-    start: usize,
-    end: usize,
-    chars: usize,
-    first_finding: usize,
-    end_finding: usize,
-}
-
-impl SentenceGroup {
-    fn window(self, compose: bool) -> Window {
-        Window {
-            span: Span::new(self.start as u32, self.end as u32).expect("nonempty group"),
-            first: self.first_finding,
-            end: self.end_finding,
-            compose,
-        }
+pub fn plan(text: &str, limits: ComposeWindowLimits) -> Result<Vec<Span>, ComposeFailure> {
+    if text.len().div_ceil(4) <= limits.tokens {
+        return Ok(Vec::new());
     }
-}
-
-fn plan(
-    text: &str,
-    findings: &[DetectedSpan],
-    limits: ComposeWindowLimits,
-) -> Result<Vec<Window>, ComposeFailure> {
-    u32::try_from(text.len()).map_err(|_| ComposeFailure::LimitExceeded)?;
     let mut windows = Vec::new();
-    let mut group = SentenceGroup::default();
-    let mut sentence = SentenceGroup::default();
-    let mut crossing_end = 0;
-    for part in text.split_sentence_bounds() {
-        sentence.end += part.len();
-        sentence.chars += part.chars().count();
-        while let Some(finding) = findings.get(sentence.end_finding) {
-            if finding.span.start() as usize >= sentence.end {
-                break;
+    let mut sentences = sentence_spans(text);
+    let Some(first) = sentences.next() else {
+        return Ok(windows);
+    };
+    let mut start = 0;
+    let mut end = first.end();
+    let mut bytes = end as usize;
+    for sentence in sentences {
+        let proposed_bytes = bytes + (sentence.end() - end) as usize;
+        if proposed_bytes.div_ceil(4) > limits.tokens {
+            if windows.len() == limits.max_windows {
+                return Err(ComposeFailure::LimitExceeded);
             }
-            crossing_end = crossing_end.max(finding.span.end() as usize);
-            sentence.end_finding += 1;
+            windows.push(Span::new(start, end).expect("nonempty window"));
+            start = sentence.start();
+            bytes = (sentence.end() - start) as usize;
+        } else {
+            bytes = proposed_bytes;
         }
-        // A finding that straddles sentences belongs to a single group.
-        if crossing_end > sentence.end {
-            continue;
-        }
-        if group.end > group.start
-            && !limits.fits(
-                group.chars + sentence.chars,
-                sentence.end_finding - group.first_finding,
-            )
-        {
-            windows.push(group.window(true));
-            group = SentenceGroup {
-                start: sentence.start,
-                first_finding: sentence.first_finding,
-                ..Default::default()
-            };
-        }
-        if windows.len() == MAX_COMPOSE_WINDOWS - 1 && sentence.end < text.len() {
-            windows.push(
-                SentenceGroup {
-                    end: text.len(),
-                    ..sentence
-                }
-                .window(false),
-            );
-            return Ok(windows);
-        }
-        group.end = sentence.end;
-        group.end_finding = sentence.end_finding;
-        group.chars += sentence.chars;
-        if !limits.fits(group.chars, group.end_finding - group.first_finding) {
-            windows.push(group.window(false));
-            group = SentenceGroup {
-                start: sentence.end,
-                end: sentence.end,
-                first_finding: sentence.end_finding,
-                end_finding: sentence.end_finding,
-                chars: 0,
-            };
-        }
-        sentence = SentenceGroup {
-            start: sentence.end,
-            first_finding: sentence.end_finding,
-            chars: 0,
-            ..sentence
-        };
+        end = sentence.end();
     }
-    if group.end > group.start {
-        windows.push(group.window(true));
+    if windows.len() == limits.max_windows {
+        return Err(ComposeFailure::LimitExceeded);
     }
-    if sentence.start != text.len() || sentence.end_finding != findings.len() {
-        return Err(ComposeFailure::InvalidOutput);
-    }
+    windows.push(Span::new(start, end).expect("nonempty window"));
     Ok(windows)
-}
-
-struct Merged {
-    rows: Vec<ComposedCandidate>,
-    failures: Vec<ComposeWindowFailure>,
-    role_count: usize,
-    limits: ComposeLimits,
-}
-
-impl Merged {
-    fn new(limits: ComposeLimits) -> Self {
-        Self {
-            rows: Vec::new(),
-            failures: Vec::new(),
-            role_count: 0,
-            limits,
-        }
-    }
-
-    fn add(
-        &mut self,
-        window: u32,
-        times: &[(u32, AssertionTimeBounds)],
-        output: ComposedAssertions,
-    ) -> Result<bool, ComposeFailure> {
-        let base = window * ORDINAL_STRIDE;
-        if output
-            .as_slice()
-            .iter()
-            .any(|row| !(1..=ORDINAL_STRIDE).contains(&row.ordinal))
-        {
-            return Err(ComposeFailure::InvalidOutput);
-        }
-        let mut staged = output.into_candidates().into_vec();
-        for row in &mut staged {
-            row.ordinal += base;
-            if let CandidateOutcome::Decoded(candidate) = &mut row.outcome {
-                let id = NonZeroU32::new(row.ordinal).expect("bounded window ordinal");
-                candidate.remap(id, |target| match target {
-                    CandidateRef::Local(id) if (1..=ORDINAL_STRIDE).contains(&id) => {
-                        CandidateRef::Local(base + id)
-                    }
-                    CandidateRef::Carried(id)
-                        if times.iter().any(|(carried, _)| *carried == id) =>
-                    {
-                        CandidateRef::Local(id - CARRIED_ID_START)
-                    }
-                    target => target,
-                });
-            }
-        }
-        let decoded = || {
-            staged.iter().filter_map(|row| match &row.outcome {
-                CandidateOutcome::Decoded(candidate) => Some(candidate),
-                CandidateOutcome::Rejected(_) => None,
-            })
-        };
-        let roles: usize = decoded().map(|candidate| candidate.filler_count()).sum();
-        if self.rows.len() + staged.len()
-            > self.limits.max_candidates.min(MAX_DERIVATION_CANDIDATES)
-            || self.role_count + roles > self.limits.max_roles
-        {
-            return Err(ComposeFailure::LimitExceeded);
-        }
-        let has_times = decoded().any(|candidate| {
-            candidate
-                .fields()
-                .any(|field| matches!(field.value(), CandidateSlot::Time(_)))
-        });
-        self.role_count += roles;
-        self.rows.extend(staged);
-        Ok(has_times)
-    }
 }
 
 #[cfg(test)]

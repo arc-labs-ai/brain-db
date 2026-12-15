@@ -9,13 +9,30 @@ use brain_core::nodes::{
 };
 
 type Dependencies = Vec<(usize, AdmissionReason)>;
-type TimeOutcome = Result<Option<AssertionTimeBounds>, AdmissionReason>;
+type TimeOutcome = Result<Option<AssertionTimeBounds>, ReferenceFault>;
+
+#[derive(Clone, Copy)]
+pub struct ReferenceFault {
+    reason: AdmissionReason,
+    target: AssertionId,
+}
+
+impl ReferenceFault {
+    pub const fn reason(self) -> AdmissionReason {
+        self.reason
+    }
+
+    pub const fn target(self) -> AssertionId {
+        self.target
+    }
+}
 
 pub struct ValidatedCandidateGraph<'a> {
+    key: DerivationKey,
     rows: Vec<&'a Assertion>,
     by_id: HashMap<u32, usize>,
     edges: Vec<Dependencies>,
-    checks: Vec<Result<(), AdmissionReason>>,
+    checks: Vec<Result<(), ReferenceFault>>,
     order: Vec<usize>,
 }
 
@@ -58,15 +75,16 @@ impl<'a> ValidatedCandidateGraph<'a> {
         let mut checks = Vec::with_capacity(count);
         for (index, row) in rows.iter().enumerate() {
             let mut dependency = |id: AssertionId, missing| {
+                let fault = |reason| ReferenceFault { reason, target: id };
                 if id.memory_id() != key.memory_id() {
-                    return Err(AdmissionReason::OutOfScopeReference);
+                    return Err(fault(AdmissionReason::OutOfScopeReference));
                 }
                 if id.generation() != key.generation() {
-                    return Err(AdmissionReason::StaleReference);
+                    return Err(fault(AdmissionReason::StaleReference));
                 }
-                let target = *by_id.get(&id.ordinal()).ok_or(missing)?;
+                let target = *by_id.get(&id.ordinal()).ok_or_else(|| fault(missing))?;
                 if target == index {
-                    return Err(AdmissionReason::CyclicReference);
+                    return Err(fault(AdmissionReason::CyclicReference));
                 }
                 edges[index].push((target, missing));
                 Ok(target)
@@ -76,8 +94,9 @@ impl<'a> ValidatedCandidateGraph<'a> {
             edges[index].dedup_by_key(|(index, _)| *index);
         }
         let order = dependency_order(&edges);
-        refuse_cycles(&edges, &order, &mut checks);
+        refuse_cycles(key, &rows, &edges, &order, &mut checks);
         Ok(Self {
+            key,
             rows,
             by_id,
             edges,
@@ -90,11 +109,14 @@ impl<'a> ValidatedCandidateGraph<'a> {
         let mut outcomes = vec![Ok(None); self.rows.len()];
         for index in self.order {
             outcomes[index] = self.checks[index].and_then(|()| {
-                if let Some((_, reason)) = self.edges[index]
+                if let Some(&(dependency, reason)) = self.edges[index]
                     .iter()
                     .find(|&&(dependency, _)| outcomes[dependency].is_err())
                 {
-                    return Err(*reason);
+                    return Err(ReferenceFault {
+                        reason,
+                        target: self.key.assertion_id(self.rows[dependency].id()),
+                    });
                 }
                 Ok(self.rows[index].time().map(|time| {
                     time.resolve(|id| outcomes[*self.by_id.get(&id.ordinal())?].ok()?)
@@ -144,8 +166,8 @@ pub fn validate_source(row: &Assertion, text: &str) -> Result<(), AdmissionReaso
 fn check_references(
     row: &Assertion,
     quantities: &[Vec<&Quantity>],
-    dependency: &mut impl FnMut(AssertionId, AdmissionReason) -> Result<usize, AdmissionReason>,
-) -> Result<(), AdmissionReason> {
+    dependency: &mut impl FnMut(AssertionId, AdmissionReason) -> Result<usize, ReferenceFault>,
+) -> Result<(), ReferenceFault> {
     for link in row.links() {
         dependency(link.target, AdmissionReason::InvalidLink)?;
     }
@@ -161,11 +183,16 @@ fn check_references(
             }
             Value::Quantity(quantity) => {
                 if let Some(reference) = quantity.subset_of() {
-                    let invalid = AdmissionReason::InvalidQuantityReference;
-                    let total = quantities[dependency(reference.assertion, invalid)?]
+                    let reason = AdmissionReason::InvalidQuantityReference;
+                    let fault = ReferenceFault {
+                        reason,
+                        target: reference.assertion,
+                    };
+                    let total = quantities[dependency(reference.assertion, reason)?]
                         .get(usize::from(reference.ordinal))
-                        .ok_or(invalid)?;
-                    check_subset(quantity, total)?;
+                        .ok_or(fault)?;
+                    check_subset(quantity, total)
+                        .map_err(|reason| ReferenceFault { reason, ..fault })?;
                 }
             }
             Value::Entity { .. } | Value::Literal(_) => {}
@@ -225,9 +252,11 @@ fn dependency_order(edges: &[Dependencies]) -> Vec<usize> {
 }
 
 fn refuse_cycles(
+    key: DerivationKey,
+    rows: &[&Assertion],
     edges: &[Dependencies],
     order: &[usize],
-    checks: &mut [Result<(), AdmissionReason>],
+    checks: &mut [Result<(), ReferenceFault>],
 ) {
     let mut dependents = vec![Vec::new(); edges.len()];
     for (index, dependencies) in edges.iter().enumerate() {
@@ -238,6 +267,7 @@ fn refuse_cycles(
     let mut visited = vec![false; edges.len()];
     let mut stack = Vec::new();
     let mut component = Vec::new();
+    let mut component_roots = vec![usize::MAX; edges.len()];
     for &root in order.iter().rev() {
         if std::mem::replace(&mut visited[root], true) {
             continue;
@@ -246,6 +276,7 @@ fn refuse_cycles(
         stack.push(root);
         while let Some(node) = stack.pop() {
             component.push(node);
+            component_roots[node] = root;
             for &dependent in &dependents[node] {
                 if !std::mem::replace(&mut visited[dependent], true) {
                     stack.push(dependent);
@@ -254,7 +285,15 @@ fn refuse_cycles(
         }
         if component.len() > 1 {
             for &node in &component {
-                checks[node] = Err(AdmissionReason::CyclicReference);
+                let target = edges[node]
+                    .iter()
+                    .find(|&&(target, _)| component_roots[target] == root)
+                    .expect("cycle member has an edge within its component")
+                    .0;
+                checks[node] = Err(ReferenceFault {
+                    reason: AdmissionReason::CyclicReference,
+                    target: key.assertion_id(rows[target].id()),
+                });
             }
         }
     }

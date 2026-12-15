@@ -4,7 +4,7 @@ use std::path::Path;
 
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason,
-    ComposeDisposition, ComposeReason,
+    ComposeReason,
 };
 use brain_core::nodes::relation::GenericRelationSlot;
 use brain_core::nodes::{
@@ -183,8 +183,8 @@ async fn admission_preserves_three_fallback_levels() {
     assert_eq!(predicate.resolution, PredicateResolution::Open);
     assert_eq!(predicate.base_form.as_ref(), "relay");
     assert_eq!(predicate.definition.as_ref(), SENSE);
-    assert_eq!(predicate.text.as_deref(), Some("relayed"));
-    assert_eq!(predicate.span, Some(quote(TEXT, "relayed")));
+    assert_eq!(predicate.text, None);
+    assert_eq!(predicate.span, None);
     assert_eq!(open.roles().len(), 3);
     let mut endpoints = Vec::new();
     for (role, (slot, name)) in open.roles().iter().zip([
@@ -207,9 +207,11 @@ async fn admission_preserves_three_fallback_levels() {
         );
         endpoints.push(id);
     }
-    let [condition] = open.circumstances() else {
-        panic!("expected the literal condition: {open:?}");
-    };
+    let condition = open
+        .circumstances()
+        .iter()
+        .find(|field| field.slot == StructuralSlot::Condition)
+        .expect("literal condition");
     assert_eq!(condition.slot, StructuralSlot::Condition);
     assert_eq!(
         condition.citation,
@@ -363,18 +365,18 @@ async fn fallback_uses_typed_diagnostics() {
             let mut residual = declared(whole.clone());
             residual["predicate"] = Value::Null;
             let mut invalid_evidence = declared(whole.clone());
-            invalid_evidence["span"]["end"] = json!(TEXT.len() + 1);
-            let mut missing_creator = declared(whole.clone());
-            missing_creator["roles"][0]["value"] = json!({"entity": "creator"});
-            let mut unknown_id = declared(whole);
-            unknown_id["predicate"]["resolution"] = json!({"declared": u32::MAX});
+            invalid_evidence["text"] = json!("Rotor R4 is a constituent of Beacon B3");
+            let mut invalid_source = declared(whole.clone());
+            invalid_source["attribution"] = json!([{"agent": {"literal": ""}}]);
+            let mut invalid_predicate = declared(whole);
+            invalid_predicate["predicate"]["base_form"] = json!("");
             vec![
                 wrong_value,
                 duplicate_whole,
                 residual,
                 invalid_evidence,
-                missing_creator,
-                unknown_id,
+                invalid_source,
+                invalid_predicate,
             ]
         },
     );
@@ -432,31 +434,30 @@ async fn fallback_uses_typed_diagnostics() {
     assert_eq!(outcomes.total(), 6);
     let expected = [
         (
-            ComposeDisposition::Decoded,
+            None,
             AdmissionDisposition::Admitted(wrong_value.assertion_id),
         ),
         (
-            ComposeDisposition::Decoded,
+            None,
             AdmissionDisposition::Admitted(duplicate_whole.assertion_id),
         ),
+        (None, AdmissionDisposition::Admitted(residual.assertion_id)),
         (
-            ComposeDisposition::Decoded,
-            AdmissionDisposition::Admitted(residual.assertion_id),
-        ),
-        (
-            ComposeDisposition::Rejected(ComposeReason::MalformedCitation),
+            Some(ComposeReason::QuoteNotFound),
             AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-                ComposeReason::MalformedCitation,
+                ComposeReason::QuoteNotFound,
             )),
         ),
         (
-            ComposeDisposition::Decoded,
-            AdmissionDisposition::Dropped(AdmissionReason::InvalidReference),
+            Some(ComposeReason::InvalidSource),
+            AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                ComposeReason::InvalidSource,
+            )),
         ),
         (
-            ComposeDisposition::Rejected(ComposeReason::MalformedCandidate),
+            Some(ComposeReason::InvalidPredicate),
             AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-                ComposeReason::MalformedCandidate,
+                ComposeReason::InvalidPredicate,
             )),
         ),
     ];
@@ -467,7 +468,10 @@ async fn fallback_uses_typed_diagnostics() {
     {
         assert_eq!(compose.ordinal, ordinal);
         assert_eq!(admit.ordinal, ordinal);
-        assert_eq!(compose.outcome, compose_result);
+        assert_eq!(
+            compose.outcome.refusal().map(|refusal| refusal.reason()),
+            compose_result
+        );
         assert_eq!(admit.disposition, admit_result);
     }
     assert_eq!(
@@ -475,11 +479,13 @@ async fn fallback_uses_typed_diagnostics() {
         &[
             AdmissionDiagnosticView(AdmissionDiagnostic {
                 ordinal: 1,
-                kind: AdmissionDiagnosticKind::DeclaredValueMismatch
+                kind: AdmissionDiagnosticKind::DeclaredValueMismatch,
+                path: None,
             }),
             AdmissionDiagnosticView(AdmissionDiagnostic {
                 ordinal: 2,
-                kind: AdmissionDiagnosticKind::DeclaredRoleMismatch
+                kind: AdmissionDiagnosticKind::DeclaredRoleMismatch,
+                path: None,
             }),
         ]
     );

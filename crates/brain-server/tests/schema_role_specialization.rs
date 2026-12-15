@@ -319,7 +319,7 @@ async fn status(client: &mut Client, space: Space) -> SchemaRederivationStatus {
 fn open_proposal(prompt: &Value, surface: &str, entities: [&str; 3]) -> Value {
     let text = prompt["utterance"].as_str().unwrap();
     let mut row = candidate(text, surface, AssertionKind::State);
-    row["predicate"]["base_form"] = json!(BASE_FORM);
+    row["predicate"]["base_form"] = json!(if surface == ALIAS { ALIAS } else { BASE_FORM });
     row["predicate"]["definition"] = json!(DEFINITION);
     row["roles"] = json!([
         {"slot": "subject", "value": entity_finding(prompt, entities[0])},
@@ -393,7 +393,10 @@ fn assert_generic_edges(
         .visit_generic(&txn, from, true, |edge| {
             assert_eq!(edge.origin, row.assertion_id);
             assert_eq!(edge.from, from);
-            assert_eq!(edge.label.base_form(), BASE_FORM);
+            assert_eq!(
+                edge.label.base_form(),
+                row.predicate.as_ref().unwrap().base_form.as_ref()
+            );
             assert_eq!(edge.label.definition(), DEFINITION);
             endpoints.push((edge.label.slot(), edge.to));
             true
@@ -448,19 +451,11 @@ async fn user_roles_specialise_structural_slots() {
                 "slot": "recipient", "value": entity_finding(&prompt, FRESH_ENTITIES[1])
             }));
             let mut wrong_value = matching.clone();
-            wrong_value["roles"][2]["value"] = literal(FRESH, FRESH_ENTITIES[2]);
-            let mut wrong_kind = matching.clone();
-            wrong_kind["kind"] = json!("event");
+            wrong_value["roles"][2]["value"] = json!({"literal": {"text": "undesignated station"}});
             let mut wrong_quantity_target = matching.clone();
             wrong_quantity_target["circumstances"][0]["value"]["quantity"]["of"] =
                 json!({"role": "receiver"});
-            vec![
-                matching,
-                duplicate,
-                wrong_value,
-                wrong_kind,
-                wrong_quantity_target,
-            ]
+            vec![matching, duplicate, wrong_value, wrong_quantity_target]
         };
         Some(compose_response(&prompt, candidates))
     })
@@ -593,9 +588,7 @@ async fn user_roles_specialise_structural_slots() {
         qualifier.value,
         AssertionValueView::Literal("sealed".into())
     );
-    let [dose] = declared.circumstances() else {
-        panic!("expected a dose: {declared:?}");
-    };
+    let dose = &declared.circumstances()[0];
     assert_eq!(
         (dose.slot, dose.schema_role.as_deref()),
         (StructuralSlot::Quantity, Some("dose"))
@@ -625,16 +618,15 @@ async fn user_roles_specialise_structural_slots() {
     let fresh = settled(&mut client, &mut events, MemoryId::from_raw(fresh)).await;
     let view = assertions(&fresh);
     assert_pinned(view, generation);
-    let [defined, duplicate, wrong_value, wrong_kind, wrong_quantity_target] = view.assertions()
-    else {
-        panic!("expected one specialised and four retained assertions: {view:?}");
+    let [defined, duplicate, wrong_value, wrong_quantity_target] = view.assertions() else {
+        panic!("expected one specialised and three retained assertions: {view:?}");
     };
     assert_eq!(defined.fallback, AssertionFallbackView::Declared);
     assert_eq!(
         defined.predicate.as_ref().unwrap().resolution,
         PredicateResolution::Declared(definition_id)
     );
-    for row in [duplicate, wrong_value, wrong_kind, wrong_quantity_target] {
+    for row in [duplicate, wrong_value, wrong_quantity_target] {
         assert_eq!(row.fallback, AssertionFallbackView::Open);
         assert_eq!(
             row.predicate.as_ref().unwrap().resolution,
@@ -656,9 +648,8 @@ async fn user_roles_specialise_structural_slots() {
     );
     assert_eq!(
         wrong_value.roles()[2].value,
-        AssertionValueView::Literal(FRESH_ENTITIES[2].into())
+        AssertionValueView::Literal("undesignated station".into())
     );
-    assert_eq!(wrong_kind.kind, AssertionKind::Event);
     let AssertionValueView::Quantity(quantity) = &wrong_quantity_target.circumstances()[0].value
     else {
         panic!("expected retained quantity: {wrong_quantity_target:?}");
@@ -674,7 +665,6 @@ async fn user_roles_specialise_structural_slots() {
         [
             DeclaredRoleMismatch,
             DeclaredValueMismatch,
-            DeclaredRoleMismatch,
             DeclaredValueMismatch
         ]
         .into_iter()
@@ -682,7 +672,8 @@ async fn user_roles_specialise_structural_slots() {
         .map(
             |(index, kind)| AdmissionDiagnosticView(AdmissionDiagnostic {
                 ordinal: index as u32 + 2,
-                kind
+                kind,
+                path: None,
             })
         )
         .collect::<Vec<_>>()

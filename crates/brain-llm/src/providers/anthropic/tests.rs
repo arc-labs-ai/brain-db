@@ -160,11 +160,17 @@ fn text(text: &str, reason: &str) -> Value {
 
 #[tokio::test]
 async fn sends_structured_output_and_effort_with_cached_memory_before_the_task() {
-    let (url, requests) = server(vec![Reply::json(
-        200,
-        text(r#"{"entities":["otter"]}"#, "end_turn"),
-    )])
-    .await;
+    let reply = sse(&[
+        json!({"type":"message_start","message":{"model":MODEL,"content":[],
+            "usage":{"input_tokens":17,"cache_creation_input_tokens":7,"cache_read_input_tokens":9}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":r#"{"entities":["otter"]}"#}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+            "usage":{"output_tokens":21,"output_tokens_details":{"thinking_tokens":8}}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let (url, requests) = server(vec![Reply::sse(reply)]).await;
     let mut request = structured();
     request.system_blocks = vec![SystemBlock::cached("stable system/schema")];
     request.messages.insert(
@@ -197,8 +203,9 @@ async fn sends_structured_output_and_effort_with_cached_memory_before_the_task()
     assert_eq!(body["output_config"]["effort"], "high");
     assert_eq!(body["output_config"]["format"]["type"], "json_schema");
     assert_eq!(body["output_config"]["format"]["schema"], schema());
-    assert_eq!(body["stream"], false);
-    for absent in ["thinking", "tools", "tool_choice"] {
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["thinking"]["type"], "adaptive");
+    for absent in ["tools", "tool_choice"] {
         assert!(body.get(absent).is_none());
     }
     assert_eq!(body["system"][0]["text"], "stable system/schema");

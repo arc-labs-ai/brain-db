@@ -5361,19 +5361,26 @@ fn trace_sample<T>(observed: u64, rows: Vec<T>) -> TraceSection<T> {
 }
 
 #[test]
-fn compose_time_path_roundtrips_with_stable_reason() {
-    use brain_core::nodes::assertion_derivation::{ComposeReason, TimeRejectionPath};
+fn compose_field_path_roundtrips_with_stable_reason() {
+    use brain_core::nodes::assertion_derivation::{ComposeReason, ComposeRefusal};
 
     let row = ComposeReceiptRowView {
         ordinal: 2,
-        outcome: ComposeDisposition::Rejected(ComposeReason::MalformedTime),
-        time_path: Some(TimeRejectionPath::for_field("anchor.offset")),
+        outcome: ComposeDisposition::Refused(ComposeRefusal::new(
+            ComposeReason::InvalidEdtf,
+            "facts[1].time.value".parse().unwrap(),
+        )),
+        time_path: None,
     };
     let mut bytes = Vec::new();
     ciborium::into_writer(&row, &mut bytes).unwrap();
     let wire = wire_map(&bytes);
-    assert_wire_text(&wire, &["outcome", "rejected"], "malformed_time");
-    assert_wire_text(&wire, &["time_path"], "time.anchor.offset");
+    assert_wire_text(&wire, &["outcome", "rejected", "reason"], "invalid_edtf");
+    assert_wire_text(
+        &wire,
+        &["outcome", "rejected", "path"],
+        "facts[1].time.value",
+    );
     assert_eq!(
         ciborium::from_reader::<ComposeReceiptRowView, _>(bytes.as_slice()).unwrap(),
         row

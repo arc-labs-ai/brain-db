@@ -706,18 +706,18 @@ where
 
 #[test]
 fn subject_erase_marks_entity_vectors_before_its_record_and_drops_the_warm_vector() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_assertion_schema();
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
         let first = target(&fixture, fixture.first);
         let limit = NonZeroUsize::new(16).unwrap();
         // Memory 1 is the only mention of its derived entity.
-        encode(&fixture, &owner, &drain, 1, 1).await;
+        encode(&fixture, &owner, &drain, 1, 2).await;
         let derive = glommio::spawn_local(owner.clone().commit_derivations(
             first,
             vec![AssertionFixture::ORGANIZATION.load(&owner, first, fixture.memory(1)).await],
         ));
-        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(2));
+        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(3));
         derive.await.unwrap();
         let load = when_free(|| owner.clone().entity_embed_load(first, limit))
             .await
@@ -742,7 +742,7 @@ fn subject_erase_marks_entity_vectors_before_its_record_and_drops_the_warm_vecto
                 .await
             })
         };
-        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(3));
+        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(4));
         assert_eq!(store.await.unwrap(), 1);
         // The drained queue clears the hint.
         let load = when_free(|| owner.clone().entity_embed_load(first, limit))
@@ -771,7 +771,7 @@ fn subject_erase_marks_entity_vectors_before_its_record_and_drops_the_warm_vecto
             "the space is marked before the erasure's record reaches the WAL"
         );
         assert!(!entity_vectors_marked(&fixture, fixture.sibling));
-        deliver(message, &owner, Lsn(4));
+        deliver(message, &owner, Lsn(5));
         let SpaceSubjectEraseOutcome::Erased(erasure) = task.await.unwrap() else {
             panic!("a held space answers its erasure");
         };

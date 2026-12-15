@@ -39,9 +39,9 @@ use crate::assertion_ports::{prepare_set, AdmissionInput, OwnerRefusal, Prepared
 use crate::entity::duplicates::{FuzzyVerdict, MAX_PROPOSALS_PER_ENTITY, SCORE_SCALE};
 use crate::entity::ops::{
     entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
-    entity_resolve_or_create, name_tag_of, normalize_name, put_assertion_entity,
-    resolve_assertion_entity, AssertionEntityEvidence, AssertionEntityResolution, EntityOpError,
-    MentionWrite, OPEN_ASSERTION_ENTITY_TYPE,
+    entity_record_resolved_alias, entity_resolve_or_create, name_tag_of, normalize_name,
+    put_assertion_entity, resolve_assertion_entity, AssertionEntityEvidence,
+    AssertionEntityResolution, EntityOpError, MentionWrite, OPEN_ASSERTION_ENTITY_TYPE,
 };
 use crate::entity::types::entity_type_lookup;
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
@@ -2022,7 +2022,10 @@ fn check_assertion_generation(
     .into_iter()
     .map(|(ordinal, time)| {
         time.map(|time| (ordinal, time))
-            .map_err(|reason| OwnerRefusal::Projection { ordinal, reason })
+            .map_err(|fault| OwnerRefusal::Projection {
+                ordinal,
+                reason: fault.reason(),
+            })
     })
     .collect::<Result<_, _>>()?;
     for assertion in set.rows.assertions() {
@@ -2905,6 +2908,7 @@ fn apply_prepared_assertion_set(
         rows.counts.mentions += 1;
         Ok::<(), SpaceDerivationError>(())
     };
+    let mut aliases = Vec::new();
     for projected in effects.assertions {
         let row = projected.row;
         let assertion = row.assertion();
@@ -2917,6 +2921,7 @@ fn apply_prepared_assertion_set(
         for mention in &effects.mentions {
             write_mention(&mut rows, mention)?;
         }
+        aliases.extend(effects.aliases.into_owned());
         if assertion.nested() {
             continue;
         }
@@ -3122,14 +3127,20 @@ fn apply_prepared_assertion_set(
         AssertionProjection::Document(document.id()).record(txn, memory, posting_time, at)?;
         rows.search_documents.push(document);
     }
-    for mention in &effects.detached_mentions {
-        let Some(span) = mention.span() else {
-            return Err(OwnerRefusal::EffectsMismatch.into());
+    for alias in aliases {
+        let span = alias.span();
+        span.slice(text)
+            .map_err(|_| SpaceDerivationInvalid::SourceSpan)?;
+        let mention = MentionWrite {
+            subject: derivation.subject,
+            session: derivation.session,
+            memory_id: memory,
+            recorded_at_unix_nanos: at,
+            payload: MentionPayload::named(alias.spelling()).with_resolved_from(span),
         };
-        if span.slice(text).ok() != Some(mention.text.as_ref()) {
-            return Err(OwnerRefusal::EffectsMismatch.into());
+        if entity_record_resolved_alias(txn, keys, alias.entity(), &mention)? {
+            rows.counts.mentions += 1;
         }
-        write_mention(&mut rows, mention)?;
     }
     ownership.record_mentions(txn)?;
     SpaceAssertionTable::new(
@@ -3190,7 +3201,6 @@ struct OwnerAdmission<'a> {
     vocabulary: &'a ActiveVocabulary,
     source_types: &'a dyn Fn(CandidateSourceRole) -> Option<EntityTypeId>,
     subject: Option<SubjectId>,
-    finding_entities: Vec<Option<EntityId>>,
     finding_types: BTreeMap<(u32, u32), Option<EntityTypeId>>,
     creations: RefCell<BTreeMap<EntityId, EntityCreation>>,
     names: RefCell<BTreeMap<(EntityTypeId, NameTag), EntityId>>,
@@ -3219,7 +3229,13 @@ impl AdmissionResolver for OwnerAdmission<'_> {
             EntityEvidence::Finding(finding) => {
                 let label = input.schema().detection_labels().get(finding.label)?;
                 if let Some(declared) = label.entity_type {
-                    (*self.finding_entities.get(finding.id.0 as usize)?, declared)
+                    (
+                        self.resolve_identity(
+                            declared,
+                            AssertionEntityEvidence::Finding(finding.id),
+                        ),
+                        declared,
+                    )
                 } else {
                     let entity_type = self
                         .finding_types
@@ -3250,6 +3266,14 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                         types
                             .all(|other| other == entity_type)
                             .then_some(entity_type)
+                    })
+                    .or_else(|| match proposed_type?.resolution() {
+                        brain_core::nodes::EntityTypeResolution::Declared(id)
+                            if self.vocabulary.declares_entity_type(id) =>
+                        {
+                            Some(id)
+                        }
+                        _ => None,
                     })
                     .or_else(proposed_declaration)
                     .or_else(|| proposed_type.map(|_| OPEN_ASSERTION_ENTITY_TYPE))?;
@@ -3371,7 +3395,6 @@ impl SpaceDerivation {
             vocabulary,
             source_types,
             subject: source.subject(),
-            finding_entities: Vec::new(),
             finding_types: BTreeMap::new(),
             creations: RefCell::default(),
             names: RefCell::default(),
@@ -3395,21 +3418,13 @@ impl SpaceDerivation {
                 })
                 .or_insert(Some(entity_type));
         }
-        resolver.finding_entities = input
-            .findings()
-            .as_slice()
-            .iter()
-            .map(|finding| {
-                let entity_type = labels.get(finding.label)?.entity_type?;
-                resolver.resolve_identity(entity_type, AssertionEntityEvidence::Finding(finding.id))
-            })
-            .collect();
         let bindings = AdmissionBindings::new(&input, &resolver);
         let candidates = input.composed().as_slice();
         let key = input.key();
         let schema = input.schema().schema_generation_id();
         let mut bound = BTreeMap::new();
         let mut outcomes = Vec::with_capacity(candidates.len());
+        let mut diagnostics = Vec::new();
         for row in candidates {
             let CandidateOutcome::Decoded(candidate) = &row.outcome else {
                 continue;
@@ -3429,10 +3444,23 @@ impl SpaceDerivation {
                         .into());
                     }
                 }
-                Err(reason) => outcomes.push(AdmitReceiptRow {
-                    ordinal: row.ordinal,
-                    disposition: AdmissionDisposition::Dropped(reason),
-                }),
+                Err(reason) => {
+                    if let Some(path) = candidate.references().find_map(|target| {
+                        (bindings.reference(target) == Err(reason))
+                            .then(|| candidate.reference_path(target))
+                            .flatten()
+                    }) {
+                        diagnostics.push(AdmissionDiagnostic {
+                            ordinal: row.ordinal,
+                            kind: AdmissionDiagnosticKind::InvalidFactLink,
+                            path: Some(path),
+                        });
+                    }
+                    outcomes.push(AdmitReceiptRow {
+                        ordinal: row.ordinal,
+                        disposition: AdmissionDisposition::Dropped(reason),
+                    });
+                }
             }
         }
         if let Some(error) = resolver.error.take() {
@@ -3442,18 +3470,38 @@ impl SpaceDerivation {
             ValidatedCandidateGraph::new(key, schema, bound.values().map(|row| row.assertion()))
                 .map_err(OwnerRefusal::from)?
                 .resolve_times();
-        let mut diagnostics = Vec::new();
         for (ordinal, time) in times {
             let disposition = match time {
                 Ok(time) => {
                     if let Some(kind) = unresolved_anchor(bound[&ordinal].assertion(), time) {
-                        diagnostics.push(AdmissionDiagnostic { ordinal, kind });
+                        diagnostics.push(AdmissionDiagnostic {
+                            ordinal,
+                            kind,
+                            path: None,
+                        });
                     }
                     AdmissionDisposition::Admitted(key.assertion_id(ordinal))
                 }
-                Err(reason) => {
+                Err(fault) => {
+                    let index = candidates
+                        .binary_search_by_key(&ordinal, |row| row.ordinal)
+                        .expect("bound assertion has a candidate");
+                    let CandidateOutcome::Decoded(candidate) = &candidates[index].outcome else {
+                        unreachable!("bound candidate was decoded")
+                    };
+                    if let Some(path) = candidate.references().find_map(|target| {
+                        (bindings.reference(target) == Ok(fault.target()))
+                            .then(|| candidate.reference_path(target))
+                            .flatten()
+                    }) {
+                        diagnostics.push(AdmissionDiagnostic {
+                            ordinal,
+                            kind: AdmissionDiagnosticKind::InvalidFactLink,
+                            path: Some(path),
+                        });
+                    }
                     bound.remove(&ordinal);
-                    AdmissionDisposition::Dropped(reason)
+                    AdmissionDisposition::Dropped(fault.reason())
                 }
             };
             outcomes.push(AdmitReceiptRow {
@@ -3465,7 +3513,6 @@ impl SpaceDerivation {
         let effects = project_assertions(
             &input,
             &candidates,
-            &resolver.finding_entities,
             &resolver.creations.borrow(),
             ASSERTION_LIMITS.max_bytes,
         )?;

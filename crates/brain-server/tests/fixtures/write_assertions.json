@@ -295,20 +295,20 @@
           "surface": "Ran",
           "evidence": "Ran 5 km in 27 minutes this morning along the Charles River trail",
           "quantities": [
-            [
-              5,
-              "5",
-              "km",
-              null,
-              false
-            ],
-            [
-              27,
-              "27",
-              "minutes",
-              null,
-              false
-            ]
+            {
+              "quote": "5 km",
+              "amount": "5",
+              "decimal": "5",
+              "unit": "km",
+              "property": "quantity"
+            },
+            {
+              "quote": "27 minutes",
+              "amount": "27",
+              "decimal": "27",
+              "unit": "minutes",
+              "property": "quantity"
+            }
           ],
           "outcome": "admitted",
           "kind": "event",
@@ -349,7 +349,7 @@
           "time": {
             "text": "this morning",
             "value": "2025-03-04T06:00Z/2025-03-04T12:00Z",
-            "precision": "part_of_day",
+            "precision": "unknown_within_range",
             "zone": {
               "offset": "+00:00"
             },
@@ -603,13 +603,13 @@
           "surface": "rose",
           "evidence": "checkout error rates rose to 7% until Marco rolled it back about forty minutes later",
           "quantities": [
-            [
-              7,
-              "7",
-              "%",
-              "error rates",
-              false
-            ]
+            {
+              "quote": "7%",
+              "amount": "7",
+              "decimal": "7",
+              "unit": "%",
+              "property": "quantity"
+            }
           ],
           "outcome": "admitted",
           "kind": "state",
@@ -844,20 +844,20 @@
           "surface": "goes up",
           "evidence": "Rent for unit 4B goes up from $1,850 to $1,920 starting October 1st",
           "quantities": [
-            [
-              1850,
-              "1,850",
-              "$",
-              "Rent",
-              false
-            ],
-            [
-              1920,
-              "1,920",
-              "$",
-              "Rent",
-              false
-            ]
+            {
+              "quote": "$1,850",
+              "amount": "1,850",
+              "decimal": "1850",
+              "unit": "$",
+              "property": "quantity"
+            },
+            {
+              "quote": "$1,920",
+              "amount": "1,920",
+              "decimal": "1920",
+              "unit": "$",
+              "property": "quantity"
+            }
           ],
           "outcome": "admitted",
           "kind": "state",
@@ -962,13 +962,13 @@
           "surface": "terminate",
           "evidence": "Either party may terminate this Agreement on 60 days' written notice",
           "quantities": [
-            [
-              60,
-              "60",
-              "days",
-              "written notice",
-              false
-            ]
+            {
+              "quote": "60 days' written notice",
+              "amount": "60",
+              "decimal": "60",
+              "unit": "days",
+              "property": "written notice"
+            }
           ],
           "outcome": "admitted",
           "kind": "state",
@@ -1032,7 +1032,7 @@
               "slot": "object",
               "value": [
                 "literal",
-                "terminate"
+                "terminate@2"
               ]
             },
             {
@@ -1257,13 +1257,13 @@
           "surface": "left",
           "evidence": "Truck 12 left the Memphis depot at noon with 18 pallets",
           "quantities": [
-            [
-              18,
-              "18",
-              "pallets",
-              null,
-              false
-            ]
+            {
+              "quote": "18 pallets",
+              "amount": "18",
+              "decimal": "18",
+              "unit": "pallets",
+              "property": "quantity"
+            }
           ],
           "outcome": "admitted",
           "kind": "event",
@@ -1318,13 +1318,12 @@
           "surface": "were for",
           "evidence": "3 of them were for Acme",
           "quantities": [
-            [
-              3,
-              "3",
-              "pallets",
-              "18 pallets",
-              false
-            ]
+            {
+              "normalized": "3 pallets",
+              "decimal": "3",
+              "unit": "pallets",
+              "property": "quantity"
+            }
           ],
           "outcome": "admitted",
           "kind": "state",
@@ -1900,20 +1899,20 @@
           "surface": "lost",
           "evidence": "Batch 7 of the catalyst lost about 40% activity after two freeze–thaw cycles",
           "quantities": [
-            [
-              40,
-              "40",
-              "%",
-              "activity",
-              true
-            ],
-            [
-              2,
-              "two",
-              "freeze–thaw cycles",
-              null,
-              false
-            ]
+            {
+              "quote": "about 40% activity",
+              "amount": "40",
+              "decimal": "40",
+              "unit": "%",
+              "property": "activity",
+              "approximate": true
+            },
+            {
+              "normalized": "2 cycles of freeze–thaw",
+              "decimal": "2",
+              "unit": "cycles",
+              "property": "freeze–thaw"
+            }
           ],
           "outcome": "admitted",
           "kind": "state",
@@ -1988,13 +1987,13 @@
           "surface": "switch",
           "evidence": "if this holds for batch 8 we'll switch storage to −80 °C next week",
           "quantities": [
-            [
-              -80,
-              "−80",
-              "°C",
-              "storage",
-              false
-            ]
+            {
+              "quote": "−80 °C",
+              "amount": "−80",
+              "decimal": "-80",
+              "unit": "°C",
+              "property": "quantity"
+            }
           ],
           "outcome": "admitted",
           "kind": "event",
@@ -2252,13 +2251,13 @@
           "evidence": "Dr. Ana Torres prescribes cetirizine 5 mg to Luis Vega for hives",
           "predicate": "clinic:prescribes",
           "quantities": [
-            [
-              5,
-              "5",
-              "mg",
-              "cetirizine",
-              false
-            ]
+            {
+              "quote": "cetirizine 5 mg",
+              "amount": "5",
+              "decimal": "5",
+              "unit": "mg",
+              "property": "cetirizine"
+            }
           ],
           "outcome": "admitted",
           "kind": "state",
@@ -2342,13 +2341,13 @@
           "surface": "prescribes",
           "evidence": "Dr. Ana Torres prescribes cetirizine 5 mg to Luis Vega for hives",
           "quantities": [
-            [
-              5,
-              "5",
-              "mg",
-              "cetirizine",
-              false
-            ]
+            {
+              "quote": "cetirizine 5 mg",
+              "amount": "5",
+              "decimal": "5",
+              "unit": "mg",
+              "property": "cetirizine"
+            }
           ],
           "outcome": "admitted",
           "kind": "state",
@@ -2535,10 +2534,6 @@
           "surface": "ayer",
           "evidence": "Puerto Azul ayer",
           "outcome": "admitted",
-          "downgrade": [
-            1,
-            "ayer"
-          ],
           "kind": "state",
           "polarity": "positive",
           "modality": "actual",
@@ -2556,7 +2551,7 @@
             {
               "slot": "object",
               "value": [
-                "finding",
+                "literal",
                 "ayer"
               ]
             }
@@ -2566,7 +2561,7 @@
         {
           "surface": "etiqueta",
           "evidence": "etiqueta final",
-          "outcome": "malformed_time",
+          "outcome": "invalid_edtf",
           "kind": "state",
           "polarity": "positive",
           "modality": "actual",
@@ -2587,7 +2582,7 @@
         {
           "surface": "Omití",
           "evidence": "Omití Isla Gris",
-          "outcome": "malformed_candidate",
+          "outcome": "quote_not_found",
           "kind": "state",
           "polarity": "positive",
           "modality": "actual",
@@ -2620,5 +2615,5 @@
       }
     }
   },
-  "user_schema": "namespace clinic\n\ndefine entity_type Clinician { gliner_label: \"named prescribing clinician\" }\ndefine entity_type Patient { gliner_label: \"named patient receiving treatment\" }\ndefine entity_type Medication { gliner_label: \"named medication\" }\ndefine entity_type Symptom { gliner_label: \"symptom or clinical sign\" }\n\ndefine label_group clinical_referents {\n    kind: Entity\n    labels: [\n        clinician: \"named prescribing clinician\" -> Clinician,\n        patient: \"named patient receiving treatment\" -> Patient,\n        medication: \"named medication\" -> Medication,\n        symptom: \"symptom or clinical sign\" -> Symptom\n    ]\n}\n\ndefine relation_type prescribes {\n    from: Clinician\n    to: Patient\n    cardinality: many-to-many\n}\n\ndefine predicate prescribes {\n    kind: Relation\n    subject: Entity<Clinician>\n    object: Entity<Patient>\n    fact_types: [Relationship]\n    roles: [\n        clinician: required Entity<Clinician> slot subject,\n        patient: required Entity<Patient> slot recipient,\n        medication: required Entity<Medication> slot object,\n        dose: required text\n    ]\n    relation: { relation_type: prescribes from_role: clinician to_role: patient }\n}\n"
+  "user_schema": "namespace clinic\n\ndefine entity_type Clinician { gliner_label: \"named prescribing clinician\" }\ndefine entity_type Patient { gliner_label: \"named patient receiving treatment\" }\ndefine entity_type Medication { gliner_label: \"named medication\" }\ndefine entity_type Symptom { gliner_label: \"symptom or clinical sign\" }\n\ndefine label_group clinical_referents {\n    kind: Entity\n    labels: [\n        clinician: \"named prescribing clinician\" -> Clinician,\n        patient: \"named patient receiving treatment\" -> Patient,\n        medication: \"named medication\" -> Medication,\n        symptom: \"symptom or clinical sign\" -> Symptom\n    ]\n}\n\ndefine relation_type prescribes {\n    from: Clinician\n    to: Patient\n    cardinality: many-to-many\n}\n\ndefine predicate prescribes {\n    kind: Relation\n    aliases: [\"prescribe\"]\n    subject: Entity<Clinician>\n    object: Entity<Patient>\n    fact_types: [Relationship]\n    roles: [\n        clinician: required Entity<Clinician> slot subject,\n        patient: required Entity<Patient> slot recipient,\n        medication: required Entity<Medication> slot object,\n        dose: required text\n    ]\n    relation: { relation_type: prescribes from_role: clinician to_role: patient }\n}\n"
 }

@@ -14,13 +14,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason, DowngradeReason,
+    AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason,
 };
 use brain_core::nodes::relation::{GenericRelation, GenericRelationSlot};
 use brain_core::nodes::source_context::Locale;
 use brain_core::nodes::{
-    Attachment, AttributionAgent, AudienceMember, Citation, CreatedAt, PredicateResolution,
-    QuantityValue, Source, SourceContext, SourceContextParts, StructuralSlot, Zone,
+    Attachment, AttributionAgent, AttributionBasis, AudienceMember, Citation, CreatedAt,
+    PredicateResolution, QuantityValue, Source, SourceContext, SourceContextParts, StructuralSlot,
+    Zone,
 };
 use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision, ZoneOffset};
 use brain_core::{EntityId, MemoryId, PredicateId};
@@ -28,7 +29,6 @@ use brain_extractors::classifier::model::ClassifiedSpan;
 use brain_extractors::{ClassifierConfig, ClassifierModel, ExtractorError};
 use brain_metadata::api_keys::bits;
 use brain_metadata::relation::ops::SpaceRelation;
-use brain_metadata::tables::entity_type::ENTITY_TYPES_BY_SCOPE_TABLE;
 use brain_metadata::{MetadataDb, RowScope};
 use brain_protocol::ops::assertion_read::{
     AdmitReceiptView, AssertionFallbackView, AssertionFillerView, AssertionInspectView,
@@ -61,6 +61,7 @@ use support_harness::Server;
 const ORACLES: &str = include_str!("fixtures/write_assertions.json");
 const PRIMARY: Space = Space::new("clinic", "assertions");
 const SIBLING: Space = Space::new(PRIMARY.namespace, "system-only");
+const ALIASES: Space = Space::new(PRIMARY.namespace, "aliases");
 const OWNER: &str = "fixture-owner";
 const SCORE: f32 = 0.95;
 
@@ -78,7 +79,6 @@ struct Script {
     source_context: Value,
     findings: Vec<(String, String)>,
     rows: Vec<Row>,
-    used: Vec<String>,
     relations: Vec<(String, String, String)>,
     alias: Option<(String, String, String)>,
 }
@@ -97,7 +97,6 @@ struct Row {
     quantities: Vec<Quantity>,
     time: Option<Value>,
     outcome: Option<String>,
-    downgrade: Option<(u16, String)>,
     kind: String,
     polarity: String,
     modality: String,
@@ -108,7 +107,6 @@ struct Row {
 #[serde(rename_all = "snake_case")]
 enum ValueKind {
     Entity,
-    Finding,
     Literal,
     SourceRole,
 }
@@ -124,7 +122,22 @@ struct Filler {
 }
 
 #[derive(Deserialize)]
-struct Quantity(f64, String, Option<String>, Option<String>, bool);
+struct Quantity {
+    #[serde(flatten)]
+    surface: QuantitySurface,
+    decimal: String,
+    unit: String,
+    property: String,
+    #[serde(default)]
+    approximate: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum QuantitySurface {
+    Quote { quote: String, amount: String },
+    Value { normalized: String },
+}
 
 struct Case {
     oracle: Value,
@@ -372,32 +385,11 @@ fn finding(prompt: &Value, reference: Span, group: Option<&str>) -> Option<u32> 
         .map(|entry| decode(&entry["span_id"]))
 }
 
-fn compose_slot(prompt: &Value, text: &str, Slot(kind, selector, proposed_type): &Slot) -> Value {
+fn compose_slot(_prompt: &Value, text: &str, Slot(kind, selector, proposed_type): &Slot) -> Value {
     match kind {
-        ValueKind::Entity | ValueKind::Finding => {
-            let reference = span(text, selector);
-            let entries = prompt["findings"].as_array().unwrap();
-            let labels = prompt["labels"].as_array().unwrap();
-            let id = if matches!(kind, ValueKind::Entity) {
-                entries
-                    .iter()
-                    .filter(|entry| {
-                        entry["start"] == reference.start() && entry["end"] == reference.end()
-                    })
-                    .filter_map(|entry| {
-                        let label = labels
-                            .iter()
-                            .find(|label| label["id"] == entry["label"])
-                            .unwrap();
-                        (label["group"] == "Entity").then_some((entry, label))
-                    })
-                    .max_by_key(|(_, label)| !label["entity_type"].is_null())
-                    .map(|(entry, _)| decode::<u32>(&entry["span_id"]))
-            } else {
-                finding(prompt, reference, None)
-            }
-            .unwrap_or_else(|| panic!("missing scripted finding for {selector}"));
-            json!({"entity": {"span_id": id, "proposed_type": null}})
+        ValueKind::Entity => {
+            let quote = span(text, selector).slice(text).unwrap();
+            json!({"entity": {"quote": quote}})
         }
         ValueKind::Literal => {
             let citation = span(text, selector);
@@ -429,16 +421,12 @@ fn compose(case: &Case, prompt: &Value) -> Value {
         );
         let mut circumstances: Vec<_> = row.circumstances.iter()
             .map(|filler| compose_filler(prompt, text, filler)).collect();
-        for Quantity(value, amount, unit, of, approximate) in &row.quantities {
-            let citation = span(text, amount);
-            circumstances.push(json!({"slot": "quantity", "value": {"quantity": {
-                "value": value.to_string(), "unit": {"text": unit.as_deref().unwrap(), "code": null},
-                "property": of.as_deref().unwrap_or(unit.as_deref().unwrap()), "of": null,
-                "approximate": approximate, "subset_of": null, "inferred": false, "derived": false,
-                "spans": {"value": citation, "unit": unit.as_ref().map(|quote| span(text, quote)),
-                          "of": of.as_ref().map(|quote| span(text, quote))},
-                "citation": citation,
-            }}}));
+        for quantity in &row.quantities {
+            let literal = match &quantity.surface {
+                QuantitySurface::Quote { quote, .. } => json!({"citation": {"quote": quote}}),
+                QuantitySurface::Value { normalized } => json!({"text": normalized}),
+            };
+            circumstances.push(json!({"slot": "quantity", "value": {"literal": literal}}));
         }
         if let Some(time) = &row.time {
             let mut time = time.clone();
@@ -458,14 +446,14 @@ fn compose(case: &Case, prompt: &Value) -> Value {
             let (agent, citation) = if let Some(role) = entity.get("source_role") {
                 (role.clone(), Value::Null)
             } else {
-                let citation = json!({"span_id": entity["span_id"]});
+                let citation = json!({"quote": entity["quote"]});
                 (json!({"entity": citation}), citation)
             };
             json!({"agent": agent, "basis": "reported", "span": citation})
         }).collect();
         json!({
             "id": ordinal + 1,
-            "text": if row.outcome.as_deref() == Some("malformed_candidate") { "" } else { evidence.slice(text).unwrap() },
+            "text": if row.outcome.as_deref() == Some("quote_not_found") { "" } else { evidence.slice(text).unwrap() },
             "span": evidence, "kind": row.kind,
             "predicate": {"base_form": row.base_form, "definition": row.definition,
                 "text": written.slice(text).unwrap(), "span": written, "lang": "en",
@@ -476,19 +464,22 @@ fn compose(case: &Case, prompt: &Value) -> Value {
             "attribution": attribution, "links": [], "nested": false,
         })
     }).collect();
-    compose_wire::lean_reply(prompt, candidates)
+    compose_wire::quote_reply(prompt, candidates)
 }
 
-type Prompts = Arc<Mutex<BTreeMap<(String, Option<String>), Value>>>;
+type PromptKey = (String, Option<String>);
+
+#[derive(Default)]
+struct FixturePrompts {
+    primary: BTreeMap<PromptKey, Value>,
+    followups: BTreeMap<PromptKey, usize>,
+}
+
+type Prompts = Arc<Mutex<FixturePrompts>>;
 
 async fn provider(cases: Arc<BTreeMap<String, Case>>, prompts: Prompts) -> Provider {
-    Provider::scripted(move |request| {
-        let prompt: Value = request["messages"]
-            .as_array()?
-            .iter()
-            .rev()
-            .filter_map(|message| serde_json::from_str(string(&message["content"])).ok())
-            .find(|prompt: &Value| prompt["utterance"].is_string())?;
+    Provider::scripted_with_delay(std::time::Duration::from_millis(100), move |request| {
+        let prompt = compose_wire::fixture_prompt(request)?;
         let text = string(&prompt["utterance"]);
         let case = if text == cases["F13"].text() {
             let predicate = cases["F13"].script.rows[0].predicate.as_deref().unwrap();
@@ -504,12 +495,16 @@ async fn provider(cases: Arc<BTreeMap<String, Case>>, prompts: Prompts) -> Provi
                 .find(|case| case.text() == text)
                 .unwrap_or_else(|| panic!("unexpected compose input {text:?}"))
         };
-        let result = compose(case, &prompt);
         let key = (
             string(&case.oracle["id"]).to_owned(),
             prompt["source"]["lang"].as_str().map(str::to_owned),
         );
-        prompts.lock().unwrap().insert(key, prompt);
+        if prompt["followup"] == true {
+            *prompts.lock().unwrap().followups.entry(key).or_default() += 1;
+            return Some(json!({"assertions": []}));
+        }
+        let result = compose(case, &prompt);
+        prompts.lock().unwrap().primary.insert(key, prompt);
         Some(result)
     })
     .await
@@ -682,13 +677,6 @@ async fn start_fixtures(
     drop(client);
     server.stop().await;
 
-    for scope in [PRIMARY, SIBLING] {
-        let (_, records) = active_records(path, scope, None);
-        let db = MetadataDb::open(records).unwrap();
-        let txn = db.write_txn().unwrap();
-        txn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE).unwrap();
-        txn.commit().unwrap();
-    }
     let server = boot(path, cases);
     let client = fixture_client(&server).await;
     (server, client)
@@ -800,7 +788,7 @@ fn asserted(view: &MemoryInspectResponse) -> &AssertionInspectView {
         .expect("traced canonical assertions")
 }
 
-fn verify_findings(case: &Case, prompt: &Value, view: &AssertionInspectView) {
+fn verify_findings(case: &Case, _prompt: &Value, view: &AssertionInspectView) {
     let receipt = view.receipt.as_ref().unwrap();
     let DetectReceiptView::Completed { findings } = &receipt.detect else {
         panic!("detect receipt: {:?}", receipt.detect);
@@ -808,46 +796,22 @@ fn verify_findings(case: &Case, prompt: &Value, view: &AssertionInspectView) {
     let ComposeReceiptView::Completed { used, unused, .. } = &receipt.compose else {
         panic!("compose receipt: {:?}", receipt.compose);
     };
-    let mut expected = Vec::new();
-    for (description, selector) in &case.script.findings {
-        let label = prompt["labels"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["description"] == *description)
-            .unwrap_or_else(|| panic!("active schema omitted {description}"));
-        let span = span(case.text(), selector);
-        let label_id = decode::<u16>(&label["id"]);
-        let cited = case.script.used.contains(selector)
-            && (!label["entity_type"].is_null()
-                || !case.script.findings.iter().any(|(other, quote)| {
-                    quote == selector
-                        && prompt["labels"].as_array().unwrap().iter().any(|label| {
-                            label["description"] == *other && !label["entity_type"].is_null()
-                        })
-                }));
-        expected.push((span, label_id, cited));
-    }
+    let expected = case
+        .script
+        .findings
+        .iter()
+        .map(|(_, selector)| span(case.text(), selector))
+        .collect::<Vec<_>>();
     expect_count(findings, expected.len());
-    expected.sort_unstable_by_key(|(span, label, _)| (span.start(), span.end(), *label));
-    let mut expected_used = Vec::new();
-    let mut expected_unused = Vec::new();
-    for (index, ((span, label, cited), actual)) in
-        expected.into_iter().zip(findings.rows()).enumerate()
-    {
+    for (index, actual) in findings.rows().iter().enumerate() {
         assert_eq!(actual.id, index as u32);
-        assert_eq!((actual.span, actual.label), (span, label));
+        assert!(expected.contains(&actual.span));
         assert!((actual.score - SCORE).abs() < f32::EPSILON);
-        if cited {
-            expected_used.push(actual.id);
-        } else {
-            expected_unused.push(actual.id);
-        }
+        assert_ne!(
+            used.rows().contains(&actual.id),
+            unused.rows().contains(&actual.id)
+        );
     }
-    expect_count(used, expected_used.len());
-    expect_count(unused, expected_unused.len());
-    assert_eq!(used.rows(), expected_used);
-    assert_eq!(unused.rows(), expected_unused);
 }
 
 async fn entity(client: &mut Client, scope: Space, id: EntityId) -> brain_protocol::EntityView {
@@ -914,11 +878,7 @@ async fn verify_slot(
                 Some(expected)
             );
         }
-        (
-            ValueKind::Literal | ValueKind::Finding,
-            AssertionValueView::Literal(literal),
-            Citation::Span(actual),
-        ) => {
+        (ValueKind::Literal, AssertionValueView::Literal(literal), Citation::Span(actual)) => {
             let expected = span(text, citation);
             assert_eq!(actual, expected);
             assert_eq!(literal.as_ref(), expected.slice(text).unwrap());
@@ -961,21 +921,21 @@ async fn check_view(
     let count = case.script.rows.len();
     expect_count(composed, count);
     expect_count(admitted, count);
-    expect_count(
-        downgrades,
-        case.script
-            .rows
-            .iter()
-            .filter(|row| row.downgrade.is_some())
-            .count(),
-    );
+    expect_count(downgrades, 0);
     let count = case
         .script
         .rows
         .iter()
         .filter(|row| row.outcome.as_deref().unwrap_or("admitted") == "admitted")
         .count();
-    assert_eq!(set.total_assertions() as usize, count);
+    assert_eq!(
+        set.total_assertions() as usize,
+        count,
+        "{}: compose {:?}, admit {:?}",
+        case.oracle["id"],
+        composed.rows(),
+        admitted.rows()
+    );
     assert_eq!(set.assertions().len(), count);
     for (ordinal, script) in case.script.rows.iter().enumerate() {
         let compose = &composed.rows()[ordinal];
@@ -983,27 +943,31 @@ async fn check_view(
         let local = ordinal as u32 + 1;
         assert_eq!((compose.ordinal, admit.ordinal), (local, local));
         match script.outcome.as_deref().unwrap_or("admitted") {
-            "malformed_time" => {
+            "invalid_edtf" => {
+                let refusal = compose.outcome.refusal().unwrap();
+                assert_eq!(refusal.reason(), ComposeReason::InvalidEdtf);
                 assert_eq!(
-                    compose.outcome,
-                    ComposeDisposition::Rejected(ComposeReason::MalformedTime)
+                    refusal.path().to_string(),
+                    format!("facts[{ordinal}].time.value")
                 );
                 assert_eq!(
                     admit.disposition,
                     AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-                        ComposeReason::MalformedTime
+                        ComposeReason::InvalidEdtf
                     ))
                 );
             }
-            "malformed_candidate" => {
+            "quote_not_found" => {
+                let refusal = compose.outcome.refusal().unwrap();
+                assert_eq!(refusal.reason(), ComposeReason::QuoteNotFound);
                 assert_eq!(
-                    compose.outcome,
-                    ComposeDisposition::Rejected(ComposeReason::MalformedCandidate)
+                    refusal.path().to_string(),
+                    format!("facts[{ordinal}].quote")
                 );
                 assert_eq!(
                     admit.disposition,
                     AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-                        ComposeReason::MalformedCandidate
+                        ComposeReason::QuoteNotFound
                     ))
                 );
             }
@@ -1024,7 +988,9 @@ async fn check_view(
                     .unwrap();
                 assert_eq!(row.schema_generation_id, receipt.schema_generation_id);
                 let fields = ciborium::value::Value::serialized(row).unwrap();
-                assert_wire_text(&fields, "kind", &script.kind);
+                if row.fallback == AssertionFallbackView::Declared {
+                    assert_wire_text(&fields, "kind", &script.kind);
+                }
                 assert_wire_text(&fields, "polarity", &script.polarity);
                 assert_wire_text(&fields, "modality", &script.modality);
                 assert_wire_text(&fields, "recurrence", &script.recurrence);
@@ -1033,8 +999,8 @@ async fn check_view(
                 assert!(!row.nested);
                 assert!(row.links().is_empty());
                 let predicate = row.predicate.as_ref().unwrap();
-                match (&script.predicate, &script.downgrade) {
-                    (Some(key), None) => {
+                match &script.predicate {
+                    Some(key) => {
                         assert_eq!(row.fallback, AssertionFallbackView::Declared);
                         assert_eq!(
                             predicate.resolution,
@@ -1043,20 +1009,25 @@ async fn check_view(
                             ))
                         );
                     }
-                    _ => {
+                    None => {
                         assert_eq!(row.fallback, AssertionFallbackView::Open);
                         assert_eq!(predicate.resolution, PredicateResolution::Open);
                         assert_eq!(predicate.base_form.as_ref(), script.base_form);
                         assert_eq!(predicate.definition.as_ref(), script.definition);
-                        assert_eq!(
-                            predicate.text.as_deref(),
-                            Some(span(text, &script.surface).slice(text).unwrap())
-                        );
-                        assert_eq!(predicate.span, Some(span(text, &script.surface)));
+                        if let Some(citation) = predicate.span {
+                            assert_eq!(
+                                predicate.text.as_deref(),
+                                Some(citation.slice(text).unwrap())
+                            );
+                            assert_eq!(predicate.text.as_deref(), Some(script.base_form.as_str()));
+                        }
                     }
                 }
                 match (&script.time, row.time()) {
-                    (None, None) => {}
+                    (None, Some(actual)) => {
+                        assert!(actual.value.is_none());
+                        assert_eq!(actual.precision, brain_core::time::TimePrecision::Unknown);
+                    }
                     (Some(expected), Some(actual)) => {
                         let citation = span(text, string(&expected["text"]));
                         assert_eq!(actual.span, Some(citation));
@@ -1067,8 +1038,16 @@ async fn check_view(
                                 .as_str()
                                 .unwrap()
                                 .to_ascii_lowercase()
-                                .replace("partofday", "part_of_day"),
-                            string(&expected["precision"])
+                                .replace("partofday", "part_of_day")
+                                .replace("unknownwithinrange", "unknown_within_range"),
+                            if actual.value.is_none() {
+                                "unknown"
+                            } else {
+                                string(&expected["precision"])
+                            },
+                            "{} {}",
+                            case.oracle["id"],
+                            script.base_form
                         );
                         let value = if absent_locale && expected["requires_region"] == true {
                             None
@@ -1094,36 +1073,65 @@ async fn check_view(
                         )
                     })
                     .collect::<Vec<_>>();
+                for extra in slots
+                    .iter()
+                    .filter(|slot| slot.label.as_deref() == Some("referent"))
+                {
+                    let (
+                        AssertionValueView::Entity {
+                            text: Some(surface),
+                            ..
+                        },
+                        Citation::Span(citation),
+                    ) = (&extra.value, extra.citation)
+                    else {
+                        panic!("expected a cited grounded referent: {extra:?}");
+                    };
+                    assert_eq!(extra.slot, StructuralSlot::Qualifiers);
+                    assert_eq!(surface.as_ref(), citation.slice(text).unwrap());
+                    assert!(case
+                        .script
+                        .findings
+                        .iter()
+                        .any(|(_, selector)| span(text, selector) == citation));
+                }
+                let slots: Vec<_> = slots
+                    .into_iter()
+                    .filter(|slot| slot.label.as_deref() != Some("referent"))
+                    .collect();
                 let expected_slots = script.roles.iter().chain(&script.circumstances);
-                assert_eq!(slots.len(), expected_slots.clone().count());
+                assert_eq!(
+                    slots.len(),
+                    expected_slots.clone().count(),
+                    "{} {}: {slots:?}",
+                    case.oracle["id"],
+                    script.base_form
+                );
                 for (actual, expected) in slots.iter().zip(expected_slots) {
                     let fields = ciborium::value::Value::serialized(actual).unwrap();
                     assert_wire_text(&fields, "slot", &expected.slot);
                     assert_eq!(actual.label.as_deref(), expected.label.as_deref());
                     verify_slot(client, scope, view, case, actual, &expected.value).await;
                 }
-                if let Some((filler, quote)) = &script.downgrade {
-                    let downgrade = downgrades
-                        .rows()
-                        .iter()
-                        .find(|row| row.ordinal == local)
-                        .unwrap();
-                    assert_eq!(downgrade.filler, *filler);
-                    assert_eq!(downgrade.reason, DowngradeReason::MissingEntityEvidence);
-                    let actual = slots.last().unwrap();
-                    let expected = span(text, quote);
-                    assert_eq!(
-                        actual.value,
-                        AssertionValueView::Literal(expected.slice(text).unwrap().into())
-                    );
-                    assert_eq!(actual.citation, Citation::Span(expected));
-                }
                 match (script.attribution.as_ref(), row.attribution()) {
-                    (None, []) => {}
-                    (Some(Slot(ValueKind::Entity, selector, _)), [attribution]) => {
+                    (None, [attribution]) => {
+                        let expected = if case.script.source_context["creator"].is_string() {
+                            AttributionAgent::Creator
+                        } else {
+                            AttributionAgent::Literal("unknown creator".into())
+                        };
+                        assert_eq!(attribution.agent, expected);
+                        assert_eq!(attribution.basis, AttributionBasis::Stated);
+                        assert_eq!(attribution.span, None);
+                    }
+                    (Some(Slot(ValueKind::Entity, selector, _)), [attribution, relay]) => {
                         let AttributionAgent::Entity(id) = attribution.agent else {
                             panic!("expected grounded attribution");
                         };
+                        assert_eq!(attribution.basis, AttributionBasis::Stated);
+                        assert_eq!(relay.agent, AttributionAgent::Creator);
+                        assert_eq!(relay.basis, AttributionBasis::Reported);
+                        assert_eq!(relay.span, None);
                         let span = span(text, selector);
                         assert_eq!(attribution.span, Some(span));
                         assert_eq!(
@@ -1148,25 +1156,43 @@ async fn check_view(
                     .iter()
                     .chain(row.circumstances())
                     .filter_map(|slot| match &slot.value {
-                        AssertionValueView::Quantity(quantity) => Some(quantity),
+                        AssertionValueView::Quantity(quantity) => Some((slot, quantity)),
                         _ => None,
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(quantities.len(), script.quantities.len());
-                for (actual, Quantity(value, amount, unit, of, approximate)) in
-                    quantities.into_iter().zip(&script.quantities)
-                {
+                for ((slot, actual), expected) in quantities.into_iter().zip(&script.quantities) {
                     let QuantityValue::Value(decimal) = &actual.value else {
                         panic!("expected exact quantity");
                     };
-                    assert_eq!(decimal.parse::<f64>().unwrap(), *value);
-                    assert_eq!(actual.spans.value, Some(span(text, amount)));
-                    assert_eq!(
-                        actual.spans.unit,
-                        unit.as_ref().map(|quote| span(text, quote))
-                    );
-                    assert_eq!(actual.spans.of, of.as_ref().map(|quote| span(text, quote)));
-                    assert_eq!(actual.approximate, *approximate);
+                    assert_eq!(decimal.as_ref(), expected.decimal);
+                    assert_eq!(actual.unit.text.as_ref(), expected.unit);
+                    assert_eq!(actual.property.as_ref(), expected.property);
+                    assert_eq!(actual.approximate, expected.approximate);
+                    match &expected.surface {
+                        QuantitySurface::Quote { quote, amount } => {
+                            let citation = span(text, quote);
+                            let component = |part: &str| {
+                                let quote = citation.slice(text).unwrap();
+                                let inside = span(quote, part);
+                                Span::new(
+                                    citation.start() + inside.start(),
+                                    citation.start() + inside.end(),
+                                )
+                                .unwrap()
+                            };
+                            assert_eq!(slot.citation, Citation::Span(citation));
+                            assert_eq!(actual.spans.value, Some(component(amount)));
+                            assert_eq!(actual.spans.unit, Some(component(&expected.unit)));
+                            assert!(!actual.inferred);
+                        }
+                        QuantitySurface::Value { .. } => {
+                            assert_eq!(slot.citation, Citation::Inferred);
+                            assert_eq!(actual.spans.value, None);
+                            assert_eq!(actual.spans.unit, None);
+                            assert!(actual.inferred);
+                        }
+                    }
                 }
             }
             outcome => panic!("unrecognized fixture disposition {outcome}"),
@@ -1296,6 +1322,7 @@ fn prompt_for(prompts: &Prompts, id: &str, locale: Option<&str>) -> Value {
     prompts
         .lock()
         .unwrap()
+        .primary
         .get(&(id.to_owned(), locale.map(str::to_owned)))
         .unwrap_or_else(|| panic!("no composed request for {id}"))
         .clone()
@@ -1364,16 +1391,20 @@ async fn native_write_assertion_fixtures() {
     let provider = provider(cases.clone(), prompts.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client) = start_fixtures(dir.path(), cases.clone(), &provider).await;
+    client.create_space(ALIASES, OWNER).await;
     for (id, case) in cases.iter().filter(|(id, _)| !id.starts_with("F13")) {
-        let alias = if id == "F11" {
-            Some(create_alias(&mut client, PRIMARY, case).await)
+        let (scope, alias) = if case.script.alias.is_some() {
+            (
+                ALIASES,
+                Some(create_alias(&mut client, ALIASES, case).await),
+            )
         } else {
-            None
+            (PRIMARY, None)
         };
         let locale = case.oracle["source_metadata"]["locale"].as_str();
-        let view = settled(&mut client, PRIMARY, case, case.source(locale)).await;
+        let view = settled(&mut client, scope, case, case.source(locale)).await;
         let prompt = prompt_for(&prompts, id, locale);
-        check_view(&mut client, PRIMARY, case, &view, &prompt, false).await;
+        check_view(&mut client, scope, case, &view, &prompt, false).await;
         if id == "D29:6" {
             verify_grounded_beach_trip_event(&view, case, &historical);
         }
@@ -1400,7 +1431,7 @@ async fn native_write_assertion_fixtures() {
             let (_, foreign) = client
                 .call(RequestBody::EntityGet(EntityGetRequest {
                     entity_id: alias,
-                    act_as: SIBLING.act_as(OWNER),
+                    act_as: PRIMARY.act_as(OWNER),
                 }))
                 .await;
             assert!(
@@ -1408,7 +1439,21 @@ async fn native_write_assertion_fixtures() {
             );
         }
     }
-    assert_eq!(provider.completions(), cases.len() - 1);
+    {
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.primary.len(), cases.len() - 1);
+        for (key, count) in &prompts.followups {
+            assert!(
+                prompts.primary.contains_key(key),
+                "no primary request for {key:?}"
+            );
+            assert_eq!(*count, 1, "one coverage follow-up for {key:?}");
+        }
+        assert_eq!(
+            provider.completions(),
+            prompts.primary.len() + prompts.followups.values().sum::<usize>()
+        );
+    }
     server.stop().await;
 }
 
@@ -1594,19 +1639,42 @@ async fn user_schema_preserves_declared_clinical_assertions() {
     assert_ne!(row.assertion_id, original.assertion_id);
     assert_eq!((row.span, &row.text), (original.span, &original.text));
     let key = active.script.rows[0].predicate.as_deref().unwrap();
+    let (_, types) = client
+        .call(RequestBody::EntityTypeList(
+            brain_protocol::EntityTypeListRequest {
+                act_as: PRIMARY.act_as(OWNER),
+            },
+        ))
+        .await;
+    let ResponseBody::EntityTypeList(types) = types else {
+        panic!("list the activated clinical types: {types:?}");
+    };
     let vocabulary = declaration(&active_prompt, key);
-    for (filler, declaration) in row
-        .roles()
-        .iter()
-        .zip(vocabulary["roles"].as_array().unwrap())
+    for (filler, (declaration, entity_type)) in
+        row.roles()
+            .iter()
+            .zip(vocabulary["roles"].as_array().unwrap().iter().zip([
+                Some("clinic:Clinician"),
+                Some("clinic:Patient"),
+                Some("clinic:Medication"),
+                None,
+            ]))
     {
         assert_eq!(filler.schema_role.as_deref(), declaration["name"].as_str());
         let fields = ciborium::value::Value::serialized(filler).unwrap();
         assert_wire_text(&fields, "slot", string(&declaration["slot"]));
-        if let AssertionValueView::Entity { id, .. } = filler.value {
+        if let Some(entity_type) = entity_type {
+            let AssertionValueView::Entity { id, .. } = filler.value else {
+                panic!("expected a declared entity: {filler:?}");
+            };
+            let expected = types
+                .items
+                .iter()
+                .find(|row| row.type_qname == entity_type)
+                .unwrap();
             assert_eq!(
                 entity(&mut client, PRIMARY, id).await.entity_type_id,
-                decode::<u32>(&declaration["value_kinds"][0]["entity_type"])
+                expected.entity_type_id
             );
         }
     }

@@ -1,11 +1,12 @@
 use thiserror::Error;
 
 use super::{
-    check_count, check_window_failures, sort_ordinals, ComposeDisposition, ComposeReceiptRow,
-    ComposeRows, ComposeWindowFailure, DerivationError, DetectionLabelId, DetectionLabels,
-    SchemaGenerationId, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS,
+    check_count, check_window_failures, sort_ordinals, AdmissionDiagnostic, ComposeDisposition,
+    ComposeReceiptRow, ComposeRefusal, ComposeRows, ComposeWindowFailure, DerivationError,
+    DetectFailure, DetectReceipt, DetectionLabelId, DetectionLabels, SchemaGenerationId,
+    StageState, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS,
 };
-use super::{AssertionId, ProposedTimeUse, TimeRejectionPath};
+use super::{AssertionId, FactFieldPath, ProposedTimeUse};
 use crate::nodes::assertion::{MAX_QUANTITIES, MAX_SLOT_SPAN_BYTES};
 use crate::nodes::{
     AssertionEntityType, AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis,
@@ -54,7 +55,7 @@ impl DetectFindings {
             if row.id != SpanId(ordinal) || previous.is_some_and(|previous| previous >= key) {
                 return Err(DerivationError::FindingOrder);
             }
-            if !row.score.is_finite() {
+            if !(0.0..=1.0).contains(&row.score) {
                 return Err(DerivationError::InvalidScore(row.id));
             }
             previous = Some(key);
@@ -70,7 +71,7 @@ impl DetectFindings {
 
 /// Findings grounded in the utterance and its active detection labels.
 #[derive(Clone, Debug, PartialEq)]
-pub struct DetectedSpans(DetectFindings);
+pub struct DetectedSpans(DetectFindings, Option<DetectFailure>);
 
 impl DetectedSpans {
     pub fn new(
@@ -93,7 +94,7 @@ impl DetectedSpans {
             if labels.get(label).is_none() {
                 return Err(DerivationError::UnknownLabel(id));
             }
-            if !score.is_finite() {
+            if !(0.0..=1.0).contains(&score) {
                 return Err(DerivationError::InvalidScore(id));
             }
             span.slice(text)
@@ -110,7 +111,7 @@ impl DetectedSpans {
                 ordinal += 1;
             }
         }
-        Ok(Self(DetectFindings(findings.into_boxed_slice())))
+        Ok(Self(DetectFindings(findings.into_boxed_slice()), None))
     }
 
     #[must_use]
@@ -121,6 +122,19 @@ impl DetectedSpans {
     #[must_use]
     pub fn get(&self, id: SpanId) -> Option<&DetectedSpan> {
         self.as_slice().get(id.0 as usize)
+    }
+
+    #[must_use]
+    pub fn unavailable(self, reason: DetectFailure) -> Self {
+        Self(DetectFindings(Box::default()), Some(reason))
+    }
+
+    #[must_use]
+    pub fn into_receipt(self) -> DetectReceipt {
+        match self.1 {
+            Some(reason) => StageState::Failed(reason),
+            None => StageState::Completed(self.0),
+        }
     }
 
     #[must_use]
@@ -206,6 +220,7 @@ pub enum CandidateSourceRole {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CandidateCitation {
     Quote(CitationRef),
+    ResolvedQuote(CitationRef),
     Source(CandidateSourceRole),
     Inferred,
 }
@@ -292,6 +307,33 @@ pub struct CandidateEntity {
     pub reference: CandidateEntityRef,
     pub proposed_type: Option<AssertionEntityType>,
     pub unnamed: bool,
+    resolved_name: Option<Box<str>>,
+}
+
+impl CandidateEntity {
+    pub fn new(
+        reference: CandidateEntityRef,
+        proposed_type: Option<AssertionEntityType>,
+        unnamed: bool,
+    ) -> Self {
+        Self {
+            reference,
+            proposed_type,
+            unnamed,
+            resolved_name: None,
+        }
+    }
+
+    pub fn record_resolved_name(&mut self, name: &str) -> Result<(), ComposeReason> {
+        check_text(name, MAX_SLOT_SPAN_BYTES)?;
+        self.resolved_name = Some(name.into());
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn resolved_name(&self) -> Option<&str> {
+        self.resolved_name.as_deref()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -323,7 +365,9 @@ impl CandidateSlot {
             Self::Literal { citation, .. }
             | Self::Quantity { citation, .. }
             | Self::Assertion { citation, .. } => match citation {
-                CandidateCitation::Quote(citation) => Some(*citation),
+                CandidateCitation::Quote(citation) | CandidateCitation::ResolvedQuote(citation) => {
+                    Some(*citation)
+                }
                 CandidateCitation::Source(_) | CandidateCitation::Inferred => None,
             },
             Self::Time(time) => time.citation(),
@@ -507,10 +551,30 @@ pub enum ComposeReason {
     MalformedCandidate,
     #[error("citation is malformed")]
     MalformedCitation,
+    #[error("source quote was not found")]
+    QuoteNotFound,
+    #[error("source quote occurs more than once")]
+    QuoteAmbiguous,
+    #[error("predicate base form or definition is empty")]
+    InvalidPredicate,
+    #[error("fact source or relay is invalid")]
+    InvalidSource,
+    #[error("fact time is inconsistent with its precision or anchor")]
+    InvalidFactTime,
+    #[error("fact time is not valid EDTF")]
+    InvalidEdtf,
+    #[error("duration and time range disagree")]
+    DurationRangeMismatch,
+    #[error("actual fact occurs after source creation")]
+    ActualAfterCreatedAt,
+    #[error("planned time range crosses source creation")]
+    UnsplitTimeRange,
+    #[error("fact does not match the compose schema")]
+    InvalidSchema,
     #[error("time expression is malformed")]
     MalformedTime,
     #[error("time expression is malformed at {0}")]
-    MalformedTimeAt(TimeRejectionPath),
+    MalformedTimeAt(FactFieldPath),
     #[error("quantity is malformed")]
     MalformedQuantity,
     #[error("candidate exceeds its limit")]
@@ -528,6 +592,7 @@ pub enum ComposeReason {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssertionCandidate {
     parts: Box<AssertionCandidateParts>,
+    reference_paths: Vec<(CandidateRef, FactFieldPath)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -608,6 +673,7 @@ impl AssertionCandidate {
         }
         Ok(Self {
             parts: Box::new(parts),
+            reference_paths: Vec::new(),
         })
     }
 
@@ -635,6 +701,91 @@ impl AssertionCandidate {
         self.remap_references(map);
     }
 
+    pub fn replace_links(&mut self, links: Vec<CandidateLink>) -> Result<(), ComposeReason> {
+        if links.len() > MAX_LINKS {
+            return Err(ComposeReason::LimitExceeded);
+        }
+        self.parts.links = links;
+        Ok(())
+    }
+
+    pub fn replace_grounded_parts(
+        &mut self,
+        parts: AssertionCandidateParts,
+    ) -> Result<(), ComposeReason> {
+        self.parts = Self::new(parts)?.parts;
+        Ok(())
+    }
+
+    pub fn mark_nested(&mut self) {
+        self.parts.nested = true;
+    }
+
+    pub fn bind_proposition(&mut self, field: CandidateRole) -> Result<(), ComposeReason> {
+        field.validate()?;
+        let slot = field.slot();
+        let fields = match slot {
+            StructuralSlot::Content => &mut self.parts.roles,
+            StructuralSlot::Condition | StructuralSlot::Reason => &mut self.parts.circumstances,
+            _ => return Err(ComposeReason::InvalidSlot),
+        };
+        if fields.contains(&field) {
+            return Ok(());
+        }
+        if let Some(existing) = fields.iter_mut().find(|existing| {
+            existing.slot() == slot
+                && matches!(existing.value(), CandidateSlot::Literal { .. })
+                && existing.value().citation() == field.value().citation()
+        }) {
+            *existing = field;
+            return Ok(());
+        }
+        if slot.is_single() && fields.iter().any(|field| field.slot() == slot) {
+            return Err(ComposeReason::InvalidSlot);
+        }
+        if self.filler_count() >= MAX_SLOT_FILLERS {
+            return Err(ComposeReason::LimitExceeded);
+        }
+        match slot {
+            StructuralSlot::Content => self.parts.roles.push(field),
+            _ => self.parts.circumstances.push(field),
+        }
+        Ok(())
+    }
+
+    pub fn cite_reference(&mut self, target: CandidateRef, path: FactFieldPath) {
+        if self.reference_path(target).is_none() {
+            self.reference_paths.push((target, path));
+        }
+    }
+
+    pub fn reference_path(&self, target: CandidateRef) -> Option<FactFieldPath> {
+        self.reference_paths
+            .iter()
+            .find_map(|&(reference, path)| (reference == target).then_some(path))
+    }
+
+    /// An assertion link identifies a quantity only when the fact has a single quantity.
+    pub fn bind_quantity_subset(&mut self, total: CandidateRef) -> Result<(), ComposeReason> {
+        let mut quantities =
+            self.parts
+                .circumstances
+                .iter_mut()
+                .filter_map(|field| match field.value_mut() {
+                    CandidateSlot::Quantity { value, .. } => Some(value),
+                    _ => None,
+                });
+        let quantity = quantities.next().ok_or(ComposeReason::MalformedQuantity)?;
+        if quantities.next().is_some() {
+            return Err(ComposeReason::MalformedQuantity);
+        }
+        quantity.parts.subset_of = Some(CandidateQuantityRef {
+            assertion: total,
+            ordinal: 0,
+        });
+        Ok(())
+    }
+
     pub fn remap_references(&mut self, map: impl Fn(CandidateRef) -> CandidateRef) {
         let parts = self.parts.as_mut();
         for field in parts.roles.iter_mut().chain(&mut parts.circumstances) {
@@ -642,6 +793,9 @@ impl AssertionCandidate {
         }
         for link in &mut self.parts.links {
             link.target = map(link.target);
+        }
+        for (target, _) in &mut self.reference_paths {
+            *target = map(*target);
         }
     }
 
@@ -712,7 +866,7 @@ fn check_text(text: &str, limit: usize) -> Result<(), ComposeReason> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CandidateOutcome {
     Decoded(AssertionCandidate),
-    Rejected(ComposeReason),
+    Rejected(ComposeRefusal),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -726,7 +880,7 @@ impl ComposedCandidate {
     pub const fn receipt_row(&self) -> ComposeReceiptRow {
         let outcome = match self.outcome {
             CandidateOutcome::Decoded(_) => ComposeDisposition::Decoded,
-            CandidateOutcome::Rejected(reason) => ComposeDisposition::Rejected(reason),
+            CandidateOutcome::Rejected(reason) => ComposeDisposition::Refused(reason),
         };
         ComposeReceiptRow {
             ordinal: self.ordinal,
@@ -739,6 +893,7 @@ impl ComposedCandidate {
 pub struct ComposedAssertions {
     candidates: Box<[ComposedCandidate]>,
     window_failures: Box<[ComposeWindowFailure]>,
+    diagnostics: Box<[AdmissionDiagnostic]>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -769,6 +924,7 @@ impl ComposedAssertions {
         Ok(Self {
             candidates: outcomes.into_boxed_slice(),
             window_failures: Box::default(),
+            diagnostics: Box::default(),
         })
     }
 
@@ -789,6 +945,16 @@ impl ComposedAssertions {
         check_window_failures(&failures)?;
         self.window_failures = failures;
         Ok(self)
+    }
+
+    pub fn with_diagnostics(mut self, diagnostics: Box<[AdmissionDiagnostic]>) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+
+    #[must_use]
+    pub fn diagnostics(&self) -> &[AdmissionDiagnostic] {
+        &self.diagnostics
     }
 
     /// A finding counts as used when a decoded candidate cites its ID.

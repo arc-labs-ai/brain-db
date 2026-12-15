@@ -134,7 +134,7 @@ entity identity can remain a literal with a recorded downgrade.
 | Circumstance | Meaning and allowed values |
 |---|---|
 | `location` | Physical or logical place, as entity or literal. |
-| `time` | At most one typed time value. The expression's `text` and `span` cite the utterance. The value retains EDTF, `precision`, `zone`, `approximate` and an optional assertion `anchor` with a relation and optional offset. |
+| `time` | At most one typed time value. The expression's `text` and `span` cite the utterance. The value retains EDTF, `precision`, `zone`, `approximate` and an optional assertion `anchor` with a relation and optional offset. Write-time facts also retain the precision label and the source of the temporal anchor in `explanation`. `UnknownWithinRange` marks a fact bounded by a time interval. |
 | `reason` | Cause or purpose, as a literal or assertion with an optional `purpose` flag. |
 | `manner` | Means or manner, as literal text. |
 | `condition` | When the proposition applies, as a literal or assertion. |
@@ -146,14 +146,14 @@ value kinds and cardinality within the fixed structural constraints.
 
 `polarity` (`positive` or `negative`) applies to the qualified proposition.
 `modality` is one of `actual`, `possible`, `expected`, `intended`,
-`scheduled`, `desired`, `required`, `permitted` and `counterfactual`.
+`scheduled`, `recommended`, `desired`, `required`, `permitted` and `counterfactual`.
 Conditions and recurrence are independent. `recurrence` is `single` or
 `recurring`. `nested` marks embedded content and keeps it distinguishable
 from the assertion reporting it.
 
 The attribution chain runs from the claim's origin toward the source
 creator. Each step has an `agent` (entity, literal, creator, audience,
-source or segment creator), `basis` (`observed`, `reported`, `recorded` or
+source or segment creator), `basis` (`stated`, `observed`, `reported`, `recorded` or
 `inferred`) and an optional citation `span`. Each link has a kind and a
 scoped assertion target. `corrects` identifies a claim being corrected,
 `exception_to` qualifies the target's applicability, `instead_of` records
@@ -171,6 +171,18 @@ Admission preserves source-cited text at all three fallback levels.
    reference entities through `about`, and may carry source `created_at`.
    It remains searchable by text and by the available entities and source
    time.
+
+A grounded entity can have a resolved spelling supported by a cited
+referent. The entity's existing alias mention records the source memory and
+cited span with resolved provenance. The entity's spelling limit applies, and
+a spelling that already resolves to another entity in the space enters
+entity review. A normalized spelling already recorded for the same entity
+reuses its mention row.
+
+Compose refusals and field repair diagnostics carry a bounded path rooted at
+the zero-based fact index in that compose response. The same field may appear
+in more than one repair diagnostic. The assertion-set WAL stores those paths
+with the settled receipt.
 
 The owner publishes a complete assertion set, its stage receipts and its
 projections together. Each candidate is accounted for by an admitted row

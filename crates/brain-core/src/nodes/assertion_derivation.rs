@@ -1,4 +1,5 @@
 mod candidates;
+mod field_path;
 mod time_path;
 
 use std::num::NonZeroU64;
@@ -19,12 +20,17 @@ pub use candidates::{
     ComposedAssertions, ComposedCandidate, DetectFindings, DetectedMatch, DetectedSpan,
     DetectedSpans, ProposedTime, SpanId, VerifiedCitation,
 };
-pub use time_path::{ProposedTimeUse, TimeRejectionPath};
+pub use field_path::{
+    ComposeRefusal, FactField, FactFieldPath, FactPathSegment, InvalidFactFieldPath,
+};
+pub use time_path::ProposedTimeUse;
 
 pub const MAX_DERIVATION_CANDIDATES: usize = 512;
 pub const MAX_DETECTED_SPANS: usize = 4096;
 pub const MAX_SLOT_DOWNGRADES: usize = 4096;
 pub const MAX_COMPOSE_WINDOWS: usize = MAX_DERIVATION_CANDIDATES;
+/// Receipt index for the whole-memory recall follow-up.
+pub const FOLLOWUP_COMPOSE_WINDOW: u32 = MAX_COMPOSE_WINDOWS as u32;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SchemaGenerationId([u8; 32]);
@@ -561,13 +567,15 @@ fn check_window_failures(failures: &[ComposeWindowFailure]) -> Result<(), Deriva
     check_count(
         "compose window failures",
         failures.len(),
-        MAX_COMPOSE_WINDOWS,
+        MAX_COMPOSE_WINDOWS + 1,
     )?;
     if failures
         .last()
-        .is_some_and(|row| row.window as usize >= MAX_COMPOSE_WINDOWS)
+        .is_some_and(|row| row.window > FOLLOWUP_COMPOSE_WINDOW)
         || failures.windows(2).any(|rows| {
-            rows[0].window >= rows[1].window || rows[0].span.end() > rows[1].span.start()
+            rows[0].window >= rows[1].window
+                || (rows[1].window != FOLLOWUP_COMPOSE_WINDOW
+                    && rows[0].span.end() > rows[1].span.start())
         })
     {
         return Err(DerivationError::ComposeWindowOrder);
@@ -600,8 +608,14 @@ pub enum AdmissionReason {
     InvalidQuantityReference,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum AdmissionDiagnosticKind {
+    StringifiedFieldRepaired,
+    QuoteNormalized,
+    MissingFactLink,
+    AmbiguousFactLink,
+    SelfFactLink,
+    InvalidFactLink,
     DeclaredRoleMismatch,
     DeclaredValueMismatch,
     MissingTimeAnchor,
@@ -612,6 +626,13 @@ pub enum AdmissionDiagnosticKind {
 pub struct AdmissionDiagnostic {
     pub ordinal: u32,
     pub kind: AdmissionDiagnosticKind,
+    pub path: Option<FactFieldPath>,
+}
+
+impl AdmissionDiagnosticKind {
+    pub const fn is_repair(self) -> bool {
+        matches!(self, Self::StringifiedFieldRepaired | Self::QuoteNormalized)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -644,6 +665,16 @@ pub type AdmitReceipt = StageState<AdmitRows, AdmitFailure>;
 pub enum ComposeDisposition {
     Decoded,
     Rejected(ComposeReason),
+    Refused(ComposeRefusal),
+}
+
+impl ComposeDisposition {
+    pub const fn refusal(self) -> Option<ComposeRefusal> {
+        match self {
+            Self::Refused(refusal) => Some(refusal),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -680,6 +711,12 @@ impl ComposeRows {
         unused.sort_unstable();
         sort_ordinals(&mut outcomes, |row| row.ordinal)?;
         check_finding_partition(&used, &unused)?;
+        if let Some(row) = outcomes
+            .iter()
+            .find(|row| matches!(row.outcome, ComposeDisposition::Rejected(_)))
+        {
+            return Err(DerivationError::CandidateDisposition(row.ordinal));
+        }
         Ok(Self {
             used: used.into_boxed_slice(),
             unused: unused.into_boxed_slice(),
@@ -790,19 +827,31 @@ impl AdmitRows {
             diagnostics.len(),
             MAX_SLOT_DOWNGRADES,
         )?;
-        diagnostics.sort_unstable_by_key(|row| (row.ordinal, row.kind));
-        for pair in diagnostics.windows(2) {
-            if pair[0] == pair[1] {
-                return Err(DerivationError::AdmissionDiagnostic(pair[0].ordinal));
-            }
-        }
+        diagnostics.sort_by_key(|row| (row.ordinal, row.kind, row.path));
         for row in &diagnostics {
+            if row.kind.is_repair() && row.path.is_none() {
+                return Err(DerivationError::AdmissionDiagnostic(row.ordinal));
+            }
             let index = outcomes.binary_search_by_key(&row.ordinal, |outcome| outcome.ordinal);
             if !index.is_ok_and(|index| {
-                matches!(
-                    outcomes[index].disposition,
-                    AdmissionDisposition::Admitted(_)
-                )
+                row.kind.is_repair()
+                    || (row.kind == AdmissionDiagnosticKind::InvalidFactLink
+                        && row.path.is_some()
+                        && matches!(
+                            outcomes[index].disposition,
+                            AdmissionDisposition::Dropped(
+                                AdmissionReason::InvalidLink
+                                    | AdmissionReason::InvalidReference
+                                    | AdmissionReason::CyclicReference
+                                    | AdmissionReason::StaleReference
+                                    | AdmissionReason::OutOfScopeReference
+                                    | AdmissionReason::InvalidQuantityReference
+                            )
+                        ))
+                    || matches!(
+                        outcomes[index].disposition,
+                        AdmissionDisposition::Admitted(_)
+                    )
             }) {
                 return Err(DerivationError::AdmissionDiagnostic(row.ordinal));
             }
@@ -821,14 +870,14 @@ impl AdmitRows {
         for (composed, admitted) in compose.outcomes.iter().zip(&self.outcomes) {
             let disposition_matches = match (composed.outcome, admitted.disposition) {
                 (
-                    ComposeDisposition::Rejected(expected),
+                    ComposeDisposition::Refused(expected),
                     AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(actual)),
-                ) => expected == actual,
+                ) => expected.reason() == actual,
                 (
                     ComposeDisposition::Decoded,
                     AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(_)),
                 )
-                | (ComposeDisposition::Rejected(_), _) => false,
+                | (ComposeDisposition::Rejected(_) | ComposeDisposition::Refused(_), _) => false,
                 (ComposeDisposition::Decoded, _) => true,
             };
             if composed.ordinal != admitted.ordinal || !disposition_matches {
@@ -882,15 +931,20 @@ impl DerivationReceipt {
         compose: ComposeReceipt,
         admit: AdmitReceipt,
     ) -> Result<Self, DerivationError> {
-        match (&detect, &compose, &admit) {
-            (StageState::Completed(findings), StageState::Completed(outcomes), admit) => {
-                outcomes.check_findings(findings)?;
+        match (&compose, &admit) {
+            (StageState::Completed(outcomes), admit) => {
+                match &detect {
+                    StageState::Completed(findings) => outcomes.check_findings(findings)?,
+                    _ if !outcomes.used().is_empty() || !outcomes.unused().is_empty() => {
+                        return Err(DerivationError::StageOrder);
+                    }
+                    _ => {}
+                }
                 if let StageState::Completed(dispositions) = admit {
                     dispositions.check_compose(outcomes)?;
                 }
             }
-            (StageState::Completed(_), _, StageState::NotRun)
-            | (_, StageState::NotRun, StageState::NotRun) => {}
+            (_, StageState::NotRun) => {}
             _ => return Err(DerivationError::StageOrder),
         }
         Ok(Self {

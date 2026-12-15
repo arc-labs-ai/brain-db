@@ -14,7 +14,8 @@
 //! - **Creating** an entity records its first mention, and an entity
 //!   can never exist without one having been recorded.
 //! - **Reading** an entity needs the keyring: a read renders the entity
-//!   by its earliest surviving spelling. Equal record instants are ordered
+//!   by its earliest surviving stated spelling, with resolved spellings as
+//!   fallback. Equal record instants are ordered
 //!   by normalized spelling, raw spelling bytes, then stable subject identity;
 //!   insertion sequence never selects the canonical name. An entity with no
 //!   surviving citation is returned **unnamed**.
@@ -73,6 +74,9 @@ use crate::tables::entity_mention::{
 };
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+
+use super::duplicates::{merge_proposal_put, MergeProposal, ProposalRule, SCORE_SCALE};
+use super::subject_names::{subject_name_tag, SUBJECT_NAMES_TABLE};
 use crate::tables::scope::RowScope;
 
 // ---------------------------------------------------------------------------
@@ -308,6 +312,68 @@ pub fn entity_mention_record(
     record_mention(wtxn, keys, &row, mention)
 }
 
+/// Resolve an alternate spelling in the entity's exact space before indexing it.
+pub fn entity_record_resolved_alias(
+    txn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    entity: EntityId,
+    mention: &MentionWrite,
+) -> Result<bool, EntityOpError> {
+    let row = read_entity_inside_wtxn(txn, entity)?.ok_or(EntityOpError::NotFound(entity))?;
+    require_live(&row)?;
+    let spelling = mention.payload.spelling();
+    if name_tag_of(keys, row.entity_type(), spelling)? == row.name_tag {
+        return Ok(false);
+    }
+    let scope = row.scope();
+    let Some(tag) = subject_name_tag(keys, spelling)? else {
+        return Ok(false);
+    };
+    let mut collisions = HashSet::new();
+    let names = txn.open_table(SUBJECT_NAMES_TABLE)?;
+    let ns = scope.namespace_id;
+    let space = scope.space_id_bytes;
+    let range = (ns, space, tag, [0; 16])..=(ns, space, tag, [255; 16]);
+    let mut crowded = false;
+    for (index, entry) in names.range(range)?.enumerate() {
+        if index == MERGE_FAN_IN_MAX {
+            crowded = true;
+            break;
+        }
+        let (key, _) = entry?;
+        let id = EntityId::from_bytes(key.value().3);
+        let Some(identity) = entity_identity_get_inside_wtxn(txn, id)? else {
+            return Err(EntityOpError::MentionIndexCorrupt);
+        };
+        if let Some(other) = scoped_assertion_survivor(txn, scope, identity.entity_type(), id)? {
+            if other != entity {
+                collisions.insert(other);
+            }
+        }
+    }
+    drop(names);
+    if crowded || !collisions.is_empty() {
+        for candidate in collisions {
+            merge_proposal_put(
+                txn,
+                entity,
+                MergeProposal {
+                    candidate,
+                    score: SCORE_SCALE,
+                    rule: ProposalRule::ResolvedAlias,
+                    at_unix_nanos: mention.recorded_at_unix_nanos,
+                },
+            )?;
+        }
+        return Ok(false);
+    }
+    match record_mention(txn, keys, &row, mention) {
+        Ok(()) => Ok(true),
+        Err(EntityOpError::MentionCap { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn record_mention(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -383,11 +449,15 @@ fn record_mention(
         .open_table(ENTITY_MENTION_CITATIONS_TABLE)?
         .get(&citation_key)?
         .map(|guard| guard.value());
+    let mut resolved_from = mention.payload.resolved_from();
     let previous_attributes = if let Some(previous) = &previous {
         if previous.scope() != scope || previous.key() != citation_key {
             return Err(EntityOpError::MentionIndexCorrupt);
         }
-        let existing_payload = open_citation_attributes(keys, &stable, previous)?;
+        let existing_payload = open_citation_payload(keys, &stable, previous)?;
+        if previous.recorded_at_unix_nanos() > incoming_at {
+            resolved_from = existing_payload.resolved_from();
+        }
         existing_payload
             .into_parts(previous.recorded_at_unix_nanos())
             .1
@@ -403,10 +473,13 @@ fn record_mention(
     let citation_at = previous.as_ref().map_or(incoming_at, |old| {
         old.recorded_at_unix_nanos().max(incoming_at)
     });
-    let attributes_payload = next_attributes.map_or_else(
+    let mut attributes_payload = next_attributes.map_or_else(
         || MentionPayload::named(""),
         |(at, bytes)| MentionPayload::with_carried_attributes("", at, bytes),
     );
+    if let Some(span) = resolved_from {
+        attributes_payload = attributes_payload.with_resolved_from(span);
+    }
     let citation_identity = MentionCitation::new(mention.memory_id, mention.session, citation_at);
     let mut citation = MentionCitationRow::new(
         &stable,
@@ -434,7 +507,7 @@ fn record_mention(
     Ok(())
 }
 
-fn open_citation_attributes(
+fn open_citation_payload(
     keys: &dyn EntityKeys,
     stable: &EntityMentionRow,
     citation: &MentionCitationRow,
@@ -608,17 +681,23 @@ pub struct EntityMentionView {
 struct MentionResidencySummary {
     last_seen_at: Option<u64>,
     latest_attributes: Option<(u64, Vec<u8>)>,
+    has_stated_spelling: bool,
 }
 
 impl MentionResidencySummary {
-    fn include(&mut self, citation: &MentionCitationRow, attributes: Option<(u64, Vec<u8>)>) {
+    fn include(&mut self, citation: &MentionCitationRow, payload: Option<MentionPayload>) {
+        self.has_stated_spelling |= payload
+            .as_ref()
+            .is_some_and(|payload| payload.resolved_from().is_none());
         self.last_seen_at = Some(
             self.last_seen_at
                 .map_or(citation.recorded_at_unix_nanos(), |current| {
                     current.max(citation.recorded_at_unix_nanos())
                 }),
         );
-        if let Some(candidate) = attributes {
+        if let Some(candidate) =
+            payload.and_then(|payload| payload.into_parts(citation.recorded_at_unix_nanos()).1)
+        {
             if self
                 .latest_attributes
                 .as_ref()
@@ -664,14 +743,14 @@ impl EntityMentionView {
     fn include(
         &mut self,
         citation: &MentionCitationRow,
-        attributes: Option<(u64, Vec<u8>)>,
+        payload: Option<MentionPayload>,
         memory_active: bool,
     ) {
-        self.recoverable.include(citation, attributes.clone());
+        self.recoverable.include(citation, payload.clone());
         if citation.is_archived() {
             return;
         }
-        self.live.include(citation, attributes);
+        self.live.include(citation, payload);
         if memory_active {
             self.citing_memories.push(citation.memory_id());
         }
@@ -746,12 +825,10 @@ fn entity_mention_views_in_scope(
             {
                 return Err(EntityOpError::MentionIndexCorrupt);
             }
-            let attributes = open_citation_attributes(keys, &spelling, &citation)
-                .ok()
-                .and_then(|payload| payload.into_parts(citation.recorded_at_unix_nanos()).1);
+            let payload = open_citation_payload(keys, &spelling, &citation).ok();
             let memory_active = !citation.is_archived()
                 && is_active_memory_of(&memories, scope, citation.memory_id())?;
-            summary.include(&citation, attributes, memory_active);
+            summary.include(&citation, payload, memory_active);
         }
         views.push(summary);
     }
@@ -819,10 +896,8 @@ pub fn entity_mentions_for_session(
         let summary = grouped
             .entry(stable_key)
             .or_insert_with(|| EntityMentionView::new(spelling));
-        let attributes = open_citation_attributes(keys, &summary.spelling, &citation)
-            .ok()
-            .and_then(|payload| payload.into_parts(citation.recorded_at_unix_nanos()).1);
-        summary.include(&citation, attributes, memory_active);
+        let payload = open_citation_payload(keys, &summary.spelling, &citation).ok();
+        summary.include(&citation, payload, memory_active);
     }
     Ok(grouped.into_values().collect())
 }
@@ -863,12 +938,10 @@ pub fn entity_mention_views_inside_wtxn(
             {
                 return Err(EntityOpError::MentionIndexCorrupt);
             }
-            let attributes = open_citation_attributes(keys, &spelling, &citation)
-                .ok()
-                .and_then(|payload| payload.into_parts(citation.recorded_at_unix_nanos()).1);
+            let payload = open_citation_payload(keys, &spelling, &citation).ok();
             let memory_active = !citation.is_archived()
                 && is_active_memory_of(&memories, scope, citation.memory_id())?;
-            summary.include(&citation, attributes, memory_active);
+            summary.include(&citation, payload, memory_active);
         }
         views.push(summary);
     }
@@ -891,7 +964,8 @@ pub enum MentionResidency {
 
 /// Render an entity's name and attributes from its readable mentions.
 ///
-/// The earliest readable spelling supplies the canonical name. Equal record
+/// The earliest readable stated spelling supplies the canonical name, using
+/// resolved spellings when there is no readable stated spelling. Equal record
 /// instants are resolved by normalized spelling, raw bytes, and subject id.
 /// Every other distinct spelling becomes an alias. The latest readable
 /// attribute write supplies the attributes, including an explicit clear.
@@ -943,6 +1017,7 @@ pub fn rendered_name_from(
             .unwrap_or(SubjectId::KNOWLEDGE_BASE)
             .to_bytes();
         render_order.push((
+            !summary.has_stated_spelling,
             stable.first_seen_at(),
             normalized,
             spelling,
@@ -955,14 +1030,17 @@ pub fn rendered_name_from(
     // Sequence is allocated by write order and must not choose the canonical
     // spelling when two mentions have the same record instant.
     render_order.sort_by(|left, right| {
-        (&left.0, &left.1, left.2.as_bytes(), &left.3).cmp(&(
+        (&left.0, &left.1, &left.2, left.3.as_bytes(), &left.4).cmp(&(
             &right.0,
             &right.1,
-            right.2.as_bytes(),
-            &right.3,
+            &right.2,
+            right.3.as_bytes(),
+            &right.4,
         ))
     });
-    for (first_seen, norm, spelling, _order, last_seen_at, attributes, subject) in render_order {
+    for (_resolved, first_seen, norm, spelling, _order, last_seen_at, attributes, subject) in
+        render_order
+    {
         if let Some((at, attributes)) = attributes {
             if latest_attributes
                 .as_ref()
@@ -2825,12 +2903,14 @@ mod tests {
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
     }
 
-    /// A store with the fixture key source attached. Opening seeds the
-    /// `Person` type at id 1, so `require_entity_type_exists` passes.
     fn fresh_db(dir: &TempDir) -> MetadataDb {
-        MetadataDb::open(dir.path().join("metadata.redb"))
+        let db = MetadataDb::open(dir.path().join("metadata.redb"))
             .expect("open")
-            .with_entity_keys(std::sync::Arc::new(fixture_entity_keys()))
+            .with_entity_keys(std::sync::Arc::new(fixture_entity_keys()));
+        let txn = db.write_txn().unwrap();
+        crate::test_support::fixture_entity_type(&txn, test_scope().namespace_id, "Person");
+        txn.commit().unwrap();
+        db
     }
 
     fn mention(memory: u128, at: u64, spelling: &str) -> MentionWrite {
@@ -3257,6 +3337,33 @@ mod tests {
             entity_spelling_count(&db.read_txn().unwrap(), id).unwrap(),
             3
         );
+    }
+
+    #[test]
+    fn resolved_alias_respects_the_entity_spelling_cap() {
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let keys = db.entity_keys().unwrap();
+        let id = put(&db, "Priya Patel");
+        let txn = db.write_txn().unwrap();
+        for offset in 1..MAX_ENTITY_MENTIONS {
+            let spelling = format!("alias {offset}");
+            entity_mention_record(&txn, keys, id, &mention(1, NOW + offset as u64, &spelling))
+                .unwrap();
+        }
+        let mut resolved = mention(1, NOW, "P. Patel");
+        resolved.payload = resolved
+            .payload
+            .with_resolved_from(brain_core::time::Span::new(0, 11).unwrap());
+        assert!(!entity_record_resolved_alias(&txn, keys, id, &resolved).unwrap());
+        txn.commit().unwrap();
+
+        let txn = db.read_txn().unwrap();
+        assert_eq!(
+            entity_spelling_count(&txn, id).unwrap(),
+            MAX_ENTITY_MENTIONS
+        );
+        assert!(!entity_answers_to(&txn, keys, id, "P. Patel").unwrap());
     }
 
     #[test]

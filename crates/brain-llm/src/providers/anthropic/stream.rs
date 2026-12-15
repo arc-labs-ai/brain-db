@@ -1,7 +1,6 @@
 //! Reassemble one bounded Messages SSE response.
 
 use serde::Deserialize;
-use tokio::time::{self, Instant};
 
 use super::{
     decode_error, BlockKind, Content, Message, ProviderFault, StopDetails, StopReason, Usage,
@@ -161,63 +160,18 @@ impl Assembly {
     }
 }
 
-#[derive(Default)]
-struct Frame {
-    line: Vec<u8>,
-    data: Vec<u8>,
-}
-
-impl Frame {
-    fn line(&mut self, fragment: &[u8], terminated: bool) -> bool {
-        self.line.extend_from_slice(fragment);
-        if !terminated {
-            return false;
-        }
-        let line = self.line.strip_suffix(b"\r").unwrap_or(&self.line);
-        let complete = line.is_empty();
-        if let Some(value) = line.strip_prefix(b"data:") {
-            if !self.data.is_empty() {
-                self.data.push(b'\n');
-            }
-            self.data
-                .extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
-        }
-        self.line.clear();
-        complete
-    }
-
-    fn dispatch(&mut self, assembly: &mut Assembly) -> Result<Option<Outcome>, LlmError> {
-        if self.data.is_empty() {
-            return Ok(None);
-        }
-        let event = serde_json::from_slice(&self.data)
-            .map_err(|_| decode_error("invalid Anthropic SSE event"))?;
-        self.data.clear();
-        assembly.event(event)
-    }
-}
-
-pub async fn read(mut response: reqwest::Response, idle: ReadIdle) -> Result<Outcome, LlmError> {
-    let mut frame = Frame::default();
+pub async fn read(response: reqwest::Response, idle: ReadIdle) -> Result<Outcome, LlmError> {
     let mut assembly = Assembly::default();
-    let mut remaining = RESPONSE_LIMIT;
-    let mut deadline = Instant::now() + idle.duration();
-    loop {
-        let bytes = time::timeout_at(deadline, idle.read(response.chunk()))
-            .await
-            .map_err(|_| LlmError::Timeout)??
-            .ok_or(LlmError::StreamInterrupted)?;
-        remaining = remaining
-            .checked_sub(bytes.len())
-            .ok_or_else(|| decode_error("Anthropic SSE response exceeded the body limit"))?;
-        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
-            let line = part.strip_suffix(b"\n");
-            if frame.line(line.unwrap_or(part), line.is_some()) {
-                if let Some(outcome) = frame.dispatch(&mut assembly)? {
-                    return Ok(outcome);
-                }
-                deadline = Instant::now() + idle.duration();
-            }
-        }
-    }
+    crate::providers::sse::read(
+        response,
+        idle,
+        RESPONSE_LIMIT,
+        |_| {},
+        |data| {
+            let event = serde_json::from_slice(data)
+                .map_err(|_| decode_error("invalid Anthropic SSE event"))?;
+            assembly.event(event)
+        },
+    )
+    .await
 }

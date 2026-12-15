@@ -12,12 +12,12 @@ mod compose_wire;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason, AssertionSetRows,
-    ComposeDisposition, ComposeReason, StageState, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS,
-    MAX_SLOT_DOWNGRADES,
+    ComposeReason, StageState, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::statement::{CanonicalFact, EvidenceSpan};
 use brain_core::{MemoryId, PredicateId, SessionId, StatementId, SubjectRef};
@@ -86,18 +86,13 @@ define predicate approved {
     kind: Fact
     subject: Entity<ReviewParticipant>
     object: Any
-    roles: [subject: required Entity<ReviewParticipant>, object: required Entity<ReviewParticipant> | text]
+    roles: [subject: required Entity<ReviewParticipant> slot subject, object: required Entity<ReviewParticipant> | text slot object]
     description: "Approve a named participant or a cited item."
 }
 "#;
 
 fn compose_prompt(request: &Value) -> Option<Value> {
-    request["messages"]
-        .as_array()?
-        .iter()
-        .rev()
-        .filter_map(|message| serde_json::from_str::<Value>(message["content"].as_str()?).ok())
-        .find(|prompt| prompt["utterance"].is_string())
+    compose_wire::fixture_prompt(request)
 }
 
 fn citation(text: &str, quote: &str) -> Value {
@@ -105,22 +100,8 @@ fn citation(text: &str, quote: &str) -> Value {
     json!({"start": start, "end": start + quote.len()})
 }
 
-fn entity_slot(prompt: &Value, text: &str, name: &str) -> Value {
-    let span = citation(text, name);
-    let finding =
-        prompt["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|finding| {
-                finding["start"] == span["start"]
-                    && finding["end"] == span["end"]
-                    && prompt["labels"].as_array().unwrap().iter().any(|label| {
-                        label["id"] == finding["label"] && !label["entity_type"].is_null()
-                    })
-            })
-            .unwrap_or_else(|| panic!("expected entity evidence for {name}"));
-    json!({"entity": {"span_id": finding["span_id"]}})
+fn entity_slot(_prompt: &Value, _text: &str, name: &str) -> Value {
+    json!({"entity": {"quote": name}})
 }
 
 fn composed_fact(prompt: &Value, text: &str, evidence: &str, object: Value) -> Value {
@@ -144,8 +125,8 @@ fn composed_fact(prompt: &Value, text: &str, evidence: &str, object: Value) -> V
             "resolution": {"declared": predicate["id"]}
         },
         "roles": [
-            {"slot": predicate["roles"][0]["slot"], "value": entity_slot(prompt, text, ACTOR)},
-            {"slot": predicate["roles"][1]["slot"], "value": object}
+            {"slot": "subject", "value": entity_slot(prompt, text, ACTOR)},
+            {"slot": "object", "value": object}
         ],
         "circumstances": [],
         "polarity": "positive",
@@ -171,7 +152,7 @@ async fn boot(data: &Path, provider: &Provider) -> (Server, Client) {
         ],
         [0x57; 16],
     );
-    let server = support_harness::start_with_real_keystore_and_provider(
+    let server = support_harness::start_with_configured_provider(
         data,
         dispatcher,
         ProviderKey {
@@ -180,6 +161,12 @@ async fn boot(data: &Path, provider: &Provider) -> (Server, Client) {
             base_url: &provider.base_url,
             model: "fixture-chat",
             api_key: "sk-fixture-fact-receipts",
+        },
+        |spawn| {
+            spawn.with_fixture_classifier(Arc::new(support_harness::NamedDetections {
+                label: "named participant in a review",
+                names: &[ACTOR, ENTITY_OBJECT],
+            }))
         },
     )
     .await;
@@ -607,13 +594,13 @@ fn assert_invalid_utf8_offset(
 async fn fact_has_entity_subject_and_evidence_span() {
     let data = tempfile::tempdir().expect("isolated fact store");
     let path = data.path();
-    let provider = Provider::scripted(|request| {
+    let provider = Provider::scripted_with_delay(Duration::from_millis(100), |request| {
         let prompt = compose_prompt(request)?;
         if prompt["utterance"] != EXTRACTED {
-            return Some(compose_wire::lean_reply(&prompt, vec![]));
+            return Some(compose_wire::quote_reply(&prompt, vec![]));
         }
         let object = entity_slot(&prompt, EXTRACTED, ENTITY_OBJECT);
-        Some(compose_wire::lean_reply(
+        Some(compose_wire::quote_reply(
             &prompt,
             vec![composed_fact(&prompt, EXTRACTED, QUOTE, object)],
         ))
@@ -705,6 +692,15 @@ async fn fact_has_entity_subject_and_evidence_span() {
     let (server, mut client) = boot(path, &provider).await;
     let source = client.encode(SPACE, OWNER, EXTRACTED).await;
     let extracted_inspection = settled_inspection(&mut client, source.memory_id).await;
+    assert!(
+        !extracted_inspection
+            .assertion_inspect
+            .as_ref()
+            .unwrap()
+            .assertions()
+            .is_empty(),
+        "{extracted_inspection:?}"
+    );
     let authored_inspection = inspected(&mut client, authored_source.memory_id, true).await;
     let foreign_view = inspect(&mut client, OTHER, source.memory_id, true).await;
     assert!(
@@ -1020,11 +1016,12 @@ async fn extraction_receipt_records_every_dropped_candidate() {
     let path = data.path();
     let filler = DERIVATION_RECEIPT_MAX_ROWS + 9;
     assert!(filler + 7 < MAX_DERIVATION_CANDIDATES);
-    let provider = Provider::scripted(move |request| {
+    let provider = Provider::scripted_with_delay(Duration::from_millis(100), move |request| {
         let prompt = compose_prompt(request)?;
         let response = match prompt["utterance"].as_str()? {
             MIXED => {
-                let object = json!({"literal": {"citation": citation(MIXED, "amber"), "text": "amber"}});
+                let object =
+                    json!({"literal": {"citation": citation(MIXED, "amber"), "text": "amber"}});
                 let accepted = composed_fact(&prompt, MIXED, "célia approved amber", object);
                 let mut missing_role = accepted.clone();
                 missing_role["id"] = json!(3);
@@ -1034,19 +1031,31 @@ async fn extraction_receipt_records_every_dropped_candidate() {
                 malformed_quantity["circumstances"] = json!([{
                     "slot": "quantity", "value": {"quantity": null}
                 }]);
-                let mut invalid_reference = accepted.clone();
-                invalid_reference["id"] = json!(5);
-                invalid_reference["roles"].as_array_mut().unwrap().push(json!({
-                    "slot": "content", "question": null,
-                    "value": {"assertion": {"id": filler + 6, "citation": citation(MIXED, "counted")}}
-                }));
-                let mut candidates = vec![accepted, Value::Null, missing_role, malformed_quantity, invalid_reference];
+                let mut invalid_quote = accepted.clone();
+                invalid_quote["id"] = json!(5);
+                invalid_quote["roles"][0]["value"] =
+                    json!({"entity": {"quote": "missing source quote"}});
+                let mut candidates = vec![
+                    accepted,
+                    Value::Null,
+                    missing_role,
+                    malformed_quantity,
+                    invalid_quote,
+                ];
                 candidates.extend(std::iter::repeat_n(Value::Null, filler));
-                compose_wire::lean_reply(&prompt, candidates)
+                let mut reply = compose_wire::quote_reply(&prompt, candidates);
+                if prompt["followup"] != true {
+                    reply["assertions"][3]["circumstances"] =
+                        json!([{"kind": "quantity", "value": null}]);
+                }
+                reply
             }
-            OVERSIZED => compose_wire::lean_reply(&prompt, vec![Value::Null; MAX_DERIVATION_CANDIDATES + EXTRA_CANDIDATES]),
+            OVERSIZED => compose_wire::quote_reply(
+                &prompt,
+                vec![Value::Null; MAX_DERIVATION_CANDIDATES + EXTRA_CANDIDATES],
+            ),
             FAILED => json!({"unexpected": true}),
-            _ => compose_wire::lean_reply(&prompt, vec![]),
+            _ => compose_wire::quote_reply(&prompt, vec![]),
         };
         Some(response)
     })
@@ -1109,15 +1118,20 @@ async fn extraction_receipt_records_every_dropped_candidate() {
         .unwrap();
     let failed = client.encode(SPACE, OWNER, FAILED).await;
     failed_extraction(&mut client, failed.lsn).await;
+    let mut failures = Vec::new();
     for source in [&oversized, &failed] {
-        assert!(inspected(&mut client, source.memory_id, true)
-            .await
-            .assertion_inspect
-            .is_none());
+        let output = inspected(&mut client, source.memory_id, true).await;
+        let view = output.assertion_inspect.expect("terminal failure receipt");
+        assert!(view.assertions().is_empty());
+        assert!(matches!(
+            view.receipt.as_ref().unwrap().compose,
+            ComposeReceiptView::Failed(_)
+        ));
+        failures.push((source.memory_id, view));
     }
     let sources = [(&mixed, MIXED), (&empty, EMPTY)];
     let facts = page(&mut client, SPACE, [0; 16], "", Vec::new()).await;
-    assert_eq!(facts.items.len(), 1);
+    assert_eq!(facts.items.len(), 1, "{mixed_view:?}");
     assert!(facts.next_cursor.is_empty(), "{facts:?}");
     let fact = &facts.items[0];
     let subject = client.extracted_entity(SPACE, ACTOR).await.0;
@@ -1170,13 +1184,15 @@ async fn extraction_receipt_records_every_dropped_candidate() {
             .collect::<Vec<_>>(),
         [
             AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-                ComposeReason::MalformedCandidate
+                ComposeReason::InvalidSchema
             )),
             AdmissionDisposition::Admitted(open.id()),
             AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-                ComposeReason::MalformedQuantity
+                ComposeReason::InvalidSchema
             )),
-            AdmissionDisposition::Dropped(AdmissionReason::InvalidReference),
+            AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                ComposeReason::QuoteNotFound
+            )),
         ]
     );
     assert!(admitted.diagnostics().iter().any(|diagnostic| {
@@ -1188,13 +1204,13 @@ async fn extraction_receipt_records_every_dropped_candidate() {
         .zip(&admitted.outcomes()[5..])
     {
         assert_eq!(
-            compose.outcome,
-            ComposeDisposition::Rejected(ComposeReason::MalformedCandidate)
+            compose.outcome.refusal().unwrap().reason(),
+            ComposeReason::InvalidSchema
         );
         assert_eq!(
             admit.disposition,
             AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-                ComposeReason::MalformedCandidate
+                ComposeReason::InvalidSchema
             ))
         );
     }
@@ -1211,7 +1227,10 @@ async fn extraction_receipt_records_every_dropped_candidate() {
 
     let calls = provider.calls();
     let wal = extraction_wal(path);
-    assert_eq!(wal.len(), sources.len());
+    assert_eq!(wal.len(), sources.len() + failures.len());
+    for (source, _) in &failures {
+        assert_eq!(wal[&MemoryId::from_raw(*source)].len(), 1);
+    }
     for ((source, _), (publication_lsn, _)) in sources.iter().zip(&stored) {
         assert_eq!(
             wal[&MemoryId::from_raw(source.memory_id)],
@@ -1229,11 +1248,11 @@ async fn extraction_receipt_records_every_dropped_candidate() {
             Some(view)
         );
     }
-    for source in [&oversized, &failed] {
-        assert!(inspected(&mut client, source.memory_id, true)
-            .await
-            .assertion_inspect
-            .is_none());
+    for (source, view) in failures {
+        assert_eq!(
+            inspected(&mut client, source, true).await.assertion_inspect,
+            Some(view)
+        );
     }
     let replayed = page(&mut client, SPACE, [0; 16], "", Vec::new()).await;
     assert_eq!(replayed.items, facts.items);

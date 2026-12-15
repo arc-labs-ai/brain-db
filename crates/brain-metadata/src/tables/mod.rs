@@ -219,7 +219,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
         ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
         RELATIONS_BY_SUBJECT_TABLE,
     };
-    use entity_type::ENTITY_TYPES_TABLE;
+    use entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
     use extraction_queue::EXTRACTION_QUEUE_TABLE;
     use extractor::{EXTRACTORS_BY_SCOPE_TABLE, EXTRACTORS_TABLE, EXTRACTOR_ID_HIGH_WATER_TABLE};
     use extractor_audit::EXTRACTOR_PIPELINE_AUDIT_TABLE;
@@ -277,6 +277,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(EDGES_TABLE)?;
     let _ = wtxn.open_table(EDGES_REVERSE_TABLE)?;
     let _ = wtxn.open_table(ENTITY_TYPES_TABLE)?;
+    let _ = wtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?;
     let _ = wtxn.open_table(ENTITY_TYPE_ID_CURSOR_TABLE)?;
     let _ = wtxn.open_table(ENTITIES_TABLE)?;
     let _ = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;

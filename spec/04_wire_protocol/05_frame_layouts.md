@@ -964,7 +964,8 @@ artifact. Traced `MEMORY_INSPECT` exposes the stored receipt at
 `DerivationReceiptView` is a CBOR map with a required `schema_generation_id`
 (32-byte byte string) and `detect`, `compose` and `admit` fields. Each stage is
 `not_run`, a single-key map `{failed: reason}`, or a single-key map
-`{completed: data}`. A completed stage can have empty collections.
+`{completed: data}`. A completed stage can have empty collections. Detection
+can be unavailable while compose and admission complete.
 
 | Stage | Completed fields |
 |---|---|
@@ -976,10 +977,20 @@ Each collection is a map with `rows` (at most 64), `total` and `returned`
 (u32). `returned` equals the array length. `total` is the count before
 response limits. Sample truncation does not change the recorded stage
 outcome. Each candidate has a recorded admission disposition, including
-typed drops for compose rejections such as `malformed_time`. A compose row
-rejected with `malformed_time` may include `time_path`, a bounded field path
-relative to that candidate, such as `times[0].relative.offset`. The path contains
-only contract field names and a proposal index.
+typed drops for compose rejections such as `quote_not_found`,
+`quote_ambiguous`, `invalid_schema`, `invalid_edtf`, `duration_range_mismatch`,
+`actual_after_created_at` and `unsplit_time_range`. A rejected compose outcome
+has the shape `{"rejected": {"reason": "invalid_edtf", "path": "facts[1].time.value"}}`.
+The fact index and any array indexes are zero-based within the compose
+response. Paths use schema field names, including forms such as
+`facts[1].roles[0].quote` and `facts[3].quote`. The receipt ordinal identifies
+the candidate across compose windows.
+
+Admission diagnostic rows include `ordinal`, `kind` and `path`. Stringified
+field repairs and normalized quotes carry their field path. A field repaired
+more than once contributes one row per repair within the receipt limits.
+Owner diagnostics with no compose field carry a null path. Traced
+`MEMORY_INSPECT` and `ENCODE` with `wait: Derived` use the same receipt shape.
 
 ### 38. ENCODE_VECTOR_DIRECT_RESP (0xAA)
 

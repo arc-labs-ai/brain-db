@@ -470,13 +470,13 @@ fn resolve(entity_type_hint: u32) -> EntityVectorResolve {
 
 #[test]
 fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_assertion_schema();
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
         let first = target(&fixture, fixture.first);
         let caller = subject_caller(&fixture, fixture.first);
         let sibling_caller = subject_caller(&fixture, fixture.sibling);
-        encode(&fixture, &owner, &drain, 1, 1).await;
+        encode(&fixture, &owner, &drain, 1, 2).await;
         assert!(owner
             .clone()
             .entity_vector_targets(limit())
@@ -490,7 +490,7 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
             vec![AssertionFixture::ORGANIZATION.load(&owner, first, fixture.memory(1)).await],
         ));
         let message = drain.recv_async().await.unwrap();
-        deliver(message, &owner, Lsn(2));
+        deliver(message, &owner, Lsn(3));
         derive.await.unwrap();
         assert_eq!(
             owner.clone().entity_vector_targets(limit()).await.unwrap(),
@@ -531,7 +531,7 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
             })
         };
         let message = drain.recv_async().await.unwrap();
-        deliver(message, &owner, Lsn(3));
+        deliver(message, &owner, Lsn(4));
         assert_eq!(store.await.unwrap(), 1);
 
         // The stored vector is in the generation's warm entity index.
@@ -631,11 +631,11 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
 fn worker_reads_count_one_acquisition_each() {
     use tracing::Instrument;
 
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_assertion_schema();
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
         let first = target(&fixture, fixture.first);
-        encode(&fixture, &owner, &drain, 1, 1).await;
+        encode(&fixture, &owner, &drain, 1, 2).await;
 
         let reads_before = owner.registry_sample().reads();
         owner
@@ -663,7 +663,7 @@ fn worker_reads_count_one_acquisition_each() {
                 .in_current_span(),
         );
         let message = receive_append(&drain).await;
-        deliver(message, &owner, Lsn(2));
+        deliver(message, &owner, Lsn(3));
         derive.await.unwrap();
 
         let reads_before = owner.registry_sample().reads();
@@ -730,7 +730,7 @@ fn entity_embed_load_settles_unnamed_batches() {
         TableDefinition::new("__space_entity_embed_queue");
 
     for (missing, settles) in [(4_u128, 4_u64), (9, 8)] {
-        let fixture = Fixture::new();
+        let fixture = Fixture::with_assertion_schema();
         run_on_shard(move || async move {
             let (owner, drain) = fixture.owner();
             let first = target(&fixture, fixture.first);
@@ -742,7 +742,7 @@ fn entity_embed_load_settles_unnamed_batches() {
                     .persist_encode(caller, intent)
                     .in_current_span(),
             );
-            deliver(receive_append(&drain).await, &owner, Lsn(1));
+            deliver(receive_append(&drain).await, &owner, Lsn(2));
             encode.await.unwrap();
 
             let derive = glommio::spawn_local(
@@ -758,7 +758,7 @@ fn entity_embed_load_settles_unnamed_batches() {
                     )
                     .in_current_span(),
             );
-            deliver(receive_append(&drain).await, &owner, Lsn(2));
+            deliver(receive_append(&drain).await, &owner, Lsn(3));
             derive.await.unwrap();
             assert_eq!(
                 owner.clone().entity_vector_targets(limit()).await.unwrap(),
@@ -820,7 +820,7 @@ fn entity_embed_load_settles_unnamed_batches() {
                     .in_current_span(),
                 )
             };
-            for lsn in 3..3 + settles {
+            for lsn in 4..4 + settles {
                 let message = receive_append(&drain).await;
                 let [record] = message.records.as_slice() else {
                     panic!("expected one settle record per queue read");

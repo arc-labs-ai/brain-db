@@ -265,6 +265,8 @@ pub enum TimePrecision {
     Minute,
     Second,
     Nanos,
+    Unknown,
+    UnknownWithinRange,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]

@@ -19,15 +19,15 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use brain_core::nodes::assertion_derivation::{ComposeFailure, ComposedAssertions, RoleValueKind};
-use brain_core::nodes::{AssertionKind, AssertionTimeBound, CreatedAt, SourceContext, Zone};
+use brain_core::nodes::assertion_derivation::{ComposeFailure, ComposedAssertions};
+use brain_core::nodes::{SourceContext, Zone};
 use brain_core::time::TimePoint;
 use brain_core::{ExtractorId, Memory};
 use brain_core::{ExtractorKind, Statement, StatementObject, StatementValue, SubjectRef};
 use brain_llm::types::SystemBlock;
 use brain_llm::{
     CredentialOutcome, LlmCredentialResolver, LlmError, LlmMessage, LlmRequest, LlmRole,
-    ModelPricing, Provider,
+    ModelPricing,
 };
 use brain_metadata::entity::ops::entity_get;
 use brain_metadata::schema::predicate::predicate_get;
@@ -41,8 +41,7 @@ use brain_protocol::schema::ast::{StatementKindAst, TriggerExpr};
 use brain_protocol::schema::ExtractorTarget;
 use parking_lot::Mutex;
 use redb::ReadTransaction;
-use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::cache::{cache_get, cache_put};
 use super::validation::{parse_freeform, FreeformError, ResponseSchema};
@@ -60,7 +59,7 @@ use crate::idempotency::hash_prompt_context;
 
 mod response_shape;
 
-use response_shape::{slot_name, INSTRUCTION};
+use response_shape::{compose_memory, compose_message, INSTRUCTION};
 
 const DEFAULT_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60; // 7 days.
 
@@ -176,44 +175,30 @@ impl ComposePort for LlmComposer<'_> {
         Box::pin(async move {
             let deadline = input.deadline();
             remaining(deadline)?;
-            let message = compose_message(&input)?;
-            let role = if input.is_windowed() { WINDOW_ROLE } else { "" };
-            if approx_tokens_of(&message) + approx_tokens_of(INSTRUCTION) + approx_tokens_of(role)
-                > LLM_INPUT_TOKEN_BUDGET
-            {
-                return Err(ComposeFailure::LimitExceeded);
-            }
-            let schema = composition::response_schema(input.limits().candidates);
-            let system = format!("{INSTRUCTION}{role}\nResponse JSON Schema:\n{schema}");
             let credential = self
                 .resolver
                 .client_for_extraction(self.namespace, None)
                 .await;
-            let timeout = remaining(deadline)?;
             let client = match credential {
                 CredentialOutcome::Ready(credential) => credential.client,
                 CredentialOutcome::Missing => return Err(ComposeFailure::Provider),
                 CredentialOutcome::Unavailable => return Err(ComposeFailure::Deferred),
             };
+            let message = compose_message(&input)?;
+            let memory = compose_memory(&input)?;
+            let timeout = remaining(deadline)?;
             let mut request = LlmRequest::new(client.model(), message);
-            if client.provider() == Provider::Anthropic {
-                request.system_blocks.push(SystemBlock::cached(system));
-                request.messages.insert(
-                    0,
-                    LlmMessage {
-                        role: LlmRole::CachedUserContext,
-                        content: format!(
-                            "Memory context (cite only the current task's utterance):\n{}",
-                            input.memory_text()
-                        ),
-                    },
-                );
-            } else {
-                request.system_blocks.push(SystemBlock::live(system));
-            }
-            request.response_schema = Some(schema);
+            request.system_blocks.push(SystemBlock::cached(INSTRUCTION));
+            request.messages.insert(
+                0,
+                LlmMessage {
+                    role: LlmRole::CachedUserContext,
+                    content: memory,
+                },
+            );
+            request.response_schema = Some(composition::response_schema().clone());
             request.max_tokens = self.max_tokens.unwrap_or_default();
-            request.timeout = request.timeout.min(timeout);
+            request.timeout = timeout;
 
             let call = match input.provider_diagnostics() {
                 Some(diagnostics) => client.complete_observed(request, diagnostics.clone()),
@@ -253,208 +238,6 @@ fn remaining(deadline: Instant) -> Result<Duration, ComposeFailure> {
         .checked_duration_since(Instant::now())
         .filter(|duration| !duration.is_zero())
         .ok_or(ComposeFailure::Deadline)
-}
-
-const WINDOW_ROLE: &str = " Compose only facts supported by this utterance window. \
-    Use carried entity span_id and time assertion_id values when referenced by this window.";
-
-#[derive(Serialize)]
-struct ComposePrompt<'a> {
-    utterance: &'a str,
-    source: Option<Value>,
-    findings: Vec<ComposeFinding<'a>>,
-    labels: Vec<Value>,
-    predicates: Vec<Value>,
-    max_candidates: usize,
-    max_roles: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    window: Option<ComposeWindowPrompt<'a>>,
-}
-
-#[derive(Serialize)]
-struct ComposeWindowPrompt<'a> {
-    start: u32,
-    entities: Vec<CarriedEntityPrompt<'a>>,
-    times: Vec<CarriedTimePrompt>,
-}
-
-#[derive(Serialize)]
-struct CarriedEntityPrompt<'a> {
-    span_id: u32,
-    label: u16,
-    text: &'a str,
-}
-
-#[derive(Serialize)]
-struct CarriedTimePrompt {
-    assertion_id: u32,
-    start: Value,
-    end: Value,
-}
-
-fn context_surface(text: &str) -> &str {
-    text.char_indices()
-        .nth(64)
-        .map_or(text, |(end, _)| &text[..end])
-}
-
-#[derive(Serialize)]
-struct ComposeFinding<'a> {
-    span_id: u32,
-    label: u16,
-    start: u32,
-    end: u32,
-    score: f32,
-    text: &'a str,
-}
-
-fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailure> {
-    let schema = input.schema();
-    let mut surface_budget = (LLM_INPUT_TOKEN_BUDGET * 4) as usize;
-    let prompt = ComposePrompt {
-        utterance: input.text(),
-        source: input.source().map(compose_source),
-        findings: input.window_findings().iter().map(|finding| {
-            let text = finding.span.slice(input.memory_text()).map_err(|_| ComposeFailure::InvalidOutput)?;
-            surface_budget = surface_budget
-                .checked_sub(text.chars().count())
-                .ok_or(ComposeFailure::LimitExceeded)?;
-            Ok(ComposeFinding {
-                span_id: finding.id.0,
-                label: finding.label.0,
-                start: finding.span.start() - input.text_start(),
-                end: finding.span.end() - input.text_start(),
-                score: finding.score,
-                text,
-            })
-        }).collect::<Result<_, ComposeFailure>>()?,
-        labels: schema.detection_labels().groups().iter().flat_map(|group| {
-            group.labels.iter().map(|label| json!({
-                "id": label.id.0, "key": label.key, "description": label.prompt,
-                "group": format!("{:?}", group.kind), "entity_type": label.entity_type,
-            }))
-        }).collect(),
-        predicates: schema.predicates().iter().map(|predicate| {
-            let roles: Vec<_> = predicate.roles.iter().enumerate().map(|(ordinal, role)| {
-                let kinds: Vec<_> = role.value_kinds.iter().map(|kind| match kind {
-                    RoleValueKind::Entity(entity) => json!({"entity_type": entity}),
-                    RoleValueKind::Scalar(scalar) => json!({"scalar": format!("{scalar:?}")}),
-                    RoleValueKind::Enum(values) => json!({"enum": values}),
-                    RoleValueKind::Quantity => json!({"kind": "quantity"}),
-                    RoleValueKind::Time => json!({"kind": "time"}),
-                    RoleValueKind::Assertion => json!({"kind": "assertion"}),
-                }).collect();
-                json!({
-                    "ordinal": ordinal, "name": role.name, "value_kinds": kinds,
-                    "slot": slot_name(role.structural_slot()),
-                    "quantity_of": role.binding.and_then(|binding| binding.quantity_of),
-                    "required": role.multiplicity == brain_core::nodes::assertion_derivation::RoleMultiplicity::Required,
-                })
-            }).collect();
-            let relation = predicate.relation.map(|relation| json!({
-                "type": relation.relation_type, "from_role": relation.from_role, "to_role": relation.to_role,
-            }));
-            let kinds: Vec<_> = predicate.kinds.iter().map(|kind| match kind {
-                AssertionKind::Event => "event",
-                AssertionKind::State => "state",
-            }).collect();
-            let mut declaration = json!({
-                "id": predicate.id, "key": predicate.key, "kinds": kinds,
-                "roles": roles, "relation": relation,
-            });
-            if let Some(description) = &predicate.description {
-                declaration["definition"] = json!(description);
-            }
-            if !predicate.aliases.is_empty() {
-                declaration["aliases"] = json!(predicate.aliases);
-            }
-            declaration
-        }).collect(),
-        max_candidates: input.limits().candidates.max_candidates.min(
-            brain_core::nodes::assertion_derivation::MAX_DERIVATION_CANDIDATES
-        ),
-        max_roles: input.limits().candidates.max_roles,
-        window: input.is_windowed().then(|| ComposeWindowPrompt {
-            start: input.text_start(),
-            entities: input.carried_entities().iter().filter_map(|finding| {
-                Some(CarriedEntityPrompt {
-                    span_id: finding.id.0,
-                    label: finding.label.0,
-                    text: context_surface(finding.span.slice(input.memory_text()).ok()?),
-                })
-            }).collect(),
-            times: input.carried_times().iter().map(|(id, time)| CarriedTimePrompt {
-                assertion_id: *id,
-                start: compose_time_bound(time.start()),
-                end: compose_time_bound(time.end()),
-            }).collect(),
-        }),
-    };
-    serde_json::to_string(&prompt).map_err(|_| ComposeFailure::InvalidOutput)
-}
-
-fn compose_source(source: &SourceContext) -> Value {
-    let audience: Vec<_> = source
-        .audience()
-        .iter()
-        .map(|member| json!({"agent": member.agent, "primary": member.primary}))
-        .collect();
-    let attachments: Vec<_> = source
-        .attachments()
-        .iter()
-        .map(|attachment| json!({"text": attachment.text, "media_type": attachment.media_type}))
-        .collect();
-    let segments: Vec<_> = source
-        .segments()
-        .iter()
-        .map(|segment| {
-            json!({
-                "span": segment.span(),
-                "created_at": segment.created_at().map(compose_created_at),
-                "creator": segment.creator(),
-            })
-        })
-        .collect();
-    json!({
-        "created_at": source.created_at().map(compose_created_at),
-        "creator": source.creator(),
-        "submitter": source.submitter(),
-        "audience": audience,
-        "source": source.source().map(|record| json!({
-            "id": record.id, "title": record.title, "part_of": record.part_of,
-        })),
-        "attachments": attachments,
-        "lang": source.lang(),
-        "region": source.region(),
-        "segments": segments,
-    })
-}
-
-fn compose_created_at(created_at: &CreatedAt) -> Value {
-    let value = compose_time_point(created_at.value());
-    let zone = created_at.zone().map(|zone| match zone {
-        Zone::Iana(id) => json!({"iana": id}),
-        Zone::Offset(offset) => json!({"offset_seconds": offset.seconds_east()}),
-        Zone::Floating => json!("floating"),
-    });
-    json!({"value": value, "precision": created_at.precision(), "zone": zone})
-}
-
-fn compose_time_point(point: TimePoint) -> Value {
-    match point {
-        TimePoint::Civil(dt) => json!({"civil": dt}),
-        TimePoint::Instant(nanos) => json!({"unix_nanos": nanos.to_string()}),
-    }
-}
-
-fn compose_time_bound(bound: AssertionTimeBound) -> Value {
-    match bound {
-        AssertionTimeBound::Known(point) => json!({"known": compose_time_point(point)}),
-        AssertionTimeBound::Uncertain(point) => json!({"uncertain": compose_time_point(point)}),
-        AssertionTimeBound::Open => json!("open"),
-        AssertionTimeBound::Unknown => json!("unknown"),
-        AssertionTimeBound::Unresolved => json!("unresolved"),
-    }
 }
 
 impl LlmExtractor {

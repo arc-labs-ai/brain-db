@@ -102,6 +102,13 @@ impl LlmRequest {
         }
     }
 
+    /// A compose request leaves evidence and row validation to the extraction boundary.
+    pub fn has_cached_user_context(&self) -> bool {
+        self.messages
+            .iter()
+            .any(|message| message.role == LlmRole::CachedUserContext)
+    }
+
     /// Use a provider-specific budget when the request leaves it implicit.
     #[must_use]
     pub fn output_budget(&self, default: u32) -> u32 {

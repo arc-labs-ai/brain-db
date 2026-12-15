@@ -661,6 +661,39 @@ fn register_provider_key(data_dir: &Path, ring: &Arc<brain_crypto::KeyRing>, key
 /// [`start_with_real_keystore_with_dispatcher`] with Brain's credential store
 /// wired and `key` registered for its namespace, so the model-backed stages
 /// of that namespace resolve it.
+pub struct NamedDetections {
+    pub label: &'static str,
+    pub names: &'static [&'static str],
+}
+
+impl brain_extractors::ClassifierModel for NamedDetections {
+    fn predict(
+        &self,
+        text: &str,
+        labels: &[&str],
+    ) -> Result<Vec<brain_extractors::ClassifiedSpan>, brain_extractors::ExtractorError> {
+        if !labels.contains(&self.label) {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .names
+            .iter()
+            .flat_map(|name| text.match_indices(*name))
+            .map(|(start, name)| brain_extractors::ClassifiedSpan {
+                label: self.label.into(),
+                text: name.into(),
+                char_start: start,
+                char_end: start + name.len(),
+                confidence: 0.99,
+            })
+            .collect())
+    }
+
+    fn version(&self) -> &str {
+        "recorded-detections"
+    }
+}
+
 pub async fn start_with_real_keystore_and_provider(
     data_dir: &Path,
     dispatcher: Arc<dyn Dispatcher>,
@@ -687,6 +720,7 @@ pub async fn start_with_configured_provider(
                 .with_generation_custody(Some(sources.clone()))
                 .with_llm(LlmSpawnConfig {
                     extractor_max_tokens: None,
+                    compose_window_tokens: None,
                     model: None,
                     credentials: Some(credentials.clone()),
                 }),
@@ -735,6 +769,7 @@ pub async fn start_full_pipeline_in(
         ShardSpawnConfig::new(dd, dispatcher.clone())
             .with_llm(LlmSpawnConfig {
                 extractor_max_tokens: None,
+                compose_window_tokens: None,
                 model: None,
                 credentials: Some(credentials.clone()),
             })

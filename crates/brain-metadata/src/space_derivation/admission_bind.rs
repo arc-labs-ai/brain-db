@@ -47,11 +47,35 @@ pub struct BoundCandidate {
     assertion: Assertion,
     downgrades: Vec<SlotDowngrade>,
     diagnostics: Vec<AdmissionDiagnostic>,
+    aliases: Vec<ResolvedAlias>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ResolvedAlias {
+    entity: EntityId,
+    span: Span,
+    spelling: Box<str>,
+}
+
+impl ResolvedAlias {
+    pub const fn entity(&self) -> EntityId {
+        self.entity
+    }
+    pub const fn span(&self) -> Span {
+        self.span
+    }
+    pub fn spelling(&self) -> &str {
+        &self.spelling
+    }
 }
 
 impl BoundCandidate {
     pub const fn assertion(&self) -> &Assertion {
         &self.assertion
+    }
+
+    pub fn aliases(&self) -> &[ResolvedAlias] {
+        &self.aliases
     }
 
     pub fn into_parts(self) -> (Assertion, Vec<SlotDowngrade>, Vec<AdmissionDiagnostic>) {
@@ -103,6 +127,7 @@ impl<'a> AdmissionBindings<'a> {
         let span = quote.span();
         let mut diagnostics = Vec::new();
         let mut downgrades = Vec::new();
+        let mut aliases = Vec::new();
         let mut fields = Vec::with_capacity(candidate.filler_count());
         for (index, field) in candidate.fields().enumerate() {
             let (bound, reason, time_diagnostic) = self.bind_field(field, span)?;
@@ -119,7 +144,35 @@ impl<'a> AdmissionBindings<'a> {
                     .iter()
                     .any(|row: &AdmissionDiagnostic| row.kind == kind)
                 {
-                    diagnostics.push(AdmissionDiagnostic { ordinal, kind });
+                    diagnostics.push(AdmissionDiagnostic {
+                        ordinal,
+                        kind,
+                        path: None,
+                    });
+                }
+            }
+            if let (
+                CandidateSlot::Entity(reference),
+                CitedValue {
+                    value: Value::Entity { id, .. },
+                    citation: Citation::Span(span),
+                    ..
+                },
+            ) = (field.value(), &bound.value)
+            {
+                if let Some(spelling) = reference.resolved_name() {
+                    let surface = span
+                        .slice(self.input.text())
+                        .map_err(|_| AdmissionReason::InvalidCitation)?;
+                    if crate::entity::ops::normalize_name(surface)
+                        != crate::entity::ops::normalize_name(spelling)
+                    {
+                        aliases.push(ResolvedAlias {
+                            entity: *id,
+                            span: *span,
+                            spelling: spelling.into(),
+                        });
+                    }
                 }
             }
             fields.push(bound);
@@ -193,6 +246,7 @@ impl<'a> AdmissionBindings<'a> {
             assertion,
             downgrades,
             diagnostics,
+            aliases,
         })
     }
 
@@ -248,7 +302,11 @@ impl<'a> AdmissionBindings<'a> {
             Some(id) => (PredicateResolution::Declared(id), Fallback::Declared),
             None => {
                 if let Some(kind) = mismatch {
-                    diagnostics.push(AdmissionDiagnostic { ordinal, kind });
+                    diagnostics.push(AdmissionDiagnostic {
+                        ordinal,
+                        kind,
+                        path: None,
+                    });
                 }
                 bindings.resize(fields.len(), None);
                 (PredicateResolution::Open, Fallback::Open)
@@ -294,10 +352,15 @@ impl<'a> AdmissionBindings<'a> {
                 downgrade = bound.downgrade;
                 bound.value
             }
-            CandidateSlot::Literal { text, citation } => cited(
-                Value::Literal(text.clone()),
-                self.bind_citation(*citation, span)?,
-            ),
+            CandidateSlot::Literal { text, citation } => {
+                let text = match citation {
+                    CandidateCitation::ResolvedQuote(quote) => {
+                        self.input.citation(*quote)?.text().into()
+                    }
+                    _ => text.clone(),
+                };
+                cited(Value::Literal(text), self.bind_citation(*citation, span)?)
+            }
             CandidateSlot::Quantity { value, citation } => cited(
                 Value::Quantity(Box::new(self.bind_quantity(value, span)?)),
                 self.bind_citation(*citation, span)?,
@@ -406,7 +469,7 @@ impl<'a> AdmissionBindings<'a> {
         span: Span,
     ) -> Result<Citation, AdmissionReason> {
         match citation {
-            CandidateCitation::Quote(quote) => {
+            CandidateCitation::Quote(quote) | CandidateCitation::ResolvedQuote(quote) => {
                 Ok(Citation::Span(self.input.citation(quote)?.span()))
             }
             CandidateCitation::Source(role) => {
@@ -568,7 +631,7 @@ impl<'a> AdmissionBindings<'a> {
         Ok((time, issue))
     }
 
-    fn reference(&self, reference: CandidateRef) -> Result<AssertionId, AdmissionReason> {
+    pub fn reference(&self, reference: CandidateRef) -> Result<AssertionId, AdmissionReason> {
         let key = self.input.key();
         match reference {
             CandidateRef::Local(id) if id != 0 => Ok(key.assertion_id(id)),

@@ -48,4 +48,5 @@ pub enum Modality {
     Expected,
     Required,
     Counterfactual,
+    Recommended,
 }

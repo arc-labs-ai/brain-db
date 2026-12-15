@@ -12,6 +12,7 @@ pub mod anthropic;
 pub mod negotiation;
 pub mod openai;
 pub mod pool;
+mod sse;
 
 pub use anthropic::AnthropicClient;
 pub use openai::OpenAIClient;

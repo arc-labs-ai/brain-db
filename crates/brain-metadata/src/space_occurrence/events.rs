@@ -81,7 +81,7 @@ pub struct PostedAssertionTime {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EventPostingTime([u8; EventPostingTime::ENCODED_LEN]);
 
-const PRECISIONS: [TimePrecision; 10] = [
+const PRECISIONS: [TimePrecision; 12] = [
     TimePrecision::Year,
     TimePrecision::Season,
     TimePrecision::Month,
@@ -92,6 +92,8 @@ const PRECISIONS: [TimePrecision; 10] = [
     TimePrecision::Minute,
     TimePrecision::Second,
     TimePrecision::Nanos,
+    TimePrecision::Unknown,
+    TimePrecision::UnknownWithinRange,
 ];
 
 const ANCHOR_RELATIONS: [AnchorRelation; 6] = [

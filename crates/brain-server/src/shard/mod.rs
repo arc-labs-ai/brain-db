@@ -890,9 +890,9 @@ pub struct LlmSpawnConfig {
     /// Model id extraction falls back to when a tenant's registered
     /// credential does not name one.
     pub model: Option<String>,
-    /// `[extractors.llm] max_tokens`. Compose uses the serving model's
-    /// output cap when no ceiling is configured.
+    /// `[extractors.llm] max_tokens` sets the declared extractors' ceiling.
     pub extractor_max_tokens: Option<u32>,
+    pub compose_window_tokens: Option<std::num::NonZeroU32>,
     /// The deployment's credential sealing key, and where each shard
     /// publishes its own view of the namespaces it holds.
     ///
@@ -1550,6 +1550,7 @@ impl ShardSpawnConfig {
             llm: LlmSpawnConfig {
                 model: cfg.llm.model.clone(),
                 extractor_max_tokens: cfg.extractors.llm.max_tokens(),
+                compose_window_tokens: cfg.extractors.llm.compose_window_tokens(),
                 credentials: deps.credentials,
             },
             embedding_identity: deps.embedding_identity,
@@ -1663,6 +1664,17 @@ impl ShardSpawnConfig {
         self.with_key_sources(Arc::new(
             brain_planner::executor::context::FixtureKeySources,
         ))
+    }
+
+    /// Attach a deterministic detector to the in-process test harness.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_fixture_classifier(
+        mut self,
+        classifier: Arc<dyn brain_extractors::ClassifierModel>,
+    ) -> Self {
+        self.classifier = ShardClassifier::new(Default::default(), classifier);
+        self
     }
 
     /// Leave the extractor's durable queue undrained.
@@ -6734,6 +6746,7 @@ fn spawn_shard_with_bounds(
                     .with_config(worker_cfg)
                     .with_knobs(knobs)
                     .with_retry_policy(extractor_spawn_cfg.retry_policy)
+                    .with_compose_window_tokens(llm_config_for_closure.compose_window_tokens)
                     .with_embed_deps(brain_extractors::resolver::EmbeddingDeps {
                         hnsw: entity_hnsw_for_shard.clone(),
                         embedder: dispatcher.clone(),
@@ -9204,20 +9217,32 @@ mod tests {
     }
 
     #[test]
-    fn compose_budget_reaches_the_shard_only_when_configured() {
+    fn extraction_token_policies_reach_the_shard_when_configured() {
         let source = include_str!("../../../../config/dev.toml");
         let cfg = toml::from_str(source).unwrap();
         let spawn = ShardSpawnConfig::from_config(&cfg, stub_shard_deps()).unwrap();
         assert_eq!(spawn.llm.extractor_max_tokens, None);
+        assert_eq!(spawn.llm.compose_window_tokens, None);
 
         let mut configured: toml::Value = toml::from_str(source).unwrap();
         configured["extractors"]["llm"]
             .as_table_mut()
             .unwrap()
             .insert("max_tokens".into(), toml::Value::Integer(32_000));
+        configured["extractors"]["llm"]
+            .as_table_mut()
+            .unwrap()
+            .insert("compose_window_tokens".into(), toml::Value::Integer(2048));
         let cfg = configured.try_into().unwrap();
         let spawn = ShardSpawnConfig::from_config(&cfg, stub_shard_deps()).unwrap();
         assert_eq!(spawn.llm.extractor_max_tokens, Some(32_000));
+        assert_eq!(
+            spawn
+                .llm
+                .compose_window_tokens
+                .map(std::num::NonZeroU32::get),
+            Some(2048)
+        );
     }
 
     #[test]

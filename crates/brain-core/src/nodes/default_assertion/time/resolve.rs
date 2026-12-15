@@ -23,6 +23,8 @@ pub enum AssertionTimeError {
     CitationText,
     #[error("invalid time citation")]
     Citation(#[from] SpanError),
+    #[error("fact time precision label or anchor explanation is invalid")]
+    Explanation,
     #[error("invalid EDTF level 1 time value")]
     Value,
     #[error("time bounds must be ordered on the same time basis")]
@@ -135,7 +137,32 @@ impl AssertionTime {
             zone,
             approximate: approximate || qualified,
             anchor,
+            explanation: None,
         })
+    }
+
+    pub fn with_explanation(
+        mut self,
+        precision: Box<str>,
+        anchor: Option<Box<str>>,
+    ) -> Result<Self, AssertionTimeError> {
+        if precision.trim().is_empty()
+            || precision.len() > MAX_SLOT_SPAN_BYTES
+            || anchor
+                .as_ref()
+                .is_some_and(|anchor| anchor.len() > MAX_SLOT_SPAN_BYTES)
+        {
+            return Err(AssertionTimeError::Explanation);
+        }
+        self.explanation = Some(super::TimeExplanation { precision, anchor });
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn explanation(&self) -> Option<(&str, Option<&str>)> {
+        self.explanation
+            .as_ref()
+            .map(|value| (value.precision.as_ref(), value.anchor.as_deref()))
     }
 
     pub fn validate_for_text(&self, memory_text: &str) -> Result<(), AssertionTimeError> {
@@ -338,7 +365,9 @@ fn precision_width(precision: TimePrecision) -> Option<Duration> {
         TimePrecision::Minute => Duration::nanos(MINUTE),
         TimePrecision::Second => Duration::nanos(SECOND),
         TimePrecision::Nanos => Duration::nanos(1),
-        TimePrecision::PartOfDay => return None,
+        TimePrecision::PartOfDay | TimePrecision::Unknown | TimePrecision::UnknownWithinRange => {
+            return None
+        }
     })
 }
 
@@ -559,7 +588,7 @@ impl DateBound {
         match value {
             ".." => Some(Self::Open),
             "" => Some(Self::Unknown),
-            value => ParsedDate::parse(value, false).map(Self::Date),
+            value => ParsedDate::parse(value).map(Self::Date),
         }
     }
 
@@ -592,7 +621,7 @@ impl DateValue {
                 }
                 Some(Self::Interval(start, end))
             }
-            None => ParsedDate::parse(value, true).map(Self::Date),
+            None => ParsedDate::parse(value).map(Self::Date),
         }
     }
 
@@ -633,7 +662,7 @@ impl ParsedDate {
         })
     }
 
-    fn parse(value: &str, allow_clock: bool) -> Option<Self> {
+    fn parse(value: &str) -> Option<Self> {
         let (value, uncertain, approximate) = match value.as_bytes().last() {
             Some(b'?') => (value.strip_suffix('?')?, true, false),
             Some(b'~') => (value.strip_suffix('~')?, false, true),
@@ -641,9 +670,6 @@ impl ParsedDate {
             _ => (value, false, false),
         };
         let (period, unspecified) = if let Some((date, clock)) = value.split_once('T') {
-            if !allow_clock || uncertain || approximate {
-                return None;
-            }
             let date = DateComponents::parse(date)?;
             if date.width != Some(Duration::nanos(DAY)) || date.unspecified {
                 return None;
@@ -796,7 +822,16 @@ fn parse_clock(value: &str) -> Option<Clock> {
     let mut fields = clock.split(':');
     let hour = fixed_digits(fields.next()?, 2)?;
     let minute = fixed_digits(fields.next()?, 2)?;
-    let second = fields.next()?;
+    let Some(second) = fields.next() else {
+        return Some(Clock {
+            hour,
+            minute,
+            second: 0,
+            fraction: 0,
+            width: Duration::nanos(MINUTE),
+            offset,
+        });
+    };
     if fields.next().is_some() {
         return None;
     }

@@ -615,416 +615,29 @@ fn build_request_anchor_date_empty_when_absent() {
 }
 
 #[test]
-fn compose_message_includes_citable_finding_surfaces() {
-    use brain_core::nodes::assertion_derivation::{
-        AssertionPredicateDef, AssertionRole, AssertionRoleBinding, DetectedMatch, DetectionLabel,
-        DetectionLabelGroup, DetectionLabelId, LabelGroupKind, RoleMultiplicity, RoleValueKind,
-        ScalarKind,
-    };
-    use brain_core::nodes::{AssertionKind, StructuralSlot};
-    use brain_core::time::Span;
-
-    let schema = AssertionSchema::new(
-        SchemaGenerationId::from_bytes([1; 32]),
-        Box::new([DetectionLabelGroup {
-            key: "time".into(),
-            kind: LabelGroupKind::TimeExpression,
-            labels: Box::new([DetectionLabel {
-                id: DetectionLabelId(0),
-                key: "date".into(),
-                prompt: "temporal reference".into(),
-                entity_type: None,
-            }]),
-        }]),
-        Box::new([AssertionPredicateDef {
-            id: brain_core::PredicateId::from(7_u32),
-            key: "fixture:dispatched".into(),
-            description: Some("An item was dispatched.".into()),
-            aliases: Box::new(["sent out".into()]),
-            roles: Box::new([
-                AssertionRole {
-                    name: "item".into(),
-                    multiplicity: RoleMultiplicity::Required,
-                    value_kinds: Box::new([RoleValueKind::Entity(brain_core::EntityTypeId::from(
-                        2_u32,
-                    ))]),
-                    binding: Some(AssertionRoleBinding {
-                        slot: StructuralSlot::Object,
-                        quantity_of: None,
-                    }),
-                },
-                AssertionRole {
-                    name: "destination".into(),
-                    multiplicity: RoleMultiplicity::Optional,
-                    value_kinds: Box::new([RoleValueKind::Scalar(ScalarKind::Text)]),
-                    binding: Some(AssertionRoleBinding {
-                        slot: StructuralSlot::Destination,
-                        quantity_of: None,
-                    }),
-                },
-            ]),
-            kinds: Box::new([AssertionKind::Event]),
-            relation: None,
-        }]),
-        SchemaViewLimits {
-            max_entries: 16,
-            max_text_bytes: 1024,
-        },
-    )
-    .unwrap();
-    let render = |text: &str, span: Span| {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let findings = DetectInput {
-            memory_id: memory(text).id,
-            text,
-            schema: &schema,
-            deadline,
-            limits: DetectLimits {
-                max_group_windows: 1,
-                max_findings: 1,
-            },
-        }
-        .complete(vec![DetectedMatch {
-            label: DetectionLabelId(0),
-            span,
-            score: 0.875,
-        }])
-        .unwrap();
-        let input = ComposeInput::new(
-            text,
-            None,
-            &findings,
-            &schema,
-            deadline,
-            ComposeStageLimits {
-                max_document_bytes: 1024,
-                candidates: ComposeLimits {
-                    max_candidates: 4,
-                    max_roles: 4,
-                },
-            },
-        )
-        .unwrap();
-        super::compose_message(&input)
-    };
-    let prompt: Value =
-        serde_json::from_str(&render("Élan moved yesterday.", Span::new(12, 21).unwrap()).unwrap())
-            .unwrap();
+fn compose_response_schema_requires_quotes_and_fact_provenance() {
+    let schema = super::composition::response_schema();
+    assert_openai_strict_compatible(schema);
+    let assertion = &schema["$defs"]["assertion"]["properties"];
+    assert_eq!(assertion["quote"]["type"], "string");
     assert_eq!(
-        prompt["findings"],
-        serde_json::json!([{
-            "span_id": 0, "label": 0, "start": 12, "end": 21, "score": 0.875,
-            "text": "yesterday"
-        }])
+        assertion["time"]["required"],
+        serde_json::json!(["value", "precision", "anchor", "quote"])
     );
     assert_eq!(
-        prompt["predicates"],
-        serde_json::json!([{
-            "id": 7, "key": "fixture:dispatched", "definition": "An item was dispatched.",
-            "aliases": ["sent out"], "kinds": ["event"], "relation": null,
-            "roles": [
-                {"ordinal": 0, "name": "item", "slot": "object", "quantity_of": null,
-                    "required": true, "value_kinds": [{"entity_type": 2}]},
-                {"ordinal": 1, "name": "destination", "slot": "destination", "quantity_of": null,
-                    "required": false, "value_kinds": [{"scalar": "Text"}]}
-            ]
-        }])
+        assertion["source"]["required"],
+        serde_json::json!(["who", "relayed_by"])
     );
-    let oversized = "x".repeat((LLM_INPUT_TOKEN_BUDGET * 4 + 1) as usize);
-    let span = Span::new(0, oversized.len().try_into().unwrap()).unwrap();
     assert_eq!(
-        render(&oversized, span),
-        Err(brain_core::nodes::assertion_derivation::ComposeFailure::LimitExceeded)
-    );
-}
-
-#[test]
-fn compose_lean_rebuilds_every_slot_and_optional_part_and_receipts_bad_references() {
-    use brain_core::nodes::assertion_derivation::{
-        AssertionPredicateDef, AssertionRole, CandidateOutcome, CandidateRef, CandidateRole,
-        ComposeReason, DetectedMatch, DetectionLabel, DetectionLabelGroup, DetectionLabelId,
-        LabelGroupKind, RoleMultiplicity, RoleValueKind, ScalarKind,
-    };
-    use brain_core::nodes::{AssertionKind, PredicateResolution, Question, StructuralSlot};
-    use brain_core::time::Span;
-    use serde_json::json;
-
-    use crate::framework::item::composition;
-    use crate::llm::ResponseSchema;
-
-    let text = "Élan expédie 5 boîtes par coursier. Arrivée vendredi. Info dépôt.";
-    let span = |surface: &str| {
-        let start = text.find(surface).unwrap() as u32;
-        Span::new(start, start + surface.len() as u32).unwrap()
-    };
-    let entity_type = brain_core::EntityTypeId::from(2_u32);
-    let predicate_id = brain_core::PredicateId::from(7_u32);
-    let schema = AssertionSchema::new(
-        SchemaGenerationId::from_bytes([1; 32]),
-        Box::new([DetectionLabelGroup {
-            key: "entity".into(),
-            kind: LabelGroupKind::Entity,
-            labels: Box::new([DetectionLabel {
-                id: DetectionLabelId(0),
-                key: "fixture:dispatch_topic".into(),
-                prompt: "Identifiable logistics participant or facility".into(),
-                entity_type: Some(entity_type),
-            }]),
-        }]),
-        Box::new([AssertionPredicateDef {
-            id: predicate_id,
-            key: "fixture:dispatch".into(),
-            description: Some("Send items to another place".into()),
-            aliases: Box::new(["expédier".into()]),
-            roles: Box::new([AssertionRole {
-                name: "carrier".into(),
-                multiplicity: RoleMultiplicity::Optional,
-                value_kinds: Box::new([RoleValueKind::Scalar(ScalarKind::Text)]),
-                binding: None,
-            }]),
-            kinds: Box::new([AssertionKind::Event]),
-            relation: None,
-        }]),
-        SchemaViewLimits {
-            max_entries: 16,
-            max_text_bytes: 1024,
-        },
-    )
-    .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let findings = DetectInput {
-        memory_id: memory(text).id,
-        text,
-        schema: &schema,
-        deadline,
-        limits: DetectLimits {
-            max_group_windows: 1,
-            max_findings: 2,
-        },
-    }
-    .complete(
-        ["Élan", "dépôt"]
-            .map(|surface| DetectedMatch {
-                label: DetectionLabelId(0),
-                span: span(surface),
-                score: 0.9,
+        super::INSTRUCTION
+            .lines()
+            .filter(|line| {
+                line.split_once(". ")
+                    .is_some_and(|(number, _)| number.parse::<u32>().is_ok())
             })
-            .into(),
-    )
-    .unwrap();
-    let limits = ComposeStageLimits {
-        max_document_bytes: 8192,
-        candidates: ComposeLimits {
-            max_candidates: 3,
-            max_roles: 16,
-        },
-    };
-    let input = || ComposeInput::new(text, None, &findings, &schema, deadline, limits).unwrap();
-    let contract = composition::response_schema(limits.candidates);
-    assert_openai_strict_compatible(&contract);
-    let response_schema = ResponseSchema::compile(contract).unwrap();
-    let document = json!({
-        "predicates": [
-            {"key": 1, "base_form": "expédier", "definition": "envoyer des objets", "declared_id": 7},
-            {"key": 2, "base_form": "arriver", "definition": "atteindre une destination"}
-        ],
-        "assertions": [
-            {
-                "fact": {"spans": [span("Élan expédie 5 boîtes par coursier.")]}, "kind": "event",
-                "predicate_key": 1,
-                "slots": [
-                    {"slot": "subject", "value": {"entity": {"span": span("Élan"), "proposed_type": null}}},
-                    {"slot": "object", "value": {"literal": span("boîtes")}},
-                    {"slot": "recipient", "value": {"entity": "audience"}},
-                    {"slot": "participant", "value": {"entity": "creator"}},
-                    {"slot": "origin", "value": {"literal": {"text": "warehouse", "citation": "inferred"}}},
-                    {"slot": "destination", "value": {"literal": span("dépôt")}},
-                    {"slot": "content", "question": {"which": "time"}, "value": {"assertion": {
-                        "id": 2, "citation": span("Arrivée vendredi.")
-                    }}},
-                    {"slot": "qualifiers", "label": "carrier", "value": {"literal": span("coursier")}},
-                    {"slot": "location", "value": {"literal": span("dépôt")}},
-                    {"slot": "reason", "purpose": true, "value": {"assertion": {"id": 2, "citation": "inferred"}}},
-                    {"slot": "manner", "value": {"literal": span("par coursier")}},
-                    {"slot": "condition", "value": {"literal": {"text": "if approved", "citation": "inferred"}}},
-                    {"slot": "quantity", "value": {"quantity": {
-                        "magnitude": {"span": span("5")},
-                        "unit": {"surface": span("boîtes"), "code": null}, "property": "nombre de boîtes",
-                        "of": {"role": "object"}, "approximate": true, "subset_of": {"assertion": 2, "ordinal": 0},
-                        "inferred": false, "derived": true, "value_span": null, "of_span": span("boîtes"),
-                        "citation": span("5 boîtes")
-                    }}}
-                ],
-                "polarity": "positive", "modality": "actual", "recurrence": "single",
-                "parts": [
-                    {"predicate_span": span("expédie")},
-                    {"attribution": {"agent": {"literal": span("coursier")}, "basis": "observed", "span": span("coursier")}},
-                    {"attribution": {"agent": "creator", "basis": "reported", "span": null}},
-                    {"link": {"kind": "supports", "target": 2}}
-                ]
-            },
-            {
-                "fact": {"spans": [span("Arrivée"), span("vendredi.")]}, "kind": "event",
-                "predicate_key": 2,
-                "slots": [{"slot": "time", "value": {"time": {
-                    "span": span("vendredi"), "value": null, "precision": "day",
-                    "zone": "floating", "approximate": false,
-                    "parts": [{"anchor": {"target": "created_at", "relation": "after", "offset": {"exact": "P1D"}}}]
-                }}}],
-                "polarity": "positive", "modality": "scheduled", "recurrence": "single",
-                "parts": [{"predicate_span": span("Arrivée")}, "nested"]
-            },
-            {
-                "fact": {"spans": [span("Info dépôt.")]}, "kind": "state", "predicate_key": null,
-                "slots": [
-                    {"slot": "about", "value": {"entity": {"span_id": 1, "proposed_type": null}}},
-                    {"slot": "content", "question": null, "value": {"literal": span("Info dépôt.")}}
-                ],
-                "polarity": "positive", "modality": "actual", "recurrence": "single", "parts": []
-            }
-        ]
-    });
-    assert_eq!(
-        response_schema.validate(&document.to_string()).unwrap(),
-        document
+            .count(),
+        15
     );
-    let output = composition::decode(input(), &document.to_string()).unwrap();
-    let parts = |index: usize| match &output.value().as_slice()[index].outcome {
-        CandidateOutcome::Decoded(candidate) => candidate.parts(),
-        CandidateOutcome::Rejected(reason) => panic!("proposal {index} refused: {reason}"),
-    };
-    let declared = parts(0);
-    assert_eq!(declared.id, 1);
-    assert_eq!(
-        declared.text.as_ref(),
-        "Élan expédie 5 boîtes par coursier."
-    );
-    let predicate = &declared.predicate.as_ref().unwrap().sense;
-    assert_eq!(
-        predicate.resolution(),
-        PredicateResolution::Declared(predicate_id)
-    );
-    assert_eq!(predicate.text(), Some("expédie"));
-    assert_eq!(declared.schema_generation, schema.schema_generation_id());
-    assert_eq!(
-        declared
-            .roles
-            .iter()
-            .map(CandidateRole::slot)
-            .collect::<Vec<_>>(),
-        [
-            StructuralSlot::Subject,
-            StructuralSlot::Object,
-            StructuralSlot::Recipient,
-            StructuralSlot::Participant,
-            StructuralSlot::Origin,
-            StructuralSlot::Destination,
-            StructuralSlot::Content,
-            StructuralSlot::Qualifiers,
-        ]
-    );
-    assert_eq!(
-        declared
-            .circumstances
-            .iter()
-            .map(CandidateRole::slot)
-            .collect::<Vec<_>>(),
-        [
-            StructuralSlot::Location,
-            StructuralSlot::Reason,
-            StructuralSlot::Manner,
-            StructuralSlot::Condition,
-            StructuralSlot::Quantity,
-        ]
-    );
-    assert!(
-        matches!(&declared.roles[7], CandidateRole::Qualifier { label, .. } if label.as_ref() == "carrier")
-    );
-    assert!(matches!(
-        &declared.roles[6],
-        CandidateRole::Content {
-            question: Some(Question::Which(StructuralSlot::Time)),
-            ..
-        }
-    ));
-    assert_eq!(declared.links[0].target, CandidateRef::Local(2));
-    assert_eq!(declared.attribution.len(), 2);
-    assert_eq!(parts(1).text.as_ref(), "Arrivée vendredi.");
-    assert_eq!(
-        parts(1).predicate.as_ref().unwrap().sense.resolution(),
-        PredicateResolution::Open
-    );
-    assert!(parts(1).nested);
-    assert!(parts(2).predicate.is_none());
-
-    for (invalid_span, reason) in [
-        (
-            json!({"start": 1, "end": 4}),
-            ComposeReason::MalformedCitation,
-        ),
-        (
-            json!({"start": 4, "end": 1}),
-            ComposeReason::MalformedCitation,
-        ),
-        (
-            json!({"start": 4, "end": 400}),
-            ComposeReason::MalformedCitation,
-        ),
-    ] {
-        let mut invalid = document.clone();
-        invalid["assertions"][0]["fact"]["spans"][0] = invalid_span;
-        invalid["assertions"][1]["predicate_key"] = json!(404);
-        let output = composition::decode(input(), &invalid.to_string()).unwrap();
-        let rows = output.value().as_slice();
-        assert!(matches!(rows[0].outcome, CandidateOutcome::Rejected(actual) if actual == reason));
-        assert!(matches!(
-            rows[1].outcome,
-            CandidateOutcome::Rejected(ComposeReason::InvalidReference)
-        ));
-        assert!(
-            matches!(&rows[2].outcome, CandidateOutcome::Decoded(candidate) if candidate.id() == 3)
-        );
-    }
-
-    let mut reused = document.clone();
-    reused["assertions"][1]["predicate_key"] = json!(1);
-    let output = composition::decode(input(), &reused.to_string()).unwrap();
-    assert!(output.value().as_slice()[..2].iter().all(|row| matches!(
-        &row.outcome,
-        CandidateOutcome::Decoded(candidate)
-            if candidate.parts().predicate.as_ref().unwrap().sense.base_form() == "expédier"
-    )));
-    reused["predicates"][1] = reused["predicates"][0].clone();
-    reused["predicates"][1]["key"] = json!(2);
-    let output = composition::decode(input(), &reused.to_string()).unwrap();
-    assert!(output.value().as_slice()[..2].iter().all(|row| matches!(
-        row.outcome,
-        CandidateOutcome::Rejected(ComposeReason::DuplicateIdentity)
-    )));
-
-    let mut excess = document.clone();
-    excess["assertions"]
-        .as_array_mut()
-        .unwrap()
-        .push(document["assertions"][0].clone());
-    assert!(response_schema.validate(&excess.to_string()).is_err());
-}
-
-#[test]
-fn compose_schema_and_instruction_stay_within_the_lean_budget() {
-    let schema = super::composition::response_schema(ComposeLimits {
-        max_candidates: 12,
-        max_roles: 32,
-    });
-    assert_openai_strict_compatible(&schema);
-    let compact = schema.to_string();
-    assert!(!compact.contains("\"oneOf\""));
-    assert!(!compact.contains("\"allOf\""));
-    let schema_bytes = compact.len();
-    let instruction_bytes = super::INSTRUCTION.len();
-    eprintln!("lean schema: {schema_bytes} bytes, instruction: {instruction_bytes} bytes");
-    assert!(schema_bytes < 15_840);
-    assert!(instruction_bytes < 3_200);
 }
 
 #[test]
@@ -1108,6 +721,10 @@ fn compose_input_preserves_created_at_and_omission() {
         assert_eq!(input.text(), "x");
         assert_eq!(input.source().and_then(SourceContext::created_at), expected);
         assert_eq!(input.source().is_some(), expected.is_some());
+        let memory: Value = serde_json::from_str(&super::compose_memory(&input).unwrap()).unwrap();
+        assert_eq!(memory["text"], "x");
+        assert_eq!(memory["created_at"].is_string(), expected.is_some());
+        assert_eq!(memory["sentences"], serde_json::json!([[1, 0, 1]]));
     }
 }
 
@@ -2409,7 +2026,23 @@ async fn compose_provider_request(
                 socket.read_exact(&mut body).await.unwrap();
                 posted = Some(serde_json::from_slice::<Value>(&body).unwrap());
             }
-            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+            let (mime, reply) = if route == "POST /v1/messages" {
+                let payload: Value = serde_json::from_str(reply).unwrap();
+                let events = [
+                    serde_json::json!({"type": "message_start", "message": payload}),
+                    serde_json::json!({"type": "message_stop"}),
+                ];
+                (
+                    "text/event-stream",
+                    events
+                        .into_iter()
+                        .map(|event| format!("data: {event}\n\n"))
+                        .collect::<String>(),
+                )
+            } else {
+                ("application/json", reply.to_owned())
+            };
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: {mime}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
             socket
                 .get_mut()
                 .write_all(response.as_bytes())
@@ -2501,10 +2134,9 @@ async fn compose_anthropic_uses_the_model_cap_and_high_effort_and_receipts_exhau
     );
     assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
     let user = &body["messages"][0]["content"];
-    assert!(user[0]["text"]
-        .as_str()
-        .unwrap()
-        .ends_with("I walked to the beach."));
+    let memory: Value = serde_json::from_str(user[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(memory["text"], "I walked to the beach.");
+    assert_eq!(body["stream"], true);
     assert_eq!(user[0]["cache_control"]["type"], "ephemeral");
     assert!(user[1].get("cache_control").is_none());
 }

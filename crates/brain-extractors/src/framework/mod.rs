@@ -3,6 +3,7 @@
 
 pub mod assertion_stages;
 pub mod extractor;
+mod fact_validation;
 pub mod item;
 pub mod registry;
 pub mod trigger;

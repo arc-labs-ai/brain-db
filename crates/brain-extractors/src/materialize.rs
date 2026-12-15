@@ -37,8 +37,7 @@ pub struct MaterializeDeps {
     pub credential_resolver: Option<Arc<dyn LlmCredentialResolver>>,
     pub llm_cache: Option<Arc<Mutex<LlmCacheDb>>>,
     /// Optional output-token ceiling for one LLM extraction call
-    /// (`[extractors.llm] max_tokens`). Compose uses the model's own cap
-    /// when omitted. Declared extractor definitions use their tier default.
+    /// (`[extractors.llm] max_tokens`). Declared extractors use their tier default when omitted.
     pub llm_max_tokens: Option<u32>,
 }
 
@@ -48,7 +47,7 @@ impl MaterializeDeps {
         Some(LlmComposer::new(
             self.credential_resolver.as_deref()?,
             namespace,
-            self.llm_max_tokens,
+            None,
         ))
     }
 }

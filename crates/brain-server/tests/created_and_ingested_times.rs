@@ -11,9 +11,7 @@ use brain_core::time::{Span, TimePoint, TimePrecision, ZoneOffset};
 use brain_core::MemoryId;
 use brain_metadata::{api_keys::bits, event_time_postings, EventProjection, MetadataDb};
 use brain_protocol::envelope::{RequestEnvelope, ResponseEnvelope};
-use brain_protocol::ops::assertion_read::{
-    AdmitReceiptView, AssertionTimeView, CreatedAtView, CreatedAtZoneView,
-};
+use brain_protocol::ops::assertion_read::{AssertionTimeView, CreatedAtView, CreatedAtZoneView};
 use brain_protocol::ops::memory::{
     EncodeRequest, EncodeResponse, EncodeVectorDirectRequest, MemoryInspectRequest,
     MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire,
@@ -429,32 +427,31 @@ fn cited_time(fact: Span, phrase: &str) -> Span {
     .unwrap()
 }
 
+const ABSOLUTE_DAY: &str = "2000-01-05T00:00:00Z/2000-01-05T23:59:59Z";
+
 fn clock_candidates(prompt: &Value) -> Vec<Value> {
     assert!(prompt.get("ingested_at").is_none());
     let source = &prompt["source"];
     assert!(source.get("ingested_at").is_none());
-    let (top_time, segment_time) = if source.is_null() {
+    let (top_time, segment_time) = if source["created_at"].is_null() {
         (None, None)
     } else {
-        let expected = |day| {
-            json!({"value": {"unix_nanos": jan_day(day).to_string()},
-                "precision": TimePrecision::Day, "zone": {"offset_seconds": 0}})
-        };
-        assert_eq!(source["created_at"], expected(20));
+        assert_eq!(source["created_at"], "2000-01-20T00:00:00+00:00");
         let segments = source["segments"].as_array().unwrap();
+        let span = quote(RELATIVE_SOURCE, SEGMENT);
         assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0]["span"], json!(quote(RELATIVE_SOURCE, SEGMENT)));
-        assert_eq!(segments[0]["created_at"], expected(10));
+        assert_eq!(segments[0]["span"], json!([span.start(), span.end()]));
+        assert_eq!(segments[0]["created_at"], "2000-01-10T00:00:00+00:00");
         (Some("2000-01-19"), Some("2000-01-09"))
     };
     FACTS
         .iter()
-        .zip([top_time, segment_time, Some("2000-01-05")])
+        .zip([top_time, segment_time, Some(ABSOLUTE_DAY)])
         .enumerate()
         .map(|(index, (&(mover, movement, patient, fact, phrase), value))| {
             let span = quote(RELATIVE_SOURCE, fact);
             let anchor = if index < 2 {
-                json!({"target": "created_at", "relation": "before", "offset": {"exact": "P1D"}})
+                json!("one day before source creation")
             } else {
                 Value::Null
             };
@@ -505,30 +502,9 @@ fn check_assertion_times(
     let dates = [
         created_at.map(|_| "2000-01-19"),
         created_at.map(|_| "2000-01-09"),
-        Some("2000-01-05"),
+        Some(ABSOLUTE_DAY),
     ];
     let days = [created_at.map(|_| 19), created_at.map(|_| 9), Some(5)];
-    let AdmitReceiptView::Completed { diagnostics, .. } = &view.receipt.as_ref().unwrap().admit
-    else {
-        panic!("missing completed admission");
-    };
-    let missing: Vec<_> = diagnostics
-        .rows()
-        .iter()
-        .filter(|row| {
-            row.0.kind
-                == brain_core::nodes::assertion_derivation::AdmissionDiagnosticKind::MissingTimeAnchor
-        })
-        .map(|row| row.0.ordinal)
-        .collect();
-    assert_eq!(
-        missing,
-        if created_at.is_none() {
-            vec![1, 2]
-        } else {
-            vec![]
-        }
-    );
     view.assertions()
         .iter()
         .zip(FACTS)
@@ -542,8 +518,28 @@ fn check_assertion_times(
                 Some(span.slice(RELATIVE_SOURCE).unwrap())
             );
             assert_eq!(time.value.as_deref(), date, "{fact}");
-            assert_eq!(time.precision, TimePrecision::Day);
-            assert_eq!(time.zone, utc());
+            assert_eq!(
+                time.precision,
+                if date.is_some() {
+                    TimePrecision::Day
+                } else {
+                    TimePrecision::Unknown
+                }
+            );
+            assert_eq!(
+                time.zone,
+                if date.is_some() {
+                    utc()
+                } else {
+                    Zone::Floating
+                }
+            );
+            if phrase == "yesterday" {
+                assert_eq!(
+                    time.explanation.as_ref().unwrap().anchor.as_deref(),
+                    Some("one day before source creation")
+                );
+            }
             assert_eq!(
                 time.validate().unwrap().resolve(|_| None),
                 expected_bounds(day)

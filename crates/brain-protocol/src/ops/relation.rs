@@ -392,6 +392,7 @@ pub const fn typed_relation_qualification(
             StoredModality::Required => Modality::Required,
             StoredModality::Permitted => Modality::Permitted,
             StoredModality::Counterfactual => Modality::Counterfactual,
+            StoredModality::Recommended => Modality::Recommended,
         },
         recurrence: match modality {
             StoredModality::Habitual => Recurrence::Recurring,

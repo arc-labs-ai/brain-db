@@ -229,35 +229,17 @@ pub fn quote(text: &str, surface: &str) -> Span {
 }
 
 pub fn compose_prompt(request: &Value) -> Option<Value> {
-    request["messages"]
-        .as_array()?
-        .iter()
-        .rev()
-        .find_map(|message| {
-            if message["role"] != "user" {
-                return None;
-            }
-            let prompt: Value = serde_json::from_str(message["content"].as_str()?).ok()?;
-            prompt.get("utterance")?.as_str()?;
-            Some(prompt)
-        })
+    compose_wire::fixture_prompt(request)
 }
 
 mod compose_wire;
 
 pub fn compose_response(prompt: &Value, candidates: Vec<Value>) -> Value {
-    compose_wire::lean_reply(prompt, candidates)
+    compose_wire::quote_reply(prompt, candidates)
 }
 
-pub fn finding(prompt: &Value, surface: &str) -> Value {
-    let span = quote(prompt["utterance"].as_str().unwrap(), surface);
-    let row = prompt["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["start"] == span.start() && row["end"] == span.end())
-        .unwrap_or_else(|| panic!("missing {surface:?} in {}", prompt["findings"]));
-    json!({"span_id": row["span_id"]})
+pub fn finding(_prompt: &Value, surface: &str) -> Value {
+    json!({"quote": surface})
 }
 
 pub fn candidate(text: &str, surface: &str, kind: AssertionKind) -> Value {

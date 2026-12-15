@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 
 use brain_core::nodes::{
-    AssertionKind, AttributionAgent, AttributionBasis, AudienceMember, Citation, Polarity,
-    SegmentSource, Source, SourceContext, SourceContextParts, SourceIdentity, StructuralSlot,
+    AttributionAgent, AttributionBasis, AudienceMember, Citation, Polarity, SegmentSource, Source,
+    SourceContext, SourceContextParts, SourceIdentity, StructuralSlot,
 };
 use brain_metadata::{bounded_source_documents, AssertionProjection, MetadataDb, RowScope};
 use brain_protocol::ops::assertion_read::{
@@ -18,9 +18,11 @@ mod support_derived;
 mod support_extraction_provider;
 mod support_harness;
 
-use support_assertions::{
-    assertions, candidate, encode, literal, quote, settled, source_person, Script, SPACE,
-};
+#[path = "support_assertions/quote_fact.rs"]
+mod quote_fixture;
+
+use quote_fixture::quote_fact;
+use support_assertions::{assertions, encode, quote, settled, Script, SPACE};
 
 const CREATOR: &str = "Amina";
 const SUBMITTER: &str = "Ivo";
@@ -65,17 +67,14 @@ fn forwarded_source(text: &str, segment: Option<SegmentSource>) -> SourceContext
 #[tokio::test]
 async fn attribution_preserves_origin_to_creator_order() {
     const TEXT: &str =
-        "The log recorded your inference after Sofia saw the válvula fail and I reported it.";
+        "Sofia saw the válvula fail. The maintenance log recorded it, Mei relayed it, and Amina wrote it down.";
     let script = Script::new().await;
     script.set(TEXT, &[], |_| {
-        let mut claim = candidate(TEXT, "fail", AssertionKind::Event);
-        claim["attribution"] = json!([
-            {"agent": "segment_creator", "basis": "observed", "span": quote(TEXT, "Sofia saw")},
-            {"agent": "creator", "basis": "reported", "span": quote(TEXT, "I reported")},
-            {"agent": "audience", "basis": "inferred", "span": quote(TEXT, "your inference")},
-            {"agent": "source", "basis": "recorded", "span": quote(TEXT, "The log recorded")}
-        ]);
-        vec![claim]
+        let mut claim = quote_fact(TEXT, "fail", "Sofia");
+        claim["source"]["relayed_by"] = json!(["maintenance log", PRIMARY_AUDIENCE, CREATOR]);
+        let mut inference = claim.clone();
+        inference["basis"] = json!("inferred");
+        vec![claim, inference]
     });
     let context = forwarded_source(
         TEXT,
@@ -99,46 +98,42 @@ async fn attribution_preserves_origin_to_creator_order() {
             .unwrap(),
         context
     );
-    let [claim] = assertions(&inspected).assertions() else {
-        panic!("expected one cited claim: {:?}", assertions(&inspected));
+    let [claim, inference] = assertions(&inspected).assertions() else {
+        panic!(
+            "expected a stated and inferred claim: {:?}",
+            assertions(&inspected)
+        );
     };
-    assert_cited_text(claim, TEXT, TEXT);
-    let expected = [
-        (
-            AttributionAgent::SegmentCreator,
-            AttributionBasis::Observed,
-            "Sofia saw",
-        ),
-        (
-            AttributionAgent::Creator,
-            AttributionBasis::Reported,
-            "I reported",
-        ),
-        (
-            AttributionAgent::Audience,
-            AttributionBasis::Inferred,
-            "your inference",
-        ),
-        (
-            AttributionAgent::Source,
-            AttributionBasis::Recorded,
-            "The log recorded",
-        ),
-    ]
-    .map(|(agent, basis, text)| AttributionView {
-        agent,
-        basis,
-        span: Some(quote(TEXT, text)),
-    });
-
-    assert_eq!(claim.attribution(), expected.as_slice());
-    let mut reordered = claim.attribution().to_vec();
-    reordered.swap(1, 2);
-    assert_ne!(
-        reordered.as_slice(),
-        expected.as_slice(),
-        "moving a cited hop changes the attribution chain"
-    );
+    for (row, basis) in [
+        (claim, AttributionBasis::Stated),
+        (inference, AttributionBasis::Inferred),
+    ] {
+        assert_cited_text(row, TEXT, TEXT);
+        let expected = [
+            (AttributionAgent::SegmentCreator, basis, "Sofia"),
+            (
+                AttributionAgent::Literal("maintenance log".into()),
+                AttributionBasis::Reported,
+                "maintenance log",
+            ),
+            (
+                AttributionAgent::Audience,
+                AttributionBasis::Reported,
+                PRIMARY_AUDIENCE,
+            ),
+            (
+                AttributionAgent::Creator,
+                AttributionBasis::Reported,
+                CREATOR,
+            ),
+        ]
+        .map(|(agent, basis, text)| AttributionView {
+            agent,
+            basis,
+            span: Some(quote(TEXT, text)),
+        });
+        assert_eq!(row.attribution(), expected.as_slice());
+    }
     server.stop().await;
 }
 
@@ -149,27 +144,13 @@ const WHETHER_CONTENT: &str = "the bypass opened";
 const WHICH_PARENT: &str = "I asked you which valve did not close";
 const WHICH_CONTENT: &str = "which valve did not close";
 
-fn question_clause(text: &str, predicate: &str) -> Value {
-    let mut row = candidate(QUESTIONS, predicate, AssertionKind::Event);
-    row["text"] = json!(text);
-    row["span"] = json!(quote(QUESTIONS, text));
-    row
-}
-
-fn question_parent(
-    text: &str,
-    predicate: &str,
-    target: u32,
-    content: &str,
-    marker: Value,
-) -> Value {
-    let mut row = question_clause(text, predicate);
+fn question_parent(text: &str, predicate: &str, target: &str, relation: &str) -> Value {
+    let mut row = quote_fact(text, predicate, CREATOR);
     row["roles"] = json!([
-        {"slot": "subject", "value": source_person("creator")},
-        {"slot": "recipient", "value": source_person("audience")},
-        {"slot": "content", "question": marker,
-         "value": {"assertion": {"id": target, "citation": quote(QUESTIONS, content)}}}
+        {"role": "subject", "value": CREATOR},
+        {"role": "recipient", "value": PRIMARY_AUDIENCE}
     ]);
+    row["links"] = json!([{"relation": relation, "target": target}]);
     row
 }
 
@@ -177,22 +158,15 @@ fn question_parent(
 async fn questions_remain_nested() {
     let script = Script::new().await;
     script.set(QUESTIONS, &[], |_| {
-        let mut whether =
-            question_parent(WHETHER_PARENT, "ask", 2, WHETHER_CONTENT, json!("whether"));
+        let mut whether = question_parent(WHETHER_PARENT, "ask", "bypass-open", "whether");
         whether["polarity"] = json!("negative");
-        let mut opened = question_clause(WHETHER_CONTENT, "opened");
-        opened["nested"] = json!(true);
-        opened["roles"] = json!([{"slot": "subject", "value": literal(QUESTIONS, "the bypass")}]);
+        let mut opened = quote_fact(WHETHER_CONTENT, "opened", CREATOR);
+        opened["id"] = json!("bypass-open");
+        opened["roles"] = json!([{"role": "subject", "quote": "the bypass"}]);
 
-        let which = question_parent(
-            WHICH_PARENT,
-            "asked",
-            4,
-            WHICH_CONTENT,
-            json!({"which": "subject"}),
-        );
-        let mut closed = question_clause(WHICH_CONTENT, "close");
-        closed["nested"] = json!(true);
+        let which = question_parent(WHICH_PARENT, "asked", "valve-close", "which_subject");
+        let mut closed = quote_fact(WHICH_CONTENT, "close", CREATOR);
+        closed["id"] = json!("valve-close");
         closed["polarity"] = json!("negative");
         vec![whether, opened, which, closed]
     });

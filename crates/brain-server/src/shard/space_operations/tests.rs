@@ -169,6 +169,65 @@ impl Fixture {
         }
     }
 
+    fn with_assertion_schema() -> Self {
+        use brain_metadata::space_schema::{
+            commit_space_schema, SpaceSchemaDecls, SpaceSchemaMode, SpaceSchemaOrigin,
+            SpaceSchemaOutcome, SpaceSchemaRequest,
+        };
+        use brain_protocol::schema::{parse_schema, validator::validate_composed};
+
+        let fixture = Self::new();
+        let source = format!(
+            r#"namespace {NAMESPACE}
+define entity_type Concept {{}}
+define entity_type Person {{}}
+define label_group fixture_subjects {{
+    kind: Entity
+    labels: [
+        fixture_organization: "named organization" -> Concept,
+        fixture_person: "named person" -> Person
+    ]
+}}
+define predicate end {{
+    kind: Event
+    subject: Entity<Concept>
+    object: Value<text>
+}}
+define predicate affect {{
+    kind: Fact
+    subject: Entity<Person>
+    object: Value<text>
+}}
+"#
+        );
+        let system = brain_metadata::system_schema::system_declarations().unwrap();
+        let overlay = parse_schema(&source).unwrap();
+        let declarations = SpaceSchemaDecls::from_schema(
+            validate_composed(&overlay, system.schema().as_schema()).unwrap(),
+        )
+        .unwrap();
+        let request = SpaceSchemaRequest::new(
+            SpaceSchemaOrigin {
+                identity: fixture.first,
+                namespace: fixture.namespace,
+                request_id: RequestId::from([0xA1; 16]),
+                request_digest: *blake3::hash(source.as_bytes()).as_bytes(),
+                at_unix_nanos: 10,
+            },
+            SpaceSchemaMode::Merge(declarations),
+            1,
+        )
+        .unwrap();
+        let db = MetadataDb::open(fixture.frame_paths(fixture.first).records()).unwrap();
+        let outcome =
+            commit_space_schema(db.statement_write_txn().unwrap(), &request, Lsn(1)).unwrap();
+        assert!(matches!(
+            outcome,
+            SpaceSchemaOutcome::Applied { version: 1 }
+        ));
+        fixture
+    }
+
     fn owner(&self) -> (Arc<SpaceOperations>, flume::Receiver<WalAppendMessage>) {
         let (wal, drain) = channel_wal_sink();
         let owner = Arc::new(
@@ -315,7 +374,7 @@ struct AssertionFixture {
 impl AssertionFixture {
     const ORGANIZATION: Self = Self {
         referent: "Acme Corporation",
-        label: "organization",
+        label: "fixture_organization",
         predicate: "end",
         object: "Springfield",
         kind: brain_core::nodes::AssertionKind::Event,
@@ -323,7 +382,7 @@ impl AssertionFixture {
 
     const PERSON: Self = Self {
         referent: "Priya Nair",
-        label: "person",
+        label: "fixture_person",
         predicate: "affect",
         object: "Google",
         kind: brain_core::nodes::AssertionKind::State,
@@ -376,7 +435,7 @@ impl AssertionFixture {
             .iter()
             .flat_map(|group| &group.labels)
             .find(|label| label.key.as_ref() == self.label)
-            .expect("system label exists")
+            .expect("fixture label is declared")
             .id;
         let predicate = schema
             .predicates()
@@ -387,7 +446,7 @@ impl AssertionFixture {
                     .rsplit_once(':')
                     .is_some_and(|(_, name)| name == self.predicate)
             })
-            .expect("system predicate exists")
+            .expect("fixture predicate is declared")
             .id;
         let deadline = Instant::now() + Duration::from_secs(3);
         let findings = DetectInput {
@@ -429,11 +488,11 @@ impl AssertionFixture {
             roles: vec![
                 CandidateRole::Slot {
                     slot: StructuralSlot::Subject,
-                    value: CandidateSlot::Entity(CandidateEntity {
-                        reference: CandidateEntityRef::Finding(SpanId(0)),
-                        proposed_type: None,
-                        unnamed: false,
-                    }),
+                    value: CandidateSlot::Entity(CandidateEntity::new(
+                        CandidateEntityRef::Finding(SpanId(0)),
+                        None,
+                        false,
+                    )),
                 },
                 CandidateRole::Slot {
                     slot: StructuralSlot::Object,
@@ -4134,10 +4193,10 @@ mod derivation {
 
     #[test]
     fn derivation_commit_fills_the_space_graph_and_leaves_the_sibling_empty() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::with_assertion_schema();
         run_on_shard(move || async move {
             let (owner, drain) = fixture.owner();
-            encode(&fixture, &owner, &drain, 1, 1).await;
+            encode(&fixture, &owner, &drain, 1, 2).await;
             let first = target(&fixture, fixture.first);
             let limit = NonZeroUsize::new(4).unwrap();
             assert_eq!(
@@ -4168,7 +4227,7 @@ mod derivation {
                 panic!("a derivation issues one WAL record");
             };
             assert_eq!(record.kind, WalRecordKind::SpaceDerivation);
-            deliver(message, &owner, Lsn(2));
+            deliver(message, &owner, Lsn(3));
             let outcomes = commit.await.unwrap();
             let [DerivationMemberOutcome::Committed(committed)] = outcomes.as_slice() else {
                 panic!("one member commits: {outcomes:?}");
@@ -4179,7 +4238,7 @@ mod derivation {
             let documents = committed.into_documents();
             assert_eq!(documents.len(), 1);
             assert_eq!(documents[0].subject_name, "Acme Corporation");
-            assert_eq!(owner.watermark.load(), 2);
+            assert_eq!(owner.watermark.load(), 3);
 
             let caller = subject_caller(&fixture, fixture.first);
             let concept = organization_type(&owner, &caller).await;
@@ -4260,11 +4319,11 @@ mod derivation {
 
     #[test]
     fn commit_batch_is_one_record() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::with_assertion_schema();
         run_on_shard(move || async move {
             let (owner, drain) = fixture.owner();
             for slot in 1..=4 {
-                encode(&fixture, &owner, &drain, slot, slot).await;
+                encode(&fixture, &owner, &drain, slot, slot + 1).await;
             }
             let first = target(&fixture, fixture.first);
             let adapter = SpaceDerivationAdapter::new(owner.clone());
@@ -4324,7 +4383,7 @@ mod derivation {
                 "the stale member is left out of the record"
             );
             assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
-            deliver(message, &owner, Lsn(5));
+            deliver(message, &owner, Lsn(6));
 
             let outcomes = commit.await.unwrap();
             assert_eq!(outcomes.len(), 4, "{outcomes:?}");
@@ -4338,7 +4397,7 @@ mod derivation {
                     (_, other) => panic!("member {index} commits: {other:?}"),
                 }
             }
-            assert_eq!(owner.watermark.load(), 5);
+            assert_eq!(owner.watermark.load(), 6);
 
             let limit = NonZeroUsize::new(8).unwrap();
             let queued: Vec<_> = owner
@@ -4360,11 +4419,11 @@ mod derivation {
 
     #[test]
     fn commit_batch_checks_each_member_after_the_members_before_it() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::with_assertion_schema();
         run_on_shard(move || async move {
             let (owner, drain) = fixture.owner();
             for slot in 1..=2 {
-                encode(&fixture, &owner, &drain, slot, slot).await;
+                encode(&fixture, &owner, &drain, slot, slot + 1).await;
             }
             let first = target(&fixture, fixture.first);
             let first_member = AssertionFixture::ORGANIZATION
@@ -4393,7 +4452,7 @@ mod derivation {
                 2,
                 "the fact about the entity the first member creates is recorded"
             );
-            deliver(message, &owner, Lsn(3));
+            deliver(message, &owner, Lsn(4));
 
             let outcomes = commit.await.unwrap();
             let [DerivationMemberOutcome::Committed(creator), DerivationMemberOutcome::Committed(fact)] =
@@ -4403,7 +4462,7 @@ mod derivation {
             };
             assert_eq!(creator.counts().entities, 1);
             assert_eq!(fact.counts().statements, 1);
-            assert_eq!(owner.watermark.load(), 3);
+            assert_eq!(owner.watermark.load(), 4);
             assert!(owner
                 .clone()
                 .derivation_inputs(first, NonZeroUsize::new(4).unwrap())
@@ -4827,12 +4886,12 @@ mod derivation {
 
     #[test]
     fn derivation_backlog_counts_queued_memories_through_restart() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::with_assertion_schema();
         run_on_shard(move || async move {
             let (owner, drain) = fixture.owner();
             assert_eq!(owner.derivation_backlog().depth(), 0);
-            encode(&fixture, &owner, &drain, 1, 1).await;
-            encode(&fixture, &owner, &drain, 2, 2).await;
+            encode(&fixture, &owner, &drain, 1, 2).await;
+            encode(&fixture, &owner, &drain, 2, 3).await;
             assert_eq!(owner.derivation_backlog().depth(), 2);
             owner.close().await;
 
@@ -4852,7 +4911,7 @@ mod derivation {
                     ],
             ));
             let message = drain.recv_async().await.unwrap();
-            deliver(message, &reopened, Lsn(3));
+            deliver(message, &reopened, Lsn(4));
             commit.await.unwrap();
             assert_eq!(reopened.derivation_backlog().depth(), 1);
             reopened.close().await;
@@ -5188,7 +5247,7 @@ mod links {
             owner: &Arc<SpaceOperations>,
             drain: &flume::Receiver<WalAppendMessage>,
         ) -> brain_metadata::EmbedRequest {
-            encode(fixture, owner, drain, 1, 1).await;
+            encode(fixture, owner, drain, 1, 2).await;
             let first = target(fixture, fixture.first);
             let member = AssertionFixture::ORGANIZATION
                 .load(owner, first, fixture.memory(1))
@@ -5196,7 +5255,7 @@ mod links {
             let commit =
                 glommio::spawn_local(owner.clone().commit_derivations(first, vec![member]));
             let message = drain.recv_async().await.unwrap();
-            deliver(message, owner, Lsn(2));
+            deliver(message, owner, Lsn(3));
             commit.await.unwrap();
             let [EmbedCandidate::Embed(request)] = &embed_queue(fixture, owner).await[..] else {
                 panic!("the derived entity is queued with its spelling");
@@ -5220,7 +5279,7 @@ mod links {
 
         #[test]
         fn entity_vectors_commit_with_one_wal_record_into_the_generation_frames() {
-            let fixture = Fixture::new();
+            let fixture = Fixture::with_assertion_schema();
             run_on_shard(move || async move {
                 let (owner, drain) = fixture.owner();
                 let request = queued_entity(&fixture, &owner, &drain).await;
@@ -5248,18 +5307,18 @@ mod links {
                     "the record carries no plaintext vector"
                 );
                 assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
-                deliver(message, &owner, Lsn(3));
+                deliver(message, &owner, Lsn(4));
 
                 let applied = commit.await.unwrap();
                 let SpaceEntityVectorsOutcome::Applied(receipt) = applied.outcome() else {
                     panic!("a new batch applies: {:?}", applied.outcome());
                 };
-                assert_eq!(receipt.lsn(), Lsn(3));
+                assert_eq!(receipt.lsn(), Lsn(4));
                 assert_eq!(
                     applied.settlements(),
                     [(entity, EntityVectorSettlement::Stored)]
                 );
-                assert_eq!(owner.watermark.load(), 3);
+                assert_eq!(owner.watermark.load(), 4);
                 assert!(embed_queue(&fixture, &owner).await.is_empty());
                 owner.close().await;
 

@@ -20,6 +20,7 @@
 
 use brain_metadata::RelationAttribution;
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use brain_core::{
@@ -128,10 +129,16 @@ fn store(subjects: &[SubjectId]) -> (tempfile::TempDir, MetadataDb, Arc<InMemory
         keys.admit_subject(*s, test_dk(*s));
     }
     let keys = Arc::new(keys);
-    let db = MetadataDb::open(dir.path().join("meta.redb"))
-        .unwrap()
-        .with_entity_keys(keys.clone());
+    let db = open_fixture_store(&dir.path().join("meta.redb"), keys.clone());
     (dir, db, keys)
+}
+
+fn open_fixture_store(path: &Path, keys: Arc<InMemoryEntityKeys>) -> MetadataDb {
+    let db = MetadataDb::open(path).unwrap().with_entity_keys(keys);
+    let txn = db.write_txn().unwrap();
+    brain_metadata::test_support::fixture_entity_type(&txn, scope().namespace_id, "Person");
+    txn.commit().unwrap();
+    db
 }
 
 const TAG_KEY: [u8; 32] = [0x5A; 32];
@@ -418,11 +425,10 @@ fn replay_entity_phases(
         .unwrap();
 
     let recovered = EntityReplayStore {
-        db: Arc::new(
-            MetadataDb::open(dir.join("recovered.redb"))
-                .unwrap()
-                .with_entity_keys(keys.clone()),
-        ),
+        db: Arc::new(open_fixture_store(
+            &dir.join("recovered.redb"),
+            keys.clone(),
+        )),
         keys,
     };
     let mut arena = ArenaFile::open(dir.join("arena.bin"), SHARD_UUID, 64).unwrap();
@@ -1158,7 +1164,7 @@ fn two_spellings_that_normalise_alike_are_one_entity() {
         scope(),
         EntityId::new(),
         person(),
-        &mention(bob(), 2, NOW + SEC, "  phoenix   project  "),
+        &mention(bob(), 2, NOW + SEC, "  tHE phoenix   project  "),
     )
     .unwrap();
     wtxn.commit().unwrap();

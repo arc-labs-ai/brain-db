@@ -56,7 +56,7 @@ use serde::{Deserialize, Serialize};
 use crate::client::{model_id_hash, LlmClient, LlmFuture, ProviderCallDiagnostics};
 use crate::error::LlmError;
 use crate::pricing::ModelPricing;
-use crate::provider_http::{parse_retry_after, run_on_provider_runtime};
+use crate::provider_http::{parse_retry_after, run_on_provider_runtime, ReadIdle};
 use crate::providers::negotiation::{
     self, Feature, Features, Negotiable, Negotiator, RefusalMemo, SendFuture,
 };
@@ -68,6 +68,10 @@ use crate::types::{LlmRequest, LlmResponse, LlmRole};
 /// `response_format = json_schema`.
 const STRUCTURED_OUTPUT_NAME: &str = "brain_extractor_output";
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
+const READ_IDLE: ReadIdle = ReadIdle::new(std::time::Duration::from_secs(150));
+
+mod stream;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -292,6 +296,10 @@ impl OpenAIClient {
                     probe,
                 };
                 let mut body = OpenAIRequestBody::from(&request);
+                if call.probe.is_some() {
+                    body.stream = false;
+                    body.stream_options = None;
+                }
                 if let Some(settings) = &reasoning {
                     body.reasoning_effort = Some(settings.effort);
                 }
@@ -304,16 +312,17 @@ impl OpenAIClient {
                 // Ask for every feature the model has yet to refuse and drop
                 // only the features it refuses on this call. Pass any other
                 // 400 response through unchanged.
-                let (mut resp, relaxed) = if negotiate_features {
-                    let memo = match &reasoning {
-                        Some(settings) => &settings.refusals,
-                        None => negotiation::memo(),
+                let (mut resp, relaxed) =
+                    if negotiate_features && !request.has_cached_user_context() {
+                        let memo = match &reasoning {
+                            Some(settings) => &settings.refusals,
+                            None => negotiation::memo(),
+                        };
+                        let outcome = negotiation::negotiate(memo, &call, &mut body).await?;
+                        (outcome.response, outcome.relaxed)
+                    } else {
+                        (call.send(&body).await?, Features::none())
                     };
-                    let outcome = negotiation::negotiate(memo, &call, &mut body).await?;
-                    (outcome.response, outcome.relaxed)
-                } else {
-                    (call.send(&body).await?, Features::none())
-                };
 
                 let status = resp.status();
                 if !status.is_success() {
@@ -335,6 +344,35 @@ impl OpenAIClient {
                         status => rejected_request(status),
                     });
                 }
+                if body.stream
+                    && resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|header| header.to_str().ok())
+                        .is_some_and(|mime| mime.starts_with("text/event-stream"))
+                {
+                    let payload = stream::read(resp, |bytes| call.observe_chunk(bytes)).await?;
+                    if let Some(diagnostics) = &call.diagnostics {
+                        let stop = payload.choices.first().and_then(|choice| {
+                            match choice.finish_reason.as_deref() {
+                                Some("stop") => Some("stop"),
+                                Some("length") => Some("length"),
+                                Some("content_filter") => Some("content_filter"),
+                                Some("tool_calls") => Some("tool_calls"),
+                                Some(_) => Some("unknown"),
+                                None => None,
+                            }
+                        });
+                        let thinking = payload
+                            .usage
+                            .completion_tokens_details
+                            .as_ref()
+                            .map(|details| details.reasoning_tokens);
+                        diagnostics.provider_usage(stop, thinking);
+                    }
+                    return decode_openai_response(payload, &request, relaxed);
+                }
+
                 let observed = if let Some(probe) = &call.probe {
                     let mut body = Vec::new();
                     while let Some(chunk) = resp.chunk().await.map_err(LlmError::from)? {
@@ -580,6 +618,12 @@ fn refused_features(body: &str) -> Features {
 struct OpenAIRequestBody {
     model: String,
     messages: Vec<OpenAIMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "is_zero_f32")]
     temperature: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -588,6 +632,15 @@ struct OpenAIRequestBody {
     max_completion_tokens: Option<NonZeroU32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<OpenAIResponseFormat>,
+}
+
+#[derive(Serialize, Debug)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Serialize, Debug)]
@@ -697,7 +750,32 @@ impl From<&LlmRequest> for OpenAIRequestBody {
                     },
                 });
 
+        let prompt_cache_key = req.has_cached_user_context().then(|| {
+            let mut hash = blake3::Hasher::new();
+            let mut add = |bytes: &[u8]| {
+                hash.update(&(bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+            };
+            for block in &req.system_blocks {
+                add(block.text.as_bytes());
+            }
+            if let Some(schema) = &req.response_schema {
+                add(schema.to_string().as_bytes());
+            }
+            for message in &req.messages {
+                if message.role == LlmRole::CachedUserContext {
+                    add(message.content.as_bytes());
+                }
+            }
+            hash.finalize().to_hex().to_string()
+        });
+        let stream = req.has_cached_user_context();
         Self {
+            prompt_cache_key,
+            stream,
+            stream_options: stream.then_some(StreamOptions {
+                include_usage: true,
+            }),
             model: req.model.clone(),
             messages,
             temperature: req.temperature,
@@ -845,6 +923,12 @@ fn decode_openai_response(
         model_version: payload.model,
         truncated,
     };
+    if request.has_cached_user_context() && finish_reason == Some("content_filter") {
+        return Err(LlmError::Refused {
+            category: None,
+            billed: Box::new(resp),
+        });
+    }
     if resp.content.is_empty() {
         // The priced response travels with the error because the call cost real money and this
         // is the only record of that spend. The finish reasons stay distinct because their

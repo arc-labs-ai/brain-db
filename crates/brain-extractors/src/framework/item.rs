@@ -131,6 +131,9 @@ pub struct RelationMention {
 
 /// Decodes one provider response against its compose window.
 pub mod composition;
+mod fact_quantity;
+mod fact_time;
+mod quote_locator;
 
 // ---------------------------------------------------------------------------
 // Tests.

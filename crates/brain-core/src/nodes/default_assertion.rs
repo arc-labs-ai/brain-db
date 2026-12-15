@@ -624,6 +624,12 @@ pub enum Modality {
     /// - Chat "If I had gone, I would have seen it" → `modality=counterfactual`.
     /// - Research note "Without the clamp, the tube would have moved" → `modality=counterfactual`.
     Counterfactual,
+
+    /// The source advises the proposition.
+    ///
+    /// - Ticket "We should retry the scan" → `modality=recommended`.
+    /// - Clinical note "Consider a follow-up exam" → `modality=recommended`.
+    Recommended,
 }
 
 /// Whether the assertion applies to one instance or repeats.
@@ -811,4 +817,10 @@ pub enum AttributionBasis {
     /// - Research note "The blank suggests contamination" → `basis=inferred`.
     /// - Ticket "The timing suggests a stalled worker" → `basis=inferred`.
     Inferred,
+
+    /// The source states the claim directly.
+    ///
+    /// - Ticket "The daemon started" → `basis=stated`.
+    /// - Chat "The bus is late" → `basis=stated`.
+    Stated,
 }

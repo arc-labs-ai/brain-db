@@ -4,10 +4,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, AssertionCandidate, AssertionCandidateParts,
-    AssertionId, CandidateLink, CandidateOutcome, CandidateRef, CitationRef, ComposeLimits,
-    ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationGeneration,
-    DerivationKey, DetectedSpans, StageState,
+    AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason, AssertionCandidate,
+    AssertionCandidateParts, AssertionId, CandidateLink, CandidateOutcome, CandidateRef,
+    CitationRef, ComposeDisposition, ComposeLimits, ComposeReason, ComposedAssertions,
+    ComposedCandidate, DerivationAttemptContext, DerivationGeneration, DerivationKey,
+    DetectedSpans, StageState,
 };
 use brain_core::nodes::{
     AssertionKind, Citation, LinkKind, Modality, Polarity, Recurrence, StructuralSlot,
@@ -26,7 +27,7 @@ use brain_metadata::{
 };
 use brain_protocol::ops::assertion_read::{
     AdmitReceiptView, AssertionInspectRow, AssertionInspectView, AssertionLinkView,
-    AssertionValueView,
+    AssertionValueView, ComposeReceiptView,
 };
 use brain_protocol::{RequestBody, ResponseBody, SchemaScope, SchemaUploadRequest};
 use brain_server::config;
@@ -43,10 +44,13 @@ mod support_derived;
 mod support_extraction_provider;
 mod support_harness;
 
+#[path = "support_assertions/quote_fact.rs"]
+mod quote_fixture;
+
+use quote_fixture::quote_fact;
 use support_assertions::{
-    assert_hidden, assertions, candidate, declared_candidate, encode, entity_finding, forget_hard,
-    inspect, keystore, literal, quote, seed_retry, settled, source_events, wait_for_inspect,
-    Script, SPACE,
+    assert_hidden, assertions, encode, forget_hard, inspect, keystore, quote, seed_retry, settled,
+    source_events, wait_for_inspect, Script, SPACE,
 };
 use support_derived::{active_records, Space};
 
@@ -61,93 +65,59 @@ const INVALID: &str =
     "A sensor reported pressure rose; the alarm sounded; the switch closed; Élan owns Rotor.";
 const OTHER: &str = "A sensor outside this space reported vibration.";
 
-fn cited(row: &mut Value, source: &str, text: &str) {
-    row["text"] = json!(text);
-    row["span"] = json!(quote(source, text));
+fn clause(text: &str, predicate: &str) -> Value {
+    quote_fact(text, predicate, "unknown creator")
 }
 
-fn clause(source: &str, text: &str, predicate: &str) -> Value {
-    let mut row = candidate(source, predicate, AssertionKind::State);
-    cited(&mut row, source, text);
+fn ownership() -> Value {
+    let mut row = clause("Élan owns Rotor", "owns");
+    row["roles"] = json!([
+        {"role": "owner", "quote": "Élan"},
+        {"role": "holding", "quote": "Rotor"}
+    ]);
     row
 }
 
-fn supports(row: &mut Value, target: u32) {
-    row["links"] = json!([{"kind": "supports", "target": target}]);
-}
-
-fn reference(source: &str, text: &str, target: u32) -> Value {
-    json!({"assertion": {"id": target, "citation": quote(source, text)}})
-}
-
-fn ownership(prompt: &Value, source: &str) -> Value {
-    let mut row = declared_candidate(
-        prompt,
-        "assertions:owns",
-        "owns",
-        AssertionKind::State,
-        &[
-            ("owner", entity_finding(prompt, "Élan")),
-            ("holding", entity_finding(prompt, "Rotor")),
-        ],
-    );
-    cited(&mut row, source, "Élan owns Rotor");
-    row
-}
-
-fn linked_rows(prompt: &Value) -> Vec<Value> {
-    use AssertionKind::Event;
-
-    let mut denied = clause(VALID, "The pump did not seize", "seize");
+fn linked_rows(_: &Value) -> Vec<Value> {
+    let mut denied = clause("The pump did not seize", "seize");
+    denied["id"] = json!("pump-denial");
     denied["polarity"] = json!("negative");
-    let ownership = ownership(prompt, VALID);
-    let mut movement = declared_candidate(
-        prompt,
-        "assertions:move",
-        "moved",
-        Event,
-        &[
-            ("mover", entity_finding(prompt, "Élan")),
-            ("movement", literal(VALID, "moved")),
-            ("patient", literal(VALID, "the crate")),
-        ],
-    );
-    cited(&mut movement, VALID, "Élan moved the crate");
+    let mut ownership = ownership();
+    ownership["id"] = json!("ownership");
+    let mut movement = clause("Élan moved the crate", "move");
+    movement["id"] = json!("crate-movement");
+    movement["roles"] = json!([
+        {"role": "mover", "value": "Élan"},
+        {"role": "movement", "quote": "moved"},
+        {"role": "patient", "quote": "the crate"}
+    ]);
+    let mut idle = clause("the unit is idle", "idle");
+    idle["id"] = json!("unit-idle");
+    let mut calibrated = clause("the gauge is calibrated", "calibrated");
+    calibrated["id"] = json!("gauge-calibrated");
     let mut parent = clause(
-        VALID,
         "the report says pressure rose if the valve shut because airflow fell",
         "says",
     );
     parent["links"] = json!([
-        {"kind": "supports", "target": 5},
-        {"kind": "corrects", "target": 1},
-        {"kind": "part_of", "target": 3},
-        {"kind": "instead_of", "target": 4},
-        {"kind": "exception_to", "target": 2}
+        {"relation": "supports", "target": "gauge-calibrated"},
+        {"relation": "corrects", "target": "pump-denial"},
+        {"relation": "content", "target": "pressure-rise"},
+        {"relation": "part_of", "target": "crate-movement"},
+        {"relation": "condition", "target": "valve-shut"},
+        {"relation": "instead_of", "target": "unit-idle"},
+        {"relation": "exception_to", "target": "ownership"},
+        {"relation": "reason", "target": "airflow-fall"}
     ]);
-    parent["roles"] = json!([
-        {"slot": "content", "value": reference(VALID, "pressure rose", 7), "question": null}
-    ]);
-    parent["circumstances"] = json!([
-        {"slot": "condition", "value": reference(VALID, "the valve shut", 8)},
-        {"slot": "reason", "value": reference(VALID, "airflow fell", 9), "purpose": false}
-    ]);
-    let mut rows = vec![
-        denied,
-        ownership,
-        movement,
-        clause(VALID, "the unit is idle", "idle"),
-        clause(VALID, "the gauge is calibrated", "calibrated"),
-        parent,
-    ];
-    for (text, predicate) in [
-        ("pressure rose", "rose"),
-        ("the valve shut", "shut"),
-        ("airflow fell", "fell"),
+    parent["roles"] = json!([{"role": "content", "quote": "pressure rose"}]);
+    let mut rows = vec![denied, ownership, movement, idle, calibrated, parent];
+    for (id, text, predicate) in [
+        ("pressure-rise", "pressure rose", "rose"),
+        ("valve-shut", "the valve shut", "shut"),
+        ("airflow-fall", "airflow fell", "fell"),
     ] {
-        let mut row = candidate(VALID, predicate, Event);
-        cited(&mut row, VALID, text);
-        row["nested"] = json!(true);
+        let mut row = clause(text, predicate);
+        row["id"] = json!(id);
         rows.push(row);
     }
     rows
@@ -191,7 +161,15 @@ fn assert_links(view: &AssertionInspectView, memory: MemoryId) {
     let [content_role] = parent.roles() else {
         panic!("{parent:?}")
     };
-    let [condition_role, reason_role] = parent.circumstances() else {
+    let mut circumstances = parent
+        .circumstances()
+        .iter()
+        .filter(|role| role.slot != StructuralSlot::Time);
+    let (Some(condition_role), Some(reason_role), None) = (
+        circumstances.next(),
+        circumstances.next(),
+        circumstances.next(),
+    ) else {
         panic!("{parent:?}")
     };
     for (filler, slot, target, text) in [
@@ -539,29 +517,32 @@ async fn assertion_links_preserve_scoped_identity_and_order() {
     assert_atomic_replay(path, &baseline, memory, view);
 }
 
-fn invalid_rows(prompt: &Value) -> Vec<Value> {
-    let mut parent = clause(INVALID, "A sensor reported pressure rose", "reported");
-    supports(&mut parent, 2);
-    parent["roles"] = json!([
-        {"slot": "content", "value": reference(INVALID, "pressure rose", 2), "question": null}
+fn invalid_rows(_: &Value) -> Vec<Value> {
+    let mut parent = clause("A sensor reported pressure rose", "reported");
+    parent["links"] = json!([
+        {"relation": "supports", "target": "pressure-rise"},
+        {"relation": "content", "target": "pressure-rise"},
+        {"relation": "supports", "target": "unassigned"}
     ]);
-    let mut nested = clause(INVALID, "pressure rose", "rose");
-    nested["nested"] = json!(true);
+    let mut nested = clause("pressure rose", "rose");
+    nested["id"] = json!("pressure-rise");
 
-    let mut missing = ownership(prompt, INVALID);
-    supports(&mut missing, 90);
-    let mut self_link = clause(INVALID, "the switch closed", "closed");
-    supports(&mut self_link, 4);
-    let mut cycle_link = clause(INVALID, "the alarm sounded", "sounded");
-    supports(&mut cycle_link, 6);
-    let mut cycle_content = clause(INVALID, "A sensor reported pressure rose", "reported");
-    cycle_content["roles"] = json!([
-        {"slot": "content", "value": reference(INVALID, "the alarm sounded", 5), "question": null}
+    let mut missing = ownership();
+    missing["links"] = json!([{"relation": "condition", "target": "unassigned"}]);
+    let mut self_link = clause("the switch closed", "closed");
+    self_link["id"] = json!("switch");
+    self_link["links"] = json!([{"relation": "supports", "target": "switch"}]);
+    let mut cycle_link = clause("the alarm sounded", "sounded");
+    cycle_link["id"] = json!("alarm");
+    cycle_link["links"] = json!([
+        {"relation": "supports", "target": "pressure-rise"},
+        {"relation": "supports", "target": "report"}
     ]);
-    let mut missing_content = clause(INVALID, "A sensor reported pressure rose", "reported");
-    missing_content["roles"] = json!([
-        {"slot": "content", "value": reference(INVALID, "pressure rose", 91), "question": null}
-    ]);
+    let mut cycle_content = clause("A sensor reported pressure rose", "reported");
+    cycle_content["id"] = json!("report");
+    cycle_content["links"] = json!([{"relation": "content", "target": "alarm"}]);
+    let mut missing_content = clause("A sensor reported pressure rose", "reported");
+    missing_content["links"] = json!([{"relation": "content", "target": "not-in-this-response"}]);
     vec![
         parent,
         nested,
@@ -631,7 +612,7 @@ fn assert_scoped_replacement(
             candidates
                 .iter()
                 .map(|&(ordinal, target, _)| {
-                    let candidate = AssertionCandidate::new(AssertionCandidateParts {
+                    let mut candidate = AssertionCandidate::new(AssertionCandidateParts {
                         id: ordinal,
                         text: parent.text.clone(),
                         span: CitationRef::Text(parent.span),
@@ -651,6 +632,12 @@ fn assert_scoped_replacement(
                         schema_generation: vocabulary.schema().schema_generation_id(),
                     })
                     .unwrap();
+                    candidate.cite_reference(
+                        target,
+                        format!("facts[{}].links[0].target", ordinal - 1)
+                            .parse()
+                            .unwrap(),
+                    );
                     ComposedCandidate {
                         ordinal,
                         outcome: CandidateOutcome::Decoded(candidate),
@@ -680,6 +667,18 @@ fn assert_scoped_replacement(
                 .map(|row| (row.ordinal, row.disposition))
                 .collect::<Vec<_>>(),
             candidates.map(|(ordinal, _, reason)| (ordinal, AdmissionDisposition::Dropped(reason)))
+        );
+        assert_eq!(
+            receipt
+                .diagnostics()
+                .iter()
+                .map(|row| (row.ordinal, row.kind, row.path.unwrap().to_string()))
+                .collect::<Vec<_>>(),
+            [1, 3, 4].map(|ordinal| (
+                ordinal,
+                AdmissionDiagnosticKind::InvalidFactLink,
+                format!("facts[{}].links[0].target", ordinal - 1),
+            ))
         );
         let table = SpaceAssertionTable::for_generation(identity, memory.namespace(), keys);
         let (previous_lsn, previous) = table
@@ -732,7 +731,7 @@ fn assert_scoped_replacement(
 #[tokio::test]
 async fn assertion_links_refuse_invalid_targets() {
     use AdmissionDisposition::{Admitted, Dropped};
-    use AdmissionReason::{CyclicReference, InvalidLink, InvalidReference};
+    use AdmissionReason::{ComposeRejected, CyclicReference};
 
     let script = Script::new().await;
     script.set(
@@ -740,7 +739,7 @@ async fn assertion_links_refuse_invalid_targets() {
         &[("Élan", "person"), ("Rotor", "item")],
         invalid_rows,
     );
-    script.set(OTHER, &[], |_| vec![clause(OTHER, OTHER, "reported")]);
+    script.set(OTHER, &[], |_| vec![clause(OTHER, "reported")]);
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
     let memory = encode(&mut client, INVALID, None).await;
@@ -765,12 +764,64 @@ async fn assertion_links_refuse_invalid_targets() {
         &[
             Admitted(key.assertion_id(1)),
             Admitted(key.assertion_id(2)),
-            Dropped(InvalidLink),
+            Dropped(ComposeRejected(ComposeReason::InvalidReference)),
             Dropped(CyclicReference),
             Dropped(CyclicReference),
             Dropped(CyclicReference),
-            Dropped(InvalidReference),
+            Dropped(ComposeRejected(ComposeReason::InvalidReference)),
         ],
+    );
+    let receipt = view.receipt.as_ref().unwrap();
+    let ComposeReceiptView::Completed { outcomes, .. } = &receipt.compose else {
+        panic!("{receipt:?}")
+    };
+    for ordinal in [3, 7] {
+        let ComposeDisposition::Refused(refusal) = outcomes.rows()[ordinal - 1].outcome else {
+            panic!("{outcomes:?}")
+        };
+        assert_eq!(refusal.reason(), ComposeReason::InvalidReference);
+        assert_eq!(
+            refusal.path().to_string(),
+            format!("facts[{}].links[0].target", ordinal - 1)
+        );
+    }
+    let AdmitReceiptView::Completed { diagnostics, .. } = &receipt.admit else {
+        panic!("{receipt:?}")
+    };
+    let link_diagnostics = diagnostics
+        .rows()
+        .iter()
+        .filter_map(|row| match row.0.kind {
+            AdmissionDiagnosticKind::MissingFactLink | AdmissionDiagnosticKind::InvalidFactLink => {
+                Some((row.0.ordinal, row.0.kind, row.0.path.unwrap().to_string()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        link_diagnostics,
+        [
+            (
+                1,
+                AdmissionDiagnosticKind::MissingFactLink,
+                "facts[0].links[2].target".into()
+            ),
+            (
+                4,
+                AdmissionDiagnosticKind::InvalidFactLink,
+                "facts[3].links[0].target".into()
+            ),
+            (
+                5,
+                AdmissionDiagnosticKind::InvalidFactLink,
+                "facts[4].links[1].target".into()
+            ),
+            (
+                6,
+                AdmissionDiagnosticKind::InvalidFactLink,
+                "facts[5].links[0].target".into()
+            ),
+        ]
     );
     assert_eq!(assertions(&inspect(&mut client, memory).await), view);
     client.create_space(OTHER_SPACE, SUBJECT).await;

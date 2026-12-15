@@ -6,7 +6,7 @@ use brain_core::ids::{EntityId, PredicateId};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason,
     AdmitFailure, AssertionId, AssertionRowRef, ComposeDisposition, ComposeFailure, ComposeReason,
-    DetectFailure, DowngradeReason, SchemaGenerationId, TimeRejectionPath,
+    ComposeRefusal, DetectFailure, DowngradeReason, FactFieldPath, SchemaGenerationId,
 };
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
@@ -381,6 +381,15 @@ pub struct AssertionTimeView {
     pub zone: Zone,
     pub approximate: bool,
     pub anchor: Option<AssertionTimeAnchorView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<AssertionTimeExplanationView>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertionTimeExplanationView {
+    pub precision: Box<str>,
+    pub anchor: Option<Box<str>>,
 }
 
 impl AssertionTimeView {
@@ -399,7 +408,7 @@ impl AssertionTimeView {
                 )
             })
             .transpose()?;
-        AssertionTime::new(
+        let time = AssertionTime::new(
             self.text.clone(),
             self.span,
             self.value.clone(),
@@ -407,7 +416,13 @@ impl AssertionTimeView {
             self.zone.clone(),
             self.approximate,
             anchor,
-        )
+        )?;
+        match &self.explanation {
+            Some(explanation) => {
+                time.with_explanation(explanation.precision.clone(), explanation.anchor.clone())
+            }
+            None => Ok(time),
+        }
     }
 }
 
@@ -420,6 +435,12 @@ impl From<&AssertionTime> for AssertionTimeView {
             precision: time.precision(),
             zone: time.zone().clone(),
             approximate: time.approximate(),
+            explanation: time.explanation().map(|(precision, anchor)| {
+                AssertionTimeExplanationView {
+                    precision: precision.into(),
+                    anchor: anchor.map(Into::into),
+                }
+            }),
             anchor: time.anchor().map(|anchor| AssertionTimeAnchorView {
                 target: anchor.target(),
                 relation: anchor.relation(),
@@ -618,12 +639,13 @@ pub struct DetectedSpanView {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComposeReceiptRowView {
     pub ordinal: u32,
     #[serde(with = "ComposeDispositionCodec")]
     pub outcome: ComposeDisposition,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub time_path: Option<TimeRejectionPath>,
+    #[serde(skip)]
+    pub time_path: Option<FactFieldPath>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -644,10 +666,11 @@ pub struct SlotDowngradeView {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct AdmissionDiagnosticView(
-    #[serde(with = "AdmissionDiagnosticCodec")] pub AdmissionDiagnostic,
-);
+#[serde(
+    try_from = "AdmissionDiagnosticCodec",
+    into = "AdmissionDiagnosticCodec"
+)]
+pub struct AdmissionDiagnosticView(pub AdmissionDiagnostic);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ReceiptFields<T>")]
@@ -907,11 +930,21 @@ enum AdmitFailureCodec {
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "ComposeReason", rename_all = "snake_case")]
 enum ComposeReasonCodec {
+    QuoteNotFound,
+    QuoteAmbiguous,
+    InvalidPredicate,
+    InvalidSource,
+    InvalidFactTime,
+    InvalidEdtf,
+    DurationRangeMismatch,
+    ActualAfterCreatedAt,
+    UnsplitTimeRange,
+    InvalidSchema,
     MalformedCandidate,
     MalformedCitation,
     MalformedTime,
     #[serde(skip)]
-    MalformedTimeAt(TimeRejectionPath),
+    MalformedTimeAt(FactFieldPath),
     MalformedQuantity,
     LimitExceeded,
     SchemaMismatch,
@@ -924,7 +957,25 @@ enum ComposeReasonCodec {
 #[serde(remote = "ComposeDisposition", rename_all = "snake_case")]
 enum ComposeDispositionCodec {
     Decoded,
-    Rejected(#[serde(with = "ComposeReasonCodec")] ComposeReason),
+    #[serde(skip)]
+    Rejected(ComposeReason),
+    #[serde(rename = "rejected")]
+    Refused(#[serde(with = "ComposeRefusalCodec")] ComposeRefusal),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ComposeRefusal", deny_unknown_fields)]
+struct ComposeRefusalCodec {
+    #[serde(getter = "ComposeRefusal::reason", with = "ComposeReasonCodec")]
+    reason: ComposeReason,
+    #[serde(getter = "ComposeRefusal::path")]
+    path: FactFieldPath,
+}
+
+impl From<ComposeRefusalCodec> for ComposeRefusal {
+    fn from(value: ComposeRefusalCodec) -> Self {
+        Self::new(value.reason, value.path)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -986,6 +1037,7 @@ pub enum ModalityCodec {
     Required,
     Permitted,
     Counterfactual,
+    Recommended,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1086,6 +1138,7 @@ enum AttributionAgentCodec {
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "AttributionBasis", rename_all = "snake_case")]
 enum AttributionBasisCodec {
+    Stated,
     Observed,
     Reported,
     Recorded,
@@ -1103,16 +1156,65 @@ enum LinkKindCodec {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(remote = "AdmissionDiagnostic", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 struct AdmissionDiagnosticCodec {
     ordinal: u32,
     #[serde(with = "AdmissionDiagnosticKindCodec")]
     kind: AdmissionDiagnosticKind,
+    #[serde(deserialize_with = "diagnostic_path")]
+    path: Option<FactFieldPath>,
+}
+
+fn diagnostic_path<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<FactFieldPath>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
+impl From<AdmissionDiagnosticView> for AdmissionDiagnosticCodec {
+    fn from(value: AdmissionDiagnosticView) -> Self {
+        let AdmissionDiagnostic {
+            ordinal,
+            kind,
+            path,
+        } = value.0;
+        Self {
+            ordinal,
+            kind,
+            path,
+        }
+    }
+}
+
+impl TryFrom<AdmissionDiagnosticCodec> for AdmissionDiagnosticView {
+    type Error = &'static str;
+
+    fn try_from(value: AdmissionDiagnosticCodec) -> Result<Self, Self::Error> {
+        let AdmissionDiagnosticCodec {
+            ordinal,
+            kind,
+            path,
+        } = value;
+        if kind.is_repair() && path.is_none() {
+            return Err("field repair has no path");
+        }
+        Ok(Self(AdmissionDiagnostic {
+            ordinal,
+            kind,
+            path,
+        }))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "AdmissionDiagnosticKind", rename_all = "snake_case")]
 enum AdmissionDiagnosticKindCodec {
+    StringifiedFieldRepaired,
+    QuoteNormalized,
+    MissingFactLink,
+    AmbiguousFactLink,
+    SelfFactLink,
+    InvalidFactLink,
     DeclaredRoleMismatch,
     DeclaredValueMismatch,
     MissingTimeAnchor,

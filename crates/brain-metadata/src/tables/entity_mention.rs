@@ -1929,11 +1929,12 @@ pub enum AttributeIntent {
 /// One spelling and its attribute intent, sealed together.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MentionPayload {
-    /// The name exactly as the subject spelled it.
+    /// The spelling the citation contributes.
     pub spelling: String,
     attribute_intent: AttributeIntent,
     attribute_recorded_at: Option<u64>,
     last_seen_at: Option<u64>,
+    resolved_from: Option<brain_core::time::Span>,
 }
 
 impl MentionPayload {
@@ -1941,6 +1942,7 @@ impl MentionPayload {
     const SET_MARK: u32 = 1 << 31;
     const CARRIED_MARK: u32 = 1 << 30;
     const LAST_SEEN_MARK: u32 = 1 << 29;
+    const RESOLVED_MARK: u32 = 1 << 27;
 
     #[must_use]
     pub fn named(spelling: impl Into<String>) -> Self {
@@ -1954,6 +1956,7 @@ impl MentionPayload {
             attribute_intent,
             attribute_recorded_at: None,
             last_seen_at: None,
+            resolved_from: None,
         }
     }
 
@@ -1967,6 +1970,17 @@ impl MentionPayload {
         &self.attribute_intent
     }
 
+    #[must_use]
+    pub fn with_resolved_from(mut self, span: brain_core::time::Span) -> Self {
+        self.resolved_from = Some(span);
+        self
+    }
+
+    #[must_use]
+    pub const fn resolved_from(&self) -> Option<brain_core::time::Span> {
+        self.resolved_from
+    }
+
     /// Carry a replaced attribute write at its original record time.
     #[must_use]
     pub fn with_carried_attributes(spelling: &str, recorded_at: u64, attributes: Vec<u8>) -> Self {
@@ -1975,6 +1989,7 @@ impl MentionPayload {
             attribute_intent: AttributeIntent::Set(attributes),
             attribute_recorded_at: Some(recorded_at),
             last_seen_at: None,
+            resolved_from: None,
         }
     }
 
@@ -2005,7 +2020,7 @@ impl MentionPayload {
     }
 
     /// Encode the marked spelling length, spelling, optional last-seen timestamp,
-    /// and, for an attribute write, its optional carried timestamp, byte length and bytes.
+    /// resolved citation span, and any attribute write.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let (mark, attributes) = match &self.attribute_intent {
@@ -2026,19 +2041,30 @@ impl MentionPayload {
         };
         let n = u32::try_from(self.spelling.len())
             .unwrap_or(u32::MAX)
-            .min(Self::UNCHANGED_MARK - 1);
+            .min(Self::RESOLVED_MARK - 1);
         let n = self.spelling.floor_char_boundary(n as usize);
         let attribute_len = if mark == Self::SET_MARK {
             8 + attributes.len()
         } else {
             0
         };
-        let capacity = 4 + n + last_seen_len + timestamp_len + attribute_len;
+        let (resolution_mark, resolution_len) = if self.resolved_from.is_some() {
+            (Self::RESOLVED_MARK, 8)
+        } else {
+            (0, 0)
+        };
+        let capacity = 4 + n + last_seen_len + timestamp_len + attribute_len + resolution_len;
         let mut out = Vec::with_capacity(capacity);
-        out.extend_from_slice(&(n as u32 | mark | carried | last_seen_mark).to_be_bytes());
+        out.extend_from_slice(
+            &(n as u32 | mark | carried | last_seen_mark | resolution_mark).to_be_bytes(),
+        );
         out.extend_from_slice(&self.spelling.as_bytes()[..n]);
         if let Some(last_seen_at) = self.last_seen_at {
             out.extend_from_slice(&last_seen_at.to_be_bytes());
+        }
+        if let Some(span) = self.resolved_from {
+            out.extend_from_slice(&span.start().to_be_bytes());
+            out.extend_from_slice(&span.end().to_be_bytes());
         }
         if let Some(timestamp) = timestamp {
             out.extend_from_slice(&timestamp);
@@ -2067,7 +2093,7 @@ impl MentionPayload {
         if is_set == unchanged || (is_carried && !is_set) {
             return Err(MentionKeyError::Unreadable);
         }
-        let n = header & (Self::UNCHANGED_MARK - 1);
+        let n = header & (Self::RESOLVED_MARK - 1);
         let (spelling, bytes) = bytes
             .split_at_checked(n as usize)
             .ok_or(MentionKeyError::Unreadable)?;
@@ -2078,6 +2104,20 @@ impl MentionPayload {
                 .split_first_chunk()
                 .ok_or(MentionKeyError::Unreadable)?;
             (Some(u64::from_be_bytes(*timestamp)), rest)
+        } else {
+            (None, bytes)
+        };
+        let (resolved_from, bytes) = if header & Self::RESOLVED_MARK != 0 {
+            let (start, bytes) = bytes
+                .split_first_chunk()
+                .ok_or(MentionKeyError::Unreadable)?;
+            let (end, rest) = bytes
+                .split_first_chunk()
+                .ok_or(MentionKeyError::Unreadable)?;
+            let span =
+                brain_core::time::Span::new(u32::from_be_bytes(*start), u32::from_be_bytes(*end))
+                    .map_err(|_| MentionKeyError::Unreadable)?;
+            (Some(span), rest)
         } else {
             (None, bytes)
         };
@@ -2107,6 +2147,7 @@ impl MentionPayload {
             attribute_intent,
             attribute_recorded_at,
             last_seen_at,
+            resolved_from,
         })
     }
 }

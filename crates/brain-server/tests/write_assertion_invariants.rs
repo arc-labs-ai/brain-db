@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason, ComposeDisposition,
-    ComposeReason, TimeRejectionPath,
+    ComposeReason,
 };
 use brain_core::nodes::relation::GenericRelationSlot;
 use brain_core::nodes::source_context::SourceIdentity;
@@ -13,7 +13,7 @@ use brain_core::nodes::{
     CreatedAt, PredicateResolution, Recurrence, Source, SourceContext, SourceContextParts,
     StructuralSlot, Zone,
 };
-use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision};
+use brain_core::time::{CivilDateTime, TimePoint, TimePrecision};
 use brain_core::MemoryId;
 use brain_protocol::ops::assertion_read::{
     AdmitReceiptView, AssertionFallbackView, AssertionFillerView, AssertionInspectRow,
@@ -111,10 +111,6 @@ fn time_slot(
     }}})
 }
 
-fn before_created_at(offset: &str) -> Value {
-    json!({"target": "created_at", "relation": "before", "offset": {"exact": offset}})
-}
-
 fn movement(prompt: &Value) -> Value {
     let mut row = declared_candidate(
         prompt,
@@ -128,16 +124,13 @@ fn movement(prompt: &Value) -> Value {
             ("destination", entity_finding(prompt, "beach")),
         ],
     );
-    row["span"] = json!(quote(
-        BEACH_TRIP_TURN,
-        "I took my turtles to the beach in Tampa yesterday"
-    ));
+    row["text"] = json!("I took my turtles to the beach in Tampa yesterday");
     row["circumstances"] = json!([time_slot(
         "yesterday",
         finding(prompt, "yesterday"),
         Some("2022-11-10"),
         "day",
-        before_created_at("P1D"),
+        json!("one day before source creation"),
     )]);
     row
 }
@@ -149,11 +142,13 @@ fn relationship(
     endpoints: &[(&str, &str); 2],
 ) -> Value {
     let bindings = endpoints.map(|(role, surface)| (role, entity_finding(prompt, surface)));
-    declared_candidate(prompt, predicate, surface, AssertionKind::State, &bindings)
+    let mut row = declared_candidate(prompt, predicate, surface, AssertionKind::State, &bindings);
+    row["text"] = json!(surface);
+    row
 }
 
 fn ownership(prompt: &Value) -> Value {
-    declared_candidate(
+    let mut row = declared_candidate(
         prompt,
         "assertions:owns",
         "my",
@@ -162,7 +157,9 @@ fn ownership(prompt: &Value) -> Value {
             ("holding", entity_finding(prompt, "turtles")),
             ("owner", source_person("creator")),
         ],
-    )
+    );
+    row["text"] = json!("my turtles");
+    row
 }
 
 fn beach_trip_detections() -> [(&'static str, &'static str); 4] {
@@ -175,7 +172,7 @@ fn beach_trip_detections() -> [(&'static str, &'static str); 4] {
 }
 
 #[tokio::test]
-async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
+async fn turn_angles_bind_to_declared_and_source_roles() {
     const ADDRESSED: &str = "You moved the crate.";
     let script = Script::new().await;
     let detections = [
@@ -204,13 +201,9 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
                 ),
             ],
         );
-        state["span"] = json!(quote(
-            BEACH_TRIP_TURN,
-            "They always bring me peace in the craziness of life"
-        ));
+        state["text"] = json!("They always bring me peace in the craziness of life");
         state["recurrence"] = json!("recurring");
-        let mut possession = ownership(prompt);
-        possession["span"] = json!(quote(BEACH_TRIP_TURN, "my turtles"));
+        let possession = ownership(prompt);
         vec![
             event,
             state,
@@ -246,7 +239,6 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
         panic!("{view:?}");
     };
     let nate = client.extracted_entity(SPACE, "Nate").await.0;
-    let joanna = client.extracted_entity(SPACE, "Joanna").await.0;
     let turtles = client.extracted_entity(SPACE, "turtles").await.0;
     let beach = client.extracted_entity(SPACE, "beach").await.0;
     let tampa = client.extracted_entity(SPACE, "Tampa").await.0;
@@ -296,6 +288,9 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
         .find(|row| row.span == quote(BEACH_TRIP_TURN, "Joanna"))
         .unwrap();
     assert!(unused.rows().contains(&uncited.id));
+    let joanna = client.resolve(SPACE, "Joanna", 0).await;
+    assert!(joanna.candidate_ids.is_empty());
+    assert_eq!(joanna.resolved_entity, [0; 16]);
 
     let addressed_source = source(ADDRESSED, None, Some("Nate"), Some("Lena"));
     let memory = encode(&mut client, ADDRESSED, Some(addressed_source)).await;
@@ -304,9 +299,9 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
         panic!("{inspected:?}");
     };
     let lena = client.extracted_entity(SPACE, "Lena").await.0;
-    assert_ne!(lena, joanna);
+    assert_ne!(lena, nate);
     assert_entity(&addressed.roles()[0], lena, Citation::PrimaryAudience);
-    assert_eq!(script.calls(), 2);
+    assert_eq!(script.calls(), 3);
     server.stop().await;
 }
 
@@ -375,16 +370,10 @@ async fn assertion_times_anchor_on_source_creation() {
         panic!("expected completed composition");
     };
     assert_eq!(used.rows().len(), 3);
-    assert!(used.rows().contains(&time_finding.id));
-    assert_eq!(unused.rows().len(), 1);
+    assert_eq!(unused.rows(), &[time_finding.id]);
     assert_eq!(
-        findings
-            .rows()
-            .iter()
-            .find(|row| row.id == unused.rows()[0])
-            .unwrap()
-            .span,
-        quote(BEACH_TRIP_TURN, "Tampa")
+        time.explanation.as_ref().unwrap().anchor.as_deref(),
+        Some("one day before source creation")
     );
     assert_eq!(outcomes.rows()[0].outcome, ComposeDisposition::Decoded);
     let AdmitReceiptView::Completed { outcomes, .. } = &receipt.admit else {
@@ -398,58 +387,64 @@ async fn assertion_times_anchor_on_source_creation() {
     let event_assertion = row.assertion_id;
 
     const UNKNOWN: &str = "Élan moved last spring without a timestamp.";
-    script.set(UNKNOWN, &[], |_| {
-        let plain = candidate(UNKNOWN, "moved", AssertionKind::Event);
-        let mut anchored = plain.clone();
+    script.set(UNKNOWN, &[], |prompt| {
+        let mut plain = candidate(UNKNOWN, "moved", AssertionKind::Event);
+        plain["text"] = json!("Élan moved");
+        let mut anchored = candidate(UNKNOWN, "moved", AssertionKind::Event);
+        anchored["text"] = json!("moved last spring");
         anchored["circumstances"] = json!([time_slot(
             "last spring",
-            json!(quote(UNKNOWN, "last spring")),
-            None,
+            Value::Null,
+            prompt["source"]["created_at"].as_str().map(|_| "2024-21"),
             "season",
-            before_created_at("P1Y")
+            json!("the preceding spring relative to source creation"),
         )]);
-        let mut unsupported = plain.clone();
+        let mut unsupported = candidate(UNKNOWN, "timestamp", AssertionKind::Event);
+        unsupported["text"] = json!("without a timestamp");
         unsupported["circumstances"] = json!([time_slot(
-            "last spring",
-            json!(quote(UNKNOWN, "last spring")),
+            "without a timestamp",
+            Value::Null,
             None,
-            "season",
-            Value::Null
+            "unknown",
+            json!("no dated anchor in the text"),
         )]);
-        let mut bad_span = plain.clone();
-        bad_span["span"] = json!(Span::new(1, 3).unwrap());
-        vec![plain, anchored, bad_span, unsupported]
+        let mut bad_quote = plain.clone();
+        bad_quote["text"] = json!("Élan moved yesterday");
+        vec![plain, anchored, bad_quote, unsupported]
     });
     let memory = encode(&mut client, UNKNOWN, None).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let rows = assertions(&inspected);
     assert!(inspected.artifact.record.as_ref().unwrap().ingested_at > 0);
     assert_eq!(inspected.artifact.record.as_ref().unwrap().created_at, None);
-    assert!(rows.assertions()[0].time().is_none());
-    assert_unresolved_time(&rows.assertions()[1]);
-    let AdmitReceiptView::Completed {
-        outcomes,
-        diagnostics,
-        ..
-    } = &rows.receipt.as_ref().unwrap().admit
-    else {
-        panic!("admission receipt missing");
-    };
-    let [_, _, unsupported] = rows.assertions() else {
+    let [plain, anchored, unsupported] = rows.assertions() else {
         panic!("{rows:?}");
     };
+    assert_unresolved_time(plain);
+    assert!(plain.time().unwrap().span.is_none());
+    assert_unresolved_time(anchored);
     assert_unresolved_time(unsupported);
+    assert_eq!(
+        anchored
+            .time()
+            .unwrap()
+            .explanation
+            .as_ref()
+            .unwrap()
+            .anchor
+            .as_deref(),
+        Some("the preceding spring relative to source creation")
+    );
+    let AdmitReceiptView::Completed { outcomes, .. } = &rows.receipt.as_ref().unwrap().admit else {
+        panic!("admission receipt missing");
+    };
     assert_eq!(outcomes.rows().len(), 4);
     assert_eq!(
         outcomes.rows()[2].disposition,
         AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-            ComposeReason::MalformedCitation
-        ))
+            ComposeReason::QuoteNotFound
+        ),)
     );
-    assert!(diagnostics.rows().iter().any(|diagnostic| {
-        diagnostic.0.ordinal == outcomes.rows()[1].ordinal
-            && diagnostic.0.kind == AdmissionDiagnosticKind::MissingTimeAnchor
-    }));
 
     let anchor = source(
         UNKNOWN,
@@ -462,18 +457,12 @@ async fn assertion_times_anchor_on_source_creation() {
     let [plain, anchored, unsupported] = assertions(&inspected).assertions() else {
         panic!("{inspected:?}");
     };
-    assert!(plain.time().is_none());
-    assert_unresolved_time(anchored);
+    assert_unresolved_time(plain);
+    let season = anchored.time().unwrap();
+    assert_eq!(season.value.as_deref(), Some("2024-21"));
+    assert_eq!(season.precision, TimePrecision::Season);
+    assert_eq!(season.span, Some(quote(UNKNOWN, "last spring")));
     assert_unresolved_time(unsupported);
-    let AdmitReceiptView::Completed { diagnostics, .. } =
-        &assertions(&inspected).receipt.as_ref().unwrap().admit
-    else {
-        panic!("{inspected:?}");
-    };
-    assert!(diagnostics.rows().iter().any(|diagnostic| {
-        diagnostic.0.ordinal == anchored.assertion_id.ordinal()
-            && diagnostic.0.kind == AdmissionDiagnosticKind::UnresolvedTimeAnchor
-    }));
     server.stop().await;
     let (_, records) = support_derived::active_records(dir.path(), SPACE, None);
     let db = brain_metadata::MetadataDb::open(records).unwrap();
@@ -506,16 +495,15 @@ async fn every_candidate_is_admitted_or_receipted() {
                 Value::Null
             )]);
             let mut malformed = good.clone();
-            malformed["circumstances"][0]["value"]["time"]["anchor"] =
-                json!({"target": false, "relation": "before", "offset": null});
-            let mut bad_ref = good.clone();
-            bad_ref["span"] = json!({"span_id": 999});
-            let mut duplicate_role = good.clone();
-            duplicate_role["roles"] = json!([
-                {"slot": "origin", "value": literal(TEXT, "awning")},
-                {"slot": "origin", "value": literal(TEXT, "awning")}
-            ]);
-            vec![good, malformed, bad_ref, duplicate_role, json!(false)]
+            malformed["circumstances"][0]["value"]["time"]["value"] = json!("2026-02-30");
+            let mut bad_quote = good.clone();
+            bad_quote["text"] = json!("Élan moved yesterday underneath the awning.");
+            let mut bad_role = good.clone();
+            bad_role["roles"] = json!([{
+                "slot": "origin",
+                "value": {"literal": {"text": "threshold", "citation": {"quote": "threshold"}}}
+            }]);
+            vec![good, malformed, bad_quote, bad_role, json!(false)]
         },
     );
     let dir = tempfile::tempdir().unwrap();
@@ -544,27 +532,22 @@ async fn every_candidate_is_admitted_or_receipted() {
             .unwrap()
             .id
     };
-    assert_eq!(used.rows(), &[finding("yesterday")]);
-    assert_eq!(unused.rows(), &[finding("awning")]);
+    assert_eq!(used.rows(), &[finding("awning")]);
+    assert_eq!(unused.rows(), &[finding("yesterday")]);
     let actual = outcomes.rows();
     assert_eq!(actual.len(), 5);
     assert_eq!(actual[0].outcome, ComposeDisposition::Decoded);
-    assert_eq!(
-        actual[1].time_path,
-        Some(TimeRejectionPath::for_field("anchor.target"))
-    );
-    assert_eq!(
-        actual[2].outcome,
-        ComposeDisposition::Rejected(ComposeReason::MalformedCitation)
-    );
-    assert_eq!(
-        actual[3].outcome,
-        ComposeDisposition::Rejected(ComposeReason::InvalidSlot)
-    );
-    assert_eq!(
-        actual[4].outcome,
-        ComposeDisposition::Rejected(ComposeReason::MalformedCandidate)
-    );
+    let refused = [
+        (ComposeReason::InvalidEdtf, "facts[1].time.value"),
+        (ComposeReason::QuoteNotFound, "facts[2].quote"),
+        (ComposeReason::QuoteNotFound, "facts[3].roles[0].quote"),
+        (ComposeReason::InvalidSchema, "facts[4]"),
+    ];
+    for (row, (reason, path)) in actual[1..].iter().zip(refused) {
+        let refusal = row.outcome.refusal().unwrap();
+        assert_eq!(refusal.reason(), reason);
+        assert_eq!(refusal.path().to_string(), path);
+    }
     let AdmitReceiptView::Completed {
         outcomes,
         downgrades,
@@ -580,13 +563,13 @@ async fn every_candidate_is_admitted_or_receipted() {
         AdmissionDisposition::Admitted(view.assertions()[0].assertion_id)
     );
     for (compose, admit) in actual[1..].iter().zip(&outcomes.rows()[1..]) {
-        let ComposeDisposition::Rejected(reason) = compose.outcome else {
+        let Some(refusal) = compose.outcome.refusal() else {
             panic!("{compose:?}")
         };
         assert_eq!(admit.ordinal, compose.ordinal);
         assert_eq!(
             admit.disposition,
-            AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(reason))
+            AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(refusal.reason()))
         );
     }
     assert!(downgrades.rows().is_empty());
@@ -620,8 +603,9 @@ async fn literals_never_become_entities() {
                 ],
             );
             let mut unsupported = candidate(BEACH_TRIP_TURN, "bring", AssertionKind::State);
+            unsupported["text"] = json!("bring me peace");
             unsupported["roles"] = json!([
-                {"slot": "object", "value": entity_finding(prompt, "peace")}
+                {"slot": "object", "value": literal(BEACH_TRIP_TURN, "peace")}
             ]);
             vec![declared, unsupported]
         },
@@ -631,7 +615,7 @@ async fn literals_never_become_entities() {
     let memory = encode(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let view = assertions(&inspected);
-    let [row] = view.assertions() else {
+    let [row, without_referent] = view.assertions() else {
         panic!("{view:?}")
     };
     assert!(matches!(
@@ -658,7 +642,7 @@ async fn literals_never_become_entities() {
     else {
         panic!("admission receipt missing");
     };
-    let [accepted, refused] = outcomes.rows() else {
+    let [accepted, literal_only] = outcomes.rows() else {
         panic!("{outcomes:?}");
     };
     assert_eq!(
@@ -666,10 +650,16 @@ async fn literals_never_become_entities() {
         AdmissionDisposition::Admitted(row.assertion_id)
     );
     assert_eq!(
-        refused.disposition,
-        AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-            ComposeReason::MalformedCitation
-        ))
+        literal_only.disposition,
+        AdmissionDisposition::Admitted(without_referent.assertion_id)
+    );
+    let [object] = without_referent.roles() else {
+        panic!("{without_referent:?}");
+    };
+    assert_eq!(object.value, AssertionValueView::Literal("peace".into()));
+    assert_eq!(
+        object.citation,
+        Citation::Span(quote(BEACH_TRIP_TURN, "peace"))
     );
     assert!(downgrades.rows().is_empty());
     for surface in ["peace", "in the craziness of life", "moments of joy"] {
@@ -708,7 +698,20 @@ async fn predicates_resolve_to_declared_vocabulary() {
     const OPEN_DEFINITION: &str = "Provide standby capacity for another unit.";
     let script = Script::new().await;
     for &(_, text, surface, kind) in LEXICAL_CASES {
-        script.set(text, &[], move |_| vec![candidate(text, surface, kind)]);
+        script.set(text, &[], move |_| {
+            let mut row = candidate(text, surface, kind);
+            if kind == AssertionKind::State {
+                row["circumstances"] = json!([time_slot(
+                    "",
+                    Value::Null,
+                    Some("2026-12-15"),
+                    "day",
+                    json!("as of source creation"),
+                )]);
+                row["circumstances"][0]["value"]["time"]["text"] = Value::Null;
+            }
+            vec![row]
+        });
     }
     script.set(
         OPEN_SOURCE,
@@ -749,7 +752,15 @@ async fn predicates_resolve_to_declared_vocabulary() {
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
     for &(id, text, surface, kind) in LEXICAL_CASES {
-        let memory = encode(&mut client, text, None).await;
+        let context = (kind == AssertionKind::State).then(|| {
+            source(
+                text,
+                Some(floating_created_at(date(2026, 12, 15, 8, 0))),
+                None,
+                None,
+            )
+        });
+        let memory = encode(&mut client, text, context).await;
         let inspected = settled(&mut client, &mut events, memory).await;
         let [row] = assertions(&inspected).assertions() else {
             panic!("{id}: {inspected:?}")
@@ -757,8 +768,10 @@ async fn predicates_resolve_to_declared_vocabulary() {
         let predicate = row.predicate.as_ref().unwrap();
         assert_eq!(row.fallback, AssertionFallbackView::Open, "{id}");
         assert_eq!(predicate.resolution, PredicateResolution::Open, "{id}");
-        assert_eq!(predicate.text.as_deref(), Some(surface), "{id}");
-        assert_eq!(predicate.span, Some(quote(text, surface)), "{id}");
+        assert_eq!(predicate.base_form.as_ref(), surface, "{id}");
+        let unique = text.match_indices(surface).count() == 1;
+        assert_eq!(predicate.text.as_deref(), unique.then_some(surface), "{id}");
+        assert_eq!(predicate.span, unique.then(|| quote(text, surface)), "{id}");
         assert_eq!(row.kind, kind, "{id}");
         if id == "F10" {
             assert!(
@@ -790,8 +803,8 @@ async fn predicates_resolve_to_declared_vocabulary() {
     assert_eq!(predicate.resolution, PredicateResolution::Open);
     assert_eq!(predicate.base_form.as_ref(), OPEN_BASE_FORM);
     assert_eq!(predicate.definition.as_ref(), OPEN_DEFINITION);
-    assert_eq!(predicate.text.as_deref(), Some("backs up"));
-    assert_eq!(predicate.span, Some(quote(OPEN_SOURCE, "backs up")));
+    assert_eq!(open.span.slice(OPEN_SOURCE).unwrap(), OPEN_EVIDENCE);
+    assert_eq!(predicate.span, None);
     assert_eq!(
         unstructured.fallback,
         AssertionFallbackView::Unstructured { created_at: None }
@@ -823,13 +836,15 @@ async fn predicates_resolve_to_declared_vocabulary() {
     };
     assert_eq!((edge.from_entity, edge.to_entity), (rotor, pump));
     assert_eq!(edge.identity.relation_type, "assertions:part_of");
-    let AdmitReceiptView::Completed { outcomes, .. } = &view.receipt.as_ref().unwrap().admit else {
+    let AdmitReceiptView::Completed { diagnostics, .. } = &view.receipt.as_ref().unwrap().admit
+    else {
         panic!("{view:?}")
     };
-    assert_eq!(
-        outcomes.rows()[1].disposition,
-        AdmissionDisposition::Dropped(AdmissionReason::InvalidLink)
-    );
+    assert!(row.links().is_empty());
+    assert!(diagnostics
+        .rows()
+        .iter()
+        .any(|row| row.0.kind == AdmissionDiagnosticKind::MissingFactLink));
     server.stop().await;
 
     let (identity, records) = support_derived::active_records(dir.path(), SPACE, None);
@@ -1132,7 +1147,7 @@ async fn memory_fields_not_in_text() {
     const EVIDENCE: &str = "Pump P7 shut down";
     script.set(UTTERANCE, &[], |_| {
         let mut row = candidate(UTTERANCE, "shut down", AssertionKind::Event);
-        row["span"] = json!(quote(UTTERANCE, EVIDENCE));
+        row["text"] = json!(EVIDENCE);
         vec![row]
     });
     let memory = encode(&mut client, UTTERANCE, None).await;

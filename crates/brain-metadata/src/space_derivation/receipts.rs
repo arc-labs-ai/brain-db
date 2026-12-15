@@ -2,8 +2,8 @@
 
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AdmitRows,
-    AssertionSetRows, ComposeDisposition, ComposeReason, ComposedAssertions, DerivationError,
-    DerivationReceipt, DetectedSpans, SchemaGenerationId, SlotDowngrade, StageState,
+    AssertionSetRows, ComposeDisposition, ComposedAssertions, DerivationError, DerivationReceipt,
+    DetectedSpans, SchemaGenerationId, SlotDowngrade, StageState,
 };
 use brain_protocol::ops::assertion_read::{
     AdmissionDiagnosticView, AdmitReceiptRowView, AdmitReceiptView, AssertionReadError,
@@ -16,21 +16,30 @@ pub fn complete_admission(
     composed: &ComposedAssertions,
     mut outcomes: Vec<AdmitReceiptRow>,
     downgrades: Vec<SlotDowngrade>,
-    diagnostics: Vec<AdmissionDiagnostic>,
+    mut diagnostics: Vec<AdmissionDiagnostic>,
 ) -> Result<DerivationReceipt, DerivationError> {
     let compose = composed.receipt_rows(findings)?;
     outcomes.extend(compose.outcomes().iter().filter_map(|row| {
-        let ComposeDisposition::Rejected(reason) = row.outcome else {
+        let ComposeDisposition::Refused(refusal) = row.outcome else {
             return None;
         };
         Some(AdmitReceiptRow {
             ordinal: row.ordinal,
-            disposition: AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(reason)),
+            disposition: AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                refusal.reason(),
+            )),
         })
+    }));
+    diagnostics.extend(composed.diagnostics().iter().filter(|diagnostic| {
+        diagnostic.kind.is_repair()
+            || outcomes.iter().any(|row| {
+                row.ordinal == diagnostic.ordinal
+                    && matches!(row.disposition, AdmissionDisposition::Admitted(_))
+            })
     }));
     let admit = AdmitRows::new(outcomes, downgrades, diagnostics)?;
     DerivationReceipt::new(
-        StageState::Completed(findings.clone().into_findings()),
+        findings.clone().into_receipt(),
         StageState::Completed(compose),
         StageState::Completed(admit),
     )
@@ -67,19 +76,10 @@ pub fn project_stage_receipt(
         StageState::Completed(rows) => ComposeReceiptView::Completed {
             used: project_rows(rows.used(), limit, |id| id.0)?,
             unused: project_rows(rows.unused(), limit, |id| id.0)?,
-            outcomes: project_rows(rows.outcomes(), limit, |row| {
-                let (outcome, time_path) = match row.outcome {
-                    ComposeDisposition::Rejected(ComposeReason::MalformedTimeAt(path)) => (
-                        ComposeDisposition::Rejected(ComposeReason::MalformedTime),
-                        Some(path),
-                    ),
-                    outcome => (outcome, None),
-                };
-                ComposeReceiptRowView {
-                    ordinal: row.ordinal,
-                    outcome,
-                    time_path,
-                }
+            outcomes: project_rows(rows.outcomes(), limit, |row| ComposeReceiptRowView {
+                ordinal: row.ordinal,
+                outcome: row.outcome,
+                time_path: None,
             })?,
         },
     };
@@ -89,14 +89,7 @@ pub fn project_stage_receipt(
         StageState::Completed(rows) => AdmitReceiptView::Completed {
             outcomes: project_rows(rows.outcomes(), limit, |row| AdmitReceiptRowView {
                 ordinal: row.ordinal,
-                disposition: match row.disposition {
-                    AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-                        ComposeReason::MalformedTimeAt(_),
-                    )) => AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-                        ComposeReason::MalformedTime,
-                    )),
-                    disposition => disposition,
-                },
+                disposition: row.disposition,
             })?,
             downgrades: project_rows(rows.downgrades(), limit, |row| SlotDowngradeView {
                 ordinal: row.ordinal,

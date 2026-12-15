@@ -129,12 +129,14 @@ pub enum FuzzyVerdict {
 pub enum ProposalRule {
     /// The extraction-time fuzzy search ([`entity_fuzzy_candidates`]).
     Extraction = 1,
+    ResolvedAlias = 2,
 }
 
 impl ProposalRule {
     fn from_byte(b: u8) -> Result<Self, MergeProposalError> {
         match b {
             1 => Ok(Self::Extraction),
+            2 => Ok(Self::ResolvedAlias),
             other => Err(MergeProposalError::UnknownRule(other)),
         }
     }

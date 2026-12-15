@@ -1,3 +1,5 @@
+use super::fact_validation::{fact_path, ValidationPath};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -5,23 +7,22 @@ use std::pin::Pin;
 use std::time::Instant;
 
 use brain_core::nodes::assertion_derivation::{
-    AssertionCandidate, AssertionSchema, CandidateAttributionAgent, CandidateEntityRef,
-    CandidateOutcome, CandidatePredicate, CandidateQuantity, CandidateQuantityOf, CandidateRef,
-    CandidateSlot, CitationRef, ComposeFailure, ComposeLimits, ComposeReason, ComposedAssertions,
-    ComposedCandidate, DerivationError, DetectFailure, DetectedMatch, DetectedSpan, DetectedSpans,
-    DetectionLabels, LabelGroupKind, SchemaGenerationId, SpanId, TimeRejectionPath,
-    VerifiedCitation, MAX_DERIVATION_CANDIDATES,
+    AssertionCandidate, AssertionPredicateDef, AssertionSchema, CandidateAttributionAgent,
+    CandidateEntityRef, CandidateOutcome, CandidatePredicate, CandidateQuantity,
+    CandidateQuantityOf, CandidateRef, CandidateSlot, CitationRef, ComposeFailure, ComposeLimits,
+    ComposeReason, ComposeRefusal, ComposedAssertions, ComposedCandidate, DerivationError,
+    DetectFailure, DetectedMatch, DetectedSpan, DetectedSpans, DetectionLabels, FactField,
+    FactFieldPath, LabelGroupKind, SchemaGenerationId, VerifiedCitation, MAX_DERIVATION_CANDIDATES,
 };
-use brain_core::nodes::{AssertionTimeBounds, PredicateResolution, SourceContext};
+use brain_core::nodes::{PredicateResolution, SourceContext};
 use brain_core::time::Span;
 use brain_core::MemoryId;
 use brain_llm::client::{ProviderCallDetail, ProviderCallDiagnostics};
 
+mod pipeline;
 mod windows;
-pub use windows::{compose_windows, ComposeWindowLimits, ComposeWindowsError};
-
-const MAX_CARRIED_ENTITIES: usize = 12;
-const MAX_CARRIED_TIMES: usize = 8;
+pub use pipeline::{compose_windows, extract_assertions, ComposeWindowsError, ExtractionPlan};
+pub use windows::{sentence_spans, CodePoints, ComposeWindowLimits, DEFAULT_COMPOSE_WINDOW_TOKENS};
 
 pub type StageFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
@@ -32,6 +33,13 @@ pub struct StageOutput<T> {
 }
 
 impl<T> StageOutput<T> {
+    pub fn map_value<U>(self, map: impl FnOnce(T) -> U) -> StageOutput<U> {
+        StageOutput {
+            schema_generation_id: self.schema_generation_id,
+            value: map(self.value),
+        }
+    }
+
     #[must_use]
     pub const fn schema_generation_id(&self) -> SchemaGenerationId {
         self.schema_generation_id
@@ -106,7 +114,10 @@ pub struct ComposeInput<'a> {
     schema: &'a AssertionSchema,
     deadline: Instant,
     limits: ComposeStageLimits,
-    window: Option<ComposeWindowContext<'a>>,
+    window: Option<Span>,
+    detection: Option<&'a OnceCell<Result<StageOutput<DetectedSpans>, DetectFailure>>>,
+    followup: Option<Followup<'a>>,
+    planned: Option<&'a [Span]>,
     failure_observer: Option<&'a dyn Fn(ComposeCallFailure)>,
     provider_diagnostics: Option<&'a ProviderCallDiagnostics>,
 }
@@ -122,11 +133,9 @@ pub struct ComposeCallFailure {
 }
 
 #[derive(Clone, Copy)]
-struct ComposeWindowContext<'a> {
-    span: Span,
-    findings: &'a [DetectedSpan],
-    entities: &'a [DetectedSpan],
-    times: &'a [(u32, AssertionTimeBounds)],
+pub struct Followup<'a> {
+    pub targets: &'a [DetectedSpan],
+    pub prior: &'a [ComposedCandidate],
 }
 
 impl<'a> ComposeInput<'a> {
@@ -149,6 +158,9 @@ impl<'a> ComposeInput<'a> {
             deadline,
             limits,
             window: None,
+            detection: None,
+            followup: None,
+            planned: None,
             failure_observer: None,
             provider_diagnostics: None,
         })
@@ -167,18 +179,15 @@ impl<'a> ComposeInput<'a> {
 
     #[must_use]
     pub fn text(&self) -> &'a str {
-        self.window.as_ref().map_or(self.text, |window| {
-            window
-                .span
-                .slice(self.text)
+        self.window.map_or(self.text, |span| {
+            span.slice(self.text)
                 .expect("window follows sentence boundaries")
         })
     }
 
-    /// The offset of the window text in the source's UTF-8 bytes.
     #[must_use]
-    pub fn text_start(&self) -> u32 {
-        self.window.as_ref().map_or(0, |window| window.span.start())
+    pub const fn window_span(&self) -> Option<Span> {
+        self.window
     }
 
     #[must_use]
@@ -198,38 +207,42 @@ impl<'a> ComposeInput<'a> {
 
     #[must_use]
     pub fn window_findings(&self) -> &'a [DetectedSpan] {
-        self.window
-            .as_ref()
-            .map_or(self.findings.as_slice(), |window| window.findings)
+        let rows = self.findings().as_slice();
+        self.window.map_or(rows, |span| {
+            let start = rows.partition_point(|hit| hit.span.start() < span.start());
+            let end = rows.partition_point(|hit| hit.span.start() < span.end());
+            &rows[start..end]
+        })
+    }
+
+    fn findings(&self) -> &'a DetectedSpans {
+        self.detection
+            .and_then(OnceCell::get)
+            .and_then(|result| result.as_ref().ok())
+            .map_or(self.findings, StageOutput::value)
     }
 
     #[must_use]
-    pub fn carried_entities(&self) -> &'a [DetectedSpan] {
-        self.window.as_ref().map_or(&[], |window| window.entities)
+    pub const fn followup(&self) -> Option<Followup<'a>> {
+        self.followup
     }
 
     #[must_use]
-    pub fn carried_times(&self) -> &'a [(u32, AssertionTimeBounds)] {
-        self.window.as_ref().map_or(&[], |window| window.times)
+    pub fn prior_id(&self, label: &str) -> Option<u32> {
+        let id = label.strip_prefix('f')?.parse::<u32>().ok()?;
+        self.followup?
+            .prior
+            .iter()
+            .any(|row| row.ordinal == id && matches!(row.outcome, CandidateOutcome::Decoded(_)))
+            .then_some(id)
     }
 
     pub fn verify_citation(
         &self,
         citation: CitationRef,
     ) -> Result<VerifiedCitation<'a>, ComposeReason> {
-        if let Some(window) = &self.window {
-            let visible = match citation {
-                CitationRef::Finding(id) => {
-                    self.local_finding(id) || window.entities.iter().any(|entity| entity.id == id)
-                }
-                CitationRef::Text(span) => self.local_span(span),
-            };
-            if !visible {
-                return Err(ComposeReason::MalformedCitation);
-            }
-        }
         citation
-            .verify(self.findings, self.text)
+            .verify(self.findings(), self.text)
             .map_err(|_| ComposeReason::MalformedCitation)
     }
 
@@ -238,31 +251,47 @@ impl<'a> ComposeInput<'a> {
         citation: CitationRef,
     ) -> Result<VerifiedCitation<'a>, ComposeReason> {
         let verified = self.verify_citation(citation)?;
-        if !self.local_span(verified.span())
-            || verified
-                .finding()
-                .is_some_and(|row| !self.local_finding(row.id))
+        if self
+            .window
+            .is_some_and(|span| !windows::contains(span, verified.span()))
         {
             return Err(ComposeReason::MalformedCitation);
         }
         Ok(verified)
     }
 
-    fn local_finding(&self, id: SpanId) -> bool {
-        self.window_findings()
-            .binary_search_by_key(&id, |row| row.id)
-            .is_ok()
-    }
-
-    fn local_span(&self, span: Span) -> bool {
-        self.window.as_ref().is_none_or(|window| {
-            span.start() >= window.span.start() && span.end() <= window.span.end()
-        })
-    }
-
     #[must_use]
     pub const fn schema(&self) -> &'a AssertionSchema {
         self.schema
+    }
+
+    #[must_use]
+    pub fn declared_predicate(
+        &self,
+        base_form: &str,
+        definition: &str,
+    ) -> Option<&'a AssertionPredicateDef> {
+        let mut named = self.schema.predicates().iter().filter(|candidate| {
+            candidate
+                .key
+                .rsplit(':')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(base_form))
+                || candidate
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(base_form))
+        });
+        if let Some(candidate) = named.next() {
+            return named.next().is_none().then_some(candidate);
+        }
+        let mut definitions = self
+            .schema
+            .predicates()
+            .iter()
+            .filter(|candidate| candidate.description.as_deref() == Some(definition));
+        let candidate = definitions.next()?;
+        definitions.next().is_none().then_some(candidate)
     }
 
     #[must_use]
@@ -293,7 +322,6 @@ impl<'a> ComposeInput<'a> {
         if candidates.len() > limits.max_candidates.min(MAX_DERIVATION_CANDIDATES) {
             return Err(ComposeFailure::LimitExceeded);
         }
-        self.check_window()?;
         let mut identities = HashSet::with_capacity(candidates.len());
         let mut duplicates = HashSet::new();
         for row in &candidates {
@@ -308,10 +336,13 @@ impl<'a> ComposeInput<'a> {
         }
         for row in &mut candidates {
             if let CandidateOutcome::Decoded(candidate) = &row.outcome {
+                let path = fact_path(row.ordinal);
                 let result = if duplicates.contains(&candidate.id()) {
-                    Err(ComposeReason::DuplicateIdentity)
+                    Err(path
+                        .field(FactField::Id)
+                        .refuse(ComposeReason::DuplicateIdentity))
                 } else {
-                    self.check_candidate(candidate)
+                    self.check_candidate(candidate, path)
                 };
                 if let Err(reason) = result {
                     row.outcome = CandidateOutcome::Rejected(reason);
@@ -347,92 +378,98 @@ impl<'a> ComposeInput<'a> {
         })
     }
 
-    fn check_window(&self) -> Result<(), ComposeFailure> {
-        let Some(window) = &self.window else {
-            return Ok(());
-        };
-        if window.entities.len() > MAX_CARRIED_ENTITIES || window.times.len() > MAX_CARRIED_TIMES {
-            return Err(ComposeFailure::LimitExceeded);
-        }
-        window
-            .span
-            .slice(self.text)
-            .map_err(|_| ComposeFailure::InvalidOutput)?;
-        if window.entities.iter().any(|entity| {
-            entity.span.end() > window.span.start()
-                || self.findings.get(entity.id) != Some(entity)
-                || self.schema.detection_labels().kind(entity.label) != Some(LabelGroupKind::Entity)
-        }) {
-            return Err(ComposeFailure::InvalidOutput);
-        }
-        Ok(())
-    }
-
-    fn check_candidate(&self, candidate: &AssertionCandidate) -> Result<(), ComposeReason> {
+    fn check_candidate(
+        &self,
+        candidate: &AssertionCandidate,
+        path: FactFieldPath,
+    ) -> Result<(), ComposeRefusal> {
         let parts = candidate.parts();
         if parts.schema_generation != self.schema.schema_generation_id() {
-            return Err(ComposeReason::SchemaMismatch);
+            return Err(path.refuse(ComposeReason::SchemaMismatch));
         }
-        self.verify_local_citation(parts.span)?;
+        self.verify_local_citation(parts.span)
+            .map_err(|reason| path.field(FactField::Quote).refuse(reason))?;
         if let Some(predicate) = &parts.predicate {
-            self.check_predicate(predicate)?;
+            self.check_predicate(predicate)
+                .map_err(|reason| path.field(FactField::Predicate).refuse(reason))?;
         }
-        for field in candidate.fields() {
-            let value = field.value();
-            match value {
-                CandidateSlot::Entity(entity) => self.check_entity(entity.reference)?,
-                CandidateSlot::Time(time) => {
-                    let malformed =
-                        || ComposeReason::MalformedTimeAt(TimeRejectionPath::for_field("span"));
-                    let span = time
-                        .citation()
-                        .map(|citation| {
-                            let verified = self
-                                .verify_local_citation(citation)
-                                .map_err(|_| malformed())?;
-                            if verified.finding().is_some_and(|finding| {
-                                self.schema.detection_labels().kind(finding.label)
-                                    != Some(LabelGroupKind::TimeExpression)
-                            }) {
-                                return Err(malformed());
-                            }
-                            Ok(verified.span())
-                        })
-                        .transpose()?;
-                    if time.value().span() != span
-                        || time.value().validate_for_text(self.text).is_err()
-                    {
-                        return Err(malformed());
+        for (group, fields) in [
+            (FactField::Roles, &parts.roles),
+            (FactField::Circumstances, &parts.circumstances),
+        ] {
+            for (index, field) in fields.iter().enumerate() {
+                let slot_path = path.field(group).item(index)?;
+                let value = field.value();
+                match value {
+                    CandidateSlot::Entity(entity) => self
+                        .check_entity(entity.reference)
+                        .map_err(|reason| slot_path.field(FactField::Quote).refuse(reason))?,
+                    CandidateSlot::Time(time) => {
+                        let malformed = || {
+                            path.field(FactField::Time)
+                                .field(FactField::Quote)
+                                .refuse(ComposeReason::MalformedTime)
+                        };
+                        let span = time
+                            .citation()
+                            .map(|citation| {
+                                let verified =
+                                    self.verify_citation(citation).map_err(|_| malformed())?;
+                                if verified.finding().is_some_and(|finding| {
+                                    self.schema.detection_labels().kind(finding.label)
+                                        != Some(LabelGroupKind::TimeExpression)
+                                }) {
+                                    return Err(malformed());
+                                }
+                                Ok(verified.span())
+                            })
+                            .transpose()?;
+                        if time.value().span() != span
+                            || time.value().validate_for_text(self.text).is_err()
+                        {
+                            return Err(malformed());
+                        }
+                    }
+                    _ => {
+                        if let Some(citation) = value.citation() {
+                            self.verify_citation(citation).map_err(|reason| {
+                                slot_path.field(FactField::Quote).refuse(reason)
+                            })?;
+                        }
                     }
                 }
-                _ => {
-                    if let Some(citation) = value.citation() {
-                        self.verify_local_citation(citation)?;
-                    }
+                if let CandidateSlot::Quantity { value, .. } = value {
+                    self.check_quantity(value)
+                        .map_err(|reason| slot_path.refuse(reason))?;
                 }
-            }
-            if let CandidateSlot::Quantity { value, .. } = value {
-                self.check_quantity(value)?;
             }
         }
         for step in &parts.attribution {
+            let source = path.field(FactField::Source);
             if let Some(span) = step.span {
-                self.verify_local_citation(span)?;
+                self.verify_citation(span)
+                    .map_err(|reason| source.refuse(reason))?;
             }
             if let CandidateAttributionAgent::Entity(reference) = &step.agent {
-                self.check_entity(*reference)?;
+                self.check_entity(*reference)
+                    .map_err(|reason| source.refuse(reason))?;
             }
         }
         for target in candidate.references() {
             match target {
-                CandidateRef::Local(0) => return Err(ComposeReason::InvalidReference),
+                CandidateRef::Local(0) => {
+                    return Err(path
+                        .field(FactField::Links)
+                        .refuse(ComposeReason::InvalidReference))
+                }
                 CandidateRef::Carried(id)
-                    if !self
-                        .carried_times()
-                        .iter()
-                        .any(|(carried, _)| *carried == id) =>
+                    if !self.followup.is_some_and(|followup| {
+                        followup.prior.iter().any(|row| row.ordinal == id)
+                    }) =>
                 {
-                    return Err(ComposeReason::InvalidReference);
+                    return Err(path
+                        .field(FactField::Links)
+                        .refuse(ComposeReason::InvalidReference));
                 }
                 _ => {}
             }
@@ -474,7 +511,7 @@ impl<'a> ComposeInput<'a> {
 
     fn check_quantity(&self, quantity: &CandidateQuantity) -> Result<(), ComposeReason> {
         for citation in quantity.citations() {
-            self.verify_local_citation(citation)?;
+            self.verify_citation(citation)?;
         }
         let parts = quantity.parts();
         if let Some(citation) = parts.spans.unit {

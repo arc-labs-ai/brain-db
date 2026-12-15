@@ -8,7 +8,7 @@ use brain_core::{
     nodes::{
         assertion_derivation::{
             AdmissionReason, AssertionPredicateDef, AssertionRowRef, AssertionSetRows,
-            CandidateSourceRole, StageState, MAX_DERIVATION_CANDIDATES,
+            CandidateSourceRole, MAX_DERIVATION_CANDIDATES,
         },
         statement::{StatementObject, StatementValue},
         Assertion, AttributionAgent, Citation, PredicateResolution, QuantityOf, StructuralSlot,
@@ -20,7 +20,7 @@ use brain_core::{
 use brain_storage::wal::payload::MAX_DERIVATION_RECORD_BYTES;
 use serde::{Deserialize, Serialize};
 
-use super::admission_bind::BoundCandidate;
+use super::admission_bind::{BoundCandidate, ResolvedAlias};
 use crate::assertion_ports::{
     prepare_effects, AdmissionInput, OwnerRefusal, PreparedAssertionEffects,
 };
@@ -48,15 +48,6 @@ pub enum MentionCitation {
     PrimaryAudience,
 }
 
-impl MentionEffect<'_> {
-    pub const fn span(&self) -> Option<Span> {
-        match self.provenance {
-            MentionCitation::Span(span) => Some(span),
-            MentionCitation::Creator | MentionCitation::PrimaryAudience => None,
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 pub struct StatementEffect {
     pub subject: EntityId,
@@ -76,6 +67,7 @@ pub struct EdgeEffect {
 pub struct AssertionEffects<'a> {
     ordinal: u32,
     pub mentions: Vec<MentionEffect<'a>>,
+    pub aliases: Cow<'a, [ResolvedAlias]>,
     pub statement: Option<StatementEffect>,
     pub edge: Option<EdgeEffect>,
 }
@@ -95,18 +87,15 @@ impl<'a> ReplayAssertionEffects<'a> {
 
 pub struct ReplayEffects<'a> {
     pub assertions: Vec<ReplayAssertionEffects<'a>>,
-    pub detached_mentions: Vec<MentionEffect<'static>>,
 }
 
 /// Refused candidates must be accounted for before the owner can seal the generation.
 pub fn project_assertions(
     input: &AdmissionInput<'_>,
     candidates: &[BoundCandidate],
-    finding_entities: &[Option<EntityId>],
     creations: &BTreeMap<EntityId, EntityCreation>,
     max_bytes: usize,
 ) -> Result<PreparedAssertionEffects, OwnerRefusal> {
-    let assertions = candidates.iter().map(BoundCandidate::assertion);
     if candidates.len() > MAX_DERIVATION_CANDIDATES {
         return Err(OwnerRefusal::EffectsLimit);
     }
@@ -117,8 +106,8 @@ pub fn project_assertions(
     };
     let mut previous = None;
     let mut created = HashSet::new();
-    let mut cited = HashSet::new();
-    for assertion in assertions {
+    for candidate in candidates {
+        let assertion = candidate.assertion();
         let ordinal = assertion.id();
         if assertion.schema_generation() != input.schema_generation_id()
             || previous.is_some_and(|last| last >= ordinal)
@@ -127,54 +116,24 @@ pub fn project_assertions(
         }
         previous = Some(ordinal);
         let effects =
-            project_row(input, assertion, creations, &mut created).map_err(|refusal| {
+            project_row(input, candidate, creations, &mut created).map_err(|refusal| {
                 OwnerRefusal::Projection {
                     ordinal,
                     reason: refusal,
                 }
             })?;
-        for mention in &effects.mentions {
-            if let Some(span) = mention.span() {
-                cited.insert((mention.entity, span));
-            }
-        }
         ciborium::into_writer(&effects, &mut writer).map_err(|_| OwnerRefusal::EffectsLimit)?;
-    }
-    let findings = input.findings().as_slice();
-    if findings.len() != finding_entities.len() {
-        return Err(OwnerRefusal::EffectsMismatch);
-    }
-    let mut detached_mentions = Vec::new();
-    for (finding, entity) in findings.iter().zip(finding_entities) {
-        let Some(entity) = *entity else { continue };
-        if cited.insert((entity, finding.span)) {
-            let text = cited_text(finding.span, input.text())
-                .map_err(|_| OwnerRefusal::EffectsMismatch)?;
-            detached_mentions.push(MentionEffect {
-                entity,
-                role: None,
-                provenance: MentionCitation::Span(finding.span),
-                text: Cow::Borrowed(text),
-                creation: creations
-                    .get(&entity)
-                    .filter(|_| created.insert(entity))
-                    .map(Cow::Borrowed),
-            });
-        }
-    }
-    if !detached_mentions.is_empty() {
-        ciborium::into_writer(&detached_mentions, &mut writer)
-            .map_err(|_| OwnerRefusal::EffectsLimit)?;
     }
     prepare_effects(input, writer.bytes.into_boxed_slice(), writer.max_bytes)
 }
 
 fn project_row<'a>(
     input: &AdmissionInput<'a>,
-    assertion: &'a Assertion,
+    candidate: &'a BoundCandidate,
     creations: &'a BTreeMap<EntityId, EntityCreation>,
     created: &mut HashSet<EntityId>,
 ) -> Result<AssertionEffects<'a>, AdmissionReason> {
+    let assertion = candidate.assertion();
     validate_assertion_citations(assertion, input.text())
         .map_err(|_| AdmissionReason::InvalidCitation)?;
 
@@ -243,6 +202,7 @@ fn project_row<'a>(
     Ok(AssertionEffects {
         ordinal: assertion.id(),
         mentions,
+        aliases: Cow::Borrowed(candidate.aliases()),
         statement,
         edge,
     })
@@ -342,37 +302,18 @@ pub fn decode_assertion_effects<'a>(
         let effects: AssertionEffects<'static> = ciborium::from_reader(&mut reader)
             .map_err(|error| OwnerRefusal::Publication(Box::new(error)))?;
         if effects.ordinal != row.id().ordinal()
+            || effects.aliases.len() > effects.mentions.len()
+            || effects.aliases.iter().any(|alias| !effects.mentions.iter().any(|mention| {
+                mention.entity == alias.entity() && matches!(mention.provenance, MentionCitation::Span(span) if span == alias.span())
+            }))
             || (row.assertion().nested() && (effects.statement.is_some() || effects.edge.is_some()))
         {
             return Err(OwnerRefusal::EffectsMismatch);
         }
         rows.push(ReplayAssertionEffects { row, effects });
     }
-    let mut detached_mentions: Vec<MentionEffect<'static>> = Vec::new();
-    if reader.position() < bytes.len() as u64 {
-        detached_mentions = ciborium::from_reader(&mut reader)
-            .map_err(|error| OwnerRefusal::Publication(Box::new(error)))?;
-        let StageState::Completed(findings) = assertions.receipt().detect() else {
-            return Err(OwnerRefusal::EffectsMismatch);
-        };
-        let mut detected = findings.as_slice().iter();
-        if detached_mentions.is_empty() || detached_mentions.len() > findings.as_slice().len() {
-            return Err(OwnerRefusal::EffectsMismatch);
-        }
-        for mention in &detached_mentions {
-            let Some(span) = mention.span() else {
-                return Err(OwnerRefusal::EffectsMismatch);
-            };
-            if mention.role.is_some() || !detected.any(|finding| finding.span == span) {
-                return Err(OwnerRefusal::EffectsMismatch);
-            }
-        }
-    }
     if reader.position() != bytes.len() as u64 {
         return Err(OwnerRefusal::EffectsMismatch);
     }
-    Ok(ReplayEffects {
-        assertions: rows,
-        detached_mentions,
-    })
+    Ok(ReplayEffects { assertions: rows })
 }

@@ -785,9 +785,10 @@ pub struct ExtractorsConfig {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct LlmExtractorConfig {
-    /// Optional output ceiling per call, including reasoning tokens.
-    /// Compose defaults to the serving model's output limit.
+    /// Output ceiling for declared LLM extractors.
     max_tokens: Option<NonZeroU32>,
+    /// Source token threshold for sentence-aligned compose units.
+    compose_window_tokens: Option<NonZeroU32>,
     /// Effort overrides keyed by registered model ID. Extraction defaults
     /// to high on both providers where the model supports it.
     models: brain_llm::providers::pool::ExtractionProviderSettings,
@@ -796,6 +797,10 @@ pub struct LlmExtractorConfig {
 impl LlmExtractorConfig {
     pub fn max_tokens(&self) -> Option<u32> {
         self.max_tokens.map(NonZeroU32::get)
+    }
+
+    pub fn compose_window_tokens(&self) -> Option<NonZeroU32> {
+        self.compose_window_tokens
     }
 
     pub fn provider_settings(&self) -> &brain_llm::providers::pool::ExtractionProviderSettings {
@@ -808,12 +813,11 @@ impl LlmExtractorConfig {
         use brain_llm::providers::{anthropic::AnthropicEffort, openai::OpenAiReasoningEffort};
 
         tracing::info!(
-            compose_budget = if self.max_tokens.is_some() {
-                "configured"
-            } else {
-                "model"
-            },
-            max_tokens = self.max_tokens(),
+            compose_budget = "model",
+            compose_window_tokens = self.compose_window_tokens().map(NonZeroU32::get).unwrap_or(
+                brain_extractors::framework::assertion_stages::DEFAULT_COMPOSE_WINDOW_TOKENS
+            ),
+            declared_max_tokens = self.max_tokens(),
             anthropic_default_effort = AnthropicEffort::default().as_str(),
             openai_default_reasoning_effort = OpenAiReasoningEffort::default().as_str(),
             "LLM provider settings resolved"

@@ -1,78 +1,40 @@
+mod links;
+mod schema_validation;
+
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroU32;
 use std::sync::LazyLock;
 
-use brain_core::nodes::assertion::{
-    MAX_PREDICATE_GLOSS_BYTES, MAX_PREDICATE_LEMMA_BYTES, MAX_QUANTITY_UNIT_BYTES,
-    MAX_SLOT_SPAN_BYTES,
-};
 use brain_core::nodes::assertion_derivation::{
-    AssertionCandidate, AssertionCandidateParts, CandidateAttribution, CandidateAttributionAgent,
-    CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateLink, CandidateOutcome,
-    CandidatePredicate, CandidateQuantity, CandidateQuantityOf, CandidateQuantityParts,
-    CandidateQuantityRef, CandidateQuantitySpans, CandidateRef, CandidateRole, CandidateSlot,
-    CandidateSourceRole, CitationRef, ComposeFailure, ComposeLimits, ComposeReason,
-    ComposedAssertions, ComposedCandidate, LabelGroupKind, ProposedTime, ProposedTimeUse, SpanId,
-    TimeRejectionPath, VerifiedCitation, MAX_DERIVATION_CANDIDATES,
+    AdmissionDiagnostic, AdmissionDiagnosticKind, AssertionCandidate, AssertionCandidateParts,
+    AssertionPredicateDef, CandidateAttribution, CandidateAttributionAgent, CandidateCitation,
+    CandidateOutcome, CandidatePredicate, CandidateRef, CandidateRole, CandidateSlot,
+    CandidateSourceRole, CitationRef, ComposeFailure, ComposeReason, ComposeRefusal,
+    ComposedAssertions, ComposedCandidate, FactField, FactFieldPath, ProposedTime, ProposedTimeUse,
+    RoleValueKind, MAX_DERIVATION_CANDIDATES, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::{
-    AnchorOffset, AnchorRelation, AssertionEntityType, AssertionKind, AssertionPredicate,
-    AssertionTime, AssertionTimeError, AttributionBasis, EntityTypeResolution, LinkKind, Modality,
-    Polarity, PredicateResolution, QuantityUnit, QuantityValue, Question, Recurrence,
-    StructuralSlot, Zone,
+    AssertionKind, AssertionPredicate, AttributionBasis, Modality, Polarity, PredicateResolution,
+    Recurrence, SourceContext, StructuralSlot,
 };
-use brain_core::time::{Span, TimePrecision, ZoneOffset};
-use brain_core::PredicateId;
-use schemars::{schema_for, JsonSchema};
+use brain_core::time::Span;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::framework::assertion_stages::{ComposeInput, StageOutput};
+use super::{fact_quantity, fact_time::FactTime, quote_locator::QuoteLocator};
+use crate::framework::{
+    assertion_stages::{ComposeInput, StageOutput},
+    fact_validation::{fact_path, ValidationPath},
+};
+use FactField::{
+    Anchor, BaseForm, Circumstances, Definition, Links, Precision, Predicate as PredicateField,
+    Quote, RelayedBy, Roles, Source, Target, Time, Value as ValueField, Who,
+};
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Envelope {
-    predicates: Vec<Predicate>,
-    #[schemars(with = "Vec<Assertion>")]
-    assertions: Vec<Value>,
-}
-
-pub fn response_schema(limits: ComposeLimits) -> Value {
+pub fn response_schema() -> &'static Value {
     static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
-        let mut schema = schema_for!(Envelope).to_value();
-        strict_schema(&mut schema);
-        schema
+        serde_json::from_str(include_str!("compose-schema.json")).expect("embedded compose schema")
     });
-    let mut schema = SCHEMA.clone();
-    let max = limits.max_candidates.min(MAX_DERIVATION_CANDIDATES);
-    schema["properties"]["predicates"]["maxItems"] = max.into();
-    schema["properties"]["assertions"]["maxItems"] = max.into();
-    schema["$defs"]["Assertion"]["properties"]["slots"]["maxItems"] = limits.max_roles.into();
-    schema
-}
-
-fn strict_schema(schema: &mut Value) {
-    match schema {
-        Value::Object(fields) => {
-            fields.remove("$schema");
-            fields.remove("title");
-            fields.remove("format");
-            // Serde's tagged variants are disjoint.
-            if let Some(variants) = fields.remove("oneOf") {
-                fields.insert("anyOf".into(), variants);
-            }
-            if let Some(value) = fields.remove("const") {
-                fields.insert("enum".into(), Value::Array(vec![value]));
-            }
-            if let Some(properties) = fields.get("properties").and_then(Value::as_object) {
-                let required = properties.keys().cloned().map(Value::String).collect();
-                fields.insert("required".into(), Value::Array(required));
-            }
-            fields.values_mut().for_each(strict_schema);
-        }
-        Value::Array(items) => items.iter_mut().for_each(strict_schema),
-        _ => {}
-    }
+    &SCHEMA
 }
 
 pub fn decode(
@@ -80,1087 +42,846 @@ pub fn decode(
     document: &str,
 ) -> Result<StageOutput<ComposedAssertions>, ComposeFailure> {
     input.check_document_size(document.len())?;
-    let envelope: Envelope =
+    let mut envelope: Value =
         serde_json::from_str(document).map_err(|_| ComposeFailure::InvalidOutput)?;
+    let fields = envelope
+        .as_object_mut()
+        .filter(|fields| fields.len() == 1)
+        .ok_or(ComposeFailure::InvalidOutput)?;
+    let assertions = fields
+        .get_mut("assertions")
+        .ok_or(ComposeFailure::InvalidOutput)?;
+    let envelope_repaired = if let Some(text) = assertions.as_str() {
+        let mut decoded: Value =
+            serde_json::from_str(text).map_err(|_| ComposeFailure::InvalidOutput)?;
+        if let Some(object) = decoded.as_object_mut().filter(|object| object.len() == 1) {
+            decoded = object
+                .remove("assertions")
+                .ok_or(ComposeFailure::InvalidOutput)?;
+        }
+        *assertions = decoded;
+        true
+    } else {
+        false
+    };
+    let assertions = assertions
+        .as_array_mut()
+        .ok_or(ComposeFailure::InvalidOutput)?;
     let max = input
         .limits()
         .candidates
         .max_candidates
         .min(MAX_DERIVATION_CANDIDATES);
-    if envelope.assertions.len() > max || envelope.predicates.len() > max {
+    if assertions.len() > max {
         return Err(ComposeFailure::LimitExceeded);
     }
-    let predicates = PredicateTable::new(&envelope.predicates);
-    let assertions = (0u32..)
-        .zip(envelope.assertions)
-        .map(|(ordinal, value)| ComposedCandidate {
-            ordinal,
-            outcome: match Assertion::decode(value, ordinal + 1, &input, &predicates) {
-                Ok(candidate) => CandidateOutcome::Decoded(candidate),
-                Err(reason) => CandidateOutcome::Rejected(reason),
-            },
+    if envelope_repaired {
+        tracing::warn!(field = "assertions", "compose output field repaired");
+    }
+
+    let full = Span::new(
+        0,
+        input
+            .memory_text()
+            .len()
+            .try_into()
+            .map_err(|_| ComposeFailure::LimitExceeded)?,
+    )
+    .ok();
+    let scope = input.window_span().or(full);
+    let locator = QuoteLocator::new(input.memory_text());
+    let mut identities = HashMap::new();
+    let mut diagnostics = Vec::new();
+    let mut pending_links = Vec::with_capacity(assertions.len());
+    let mut candidates: Vec<_> = (0u32..)
+        .zip(assertions)
+        .map(|(ordinal, row)| {
+            let id = ordinal + 1;
+            let path = fact_path(ordinal);
+            let mut normalized = Vec::new();
+            let mut repaired = Vec::new();
+            let result = (|| {
+                let fact_schema = &response_schema()["$defs"]["assertion"];
+                if schema_validation::check(fact_schema, row, path, false, &mut None).is_err() {
+                    schema_validation::check(
+                        fact_schema,
+                        row,
+                        path,
+                        false,
+                        &mut Some(&mut repaired),
+                    )?;
+                }
+                let fact: Fact = serde_json::from_value(std::mem::take(row))
+                    .map_err(|_| path.refuse(ComposeReason::InvalidSchema))?;
+                let BoundFact {
+                    candidate,
+                    local_id,
+                    links,
+                } = fact.bind(input, &locator, full.zip(scope), path, id, &mut normalized)?;
+                if let Some(local_id) = local_id {
+                    identities
+                        .entry(local_id)
+                        .and_modify(|current| *current = None)
+                        .or_insert(Some(id));
+                }
+                pending_links.push((ordinal as usize, links));
+                Ok(candidate)
+            })();
+            if envelope_repaired && ordinal == 0 {
+                repaired.insert(0, path);
+            }
+            for path in repaired {
+                tracing::warn!(%path, "compose output field repaired");
+                diagnostics.push(AdmissionDiagnostic {
+                    ordinal: id,
+                    kind: AdmissionDiagnosticKind::StringifiedFieldRepaired,
+                    path: Some(path),
+                });
+            }
+            for path in normalized {
+                diagnostics.push(AdmissionDiagnostic {
+                    ordinal: id,
+                    kind: AdmissionDiagnosticKind::QuoteNormalized,
+                    path: Some(path),
+                });
+            }
+            if diagnostics.len() > MAX_SLOT_DOWNGRADES {
+                return Err(ComposeFailure::LimitExceeded);
+            }
+            Ok(ComposedCandidate {
+                ordinal,
+                outcome: result.map_or_else(CandidateOutcome::Rejected, CandidateOutcome::Decoded),
+            })
         })
-        .collect();
-    input.complete(document.len(), assertions)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for (index, links) in &pending_links {
+        let index = *index;
+        let mut subsets = links
+            .iter()
+            .enumerate()
+            .filter(|(_, link)| link.relation.as_ref() == "subset_of");
+        let subset = subsets.next();
+        if let Some((link_index, link)) = subset {
+            let path = fact_path(index as u32)
+                .field(Links)
+                .item(link_index)
+                .map_err(|_| ComposeFailure::LimitExceeded)?;
+            let result = if subsets.next().is_some() {
+                Err(ComposeReason::MalformedQuantity)
+            } else {
+                bind_quantity_subset(
+                    input,
+                    &mut candidates,
+                    &identities,
+                    index,
+                    &link.target,
+                    path.field(Target),
+                )
+            };
+            if let Err(reason) = result {
+                candidates[index].outcome =
+                    CandidateOutcome::Rejected(path.field(Target).refuse(reason));
+            }
+        }
+    }
+
+    links::bind(
+        input,
+        &mut candidates,
+        &identities,
+        pending_links,
+        &mut diagnostics,
+    )?;
+    input.complete(document.len(), candidates).map(|output| {
+        output.map_value(|value| value.with_diagnostics(diagnostics.into_boxed_slice()))
+    })
+}
+
+fn bind_quantity_subset(
+    input: ComposeInput<'_>,
+    candidates: &mut [ComposedCandidate],
+    identities: &HashMap<Box<str>, Option<u32>>,
+    index: usize,
+    target: &str,
+    path: FactFieldPath,
+) -> Result<(), ComposeReason> {
+    let (reference, total) = if let Some(id) = identities.get(target) {
+        let id = id.ok_or(ComposeReason::InvalidReference)?;
+        (CandidateRef::Local(id), &candidates[(id - 1) as usize])
+    } else {
+        let id = input
+            .prior_id(target)
+            .ok_or(ComposeReason::InvalidReference)?;
+        let total = input
+            .followup()
+            .and_then(|followup| followup.prior.iter().find(|row| row.ordinal == id))
+            .ok_or(ComposeReason::InvalidReference)?;
+        (CandidateRef::Carried(id), total)
+    };
+    let CandidateOutcome::Decoded(total) = &total.outcome else {
+        return Err(ComposeReason::InvalidReference);
+    };
+    if total
+        .fields()
+        .filter(|field| matches!(field.value(), CandidateSlot::Quantity { .. }))
+        .count()
+        > 1
+    {
+        return Err(ComposeReason::MalformedQuantity);
+    }
+    let CandidateOutcome::Decoded(candidate) = &mut candidates[index].outcome else {
+        return Err(ComposeReason::InvalidReference);
+    };
+    candidate.bind_quantity_subset(reference)?;
+    candidate.cite_reference(reference, path);
+    Ok(())
 }
 
 macro_rules! wire_enum {
     ($wire:ident => $domain:ident { $($variant:ident),+ $(,)? }) => {
-        #[derive(Clone, Copy, Deserialize, JsonSchema)]
+        #[derive(Clone, Copy, Deserialize)]
         #[serde(rename_all = "snake_case")]
         enum $wire { $($variant),+ }
-
         impl From<$wire> for $domain {
             fn from(value: $wire) -> Self {
-                match value {
-                    $($wire::$variant => Self::$variant),+
-                }
+                match value { $($wire::$variant => Self::$variant),+ }
             }
         }
     };
 }
 
-wire_enum!(Kind => AssertionKind { Event, State });
 wire_enum!(WirePolarity => Polarity { Positive, Negative });
-wire_enum!(WireModality => Modality {
-    Actual, Possible, Expected, Intended, Scheduled, Desired, Required, Permitted, Counterfactual
-});
+wire_enum!(WireModality => Modality { Actual, Possible, Expected, Intended, Scheduled, Recommended, Desired, Required, Permitted, Counterfactual });
 wire_enum!(WireRecurrence => Recurrence { Single, Recurring });
-wire_enum!(SlotName => StructuralSlot {
-    Subject, Object, Recipient, Participant, Content, Origin, Destination, Qualifiers, About,
-    Location, Time, Reason, Manner, Condition, Quantity
-});
-wire_enum!(Precision => TimePrecision {
-    Year, Season, Month, Week, Day, PartOfDay, Hour, Minute, Second, Nanos
-});
-wire_enum!(Relation => AnchorRelation { Before, After, During, Starts, Ends, Until });
-wire_enum!(Basis => AttributionBasis { Observed, Reported, Recorded, Inferred });
-wire_enum!(WireLinkKind => LinkKind { Corrects, ExceptionTo, InsteadOf, PartOf, Supports });
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Assertion {
-    kind: Kind,
-    predicate_key: Option<NonZeroU32>,
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Basis {
+    Stated,
+    Inferred,
+}
+
+#[derive(Deserialize)]
+struct Fact {
+    id: Option<Box<str>>,
+    quote: Box<str>,
+    predicate: Predicate,
+    roles: Vec<Role>,
+    circumstances: Vec<Circumstance>,
     polarity: WirePolarity,
     modality: WireModality,
     recurrence: WireRecurrence,
-    fact: Fact,
-    #[schemars(with = "Vec<Role>")]
-    slots: Vec<Value>,
-    #[schemars(length(max = 50))]
-    parts: Vec<Part>,
+    time: WireTime,
+    source: Attribution,
+    basis: Basis,
+    links: Vec<WireLink>,
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Fact {
-    #[schemars(length(min = 1, max = 16))]
-    spans: Vec<ByteSpan>,
-}
-
-impl Fact {
-    fn bind(self, input: &ComposeInput<'_>) -> Result<(Box<str>, CitationRef), ComposeReason> {
-        let [first, rest @ ..] = self.spans.as_slice() else {
-            return Err(ComposeReason::MalformedCitation);
-        };
-        if self.spans.len() > 16 {
-            return Err(ComposeReason::LimitExceeded);
-        }
-        let first = first.verify(input)?;
-        let mut text = String::from(first.text());
-        let mut end = first.span().end();
-        for span in rest {
-            let part = span.verify(input)?;
-            if part.span().start() < end {
-                return Err(ComposeReason::MalformedCitation);
-            }
-            text.push(' ');
-            text.push_str(part.text());
-            end = part.span().end();
-        }
-        let span =
-            Span::new(first.span().start(), end).map_err(|_| ComposeReason::MalformedCitation)?;
-        Ok((text.into_boxed_str(), CitationRef::Text(span)))
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Part {
-    PredicateSpan(ByteSpan),
-    Link(Link),
-    Attribution(Attribution),
-    Nested,
-}
-
-impl Assertion {
-    fn decode(
-        value: Value,
-        id: u32,
-        input: &ComposeInput<'_>,
-        predicates: &PredicateTable<'_>,
-    ) -> Result<AssertionCandidate, ComposeReason> {
-        let row: Self =
-            serde_json::from_value(value).map_err(|_| ComposeReason::MalformedCandidate)?;
-        if row.slots.len() > input.limits().candidates.max_roles || row.parts.len() > 50 {
-            return Err(ComposeReason::LimitExceeded);
-        }
-        let (text, span) = row.fact.bind(input)?;
-        let mut predicate_span = None;
-        let mut attribution = Vec::new();
-        let mut links = Vec::new();
-        let mut nested = false;
-        for part in row.parts {
-            match part {
-                Part::PredicateSpan(span) if predicate_span.is_none() => {
-                    predicate_span = Some(span)
-                }
-                Part::Link(link) => links.push(link.into_candidate()),
-                Part::Attribution(step) => attribution.push(step.bind(input)?),
-                Part::Nested if !nested => nested = true,
-                Part::PredicateSpan(_) | Part::Nested => {
-                    return Err(ComposeReason::DuplicateIdentity)
-                }
-            }
-        }
-        let predicate = match row.predicate_key {
-            Some(key) => Some(predicates.get(key)?.bind(input, predicate_span)?),
-            None if predicate_span.is_none() => None,
-            None => return Err(ComposeReason::InvalidReference),
-        };
-        let (mut roles, mut circumstances) = (Vec::new(), Vec::new());
-        for slot in row.slots {
-            let field = Role::decode(slot, input)?;
-            match field.slot() {
-                StructuralSlot::Location
-                | StructuralSlot::Time
-                | StructuralSlot::Reason
-                | StructuralSlot::Manner
-                | StructuralSlot::Condition
-                | StructuralSlot::Quantity => circumstances.push(field),
-                _ => roles.push(field),
-            }
-        }
-        AssertionCandidate::new(AssertionCandidateParts {
-            id,
-            text,
-            span,
-            kind: row.kind.into(),
-            predicate,
-            roles,
-            circumstances,
-            polarity: row.polarity.into(),
-            modality: row.modality.into(),
-            recurrence: row.recurrence.into(),
-            attribution,
-            links,
-            nested,
-            schema_generation: input.schema().schema_generation_id(),
-        })
-    }
-}
-
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct ByteSpan {
-    #[schemars(range(min = 0, max = u32::MAX))]
-    start: i64,
-    #[schemars(range(min = 0, max = u32::MAX))]
-    end: i64,
-}
-
-impl ByteSpan {
-    fn verify<'a>(self, input: &ComposeInput<'a>) -> Result<VerifiedCitation<'a>, ComposeReason> {
-        let window_start = input.text_start();
-        let absolute = |offset| u32::try_from(offset).ok()?.checked_add(window_start);
-        let span = absolute(self.start)
-            .zip(absolute(self.end))
-            .and_then(|(start, end)| Span::new(start, end).ok())
-            .ok_or(ComposeReason::MalformedCitation)?;
-        input.verify_local_citation(CitationRef::Text(span))
-    }
-
-    fn citation(self, input: &ComposeInput<'_>) -> Result<CitationRef, ComposeReason> {
-        self.verify(input)
-            .map(|quote| CitationRef::Text(quote.span()))
-    }
-}
-
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct FindingQuote {
-    span_id: u32,
-}
-
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum Quote {
-    Span(ByteSpan),
-    Finding(FindingQuote),
-}
-
-impl Quote {
-    fn citation(self, input: &ComposeInput<'_>) -> Result<CitationRef, ComposeReason> {
-        match self {
-            Self::Span(span) => span.citation(input),
-            Self::Finding(quote) => {
-                let citation = CitationRef::Finding(SpanId(quote.span_id));
-                input.verify_citation(citation)?;
-                Ok(citation)
-            }
-        }
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum Predicate {
-    Declared(DeclaredPredicate),
-    Open(OpenPredicate),
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct DeclaredPredicate {
-    #[serde(flatten)]
-    sense: PredicateSense,
-    declared_id: u32,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct OpenPredicate {
-    #[serde(flatten)]
-    sense: PredicateSense,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct PredicateSense {
-    key: NonZeroU32,
-    #[schemars(length(min = 1, max = MAX_PREDICATE_LEMMA_BYTES))]
+#[derive(Deserialize)]
+struct Predicate {
     base_form: Box<str>,
-    #[schemars(length(min = 1, max = MAX_PREDICATE_GLOSS_BYTES))]
     definition: Box<str>,
 }
 
-#[derive(Eq, Hash, PartialEq)]
-enum PredicateIdentity<'a> {
-    Declared(u32),
-    Open(&'a str, &'a str),
+#[derive(Deserialize)]
+struct Attribution {
+    who: Box<str>,
+    relayed_by: Option<Relay>,
 }
 
-struct PredicateTable<'a> {
-    entries: HashMap<NonZeroU32, &'a Predicate>,
-    duplicates: HashSet<NonZeroU32>,
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Relay {
+    Single(Box<str>),
+    Chain(Vec<Box<str>>),
 }
 
-impl<'a> PredicateTable<'a> {
-    fn new(predicates: &'a [Predicate]) -> Self {
-        let mut entries = HashMap::with_capacity(predicates.len());
-        let mut identities = HashMap::with_capacity(predicates.len());
-        let mut duplicates = HashSet::new();
-        for row in predicates {
-            let (sense, declared_id) = row.parts();
-            if entries.insert(sense.key, row).is_some() {
-                duplicates.insert(sense.key);
-            }
-            let identity = declared_id.map_or(
-                PredicateIdentity::Open(&sense.base_form, &sense.definition),
-                PredicateIdentity::Declared,
-            );
-            if let Some(previous) = identities.insert(identity, sense.key) {
-                duplicates.extend([previous, sense.key]);
-            }
-        }
-        Self {
-            entries,
-            duplicates,
-        }
-    }
-
-    fn get(&self, key: NonZeroU32) -> Result<&'a Predicate, ComposeReason> {
-        if self.duplicates.contains(&key) {
-            return Err(ComposeReason::DuplicateIdentity);
-        }
-        self.entries
-            .get(&key)
-            .copied()
-            .ok_or(ComposeReason::InvalidReference)
-    }
+#[derive(Deserialize)]
+struct WireTime {
+    value: Option<Box<str>>,
+    precision: Box<str>,
+    anchor: Option<Box<str>>,
+    quote: Option<Box<str>>,
 }
 
-impl Predicate {
-    fn parts(&self) -> (&PredicateSense, Option<u32>) {
+#[derive(Deserialize)]
+struct Role {
+    role: Box<str>,
+    #[serde(flatten)]
+    surface: Surface,
+}
+
+#[derive(Deserialize)]
+struct Circumstance {
+    kind: Box<str>,
+    #[serde(flatten)]
+    surface: Surface,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Surface {
+    Quote(Box<str>),
+    Value(Box<str>),
+}
+
+impl Surface {
+    fn text(&self) -> &str {
         match self {
-            Self::Declared(row) => (&row.sense, Some(row.declared_id)),
-            Self::Open(row) => (&row.sense, None),
+            Self::Quote(text) | Self::Value(text) => text,
         }
     }
 
     fn bind(
-        &self,
-        input: &ComposeInput<'_>,
-        surface: Option<ByteSpan>,
-    ) -> Result<CandidatePredicate, ComposeReason> {
-        let (sense, declared_id) = self.parts();
-        let resolution = match declared_id.map(PredicateId::from) {
-            Some(id) if input.schema().predicate(id).is_some() => PredicateResolution::Declared(id),
-            Some(_) => return Err(ComposeReason::SchemaMismatch),
-            None => PredicateResolution::Open,
-        };
-        let quote = surface.map(|span| span.verify(input)).transpose()?;
-        let span = quote.as_ref().map(|quote| quote.span());
-        let sense = AssertionPredicate::new(
-            sense.base_form.clone(),
-            sense.definition.clone(),
-            quote.map(|quote| quote.text().into()),
-            span,
-            input
-                .source()
-                .and_then(|source| source.lang())
-                .unwrap_or("und")
-                .into(),
-            resolution,
-            input.memory_text(),
-        )
-        .map_err(|_| ComposeReason::MalformedCandidate)?;
-        Ok(CandidatePredicate {
-            sense,
-            citation: span.map(CitationRef::Text),
-        })
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(tag = "slot", rename_all = "snake_case", deny_unknown_fields)]
-enum Role {
-    Subject(Filler),
-    Object(Filler),
-    Recipient(Filler),
-    Participant(Filler),
-    Content(Content),
-    Origin(Filler),
-    Destination(Filler),
-    Qualifiers(Qualifier),
-    About(Filler),
-    Location(Filler),
-    Time(Filler),
-    Reason(Reason),
-    Manner(Filler),
-    Condition(Filler),
-    Quantity(Filler),
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Filler {
-    #[schemars(with = "SlotValue")]
-    value: Value,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Content {
-    #[schemars(with = "SlotValue")]
-    value: Value,
-    question: Option<WireQuestion>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Qualifier {
-    #[schemars(with = "SlotValue")]
-    value: Value,
-    label: Box<str>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Reason {
-    #[schemars(with = "SlotValue")]
-    value: Value,
-    purpose: Option<bool>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum WireQuestion {
-    Whether,
-    Which(SlotName),
-}
-
-impl From<WireQuestion> for Question {
-    fn from(value: WireQuestion) -> Self {
-        match value {
-            WireQuestion::Whether => Self::Whether,
-            WireQuestion::Which(slot) => Self::Which(slot.into()),
-        }
-    }
-}
-
-impl Role {
-    fn decode(value: Value, input: &ComposeInput<'_>) -> Result<CandidateRole, ComposeReason> {
-        let role: Self = serde_json::from_value(value).map_err(|_| ComposeReason::InvalidSlot)?;
-        let (slot, filler) = match role {
-            Self::Subject(filler) => (StructuralSlot::Subject, filler),
-            Self::Object(filler) => (StructuralSlot::Object, filler),
-            Self::Recipient(filler) => (StructuralSlot::Recipient, filler),
-            Self::Participant(filler) => (StructuralSlot::Participant, filler),
-            Self::Origin(filler) => (StructuralSlot::Origin, filler),
-            Self::Destination(filler) => (StructuralSlot::Destination, filler),
-            Self::About(filler) => (StructuralSlot::About, filler),
-            Self::Location(filler) => (StructuralSlot::Location, filler),
-            Self::Time(filler) => (StructuralSlot::Time, filler),
-            Self::Manner(filler) => (StructuralSlot::Manner, filler),
-            Self::Condition(filler) => (StructuralSlot::Condition, filler),
-            Self::Quantity(filler) => (StructuralSlot::Quantity, filler),
-            Self::Content(role) => {
-                return Ok(CandidateRole::Content {
-                    value: decode_slot(role.value, input)?,
-                    question: role.question.map(Into::into),
-                })
-            }
-            Self::Reason(role) => {
-                return Ok(CandidateRole::Reason {
-                    value: decode_slot(role.value, input)?,
-                    purpose: role.purpose,
-                })
-            }
-            Self::Qualifiers(role) => {
-                return Ok(CandidateRole::Qualifier {
-                    label: role.label,
-                    value: decode_slot(role.value, input)?,
-                })
-            }
-        };
-        Ok(CandidateRole::Slot {
-            slot,
-            value: decode_slot(filler.value, input)?,
-        })
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum SlotValue {
-    Entity(EntitySlot),
-    Literal(Literal),
-    Quantity(Box<Quantity>),
-    Time(Box<Time>),
-    Assertion(AssertionReference),
-}
-
-fn decode_slot(value: Value, input: &ComposeInput<'_>) -> Result<CandidateSlot, ComposeReason> {
-    let malformed = if value.get("time").is_some() {
-        ComposeReason::MalformedTime
-    } else if value.get("quantity").is_some() {
-        ComposeReason::MalformedQuantity
-    } else {
-        ComposeReason::InvalidSlot
-    };
-    let slot: SlotValue = serde_path_to_error::deserialize(value).map_err(|error| {
-        if matches!(malformed, ComposeReason::MalformedTime) {
-            let path = error.path().to_string();
-            let field = path.strip_prefix("time.").unwrap_or_default();
-            let field = field
-                .strip_prefix("parts[")
-                .and_then(|part| part.split_once("].").map(|(_, field)| field))
-                .unwrap_or(field);
-            ComposeReason::MalformedTimeAt(TimeRejectionPath::for_field(field))
-        } else {
-            malformed
-        }
-    })?;
-    match slot {
-        SlotValue::Entity(entity) => Ok(CandidateSlot::Entity(entity.bind(input)?)),
-        SlotValue::Literal(value) => value.bind(input),
-        SlotValue::Quantity(value) => value.bind(input),
-        SlotValue::Time(value) => value.bind(input),
-        SlotValue::Assertion(value) => Ok(CandidateSlot::Assertion {
-            target: CandidateRef::Local(value.id.get()),
-            citation: value.citation.bind(input)?,
-        }),
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum Citation {
-    Quote(Quote),
-    Source(SourceRole),
-    Marker(CitationMarker),
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum CitationMarker {
-    Inferred,
-}
-
-wire_enum!(SourceRole => CandidateSourceRole { Creator, Audience, Source, SegmentCreator });
-
-impl Citation {
-    fn bind(self, input: &ComposeInput<'_>) -> Result<CandidateCitation, ComposeReason> {
-        Ok(match self {
-            Self::Quote(quote) => CandidateCitation::Quote(quote.citation(input)?),
-            Self::Source(role) => CandidateCitation::Source(role.into()),
-            Self::Marker(CitationMarker::Inferred) => CandidateCitation::Inferred,
-        })
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum Entity {
-    Finding(FindingQuote),
-    Source(SourceRole),
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum EntitySlot {
-    Finding(EntityFinding),
-    Span(EntitySpan),
-    Source(EntitySource),
-    SourceRole(SourceRole),
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct EntityFinding {
-    span_id: u32,
-    proposed_type: Option<ProposedEntityType>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct EntitySpan {
-    span: ByteSpan,
-    proposed_type: Option<ProposedEntityType>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct EntitySource {
-    source_role: SourceRole,
-    proposed_type: ProposedEntityType,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct ProposedEntityType {
-    base_form: Box<str>,
-    definition: Box<str>,
-}
-
-impl EntitySlot {
-    fn bind(self, input: &ComposeInput<'_>) -> Result<CandidateEntity, ComposeReason> {
-        let (reference, proposed_type) = match self {
-            Self::Finding(row) => (
-                CandidateEntityRef::Finding(SpanId(row.span_id)),
-                row.proposed_type,
-            ),
-            Self::Span(row) => {
-                let span = row.span.verify(input)?.span();
-                let mut findings = input.window_findings().iter().filter(|finding| {
-                    finding.span == span
-                        && input.schema().detection_labels().kind(finding.label)
-                            == Some(LabelGroupKind::Entity)
-                });
-                let Some(finding) = findings.next() else {
-                    return Err(ComposeReason::MalformedCitation);
-                };
-                if findings.next().is_some() {
-                    return Err(ComposeReason::MalformedCitation);
-                }
-                (CandidateEntityRef::Finding(finding.id), row.proposed_type)
-            }
-            Self::Source(row) => (
-                CandidateEntityRef::Source(row.source_role.into()),
-                Some(row.proposed_type),
-            ),
-            Self::SourceRole(role) => (CandidateEntityRef::Source(role.into()), None),
-        };
-        let proposed_type = proposed_type
-            .map(|kind| {
-                AssertionEntityType::new(
-                    kind.base_form,
-                    kind.definition,
-                    EntityTypeResolution::Open,
-                )
-                .map_err(|_| ComposeReason::InvalidSlot)
-            })
-            .transpose()?;
-        Ok(CandidateEntity {
-            reference,
-            proposed_type,
-            unnamed: false,
-        })
-    }
-}
-
-impl Entity {
-    fn into_reference(self) -> CandidateEntityRef {
-        match self {
-            Self::Finding(quote) => CandidateEntityRef::Finding(SpanId(quote.span_id)),
-            Self::Source(role) => CandidateEntityRef::Source(role.into()),
-        }
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum Literal {
-    Quoted(Quote),
-    Free(FreeLiteral),
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct FreeLiteral {
-    #[schemars(length(min = 1, max = MAX_SLOT_SPAN_BYTES))]
-    text: Box<str>,
-    citation: NonTextCitation,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum NonTextCitation {
-    Source(SourceRole),
-    Marker(CitationMarker),
-}
-
-impl Literal {
-    fn bind(self, input: &ComposeInput<'_>) -> Result<CandidateSlot, ComposeReason> {
+        self,
+        evidence: &mut Evidence<'_, '_>,
+        path: FactFieldPath,
+    ) -> Result<CandidateSlot, ComposeRefusal> {
         let (text, citation) = match self {
-            Self::Quoted(quote) => {
-                let citation = quote.citation(input)?;
+            Self::Quote(text) => {
+                let path = path.field(Quote);
+                let span = evidence.locate(&text, path)?;
                 (
-                    input.verify_local_citation(citation)?.text().into(),
-                    CandidateCitation::Quote(citation),
+                    span.slice(evidence.text)
+                        .map_err(|_| path.refuse(ComposeReason::MalformedCitation))?
+                        .into(),
+                    CandidateCitation::Quote(CitationRef::Text(span)),
                 )
             }
-            Self::Free(row) => (
-                row.text,
-                match row.citation {
-                    NonTextCitation::Source(role) => CandidateCitation::Source(role.into()),
-                    NonTextCitation::Marker(CitationMarker::Inferred) => {
-                        CandidateCitation::Inferred
-                    }
-                },
-            ),
+            Self::Value(text) => (text, CandidateCitation::Inferred),
         };
         Ok(CandidateSlot::Literal { text, citation })
     }
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct AssertionReference {
-    id: NonZeroU32,
-    citation: Citation,
+#[derive(Deserialize)]
+struct WireLink {
+    relation: Box<str>,
+    target: Box<str>,
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Quantity {
-    magnitude: Magnitude,
-    unit: Unit,
-    property: Box<str>,
-    of: Option<Referent>,
-    approximate: bool,
-    subset_of: Option<Subset>,
-    inferred: bool,
-    derived: bool,
-    value_span: Option<Quote>,
-    of_span: Option<Quote>,
-    citation: Citation,
+struct Evidence<'a, 'b> {
+    text: &'a str,
+    locator: &'b QuoteLocator<'a>,
+    scopes: [Span; 3],
+    normalized: &'b mut Vec<FactFieldPath>,
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Magnitude {
-    Span(ByteSpan),
-    Value(DecimalText),
-    Range(Range),
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Range {
-    low: Decimal,
-    high: Decimal,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum Decimal {
-    Span(ByteSpan),
-    Normalized(DecimalText),
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(transparent)]
-struct DecimalText(
-    #[schemars(regex(pattern = r"^[+-]?[0-9]+(\.[0-9]+)?$"), length(max = 64))] Box<str>,
-);
-
-impl Decimal {
-    fn bind(self, input: &ComposeInput<'_>) -> Result<Box<str>, ComposeReason> {
-        match self {
-            Self::Span(span) => Ok(span.verify(input)?.text().into()),
-            Self::Normalized(value) => Ok(value.0),
+impl Evidence<'_, '_> {
+    fn locate(&mut self, text: &str, path: FactFieldPath) -> Result<Span, ComposeRefusal> {
+        let found = self
+            .locator
+            .locate(text, &self.scopes)
+            .map_err(|reason| path.refuse(reason))?;
+        if found.normalized() {
+            self.normalized.push(path);
         }
+        Ok(found.span())
     }
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Unit {
-    surface: Surface,
-    code: Option<Box<str>>,
+struct BoundFact {
+    candidate: AssertionCandidate,
+    local_id: Option<Box<str>>,
+    links: Vec<WireLink>,
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum Surface {
-    Quote(Quote),
-    Free(FreeText),
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct FreeText {
-    text: Box<str>,
-}
-
-impl Surface {
+impl Fact {
     fn bind(
         self,
-        input: &ComposeInput<'_>,
-    ) -> Result<(Box<str>, Option<CitationRef>), ComposeReason> {
-        match self {
-            Self::Quote(quote) => {
-                let citation = quote.citation(input)?;
-                Ok((
-                    input.verify_local_citation(citation)?.text().into(),
-                    Some(citation),
-                ))
-            }
-            Self::Free(row) => Ok((row.text, None)),
+        input: ComposeInput<'_>,
+        locator: &QuoteLocator<'_>,
+        scopes: Option<(Span, Span)>,
+        path: FactFieldPath,
+        id: u32,
+        normalized: &mut Vec<FactFieldPath>,
+    ) -> Result<BoundFact, ComposeRefusal> {
+        let quote = path.field(Quote);
+        let (full, scope) = scopes.ok_or_else(|| quote.refuse(ComposeReason::QuoteNotFound))?;
+        let found = locator
+            .locate(&self.quote, &[scope])
+            .map_err(|reason| quote.refuse(reason))?;
+        let span = found.span();
+        if found.normalized() {
+            normalized.push(quote);
         }
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Referent {
-    Entity(Entity),
-    Role(Box<str>),
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Subset {
-    assertion: NonZeroU32,
-    ordinal: u16,
-}
-
-impl Quantity {
-    fn bind(self, input: &ComposeInput<'_>) -> Result<CandidateSlot, ComposeReason> {
-        let mut value_span = self
-            .value_span
-            .map(|span| span.citation(input))
-            .transpose()?;
-        let value = match self.magnitude {
-            Magnitude::Span(span) => {
-                if value_span.is_some() {
-                    return Err(ComposeReason::MalformedQuantity);
-                }
-                let quote = span.verify(input)?;
-                value_span = Some(CitationRef::Text(quote.span()));
-                QuantityValue::Value(quote.text().into())
-            }
-            Magnitude::Value(value) => QuantityValue::Value(value.0),
-            Magnitude::Range(Range { low, high }) => QuantityValue::Range {
-                low: low.bind(input)?,
-                high: high.bind(input)?,
-            },
+        let text = span
+            .slice(input.memory_text())
+            .map_err(|_| quote.refuse(ComposeReason::MalformedCitation))?;
+        let mut evidence = Evidence {
+            text: input.memory_text(),
+            locator,
+            scopes: [span, scope, full],
+            normalized,
         };
-        let (unit, unit_span) = self.unit.surface.bind(input)?;
-        let spans = CandidateQuantitySpans {
-            value: value_span,
-            unit: unit_span,
-            of: self.of_span.map(|span| span.citation(input)).transpose()?,
+
+        let surface = locator
+            .locate(&self.predicate.base_form, &[span])
+            .ok()
+            .filter(|quote| !quote.normalized())
+            .map(|quote| quote.span())
+            .filter(|surface| {
+                let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+                let start = surface.start() as usize - span.start() as usize;
+                let end = surface.end() as usize - span.start() as usize;
+                !text[..start].chars().next_back().is_some_and(word)
+                    && !text[end..].chars().next().is_some_and(word)
+            });
+        let surface_text = surface
+            .and_then(|span| span.slice(input.memory_text()).ok())
+            .map(Into::into);
+        let predicate_path = path.field(PredicateField);
+        let predicate_field = if self.predicate.base_form.trim().is_empty() {
+            BaseForm
+        } else {
+            Definition
         };
-        if !valid_text(&unit, MAX_QUANTITY_UNIT_BYTES)
-            || self
-                .unit
-                .code
-                .as_deref()
-                .is_some_and(|code| !valid_text(code, MAX_QUANTITY_UNIT_BYTES))
-            || !valid_text(&self.property, MAX_SLOT_SPAN_BYTES)
-        {
-            return Err(ComposeReason::MalformedQuantity);
-        }
-        let of = match self.of {
-            Some(Referent::Entity(entity)) => {
-                Some(CandidateQuantityOf::Entity(entity.into_reference()))
-            }
-            Some(Referent::Role(role)) if valid_text(&role, 256) => {
-                Some(CandidateQuantityOf::Role(role))
-            }
-            Some(Referent::Role(_)) => return Err(ComposeReason::MalformedQuantity),
-            None => None,
-        };
-        let quantity = CandidateQuantity::new(CandidateQuantityParts {
-            value,
-            unit: QuantityUnit {
-                text: unit,
-                code: self.unit.code,
-            },
-            property: self.property,
-            of,
-            approximate: self.approximate,
-            subset_of: self.subset_of.map(|reference| CandidateQuantityRef {
-                assertion: CandidateRef::Local(reference.assertion.get()),
-                ordinal: reference.ordinal,
-            }),
-            inferred: self.inferred,
-            derived: self.derived,
-            spans,
+        let sense = AssertionPredicate::new(
+            self.predicate.base_form,
+            self.predicate.definition,
+            surface_text,
+            surface,
+            input
+                .source()
+                .and_then(|source| source.lang())
+                .unwrap_or("und")
+                .into(),
+            PredicateResolution::Open,
+            input.memory_text(),
+        )
+        .map_err(|_| {
+            predicate_path
+                .field(predicate_field)
+                .refuse(ComposeReason::InvalidPredicate)
         })?;
-        Ok(CandidateSlot::Quantity {
-            value: Box::new(quantity),
-            citation: self.citation.bind(input)?,
+        let declared = input.declared_predicate(sense.base_form(), sense.definition());
+        let residual = declared.is_none()
+            && sense.base_form() == "mention"
+            && sense.definition() == "mention a subject";
+        let predicate = (!residual).then_some(CandidatePredicate {
+            sense,
+            citation: surface.map(CitationRef::Text),
+        });
+        let attribution = self.source.bind(
+            self.basis,
+            input.source(),
+            span,
+            &evidence,
+            path.field(Source),
+        )?;
+        let modality = self.modality.into();
+        let time_path = path.field(Time);
+        let time_span = self
+            .time
+            .quote
+            .as_deref()
+            .map(|quote| evidence.locate(quote, time_path.field(Quote)))
+            .transpose()?;
+        let time_quote = time_span
+            .map(|span| span.slice(evidence.text).map(|text| (text, span)))
+            .transpose()
+            .map_err(|_| {
+                time_path
+                    .field(Quote)
+                    .refuse(ComposeReason::MalformedCitation)
+            })?;
+        let created = input
+            .source()
+            .and_then(|source| source.created_at_for(span));
+        let kind = if let Some([kind]) = declared.map(|definition| definition.kinds.as_ref()) {
+            *kind
+        } else if self.time.quote.is_none()
+            && self.time.precision.as_ref() == "day"
+            && self.time.anchor.is_some()
+        {
+            AssertionKind::State
+        } else {
+            AssertionKind::Event
+        };
+        let time_fault = if self.time.precision.trim().is_empty() {
+            Precision
+        } else if self.time.value.is_none() && self.time.precision.as_ref() == "unknown" {
+            Anchor
+        } else {
+            ValueField
+        };
+        let time = FactTime::new(
+            self.time.value,
+            self.time.precision,
+            self.time.anchor,
+            time_quote,
+            created,
+            modality,
+            self.circumstances
+                .iter()
+                .filter_map(|slot| fact_quantity::duration_nanos(&slot.kind, slot.surface.text())),
+        )
+        .map_err(|reason| {
+            time_path
+                .field(match reason {
+                    ComposeReason::MalformedCitation => Quote,
+                    ComposeReason::InvalidFactTime => time_fault,
+                    _ => ValueField,
+                })
+                .refuse(reason)
+        })?
+        .into_value();
+        let mut roles = Vec::with_capacity(self.roles.len() + 2);
+        let mut circumstances = Vec::with_capacity(self.circumstances.len() + 1);
+        let mut occupied = HashSet::new();
+        let (mut alternates, paired_values) = resolved_role_spellings(declared, &self.roles);
+        for (index, Role { role, surface }) in self.roles.into_iter().enumerate() {
+            if paired_values.contains(&index) {
+                continue;
+            }
+            let mut value = surface.bind(&mut evidence, path.field(Roles).item(index)?)?;
+            if let (Some(alternate), CandidateSlot::Literal { text, citation }) =
+                (alternates.remove(&index), &mut value)
+            {
+                if let CandidateCitation::Quote(quote) = citation {
+                    *citation = CandidateCitation::ResolvedQuote(*quote);
+                    *text = alternate;
+                }
+            }
+            let declared_slot = declared
+                .and_then(|definition| definition.roles.iter().find(|binding| binding.name == role))
+                .map(|role| role.structural_slot());
+            let field = bind_role(role, value, &mut occupied, declared_slot);
+            if matches!(
+                field.slot(),
+                StructuralSlot::Location
+                    | StructuralSlot::Reason
+                    | StructuralSlot::Manner
+                    | StructuralSlot::Condition
+            ) {
+                circumstances.push(field);
+            } else {
+                roles.push(field);
+            }
+        }
+        let mut quantities = self
+            .circumstances
+            .iter()
+            .filter(|slot| is_quantity(&slot.kind));
+        let target = if quantities.next().is_some() && quantities.next().is_none() {
+            self.circumstances
+                .iter()
+                .find(|slot| slot.kind.as_ref() == "quantity_of")
+                .and_then(|slot| match &slot.surface {
+                    Surface::Value(role) if !role.trim().is_empty() => Some(role.clone()),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        let circumstances_path = path.field(Circumstances);
+        let target_span = self
+            .circumstances
+            .iter()
+            .enumerate()
+            .find(|(_, slot)| slot.kind.as_ref() == "quantity_referent")
+            .and_then(|(index, slot)| match &slot.surface {
+                Surface::Quote(quote) => Some((index, quote.as_ref())),
+                Surface::Value(_) => None,
+            })
+            .map(|(index, quote)| {
+                let path = circumstances_path.item(index)?.field(Quote);
+                evidence
+                    .locator
+                    .locate(quote, &evidence.scopes)
+                    .map(|found| CitationRef::Text(found.span()))
+                    .map_err(|reason| path.refuse(reason))
+            })
+            .transpose()?;
+        let mut bound_quantity = false;
+        for (index, Circumstance { kind, surface }) in self.circumstances.into_iter().enumerate() {
+            let slot_path = circumstances_path.item(index)?;
+            let value = surface.bind(&mut evidence, slot_path)?;
+            if is_quantity(&kind) {
+                if let Some(quantity) = fact_quantity::bind(
+                    &kind,
+                    &value,
+                    target.as_deref().map(|role| (role, target_span)),
+                )
+                .map_err(|reason| slot_path.refuse(reason))?
+                {
+                    bound_quantity = true;
+                    circumstances.push(CandidateRole::Slot {
+                        slot: StructuralSlot::Quantity,
+                        value: quantity,
+                    });
+                    continue;
+                }
+            }
+            let field = match kind.as_ref() {
+                "location" | "place" => Some(StructuralSlot::Location),
+                "manner" => Some(StructuralSlot::Manner),
+                "condition" => Some(StructuralSlot::Condition),
+                _ => None,
+            };
+            if let Some(slot) = field {
+                circumstances.push(CandidateRole::Slot { slot, value });
+            } else if matches!(kind.as_ref(), "reason" | "cause" | "purpose") {
+                circumstances.push(CandidateRole::Reason {
+                    value,
+                    purpose: Some(kind.as_ref() == "purpose"),
+                });
+            } else {
+                roles.push(CandidateRole::Qualifier { label: kind, value });
+            }
+        }
+        if bound_quantity && target.is_some() {
+            roles.retain(|field| !matches!(field, CandidateRole::Qualifier { label, .. } if matches!(label.as_ref(), "quantity_of" | "quantity_referent")));
+        }
+        circumstances.push(CandidateRole::Slot {
+            slot: StructuralSlot::Time,
+            value: CandidateSlot::Time(Box::new(
+                ProposedTime::new(
+                    time,
+                    ProposedTimeUse::Standalone,
+                    time_span.map(CitationRef::Text),
+                )
+                .map_err(|reason| time_path.refuse(reason))?,
+            )),
+        });
+        let candidate = AssertionCandidate::new(AssertionCandidateParts {
+            id,
+            text: text.into(),
+            span: CitationRef::Text(span),
+            kind,
+            predicate,
+            roles,
+            circumstances,
+            polarity: self.polarity.into(),
+            modality,
+            recurrence: self.recurrence.into(),
+            attribution,
+            links: Vec::new(),
+            nested: false,
+            schema_generation: input.schema().schema_generation_id(),
+        })
+        .map_err(|reason| path.refuse(reason))?;
+        Ok(BoundFact {
+            candidate,
+            local_id: self.id,
+            links: self.links,
         })
     }
 }
 
-fn valid_text(text: &str, max_bytes: usize) -> bool {
-    !text.trim().is_empty() && text.len() <= max_bytes
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Time {
-    span: Option<Quote>,
-    value: Option<Box<str>>,
-    precision: Precision,
-    zone: WireZone,
-    approximate: bool,
-    #[schemars(length(max = 2))]
-    parts: Vec<TimePart>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum TimePart {
-    Anchor(Anchor),
-    Text(Box<str>),
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum WireZone {
-    Floating,
-    Iana(Box<str>),
-    Offset(Box<str>),
-}
-
-impl WireZone {
-    fn bind(self) -> Result<Zone, ComposeReason> {
-        match self {
-            Self::Floating => Ok(Zone::Floating),
-            Self::Iana(id) => Ok(Zone::Iana(id)),
-            Self::Offset(offset) => {
-                let [sign @ (b'+' | b'-'), h1 @ b'0'..=b'9', h2 @ b'0'..=b'9', b':', m1 @ b'0'..=b'9', m2 @ b'0'..=b'9'] =
-                    offset.as_bytes()
-                else {
-                    return Err(ComposeReason::MalformedTime);
-                };
-                let pair =
-                    |first: u8, second: u8| i32::from(first - b'0') * 10 + i32::from(second - b'0');
-                let hours = pair(*h1, *h2);
-                let minutes = pair(*m1, *m2);
-                if minutes >= 60 {
-                    return Err(ComposeReason::MalformedTime);
-                }
-                let seconds = hours * 3600 + minutes * 60;
-                ZoneOffset::from_seconds(if *sign == b'-' { -seconds } else { seconds })
-                    .map(Zone::Offset)
-                    .map_err(|_| ComposeReason::MalformedTime)
-            }
-        }
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Anchor {
-    target: AnchorTarget,
-    relation: Relation,
-    offset: Option<Offset>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum AnchorTarget {
-    Assertion(NonZeroU32),
-    Carried(CarriedAssertion),
-    Source(SourceAnchor),
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct CarriedAssertion {
-    carried: NonZeroU32,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum SourceAnchor {
-    CreatedAt,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Offset {
-    Exact(Box<str>),
-    AtMost(Box<str>),
-}
-
-impl Time {
-    fn bind(self, input: &ComposeInput<'_>) -> Result<CandidateSlot, ComposeReason> {
-        let malformed = |field| ComposeReason::MalformedTimeAt(TimeRejectionPath::for_field(field));
-        let (citation, span, mut text) = match self.span {
-            Some(quote) => {
-                let citation = quote.citation(input).map_err(|_| malformed("span"))?;
-                let quote = input
-                    .verify_local_citation(citation)
-                    .map_err(|_| malformed("span"))?;
+/// A declared entity role can supply its citation and resolved spelling as two entries.
+fn resolved_role_spellings(
+    declared: Option<&AssertionPredicateDef>,
+    roles: &[Role],
+) -> (HashMap<usize, Box<str>>, HashSet<usize>) {
+    let mut alternates = HashMap::new();
+    let mut paired = HashSet::new();
+    if let Some(declared) = declared {
+        for binding in declared.roles.iter().filter(|role| {
+            !role.value_kinds.is_empty()
+                && role
+                    .value_kinds
+                    .iter()
+                    .all(|kind| matches!(kind, RoleValueKind::Entity(_)))
+        }) {
+            let mut matches = roles
+                .iter()
+                .enumerate()
+                .filter(|(_, role)| role.role == binding.name);
+            let (Some(first), Some(second), None) =
+                (matches.next(), matches.next(), matches.next())
+            else {
+                continue;
+            };
+            let (quote, value, spelling) = match (first, second) {
                 (
-                    Some(citation),
-                    Some(quote.span()),
-                    Some(quote.text().into()),
+                    (
+                        quote,
+                        Role {
+                            surface: Surface::Quote(_),
+                            ..
+                        },
+                    ),
+                    (
+                        value,
+                        Role {
+                            surface: Surface::Value(spelling),
+                            ..
+                        },
+                    ),
                 )
-            }
-            None => (None, None, None),
-        };
-        let mut anchor = None;
-        for part in self.parts {
-            match part {
-                TimePart::Anchor(value) if anchor.is_none() => anchor = Some(value),
-                TimePart::Text(value) if text.is_none() => text = Some(value),
-                TimePart::Anchor(_) => return Err(malformed("anchor")),
-                TimePart::Text(_) => return Err(malformed("text")),
+                | (
+                    (
+                        value,
+                        Role {
+                            surface: Surface::Value(spelling),
+                            ..
+                        },
+                    ),
+                    (
+                        quote,
+                        Role {
+                            surface: Surface::Quote(_),
+                            ..
+                        },
+                    ),
+                ) => (quote, value, spelling),
+                _ => continue,
+            };
+            if !spelling.trim().is_empty()
+                && spelling.len() <= brain_core::nodes::assertion::MAX_SLOT_SPAN_BYTES
+            {
+                alternates.insert(quote, spelling.clone());
+                paired.insert(value);
             }
         }
-        let usage = anchor.map_or(ProposedTimeUse::Standalone, |anchor| {
-            let relation = anchor.relation.into();
-            let offset = anchor.offset.map(|offset| match offset {
-                Offset::Exact(value) => AnchorOffset::Exact(value),
-                Offset::AtMost(value) => AnchorOffset::AtMost(value),
-            });
-            match anchor.target {
-                AnchorTarget::Assertion(id) => ProposedTimeUse::Assertion {
-                    target: CandidateRef::Local(id.get()),
-                    relation,
-                    offset,
-                },
-                AnchorTarget::Carried(reference) => ProposedTimeUse::Assertion {
-                    target: CandidateRef::Carried(reference.carried.get()),
-                    relation,
-                    offset,
-                },
-                AnchorTarget::Source(SourceAnchor::CreatedAt) => {
-                    ProposedTimeUse::CreatedAt { relation, offset }
+    }
+    (alternates, paired)
+}
+
+fn is_quantity(kind: &str) -> bool {
+    matches!(kind, "quantity" | "measurement" | "derived_quantity") || kind.contains("duration")
+}
+
+fn bind_role(
+    label: Box<str>,
+    value: CandidateSlot,
+    occupied: &mut HashSet<StructuralSlot>,
+    declared: Option<StructuralSlot>,
+) -> CandidateRole {
+    let slot = match label.as_ref() {
+        "subject" => StructuralSlot::Subject,
+        "object" => StructuralSlot::Object,
+        "recipient" => StructuralSlot::Recipient,
+        "participant" | "co_participant" => StructuralSlot::Participant,
+        "origin" | "from" => StructuralSlot::Origin,
+        "destination" | "to" => StructuralSlot::Destination,
+        "content" if occupied.insert(StructuralSlot::Content) => {
+            return CandidateRole::Content {
+                value,
+                question: None,
+            }
+        }
+        _ => match declared {
+            Some(StructuralSlot::Reason) => {
+                return CandidateRole::Reason {
+                    value,
+                    purpose: None,
                 }
             }
-        });
-        let time = AssertionTime::new(
-            text,
-            span,
-            self.value,
-            self.precision.into(),
-            self.zone.bind().map_err(|_| malformed("zone"))?,
-            self.approximate,
-            None,
-        )
-        .map_err(|error| {
-            malformed(match error {
-                AssertionTimeError::Text => "text",
-                AssertionTimeError::Citation(_) | AssertionTimeError::CitationText => "span",
-                AssertionTimeError::Value | AssertionTimeError::Bounds => "value",
-                AssertionTimeError::Zone => "zone",
-                AssertionTimeError::Offset => "anchor.offset",
-            })
-        })?;
-        time.validate_for_text(input.memory_text())
-            .map_err(|_| malformed("span"))?;
-        Ok(CandidateSlot::Time(Box::new(ProposedTime::new(
-            time, usage, citation,
-        )?)))
+            Some(
+                slot @ (StructuralSlot::Subject
+                | StructuralSlot::Object
+                | StructuralSlot::Recipient
+                | StructuralSlot::Participant
+                | StructuralSlot::Origin
+                | StructuralSlot::Destination
+                | StructuralSlot::Location
+                | StructuralSlot::Manner
+                | StructuralSlot::Condition),
+            ) => slot,
+            _ => return CandidateRole::Qualifier { label, value },
+        },
+    };
+    if slot.is_single() && !occupied.insert(slot) {
+        CandidateRole::Qualifier { label, value }
+    } else {
+        CandidateRole::Slot { slot, value }
     }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Attribution {
-    agent: Agent,
-    basis: Basis,
-    span: Option<Quote>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum NamedAgent {
-    Entity(Entity),
-    Literal(Surface),
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum Agent {
-    Named(NamedAgent),
-    Source(SourceRole),
 }
 
 impl Attribution {
-    fn bind(self, input: &ComposeInput<'_>) -> Result<CandidateAttribution, ComposeReason> {
-        let mut span = self.span.map(|span| span.citation(input)).transpose()?;
-        let agent = match self.agent {
-            Agent::Named(NamedAgent::Entity(entity)) => {
-                CandidateAttributionAgent::Entity(entity.into_reference())
-            }
-            Agent::Named(NamedAgent::Literal(surface)) => {
-                let (text, agent_span) = surface.bind(input)?;
-                span = span.or(agent_span);
-                CandidateAttributionAgent::Literal(text)
-            }
-            Agent::Source(role) => CandidateAttributionAgent::Source(role.into()),
-        };
-        Ok(CandidateAttribution {
-            agent,
-            basis: self.basis.into(),
-            span,
-        })
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Link {
-    kind: WireLinkKind,
-    target: NonZeroU32,
-}
-
-impl Link {
-    fn into_candidate(self) -> CandidateLink {
-        CandidateLink {
-            kind: self.kind.into(),
-            target: CandidateRef::Local(self.target.get()),
+    fn bind(
+        self,
+        basis: Basis,
+        source: Option<&SourceContext>,
+        fact_span: Span,
+        evidence: &Evidence<'_, '_>,
+        path: FactFieldPath,
+    ) -> Result<Vec<CandidateAttribution>, ComposeRefusal> {
+        let normalized = |name: &str| name.trim().to_lowercase();
+        let who = normalized(&self.who);
+        if who.is_empty() {
+            return Err(path.field(Who).refuse(ComposeReason::InvalidSource));
         }
+        let segments = source.map_or(&[][..], SourceContext::segments);
+        let segment_creator = |citation: Span| {
+            let mut creators = segments.iter().filter_map(|segment| {
+                let span = segment.span();
+                (span.start() <= citation.start() && citation.end() <= span.end())
+                    .then(|| segment.creator())
+                    .flatten()
+            });
+            let creator = creators.next()?;
+            creators
+                .all(|other| other == creator)
+                .then_some(creator.name())
+        };
+        let creator = source
+            .and_then(SourceContext::creator)
+            .map(|agent| agent.name());
+        let author = segment_creator(fact_span).or(creator);
+        let audience = source
+            .and_then(SourceContext::primary_audience)
+            .map(|agent| agent.name());
+        let step = |name: Box<str>, key: &str, basis| {
+            let cited = evidence
+                .locator
+                .locate(&name, &evidence.scopes)
+                .ok()
+                .map(|quote| quote.span());
+            let matches = |agent: Option<&str>| agent.is_some_and(|name| normalized(name) == key);
+            let role = if matches(segment_creator(cited.unwrap_or(fact_span))) {
+                Some(CandidateSourceRole::SegmentCreator)
+            } else if matches(creator) {
+                Some(CandidateSourceRole::Creator)
+            } else if matches(audience) {
+                Some(CandidateSourceRole::Audience)
+            } else {
+                None
+            };
+            CandidateAttribution {
+                agent: role.map_or_else(
+                    || CandidateAttributionAgent::Literal(name),
+                    CandidateAttributionAgent::Source,
+                ),
+                span: cited.map(CitationRef::Text),
+                basis,
+            }
+        };
+        let mut chain = vec![step(
+            self.who,
+            &who,
+            match basis {
+                Basis::Stated => AttributionBasis::Stated,
+                Basis::Inferred => AttributionBasis::Inferred,
+            },
+        )];
+        let relay_path = path.field(RelayedBy);
+        let relays = match self.relayed_by {
+            Some(Relay::Single(relay)) => vec![relay],
+            Some(Relay::Chain(relays)) if !relays.is_empty() => relays,
+            Some(Relay::Chain(_)) => return Err(relay_path.refuse(ComposeReason::InvalidSource)),
+            None => return Ok(chain),
+        };
+        let count = relays.len();
+        let mut seen = HashSet::from([who]);
+        for (index, relay) in relays.into_iter().enumerate() {
+            let key = normalized(&relay);
+            let invalid = key.is_empty()
+                || (index + 1 == count
+                    && author.is_some_and(|name| normalized(name) != key)
+                    && creator.is_none_or(|name| normalized(name) != key))
+                || !seen.insert(key.clone());
+            if invalid {
+                return Err(relay_path.refuse(ComposeReason::InvalidSource));
+            }
+            chain.push(step(relay, &key, AttributionBasis::Reported));
+        }
+        Ok(chain)
     }
 }
+
+#[cfg(test)]
+mod tests;

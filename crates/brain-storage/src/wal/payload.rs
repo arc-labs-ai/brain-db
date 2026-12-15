@@ -1808,6 +1808,7 @@ fn encode_relation_link(p: &RelationLinkPayload, out: &mut Vec<u8>) {
         Modality::Expected => 8,
         Modality::Required => 9,
         Modality::Counterfactual => 10,
+        Modality::Recommended => 11,
     });
     put_option_u64(out, p.valid_from_unix_nanos);
     put_option_u64(out, p.valid_to_unix_nanos);
@@ -1860,6 +1861,7 @@ fn decode_relation_link(r: &mut Reader<'_>) -> Result<RelationLinkPayload, WalPa
         8 => Modality::Expected,
         9 => Modality::Required,
         10 => Modality::Counterfactual,
+        11 => Modality::Recommended,
         tag => return Err(WalPayloadError::BadRelationModality(tag)),
     };
     let valid_from_unix_nanos = read_option_u64(r)?;

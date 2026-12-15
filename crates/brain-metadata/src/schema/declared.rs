@@ -102,6 +102,7 @@ pub enum PredicateMatch<'a> {
 pub struct ActiveVocabulary {
     schema: Arc<AssertionSchema>,
     entities: BTreeMap<String, EntityTypeId>,
+    entity_ids: BTreeSet<EntityTypeId>,
     surfaces: BTreeMap<String, PredicateId>,
     options: BTreeMap<PredicateId, PredicateOptions>,
 }
@@ -123,6 +124,10 @@ impl ActiveVocabulary {
 
     pub fn resolve_entity_type(&self, name: &str) -> Option<EntityTypeId> {
         self.entities.get(name).copied()
+    }
+
+    pub fn declares_entity_type(&self, id: EntityTypeId) -> bool {
+        self.entity_ids.contains(&id)
     }
 
     pub fn resolve_predicate(&self, surface: &str) -> PredicateMatch<'_> {
@@ -329,6 +334,7 @@ impl ActiveVocabulary {
         )?;
         Ok(Self {
             schema: Arc::new(schema),
+            entity_ids: entities.values().copied().collect(),
             entities: entities
                 .into_iter()
                 .flat_map(|(key, id)| {

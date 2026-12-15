@@ -1,66 +1,48 @@
 use super::*;
-use brain_core::nodes::assertion_derivation::DetectionLabelId;
 
-fn finding(id: u32, start: u32, end: u32) -> DetectedSpan {
-    DetectedSpan {
-        id: SpanId(id),
-        label: DetectionLabelId(0),
-        span: Span::new(start, end).unwrap(),
-        score: 1.0,
+#[test]
+fn sentence_offsets_cover_multiple_scripts_in_code_points() {
+    let text = "Sen paid 3.5. उसने कहा।你好！أين؟ “Done.”";
+    let points = CodePoints::new(text);
+    let spans = sentence_spans(text).collect::<Vec<_>>();
+    let sentences = spans
+        .iter()
+        .map(|span| span.slice(text).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sentences,
+        ["Sen paid 3.5.", "उसने कहा।", "你好！", "أين؟", "“Done.”"]
+    );
+    for span in spans {
+        let [start, end] = points.span(span).unwrap();
+        let snippet: String = text.chars().skip(start).take(end - start).collect();
+        assert_eq!(snippet, span.slice(text).unwrap());
     }
 }
 
 #[test]
-fn compose_window_budgets_preserve_unicode_sentences_and_findings() {
-    let text = "Élan waits。 Next moves! Last rests.";
-    let next = text.find("Next").unwrap() as u32;
-    let last = text.find("Last").unwrap() as u32;
-
-    let plan_by_findings = plan(
+fn whole_memory_stays_one_unit_until_token_budget_is_exceeded() {
+    let text = "One. Two.";
+    assert!(plan(
         text,
-        &[
-            finding(0, 0, 5),
-            finding(1, next, next + 4),
-            finding(2, last, last + 4),
-        ],
-        ComposeWindowLimits::new(100, 1, 1),
+        ComposeWindowLimits::for_prompt(text.len().div_ceil(4), 1)
     )
-    .unwrap();
+    .unwrap()
+    .is_empty());
+    let windows = plan(text, ComposeWindowLimits::for_prompt(1, 1)).unwrap();
     assert_eq!(
-        plan_by_findings
+        windows
             .iter()
-            .map(|window| window.span.slice(text).unwrap())
+            .map(|span| span.slice(text).unwrap())
             .collect::<Vec<_>>(),
-        ["Élan waits。 ", "Next moves! ", "Last rests."]
+        ["One.", "Two."]
     );
-    assert!(plan_by_findings.iter().all(|window| window.compose));
-
-    let plan_crossing = plan(
-        text,
-        &[finding(0, next - 4, next + 4)],
-        ComposeWindowLimits::new(12, 1, 1),
-    )
-    .unwrap();
-    let [ref oversized, ref last] = plan_crossing[..] else {
-        panic!("expected one refused and one independent window");
-    };
-    assert!(!oversized.compose);
-    assert_eq!(
-        oversized.span.slice(text).unwrap(),
-        "Élan waits。 Next moves! "
-    );
-    assert!(last.compose);
-    assert_eq!(last.span.slice(text).unwrap(), "Last rests.");
 }
 
 #[test]
-fn compose_window_reservation_receipts_the_remaining_text() {
-    let sentence = "A sentence! ";
-    let text = sentence.repeat(MAX_COMPOSE_WINDOWS + 2);
-    let windows = plan(&text, &[], ComposeWindowLimits::new(sentence.len(), 1, 2)).unwrap();
-    assert_eq!(windows.len(), MAX_COMPOSE_WINDOWS);
-    let (last, ready) = windows.split_last().unwrap();
-    assert!(ready.iter().all(|window| window.compose));
-    assert!(!last.compose);
-    assert_eq!(last.span.slice(&text).unwrap(), sentence.repeat(3));
+fn an_oversize_sentence_stays_intact() {
+    let text = "Unbreakable sentence. Small.";
+    let windows = plan(text, ComposeWindowLimits::for_prompt(1, 1)).unwrap();
+    assert_eq!(windows[0].slice(text).unwrap(), "Unbreakable sentence.");
+    assert_eq!(windows[1].slice(text).unwrap(), "Small.");
 }

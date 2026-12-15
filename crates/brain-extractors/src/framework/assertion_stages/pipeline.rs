@@ -1,0 +1,632 @@
+use std::collections::HashMap;
+use std::future::poll_fn;
+use std::task::Poll;
+use std::time::Duration;
+
+use brain_core::nodes::assertion_derivation::{
+    AdmissionDiagnostic, ComposeWindowFailure, FOLLOWUP_COMPOSE_WINDOW, MAX_COMPOSE_WINDOWS,
+};
+use brain_core::nodes::StructuralSlot;
+use futures_lite::future::or;
+use unicode_normalization::UnicodeNormalization;
+
+use super::{
+    windows::{contains, plan},
+    *,
+};
+
+mod ground;
+
+const ORDINAL_STRIDE: u32 = MAX_DERIVATION_CANDIDATES as u32;
+
+#[derive(Debug)]
+pub struct ComposeWindowsError {
+    reason: ComposeFailure,
+    windows: Box<[ComposeWindowFailure]>,
+}
+
+impl ComposeWindowsError {
+    #[must_use]
+    pub const fn reason(&self) -> ComposeFailure {
+        self.reason
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (ComposeFailure, Box<[ComposeWindowFailure]>) {
+        (self.reason, self.windows)
+    }
+
+    fn all_failed(failures: Vec<ComposeWindowFailure>) -> Self {
+        let reason = failures
+            .iter()
+            .map(|row| row.reason)
+            .find(|reason| {
+                !matches!(
+                    reason,
+                    ComposeFailure::LimitExceeded | ComposeFailure::Deferred
+                )
+            })
+            .or_else(|| {
+                failures
+                    .iter()
+                    .any(|row| row.reason == ComposeFailure::Deferred)
+                    .then_some(ComposeFailure::Deferred)
+            })
+            .unwrap_or(ComposeFailure::LimitExceeded);
+        Self {
+            reason,
+            windows: failures.into_boxed_slice(),
+        }
+    }
+}
+
+impl From<ComposeFailure> for ComposeWindowsError {
+    fn from(reason: ComposeFailure) -> Self {
+        Self {
+            reason,
+            windows: Box::default(),
+        }
+    }
+}
+
+pub struct ExtractionPlan {
+    pub compose: ComposeStageLimits,
+    pub windows: ComposeWindowLimits,
+    pub timeout: Duration,
+}
+
+type AttemptOutput = (
+    StageOutput<DetectedSpans>,
+    Result<StageOutput<ComposedAssertions>, ComposeWindowsError>,
+);
+
+/// Detection is polled alongside compose and only settled findings can inform a request.
+pub async fn extract_assertions<F: Future<Output = ()>>(
+    detector: Option<&dyn DetectPort>,
+    detect: DetectInput<'_>,
+    composer: &dyn ComposePort,
+    source: Option<&SourceContext>,
+    settings: ExtractionPlan,
+    sleep: impl Fn(Duration) -> F,
+) -> Result<AttemptOutput, DetectFailure> {
+    let schema = detect.schema;
+    let text = detect.text;
+    let deadline = detect.deadline;
+    let fallback = DetectInput {
+        memory_id: detect.memory_id,
+        text,
+        schema,
+        deadline,
+        limits: detect.limits,
+    }
+    .complete(Vec::new())?;
+    let windows = match plan(text, settings.windows) {
+        Ok(windows) => windows,
+        Err(reason) => {
+            return Ok((
+                fallback.map_value(|value| value.unavailable(DetectFailure::LimitExceeded)),
+                Err(reason.into()),
+            ))
+        }
+    };
+    let settled = OnceCell::new();
+    let mut detection = detector.map(|detector| {
+        Box::pin(or(detect_windows(detector, detect, &windows), async {
+            sleep(deadline.saturating_duration_since(Instant::now())).await;
+            Err(DetectFailure::Deadline)
+        }))
+    });
+    if detection.is_none() {
+        let _ = settled.set(Err(DetectFailure::Provider));
+    }
+    let output = {
+        let input = ComposeInput::new(text, source, &fallback, schema, deadline, settings.compose)
+            .map_err(|_| DetectFailure::InvalidOutput)?;
+        let mut compose = std::pin::pin!(compose_windows(
+            composer,
+            ComposeInput {
+                detection: Some(&settled),
+                planned: Some(&windows),
+                ..input
+            },
+            settings.windows,
+            settings.timeout,
+            &sleep,
+        ));
+        poll_fn(|cx| {
+            if let Some(job) = &mut detection {
+                if let Poll::Ready(result) = job.as_mut().poll(cx) {
+                    let _ = settled.set(result);
+                    detection = None;
+                }
+            }
+            compose.as_mut().poll(cx)
+        })
+        .await
+    };
+    drop(detection);
+    let findings = match settled.into_inner() {
+        Some(Ok(findings)) => findings,
+        result => {
+            let reason = result
+                .and_then(Result::err)
+                .unwrap_or(DetectFailure::Deadline);
+            fallback.map_value(|findings| findings.unavailable(reason))
+        }
+    };
+    Ok((findings, output))
+}
+
+async fn detect_windows(
+    detector: &dyn DetectPort,
+    input: DetectInput<'_>,
+    windows: &[Span],
+) -> Result<StageOutput<DetectedSpans>, DetectFailure> {
+    if windows.is_empty() {
+        return detector.detect(input).await;
+    }
+    let mut matches = Vec::new();
+    let per_window = input.limits.max_group_windows / windows.len();
+    for window in windows {
+        let text = window
+            .slice(input.text)
+            .map_err(|_| DetectFailure::InvalidOutput)?;
+        let remaining = input.limits.max_findings.saturating_sub(matches.len());
+        let detected = detector
+            .detect(DetectInput {
+                text,
+                limits: DetectLimits {
+                    max_group_windows: per_window,
+                    max_findings: remaining,
+                },
+                ..input
+            })
+            .await?;
+        if detected.schema_generation_id() != input.schema.schema_generation_id() {
+            return Err(DetectFailure::InvalidOutput);
+        }
+        for hit in detected.value().as_slice() {
+            let span = Span::new(
+                window.start() + hit.span.start(),
+                window.start() + hit.span.end(),
+            )
+            .map_err(|_| DetectFailure::InvalidOutput)?;
+            matches.push(DetectedMatch {
+                label: hit.label,
+                span,
+                score: hit.score,
+            });
+        }
+    }
+    input.complete(matches)
+}
+
+pub async fn compose_windows<F: Future<Output = ()>>(
+    composer: &dyn ComposePort,
+    input: ComposeInput<'_>,
+    limits: ComposeWindowLimits,
+    timeout: Duration,
+    sleep: impl Fn(Duration) -> F,
+) -> Result<StageOutput<ComposedAssertions>, ComposeWindowsError> {
+    if input.is_windowed() {
+        return Err(ComposeFailure::InvalidOutput.into());
+    }
+    let planned;
+    let windows = match input.planned {
+        Some(windows) => windows,
+        None => {
+            planned = plan(input.text, limits)?;
+            &planned
+        }
+    };
+    let full = Span::new(
+        0,
+        input
+            .text
+            .len()
+            .try_into()
+            .map_err(|_| ComposeFailure::LimitExceeded)?,
+    )
+    .map_err(|_| ComposeFailure::InvalidOutput)?;
+    let window_count = windows.len().max(1);
+    let mut merged = Merged::new(input.limits.candidates);
+    let mut completed = 0;
+    for (index, span) in windows
+        .iter()
+        .copied()
+        .chain(windows.is_empty().then_some(full))
+        .enumerate()
+    {
+        let unit = ComposeInput {
+            window: (window_count > 1).then_some(span),
+            ..input
+        };
+        match request(composer, unit, timeout, &sleep, index, window_count)
+            .await
+            .and_then(|output| merged.add(index as u32, output.into_value()))
+        {
+            Ok(()) => completed += 1,
+            Err(reason) => merged.failures.push(ComposeWindowFailure {
+                window: index as u32,
+                span,
+                reason,
+            }),
+        }
+    }
+    let findings = input.findings();
+    let can_recover = completed != 0
+        || merged.failures.iter().any(|row| {
+            matches!(
+                row.reason,
+                ComposeFailure::InvalidOutput | ComposeFailure::LimitExceeded
+            )
+        });
+    if can_recover {
+        let targets = uncovered(
+            input.text,
+            input.schema.detection_labels(),
+            findings,
+            &merged.rows,
+        );
+        if !targets.is_empty() {
+            let followup = ComposeInput {
+                followup: Some(Followup {
+                    targets: &targets,
+                    prior: &merged.rows,
+                }),
+                ..input
+            };
+            let result = request(
+                composer,
+                followup,
+                timeout,
+                &sleep,
+                window_count,
+                window_count + 1,
+            )
+            .await;
+            match result.and_then(|output| merged.add(window_count as u32, output.into_value())) {
+                Ok(())
+                    if merged
+                        .rows
+                        .iter()
+                        .any(|row| matches!(row.outcome, CandidateOutcome::Decoded(_))) =>
+                {
+                    completed += 1
+                }
+                Ok(()) => {}
+                Err(reason) => merged.failures.push(ComposeWindowFailure {
+                    window: FOLLOWUP_COMPOSE_WINDOW,
+                    span: full,
+                    reason,
+                }),
+            }
+        }
+    }
+    if completed == 0 {
+        return Err(ComposeWindowsError::all_failed(merged.failures));
+    }
+    let nested: HashSet<_> = merged
+        .rows
+        .iter()
+        .filter_map(|row| match &row.outcome {
+            CandidateOutcome::Decoded(candidate) => Some(candidate),
+            CandidateOutcome::Rejected(_) => None,
+        })
+        .flat_map(|candidate| {
+            candidate.fields().filter_map(|field| match field.value() {
+                CandidateSlot::Assertion {
+                    target: CandidateRef::Local(id),
+                    ..
+                } if matches!(
+                    field.slot(),
+                    StructuralSlot::Content | StructuralSlot::Condition | StructuralSlot::Reason
+                ) && candidate.reference_path(CandidateRef::Local(*id)).is_some() =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    for row in &mut merged.rows {
+        if nested.contains(&row.ordinal) {
+            if let CandidateOutcome::Decoded(candidate) = &mut row.outcome {
+                candidate.mark_nested();
+            }
+        }
+    }
+    let findings = input.findings();
+    ground::bind(&input, findings, &mut merged.rows, merged.limits.max_roles);
+    Ok(StageOutput {
+        schema_generation_id: input.schema.schema_generation_id(),
+        value: ComposedAssertions::new(merged.rows, input.limits.candidates)
+            .and_then(|value| value.with_window_failures(merged.failures.into_boxed_slice()))
+            .map_err(|_| ComposeFailure::InvalidOutput)?
+            .with_diagnostics(merged.diagnostics.into_boxed_slice()),
+    })
+}
+
+fn uncovered(
+    text: &str,
+    labels: &DetectionLabels,
+    findings: &DetectedSpans,
+    rows: &[ComposedCandidate],
+) -> Vec<DetectedSpan> {
+    let mut citations: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match &row.outcome {
+            CandidateOutcome::Decoded(candidate) => Some(candidate.citations()),
+            CandidateOutcome::Rejected(_) => None,
+        })
+        .flatten()
+        .filter_map(|citation| {
+            citation
+                .verify(findings, text)
+                .ok()
+                .map(VerifiedCitation::span)
+        })
+        .collect();
+    citations.sort_unstable_by_key(|span| (span.start(), span.end()));
+    let mut citations = citations.into_iter().peekable();
+    let mut end = 0;
+    findings
+        .as_slice()
+        .iter()
+        .filter(|hit| {
+            matches!(
+                labels.kind(hit.label),
+                Some(
+                    LabelGroupKind::Entity
+                        | LabelGroupKind::TimeExpression
+                        | LabelGroupKind::Quantity
+                )
+            )
+        })
+        .filter(|hit| {
+            while let Some(citation) = citations.next_if(|span| span.start() <= hit.span.start()) {
+                end = end.max(citation.end());
+            }
+            end < hit.span.end()
+        })
+        .copied()
+        .collect()
+}
+
+async fn request<F: Future<Output = ()>>(
+    composer: &dyn ComposePort,
+    input: ComposeInput<'_>,
+    timeout: Duration,
+    sleep: &impl Fn(Duration) -> F,
+    window: usize,
+    window_count: usize,
+) -> Result<StageOutput<ComposedAssertions>, ComposeFailure> {
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(timeout)
+        .ok_or(ComposeFailure::LimitExceeded)?;
+    let diagnostics = input
+        .failure_observer
+        .map(|_| ProviderCallDiagnostics::new(input.memory_text()));
+    let observed_input = ComposeInput {
+        deadline,
+        provider_diagnostics: diagnostics.as_ref(),
+        ..input
+    };
+    let generation = input.schema.schema_generation_id();
+    let result = or(composer.compose(observed_input), async {
+        sleep(deadline.saturating_duration_since(Instant::now())).await;
+        Err(ComposeFailure::Deadline)
+    })
+    .await
+    .and_then(|output| {
+        if Instant::now() >= deadline {
+            return Err(ComposeFailure::Deadline);
+        }
+        if output.schema_generation_id() != generation {
+            return Err(ComposeFailure::InvalidOutput);
+        }
+        Ok(output)
+    });
+    if let (Some(observer), Some(diagnostics), Err(reason)) =
+        (input.failure_observer, diagnostics, &result)
+    {
+        observer(ComposeCallFailure {
+            window,
+            window_count,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            reason: *reason,
+            provider: diagnostics.snapshot(),
+        });
+    }
+    result
+}
+
+struct Merged {
+    rows: Vec<ComposedCandidate>,
+    failures: Vec<ComposeWindowFailure>,
+    diagnostics: Vec<AdmissionDiagnostic>,
+    by_evidence: HashMap<(u32, u32), Vec<usize>>,
+    roles: usize,
+    limits: ComposeLimits,
+}
+
+impl Merged {
+    fn new(limits: ComposeLimits) -> Self {
+        Self {
+            rows: Vec::new(),
+            failures: Vec::new(),
+            diagnostics: Vec::new(),
+            by_evidence: HashMap::new(),
+            roles: 0,
+            limits,
+        }
+    }
+
+    fn add(&mut self, window: u32, output: ComposedAssertions) -> Result<(), ComposeFailure> {
+        if window > MAX_COMPOSE_WINDOWS as u32
+            || output
+                .as_slice()
+                .iter()
+                .any(|row| !(1..=ORDINAL_STRIDE).contains(&row.ordinal))
+        {
+            return Err(ComposeFailure::InvalidOutput);
+        }
+        let role_count: usize = output
+            .as_slice()
+            .iter()
+            .map(|row| match &row.outcome {
+                CandidateOutcome::Decoded(candidate) => candidate.filler_count(),
+                CandidateOutcome::Rejected(_) => 0,
+            })
+            .sum();
+        if self.rows.len() + output.as_slice().len()
+            > self.limits.max_candidates.min(MAX_DERIVATION_CANDIDATES)
+            || self.roles + role_count > self.limits.max_roles
+        {
+            return Err(ComposeFailure::LimitExceeded);
+        }
+        let base = window * ORDINAL_STRIDE;
+        let diagnostics = output.diagnostics().to_vec();
+        if self.diagnostics.len() + diagnostics.len()
+            > brain_core::nodes::assertion_derivation::MAX_SLOT_DOWNGRADES
+        {
+            return Err(ComposeFailure::LimitExceeded);
+        }
+        let mut redirects = HashMap::new();
+        let mut links = Vec::new();
+        for mut row in output.into_candidates().into_vec() {
+            row.ordinal += base;
+            if let CandidateOutcome::Decoded(candidate) = &mut row.outcome {
+                candidate.remap(
+                    NonZeroU32::new(row.ordinal).expect("bounded ordinal"),
+                    |target| match target {
+                        CandidateRef::Local(id) if (1..=ORDINAL_STRIDE).contains(&id) => {
+                            CandidateRef::Local(base + id)
+                        }
+                        CandidateRef::Carried(id) => CandidateRef::Local(id),
+                        target => target,
+                    },
+                );
+                if let CitationRef::Text(span) = candidate.parts().span {
+                    let peers = self
+                        .by_evidence
+                        .entry((span.start(), span.end()))
+                        .or_default();
+                    let duplicate =
+                        peers
+                            .iter()
+                            .copied()
+                            .find(|&index| match &self.rows[index].outcome {
+                                CandidateOutcome::Decoded(prior) => same_fact(prior, candidate),
+                                CandidateOutcome::Rejected(_) => false,
+                            });
+                    if let Some(index) = duplicate {
+                        redirects.insert(row.ordinal, self.rows[index].ordinal);
+                        let path = super::super::fact_validation::fact_path(row.ordinal - base - 1);
+                        let more = candidate
+                            .parts()
+                            .links
+                            .iter()
+                            .map(|link| (*link, candidate.reference_path(link.target)))
+                            .collect::<Vec<_>>();
+                        links.push((index, path, more));
+                        continue;
+                    }
+                    peers.push(self.rows.len());
+                }
+                self.roles += candidate.filler_count();
+            }
+            self.rows.push(row);
+        }
+        let redirect = |id| redirects.get(&id).copied().unwrap_or(id);
+        for row in self.rows.iter_mut().filter(|row| row.ordinal > base) {
+            if let CandidateOutcome::Decoded(candidate) = &mut row.outcome {
+                candidate.remap_references(|target| match target {
+                    CandidateRef::Local(id) => CandidateRef::Local(redirect(id)),
+                    target => target,
+                });
+            }
+        }
+        for (index, path, more) in links {
+            if let CandidateOutcome::Decoded(candidate) = &mut self.rows[index].outcome {
+                let mut links = candidate.parts().links.clone();
+                let mut paths = Vec::new();
+                for (mut link, path) in more {
+                    if let CandidateRef::Local(id) = link.target {
+                        link.target = CandidateRef::Local(redirect(id));
+                    }
+                    if !links.contains(&link) {
+                        if let Some(path) = path {
+                            paths.push((link.target, path));
+                        }
+                        links.push(link);
+                    }
+                }
+                if candidate.replace_links(links).is_ok() {
+                    for (target, path) in paths {
+                        candidate.cite_reference(target, path);
+                    }
+                } else if self.diagnostics.len() + diagnostics.len()
+                    < brain_core::nodes::assertion_derivation::MAX_SLOT_DOWNGRADES
+                {
+                    self.diagnostics.push(AdmissionDiagnostic {
+                        ordinal: candidate.id(),
+                        kind: brain_core::nodes::assertion_derivation::AdmissionDiagnosticKind::InvalidFactLink,
+                        path: Some(super::super::fact_validation::ValidationPath::field(
+                            path, brain_core::nodes::assertion_derivation::FactField::Links,
+                        )),
+                    });
+                }
+            }
+        }
+        self.diagnostics
+            .extend(diagnostics.into_iter().map(|mut row| {
+                row.ordinal = redirect(row.ordinal + base);
+                row
+            }));
+        Ok(())
+    }
+}
+
+fn same_fact(left: &AssertionCandidate, right: &AssertionCandidate) -> bool {
+    let left = left.parts();
+    let right = right.parts();
+    let same_predicate = match (&left.predicate, &right.predicate) {
+        (Some(left), Some(right)) => {
+            sense(left.sense.base_form()) == sense(right.sense.base_form())
+                && sense(left.sense.definition()) == sense(right.sense.definition())
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    let same_slots =
+        |left: &[brain_core::nodes::assertion_derivation::CandidateRole],
+         right: &[brain_core::nodes::assertion_derivation::CandidateRole]| {
+            left.len() == right.len()
+                && left.iter().all(|field| {
+                    left.iter().filter(|item| *item == field).count()
+                        == right.iter().filter(|item| *item == field).count()
+                })
+        };
+    same_predicate
+        && left.polarity == right.polarity
+        && left.modality == right.modality
+        && left.recurrence == right.recurrence
+        && left.nested == right.nested
+        && left.attribution == right.attribution
+        && same_slots(&left.roles, &right.roles)
+        && same_slots(&left.circumstances, &right.circumstances)
+}
+
+fn sense(text: &str) -> String {
+    text.nfc()
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests;

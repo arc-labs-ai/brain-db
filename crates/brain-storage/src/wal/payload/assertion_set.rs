@@ -1,10 +1,10 @@
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason,
     AdmitFailure, AdmitReceiptRow, AdmitRows, AssertionId, AssertionSetRows, ComposeDisposition,
-    ComposeFailure, ComposeReason, ComposeReceiptRow, ComposeRows, ComposeWindowFailure,
-    DerivationError, DerivationGeneration, DerivationKey, DerivationReceipt, DetectFailure,
-    DetectFindings, DetectedSpan, DetectionLabelId, DowngradeReason, SchemaGenerationId,
-    SlotDowngrade, SpanId, StageState, TimeRejectionPath, MAX_COMPOSE_WINDOWS,
+    ComposeFailure, ComposeReason, ComposeReceiptRow, ComposeRefusal, ComposeRows,
+    ComposeWindowFailure, DerivationError, DerivationGeneration, DerivationKey, DerivationReceipt,
+    DetectFailure, DetectFindings, DetectReceipt, DetectedSpan, DetectionLabelId, DowngradeReason,
+    FactFieldPath, SchemaGenerationId, SlotDowngrade, SpanId, StageState, MAX_COMPOSE_WINDOWS,
     MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::{
@@ -20,7 +20,8 @@ const ASSERTION_SET_FORMAT: &[u8] = b"canonical-assertion-set\0";
 const MAX_RECEIPT_ROWS: usize = 2 * MAX_DETECTED_SPANS
     + 2 * MAX_DERIVATION_CANDIDATES
     + 2 * MAX_SLOT_DOWNGRADES
-    + MAX_COMPOSE_WINDOWS;
+    + MAX_COMPOSE_WINDOWS
+    + 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AssertionSetCodecLimits {
@@ -41,6 +42,8 @@ impl AssertionSetCodecLimits {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AssertionSetCodecError {
+    #[error("invalid compose fact field path")]
+    FactPath,
     #[error("unsupported assertion set format")]
     Format,
     #[error("assertion set exceeds its {0}-byte limit")]
@@ -271,23 +274,20 @@ fn read_rows<T>(
 }
 
 struct ReceiptRows<'a> {
-    findings: &'a [DetectedSpan],
+    detect: &'a DetectReceipt,
     compose: &'a ComposeRows,
     admit: &'a AdmitRows,
 }
 
 impl<'a> ReceiptRows<'a> {
     fn new(receipt: &'a DerivationReceipt, limit: usize) -> CodecResult<Self> {
-        let (
-            StageState::Completed(detect),
-            StageState::Completed(compose),
-            StageState::Completed(admit),
-        ) = (receipt.detect(), receipt.compose(), receipt.admit())
+        let (StageState::Completed(compose), StageState::Completed(admit)) =
+            (receipt.compose(), receipt.admit())
         else {
             return Err(DerivationError::IncompleteReceipt.into());
         };
-        let findings = detect.as_slice();
-        let count = findings.len()
+        let detect = receipt.detect();
+        let count = finding_count(detect)
             + compose.used().len()
             + compose.unused().len()
             + compose.outcomes().len()
@@ -297,14 +297,14 @@ impl<'a> ReceiptRows<'a> {
             + admit.diagnostics().len();
         check_count("receipt rows", count, limit)?;
         Ok(Self {
-            findings,
+            detect,
             compose,
             admit,
         })
     }
 
     fn encode(&self, out: &mut Writer) -> CodecResult<()> {
-        encode_findings(self.findings, out)?;
+        encode_detection(self.detect, out)?;
         encode_compose(self.compose, out)?;
         out.count(self.admit.outcomes().len())?;
         for row in self.admit.outcomes() {
@@ -331,8 +331,42 @@ impl<'a> ReceiptRows<'a> {
         for row in self.admit.diagnostics() {
             out.put(&row.ordinal.to_le_bytes())?;
             out.byte(diagnostic_tag(row.kind))?;
+            match row.path {
+                Some(path) => write_fact_path(out, path)?,
+                None => out.byte(0)?,
+            }
         }
         encode_window_failures(self.compose.window_failures(), out)
+    }
+}
+
+fn finding_count(detect: &DetectReceipt) -> usize {
+    match detect {
+        StageState::Completed(findings) => findings.as_slice().len(),
+        _ => 0,
+    }
+}
+
+fn encode_detection(detect: &DetectReceipt, out: &mut Writer) -> CodecResult<()> {
+    match detect {
+        StageState::NotRun => out.byte(0),
+        StageState::Failed(reason) => out.put(&[1, detect_failure_tag(*reason)]),
+        StageState::Completed(findings) => {
+            out.byte(2)?;
+            encode_findings(findings.as_slice(), out)
+        }
+    }
+}
+
+fn decode_detection(reader: &mut ReceiptReader<'_>) -> CodecResult<DetectReceipt> {
+    match reader.bytes.u8()? {
+        0 => Ok(StageState::NotRun),
+        1 => Ok(StageState::Failed(read_detect_failure(&mut reader.bytes)?)),
+        2 => decode_findings(reader).map(StageState::Completed),
+        tag => Err(AssertionSetCodecError::Tag {
+            section: "detection disposition",
+            tag,
+        }),
     }
 }
 
@@ -360,13 +394,33 @@ fn encode_compose(compose: &ComposeRows, out: &mut Writer) -> CodecResult<()> {
         out.put(&row.ordinal.to_le_bytes())?;
         match row.outcome {
             ComposeDisposition::Decoded => out.byte(0)?,
-            ComposeDisposition::Rejected(reason) => {
+            ComposeDisposition::Refused(refusal) => {
                 out.byte(1)?;
-                write_compose_reason(out, reason)?;
+                write_compose_reason(out, refusal.reason())?;
+                write_fact_path(out, refusal.path())?;
             }
+            ComposeDisposition::Rejected(_) => return Err(AssertionSetCodecError::FactPath),
         }
     }
     Ok(())
+}
+
+fn write_fact_path(out: &mut Writer, path: FactFieldPath) -> CodecResult<()> {
+    let rendered = path.to_string();
+    out.byte(u8::try_from(rendered.len()).expect("bounded fact path"))?;
+    out.put(rendered.as_bytes())
+}
+
+fn read_fact_path(reader: &mut Reader<'_>) -> CodecResult<Option<FactFieldPath>> {
+    let length = reader.u8()? as usize;
+    if length == 0 {
+        return Ok(None);
+    }
+    let text =
+        std::str::from_utf8(reader.take(length)?).map_err(|_| AssertionSetCodecError::FactPath)?;
+    text.parse()
+        .map(Some)
+        .map_err(|_| AssertionSetCodecError::FactPath)
 }
 
 fn encode_window_failures(failures: &[ComposeWindowFailure], out: &mut Writer) -> CodecResult<()> {
@@ -387,13 +441,18 @@ struct ReceiptReader<'a> {
 
 impl ReceiptReader<'_> {
     fn window_failures(&mut self) -> CodecResult<Box<[ComposeWindowFailure]>> {
-        let failures = self.rows("compose window failures", MAX_COMPOSE_WINDOWS, 13, |r| {
-            Ok(ComposeWindowFailure {
-                window: r.u32_le()?,
-                span: Span::new(r.u32_le()?, r.u32_le()?)?,
-                reason: read_compose_failure(r)?,
-            })
-        })?;
+        let failures = self.rows(
+            "compose window failures",
+            MAX_COMPOSE_WINDOWS + 1,
+            13,
+            |r| {
+                Ok(ComposeWindowFailure {
+                    window: r.u32_le()?,
+                    span: Span::new(r.u32_le()?, r.u32_le()?)?,
+                    reason: read_compose_failure(r)?,
+                })
+            },
+        )?;
         Ok(failures.into_boxed_slice())
     }
 
@@ -425,8 +484,8 @@ fn decode_receipt(
         bytes: Reader::new(bytes),
         remaining_rows: limit,
     };
-    let findings = decode_findings(&mut r)?;
-    let compose = decode_compose(&mut r, findings.as_slice().len())?;
+    let detect = decode_detection(&mut r)?;
+    let compose = decode_compose(&mut r, finding_count(&detect))?;
     let admitted = r.rows("admit outcomes", compose.outcomes().len(), 5, |r| {
         let ordinal = r.u32_le()?;
         let disposition = match r.u8()? {
@@ -452,10 +511,11 @@ fn decode_receipt(
             reason: read_downgrade_reason(r)?,
         })
     })?;
-    let diagnostics = r.rows("admission diagnostics", MAX_SLOT_DOWNGRADES, 5, |r| {
+    let diagnostics = r.rows("admission diagnostics", MAX_SLOT_DOWNGRADES, 6, |r| {
         Ok(AdmissionDiagnostic {
             ordinal: r.u32_le()?,
             kind: read_diagnostic(r)?,
+            path: read_fact_path(r)?,
         })
     })?;
     let compose = compose.with_window_failures(r.window_failures()?)?;
@@ -466,11 +526,15 @@ fn decode_receipt(
     check_order("slot downgrades", &downgrades, |row| {
         (row.ordinal, row.filler)
     })?;
-    check_order("admission diagnostics", &diagnostics, |row| {
-        (row.ordinal, row.kind)
-    })?;
+    let diagnostic_key = |row: &AdmissionDiagnostic| (row.ordinal, row.kind, row.path);
+    if diagnostics
+        .windows(2)
+        .any(|pair| diagnostic_key(&pair[0]) > diagnostic_key(&pair[1]))
+    {
+        return Err(AssertionSetCodecError::Order("admission diagnostics"));
+    }
     Ok(DerivationReceipt::new(
-        StageState::Completed(findings),
+        detect,
         StageState::Completed(compose),
         StageState::Completed(AdmitRows::new(admitted, downgrades, diagnostics)?),
     )?)
@@ -503,7 +567,10 @@ fn decode_compose(
         let ordinal = r.u32_le()?;
         let outcome = match r.u8()? {
             0 => ComposeDisposition::Decoded,
-            1 => ComposeDisposition::Rejected(read_compose_reason(r)?),
+            1 => ComposeDisposition::Refused(ComposeRefusal::new(
+                read_compose_reason(r)?,
+                read_fact_path(r)?.ok_or(AssertionSetCodecError::FactPath)?,
+            )),
             tag => {
                 return Err(AssertionSetCodecError::Tag {
                     section: "compose disposition",
@@ -533,30 +600,26 @@ pub fn encode_failed_derivation_receipt(
         (StageState::Failed(reason), StageState::NotRun, StageState::NotRun) => {
             out.put(&[0, detect_failure_tag(*reason)])?;
         }
-        (StageState::Completed(findings), StageState::Failed(reason), StageState::NotRun) => {
+        (detect, StageState::Failed(reason), StageState::NotRun) => {
             let failures = receipt.compose_window_failures();
             check_count(
                 "receipt rows",
-                findings.as_slice().len() + failures.len(),
+                finding_count(detect) + failures.len(),
                 limits.max_receipt_rows,
             )?;
             out.put(&[1, compose_failure_tag(*reason)])?;
-            encode_findings(findings.as_slice(), &mut out)?;
+            encode_detection(detect, &mut out)?;
             encode_window_failures(failures, &mut out)?;
         }
-        (
-            StageState::Completed(findings),
-            StageState::Completed(compose),
-            StageState::Failed(reason),
-        ) => {
-            let count = findings.as_slice().len()
+        (detect, StageState::Completed(compose), StageState::Failed(reason)) => {
+            let count = finding_count(detect)
                 + compose.used().len()
                 + compose.unused().len()
                 + compose.outcomes().len()
                 + compose.window_failures().len();
             check_count("receipt rows", count, limits.max_receipt_rows)?;
             out.put(&[2, admit_failure_tag(*reason)])?;
-            encode_findings(findings.as_slice(), &mut out)?;
+            encode_detection(detect, &mut out)?;
             encode_compose(compose, &mut out)?;
             encode_window_failures(compose.window_failures(), &mut out)?;
         }
@@ -585,21 +648,17 @@ pub fn decode_failed_derivation_receipt(
         ),
         1 => {
             let reason = read_compose_failure(&mut r.bytes)?;
-            let findings = decode_findings(&mut r)?;
-            DerivationReceipt::new(
-                StageState::Completed(findings),
-                StageState::Failed(reason),
-                StageState::NotRun,
-            )?
-            .with_failed_compose_windows(r.window_failures()?)
+            let detect = decode_detection(&mut r)?;
+            DerivationReceipt::new(detect, StageState::Failed(reason), StageState::NotRun)?
+                .with_failed_compose_windows(r.window_failures()?)
         }
         2 => {
             let reason = read_admit_failure(&mut r.bytes)?;
-            let findings = decode_findings(&mut r)?;
-            let compose = decode_compose(&mut r, findings.as_slice().len())?;
+            let detect = decode_detection(&mut r)?;
+            let compose = decode_compose(&mut r, finding_count(&detect))?;
             let compose = compose.with_window_failures(r.window_failures()?)?;
             DerivationReceipt::new(
-                StageState::Completed(findings),
+                detect,
                 StageState::Completed(compose),
                 StageState::Failed(reason),
             )
@@ -652,6 +711,8 @@ reason_tags!(slot_tag, read_slot, StructuralSlot, "structural slot";
 reason_tags!(diagnostic_tag, read_diagnostic, AdmissionDiagnosticKind, "admission diagnostic";
     0 => DeclaredRoleMismatch, 1 => DeclaredValueMismatch, 2 => MissingTimeAnchor,
     3 => UnresolvedTimeAnchor,
+    4 => StringifiedFieldRepaired, 5 => QuoteNormalized, 6 => MissingFactLink,
+    7 => AmbiguousFactLink, 8 => SelfFactLink, 9 => InvalidFactLink,
 );
 
 fn write_compose_reason(out: &mut Writer, reason: ComposeReason) -> CodecResult<()> {
@@ -661,14 +722,21 @@ fn write_compose_reason(out: &mut Writer, reason: ComposeReason) -> CodecResult<
         ComposeReason::MalformedTime => 2,
         ComposeReason::MalformedQuantity => 3,
         ComposeReason::LimitExceeded => 4,
-        ComposeReason::MalformedTimeAt(path) => {
-            out.byte(5)?;
-            return out.byte(path.to_byte());
-        }
+        ComposeReason::MalformedTimeAt(_) => return Err(AssertionSetCodecError::FactPath),
         ComposeReason::SchemaMismatch => 6,
         ComposeReason::InvalidSlot => 7,
         ComposeReason::InvalidReference => 8,
         ComposeReason::DuplicateIdentity => 9,
+        ComposeReason::QuoteNotFound => 10,
+        ComposeReason::QuoteAmbiguous => 11,
+        ComposeReason::InvalidPredicate => 12,
+        ComposeReason::InvalidSource => 13,
+        ComposeReason::InvalidFactTime => 14,
+        ComposeReason::InvalidEdtf => 15,
+        ComposeReason::DurationRangeMismatch => 16,
+        ComposeReason::ActualAfterCreatedAt => 17,
+        ComposeReason::UnsplitTimeRange => 18,
+        ComposeReason::InvalidSchema => 19,
     };
     out.byte(tag)
 }
@@ -680,18 +748,20 @@ fn read_compose_reason(r: &mut Reader<'_>) -> CodecResult<ComposeReason> {
         2 => ComposeReason::MalformedTime,
         3 => ComposeReason::MalformedQuantity,
         4 => ComposeReason::LimitExceeded,
-        5 => {
-            let field = r.u8()?;
-            let path = TimeRejectionPath::from_byte(field).ok_or(AssertionSetCodecError::Tag {
-                section: "malformed time field path",
-                tag: field,
-            })?;
-            ComposeReason::MalformedTimeAt(path)
-        }
         6 => ComposeReason::SchemaMismatch,
         7 => ComposeReason::InvalidSlot,
         8 => ComposeReason::InvalidReference,
         9 => ComposeReason::DuplicateIdentity,
+        10 => ComposeReason::QuoteNotFound,
+        11 => ComposeReason::QuoteAmbiguous,
+        12 => ComposeReason::InvalidPredicate,
+        13 => ComposeReason::InvalidSource,
+        14 => ComposeReason::InvalidFactTime,
+        15 => ComposeReason::InvalidEdtf,
+        16 => ComposeReason::DurationRangeMismatch,
+        17 => ComposeReason::ActualAfterCreatedAt,
+        18 => ComposeReason::UnsplitTimeRange,
+        19 => ComposeReason::InvalidSchema,
         tag => {
             return Err(AssertionSetCodecError::Tag {
                 section: "compose reason",
@@ -783,7 +853,7 @@ mod row {
     );
     reason_tags!(modality_tag, read_modality, Modality, "modality";
         0 => Actual, 1 => Possible, 2 => Expected, 3 => Intended, 4 => Scheduled,
-        5 => Desired, 6 => Required, 7 => Permitted, 8 => Counterfactual,
+        5 => Desired, 6 => Required, 7 => Permitted, 8 => Counterfactual, 9 => Recommended,
     );
     reason_tags!(recurrence_tag, read_recurrence, Recurrence, "recurrence";
         0 => Single, 1 => Recurring,
@@ -792,11 +862,11 @@ mod row {
         0 => Corrects, 1 => ExceptionTo, 2 => InsteadOf, 3 => PartOf, 4 => Supports,
     );
     reason_tags!(basis_tag, read_basis, AttributionBasis, "attribution basis";
-        0 => Observed, 1 => Reported, 2 => Recorded, 3 => Inferred,
+        0 => Observed, 1 => Reported, 2 => Recorded, 3 => Inferred, 4 => Stated,
     );
     reason_tags!(precision_tag, read_precision, TimePrecision, "time precision";
         0 => Year, 1 => Season, 2 => Month, 3 => Week, 4 => Day, 5 => PartOfDay,
-        6 => Hour, 7 => Minute, 8 => Second, 9 => Nanos,
+        6 => Hour, 7 => Minute, 8 => Second, 9 => Nanos, 10 => Unknown, 11 => UnknownWithinRange,
     );
     reason_tags!(anchor_tag, read_anchor_relation, AnchorRelation, "time anchor relation";
         0 => Before, 1 => After, 2 => During, 3 => Starts, 4 => Ends, 5 => Until,
@@ -1077,6 +1147,10 @@ mod row {
         out.byte(precision_tag(time.precision()))?;
         write_zone(out, time.zone())?;
         out.boolean(time.approximate())?;
+        out.optional(time.explanation(), |out, (precision, anchor)| {
+            out.text(precision)?;
+            out.optional(anchor, Writer::text)
+        })?;
         out.optional(time.anchor(), |out, anchor| {
             out.assertion_id(anchor.target())?;
             out.byte(anchor_tag(anchor.relation()))?;
@@ -1354,8 +1428,18 @@ mod row {
             let precision = read_precision(&mut self.bytes)?;
             let zone = self.zone()?;
             let approximate = self.boolean()?;
+            let explanation = self.optional(|input| {
+                let precision = input.text(MAX_SLOT_SPAN_BYTES)?;
+                let anchor = input.optional(|input| input.text(MAX_SLOT_SPAN_BYTES))?;
+                Ok((precision, anchor))
+            })?;
             let anchor = self.optional(Self::time_anchor)?;
             let time = AssertionTime::new(text, span, value, precision, zone, approximate, anchor)?;
+            let time = if let Some((precision, anchor)) = explanation {
+                time.with_explanation(precision, anchor)?
+            } else {
+                time
+            };
             if time.approximate() != approximate {
                 return Err(AssertionSetCodecError::InvalidField("time approximation"));
             }
@@ -1419,19 +1503,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compose_time_rejection_path_roundtrips_and_rejects_invalid_codes() {
-        let path = TimeRejectionPath::for_field("anchor.offset");
-        let reason = ComposeReason::MalformedTimeAt(path);
-        let mut out = Writer {
-            bytes: Vec::new(),
-            max: 2,
-        };
-        write_compose_reason(&mut out, reason).unwrap();
-        assert_eq!(
-            read_compose_reason(&mut Reader::new(&out.bytes)).unwrap(),
-            reason
+    fn assertion_set_wal_preserves_refusal_paths_and_repair_multiplicity() {
+        let memory = brain_core::MemoryId::pack(1, 1, 1);
+        let key = DerivationKey::new(memory, DerivationGeneration::new(1).unwrap()).unwrap();
+        let refusal = ComposeRefusal::new(
+            ComposeReason::InvalidEdtf,
+            "facts[0].time.value".parse().unwrap(),
         );
-        assert!(read_compose_reason(&mut Reader::new(&[5, u8::MAX])).is_err());
-        assert!(read_compose_reason(&mut Reader::new(&out.bytes[..1])).is_err());
+        let compose = ComposeRows::new(
+            vec![],
+            vec![],
+            vec![ComposeReceiptRow {
+                ordinal: 1,
+                outcome: ComposeDisposition::Refused(refusal),
+            }],
+        )
+        .unwrap();
+        let diagnostic = AdmissionDiagnostic {
+            ordinal: 1,
+            kind: AdmissionDiagnosticKind::StringifiedFieldRepaired,
+            path: Some("facts[0].time".parse().unwrap()),
+        };
+        let admitted = AdmitRows::new(
+            vec![AdmitReceiptRow {
+                ordinal: 1,
+                disposition: AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                    refusal.reason(),
+                )),
+            }],
+            vec![],
+            vec![diagnostic, diagnostic],
+        )
+        .unwrap();
+        let receipt = DerivationReceipt::new(
+            StageState::NotRun,
+            StageState::Completed(compose),
+            StageState::Completed(admitted),
+        )
+        .unwrap();
+        let schema = SchemaGenerationId::from_bytes([2; 32]);
+        let rows = AssertionSetRows::new(key, 1, schema, vec![], receipt).unwrap();
+        let limits = AssertionSetCodecLimits {
+            max_assertions: 1,
+            max_receipt_rows: 32,
+            max_bytes: 4096,
+        };
+        let bytes = encode_assertion_set_rows(&rows, limits).unwrap();
+        let decoded = decode_assertion_set_rows(&bytes, limits, "Ana arrived").unwrap();
+        assert_eq!(decoded, rows);
     }
 }

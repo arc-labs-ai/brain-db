@@ -1,0 +1,248 @@
+use brain_core::nodes::assertion_derivation::ComposeReason;
+use brain_core::nodes::{AssertionTime, AssertionTimeBound, CreatedAt, Modality, Zone};
+use brain_core::time::{Span, TimePoint, TimePrecision, ZoneOffset};
+use time::{Date, Month, PrimitiveDateTime, Time, UtcOffset};
+
+pub struct FactTime {
+    value: AssertionTime,
+}
+
+impl FactTime {
+    pub fn new(
+        value: Option<Box<str>>,
+        precision: Box<str>,
+        anchor: Option<Box<str>>,
+        quote: Option<(&str, Span)>,
+        created_at: Option<&CreatedAt>,
+        modality: Modality,
+        durations: impl Iterator<Item = i128>,
+    ) -> Result<Self, ComposeReason> {
+        let interval = value.as_deref().and_then(|value| value.split_once('/'));
+        let bounding = precision.as_ref() == "unknown_within_range";
+        if precision.trim().is_empty()
+            || (value.is_none()
+                && (precision.as_ref() != "unknown"
+                    || anchor.as_deref().is_none_or(|s| s.trim().is_empty())))
+            || (bounding && !interval.is_some_and(|(first, last)| closed(first) && closed(last)))
+        {
+            return Err(ComposeReason::InvalidFactTime);
+        }
+        let granularity = match precision.as_ref() {
+            "unknown" => TimePrecision::Unknown,
+            "unknown_within_range" => TimePrecision::UnknownWithinRange,
+            "year" => TimePrecision::Year,
+            "season" => TimePrecision::Season,
+            "month" => TimePrecision::Month,
+            "week" => TimePrecision::Week,
+            "day" => TimePrecision::Day,
+            "part_of_day" => TimePrecision::PartOfDay,
+            "hour" => TimePrecision::Hour,
+            "minute" => TimePrecision::Minute,
+            "second" => TimePrecision::Second,
+            "nanosecond" | "nanos" => TimePrecision::Nanos,
+            _ => endpoint_precision(value.as_deref().unwrap_or_default()),
+        };
+        let zone = value
+            .as_deref()
+            .and_then(written_offset)
+            .or_else(|| created_at.and_then(created_offset))
+            .map_or(Zone::Floating, Zone::Offset);
+        let time = AssertionTime::new(
+            quote.map(|(text, _)| text.into()),
+            quote.map(|(_, span)| span),
+            value.clone(),
+            granularity,
+            zone.clone(),
+            quote.is_some_and(|(text, _)| super::fact_quantity::is_approximate(text)),
+            None,
+        )
+        .map_err(|error| match error {
+            brain_core::nodes::AssertionTimeError::Text
+            | brain_core::nodes::AssertionTimeError::CitationText => {
+                ComposeReason::MalformedCitation
+            }
+            _ => ComposeReason::InvalidEdtf,
+        })?;
+        let start = value
+            .as_deref()
+            .and_then(|value| interval.map(|(first, _)| first).or(Some(value)));
+        let end = interval.map(|(_, last)| last);
+        let first = start.and_then(|value| endpoint(value, &zone));
+        let last = end.and_then(|value| endpoint(value, &zone));
+
+        if let (Some(first), Some(last)) = (first, last) {
+            if !bounding {
+                let observed = if start.is_some_and(is_day) && end.is_some_and(is_day) {
+                    let inclusive = !anchor.as_deref().is_some_and(|anchor| {
+                        anchor
+                            .split(|ch: char| !ch.is_alphanumeric())
+                            .any(|word| word.eq_ignore_ascii_case("within"))
+                    });
+                    difference(last.lower, first.lower)
+                        .map(|elapsed| elapsed + i128::from(inclusive) * DAY)
+                } else if start.is_some_and(is_timestamp) && end.is_some_and(is_timestamp) {
+                    difference(last.lower, first.lower)
+                } else {
+                    None
+                };
+                let mut durations = durations;
+                if let (Some(observed), Some(expected)) = (observed, durations.next()) {
+                    if durations.all(|other| other == expected) && observed != expected {
+                        return Err(ComposeReason::DurationRangeMismatch);
+                    }
+                }
+            }
+        }
+        if let Some(created_at) = created_at {
+            let origin = created_at.value();
+            let later = |endpoint: Endpoint| {
+                difference(endpoint.lower, origin).is_some_and(|delta| delta > 0)
+            };
+            match modality {
+                Modality::Actual
+                    if first.is_some_and(later) || (!bounding && last.is_some_and(later)) =>
+                {
+                    return Err(ComposeReason::ActualAfterCreatedAt);
+                }
+                Modality::Intended | Modality::Scheduled
+                    if !bounding
+                        && last.is_some_and(later)
+                        && first.is_some_and(|first| {
+                            difference(origin, first.upper).is_some_and(|delta| delta > 0)
+                        }) =>
+                {
+                    return Err(ComposeReason::UnsplitTimeRange);
+                }
+                _ => {}
+            }
+        }
+        let value = time
+            .with_explanation(precision, anchor)
+            .map_err(|_| ComposeReason::InvalidFactTime)?;
+        Ok(Self { value })
+    }
+
+    pub fn into_value(self) -> AssertionTime {
+        self.value
+    }
+}
+
+const DAY: i128 = 86_400_000_000_000;
+
+fn closed(value: &str) -> bool {
+    !matches!(value, "" | "..")
+}
+
+fn is_day(value: &str) -> bool {
+    value.len() == 10 && !value.contains('X')
+}
+
+fn is_timestamp(value: &str) -> bool {
+    value.contains('T')
+}
+
+fn endpoint_precision(value: &str) -> TimePrecision {
+    let first = value
+        .split('/')
+        .find(|value| closed(value))
+        .unwrap_or_default()
+        .trim_end_matches(['?', '~', '%']);
+    if let Some((_, clock)) = first.split_once('T') {
+        let clock = clock.split(['Z', '+', '-']).next().unwrap_or_default();
+        return if clock.contains('.') {
+            TimePrecision::Nanos
+        } else if clock.len() > 5 {
+            TimePrecision::Second
+        } else {
+            TimePrecision::Minute
+        };
+    }
+    match first.len() {
+        4 => TimePrecision::Year,
+        7 => TimePrecision::Month,
+        _ => TimePrecision::Day,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Endpoint {
+    lower: TimePoint,
+    upper: TimePoint,
+}
+
+fn endpoint(value: &str, zone: &Zone) -> Option<Endpoint> {
+    if !closed(value) || value.ends_with(['?', '~', '%']) {
+        return None;
+    }
+    let bounds = AssertionTime::new(
+        None,
+        None,
+        Some(value.into()),
+        TimePrecision::Day,
+        zone.clone(),
+        false,
+        None,
+    )
+    .ok()?
+    .resolve(|_| None);
+    let point = |bound| match bound {
+        AssertionTimeBound::Known(point) | AssertionTimeBound::Uncertain(point) => Some(point),
+        _ => None,
+    };
+    let lower = point(bounds.start())?;
+    let upper = point(bounds.end())?;
+    let upper = if is_timestamp(value) { lower } else { upper };
+    Some(Endpoint { lower, upper })
+}
+
+fn difference(left: TimePoint, right: TimePoint) -> Option<i128> {
+    match (left, right) {
+        (TimePoint::Instant(left), TimePoint::Instant(right)) => left.checked_sub(right),
+        (TimePoint::Civil(left), TimePoint::Civil(right)) => {
+            let civil_nanos = |civil: brain_core::time::CivilDateTime| {
+                let (year, month, day) = civil.date();
+                let (hour, minute, second, nanos) = civil.clock();
+                let date =
+                    Date::from_calendar_date(year, Month::try_from(month).ok()?, day).ok()?;
+                let time = Time::from_hms_nano(hour, minute, second, nanos).ok()?;
+                Some(
+                    PrimitiveDateTime::new(date, time)
+                        .assume_utc()
+                        .unix_timestamp_nanos(),
+                )
+            };
+            civil_nanos(left)?.checked_sub(civil_nanos(right)?)
+        }
+        _ => None,
+    }
+}
+
+fn created_offset(created_at: &CreatedAt) -> Option<ZoneOffset> {
+    match (created_at.value(), created_at.zone()) {
+        (_, Some(Zone::Offset(offset))) => Some(*offset),
+        (TimePoint::Instant(_), None) => Some(ZoneOffset::UTC),
+        _ => None,
+    }
+}
+
+fn written_offset(value: &str) -> Option<ZoneOffset> {
+    value.split('/').find_map(|bound| {
+        let (_, clock) = bound.split_once('T')?;
+        let clock = clock.trim_end_matches(['?', '~', '%']);
+        let offset = if clock.ends_with('Z') {
+            UtcOffset::UTC
+        } else {
+            let at = clock.find(['+', '-'])?;
+            let zone = clock.get(at..)?;
+            let (hours, minutes) = zone.get(1..)?.split_once(':')?;
+            let sign = if zone.starts_with('-') { -1 } else { 1 };
+            UtcOffset::from_hms(
+                hours.parse::<i8>().ok()?.checked_mul(sign)?,
+                minutes.parse::<i8>().ok()?.checked_mul(sign)?,
+                0,
+            )
+            .ok()?
+        };
+        ZoneOffset::from_seconds(offset.whole_seconds()).ok()
+    })
+}

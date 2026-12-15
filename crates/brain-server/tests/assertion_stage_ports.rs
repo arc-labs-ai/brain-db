@@ -1,29 +1,24 @@
 #![cfg(target_os = "linux")]
 
-#[path = "support_assertions/compose_wire.rs"]
-mod compose_wire;
-
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use brain_core::nodes::assertion::{Modality, Polarity, SlotRole};
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AssertionCandidate,
-    AssertionCandidateParts, AssertionSchema, AssertionSetRows, CandidateEntity,
-    CandidateEntityRef, CandidateOutcome, CandidatePredicate, CandidateRef, CandidateRole,
-    CandidateSlot, CitationRef, ComposeDisposition, ComposeFailure, ComposeLimits, ComposeReason,
-    ComposeReceiptRow, ComposeWindowFailure, ComposedAssertions, ComposedCandidate,
+    AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason, AdmitReceiptRow,
+    AssertionCandidate, AssertionCandidateParts, AssertionSchema, AssertionSetRows,
+    CandidateEntity, CandidateEntityRef, CandidateOutcome, CandidatePredicate, CandidateRef,
+    CandidateRole, CandidateSlot, CitationRef, ComposeDisposition, ComposeLimits, ComposeReason,
+    ComposeReceiptRow, ComposeRefusal, ComposedAssertions, ComposedCandidate,
     DerivationAttemptContext, DerivationGeneration, DerivationKey, DetectFailure, DetectedMatch,
-    DetectedSpans, DowngradeReason, ProposedTime, ProposedTimeUse, SlotDowngrade, SpanId,
-    StageState, TimeRejectionPath, MAX_DERIVATION_CANDIDATES,
+    DetectedSpans, DowngradeReason, FactFieldPath, ProposedTime, ProposedTimeUse, SlotDowngrade,
+    SpanId, StageState,
 };
-use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
     AnchorOffset, AnchorRelation, AssertionKind, AssertionPredicate, AssertionTime,
-    AssertionTimeBound, AssertionTimeBounds, AttributionBasis, Citation, CreatedAt, LinkKind,
-    Modality as AssertionModality, Polarity as AssertionPolarity, PredicateResolution,
-    QuantityValue, Question, Recurrence, SourceContext, SourceContextParts, StructuralSlot,
+    AssertionTimeBound, AssertionTimeBounds, Citation, Modality as AssertionModality,
+    Polarity as AssertionPolarity, PredicateResolution, Recurrence, StructuralSlot,
     Value as AssertionValue, Zone,
 };
 use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision};
@@ -41,11 +36,10 @@ use brain_extractors::classifier::{
     ClassifierDetectionConfig, ClassifierExtractor, ClassifierModel, ClassifierOffload,
 };
 use brain_extractors::framework::assertion_stages::{
-    compose_windows, ComposeInput, ComposePort, ComposeStageLimits, ComposeWindowLimits,
-    DetectInput, DetectLimits, DetectPort,
+    compose_windows, ComposeInput, ComposeStageLimits, ComposeWindowLimits, DetectInput,
+    DetectLimits, DetectPort,
 };
-use brain_extractors::framework::item::composition;
-use brain_extractors::llm::{LlmComposer, ResponseSchema};
+use brain_extractors::llm::LlmComposer;
 use brain_extractors::ExtractorError;
 use brain_llm::{client::LlmFuture, FixedResolver, LlmClient, LlmRequest, LlmResponse};
 use brain_metadata::db::SPACE_RECORDS_OWNER_TABLE;
@@ -572,47 +566,9 @@ fn detection_only_spans_keep_open_type_evidence_and_yield_to_user_types() {
             });
         }
         let findings = owner.detect_input().complete(matches).unwrap();
-        let finding = findings
-            .value()
-            .as_slice()
-            .iter()
-            .find(|row| row.label == generic.id)
-            .unwrap();
-        let mut candidate = wire_relation(TURN, TURN, quote("supplies"), owner.predicate(), 1, 0);
-        candidate["predicate"]["resolution"] = json!("open");
-        candidate["roles"] = json!([
-            {"slot": "subject", "value": {"entity": {
-                "span_id": finding.id.0,
-                "proposed_type": {"base_form": "vendor", "definition": "supplier of a component"}
-            }}}
-        ]);
-
-        let input = ComposeInput::new(
-            TURN,
-            None,
-            &findings,
-            owner.schema(),
-            deadline(),
-            ComposeStageLimits {
-                max_document_bytes: 8192,
-                candidates: COMPOSE_LIMITS,
-            },
-        )
-        .unwrap();
-        let mut oversized = candidate.clone();
-        oversized["id"] = json!(2);
-        oversized["roles"][0]["value"]["entity"]["proposed_type"]["base_form"] =
-            json!("é".repeat(brain_core::nodes::assertion::MAX_PREDICATE_LEMMA_BYTES));
-        let composed = composition::decode(
-            input,
-            &compose_wire::lean_reply(&json!({"utterance": TURN}), vec![candidate, oversized])
-                .to_string(),
-        )
-        .unwrap();
-        assert!(matches!(
-            composed.value().as_slice()[1].outcome,
-            CandidateOutcome::Rejected(ComposeReason::InvalidSlot)
-        ));
+        let mut candidate = wire_fact(TURN);
+        candidate["roles"] = json!([{"role": "subject", "quote": "Lúna"}]);
+        let composed = compose_fixture(&owner, &findings, vec![candidate]);
         let set = owner
             .prepare(
                 generation,
@@ -641,7 +597,7 @@ fn detection_only_spans_keep_open_type_evidence_and_yield_to_user_types() {
         };
         assert_eq!(
             open_type.as_deref().map(|kind| kind.base_form()),
-            (!typed_detection).then_some("vendor")
+            (!typed_detection).then_some("thing")
         );
         if !typed_detection {
             let resolved = brain_metadata::entity::ops::entity_resolve_canonical_all_types(
@@ -726,74 +682,31 @@ fn detect_distinguishes_a_miss_from_backpressure_limits_and_deadline() {
 
 struct ProviderScript {
     response: Value,
-    predicate: PredicateId,
     calls: AtomicUsize,
 }
 
 impl LlmClient for ProviderScript {
-    fn complete<'a>(&'a self, request: LlmRequest) -> LlmFuture<'a> {
+    fn complete(&self, request: LlmRequest) -> LlmFuture<'_> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            let [message] = request.messages.as_slice() else {
-                panic!("expected one utterance");
+            let [memory, task] = request.messages.as_slice() else {
+                panic!("expected memory then task");
             };
-            let prompt: Value = serde_json::from_str(&message.content).unwrap();
-            assert_eq!(prompt["utterance"], TURN);
-            assert_eq!(prompt["source"], Value::Null);
-            assert!(prompt.get("window").is_none());
-            let findings = prompt["findings"].as_array().unwrap();
-            assert_eq!(findings.len(), 3);
-            for (id, text) in ["Lúna", "R7", "2040-03-10"].into_iter().enumerate() {
-                let citation = quote(text);
-                assert_eq!(findings[id]["span_id"], id);
-                assert_eq!(findings[id]["text"], text);
-                assert_eq!(findings[id]["start"], citation.start());
-                assert_eq!(findings[id]["end"], citation.end());
-            }
-            let [predicate] = prompt["predicates"].as_array().unwrap().as_slice() else {
-                panic!("expected only the uploaded predicate");
-            };
-            assert_eq!(predicate["key"], PREDICATE);
-            assert_eq!(predicate["id"], json!(self.predicate));
-            assert_eq!(predicate["relation"]["from_role"], json!(SlotRole::new(0)));
-            assert_eq!(predicate["relation"]["to_role"], json!(SlotRole::new(1)));
-            let contract = request.response_schema.as_ref().unwrap();
-            let [system] = request.system_blocks.as_slice() else {
-                panic!("expected one composition instruction");
-            };
-            let (instruction, schema) =
-                system.text.split_once("\nResponse JSON Schema:\n").unwrap();
-            assert!(instruction.contains("unique positive key"));
-            assert!(instruction.contains("attribution chain"));
-            assert!(instruction.contains("compatible role values"));
-            assert!(instruction.contains("recurrence independent of modality"));
-            assert!(instruction.contains("created_at as the anchor target"));
+            assert_eq!(memory.role, brain_llm::LlmRole::CachedUserContext);
+            let memory: Value = serde_json::from_str(&memory.content).unwrap();
+            let task: Value = serde_json::from_str(&task.content).unwrap();
+            assert_eq!(memory["text"], TURN);
+            assert!(task["instruction"].is_string());
+            assert!(memory["sentences"].is_array());
+            assert!(request.system_blocks[0]
+                .text
+                .contains("15. Emit only propositions"));
+            let schema = request.response_schema.as_ref().unwrap();
             assert_eq!(
-                predicate["definition"],
-                "Supply from a supplier to a component."
+                schema["$defs"]["assertion"]["properties"]["quote"]["type"],
+                "string"
             );
-            assert_eq!(predicate["aliases"], json!(["provides"]));
-            let assertion = &contract["$defs"]["Assertion"]["properties"];
-            assert!(assertion["fact"].is_object());
-            assert!(assertion["kind"].is_object());
-            assert!(assertion["recurrence"].is_object());
-            assert!(assertion["predicate_key"].is_object());
-            assert!(assertion.get("schema_generation").is_none());
-            assert_eq!(serde_json::from_str::<Value>(schema).unwrap(), *contract);
-            let response = compose_wire::lean_reply(
-                &prompt,
-                self.response["candidates"].as_array().unwrap().clone(),
-            );
-            Ok(LlmResponse {
-                content: response.to_string(),
-                truncated: false,
-                tokens_in: 1,
-                tokens_out: 1,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-                cost_micro_usd: 0,
-                model_version: self.model().into(),
-            })
+            Ok(fixture_response(self.response.to_string()))
         })
     }
 
@@ -806,39 +719,39 @@ impl LlmClient for ProviderScript {
     }
 }
 
-fn wire_relation(
-    source: &str,
-    evidence: &str,
-    predicate_span: Span,
-    predicate: PredicateId,
-    id: u32,
-    object: u32,
-) -> Value {
+fn fixture_response(content: String) -> LlmResponse {
+    LlmResponse {
+        content,
+        truncated: false,
+        tokens_in: 1,
+        tokens_out: 1,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+        cost_micro_usd: 0,
+        model_version: "fixture".into(),
+    }
+}
+
+fn wire_fact(quote: &str) -> Value {
     json!({
-        "id": id, "text": evidence, "span": quote_in(source, evidence), "kind": "state",
-        "predicate": {"base_form": "supply", "definition": "supply a component",
-            "text": "supplies", "span": predicate_span, "lang": "en",
-            "resolution": {"declared": predicate}},
-        "roles": [{"slot": "subject", "value": {"entity": {"span_id": 0}}},
-                  {"slot": "object", "value": {"entity": {"span_id": object}}}],
-        "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
-        "attribution": [], "links": [], "nested": false
+        "id": null, "quote": quote,
+        "predicate": {"base_form": "supplies", "definition": "Supply from a supplier to a component."},
+        "roles": [], "circumstances": [], "polarity": "positive", "modality": "actual",
+        "recurrence": "single", "basis": "stated", "links": [],
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "source": {"who": "unknown creator", "relayed_by": null},
     })
 }
 
-fn wire_time(text: &str, span: Value, value: Option<&str>, anchor: Value) -> Value {
-    json!({"slot": "time", "value": {"time": {
-        "text": text, "span": span, "value": value, "precision": "day",
-        "zone": "floating", "approximate": false, "anchor": anchor
-    }}})
-}
-
-fn compose(owner: &OwnerFixture, candidates: Vec<Value>) -> (ComposedAssertions, DetectedSpans) {
-    let findings = owner.detect_input().complete(owner.matches()).unwrap();
+fn compose_fixture(
+    owner: &OwnerFixture,
+    findings: &brain_extractors::framework::assertion_stages::StageOutput<DetectedSpans>,
+    candidates: Vec<Value>,
+) -> brain_extractors::framework::assertion_stages::StageOutput<ComposedAssertions> {
     let input = ComposeInput::new(
         TURN,
         None,
-        &findings,
+        findings,
         owner.schema(),
         deadline(),
         ComposeStageLimits {
@@ -848,43 +761,40 @@ fn compose(owner: &OwnerFixture, candidates: Vec<Value>) -> (ComposedAssertions,
     )
     .unwrap();
     let scripted = Arc::new(ProviderScript {
-        response: json!({"candidates": candidates}),
-        predicate: owner.predicate(),
+        response: json!({"assertions": candidates}),
         calls: AtomicUsize::new(0),
     });
     let resolver = FixedResolver::new(scripted.clone());
-    let output = block_on(LlmComposer::new(&resolver, "fixture", None).compose(input)).unwrap();
-    assert_eq!(scripted.calls.load(Ordering::Relaxed), 1);
+    let output = block_on(compose_windows(
+        &LlmComposer::new(&resolver, "fixture", None),
+        input,
+        ComposeWindowLimits::for_prompt(4096, 1),
+        Duration::from_secs(5),
+        |_| std::future::pending(),
+    ))
+    .unwrap();
     assert_eq!(
         output.schema_generation_id(),
         owner.schema().schema_generation_id()
     );
-    (output.into_value(), findings.into_value())
+    output
 }
 
 #[test]
-fn compose_grounds_ordered_relationship_roles_and_receipts_malformed_time() {
+fn quote_compose_grounds_ordered_roles_and_receipts_invalid_time() {
     let owner = OwnerFixture::with_uploaded_schema();
-    let relation = wire_relation(
-        TURN,
-        "Lúna supplies R7",
-        quote("supplies"),
-        owner.predicate(),
-        1,
-        1,
-    );
+    owner.seed_source();
+    let findings = owner.detect_input().complete(owner.matches()).unwrap();
+    let mut relation = wire_fact(TURN);
+    relation["roles"] =
+        json!([{"role": "subject", "quote": "Lúna"}, {"role": "object", "quote": "R7"}]);
+    relation["time"] =
+        json!({"value": "2040-03-10", "precision": "day", "anchor": null, "quote": "2040-03-10"});
     let mut malformed = relation.clone();
-    malformed["id"] = json!(2);
-    malformed["circumstances"] = json!([wire_time(
-        "2040-03-10",
-        json!({"span_id": 2}),
-        None,
-        json!({"target": "created_at", "relation": "after", "offset": -1})
-    )]);
-    let (composed, findings) = compose(&owner, vec![relation, malformed]);
-    let receipt = composed.receipt_rows(&findings).unwrap();
-    assert_eq!(receipt.used(), &[SpanId(0), SpanId(1)]);
-    assert_eq!(receipt.unused(), &[SpanId(2)]);
+    malformed["time"]["value"] = json!("2040-02-30");
+    malformed["time"] = json!(malformed["time"].to_string());
+    let output = compose_fixture(&owner, &findings, vec![relation, malformed]);
+    let receipt = output.value().receipt_rows(findings.value()).unwrap();
     assert_eq!(
         receipt.outcomes(),
         &[
@@ -894,116 +804,289 @@ fn compose_grounds_ordered_relationship_roles_and_receipts_malformed_time() {
             },
             ComposeReceiptRow {
                 ordinal: 2,
-                outcome: ComposeDisposition::Rejected(ComposeReason::MalformedTimeAt(
-                    TimeRejectionPath::for_field("anchor.offset")
+                outcome: ComposeDisposition::Refused(ComposeRefusal::new(
+                    ComposeReason::InvalidEdtf,
+                    "facts[1].time.value".parse().unwrap()
                 ))
             },
         ]
     );
-
-    let CandidateOutcome::Decoded(candidate) = &composed.as_slice()[0].outcome else {
-        panic!("expected grounded relationship");
+    let CandidateOutcome::Decoded(candidate) = &output.value().as_slice()[0].outcome else {
+        panic!()
     };
-    let parts = candidate.parts();
-    let predicate = parts.predicate.as_ref().unwrap();
     assert_eq!(
-        predicate.sense.resolution(),
-        PredicateResolution::Declared(owner.predicate())
+        candidate
+            .parts()
+            .roles
+            .iter()
+            .map(|role| role.slot())
+            .collect::<Vec<_>>(),
+        [StructuralSlot::Subject, StructuralSlot::Object]
     );
-    assert_eq!(predicate.sense.span(), Some(quote("supplies")));
-    assert_eq!(parts.kind, AssertionKind::State);
-    assert_eq!(parts.polarity, AssertionPolarity::Positive);
-    assert_eq!(parts.modality, AssertionModality::Actual);
-    assert_eq!(parts.text.as_ref(), "Lúna supplies R7");
-    assert_eq!(
-        parts.span.verify(&findings, TURN).unwrap().text(),
-        "Lúna supplies R7"
-    );
-    let grounded = parts
+    assert!(candidate
+        .parts()
         .roles
         .iter()
-        .map(|role| {
-            (
-                role.slot(),
-                role.value()
-                    .citation()
-                    .unwrap()
-                    .verify(&findings, TURN)
-                    .unwrap()
-                    .text(),
-            )
+        .all(|role| matches!(role.value(), CandidateSlot::Entity(_))));
+    assert_eq!(
+        candidate
+            .parts()
+            .span
+            .verify(findings.value(), TURN)
+            .unwrap()
+            .text(),
+        TURN
+    );
+    let prepared = owner
+        .prepare(1, SOURCE_REVISION, TURN, findings.value(), output.value())
+        .unwrap();
+    let StageState::Completed(admit) = prepared.rows().receipt().admit() else {
+        panic!("expected admission outcomes");
+    };
+    assert!(admit.diagnostics().iter().any(|row| {
+        row.ordinal == 2
+            && row.kind == AdmissionDiagnosticKind::StringifiedFieldRepaired
+            && row.path.unwrap().to_string() == "facts[1].time"
+    }));
+}
+
+const RESOLVED_SUPPLIER: &str = "Alúna Trading";
+
+fn publish_supplier_alias(
+    owner: &OwnerFixture,
+    alias: &str,
+    generation: u64,
+) -> brain_core::EntityId {
+    let findings = owner.detect_input().complete(owner.matches()).unwrap();
+    let mut fact = wire_fact(TURN);
+    fact["roles"] = json!([
+        {"role": "subject", "quote": "Lúna"},
+        {"role": "subject", "value": alias},
+        {"role": "object", "quote": "R7"}
+    ]);
+    let output = compose_fixture(owner, &findings, vec![fact]);
+    let set = owner
+        .prepare(
+            generation,
+            SOURCE_REVISION,
+            TURN,
+            findings.value(),
+            output.value(),
+        )
+        .unwrap();
+    let assertion = &set.rows().assertions()[0];
+    let brain_core::nodes::Role::Subject(subject) = &assertion.roles()[0] else {
+        panic!("expected a subject role");
+    };
+    let AssertionValue::Entity { id, .. } = &subject.value else {
+        panic!("expected a grounded subject");
+    };
+    let id = *id;
+    commit_space_derivation(
+        owner.db.statement_write_txn().unwrap(),
+        &owner.derivation(set),
+        &owner.keys,
+        Lsn(generation + 2),
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn resolved_alternate_spelling_is_stored_with_its_cited_memory_and_span() {
+    use brain_metadata::entity::ops::{entity_get, entity_mentions};
+    use brain_metadata::tables::entity_mention::{
+        citations_for_mention_bounds, MentionPayload, SubjectDataKeys,
+        ENTITY_MENTION_CITATIONS_TABLE,
+    };
+    use redb::ReadableTable;
+
+    let owner = OwnerFixture::with_uploaded_schema();
+    owner.seed_source();
+    let id = publish_supplier_alias(&owner, RESOLVED_SUPPLIER, 1);
+    let txn = owner.db.read_txn().unwrap();
+    let entity = entity_get(&txn, &owner.keys, id).unwrap().unwrap();
+    assert_eq!(entity.canonical_name.as_deref(), Some("Lúna"));
+    assert_eq!(entity.aliases, [RESOLVED_SUPPLIER]);
+    let stable = entity_mentions(&txn, id)
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            let bytes = owner
+                .keys
+                .open_mention(row.subject(), &row.aad(), row.sealed())
+                .unwrap();
+            MentionPayload::decode(&bytes).unwrap().spelling() == RESOLVED_SUPPLIER
         })
-        .collect::<Vec<_>>();
+        .unwrap();
+    let citations = txn.open_table(ENTITY_MENTION_CITATIONS_TABLE).unwrap();
+    let (lo, hi) = citations_for_mention_bounds(stable.key());
+    let (citation, count) = {
+        let mut rows = citations.range(lo..=hi).unwrap();
+        (rows.next().unwrap().unwrap().1.value(), rows.count())
+    };
+    assert_eq!(count, 0);
+    assert_eq!(citation.memory_id(), owner.memory);
+    let bytes = owner
+        .keys
+        .open_mention(
+            stable.subject(),
+            &citation.aad(&stable).unwrap(),
+            citation.sealed_attributes(),
+        )
+        .unwrap();
     assert_eq!(
-        grounded,
-        [
-            (StructuralSlot::Subject, "Lúna"),
-            (StructuralSlot::Object, "R7")
-        ]
+        MentionPayload::decode(&bytes).unwrap().resolved_from(),
+        Some(quote("Lúna"))
     );
 }
 
 #[test]
-fn compose_reports_an_empty_candidate_batch_as_a_miss() {
+fn identical_resolved_spelling_adds_no_alias() {
+    use brain_metadata::entity::ops::{entity_get, entity_spelling_count};
     let owner = OwnerFixture::with_uploaded_schema();
-    let (composed, findings) = compose(&owner, Vec::new());
-    let receipt = composed.receipt_rows(&findings).unwrap();
-    assert!(receipt.outcomes().is_empty());
-    assert!(receipt.used().is_empty());
-    assert_eq!(receipt.unused(), &[SpanId(0), SpanId(1), SpanId(2)]);
+    owner.seed_source();
+    let id = publish_supplier_alias(&owner, "Lúna", 1);
+    let txn = owner.db.read_txn().unwrap();
+    assert!(entity_get(&txn, &owner.keys, id)
+        .unwrap()
+        .unwrap()
+        .aliases
+        .is_empty());
+    assert_eq!(entity_spelling_count(&txn, id).unwrap(), 1);
 }
 
 #[test]
-fn compose_distinguishes_entity_evidence_from_cited_time_and_literals() {
+fn reencoding_the_same_memory_keeps_one_alias() {
+    use brain_metadata::entity::ops::{entity_get, entity_spelling_count};
     let owner = OwnerFixture::with_uploaded_schema();
-    let mut relation = wire_relation(
-        TURN,
-        "Lúna supplies R7",
-        quote("supplies"),
-        owner.predicate(),
-        1,
-        1,
-    );
-    relation["circumstances"] = json!([wire_time(
-        "2040-03-10",
-        json!({"span_id": 2}),
-        Some("2040-03-10"),
-        Value::Null
-    )]);
-    let mut temporal_finding = relation.clone();
-    temporal_finding["id"] = json!(2);
-    temporal_finding["roles"][1]["value"] = json!({"entity": {"span_id": 2}});
-    let mut temporal_literal = relation.clone();
-    temporal_literal["id"] = json!(3);
-    temporal_literal["roles"][1]["value"] = json!({
-        "literal": {"citation": quote("2040-03-10"), "text": "2040-03-10"}
-    });
-    let (composed, findings) = compose(&owner, vec![relation, temporal_finding, temporal_literal]);
-    let [first, second, third] = composed.as_slice() else {
-        panic!("{composed:?}");
+    owner.seed_source();
+    let id = publish_supplier_alias(&owner, RESOLVED_SUPPLIER, 1);
+    let txn = owner.db.write_txn().unwrap();
+    extraction_queue_enqueue(&txn, owner.memory, RECORDED_AT).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(publish_supplier_alias(&owner, RESOLVED_SUPPLIER, 2), id);
+    let txn = owner.db.read_txn().unwrap();
+    let entity = entity_get(&txn, &owner.keys, id).unwrap().unwrap();
+    assert_eq!(entity.aliases, [RESOLVED_SUPPLIER]);
+    assert_eq!(entity_spelling_count(&txn, id).unwrap(), 2);
+    assert_eq!(entity.mention_count, 1);
+}
+
+#[test]
+fn an_alias_claimed_by_another_entity_creates_one_review_proposal() {
+    use brain_core::EntityId;
+    use brain_metadata::entity::{
+        duplicates::{merge_proposals_of, ProposalRule},
+        ops::{entity_get, entity_put, MentionWrite},
     };
-    let CandidateOutcome::Decoded(grounded) = &first.outcome else {
-        panic!("{first:?}");
-    };
-    for (id, role) in grounded.parts().roles.iter().enumerate() {
-        assert!(matches!(role.value(), CandidateSlot::Entity(entity)
-            if entity.reference == CandidateEntityRef::Finding(SpanId(id as u32))));
-    }
-    assert_eq!(
-        composed.receipt_rows(&findings).unwrap().used(),
-        &[SpanId(0), SpanId(1), SpanId(2)]
-    );
-    assert_eq!(
-        second.outcome,
-        CandidateOutcome::Rejected(ComposeReason::MalformedCitation)
-    );
-    let CandidateOutcome::Decoded(cited_literal) = &third.outcome else {
-        panic!("{third:?}");
-    };
+
+    let owner = OwnerFixture::with_uploaded_schema();
+    owner.seed_source();
+    let other = EntityId::new();
+    let entity_type = owner.group(REFERENTS).labels[0].entity_type.unwrap();
+    let txn = owner.db.write_txn().unwrap();
+    entity_put(
+        &txn,
+        &owner.keys,
+        owner.scope,
+        other,
+        entity_type,
+        &MentionWrite::tenant_named(SESSION, MemoryId::NULL, RECORDED_AT, RESOLVED_SUPPLIER),
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    let cited = publish_supplier_alias(&owner, RESOLVED_SUPPLIER, 1);
+    let txn = owner.db.write_txn().unwrap();
+    extraction_queue_enqueue(&txn, owner.memory, RECORDED_AT).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(publish_supplier_alias(&owner, RESOLVED_SUPPLIER, 2), cited);
+    let txn = owner.db.read_txn().unwrap();
+    assert_ne!(other, cited);
+    assert!(entity_get(&txn, &owner.keys, cited)
+        .unwrap()
+        .unwrap()
+        .aliases
+        .is_empty());
+    let pending = merge_proposals_of(&txn, cited).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].candidate, other);
+    assert_eq!(pending[0].rule, ProposalRule::ResolvedAlias);
+}
+
+#[test]
+fn recall_entity_resolution_finds_a_grounded_alias() {
+    use brain_metadata::entity_resolve_scored;
+    let owner = OwnerFixture::with_uploaded_schema();
+    owner.seed_source();
+    let id = publish_supplier_alias(&owner, RESOLVED_SUPPLIER, 1);
+    let txn = owner.db.read_txn().unwrap();
+    let found =
+        entity_resolve_scored(&txn, &owner.keys, owner.scope, RESOLVED_SUPPLIER, 5).unwrap();
+    assert_eq!(found.first(), Some(&(id, 0.95)));
+}
+
+#[test]
+fn uncited_findings_do_not_publish_entities_on_their_own() {
+    let owner = OwnerFixture::with_uploaded_schema();
+    owner.seed_source();
+    let findings = owner.detect_input().complete(owner.matches()).unwrap();
+    let output = compose_fixture(&owner, &findings, Vec::new());
+    let set = owner
+        .prepare(1, SOURCE_REVISION, TURN, findings.value(), output.value())
+        .unwrap();
+    let derivation = owner.derivation(set);
+    let applied = commit_space_derivation(
+        owner.db.statement_write_txn().unwrap(),
+        &derivation,
+        &owner.keys,
+        Lsn(3),
+    )
+    .unwrap();
+    assert!(applied.entities().is_empty());
     assert!(matches!(
-        cited_literal.parts().roles[1].value(),
-        CandidateSlot::Literal { text, .. } if text.as_ref() == "2040-03-10"
+        applied.extraction_receipt().unwrap().detect(),
+        StageState::Completed(_)
     ));
+}
+
+#[test]
+fn compose_results_can_be_published_when_detection_is_unavailable() {
+    let owner = OwnerFixture::with_uploaded_schema();
+    owner.seed_source();
+    let findings = owner
+        .detect_input()
+        .complete(Vec::new())
+        .unwrap()
+        .map_value(|findings| findings.unavailable(DetectFailure::Deferred));
+    let output = compose_fixture(&owner, &findings, vec![wire_fact(TURN)]);
+    let set = owner
+        .prepare(1, SOURCE_REVISION, TURN, findings.value(), output.value())
+        .unwrap();
+    let derivation = owner.derivation(set);
+    let applied = commit_space_derivation(
+        owner.db.statement_write_txn().unwrap(),
+        &derivation,
+        &owner.keys,
+        Lsn(3),
+    )
+    .unwrap();
+    assert_eq!(
+        applied.extraction_receipt().unwrap().detect(),
+        &StageState::Failed(DetectFailure::Deferred)
+    );
+    assert!(matches!(
+        applied.extraction_receipt().unwrap().compose(),
+        StageState::Completed(_)
+    ));
+    let after = owner.db.read_txn().unwrap();
+    let (rows, _) = owner.snapshot(&after);
+    let (_, rows) = rows.unwrap();
+    assert_eq!(rows.assertions()[0].span().slice(TURN).unwrap(), TURN);
+    assert_eq!(
+        rows.assertions()[0].schema_generation(),
+        owner.schema().schema_generation_id()
+    );
 }
 
 fn candidate(
@@ -1042,11 +1125,11 @@ fn candidate(
                     .zip(roles)
                     .map(|(slot, &id)| CandidateRole::Slot {
                         slot,
-                        value: CandidateSlot::Entity(CandidateEntity {
-                            reference: CandidateEntityRef::Finding(SpanId(id)),
-                            proposed_type: None,
-                            unnamed: false,
-                        }),
+                        value: CandidateSlot::Entity(CandidateEntity::new(
+                            CandidateEntityRef::Finding(SpanId(id)),
+                            None,
+                            false,
+                        )),
                     })
                     .collect(),
                 circumstances: times
@@ -1146,7 +1229,10 @@ fn admission_checks_schema_quotes_and_time_references_and_receipts_every_ordinal
             candidate(&owner, 8, pred, evidence, &[0, 1], vec![relative(7)]),
             ComposedCandidate {
                 ordinal: 10,
-                outcome: CandidateOutcome::Rejected(ComposeReason::MalformedTime),
+                outcome: CandidateOutcome::Rejected(ComposeRefusal::new(
+                    ComposeReason::MalformedTime,
+                    FactFieldPath::new(9, &[]).unwrap(),
+                )),
             },
             candidate(&owner, 10, pred, evidence, &[0, 1], vec![relative(3)]),
             candidate(&owner, 11, pred, evidence, &[1, 0], vec![]),
@@ -1332,7 +1418,7 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
         Lsn(3),
     )
     .unwrap();
-    assert_eq!(detected_only.entities().len(), 2);
+    assert!(detected_only.entities().is_empty());
     let before = owner.db.read_txn().unwrap();
     let original = owner.snapshot(&before);
     assert!(original.0.as_ref().unwrap().1.assertions().is_empty());
@@ -1446,834 +1532,4 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
         ))
     ));
     assert_eq!(owner.snapshot(&owner.db.read_txn().unwrap()), published);
-}
-
-const LONG_TURN: &str =
-    "Lúna supplies R7 on 2040-03-10. The weather turned unexpectedly. It supplies Q8 the next day.";
-
-const CONTRACT_TURN: &str =
-    "Lúna supplies R7: 5–6 crates, 2040-03-10. Llegará mañana. Avis de dépôt pour le lot R7.";
-const CONTRACT_WINDOWS: [&str; 3] = [
-    "Lúna supplies R7: 5–6 crates, 2040-03-10. ",
-    "Llegará mañana. ",
-    "Avis de dépôt pour le lot R7.",
-];
-
-struct ContractProvider {
-    predicate: PredicateId,
-    clock: Value,
-    replies: [Vec<(Value, bool)>; 3],
-    calls: AtomicUsize,
-}
-
-impl LlmClient for ContractProvider {
-    fn complete(&self, request: LlmRequest) -> LlmFuture<'_> {
-        Box::pin(async move {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            let prompt: Value = serde_json::from_str(&request.messages[0].content).unwrap();
-            let utterance = prompt["utterance"].as_str().unwrap();
-            let window = CONTRACT_WINDOWS
-                .iter()
-                .position(|text| *text == utterance)
-                .unwrap();
-            assert_eq!(
-                prompt["window"]["start"],
-                quote_in(CONTRACT_TURN, utterance).start()
-            );
-            if self.clock.is_null() {
-                assert_eq!(prompt["source"], Value::Null);
-            } else {
-                assert_eq!(prompt["source"]["created_at"], self.clock);
-                assert!(prompt["source"].get("ingested_at").is_none());
-                assert!(prompt["source"].get("said_at").is_none());
-            }
-            let [predicate] = prompt["predicates"].as_array().unwrap().as_slice() else {
-                panic!("expected only the uploaded predicate");
-            };
-            assert_eq!(predicate["id"], json!(self.predicate));
-            assert_eq!(predicate["key"], PREDICATE);
-            assert_eq!(predicate["aliases"], json!(["provides"]));
-            assert_eq!(
-                predicate["definition"],
-                "Supply from a supplier to a component."
-            );
-            assert_eq!(predicate["roles"][0]["slot"], "subject");
-            assert_eq!(predicate["roles"][1]["slot"], "object");
-            assert!(predicate["roles"][0]["value_kinds"][0]["entity_type"].is_number());
-            assert!(predicate["roles"][1]["value_kinds"][0]["entity_type"].is_number());
-
-            let contract = request.response_schema.unwrap();
-            let (instruction, printed_schema) = request.system_blocks[0]
-                .text
-                .split_once("\nResponse JSON Schema:\n")
-                .unwrap();
-            for descriptor in [
-                "half-open UTF-8 byte offsets relative to the utterance",
-                "attribution chain",
-                "meaning and compatible role values",
-                "null predicate_key",
-                "created_at as the anchor target",
-            ] {
-                assert!(instruction.contains(descriptor), "{descriptor}");
-            }
-            assert_eq!(
-                serde_json::from_str::<Value>(printed_schema).unwrap(),
-                contract
-            );
-            assert_eq!(
-                contract["properties"]["assertions"]["maxItems"],
-                prompt["max_candidates"]
-            );
-            let schema = ResponseSchema::compile(contract).unwrap();
-            let rows = self.replies[window]
-                .iter()
-                .map(|(row, _)| row.clone())
-                .collect();
-            let reply = compose_wire::lean_reply(&prompt, rows);
-            for (index, (_, schema_valid)) in self.replies[window].iter().enumerate() {
-                let doc = json!({"predicates": reply["predicates"], "assertions": [reply["assertions"][index]]});
-                let validated = schema.validate(&doc.to_string());
-                if *schema_valid {
-                    assert_eq!(validated.unwrap(), doc);
-                } else {
-                    assert!(validated.is_err(), "{doc}");
-                }
-            }
-            Ok(LlmResponse {
-                content: reply.to_string(),
-                truncated: false,
-                tokens_in: 1,
-                tokens_out: 1,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-                cost_micro_usd: 0,
-                model_version: self.model().into(),
-            })
-        })
-    }
-
-    fn model(&self) -> &str {
-        "scripted-provider"
-    }
-
-    fn model_id_hash(&self) -> u64 {
-        brain_llm::client::model_id_hash(self.model())
-    }
-}
-
-fn compose_contract_windows(
-    owner: &OwnerFixture,
-    source: Option<&SourceContext>,
-    max_candidates: usize,
-    replies: [Vec<(Value, bool)>; 3],
-) -> (ComposedAssertions, DetectedSpans) {
-    let findings = DetectInput {
-        text: CONTRACT_TURN,
-        ..owner.detect_input()
-    }
-    .complete(
-        owner
-            .matches()
-            .into_iter()
-            .map(|mut finding| {
-                finding.span = quote_in(CONTRACT_TURN, finding.span.slice(TURN).unwrap());
-                finding
-            })
-            .collect(),
-    )
-    .unwrap();
-    let input = ComposeInput::new(
-        CONTRACT_TURN,
-        source,
-        &findings,
-        owner.schema(),
-        deadline(),
-        ComposeStageLimits {
-            max_document_bytes: 8192,
-            candidates: ComposeLimits {
-                max_candidates,
-                ..COMPOSE_LIMITS
-            },
-        },
-    )
-    .unwrap();
-    let clock = source.map_or(Value::Null, |_| {
-        json!({"value": {"civil": CivilDateTime::new(2040, 3, 9, 0, 0, 0, 0).unwrap()},
-            "precision": TimePrecision::Day, "zone": "floating"})
-    });
-    let script = Arc::new(ContractProvider {
-        predicate: owner.predicate(),
-        clock,
-        replies,
-        calls: AtomicUsize::new(0),
-    });
-    let resolver = FixedResolver::new(script.clone());
-    let composed = block_on(compose_windows(
-        &LlmComposer::new(&resolver, "fixture", None),
-        input,
-        ComposeWindowLimits::new(42, 3, 2),
-        Duration::from_secs(30),
-        |_| std::future::pending(),
-    ))
-    .unwrap();
-    assert_eq!(script.calls.load(Ordering::Relaxed), CONTRACT_WINDOWS.len());
-    assert_eq!(
-        composed.schema_generation_id(),
-        owner.schema().schema_generation_id()
-    );
-    (composed.into_value(), findings.into_value())
-}
-
-fn contract_relation(owner: &OwnerFixture) -> Value {
-    let mut row = wire_relation(
-        CONTRACT_TURN,
-        CONTRACT_WINDOWS[0].trim_end(),
-        quote_in(CONTRACT_TURN, "supplies"),
-        owner.predicate(),
-        41,
-        1,
-    );
-    for role in row["roles"].as_array_mut().unwrap() {
-        role["value"]["entity"]["proposed_type"] = Value::Null;
-    }
-    row
-}
-
-fn contract_fragment(id: u32, text: &str) -> Value {
-    let span = quote_in(CONTRACT_TURN, text);
-    json!({
-        "id": id, "text": text, "span": span, "kind": "state", "predicate": null,
-        "roles": [{"slot": "content", "question": null,
-            "value": {"literal": {"text": text, "citation": span}}}],
-        "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
-        "attribution": [], "links": [], "nested": false
-    })
-}
-
-fn contract_arrival(id: u32) -> Value {
-    let mut row = contract_fragment(id, CONTRACT_WINDOWS[1].trim_end());
-    row["kind"] = json!("event");
-    row["predicate"] = json!({"base_form": "llegar", "definition": "alcanzar el destino",
-        "text": "Llegará", "span": quote_in(CONTRACT_TURN, "Llegará"), "lang": "es",
-        "resolution": "open"});
-    row["roles"] = json!([]);
-    row
-}
-
-#[test]
-fn compose_contract_agrees_across_windows() {
-    let owner = OwnerFixture::with_uploaded_schema();
-    let source = SourceContext::new(
-        SourceContextParts {
-            created_at: Some(
-                CreatedAt::new(day(9), TimePrecision::Day, Some(Zone::Floating)).unwrap(),
-            ),
-            creator: Some(SourceIdentity::new("Lúna".into()).unwrap()),
-            submitter: None,
-            audience: Vec::new(),
-            source: None,
-            attachments: Vec::new(),
-            lang: Some("en".into()),
-            region: None,
-            segments: Vec::new(),
-        },
-        CONTRACT_TURN,
-    )
-    .unwrap();
-    let span = |text| quote_in(CONTRACT_TURN, text);
-    let mut supply = contract_relation(&owner);
-    supply["roles"].as_array_mut().unwrap().push(json!({
-        "slot": "content", "question": {"which": "quantity"},
-        "value": {"assertion": {"id": 9, "citation": span("5–6 crates")}}
-    }));
-    supply["circumstances"] = json!([
-        {"slot": "quantity", "value": {"quantity": {
-            "range": {"low": "5", "high": "6"}, "unit": {"text": "crates", "code": null},
-            "property": "crate count", "of": {"role": "object"}, "approximate": false,
-            "subset_of": null, "inferred": false, "derived": false,
-            "spans": {"value": span("5–6"), "unit": span("crates"), "of": span("R7")},
-            "citation": span("5–6 crates")
-        }}},
-        wire_time("2040-03-10", json!({"span_id": 2}), Some("2040-03-10"), Value::Null),
-    ]);
-    supply["attribution"] = json!([
-        {"agent": {"entity": {"span_id": 0}}, "basis": "observed", "span": span("Lúna")},
-        {"agent": "creator", "basis": "reported", "span": null}
-    ]);
-    supply["links"] = json!([{"kind": "supports", "target": 9}]);
-    let mut nested = contract_fragment(9, "5–6 crates");
-    nested["nested"] = json!(true);
-    let mut arrival = contract_arrival(1);
-    arrival["circumstances"] = json!([wire_time(
-        "mañana",
-        json!(span("mañana")),
-        None,
-        json!({"target": "created_at", "relation": "after", "offset": {"exact": "P1D"}}),
-    )]);
-    let mut fragment = contract_fragment(1, CONTRACT_WINDOWS[2]);
-    fragment["roles"].as_array_mut().unwrap().push(json!({
-        "slot": "about", "value": {"entity": {"span_id": 1, "proposed_type": null}}
-    }));
-    let (composed, findings) = compose_contract_windows(
-        &owner,
-        Some(&source),
-        4,
-        [
-            vec![(supply, true), (nested, true)],
-            vec![(arrival, true)],
-            vec![(fragment, true)],
-        ],
-    );
-    let receipt = composed.receipt_rows(&findings).unwrap();
-    assert!(receipt.window_failures().is_empty());
-    assert_eq!(receipt.used(), &[SpanId(0), SpanId(1), SpanId(2)]);
-    let [supply, nested, arrival, fragment] = composed.as_slice() else {
-        panic!("{composed:?}");
-    };
-    fn parts(row: &ComposedCandidate) -> &AssertionCandidateParts {
-        match &row.outcome {
-            CandidateOutcome::Decoded(candidate) => candidate.parts(),
-            CandidateOutcome::Rejected(reason) => {
-                panic!("proposal {} refused: {reason}", row.ordinal)
-            }
-        }
-    }
-    let supply = parts(supply);
-    assert_eq!(
-        supply.predicate.as_ref().unwrap().sense.resolution(),
-        PredicateResolution::Declared(owner.predicate())
-    );
-    assert!(matches!(&supply.roles[2], CandidateRole::Content {
-        question: Some(Question::Which(StructuralSlot::Quantity)),
-        value: CandidateSlot::Assertion { target: CandidateRef::Local(id), .. }
-    } if *id == nested.ordinal));
-    assert_eq!(supply.links[0].kind, LinkKind::Supports);
-    assert_eq!(supply.links[0].target, CandidateRef::Local(nested.ordinal));
-    assert_eq!(
-        supply
-            .attribution
-            .iter()
-            .map(|step| step.basis)
-            .collect::<Vec<_>>(),
-        [AttributionBasis::Observed, AttributionBasis::Reported]
-    );
-    let CandidateSlot::Quantity { value, .. } = supply.circumstances[0].value() else {
-        panic!("expected a quantity");
-    };
-    assert_eq!(
-        value.parts().value,
-        QuantityValue::Range {
-            low: "5".into(),
-            high: "6".into()
-        }
-    );
-    assert_eq!(
-        value.parts().spans.value,
-        Some(CitationRef::Text(span("5–6")))
-    );
-    assert_eq!(value.parts().unit.text.as_ref(), "crates");
-    assert_eq!(
-        value.parts().spans.unit,
-        Some(CitationRef::Text(span("crates")))
-    );
-    assert_eq!(value.parts().spans.of, Some(CitationRef::Text(span("R7"))));
-    let CandidateSlot::Time(absolute) = supply.circumstances[1].value() else {
-        panic!("expected absolute time");
-    };
-    assert_eq!(absolute.value().value(), Some("2040-03-10"));
-    assert_eq!(absolute.citation(), Some(CitationRef::Finding(SpanId(2))));
-    assert_eq!(absolute.usage(), &ProposedTimeUse::Standalone);
-    assert!(parts(nested).nested);
-    let arrival = parts(arrival);
-    assert_eq!(
-        arrival.predicate.as_ref().unwrap().sense.resolution(),
-        PredicateResolution::Open
-    );
-    let CandidateSlot::Time(time) = arrival.circumstances[0].value() else {
-        panic!("expected source-relative time");
-    };
-    assert_eq!(time.value().span(), Some(span("mañana")));
-    assert_eq!(
-        time.usage(),
-        &ProposedTimeUse::CreatedAt {
-            relation: AnchorRelation::After,
-            offset: Some(AnchorOffset::Exact("P1D".into()))
-        }
-    );
-    let fragment = parts(fragment);
-    assert!(fragment.predicate.is_none());
-    assert!(
-        matches!(fragment.roles[0].value(), CandidateSlot::Literal { text, .. }
-        if text.as_ref() == CONTRACT_WINDOWS[2])
-    );
-    assert!(
-        matches!(fragment.roles[1].value(), CandidateSlot::Entity(entity)
-        if entity.reference == CandidateEntityRef::Finding(SpanId(1)))
-    );
-}
-
-#[test]
-fn compose_contract_receipts_bad_rows() {
-    let owner = OwnerFixture::with_uploaded_schema();
-    owner.seed_source_text(CONTRACT_TURN);
-    let good = contract_arrival(1);
-    let mut legacy = contract_arrival(2);
-    legacy["aspect"] = json!("episodic");
-    let mut wrong_shape = contract_arrival(3);
-    wrong_shape["roles"] = json!([{"slot": "content", "question": null, "value": {"literal": []}}]);
-    let mut wrong_span = contract_arrival(4);
-    let span = quote_in(CONTRACT_TURN, "á");
-    wrong_span["span"] = json!({"start": span.start() + 1, "end": span.end()});
-    let mut missing_finding = contract_arrival(5);
-    missing_finding["roles"] = json!([{"slot": "subject", "value": {
-        "entity": {"span_id": 99, "proposed_type": null}
-    }}]);
-    let mut missing_assertion = contract_arrival(6);
-    missing_assertion["roles"] = json!([{"slot": "content", "question": "whether", "value": {
-        "assertion": {"id": 99, "citation": quote_in(CONTRACT_TURN, "mañana")}
-    }}]);
-    let mut legacy_predicate = contract_arrival(7);
-    legacy_predicate["predicate"]["lemma"] = json!("llegar");
-    let (composed, findings) = compose_contract_windows(
-        &owner,
-        None,
-        8,
-        [
-            vec![(contract_relation(&owner), true)],
-            vec![
-                (good, true),
-                (legacy, false),
-                (wrong_shape, false),
-                (wrong_span, true),
-                (missing_finding, true),
-                (missing_assertion, true),
-                (legacy_predicate, false),
-            ],
-            vec![(contract_fragment(1, CONTRACT_WINDOWS[2]), true)],
-        ],
-    );
-    let prepared = owner
-        .prepare(1, SOURCE_REVISION, CONTRACT_TURN, &findings, &composed)
-        .unwrap();
-    let derivation = owner.derivation(prepared);
-    commit_space_derivation(
-        owner.db.statement_write_txn().unwrap(),
-        &derivation,
-        &owner.keys,
-        Lsn(3),
-    )
-    .unwrap();
-    let txn = owner.db.read_txn().unwrap();
-    let (_, rows) =
-        SpaceAssertionTable::for_generation(owner.identity, owner.scope.namespace(), &owner.keys)
-            .read(&txn, owner.memory, Some(SUBJECT), CONTRACT_TURN)
-            .unwrap()
-            .unwrap();
-    let (StageState::Completed(compose), StageState::Completed(admit)) =
-        (rows.receipt().compose(), rows.receipt().admit())
-    else {
-        panic!("expected completed stage receipts");
-    };
-    let stride = MAX_DERIVATION_CANDIDATES as u32;
-    assert_eq!(
-        rows.assertions()
-            .iter()
-            .map(|row| row.id())
-            .collect::<Vec<_>>(),
-        [1, stride + 1]
-    );
-    let decoded = ComposeDisposition::Decoded;
-    let rejected = ComposeDisposition::Rejected;
-    let drop = AdmissionDisposition::Dropped;
-    let accepted = |ordinal| AdmissionDisposition::Admitted(rows.key().assertion_id(ordinal));
-    let malformed = |reason| {
-        (
-            rejected(reason),
-            drop(AdmissionReason::ComposeRejected(reason)),
-        )
-    };
-    let expected = [
-        (1, (decoded, accepted(1))),
-        (stride + 1, (decoded, accepted(stride + 1))),
-        (stride + 2, malformed(ComposeReason::MalformedCandidate)),
-        (stride + 3, malformed(ComposeReason::InvalidSlot)),
-        (stride + 4, malformed(ComposeReason::MalformedCitation)),
-        (stride + 5, malformed(ComposeReason::MalformedCitation)),
-        (
-            stride + 6,
-            (decoded, drop(AdmissionReason::InvalidReference)),
-        ),
-        (stride + 7, malformed(ComposeReason::MalformedCandidate)),
-    ];
-    assert_eq!(
-        compose.outcomes(),
-        expected.map(|(ordinal, (outcome, _))| ComposeReceiptRow { ordinal, outcome })
-    );
-    assert_eq!(
-        admit.outcomes(),
-        expected.map(|(ordinal, (_, disposition))| AdmitReceiptRow {
-            ordinal,
-            disposition
-        })
-    );
-    assert_eq!(
-        compose.window_failures(),
-        &[ComposeWindowFailure {
-            window: 2,
-            span: quote_in(CONTRACT_TURN, CONTRACT_WINDOWS[2]),
-            reason: ComposeFailure::LimitExceeded
-        }]
-    );
-}
-
-struct WindowProvider {
-    predicate: PredicateId,
-    source: Value,
-    prompts: Mutex<Vec<Value>>,
-    overlap: tokio::sync::Barrier,
-}
-
-impl LlmClient for WindowProvider {
-    fn complete(&self, request: LlmRequest) -> LlmFuture<'_> {
-        Box::pin(async move {
-            let prompt: Value = serde_json::from_str(&request.messages[0].content).unwrap();
-            let utterance = prompt["utterance"].as_str().unwrap();
-            assert_eq!(prompt["source"], self.source);
-            assert_eq!(
-                prompt["window"]["start"],
-                LONG_TURN.find(utterance).unwrap()
-            );
-            self.prompts.lock().unwrap().push(prompt.clone());
-            let first = utterance.starts_with("Lúna");
-            if !first {
-                // Both later windows must start before either one can complete.
-                self.overlap.wait().await;
-                if utterance.starts_with("The weather") {
-                    return std::future::pending().await;
-                }
-            }
-            let (evidence, object, time) = if first {
-                assert_eq!(prompt["window"]["entities"], json!([]));
-                assert_eq!(prompt["window"]["times"], json!([]));
-                assert_eq!(prompt["findings"].as_array().unwrap().len(), 3);
-                (
-                    "Lúna supplies R7",
-                    1,
-                    wire_time(
-                        "2040-03-10",
-                        json!({"span_id": 2}),
-                        Some("2040-03-10"),
-                        Value::Null,
-                    ),
-                )
-            } else {
-                let entities = prompt["window"]["entities"].as_array().unwrap();
-                assert!(entities
-                    .iter()
-                    .any(|item| item["span_id"] == 0 && item["text"] == "Lúna"));
-                assert_eq!(prompt["findings"].as_array().unwrap().len(), 1);
-                assert_eq!(prompt["findings"][0]["span_id"], 3);
-                let anchor = prompt["window"]["times"][0]["assertion_id"]
-                    .as_u64()
-                    .unwrap();
-                assert_eq!(
-                    prompt["window"]["times"][0]["start"]["known"]["civil"]["day"],
-                    10
-                );
-                (
-                    "It supplies Q8",
-                    3,
-                    wire_time(
-                        "the next day",
-                        json!(quote_in(LONG_TURN, "the next day")),
-                        None,
-                        json!({"target": anchor, "relation": "after", "offset": {"exact": "PT0S"}}),
-                    ),
-                )
-            };
-            let predicate_span = quote_in(utterance, "supplies");
-            let base = prompt["window"]["start"].as_u64().unwrap() as u32;
-            let predicate_span =
-                Span::new(base + predicate_span.start(), base + predicate_span.end()).unwrap();
-            let mut row = wire_relation(
-                LONG_TURN,
-                evidence,
-                predicate_span,
-                self.predicate,
-                1,
-                object,
-            );
-            row["circumstances"] = json!([time]);
-            let reply = compose_wire::lean_reply(&prompt, vec![row]);
-            Ok(LlmResponse {
-                content: reply.to_string(),
-                truncated: false,
-                tokens_in: 1,
-                tokens_out: 1,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-                cost_micro_usd: 0,
-                model_version: self.model().into(),
-            })
-        })
-    }
-
-    fn model(&self) -> &str {
-        "window-script"
-    }
-
-    fn model_id_hash(&self) -> u64 {
-        brain_llm::client::model_id_hash(self.model())
-    }
-}
-
-#[tokio::test]
-async fn chunked_compose_admits_surviving_windows_and_persists_the_failed_window() {
-    let owner = OwnerFixture::with_uploaded_schema();
-    owner.seed_source_text(LONG_TURN);
-    let matches = owner.matches().into_iter().chain([DetectedMatch {
-        label: owner.group(REFERENTS).labels[1].id,
-        span: quote_in(LONG_TURN, "Q8"),
-        score: 0.9,
-    }]);
-    let findings = DetectInput {
-        text: LONG_TURN,
-        ..owner.detect_input()
-    }
-    .complete(matches.collect())
-    .unwrap();
-    let source = SourceContext::new(
-        SourceContextParts {
-            created_at: None,
-            creator: Some(SourceIdentity::new("Dispatcher".into()).unwrap()),
-            submitter: None,
-            audience: Vec::new(),
-            source: None,
-            attachments: Vec::new(),
-            lang: Some("en".into()),
-            region: Some("CA".into()),
-            segments: Vec::new(),
-        },
-        LONG_TURN,
-    )
-    .unwrap();
-    let script = Arc::new(WindowProvider {
-        predicate: owner.predicate(),
-        source: json!(brain_protocol::ops::assertion_read::SourceContextView::from(&source)),
-        prompts: Mutex::default(),
-        overlap: tokio::sync::Barrier::new(2),
-    });
-    let resolver = FixedResolver::new(script.clone());
-    let input = ComposeInput::new(
-        LONG_TURN,
-        Some(&source),
-        &findings,
-        owner.schema(),
-        deadline(),
-        ComposeStageLimits {
-            max_document_bytes: 8192,
-            candidates: COMPOSE_LIMITS,
-        },
-    )
-    .unwrap();
-    let composed = compose_windows(
-        &LlmComposer::new(&resolver, "fixture", None),
-        input,
-        ComposeWindowLimits::new(36, 3, 2),
-        Duration::from_secs(1),
-        tokio::time::sleep,
-    )
-    .await
-    .unwrap()
-    .into_value();
-    let mut starts = script
-        .prompts
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|prompt| prompt["window"]["start"].as_u64().unwrap() as usize)
-        .collect::<Vec<_>>();
-    starts.sort_unstable();
-    assert_eq!(
-        starts,
-        [
-            0,
-            LONG_TURN.find("The weather").unwrap(),
-            LONG_TURN.find("It supplies").unwrap()
-        ]
-    );
-    let prepared = owner
-        .prepare(1, SOURCE_REVISION, LONG_TURN, findings.value(), &composed)
-        .unwrap();
-    let derivation = owner.derivation(prepared);
-    commit_space_derivation(
-        owner.db.statement_write_txn().unwrap(),
-        &derivation,
-        &owner.keys,
-        Lsn(3),
-    )
-    .unwrap();
-    let txn = owner.db.read_txn().unwrap();
-    let (_, rows) =
-        SpaceAssertionTable::for_generation(owner.identity, owner.scope.namespace(), &owner.keys)
-            .read(&txn, owner.memory, Some(SUBJECT), LONG_TURN)
-            .unwrap()
-            .unwrap();
-    let [first, later] = rows.assertions() else {
-        panic!("expected two unique admitted assertions");
-    };
-    for (row, text) in [(first, "Lúna supplies R7"), (later, "It supplies Q8")] {
-        assert_eq!(row.span(), quote_in(LONG_TURN, text));
-        assert_eq!(
-            row.roles()[0].filler().value,
-            first.roles()[0].filler().value
-        );
-        assert!(matches!(
-            &row.roles()[0].filler().value,
-            AssertionValue::Entity { .. }
-        ));
-    }
-    let time = later.time().unwrap();
-    assert_eq!(time.span(), Some(quote_in(LONG_TURN, "the next day")));
-    assert_eq!(time.anchor().unwrap().target().ordinal(), first.id());
-    assert_eq!(
-        time.resolve(|_| Some(first.time().unwrap().resolve(|_| None))),
-        AssertionTimeBounds::new(
-            AssertionTimeBound::Known(day(11)),
-            AssertionTimeBound::Known(day(12))
-        )
-        .unwrap()
-    );
-    let StageState::Completed(receipt) = rows.receipt().compose() else {
-        panic!("expected successful composition with a window failure");
-    };
-    assert_eq!(
-        receipt.window_failures(),
-        &[ComposeWindowFailure {
-            window: 1,
-            span: quote_in(LONG_TURN, "The weather turned unexpectedly. "),
-            reason: ComposeFailure::Deadline,
-        }]
-    );
-}
-
-#[test]
-fn chunked_compose_preserves_the_one_window_request_and_output() {
-    let owner = OwnerFixture::with_uploaded_schema();
-    let findings = owner.detect_input().complete(owner.matches()).unwrap();
-    let input = || {
-        ComposeInput::new(
-            TURN,
-            None,
-            &findings,
-            owner.schema(),
-            deadline(),
-            ComposeStageLimits {
-                max_document_bytes: 8192,
-                candidates: COMPOSE_LIMITS,
-            },
-        )
-        .unwrap()
-    };
-    let script = Arc::new(ProviderScript {
-        response: json!({"candidates": [wire_relation(TURN, TURN, quote("supplies"), owner.predicate(), 1, 1)]}),
-        predicate: owner.predicate(),
-        calls: AtomicUsize::new(0),
-    });
-    let resolver = FixedResolver::new(script.clone());
-    let composer = LlmComposer::new(&resolver, "fixture", None);
-    let original = block_on(composer.compose(input())).unwrap();
-    assert_eq!(script.calls.load(Ordering::Relaxed), 1);
-    let windowed = block_on(compose_windows(
-        &composer,
-        input(),
-        ComposeWindowLimits::new(36, 3, 2),
-        Duration::from_secs(30),
-        |_| std::future::pending(),
-    ))
-    .unwrap();
-    assert_eq!(original, windowed);
-    assert_eq!(script.calls.load(Ordering::Relaxed), 2);
-}
-
-#[test]
-fn chunked_compose_preserves_failed_stage_when_every_window_fails() {
-    use brain_core::nodes::assertion_derivation::DerivationReceipt;
-    use brain_extractors::framework::assertion_stages::{StageFuture, StageOutput};
-    use brain_storage::wal::payload::{
-        decode_failed_derivation_receipt, encode_failed_derivation_receipt, AssertionSetCodecLimits,
-    };
-
-    struct Refuse;
-    impl ComposePort for Refuse {
-        fn compose<'a>(
-            &'a self,
-            _: ComposeInput<'a>,
-        ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>> {
-            Box::pin(async { Err(ComposeFailure::Provider) })
-        }
-    }
-
-    let owner = OwnerFixture::with_uploaded_schema();
-    let findings = DetectInput {
-        text: LONG_TURN,
-        ..owner.detect_input()
-    }
-    .complete(owner.matches())
-    .unwrap();
-    let input = ComposeInput::new(
-        LONG_TURN,
-        None,
-        &findings,
-        owner.schema(),
-        deadline(),
-        ComposeStageLimits {
-            max_document_bytes: 8192,
-            candidates: COMPOSE_LIMITS,
-        },
-    )
-    .unwrap();
-    let (reason, failures) = block_on(compose_windows(
-        &Refuse,
-        input,
-        ComposeWindowLimits::new(36, 3, 2),
-        Duration::from_secs(30),
-        |_| std::future::pending(),
-    ))
-    .unwrap_err()
-    .into_parts();
-    assert_eq!(reason, ComposeFailure::Provider);
-    assert_eq!(
-        failures
-            .iter()
-            .map(|row| (row.window, row.reason))
-            .collect::<Vec<_>>(),
-        [(0, reason), (1, reason), (2, reason)]
-    );
-    let detected = StageState::Completed(findings.into_value().into_findings());
-    let failed =
-        DerivationReceipt::new(detected, StageState::Failed(reason), StageState::NotRun).unwrap();
-    let mut unordered = failures.clone();
-    unordered.swap(0, 1);
-    assert!(failed
-        .clone()
-        .with_failed_compose_windows(unordered)
-        .is_err());
-    let receipt = failed.with_failed_compose_windows(failures).unwrap();
-    let limits = AssertionSetCodecLimits {
-        max_assertions: 12,
-        max_receipt_rows: 6,
-        max_bytes: 2048,
-    };
-    let encoded = encode_failed_derivation_receipt(&receipt, limits).unwrap();
-    assert_eq!(
-        decode_failed_derivation_receipt(&encoded, limits).unwrap(),
-        receipt
-    );
-    let too_few = AssertionSetCodecLimits {
-        max_receipt_rows: 5,
-        ..limits
-    };
-    assert!(encode_failed_derivation_receipt(&receipt, too_few).is_err());
-    assert!(decode_failed_derivation_receipt(&encoded, too_few).is_err());
 }

@@ -308,9 +308,10 @@ Output is aligned to input order: `result[i]` is the result for `mems[i]`.
 The zero-shot classifier, `brain:classifier`, receives the effective schema's
 prompt groups with each detection attempt. The worker returns scored UTF-8
 spans against the labels supplied for that attempt. Default prompts identify
-named referents, date and time expressions, and quantities. The composer
-uses those spans as evidence and can propose a bounded open type for an
-entity. Active user declarations supply declared types when they match.
+named referents, date and time expressions, and quantities. Ready spans can
+guide composition, drive the bounded follow-up, and ground entity candidates.
+Compose can publish independently of classifier availability. Active user
+declarations supply declared types when they match.
 
 Spans below the threshold carried in the worker request are dropped.
 

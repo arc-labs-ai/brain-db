@@ -1255,37 +1255,48 @@ Each request reads one exact-space snapshot. The operation uses opcode
 
 ## Exact-space source organization
 
-### Detect, compose and admit
+### Write-time extraction stages
 
 An extraction attempt captures one source revision and the exact-space active
-schema, which composes the system declarations with the space's uploaded
-schema. Each stage uses that same snapshot.
+schema, which composes the system declarations with the space's uploaded schema.
+Each stage uses that snapshot.
 
-1. **Detect** sends one bounded batch of the schema's prompt groups with the
-   utterance to the classifier off the owner thread. Queue capacity, group and
-   window work, returned findings and deadline are bounded. Findings carry
-   stable per-attempt IDs, active labels, checked UTF-8 byte spans and finite
-   scores. A successful empty batch is distinct from deferral or failure.
-2. **Compose** makes one structured provider call per attempt with the
-   utterance, source context, findings and schema. It proposes a cited
-   assertion for each fact, including relationships with ordered roles.
-   Each candidate ordinal has an outcome, including a typed `malformed_time`
-   when structured time is invalid.
-3. **Resolve and admit** deterministically checks citations, local reference
-   cycles and schema role order, cardinality, kinds and endpoint types against
-   the live owner snapshot. Entity binding requires a typed classifier finding
-   or schema-bound source identity. A slot with insufficient entity evidence
-   can remain a cited literal or unresolved referent with a recorded downgrade.
-   Predicates resolve to active declarations or remain explicitly unresolved
-   with a citation. Calendar resolution uses structured time and its cited
-   anchor, preserving basis and precision. Missing or unusable anchors yield
-   typed unknown time.
+1. **Segment** finds sentence boundaries and presents offsets in Unicode code
+   points. A memory within `extractors.llm.compose_window_tokens` is one compose
+   unit. Larger memories use sentence-aligned units and keep the full memory
+   as context.
+2. **Detect** runs the classifier off the owner executor alongside compose.
+   Referent, temporal and measurement findings have checked spans, labels and
+   scores. Ready findings can be supplied as optional hints. A classifier
+   failure, capacity refusal or unfinished job is recorded in the detect receipt.
+3. **Compose** streams one schema-constrained reply per unit. The system prompt
+   and response schema form the stable prefix, followed by the source envelope and
+   full memory. The task, window and optional hints follow the memory. Facts carry
+   source quotes, predicate senses, roles, circumstances, time, attribution, basis
+   and links.
+4. **Locate and validate** resolves exact quotes first and Unicode-normalized
+   equivalents second. Missing or ambiguous quotes produce typed rejections.
+   Schema, calendar, duration and modality checks run per fact. A repair of a
+   JSON-encoded field is recorded.
+5. **Recover uncovered mentions** makes one additional request when detections
+   remain outside the evidence of the accepted facts. Results use the same
+   validation and merge by evidence, predicate sense and fact fields.
+6. **Ground entities** links quoted and resolved participant values to referent
+   findings. The owner resolves grounded names and types against the space.
+   It records a distinct resolved spelling as a bounded alias mention with
+   the source memory and cited span. A conflicting spelling enters the
+   existing entity merge review.
+   Unlinked values can remain literals.
+7. **Admit and store** checks assertion and reference invariants, binds declared
+   predicates when the role shapes match, stamps the pinned schema generation
+   and publishes facts and their receipts through the owner transaction.
 
-The bounded receipt records detect findings and status, compose's used and
-unused finding IDs and decoded or malformed ordinals, and admit's assertion
-IDs, typed drops and slot downgrades. Every proposed ordinal has a final
-disposition, including proposals that failed to decode. The receipt keeps
-completed, failed and unrun stages distinct and reports deferrals explicitly.
+The bounded receipt retains detection status, compose candidate dispositions and
+admission outcomes. Each compose refusal and field repair names its location
+within the provider response, such as `facts[3].time.value`. Repeated repairs
+produce separate diagnostics. The owner writes the receipt with the assertion
+set and projects it into traced `MEMORY_INSPECT` and derived `ENCODE` responses. A completed compose and admission can accompany unavailable
+detection. Every proposed ordinal that reaches admission has a typed disposition.
 
 ### Projection and settlement
 

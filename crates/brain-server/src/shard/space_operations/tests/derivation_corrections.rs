@@ -43,13 +43,13 @@ async fn commit(
 /// Repeated cited names resolve to one entity in the publishing space.
 #[test]
 fn candidates_attach_to_the_spaces_own_entity() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_assertion_schema();
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
         let first = target(&fixture, fixture.first);
         for slot in 1..=2 {
-            encode(&fixture, &owner, &drain, slot, slot * 2 - 1).await;
-            let outcome = commit(&owner, &drain, first, fixture.memory(slot), slot * 2).await;
+            encode(&fixture, &owner, &drain, slot, slot * 2).await;
+            let outcome = commit(&owner, &drain, first, fixture.memory(slot), slot * 2 + 1).await;
             let DerivationMemberOutcome::Committed(committed) = outcome else {
                 panic!("named assertion must commit");
             };
@@ -59,7 +59,7 @@ fn candidates_attach_to_the_spaces_own_entity() {
         let read_entities = |read: super::super::registry::SlotRead| {
             read.records()
                 .with_scoped_snapshot(unavailable, |txn, scope| {
-                    brain_metadata::entity::ops::entity_resolve_alias_all_types(
+                    brain_metadata::entity::ops::entity_resolve_canonical_all_types(
                         txn,
                         read.keys(),
                         scope,
@@ -98,8 +98,8 @@ fn candidates_attach_to_the_spaces_own_entity() {
 }
 
 #[test]
-fn a_retraction_preserves_the_statement_document_for_historical_recall() {
-    let fixture = Fixture::new();
+fn retraction_keeps_the_posting_and_withdraws_its_evidence_from_recall() {
+    let fixture = Fixture::with_assertion_schema();
     run_on_shard(move || async move {
         let space = fixture.first.space();
         let generation_lexical = Arc::new(crate::shard::tantivy_recovery::GenerationLexical::new(
@@ -130,12 +130,12 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
             .unwrap()
             .with_lexical_updates(lexical),
         );
-        encode(&fixture, &owner, &drain, 1, 1).await;
-        encode(&fixture, &owner, &drain, 2, 2).await;
+        encode(&fixture, &owner, &drain, 1, 2).await;
+        encode(&fixture, &owner, &drain, 2, 3).await;
         let first = target(&fixture, fixture.first);
 
         let DerivationMemberOutcome::Committed(stated) =
-            commit(&owner, &drain, first, fixture.memory(1), 3).await
+            commit(&owner, &drain, first, fixture.memory(1), 4).await
         else {
             panic!("the stating member commits");
         };
@@ -147,18 +147,20 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
         let claim = document.id;
 
         let caller = fixture.caller(fixture.first, Some(SubjectId::from_bytes(SUBJECT)));
+        let mut editor = caller.clone().with_operation_key([0xA2; 16]);
+        editor.permissions |= brain_metadata::api_keys::bits::RESOLVE;
         let retract = glommio::spawn_local(owner.clone().edit(
-            caller.clone(),
+            editor,
             brain_protocol::envelope::request::RequestBody::StatementRetract(
                 brain_protocol::StatementRetractRequest {
                     statement_id: claim.to_bytes(),
-                    reason: TombstoneReason::Retract.as_u8(),
+                    reason: TombstoneReason::UserRequest.as_u8(),
                     reason_message: "the source claim was withdrawn".into(),
                     act_as: None,
                 },
             ),
         ));
-        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(4));
+        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(5));
         assert!(matches!(
             retract.await.unwrap(),
             brain_protocol::envelope::response::ResponseBody::StatementRetract(_)
@@ -193,6 +195,7 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
             .with_scoped_snapshot(unavailable, |txn, _| {
                 let table = txn.open_statement_rows().unwrap();
                 let row = table.get(&claim.to_bytes()).unwrap().unwrap().value();
+                assert!(row.canonical_citations().next().is_none());
                 Ok(row.record_invalidated_at_unix_nanos.unwrap())
             })
             .unwrap();
@@ -213,7 +216,8 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
         let ctx = brain_ops::test_support::ops_context_for_tests(executor, fixture._root.path())
             .with_lexical_retriever(retriever);
         let mut request = super::isolation::recall_request(None);
-        request.cue_text = "Google".into();
+        request.cue_text = "affect Google".into();
+        request.subject_name = AssertionFixture::PERSON.referent.into();
         request.as_of_record_time_unix_nanos = Some(invalidated_at - 1);
         let historical = Box::pin(owner.clone().recall(
             caller.clone(),
@@ -231,11 +235,10 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
             .iter()
             .find(|hit| hit.memory_id == fixture.memory(1).raw())
             .expect("historical statement recall finds the source memory");
-        assert!(hit
+        assert!(!hit
             .contributing_retrievers
             .contains(&RetrieverNameWire::Statement));
-        assert_eq!(hit.matched_statements.len(), 1);
-        assert!(hit.matched_statements[0].text.contains("Google"));
+        assert!(hit.matched_statements.is_empty());
 
         request.as_of_record_time_unix_nanos = Some(invalidated_at);
         let current = Box::pin(owner.clone().recall(

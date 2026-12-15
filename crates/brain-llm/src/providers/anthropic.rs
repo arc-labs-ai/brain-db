@@ -375,12 +375,13 @@ impl Call {
         effort: Option<AnthropicEffort>,
         max_tokens: u32,
     ) -> Result<LlmResponse, LlmError> {
+        let compose = request.has_cached_user_context();
         let (request, prepared) = if request.response_schema.is_some() {
             run_schema_work(move || {
                 let prepared = request
                     .response_schema
                     .as_ref()
-                    .map(PreparedSchema::new)
+                    .map(|schema| PreparedSchema::new(schema, !compose))
                     .transpose()?;
                 Ok((request, prepared))
             })
@@ -389,11 +390,7 @@ impl Call {
             (request, None)
         };
         let (schema_name, validator, format) = match prepared {
-            Some(schema) => (
-                Some(schema.name),
-                Some(schema.validator),
-                Some(schema.format),
-            ),
+            Some(schema) => (Some(schema.name), schema.validator, Some(schema.format)),
             None => (None, None, None),
         };
         let mut body = RequestBody::new(&request, effort, max_tokens);
@@ -406,7 +403,7 @@ impl Call {
             .messages(retries, &url, &body, mode, schema_name.as_deref())
             .await;
         let payload = match first {
-            Err(LlmError::SchemaTooLarge { .. }) if mode == OutputMode::Structured => {
+            Err(LlmError::SchemaTooLarge { .. }) if mode == OutputMode::Structured && !compose => {
                 body.output_config.format = None;
                 body.tools = Some([Tool {
                     name: TOOL_NAME,
@@ -743,6 +740,8 @@ struct RequestBody<'a> {
     max_tokens: u32,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Thinking>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     system: Option<MessageContent<'a>>,
     messages: Vec<MessageWire<'a>>,
     #[serde(skip_serializing_if = "is_zero")]
@@ -753,6 +752,12 @@ struct RequestBody<'a> {
     tools: Option<[Tool<'a>; 1]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<ToolChoice>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Thinking {
+    Adaptive,
 }
 
 fn is_zero(temperature: &f32) -> bool {
@@ -826,7 +831,8 @@ impl<'a> RequestBody<'a> {
         Self {
             model: &request.model,
             max_tokens,
-            stream: max_tokens > STREAM_THRESHOLD,
+            stream: cached_user || max_tokens > STREAM_THRESHOLD,
+            thinking: cached_user.then_some(Thinking::Adaptive),
             system,
             messages,
             temperature: request.temperature,
@@ -904,13 +910,15 @@ struct JsonFormat {
 struct PreparedSchema {
     name: String,
     format: JsonFormat,
-    validator: jsonschema::JSONSchema,
+    validator: Option<jsonschema::JSONSchema>,
 }
 
 impl PreparedSchema {
-    fn new(schema: &Value) -> Result<Self, LlmError> {
+    fn new(schema: &Value, validate_reply: bool) -> Result<Self, LlmError> {
         let sanitized = schema::sanitize(schema)?;
-        let validator = schema::compile(schema)?;
+        let validator = validate_reply
+            .then(|| schema::compile(schema))
+            .transpose()?;
         let name = schema
             .get("title")
             .and_then(Value::as_str)

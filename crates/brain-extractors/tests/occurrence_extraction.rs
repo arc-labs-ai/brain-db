@@ -2,63 +2,48 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::nodes::assertion_derivation::{
-    AssertionCandidate, AssertionSchema, CandidateAttributionAgent, CandidateEntity,
-    CandidateEntityRef, CandidateOutcome, CandidateSlot, CandidateSourceRole, ComposeLimits,
-    ComposeReason, ComposedAssertions, DetectedMatch, DetectedSpans, DetectionLabel,
-    DetectionLabelGroup, DetectionLabelId, LabelGroupKind, ProposedTime, SchemaGenerationId,
-    SchemaViewLimits,
+    AssertionSchema, CandidateEntityRef, CandidateOutcome, CandidateSlot, CandidateSourceRole,
+    ComposeLimits, ComposeReason, ComposedAssertions, DetectedMatch, DetectionLabel,
+    DetectionLabelGroup, DetectionLabelId, LabelGroupKind, SchemaGenerationId, SchemaViewLimits,
 };
-use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
-    AssertionKind, AssertionTimeBound, Attachment, CreatedAt, Modality, SourceContext,
-    SourceContextParts, StructuralSlot, Zone,
+    AssertionTimeBound, AttributionBasis, CreatedAt, Modality, SourceContext, SourceContextParts,
+    SourceIdentity, Zone,
 };
 use brain_core::time::{Span, TimePoint, TimePrecision, ZoneOffset};
-use brain_core::{EntityTypeId, MemoryId};
+use brain_core::MemoryId;
 use brain_extractors::framework::assertion_stages::{
-    ComposeInput, ComposePort, ComposeStageLimits, DetectInput, DetectLimits,
+    compose_windows, ComposeInput, ComposeStageLimits, ComposeWindowLimits, DetectInput,
+    DetectLimits,
 };
 use brain_extractors::llm::LlmComposer;
 use brain_llm::{client::LlmFuture, FixedResolver, LlmClient, LlmRequest, LlmResponse};
 use serde_json::{json, Value};
 
-const TURN: &str = "Zoë says Alice catalogued amber in Lyon. Alice plans to catalogue jade. Alice has catalogued for 5 years. Yesterday, too.";
-const ANCHOR: i128 = 1_700_000_000_000_000_000;
-
-struct Response {
-    content: String,
-    utterance: String,
-    source: SourceContext,
+struct Script {
+    text: String,
+    payload: String,
 }
 
-impl LlmClient for Response {
-    fn complete<'a>(&'a self, request: LlmRequest) -> LlmFuture<'a> {
+impl LlmClient for Script {
+    fn complete(&self, request: LlmRequest) -> LlmFuture<'_> {
         Box::pin(async move {
-            let [message] = request.messages.as_slice() else {
-                panic!("composer must send one utterance");
+            let [memory, task] = request.messages.as_slice() else {
+                panic!("expected memory and task")
             };
-            let prompt: Value = serde_json::from_str(&message.content).expect("compose prompt");
-            assert_eq!(prompt["utterance"], self.utterance);
-            assert_eq!(
-                prompt["source"],
-                json!({
-                    "created_at": {
-                        "value": {"unix_nanos": ANCHOR.to_string()},
-                        "precision": TimePrecision::Nanos,
-                        "zone": {"offset_seconds": 0},
-                    },
-                    "creator": self.source.creator(),
-                    "submitter": null,
-                    "audience": [],
-                    "source": null,
-                    "attachments": [],
-                    "lang": null,
-                    "region": null,
-                    "segments": [],
-                })
-            );
+            let memory: Value = serde_json::from_str(&memory.content).unwrap();
+            let task: Value = serde_json::from_str(&task.content).unwrap();
+            assert_eq!(memory["text"], self.text);
+            assert_eq!(memory["creator"], "Zoë");
+            assert_eq!(memory["created_at"], "2023-11-14T22:13:20+00:00");
+            let structured = request.response_schema.unwrap();
+            assert_eq!(structured["type"], "object");
             Ok(LlmResponse {
-                content: self.content.clone(),
+                content: if task["target_mentions"].is_array() {
+                    r#"{"assertions":[]}"#.into()
+                } else {
+                    self.payload.clone()
+                },
                 truncated: false,
                 tokens_in: 1,
                 tokens_out: 1,
@@ -71,7 +56,7 @@ impl LlmClient for Response {
     }
 
     fn model(&self) -> &str {
-        "fixture-chat"
+        "recorded-compose"
     }
 
     fn model_id_hash(&self) -> u64 {
@@ -79,61 +64,62 @@ impl LlmClient for Response {
     }
 }
 
-fn source(turn: &str, creator: Option<&str>) -> SourceContext {
-    SourceContext::new(
+fn extract(text: &str, detections: &[&str], assertions: Vec<Value>) -> ComposedAssertions {
+    let created_at = CreatedAt::new(
+        TimePoint::Instant(1_700_000_000_000_000_000),
+        TimePrecision::Second,
+        Some(Zone::Offset(ZoneOffset::UTC)),
+    )
+    .unwrap();
+    let source = SourceContext::new(
         SourceContextParts {
-            created_at: Some(
-                CreatedAt::new(
-                    TimePoint::Instant(ANCHOR),
-                    TimePrecision::Nanos,
-                    Some(Zone::Offset(ZoneOffset::UTC)),
-                )
-                .unwrap(),
-            ),
-            creator: creator.map(|name| SourceIdentity::new(name.to_owned()).unwrap()),
+            created_at: Some(created_at),
+            creator: Some(SourceIdentity::new("Zoë".into()).unwrap()),
             submitter: None,
             audience: Vec::new(),
             source: None,
-            attachments: Vec::<Attachment>::new(),
+            attachments: Vec::new(),
             lang: None,
             region: None,
             segments: Vec::new(),
         },
-        turn,
+        text,
     )
-    .unwrap()
-}
-
-fn extract(
-    turn: &str,
-    source: &SourceContext,
-    entity_spans: &[Span],
-    candidates: Vec<Value>,
-) -> (ComposedAssertions, DetectedSpans) {
+    .unwrap();
     let schema = AssertionSchema::new(
-        SchemaGenerationId::from_bytes([3; 32]),
+        SchemaGenerationId::from_bytes([1; 32]),
         Box::new([DetectionLabelGroup {
-            key: "fixture:referents".into(),
+            key: "referents".into(),
             kind: LabelGroupKind::Entity,
             labels: Box::new([DetectionLabel {
                 id: DetectionLabelId(0),
-                key: "fixture:referent".into(),
-                prompt: "named referent".into(),
-                entity_type: Some(EntityTypeId::from(1)),
+                key: "person".into(),
+                prompt: "named person".into(),
+                entity_type: None,
             }]),
         }]),
-        Box::new([]),
+        Box::default(),
         SchemaViewLimits {
-            max_entries: 8,
-            max_text_bytes: 128,
+            max_entries: 16,
+            max_text_bytes: 2048,
         },
     )
-    .expect("fixture schema");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let label = schema.detection_labels().groups()[0].labels[0].id;
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let matches = detections
+        .iter()
+        .map(|quote| {
+            let start = text.find(quote).unwrap();
+            DetectedMatch {
+                label: DetectionLabelId(0),
+                span: Span::new(start as u32, (start + quote.len()) as u32).unwrap(),
+                score: 0.9,
+            }
+        })
+        .collect();
     let findings = DetectInput {
-        memory_id: MemoryId::pack(0, 1, 0),
-        text: turn,
+        memory_id: MemoryId::NULL,
+        text,
         schema: &schema,
         deadline,
         limits: DetectLimits {
@@ -141,329 +127,125 @@ fn extract(
             max_findings: 16,
         },
     }
-    .complete(
-        entity_spans
-            .iter()
-            .map(|&span| DetectedMatch {
-                label,
-                span,
-                score: 1.0,
-            })
-            .collect(),
-    )
-    .expect("checked fixture findings");
+    .complete(matches)
+    .unwrap();
     let input = ComposeInput::new(
-        turn,
-        Some(source),
+        text,
+        Some(&source),
         &findings,
         &schema,
         deadline,
         ComposeStageLimits {
-            max_document_bytes: 16_384,
+            max_document_bytes: 8192,
             candidates: ComposeLimits {
-                max_candidates: 8,
-                max_roles: 16,
+                max_candidates: 12,
+                max_roles: 64,
             },
         },
     )
-    .expect("compose input");
-    let response = json!({
-        "predicates": [{"key": 1, "base_form": "catalogue", "definition": "record items in a catalogue"}],
-        "assertions": candidates
-    });
-    let resolver = FixedResolver::new(Arc::new(Response {
-        content: response.to_string(),
-        utterance: turn.to_owned(),
-        source: source.clone(),
+    .unwrap();
+    let resolver = FixedResolver::new(Arc::new(Script {
+        text: text.into(),
+        payload: json!({"assertions": assertions}).to_string(),
     }));
     let composer = LlmComposer::new(&resolver, "fixture", None);
-    let composed = futures_lite::future::block_on(composer.compose(input)).expect("compose");
-    (composed.into_value(), findings.into_value())
+    futures_lite::future::block_on(compose_windows(
+        &composer,
+        input,
+        ComposeWindowLimits::for_prompt(4096, 1),
+        Duration::from_secs(30),
+        |_| std::future::pending(),
+    ))
+    .unwrap()
+    .into_value()
 }
 
-fn span(turn: &str, quote: &str) -> Span {
-    let start = turn.find(quote).expect("quote in fixture");
-    Span::new(
-        u32::try_from(start).unwrap(),
-        u32::try_from(start + quote.len()).unwrap(),
-    )
-    .expect("nonempty fixture quote")
-}
-
-fn record(turn: &str, evidence: &str, kind: &str, modality: &str, roles: &[Value]) -> Value {
+fn fact(quote: &str, who: &str) -> Value {
     json!({
-        "fact": {"spans": [span(turn, evidence)]},
-        "kind": kind,
-        "predicate_key": 1,
-        "slots": roles,
-        "polarity": "positive",
-        "modality": modality,
-        "recurrence": "single",
-        "parts": []
-
+        "id": null, "quote": quote, "predicate": {"base_form": "catalogue", "definition": "record in a catalogue"},
+        "roles": [], "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "source": {"who": who, "relayed_by": null}, "basis": "stated", "links": [],
     })
 }
 
-fn entity(slot: &str, finding: u32) -> Value {
-    json!({"slot": slot, "value": {"entity": {"span_id": finding}}})
-}
-
-fn time(quote: &str, value: Option<&str>, precision: &str) -> Value {
-    json!({"slot": "time", "value": {"time": {
-        "span": span(TURN, quote), "value": value, "precision": precision,
-        "zone": {"offset": "+00:00"}, "approximate": false, "parts": []
-    }}})
-}
-
-fn decoded(composed: &ComposedAssertions, ordinal: usize) -> &AssertionCandidate {
-    let row = &composed.as_slice()[ordinal];
-    assert_eq!(usize::try_from(row.ordinal).unwrap(), ordinal + 1);
-    let CandidateOutcome::Decoded(candidate) = &row.outcome else {
-        panic!("candidate refused: {:?}", row.outcome);
-    };
-    candidate
-}
-
-fn cited_text<'a>(slot: &CandidateSlot, findings: &DetectedSpans, turn: &'a str) -> &'a str {
-    let citation = slot.citation().expect("cited slot");
-    let span = citation
-        .verify(findings, turn)
-        .expect("valid citation")
-        .span();
-    span.slice(turn).expect("cited source bytes")
-}
-
-fn candidate_time(candidate: &AssertionCandidate) -> &ProposedTime {
-    let [circumstance] = candidate.parts().circumstances.as_slice() else {
-        panic!("missing time circumstance");
-    };
-    let CandidateSlot::Time(time) = circumstance.value() else {
-        panic!("missing parsed time");
-    };
-    time
-}
-
 #[test]
-fn extractor_role_time_attribution() {
-    let narrated = "Zoë says Alice catalogued amber in Lyon.";
-    let planned = "Alice plans to catalogue jade.";
-    let continuing = "Alice has catalogued for 5 years.";
-    let mut report = record(
-        TURN,
-        narrated,
-        "event",
-        "actual",
-        &[
-            entity("subject", 1),
-            json!({"slot": "object", "value": {"literal": span(TURN, "amber")}}),
-        ],
-    );
-    report["parts"] = json!([{"attribution": {"agent": {"entity": {"span_id": 0}}, "basis": "reported", "span": span(TURN, "Zoë")}}]);
-    report["slots"]
-        .as_array_mut()
-        .unwrap()
-        .push(entity("location", 2));
-    let plan = record(TURN, planned, "event", "intended", &[entity("subject", 3)]);
-    let mut duration = record(TURN, continuing, "state", "actual", &[entity("subject", 4)]);
-    duration["slots"].as_array_mut().unwrap().push(time(
-        "5 years",
-        Some("2018-11-14/2023-11-13"),
-        "day",
-    ));
-    let mut elliptical = record(TURN, "Yesterday, too.", "event", "actual", &[]);
-    elliptical["slots"] = json!([time("Yesterday", Some("2023-11-13"), "day")]);
-
-    let (records, findings) = extract(
-        TURN,
-        &source(TURN, None),
-        &[
-            span(TURN, "Zoë"),
-            span(TURN, "Alice"),
-            span(TURN, "Lyon"),
-            actor_span(planned),
-            actor_span(continuing),
-        ],
-        vec![report, plan, duration, elliptical],
-    );
-    assert_eq!(records.as_slice().len(), 4);
-    let report = decoded(&records, 0);
-    assert_eq!(
-        report.parts().span.verify(&findings, TURN).unwrap().text(),
-        narrated
-    );
-    assert_eq!(report.parts().modality, Modality::Actual);
-    let [step] = report.parts().attribution.as_slice() else {
-        panic!("one attribution step")
+fn quote_evidence_preserves_actor_reporter_and_event_time() {
+    let text = "Zoë says Alice catalogued amber in Lyon yesterday.";
+    let mut row = fact(text, "Alice");
+    row["source"]["relayed_by"] = json!("Zoë");
+    row["roles"] =
+        json!([{"role": "subject", "quote": "Alice"}, {"role": "object", "quote": "amber"}]);
+    row["circumstances"] = json!([{"kind": "location", "quote": "Lyon"}]);
+    row["time"] = json!({"value": "2023-11-13", "precision": "day", "anchor": "relative to creation", "quote": "yesterday"});
+    let records = extract(text, &["Alice", "Lyon"], vec![row]);
+    let CandidateOutcome::Decoded(candidate) = &records.as_slice()[0].outcome else {
+        panic!("{records:?}")
     };
+    assert_eq!(candidate.parts().modality, Modality::Actual);
     assert_eq!(
-        step.span.unwrap().verify(&findings, TURN).unwrap().text(),
-        "Zoë"
+        candidate.parts().attribution[0].basis,
+        AttributionBasis::Stated
     );
-    let roles = report
-        .fields()
-        .map(|role| (role.slot(), cited_text(role.value(), &findings, TURN)))
-        .collect::<Vec<_>>();
     assert_eq!(
-        roles,
-        [
-            (StructuralSlot::Subject, "Alice"),
-            (StructuralSlot::Object, "amber"),
-            (StructuralSlot::Location, "Lyon")
-        ]
+        candidate.parts().attribution[1].basis,
+        AttributionBasis::Reported
     );
-    assert_eq!(decoded(&records, 1).parts().kind, AssertionKind::Event);
-    assert_eq!(decoded(&records, 1).parts().modality, Modality::Intended);
-    for ordinal in [1, 2] {
-        let [actor] = decoded(&records, ordinal).parts().roles.as_slice() else {
-            panic!("one actor")
-        };
-        assert_eq!(actor.slot(), StructuralSlot::Subject);
-        assert_eq!(cited_text(actor.value(), &findings, TURN), "Alice");
-    }
-    for (ordinal, quote, precision, start, end) in [
-        (
-            2,
-            "5 years",
-            TimePrecision::Day,
-            1_542_153_600_000_000_000,
-            1_699_920_000_000_000_000,
-        ),
-        (
-            3,
-            "Yesterday",
-            TimePrecision::Day,
-            1_699_833_600_000_000_000,
-            1_699_920_000_000_000_000,
-        ),
-    ] {
-        let time = candidate_time(decoded(&records, ordinal));
-        assert_eq!(time.value().precision(), precision);
-        assert_eq!(
-            time.citation()
-                .unwrap()
-                .verify(&findings, TURN)
-                .unwrap()
-                .text(),
-            quote
-        );
-        let bounds = time.value().resolve(|_| None);
-        assert_eq!(
-            bounds.start(),
-            AssertionTimeBound::Known(TimePoint::Instant(start))
-        );
-        assert_eq!(
-            bounds.end(),
-            AssertionTimeBound::Known(TimePoint::Instant(end))
-        );
-    }
-}
-
-fn actor_span(clause: &str) -> Span {
-    let start = span(TURN, clause).start();
-    let actor = span(clause, "Alice");
-    Span::new(start + actor.start(), start + actor.end()).unwrap()
-}
-
-#[test]
-fn occurrence_invalid_role_span() {
-    let valid = record(
-        TURN,
-        "Alice catalogued amber",
-        "event",
-        "actual",
-        &[entity("subject", 0)],
-    );
-    let mut invalid = valid.clone();
-    invalid["slots"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"slot": "object", "value": {"literal": {"start": 0, "end": 0}}}));
-    let (records, findings) = extract(
-        TURN,
-        &source(TURN, None),
-        &[span(TURN, "Alice")],
-        vec![valid, invalid],
-    );
-    assert_eq!(records.as_slice().len(), 2);
-    let [actor] = decoded(&records, 0).parts().roles.as_slice() else {
-        panic!("one actor")
-    };
-    assert_eq!(actor.slot(), StructuralSlot::Subject);
-    assert_eq!(cited_text(actor.value(), &findings, TURN), "Alice");
-    assert_eq!(records.as_slice()[1].ordinal, 2);
     assert!(matches!(
-        records.as_slice()[1].outcome,
-        CandidateOutcome::Rejected(ComposeReason::InvalidSlot | ComposeReason::MalformedCitation)
+        candidate.parts().roles[0].value(),
+        CandidateSlot::Entity(_)
     ));
-}
-
-#[test]
-fn occurrence_unresolved_time_reference() {
-    let mut assertion = record(TURN, "Yesterday, too.", "event", "actual", &[]);
-    assertion["slots"] = json!([time("Yesterday", None, "day")]);
-    let (records, findings) = extract(TURN, &source(TURN, None), &[], vec![assertion]);
-    assert_eq!(records.as_slice().len(), 1);
-    let time = candidate_time(decoded(&records, 0));
-    assert_eq!(
-        time.citation()
-            .unwrap()
-            .verify(&findings, TURN)
-            .unwrap()
-            .text(),
-        "Yesterday"
-    );
+    assert!(matches!(
+        candidate.parts().roles[1].value(),
+        CandidateSlot::Literal { .. }
+    ));
+    let CandidateSlot::Time(time) = candidate.parts().circumstances[1].value() else {
+        panic!()
+    };
+    assert_eq!(time.value().text(), Some("yesterday"));
     assert_eq!(
         time.value().resolve(|_| None).start(),
-        AssertionTimeBound::Unresolved
+        AssertionTimeBound::Known(TimePoint::Instant(1_699_833_600_000_000_000))
     );
 }
 
 #[test]
-fn extraction_binds_turn_speaker_without_replacing_narrated_actor() {
-    let turn = "I catalogued amber. Alice catalogued jade.";
-    let source = source(turn, Some("zoë"));
-    let mut first = record(
-        turn,
-        "I catalogued amber",
-        "event",
-        "actual",
-        &[json!({"slot": "subject", "value": {"entity": "creator"}})],
-    );
-    let mut second = record(
-        turn,
-        "Alice catalogued jade",
-        "event",
-        "actual",
-        &[entity("subject", 0)],
-    );
-    for row in [&mut first, &mut second] {
-        row["parts"] =
-            json!([{"attribution": {"agent": "creator", "basis": "reported", "span": null}}]);
-    }
-    let (records, findings) = extract(turn, &source, &[span(turn, "Alice")], vec![first, second]);
-    assert_eq!(records.as_slice().len(), 2);
-    let first = decoded(&records, 0);
-    let second = decoded(&records, 1);
-    assert_eq!(source.creator().unwrap().name(), "zoë");
-    assert_eq!(
-        first.parts().attribution[0].agent,
-        CandidateAttributionAgent::Source(CandidateSourceRole::Creator)
-    );
-    assert_eq!(
-        second.parts().attribution[0].agent,
-        CandidateAttributionAgent::Source(CandidateSourceRole::Creator)
-    );
-    assert_eq!(first.parts().roles[0].slot(), StructuralSlot::Subject);
+fn missing_role_quote_gets_a_receipt_while_other_facts_survive() {
+    let text = "Alice catalogued amber.";
+    let valid = fact(text, "Zoë");
+    let mut invalid = valid.clone();
+    invalid["roles"] = json!([{"role": "object", "quote": "jade"}]);
+    let records = extract(text, &["Alice"], vec![valid, invalid]);
     assert!(matches!(
-        first.parts().roles[0].value(),
-        CandidateSlot::Entity(CandidateEntity {
-            reference: CandidateEntityRef::Source(CandidateSourceRole::Creator),
-            ..
-        })
+        records.as_slice()[0].outcome,
+        CandidateOutcome::Decoded(_)
     ));
-    assert_eq!(second.parts().roles[0].slot(), StructuralSlot::Subject);
-    assert_eq!(
-        cited_text(second.parts().roles[0].value(), &findings, turn),
-        "Alice"
+    assert!(matches!(
+        records.as_slice()[1].outcome,
+        CandidateOutcome::Rejected(refusal) if refusal.reason() == ComposeReason::QuoteNotFound
+    ));
+}
+
+#[test]
+fn resolved_creator_and_narrated_actor_ground_independently() {
+    let text = "I catalogued amber. Alice catalogued jade.";
+    let mut first = fact("I catalogued amber.", "Zoë");
+    let mut second = fact("Alice catalogued jade.", "Zoë");
+    first["roles"] = json!([{"role": "subject", "value": "Zoë"}]);
+    second["roles"] = json!([{"role": "subject", "quote": "Alice"}]);
+    let records = extract(text, &["Alice"], vec![first, second]);
+    let CandidateOutcome::Decoded(first) = &records.as_slice()[0].outcome else {
+        panic!()
+    };
+    let CandidateOutcome::Decoded(second) = &records.as_slice()[1].outcome else {
+        panic!()
+    };
+    assert!(
+        matches!(first.parts().roles[0].value(), CandidateSlot::Entity(entity)
+        if entity.reference == CandidateEntityRef::Source(CandidateSourceRole::Creator))
+    );
+    assert!(
+        matches!(second.parts().roles[0].value(), CandidateSlot::Entity(entity)
+        if matches!(entity.reference, CandidateEntityRef::Finding(_)))
     );
 }

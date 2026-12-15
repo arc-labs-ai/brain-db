@@ -45,7 +45,7 @@ define predicate owns {
     object: Entity<Any>
     fact_types: [Relationship]
     roles: [
-        owner: required Entity<Person> | Entity<Organization> slot subject,
+        owner: required Entity<Person> slot subject,
         holding: required Entity<Animal> | Entity<Place> | Entity<Item> | Entity<Product> | Entity<Vehicle> | Entity<Work> slot object
     ]
     aliases: ["has ownership of"]
@@ -59,7 +59,7 @@ define predicate owned_by {
     fact_types: [Relationship]
     roles: [
         holding: required Entity<Animal> | Entity<Place> | Entity<Item> | Entity<Product> | Entity<Vehicle> | Entity<Work> slot subject,
-        owner: required Entity<Person> | Entity<Organization> slot object
+        owner: required Entity<Person> slot object
     ]
     aliases: ["belongs to owner"]
     inverse: { predicate: owns roles: [holding, owner] }
@@ -125,7 +125,7 @@ define predicate move {
     object: Any
     fact_types: [Event]
     roles: [
-        mover: required Entity<Person> | Entity<Animal> | Entity<Vehicle> | Entity<Item> slot subject,
+        mover: required Entity<Person> slot subject,
         movement: required text slot qualifiers,
         patient: optional Entity<Animal> | Entity<Person> | Entity<Item> | text slot object,
         origin: optional Entity<Place> | text slot origin,
@@ -143,7 +143,7 @@ define predicate affect {
     roles: [
         cause: required Entity<Animal> | Entity<Person> | Entity<Event> | Entity<Product> | Entity<Item> slot subject,
         effect: required text slot object,
-        experiencer: optional Entity<Person> | Entity<Animal> | Entity<Item> | text slot recipient,
+        experiencer: optional Entity<Person> | text slot recipient,
         condition: optional text slot condition
     ]
     description: "An explicitly attributed effect on an experiencer or observed state."
