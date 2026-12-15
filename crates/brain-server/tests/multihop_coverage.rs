@@ -1,20 +1,24 @@
 #![cfg(target_os = "linux")]
 
 use std::path::Path;
+use std::sync::Arc;
 
 use brain_metadata::api_keys::bits;
+use brain_protocol::ops::assertion_read::AdmitReceiptView;
 use brain_protocol::ops::memory::{
     MatchedStatement, MultihopRecallTrace, RecallResponseFrame, RecallTraceCoverageDecision,
     RecallTraceHydrationOutcome, RecallTraceLane, RecallTraceWork, TraceEvidenceId,
 };
 use brain_protocol::{
-    EvidenceRefWire, MemoryInspectRequest, RecallRequest, RequestBody, ResponseBody,
-    RetrieverNameWire, SchemaScope, SchemaUploadRequest, StatementListRequest,
+    EvidenceRefWire, MemoryInspectRequest, MemoryInspectResponse, RecallRequest, RequestBody,
+    ResponseBody, RetrieverNameWire, SchemaScope, SchemaUploadRequest, StatementListRequest,
     MAX_EXCHANGE_TEXT_BYTES,
 };
 use brain_server::config;
 use serde_json::json;
 
+#[path = "support_assertions/compose_wire.rs"]
+mod compose_wire;
 mod support_derived;
 mod support_exchange;
 #[allow(dead_code, unused_imports)]
@@ -24,7 +28,7 @@ mod support_harness;
 use support_derived::{memory_bytes, Client, Space, POLL_DEADLINE, POLL_INTERVAL};
 use support_exchange::{encode, exchange, hit, request};
 use support_extraction_provider::Provider;
-use support_harness::{KeywordDispatcher, ProviderKey, Server};
+use support_harness::{KeywordDispatcher, NamedDetections, ProviderKey, Server};
 
 const SPACE: Space = Space::new("tenant_coverage", "exchanges");
 const SUBJECT: &str = "reader";
@@ -33,37 +37,44 @@ const EVENT_SESSION: u64 = 12;
 const OTHER_SESSION: u64 = 13;
 const EVENT_TIME: u64 = 1_700_000_000_000_000_000;
 const CUE: &str = "Iris recorded";
-const EVENT_TEXT: &str = "Iris recorded amber.";
+const EVENT_TEXT: &str = "Iris recorded amber at 2023-11-14T22:13:20Z.";
+const EVENT_TIMESTAMP: &str = "2023-11-14T22:13:20Z";
 const NEIGHBOUR_TEXT: &str = "ébauche at dawn.";
 const OTHER_TEXT: &str = "Courier reached the depot.";
 const PREDICATE: &str = "tenant_coverage:recorded";
+const SCHEMA: &str = r#"
+namespace tenant_coverage
+define entity_type Recorder {}
+define label_group recorders {
+    kind: Entity
+    labels: [recorder: "named recorder" -> Recorder]
+}
+define predicate recorded {
+    kind: Event
+    subject: Entity<Recorder>
+    object: Value<text>
+    aliases: ["record"]
+    description: "Capture an item in a record."
+}
+"#;
 
 async fn boot(data: &Path) -> (Server, Client, Provider) {
     let provider = Provider::scripted(|request| {
-        let messages = request["messages"].as_array()?;
-        let turn = messages.iter().rev().find_map(|message| {
-            let (_, input) = message["content"]
-                .as_str()?
-                .rsplit_once("Input text:\n```\n")?;
-            input.split_once("\n```").map(|(turn, _)| turn)
-        })?;
-        (turn == EVENT_TEXT).then(|| {
-            json!({
-                "version": 1,
-                "entities": [{"name": "Iris", "type": "fixture:Person", "confidence": 0.99}],
-                "records": [{
-                    "local_id": 0, "kind": "occurrence", "turn": "current",
-                    "predicate": PREDICATE, "modality": "asserted", "polarity": "affirmed",
-                    "reporter": null, "evidence": EVENT_TEXT,
-                    "roles": [
-                        {"role": "actor", "quote": "Iris", "turn": "current"},
-                        {"role": "theme", "quote": "amber", "turn": "current"}
-                    ],
-                    "time": null, "numbers": [], "questions": [], "plan_status": null, "link": null
-                }],
-                "statements": [], "relations": [], "questions": []
-            })
-        })
+        let prompt = compose_wire::fixture_prompt(request)?;
+        let assertions = if prompt["utterance"] == EVENT_TEXT {
+            vec![json!({
+                "id": null, "quote": EVENT_TEXT,
+                "predicate": {"base_form": "record", "definition": "Capture an item in a record."},
+                "roles": [{"role": "subject", "quote": "Iris"}, {"role": "object", "quote": "amber"}],
+                "circumstances": [], "polarity": "positive", "modality": "actual",
+                "recurrence": "single", "basis": "stated", "links": [],
+                "time": {"value": EVENT_TIMESTAMP, "precision": "second", "anchor": "explicit UTC timestamp", "quote": EVENT_TIMESTAMP},
+                "source": {"who": "unknown creator", "relayed_by": null}
+            })]
+        } else {
+            Vec::new()
+        };
+        Some(compose_wire::quote_reply(&prompt, assertions))
     })
     .await;
     let embed = KeywordDispatcher::new(
@@ -75,7 +86,7 @@ async fn boot(data: &Path) -> (Server, Client, Provider) {
         ],
         [0x64; 16],
     );
-    let server = support_harness::start_with_real_keystore_and_provider(
+    let server = support_harness::start_with_configured_provider(
         data,
         embed,
         ProviderKey {
@@ -84,6 +95,12 @@ async fn boot(data: &Path) -> (Server, Client, Provider) {
             base_url: &provider.base_url,
             model: "fixture-chat",
             api_key: "sk-fixture-coverage",
+        },
+        |spawn| {
+            spawn.with_fixture_classifier(Arc::new(NamedDetections {
+                label: "named recorder",
+                names: &["Iris"],
+            }))
         },
     )
     .await;
@@ -100,10 +117,7 @@ async fn boot(data: &Path) -> (Server, Client, Provider) {
     schema_authority.grant = grant;
     let (_, schema) = client
         .call(RequestBody::SchemaUpload(SchemaUploadRequest {
-            schema_document: format!(
-                "namespace {}\ndefine predicate recorded {{ kind: Event object: Value<text> }}\n",
-                SPACE.namespace
-            ),
+            schema_document: SCHEMA.into(),
             dry_run: false,
             act_as: Some(schema_authority),
             scope: SchemaScope::Space,
@@ -135,24 +149,32 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
     let turns = [
         (SHARED_SESSION, first_text, EVENT_TIME),
         (SHARED_SESSION, repeat_text.as_str(), EVENT_TIME),
-        (SHARED_SESSION, NEIGHBOUR_TEXT, EVENT_TIME - 1),
         (EVENT_SESSION, EVENT_TEXT, EVENT_TIME),
         (OTHER_SESSION, OTHER_TEXT, EVENT_TIME),
     ];
-    let mut written = [0; 5];
-    for (id, (session, text, occurred_at)) in written.iter_mut().zip(turns) {
-        *id = encode(
-            &mut client,
-            SPACE,
-            SUBJECT,
-            session,
-            text,
-            Some(occurred_at),
-        )
-        .await;
+    let mut written = [0; 4];
+    for (id, (session, text, created_at)) in written.iter_mut().zip(turns) {
+        *id = encode(&mut client, SPACE, SUBJECT, session, text, Some(created_at)).await;
     }
-    let [first, repeat, neighbour, novel, other] = written;
+    let [first, repeat, novel, other] = written;
     let (fact, event) = event_evidence(&mut client, novel).await;
+    let neighbour = encode(
+        &mut client,
+        SPACE,
+        SUBJECT,
+        SHARED_SESSION,
+        NEIGHBOUR_TEXT,
+        Some(EVENT_TIME - 1),
+    )
+    .await;
+    let cutoff = inspect_memory(&mut client, neighbour, false)
+        .await
+        .artifact
+        .record
+        .expect("neighbour's persisted record")
+        .ingested_at
+        .checked_sub(1)
+        .expect("neighbour has a positive ingest timestamp");
 
     let recall = RecallRequest {
         act_as: SPACE.act_as(SUBJECT),
@@ -160,19 +182,23 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
         trace: true,
         ..request(CUE, 3)
     };
-    for (age_bound, omission) in [(None, TrimmedForBudget), (Some(EVENT_TIME), NotVisible)] {
+    for (as_of, omission) in [(None, TrimmedForBudget), (Some(cutoff), NotVisible)] {
         for (limit, last_decision) in [(3, RepeatedWindow), (4, FillsRemainingSlot)] {
             let answer = recall_final(
                 &mut client,
                 RecallRequest {
                     max_results: limit,
-                    age_bound_unix_nanos: age_bound,
+                    as_of_record_time_unix_nanos: as_of,
                     ..recall.clone()
                 },
             )
             .await;
             let mut novel_in_rank = weighted_ids(&answer);
-            assert_eq!(novel_in_rank.len(), 4);
+            assert_eq!(
+                novel_in_rank.len(),
+                4,
+                "record-time bound {as_of:?}, limit {limit}: {novel_in_rank:?}"
+            );
             let position = |id| {
                 novel_in_rank
                     .iter()
@@ -190,7 +216,7 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
             assert_eq!(
                 ids(&answer),
                 expected,
-                "age bound {age_bound:?}, limit {limit}"
+                "record-time bound {as_of:?}, limit {limit}"
             );
 
             let trace = answer.trace.as_ref().expect("opt-in RECALL trace");
@@ -219,7 +245,7 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
             assert_eq!(
                 coverage_decisions(multihop),
                 expected_decisions,
-                "age bound {age_bound:?}, limit {limit}"
+                "record-time bound {as_of:?}, limit {limit}"
             );
             assert_evidence(multihop, novel, &[Memory(novel), Fact(fact), Event(event)]);
             assert_evidence(multihop, first, &[Memory(first), Memory(repeat)]);
@@ -250,7 +276,7 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
             assert_eq!(
                 novel_hit.matched_statements,
                 [MatchedStatement {
-                    text: "Iris recorded amber".into(),
+                    text: EVENT_TEXT.into(),
                     subject: "Iris".into(),
                     event_at_unix_nanos: Some(EVENT_TIME),
                 }]
@@ -290,7 +316,7 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
             max_results: 2,
             session_filter: Some(vec![SHARED_SESSION]),
             include_text: false,
-            ..recall
+            ..recall.clone()
         },
     )
     .await;
@@ -312,6 +338,38 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
     );
     assert_evidence(multihop(&metadata_only), repeat, &[Memory(neighbour)]);
     assert_hydration_budget(&metadata_only);
+
+    let older_context = encode(
+        &mut client,
+        SPACE,
+        SUBJECT,
+        EVENT_SESSION,
+        "Keep the receipt.",
+        Some(EVENT_TIME - 1),
+    )
+    .await;
+    let event_recall = RecallRequest {
+        session_filter: Some(vec![EVENT_SESSION]),
+        ..recall
+    };
+    let unbounded = recall_final(&mut client, event_recall.clone()).await;
+    exchange(hit(&unbounded.memories, novel), &[novel, older_context]);
+    let bounded = recall_final(
+        &mut client,
+        RecallRequest {
+            age_bound_unix_nanos: Some(EVENT_TIME),
+            ..event_recall
+        },
+    )
+    .await;
+    assert_eq!(weighted_ids(&bounded), [novel]);
+    exchange(hit(&bounded.memories, novel), &[novel]);
+    let trace = multihop(&bounded);
+    assert_evidence(trace, novel, &[Memory(novel), Fact(fact), Event(event)]);
+    assert!(trace.hydration.as_ref().unwrap().rows.iter().any(|row| {
+        row.window_anchor_id == novel && row.outcome == NotVisible && row.tokens_used == 0
+    }));
+    assert_hydration_budget(&bounded);
     drop(client);
     server.stop().await;
 }
@@ -461,7 +519,48 @@ async fn coverage_keeps_rank_order_over_larger_novel_windows() {
     server.stop().await;
 }
 
+async fn inspect_memory(
+    client: &mut Client,
+    memory: u128,
+    trace: bool,
+) -> Box<MemoryInspectResponse> {
+    let (_, response) = client
+        .call(RequestBody::MemoryInspect(MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
+            memory_id: memory,
+            act_as: SPACE.act_as(SUBJECT),
+            trace,
+        }))
+        .await;
+    let ResponseBody::MemoryInspect(inspected) = response else {
+        panic!("MEMORY_INSPECT failed: {response:?}");
+    };
+    inspected
+}
+
 async fn event_evidence(client: &mut Client, memory: u128) -> ([u8; 16], [u8; 16]) {
+    let inspected = tokio::time::timeout(POLL_DEADLINE, async {
+        loop {
+            let inspected = inspect_memory(client, memory, true).await;
+            if let Some((view, receipt)) = inspected
+                .assertion_inspect
+                .as_ref()
+                .and_then(|view| view.receipt.as_ref().map(|receipt| (view, receipt)))
+            {
+                assert!(
+                    matches!(receipt.admit, AdmitReceiptView::Completed { .. }),
+                    "{receipt:?}"
+                );
+                assert_eq!(view.assertions().len(), 1, "{receipt:?}");
+                return inspected;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("canonical event extraction settled");
+
     let list = StatementListRequest {
         subject: [0; 16],
         predicate: PREDICATE.into(),
@@ -476,33 +575,21 @@ async fn event_evidence(client: &mut Client, memory: u128) -> ([u8; 16], [u8; 16
         act_as: SPACE.act_as(SUBJECT),
     };
     let evidence = EvidenceRefWire::Inline(vec![memory_bytes(memory)]);
-    let fact = tokio::time::timeout(POLL_DEADLINE, async {
-        loop {
-            let (_, response) = client.call(RequestBody::StatementList(list.clone())).await;
-            let ResponseBody::StatementList(list) = response else {
-                panic!("STATEMENT_LIST failed: {response:?}");
-            };
-            if let Some(fact) = list.items.iter().find(|fact| fact.evidence == evidence) {
-                assert_eq!(fact.event_at_unix_nanos, EVENT_TIME);
-                return fact.statement_id;
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .expect("canonical event fact was published");
-    let (_, response) = client
-        .call(RequestBody::MemoryInspect(MemoryInspectRequest {
-            limit: None,
-            cursors: Default::default(),
-            memory_id: memory,
-            act_as: SPACE.act_as(SUBJECT),
-            trace: true,
-        }))
-        .await;
-    let ResponseBody::MemoryInspect(inspected) = response else {
-        panic!("MEMORY_INSPECT failed: {response:?}");
+    let (_, response) = client.call(RequestBody::StatementList(list)).await;
+    let ResponseBody::StatementList(list) = response else {
+        panic!("STATEMENT_LIST failed: {response:?}");
     };
+    let fact = list
+        .items
+        .iter()
+        .find(|fact| fact.evidence == evidence)
+        .unwrap_or_else(|| {
+            panic!(
+                "the admitted event has a canonical statement: inspection={:?}, statements={list:?}",
+                inspected.assertion_inspect,
+            )
+        });
+    assert_eq!(fact.event_at_unix_nanos, EVENT_TIME);
     let occurrences = inspected
         .diagnostics
         .expect("inspection diagnostics")
@@ -514,7 +601,10 @@ async fn event_evidence(client: &mut Client, memory: u128) -> ([u8; 16], [u8; 16
     assert_eq!(occurrence.citation.memory_id, memory);
     assert_eq!(occurrence.citation.span.start(), 0);
     assert_eq!(occurrence.citation.span.end() as usize, EVENT_TEXT.len());
-    (fact, occurrence.event_id.expect("canonical event identity"))
+    (
+        fact.statement_id,
+        occurrence.event_id.expect("canonical event identity"),
+    )
 }
 
 async fn recall_final(client: &mut Client, request: RecallRequest) -> RecallResponseFrame {

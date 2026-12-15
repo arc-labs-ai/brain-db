@@ -37,9 +37,9 @@ use brain_protocol::ops::memory::{
     RecallTraceWork, TracePostingField, TraceReadBackend,
 };
 use brain_protocol::{
-    EncodeRequest, EncodeResponse, EntityCreateRequest, ForgetRequest, MemoryInspectRequest,
-    RecallRequest, RetrieverNameWire, ServerRequestId, SpaceCreateRequest, SpaceStatusRequest,
-    TxnBeginRequest, WaitMode,
+    EncodeRequest, EncodeResponse, EntityCreateRequest, EntityTypeListRequest, ForgetRequest,
+    MemoryInspectRequest, RecallRequest, RetrieverNameWire, SchemaScope, SchemaUploadRequest,
+    ServerRequestId, SpaceCreateRequest, SpaceStatusRequest, TxnBeginRequest, WaitMode,
 };
 use brain_server::config;
 use brain_server::shard::{keys, tantivy_recovery::lexical_identity};
@@ -49,12 +49,15 @@ use tantivy::directory::INDEX_WRITER_LOCK;
 use tantivy::Directory;
 
 mod support_derived;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
 use support_derived::{
     active_records, namespace_paths, Client, Space, POLL_DEADLINE, POLL_INTERVAL,
 };
-use support_harness::{stub_dispatcher, Server};
+use support_extraction_provider::Provider;
+use support_harness::{stub_dispatcher, ProviderKey, Server};
 use TraceReadBackend::{NativePostings, Tantivy};
 
 const SPACE: Space = Space::new("test", "lexical");
@@ -70,14 +73,24 @@ const TXN: [u8; 16] = [7; 16];
 const BLOCKED_COMMIT_MS: u64 = 3_600_000;
 const TIMEOUT: Duration = Duration::from_secs(120);
 
-async fn start(root: &Path, commit_ms: u64) -> (Server, Client) {
-    let server =
-        support_harness::start_with_real_keystore_from_config(root, stub_dispatcher(), |cfg| {
+async fn start(root: &Path, commit_ms: u64, provider: &Provider) -> (Server, Client) {
+    let server = support_harness::start_with_provider_from_config(
+        root,
+        stub_dispatcher(),
+        ProviderKey {
+            namespace: SPACE.namespace,
+            provider: "openai",
+            base_url: &provider.base_url,
+            model: "fixture-chat",
+            api_key: "sk-fixture-memory-lexical",
+        },
+        |cfg| {
             cfg.index.tantivy_commit_n = 1024;
             cfg.index.tantivy_commit_ms = commit_ms;
             cfg.rerank.enabled = false;
-        })
-        .await;
+        },
+    )
+    .await;
     let token = server.mint(
         SPACE.namespace,
         SPACE.id(),
@@ -724,8 +737,9 @@ async fn memory_lexical_lane_runs_on_settled_space() {
 }
 
 async fn exercise_settled_memory_lane(data: &Path) {
+    let provider = Provider::scripted(|_| Some(serde_json::json!({"assertions": []}))).await;
     let commit_ms = brain_ops::index::text_indexer::DEFAULT_COMMIT_MS;
-    let (server, mut client) = start(data, commit_ms).await;
+    let (server, mut client) = start(data, commit_ms, &provider).await;
     let (_, created) = client
         .call(RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
@@ -755,7 +769,7 @@ async fn exercise_settled_memory_lane(data: &Path) {
             )
             .unwrap()
     };
-    let (server, mut client) = start(data, commit_ms).await;
+    let (server, mut client) = start(data, commit_ms, &provider).await;
     let original = std::fs::metadata(admission.path()).unwrap();
     let directory = EncryptedDirectory::open(admission.clone()).unwrap();
     let writer_lock = directory
@@ -792,14 +806,49 @@ async fn memory_lexical_frontier_fallback_and_single_vote() {
 }
 
 async fn exercise_lexical_frontier(data: &Path) {
-    let (server, mut client) = start(data, brain_ops::index::text_indexer::DEFAULT_COMMIT_MS).await;
+    let provider = Provider::scripted(|_| Some(serde_json::json!({"assertions": []}))).await;
+    let (server, mut client) = start(
+        data,
+        brain_ops::index::text_indexer::DEFAULT_COMMIT_MS,
+        &provider,
+    )
+    .await;
     assert!(matches!(
         client.call(RequestBody::SpaceCreate(SpaceCreateRequest { metadata: None, act_as: None })).await.1,
         ResponseBody::SpaceCreate(response) if response.created
     ));
+    let (_, schema) = client
+        .call(RequestBody::SchemaUpload(SchemaUploadRequest {
+            schema_document: format!(
+                "namespace {}\ndefine entity_type Person {{}}\n",
+                SPACE.namespace
+            ),
+            dry_run: false,
+            act_as: None,
+            scope: SchemaScope::Space,
+        }))
+        .await;
+    assert!(
+        matches!(schema, ResponseBody::SchemaUpload(ref result) if result.validation_errors.is_empty()),
+        "{schema:?}"
+    );
+    let (_, types) = client
+        .call(RequestBody::EntityTypeList(EntityTypeListRequest {
+            act_as: None,
+        }))
+        .await;
+    let ResponseBody::EntityTypeList(types) = types else {
+        panic!("ENTITY_TYPE_LIST: {types:?}");
+    };
+    let entity_type_id = types
+        .items
+        .iter()
+        .find(|entry| entry.type_qname == "test:Person")
+        .expect("space-local Person type")
+        .entity_type_id;
     let entity = match client
         .call(RequestBody::EntityCreate(EntityCreateRequest {
-            entity_type_id: support_derived::PERSON,
+            entity_type_id,
             canonical_name: ENTITY.into(),
             aliases: Vec::new(),
             attributes_blob: Vec::new(),
@@ -856,7 +905,7 @@ async fn exercise_lexical_frontier(data: &Path) {
         ],
     );
     let settled_lsn = OfflineGeneration::open(data).applied_lsn();
-    let (server, mut client) = start(data, BLOCKED_COMMIT_MS).await;
+    let (server, mut client) = start(data, BLOCKED_COMMIT_MS, &provider).await;
     let baseline = recall(&mut client, None).await;
     let settled = [
         near.memory_id,
@@ -1002,7 +1051,7 @@ async fn exercise_lexical_frontier(data: &Path) {
             .unwrap()
     };
 
-    let (server, mut client) = start(data, BLOCKED_COMMIT_MS).await;
+    let (server, mut client) = start(data, BLOCKED_COMMIT_MS, &provider).await;
     let mut live: Vec<_> = settled.into_iter().chain([recent.memory_id]).collect();
     let native: Vec<_> = live.iter().map(|&id| (id, NativePostings)).collect();
     let unavailable = Some(RecallTraceLexicalFallback::UnprovenFrontier);
@@ -1022,7 +1071,7 @@ async fn exercise_lexical_frontier(data: &Path) {
     server.stop().await;
 
     std::fs::remove_dir_all(memory_path).unwrap();
-    let (server, mut client) = start(data, BLOCKED_COMMIT_MS).await;
+    let (server, mut client) = start(data, BLOCKED_COMMIT_MS, &provider).await;
     let rebuilt: Vec<_> = live.iter().map(|&id| (id, Tantivy)).collect();
     assert_recall(&recall(&mut client, None).await, &rebuilt, None);
     let reader = reader_parity(&mut client, recent.memory_id).await;

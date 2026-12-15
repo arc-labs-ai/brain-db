@@ -69,7 +69,7 @@ use brain_metadata::{
     SpaceDerivationApplied, SpaceDerivationBatchCheck, SpaceDerivationCorruption,
     SpaceDerivationError, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpacePlacement,
     SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt, SpaceTxnReceiptError,
-    SubjectDataKeys, SubjectId, TextReader,
+    SubjectDataKeys, SubjectId, SubjectKeyState, TextReader,
 };
 use brain_metadata::{ConsolidationCommitted, SpaceConsolidation};
 use brain_storage::frames::SegmentHandles;
@@ -757,6 +757,21 @@ impl<'a> ResidentRecallRead<'a> {
     }
 
     pub fn admits_source(&self, row: &MemoryMetadata) -> bool {
+        self.admits_row(row)
+            && self.admits_contributor(row.subject(), SessionId::from(row.session_id))
+    }
+
+    /// A buffered ENCODE receives its payload key at commit.
+    pub fn admits_pending_source(&self, row: &MemoryMetadata) -> bool {
+        let subject = row.subject();
+        self.admits_row(row)
+            && (self.policy.admits_mention)(subject, SessionId::from(row.session_id))
+            && subject.is_none_or(|subject| {
+                self.policy.keys.subject_key_state(subject) != SubjectKeyState::Erased
+            })
+    }
+
+    fn admits_row(&self, row: &MemoryMetadata) -> bool {
         row.memory_id().namespace() == self.scope.namespace()
             && row.namespace() == self.scope.namespace()
             && row.space_id() == self.scope.space()
@@ -767,7 +782,6 @@ impl<'a> ResidentRecallRead<'a> {
                 .overlay
                 .is_some_and(|overlay| overlay.is_tombstoned(row.memory_id()))
             && (self.policy.admits_source)(row)
-            && self.admits_contributor(row.subject(), SessionId::from(row.session_id))
     }
 
     pub fn admits_contributor(&self, subject: Option<SubjectId>, session: SessionId) -> bool {

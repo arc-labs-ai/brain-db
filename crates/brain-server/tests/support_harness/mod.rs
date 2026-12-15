@@ -37,6 +37,7 @@ use brain_server::network::connection::{
     Topology,
 };
 use brain_server::network::routing::RoutingTable;
+use brain_server::shard::credential_resolver::ShardCredentials;
 use brain_server::shard::keys::KeystoreKeySources;
 use brain_server::shard::{
     spawn_shard, LlmSpawnConfig, RerankSpawnConfig, ShardHandle, ShardJoiner, ShardSpawnConfig,
@@ -453,6 +454,34 @@ pub async fn start_with_real_keystore_and_classifier(
     configure: impl Fn(&mut config::Config),
     classifier: brain_server::shard::ShardClassifier,
 ) -> Server {
+    start_configured_shard(data_dir, dispatcher, configure, classifier, None).await
+}
+
+/// Boot a configured shard with a registered chat provider for native derivation.
+pub async fn start_with_provider_from_config(
+    data_dir: &Path,
+    dispatcher: Arc<dyn Dispatcher>,
+    key: ProviderKey<'_>,
+    configure: impl Fn(&mut config::Config),
+) -> Server {
+    let credentials = fixture_credentials(data_dir, key);
+    start_configured_shard(
+        data_dir,
+        dispatcher,
+        configure,
+        brain_server::shard::ShardClassifier::default(),
+        Some(credentials),
+    )
+    .await
+}
+
+async fn start_configured_shard(
+    data_dir: &Path,
+    dispatcher: Arc<dyn Dispatcher>,
+    configure: impl Fn(&mut config::Config),
+    classifier: brain_server::shard::ShardClassifier,
+    credentials: Option<Arc<ShardCredentials>>,
+) -> Server {
     let sources = real_key_sources(data_dir);
     let mut cfg = config::Config::for_tests();
     cfg.storage.data_dir = data_dir.to_path_buf();
@@ -463,7 +492,7 @@ pub async fn start_with_real_keystore_and_classifier(
             dispatcher.clone(),
             Arc::new(brain_embed::CueCache::disabled()),
             None,
-            None,
+            credentials.clone(),
             Some(sources.clone() as Arc<dyn brain_planner::executor::context::NamespaceKeySources>),
             classifier.clone(),
         );
@@ -708,10 +737,7 @@ pub async fn start_with_configured_provider(
     key: ProviderKey<'_>,
     configure: impl Fn(ShardSpawnConfig) -> ShardSpawnConfig,
 ) -> Server {
-    let ring = Arc::new(brain_crypto::load_or_create(data_dir).expect("sealing key"));
-    register_provider_key(data_dir, &ring, key);
-    let credentials =
-        Arc::new(brain_server::shard::credential_resolver::ShardCredentials::new(ring));
+    let credentials = fixture_credentials(data_dir, key);
     let sources = real_key_sources(data_dir);
     start_in_with_keys(data_dir, 1, Some(sources.clone()), move |dd| {
         configure(
@@ -727,6 +753,12 @@ pub async fn start_with_configured_provider(
         )
     })
     .await
+}
+
+fn fixture_credentials(data_dir: &Path, key: ProviderKey<'_>) -> Arc<ShardCredentials> {
+    let ring = Arc::new(brain_crypto::load_or_create(data_dir).expect("sealing key"));
+    register_provider_key(data_dir, &ring, key);
+    Arc::new(ShardCredentials::new(ring))
 }
 
 /// Boot a single shard with the FULL extraction pipeline live: a real

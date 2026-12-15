@@ -17,6 +17,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
         "ClientPongRequest",
         &["server_timestamp_unix_nanos", "client_timestamp_unix_nanos"],
     ),
+    ("CreatedAtView", &["value", "precision", "zone"]),
     ("EdgeRequest", &["target", "kind", "weight"]),
     ("EncodeRequest", &["text", "session_id", "txn_id"]),
     (
@@ -299,6 +300,18 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("SessionDeleteRequest", &["session_id"]),
     ("SessionListRequest", &["limit"]),
     ("SimilarityFilter", &["reference_memory_id", "threshold"]),
+    (
+        "SourceContextView",
+        &[
+            "created_at",
+            "creator",
+            "submitter",
+            "source",
+            "lang",
+            "region",
+        ],
+    ),
+    ("SourceView", &["id", "title", "part_of"]),
     ("SpaceCreateRequest", &[]),
     ("SpaceDeleteRequest", &[]),
     ("SpaceListRequest", &["limit"]),
@@ -368,6 +381,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
         "SubscribeRequest",
         &["filter", "include_history", "from_cursor", "max_inflight"],
     ),
+    ("SubscriptionCursor", &["generation", "position"]),
     (
         "SubscriptionFilter",
         &[

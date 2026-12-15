@@ -1,6 +1,6 @@
 use super::*;
 use crate::entity::duplicates::{merge_proposals_of, MergeProposal, ProposalRule};
-use crate::entity::ops::{entity_get, entity_identity_get, entity_resolve_alias_all_types};
+use crate::entity::ops::{entity_get, entity_resolve_alias_all_types};
 use crate::statement::statement_get;
 use brain_core::nodes::statement::TombstoneReason;
 use brain_core::truth::Currency;
@@ -42,36 +42,8 @@ fn seed_tiered(db: &crate::MetadataDb, id: MemoryId, tier: TrustTier) {
     txn.commit().unwrap();
 }
 
-fn text_fact(id: u8, subject: DerivedNode, predicate: &str, object: &str) -> DerivedStatement {
-    DerivedStatement::new(
-        StatementId::from_bytes([id; 16]),
-        StatementKind::Fact,
-        subject,
-        qn(predicate),
-        DerivedObject::Text(object.into()),
-        0.8,
-        ExtractorId::from(3),
-        false,
-        None,
-    )
-    .unwrap()
-}
-
 fn retraction(subject: DerivedNode, predicate: &str, object: &str) -> DerivedRetraction {
     DerivedRetraction::new(subject, qn(predicate), DerivedObject::Text(object.into())).unwrap()
-}
-
-fn extraction_at(memory_id: MemoryId, at: u64, graph: DerivedGraph) -> SpaceDerivation {
-    SpaceDerivation::new(
-        identity(),
-        NAMESPACE,
-        DerivationOrigin::Extraction { memory_id },
-        Some(SUBJECT),
-        SessionId(4),
-        at,
-        DerivationSettlement::Graph(graph),
-    )
-    .unwrap()
 }
 
 fn resolved(entity: DerivedEntity, verdict: FuzzyVerdict) -> DerivedEntity {
@@ -82,40 +54,19 @@ fn eid(byte: u8) -> EntityId {
     EntityId::from_bytes([byte; 16])
 }
 
-fn claim(db: &crate::MetadataDb, id: u8) -> Statement {
-    statement_get(&db.read_txn().unwrap(), StatementId::from_bytes([id; 16]))
-        .unwrap()
-        .unwrap()
+fn claim(db: &crate::MetadataDb, id: StatementId) -> Statement {
+    statement_get(&db.read_txn().unwrap(), id).unwrap().unwrap()
 }
 
 #[test]
-fn body_round_trips_retractions_and_resolutions() {
-    let graph = DerivedGraph::new(
-        vec![
-            resolved(
-                entity(0x41, "fixture:Person", "Priya"),
-                FuzzyVerdict::Attach(eid(0x90)),
-            ),
-            resolved(
-                entity(0x42, "fixture:Person", "Ravi"),
-                FuzzyVerdict::Propose(vec![(eid(0x91), 6_000), (eid(0x92), SCORE_SCALE)]),
-            ),
-        ],
-        vec![],
-        vec![],
-    )
-    .unwrap()
-    .with_retractions(vec![
-        retraction(DerivedNode::Derived(0), "acme:works_at", "Google"),
-        DerivedRetraction::new(
-            DerivedNode::Existing(eid(0x93)),
-            qn("acme:knows"),
-            DerivedObject::Node(DerivedNode::Derived(1)),
-        )
-        .unwrap(),
-    ])
-    .unwrap();
-    let derivation = extraction(memory(1), graph);
+fn body_round_trips_the_cited_assertion_and_resolved_alias() {
+    let (_dir, db, first) = fixture();
+    let vocabulary = liveness::vocabulary(&db);
+    let text = "Priya likes tea.";
+    let mut input = liveness::FixtureExtraction::new(&vocabulary, text, &[("Priya", "individual")])
+        .with_resolved_subject("Priya Nair");
+    input.candidate(AssertionKind::State, "likes", &["Priya", "tea"]);
+    let derivation = input.prepare(&db, first, AT);
     let sealed = derivation.seal_body(&keys()).unwrap();
     let opened = SpaceDerivation::open(
         identity(),
@@ -125,12 +76,18 @@ fn body_round_trips_retractions_and_resolutions() {
         AT,
         DerivationSeal {
             bytes: &sealed,
-            source_text: None,
+            source_text: Some(text),
         },
         &keys(),
     )
     .unwrap();
     assert_eq!(opened, derivation);
+    let applied = commit(&db, &opened, 2).unwrap();
+    let entity = entity_get(&db.read_txn().unwrap(), &keys(), applied.entities()[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(entity.canonical_name.as_deref(), Some("Priya"));
+    assert_eq!(entity.aliases, ["Priya Nair"]);
 }
 
 #[test]
@@ -211,9 +168,7 @@ fn retractions_and_resolutions_refuse_invalid_shapes() {
                 .with_retractions(vec![retraction(DerivedNode::Derived(0), "acme:a", "x")])
                 .unwrap()
         ),
-        Err(SpaceDerivationInvalid::ExtractionOnly {
-            what: "retractions"
-        })
+        Err(SpaceDerivationInvalid::SettlementOrigin)
     ));
     let attached = DerivedGraph::new(
         vec![resolved(person(), FuzzyVerdict::Attach(eid(0x90)))],
@@ -223,332 +178,186 @@ fn retractions_and_resolutions_refuse_invalid_shapes() {
     .unwrap();
     assert!(matches!(
         request_of(attached),
-        Err(SpaceDerivationInvalid::ExtractionOnly {
-            what: "entity resolutions"
-        })
+        Err(SpaceDerivationInvalid::SettlementOrigin)
     ));
 }
 
+fn replace_with_empty_generation(
+    db: &crate::MetadataDb,
+    input: liveness::FixtureExtraction<'_>,
+    memory: MemoryId,
+    lsn: u64,
+) -> (SpaceDerivation, SpaceDerivationApplied) {
+    let txn = db.statement_write_txn().unwrap();
+    crate::extraction_queue_enqueue(&txn, memory, LATER).unwrap();
+    let (replacement, _) = input.record(&txn, memory, 2, LATER);
+    let applied = commit_space_derivation(txn, &replacement, &keys(), Lsn(lsn)).unwrap();
+    (replacement, applied)
+}
+
 #[test]
-fn retraction_tombstones_matching_current_claims_at_or_below_the_memory_tier() {
+fn replacement_withdraws_unsupported_claims_and_keeps_independent_support() {
     let (_dir, db, first) = fixture();
-    seed_tiered(&db, memory(2), TrustTier::Asserted);
-    seed_memory(&db, memory(3), Some(SUBJECT));
-    let alice = DerivedNode::Derived(0);
-    let stated = commit(
-        &db,
-        &extraction(
-            first,
-            DerivedGraph::new(
-                vec![entity(0x41, "fixture:Person", "Alice Johnson")],
-                vec![
-                    text_fact(0x51, alice, "acme:works_at", "Google"),
-                    text_fact(0x52, alice, "acme:works_at", "Acme"),
-                    text_fact(0x53, alice, "acme:likes", "Google"),
-                ],
-                vec![],
-            )
-            .unwrap(),
-        ),
-        10,
-    )
-    .unwrap();
-    let alice_id = stated.entities()[0];
-    commit(
-        &db,
-        &extraction(
-            memory(2),
-            DerivedGraph::new(
-                vec![],
-                vec![text_fact(
-                    0x55,
-                    DerivedNode::Existing(alice_id),
-                    "acme:works_at",
-                    "the Google search team",
-                )],
-                vec![],
-            )
-            .unwrap(),
-        ),
-        11,
-    )
-    .unwrap();
+    let vocabulary = liveness::vocabulary(&db);
+    let text = "Alice likes tea. Alice likes coffee.";
+    let mut input = preference(&vocabulary, text, "Alice", "tea");
+    input.candidate(AssertionKind::State, "likes", &["Alice", "coffee"]);
+    let (applied, _) = input.publish(&db, first, 10);
+    let documents = applied.into_documents();
+    let find = |object| {
+        documents
+            .iter()
+            .find(|doc| doc.object_text == object)
+            .unwrap()
+            .id
+    };
+    let tea = find("tea");
+    let coffee = find("coffee");
 
-    let withdrawal = extraction_at(
-        memory(3),
-        LATER,
-        DerivedGraph::new(
-            vec![entity(0x44, "fixture:Person", "Alice Johnson")],
-            vec![text_fact(0x54, alice, "acme:works_at", "Google")],
-            vec![],
-        )
-        .unwrap()
-        .with_retractions(vec![
-            retraction(alice, "acme:works_at", "google"),
-            retraction(alice, "acme:never_declared", "Google"),
-        ])
-        .unwrap(),
-    );
-    let applied = commit(&db, &withdrawal, 12).unwrap();
-    assert_eq!(applied.entities(), &[alice_id]);
-    assert_eq!(applied.retracted(), &[StatementId::from_bytes([0x51; 16])]);
-    assert_eq!(applied.outcome().receipt().counts().retracted, 1);
+    let second = memory(2);
+    seed_memory(&db, second, Some(SUBJECT));
+    let (other, _) =
+        preference(&vocabulary, "Alice likes coffee.", "Alice", "coffee").publish(&db, second, 11);
+    assert_eq!(other.into_documents()[0].id, coffee);
 
-    let withdrawn = claim(&db, 0x51);
+    let third = memory(3);
+    seed_tiered(&db, third, TrustTier::Asserted);
+    let (higher, _) =
+        preference(&vocabulary, "Alice likes cocoa.", "Alice", "cocoa").publish(&db, third, 12);
+    let cocoa = higher.into_documents()[0].id;
+
+    let empty = liveness::FixtureExtraction::new(&vocabulary, text, &[]);
+    let (record, applied) = replace_with_empty_generation(&db, empty, first, 13);
+    assert_eq!(applied.retracted(), &[tea]);
+    let withdrawn = claim(&db, tea);
     assert_eq!(
         withdrawn.tombstone_reason,
         Some(TombstoneReason::ExtractorRetraction)
     );
     assert_eq!(withdrawn.currency, Currency::Retracted);
     assert_eq!(withdrawn.tombstoned_at_unix_nanos, Some(LATER));
-    // Another value, another predicate, a claim above the memory's tier and
-    // the record's own claim all stay current.
-    for kept in [0x52, 0x53, 0x55, 0x54] {
-        let c = claim(&db, kept);
-        assert_eq!(c.currency, Currency::Current, "claim {kept:#x}");
-        assert!(c.tombstone_reason.is_none(), "claim {kept:#x}");
+    for id in [coffee, cocoa] {
+        let kept = claim(&db, id);
+        assert_eq!(kept.currency, Currency::Current);
+        assert!(kept.tombstone_reason.is_none());
     }
-
-    let receipt = *applied.outcome().receipt();
-    let repeat = commit(&db, &withdrawal, 13).unwrap();
+    let reader = db.read_txn().unwrap();
+    assert!(read_space_search_documents(&reader, scope(), first)
+        .unwrap()
+        .is_empty());
     assert_eq!(
-        repeat.outcome(),
+        read_space_search_documents(&reader, scope(), second)
+            .unwrap()
+            .len(),
+        1
+    );
+    let receipt = *applied.outcome().receipt();
+    let replay = commit(&db, &record, 14).unwrap();
+    assert_eq!(
+        replay.outcome(),
         &SpaceDerivationOutcome::ExactRepeat(receipt)
     );
-    assert!(repeat.retracted().is_empty());
+    assert!(replay.retracted().is_empty());
 }
 
 #[test]
-fn an_unproven_fuzzy_attach_keeps_the_surface_distinct() {
+fn an_unproven_fuzzy_match_keeps_cited_entities_distinct() {
     let (_dir, db, first) = fixture();
-    seed_memory(&db, memory(2), Some(SUBJECT));
-    let seeded = commit(
-        &db,
-        &extraction(
-            first,
-            DerivedGraph::new(
-                vec![
-                    entity(0x41, "fixture:Person", "Priya Nair"),
-                    entity(0x42, "acme:Widget", "Sprocket"),
-                ],
-                vec![],
-                vec![],
-            )
-            .unwrap(),
-        ),
-        10,
-    )
-    .unwrap();
-    let (priya, sprocket) = (seeded.entities()[0], seeded.entities()[1]);
-
-    let applied = commit(
-        &db,
-        &extraction_at(
-            memory(2),
-            LATER,
-            DerivedGraph::new(
-                vec![
-                    resolved(
-                        entity(0x43, "fixture:Person", "Priya"),
-                        FuzzyVerdict::Attach(priya),
-                    ),
-                    resolved(
-                        entity(0x44, "fixture:Person", "Ravi"),
-                        FuzzyVerdict::Attach(eid(0x99)),
-                    ),
-                    resolved(
-                        entity(0x45, "fixture:Organization", "Sprocket Labs"),
-                        FuzzyVerdict::Attach(priya),
-                    ),
-                    resolved(
-                        entity(0x46, "acme:Widget", "Sprock"),
-                        FuzzyVerdict::Attach(sprocket),
-                    ),
-                ],
-                vec![],
-                vec![],
-            )
-            .unwrap(),
-        ),
-        11,
-    )
-    .unwrap();
-    let distinct_ids = [eid(0x43), eid(0x44), eid(0x45), eid(0x46)];
-    assert_eq!(applied.entities(), &distinct_ids);
-    {
-        let rtxn = db.read_txn().unwrap();
-        let keys = keys();
-        let spellings = ["Priya", "Ravi", "Sprocket Labs", "Sprock"];
-        for (id, spelling) in distinct_ids.into_iter().zip(spellings) {
-            let stored = entity_get(&rtxn, &keys, id).unwrap().unwrap();
-            assert_eq!(stored.canonical_name.as_deref(), Some(spelling));
-            assert!(
-                entity_resolve_alias_all_types(&rtxn, &keys, scope(), spelling)
-                    .unwrap()
-                    .is_empty(),
-                "unexpected alias index entry for {spelling}"
-            );
-        }
-        for id in [priya, sprocket] {
-            let original = entity_get(&rtxn, &keys, id).unwrap().unwrap();
-            assert!(original.aliases.is_empty(), "{original:?}");
-        }
+    let vocabulary = liveness::vocabulary(&db);
+    let (seeded, _) = preference(&vocabulary, "Priya Nair likes tea.", "Priya Nair", "tea")
+        .publish(&db, first, 10);
+    let original = seeded.entities()[0];
+    let second = memory(2);
+    seed_memory(&db, second, Some(SUBJECT));
+    let record =
+        preference(&vocabulary, "Priya likes tea.", "Priya", "tea").prepare(&db, second, LATER);
+    let distinct = commit(&db, &record, 11).unwrap().entities()[0];
+    assert_ne!(distinct, original);
+    let txn = db.read_txn().unwrap();
+    for (id, spelling) in [(original, "Priya Nair"), (distinct, "Priya")] {
+        let entity = entity_get(&txn, &keys(), id).unwrap().unwrap();
+        assert_eq!(entity.canonical_name.as_deref(), Some(spelling));
+        assert!(entity.aliases.is_empty());
+        assert!(
+            entity_resolve_alias_all_types(&txn, &keys(), scope(), spelling)
+                .unwrap()
+                .is_empty()
+        );
     }
-    for id in [priya, sprocket] {
-        let (_, edges, mention_count, last_seen) = mention_aggregates(&db, id);
-        assert_eq!((edges, mention_count, last_seen), (1, 1, AT));
-    }
+    assert_eq!(mention_aggregates(&db, original).1, 1);
 
-    let exact_memory = memory(3);
-    let exact_at = LATER + 1;
-    seed_memory(&db, exact_memory, Some(SUBJECT));
-    let exact = commit(
+    let third = memory(3);
+    seed_memory(&db, third, Some(SUBJECT));
+    let record = preference(&vocabulary, "Priya Nair likes tea.", "Priya Nair", "tea").prepare(
         &db,
-        &extraction_at(
-            exact_memory,
-            exact_at,
-            DerivedGraph::new(
-                vec![entity(0x47, "fixture:Person", "Priya Nair")],
-                vec![],
-                vec![],
-            )
-            .unwrap(),
-        ),
-        12,
-    )
-    .unwrap();
-    assert_eq!(exact.entities(), &[priya]);
-    let (_, edges, mention_count, last_seen) = mention_aggregates(&db, priya);
-    assert_eq!((edges, mention_count, last_seen), (2, 2, exact_at));
+        third,
+        LATER + 1,
+    );
+    let exact = commit(&db, &record, 12).unwrap();
+    assert_eq!(exact.entities(), &[original]);
+    let (_, edges, count, last_seen) = mention_aggregates(&db, original);
+    assert_eq!((edges, count, last_seen), (2, 2, LATER + 1));
 }
 
 #[test]
-fn proposals_are_written_for_live_candidates_of_the_same_type() {
+fn resolved_alias_collision_writes_a_proposal_for_the_live_owner() {
     let (_dir, db, first) = fixture();
-    seed_memory(&db, memory(2), Some(SUBJECT));
-    let seeded = commit(
-        &db,
-        &extraction(
-            first,
-            DerivedGraph::new(
-                vec![
-                    entity(0x41, "fixture:Person", "Alice Johnson"),
-                    entity(0x42, "fixture:Person", "Alice Jones"),
-                    entity(0x47, "fixture:Organization", "Alice Corp"),
-                ],
-                vec![],
-                vec![],
-            )
-            .unwrap(),
-        ),
-        10,
+    let vocabulary = liveness::vocabulary(&db);
+    let (seeded, _) = preference(
+        &vocabulary,
+        "Alice Johnson likes tea.",
+        "Alice Johnson",
+        "tea",
     )
-    .unwrap();
-    let (johnson, jones, corp) = (
-        seeded.entities()[0],
-        seeded.entities()[1],
-        seeded.entities()[2],
+    .publish(&db, first, 10);
+    let owner = seeded.entities()[0];
+    let second = memory(2);
+    seed_memory(&db, second, Some(SUBJECT));
+    let mut input = liveness::FixtureExtraction::new(
+        &vocabulary,
+        "Alice likes coffee.",
+        &[("Alice", "individual")],
+    )
+    .with_resolved_subject("Alice Johnson");
+    input.candidate(AssertionKind::State, "likes", &["Alice", "coffee"]);
+    let record = input.prepare(&db, second, LATER);
+    let applied = commit(&db, &record, 11).unwrap();
+    let cited = applied.entities()[0];
+    assert_ne!(cited, owner);
+    let txn = db.read_txn().unwrap();
+    let entity = entity_get(&txn, &keys(), cited).unwrap().unwrap();
+    assert_eq!(entity.canonical_name.as_deref(), Some("Alice"));
+    assert!(entity.aliases.is_empty());
+    assert_eq!(
+        merge_proposals_of(&txn, cited).unwrap(),
+        [MergeProposal {
+            candidate: owner,
+            score: SCORE_SCALE,
+            rule: ProposalRule::ResolvedAlias,
+            at_unix_nanos: LATER,
+        }]
     );
-
-    let applied = commit(
-        &db,
-        &extraction_at(
-            memory(2),
-            LATER,
-            DerivedGraph::new(
-                vec![resolved(
-                    entity(0x43, "fixture:Person", "Alice"),
-                    FuzzyVerdict::Propose(vec![
-                        (johnson, 6_000),
-                        (eid(0x99), 9_000),
-                        (corp, 8_000),
-                        (jones, 5_000),
-                        (eid(0x43), 10_000),
-                    ]),
-                )],
-                vec![],
-                vec![],
-            )
-            .unwrap(),
-        ),
-        11,
-    )
-    .unwrap();
-    let alice = applied.entities()[0];
-    assert_eq!(alice, eid(0x43));
-    assert_eq!(applied.outcome().receipt().counts().proposals, 2);
-    let mut stored = merge_proposals_of(&db.read_txn().unwrap(), alice).unwrap();
-    stored.sort_by_key(|p| p.score);
-    let expected = [(jones, 5_000), (johnson, 6_000)].map(|(candidate, score)| MergeProposal {
-        candidate,
-        score,
-        rule: ProposalRule::Extraction,
-        at_unix_nanos: LATER,
-    });
-    assert_eq!(stored, expected);
 }
 
 #[test]
-fn retraction_resolves_only_held_entities_and_creates_none() {
+fn a_replacement_that_withdraws_an_assertion_creates_no_entities_from_findings() {
     let (_dir, db, first) = fixture();
-    seed_memory(&db, memory(2), Some(SUBJECT));
-    let stated = commit(
-        &db,
-        &extraction(
-            first,
-            DerivedGraph::new(
-                vec![entity(0x41, "fixture:Person", "Alice Johnson")],
-                vec![text_fact(
-                    0x51,
-                    DerivedNode::Derived(0),
-                    "acme:works_at",
-                    "Google",
-                )],
-                vec![],
-            )
-            .unwrap(),
-        ),
-        10,
-    )
-    .unwrap();
-    let alice = stated.entities()[0];
-
-    let withdrawal = extraction_at(
-        memory(2),
-        LATER,
-        DerivedGraph::new(
-            vec![
-                entity(0x61, "fixture:Concept", "Bob Smith"),
-                entity(0x62, "fixture:Person", "Carol Diaz"),
-                entity(0x63, "fixture:Person", "Alice Johnson"),
-            ],
-            vec![],
-            vec![],
-        )
-        .unwrap()
-        .with_retractions(vec![
-            retraction(DerivedNode::Derived(0), "acme:works_at", "Google"),
-            DerivedRetraction::new(
-                DerivedNode::Existing(alice),
-                qn("acme:works_at"),
-                DerivedObject::Node(DerivedNode::Derived(1)),
-            )
-            .unwrap(),
-            retraction(DerivedNode::Derived(2), "acme:works_at", "google"),
-        ])
-        .unwrap(),
+    let vocabulary = liveness::vocabulary(&db);
+    let text = "Alice likes tea. Bob and Carol heard this.";
+    let (applied, _) = preference(&vocabulary, text, "Alice", "tea").publish(&db, first, 10);
+    let fact = applied.into_documents()[0].id;
+    let empty = liveness::FixtureExtraction::new(
+        &vocabulary,
+        text,
+        &[
+            ("Alice", "individual"),
+            ("Bob", "individual"),
+            ("Carol", "individual"),
+        ],
     );
-    let applied = commit(&db, &withdrawal, 11).unwrap();
-
-    // Only the held Alice resolves; the unknown subject and object are
-    // neither created nor retracted against.
-    assert_eq!(applied.entities(), &[alice]);
-    assert_eq!(applied.retracted(), &[StatementId::from_bytes([0x51; 16])]);
-    let counts = applied.outcome().receipt().counts();
-    assert_eq!((counts.entities, counts.retracted), (1, 1));
+    let (_, applied) = replace_with_empty_generation(&db, empty, first, 11);
+    assert!(applied.entities().is_empty());
+    assert_eq!(applied.retracted(), &[fact]);
+    assert_eq!(applied.outcome().receipt().counts().retracted, 1);
     assert_eq!(len(&db, ENTITIES_TABLE), 1);
-    let rtxn = db.read_txn().unwrap();
-    for unknown in [eid(0x61), eid(0x62)] {
-        assert!(entity_identity_get(&rtxn, unknown).unwrap().is_none());
-    }
 }

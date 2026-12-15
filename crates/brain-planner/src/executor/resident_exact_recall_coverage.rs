@@ -55,6 +55,11 @@ struct ProjectedFact {
     events: Vec<(EventId, Option<EpisodeId>)>,
 }
 
+struct CoveragePayload {
+    text: String,
+    speaker: Option<String>,
+}
+
 impl ProjectedFact {
     fn bytes(&self) -> u64 {
         (self.rendered.text.len() + self.rendered.subject.len()) as u64
@@ -115,7 +120,8 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
         &mut self,
         row: &MemoryMetadata,
         keys: &mut RecallKeys<'_, K, F>,
-    ) -> RecallResult<Option<(String, Option<String>)>>
+        source_time_filter: Option<&SourceTimeFilter<'_>>,
+    ) -> RecallResult<Result<CoveragePayload, HydrationOutcome>>
     where
         K: SubjectDataKeys,
         F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
@@ -127,7 +133,7 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             .and_then(|overlay| overlay.pending(row.memory_id()));
         if self.inputs.include_text {
             let Some(left) = self.expansion_bytes.checked_sub(u64::from(row.text_size)) else {
-                return Ok(None);
+                return Ok(Err(HydrationOutcome::TrimmedForBudget));
             };
             self.expansion_bytes = left;
         }
@@ -137,14 +143,14 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
                 .overlay
                 .as_ref()
                 .and_then(|overlay| overlay.pending_speaker(row.memory_id()));
-            return Ok(Some((
-                if self.inputs.include_text {
+            return Ok(Ok(CoveragePayload {
+                text: if self.inputs.include_text {
                     text.to_owned()
                 } else {
                     String::new()
                 },
                 speaker,
-            )));
+            }));
         }
         let keys = keys.for_subject(self.read.context, row.subject())?;
         let text = if self.inputs.include_text || !row.sealed_source_context().is_empty() {
@@ -154,15 +160,26 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
         } else {
             String::new()
         };
-        let speaker = row
-            .open_creator(Some(keys), &text)
+        let source = row
+            .open_source_context(Some(keys), &text)
             .map_err(ResidentSpaceRecordsError::from)?;
+        // An undated turn can supply context for a matched, dated anchor.
+        if source_time_filter
+            .zip(source.as_ref().and_then(SourceContext::created_at))
+            .is_some_and(|(filter, created_at)| !filter(Some(created_at)))
+        {
+            return Ok(Err(HydrationOutcome::NotVisible));
+        }
+        let speaker = source
+            .as_ref()
+            .and_then(SourceContext::creator)
+            .map(|creator| creator.name().to_owned());
         let text = if self.inputs.include_text {
             text
         } else {
             String::new()
         };
-        Ok(Some((text, speaker)))
+        Ok(Ok(CoveragePayload { text, speaker }))
     }
 
     fn resolve<K, F>(
@@ -209,7 +226,7 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             trimmed_anchor(trace, id);
             return Ok(None);
         }
-        let Some((text, speaker)) = self.payload(&row, keys)? else {
+        let Ok(CoveragePayload { text, speaker }) = self.payload(&row, keys, None)? else {
             trimmed_anchor(trace, id);
             return Ok(None);
         };
@@ -260,14 +277,15 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
                     );
                     continue;
                 }
-                let Some((body, name)) = self.payload(&neighbour, keys)? else {
-                    note_hydration(
-                        trace.as_deref_mut(),
-                        id,
-                        HydrationOutcome::TrimmedForBudget,
-                        0,
-                    );
-                    continue;
+                let CoveragePayload {
+                    text: body,
+                    speaker: name,
+                } = match self.payload(&neighbour, keys, self.inputs.source_time_filter)? {
+                    Ok(payload) => payload,
+                    Err(outcome) => {
+                        note_hydration(trace.as_deref_mut(), id, outcome, 0);
+                        continue;
+                    }
                 };
                 let member = exchange_member(&neighbour, &body, name, false, &mut exchange_bytes);
                 if member.text.len() < body.len() {
@@ -673,6 +691,7 @@ impl CoverageHit {
 pub struct CoverageSelection {
     hits: Vec<CoverageHit>,
     bytes_used: u64,
+    remaining_expansion: u64,
 }
 
 impl CoverageSelection {
@@ -682,6 +701,10 @@ impl CoverageSelection {
 
     pub fn bytes_used(&self) -> u64 {
         self.bytes_used
+    }
+
+    pub fn remaining_expansion(&self) -> u64 {
+        self.remaining_expansion
     }
 
     pub fn into_hits(self) -> Vec<CoverageHit> {
@@ -788,6 +811,7 @@ where
     Ok(CoverageSelection {
         hits: state.hits,
         bytes_used: hydration_budget.bytes() - state.remaining,
+        remaining_expansion: reader.expansion_bytes,
     })
 }
 

@@ -1272,6 +1272,7 @@ fn txn_owner_request_validation() {
 
 #[test]
 fn read_refused_at_permit_counts_nothing() {
+    use brain_ops::error::BackpressureCause;
     use brain_protocol::MemoryInspectRequest;
 
     let fixture = Fixture::new();
@@ -1307,16 +1308,17 @@ fn read_refused_at_permit_counts_nothing() {
                 )
                 .await
                 .unwrap_err();
-            match (draining, error) {
+            match (draining, &error) {
                 (true, OpError::NamespaceStorageUnavailable { detail }) => {
                     assert_eq!(detail, "space generation is draining");
                 }
-                (false, OpError::Internal(detail)) => {
-                    assert_eq!(
-                        detail,
-                        "space generation refused a read: space generation read capacity is exhausted"
-                    );
-                }
+                (
+                    false,
+                    OpError::SpaceWriteBackpressure {
+                        cause: BackpressureCause::Busy,
+                        ..
+                    },
+                ) => assert!(error.retry_after_ms().is_some()),
                 (_, error) => panic!("unexpected read permit refusal: {error:?}"),
             }
             assert_eq!(

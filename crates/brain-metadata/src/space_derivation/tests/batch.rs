@@ -1,42 +1,30 @@
 use super::*;
 
-/// One extraction of `memory_id` naming `name` under entity id `[id; 16]`,
-/// with one fact about it under statement id `[id | 0x80; 16]`.
-fn named(memory_id: MemoryId, id: u8, name: &str) -> SpaceDerivation {
-    let graph = DerivedGraph::new(
-        vec![entity(id, "fixture:Person", name)],
-        vec![DerivedStatement::new(
-            StatementId::from_bytes([id | 0x80; 16]),
-            StatementKind::Fact,
-            DerivedNode::Derived(0),
-            qn("acme:role"),
-            DerivedObject::Text("engineer".into()),
-            0.8,
-            ExtractorId::from(3),
-            false,
-            None,
-        )
-        .unwrap()],
-        vec![],
-    )
-    .unwrap();
-    extraction(memory_id, graph)
+fn named(
+    db: &crate::MetadataDb,
+    vocabulary: &ActiveVocabulary,
+    memory: MemoryId,
+    name: &str,
+) -> SpaceDerivation {
+    let text = format!("{name} likes tea.");
+    preference(vocabulary, &text, name, "tea").prepare(db, memory, AT)
 }
 
-/// Three queued memories of the space and one derivation for each.
+/// Three distinct source memories, each queued with a prepared assertion set.
 fn three() -> (tempfile::TempDir, crate::MetadataDb, Vec<SpaceDerivation>) {
     let (dir, db, first) = fixture();
+    let vocabulary = liveness::vocabulary(&db);
     seed_memory(&db, memory(2), Some(SUBJECT));
     seed_memory(&db, memory(3), Some(SUBJECT));
     let batch = vec![
-        named(first, 0x41, "Alice Johnson"),
-        named(memory(2), 0x42, "Bob Stone"),
-        named(memory(3), 0x43, "Carol Diaz"),
+        named(&db, &vocabulary, first, "Alice Johnson"),
+        named(&db, &vocabulary, memory(2), "Bob Stone"),
+        named(&db, &vocabulary, memory(3), "Carol Diaz"),
     ];
     (dir, db, batch)
 }
 
-fn next_lsn(db: &crate::MetadataDb) -> Option<u64> {
+pub fn next_lsn(db: &crate::MetadataDb) -> Option<u64> {
     let rtxn = db.read_txn().unwrap();
     let table = match rtxn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE) {
         Ok(table) => table,
@@ -53,6 +41,22 @@ fn commit_batch(
     lsn: u64,
 ) -> Result<Vec<SpaceDerivationApplied>, SpaceDerivationError> {
     commit_space_derivations(db.statement_write_txn().unwrap(), batch, &keys(), Lsn(lsn))
+}
+
+fn queued_memories(db: &crate::MetadataDb) -> Vec<MemoryId> {
+    crate::extraction_queue_drain(&db.read_txn().unwrap(), MAX_DERIVATIONS_PER_RECORD)
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+fn assert_batch_rolled_back(db: &crate::MetadataDb) {
+    assert_eq!(len(db, ENTITIES_TABLE), 0);
+    assert_eq!(statement_len(db), 0);
+    assert_eq!(len(db, RECEIPTS), 0);
+    assert_eq!(queued_memories(db), [memory(1), memory(2), memory(3)]);
+    assert_eq!(next_lsn(db), None);
 }
 
 #[test]
@@ -98,41 +102,37 @@ fn a_repeated_batch_is_an_exact_repeat_for_each_member() {
 
 #[test]
 fn one_refused_member_leaves_nothing_written_by_commit() {
-    let (_dir, db, mut batch) = three();
-    // The third member reuses the first member's entity id under another name.
-    batch[2] = named(memory(3), 0x41, "Carol Diaz");
+    let (_dir, db, batch) = three();
+    deactivate(&db, memory(3), false);
     assert!(matches!(
         commit_batch(&db, &batch, 9),
-        Err(SpaceDerivationError::Corruption(
-            SpaceDerivationCorruption::IdTaken
+        Err(SpaceDerivationError::Assertion(
+            OwnerRefusal::SourceNotActive
         ))
     ));
-    assert_eq!(len(&db, ENTITIES_TABLE), 0);
-    assert_eq!(statement_len(&db), 0);
-    assert_eq!(len(&db, RECEIPTS), 0);
-    assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 3);
-    assert_eq!(next_lsn(&db), None, "the next LSN does not move");
+    assert_batch_rolled_back(&db);
 }
 
 #[test]
 fn check_and_restart_drops_the_refused_member_and_commits_the_rest() {
-    let (_dir, db, mut batch) = three();
-    // The second member collides only with the rows the first member writes.
-    batch[1] = named(memory(2), 0x41, "Bob Stone");
+    let (_dir, db, batch) = three();
+    deactivate(&db, memory(2), false);
 
     let txn = db.statement_write_txn().unwrap();
     let results = check_space_derivations(&txn, &batch, &keys());
     drop(txn);
     assert_eq!(results.len(), 3);
-    assert!(results[0].is_ok());
+    assert!(matches!(
+        results[0].as_ref().unwrap().outcome(),
+        SpaceDerivationOutcome::Applied(_)
+    ));
     assert!(matches!(
         results[1],
-        Err(SpaceDerivationError::Corruption(
-            SpaceDerivationCorruption::IdTaken
+        Err(SpaceDerivationError::Assertion(
+            OwnerRefusal::SourceNotActive
         ))
     ));
-    assert_eq!(len(&db, ENTITIES_TABLE), 0, "a check writes nothing");
-    assert_eq!(len(&db, RECEIPTS), 0);
+    assert_batch_rolled_back(&db);
 
     let mut begins = 0;
     let checked = check_space_derivations_restarting(
@@ -146,8 +146,14 @@ fn check_and_restart_drops_the_refused_member_and_commits_the_rest() {
     .unwrap();
     assert_eq!(begins, 2, "one restart after the one refusal");
     assert_eq!(checked.accepted(), &[0, 2]);
-    assert_eq!(checked.refused().len(), 1);
-    assert_eq!(checked.refused()[0].0, 1);
+    assert!(matches!(
+        checked.refused(),
+        [(
+            1,
+            SpaceDerivationError::Assertion(OwnerRefusal::SourceNotActive)
+        )]
+    ));
+    assert_batch_rolled_back(&db);
 
     let survivors: Vec<SpaceDerivation> = checked
         .accepted()
@@ -155,25 +161,32 @@ fn check_and_restart_drops_the_refused_member_and_commits_the_rest() {
         .map(|&i| batch[i].clone())
         .collect();
     let applied = commit_batch(&db, &survivors, 9).unwrap();
-    assert!(applied
-        .iter()
-        .all(|a| matches!(a.outcome(), SpaceDerivationOutcome::Applied(_))));
+    assert_eq!(applied.len(), 2);
+    for (member, derivation) in applied.iter().zip(&survivors) {
+        let SpaceDerivationOutcome::Applied(receipt) = member.outcome() else {
+            panic!("every survivor applies");
+        };
+        assert_eq!(receipt.origin(), derivation.origin());
+        assert_eq!(receipt.lsn(), Lsn(9));
+    }
     assert_eq!(len(&db, ENTITIES_TABLE), 2);
-    assert_eq!(
-        len(&db, EXTRACTION_QUEUE_TABLE),
-        1,
-        "the refused member stays queued"
-    );
+    assert_eq!(statement_len(&db), 2);
+    assert_eq!(len(&db, RECEIPTS), 2);
+    assert_eq!(queued_memories(&db), [memory(2)]);
+    assert_eq!(next_lsn(&db), Some(10));
 }
 
 #[test]
 fn a_batch_of_seventeen_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = crate::MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let (_dir, db, first) = fixture();
+    let vocabulary = liveness::vocabulary(&db);
     let batch: Vec<SpaceDerivation> = (1..=MAX_DERIVATIONS_PER_RECORD as u64 + 1)
         .map(|slot| {
-            seed_memory(&db, memory(slot), Some(SUBJECT));
-            named(memory(slot), 0x40 + slot as u8, &format!("Person {slot}"))
+            let id = memory(slot);
+            if id != first {
+                seed_memory(&db, id, Some(SUBJECT));
+            }
+            named(&db, &vocabulary, id, &format!("Person {slot}"))
         })
         .collect();
     assert_eq!(batch.len(), 17);
@@ -206,44 +219,33 @@ fn a_batch_of_seventeen_is_refused() {
 #[test]
 fn folded_derivation_round_trip_queues_one_vector_per_write() {
     let (_dir, db, first) = fixture();
+    let vocabulary = liveness::vocabulary(&db);
+    let text = "Alice likes tea.";
     let second = memory(2);
     seed_memory(&db, second, Some(SUBJECT));
 
-    let stored_id = StatementId::from_bytes([0x51; 16]);
+    let batch = [first, second].map(|memory| {
+        let mut input = preference(&vocabulary, text, "Alice", "tea");
+        for _ in 0..3 {
+            input.candidate(AssertionKind::State, "likes", &["Alice", "tea"]);
+        }
+        input.prepare(&db, memory, AT)
+    });
+    let DerivationBody::Assertions(set) = &batch[0].body else {
+        panic!("prepared assertion set");
+    };
+    let stored = StatementId::from_bytes(projection_id(
+        set.rows.rows().next().unwrap().id(),
+        "brain:assertion-statement",
+    ));
     let txn = db.write_txn().unwrap();
     crate::space_settlement::initialize_settlement(&txn).unwrap();
     admit_memory_write(&txn, first, Lsn(1), 0).unwrap();
     admit_memory_write(&txn, second, Lsn(2), 0).unwrap();
-    crate::space_statement_vectors::statement_embed_enqueue(&txn, stored_id, AT).unwrap();
+    crate::space_statement_vectors::statement_embed_enqueue(&txn, stored, AT).unwrap();
     txn.commit().unwrap();
-
+    assert_eq!(statement_len(&db), 0);
     let keys = keys();
-    let make_member = |memory_id, base: u8| {
-        let entities = (0..4)
-            .map(|index| entity(base + index, "fixture:Person", &format!("Person {index}")))
-            .collect();
-        let statements = (0..4)
-            .map(|index| {
-                DerivedStatement::new(
-                    StatementId::from_bytes([base + 0x40 + index; 16]),
-                    StatementKind::Event,
-                    DerivedNode::Derived(0),
-                    qn("acme:met"),
-                    DerivedObject::Text("a meeting".into()),
-                    0.8,
-                    ExtractorId::from(3),
-                    false,
-                    Some(AT - 10),
-                )
-                .unwrap()
-            })
-            .collect();
-        extraction(
-            memory_id,
-            DerivedGraph::new(entities, statements, Vec::new()).unwrap(),
-        )
-    };
-    let batch = [make_member(first, 0x11), make_member(second, 0x21)];
     let decoded = batch.each_ref().map(|entry| {
         let sealed = entry.seal_body(&keys).unwrap();
         SpaceDerivation::open(
@@ -254,7 +256,7 @@ fn folded_derivation_round_trip_queues_one_vector_per_write() {
             AT,
             DerivationSeal {
                 bytes: &sealed,
-                source_text: None,
+                source_text: Some(text),
             },
             &keys,
         )
@@ -264,6 +266,11 @@ fn folded_derivation_round_trip_queues_one_vector_per_write() {
 
     let applied = commit_batch(&db, &decoded, 2565).unwrap();
     assert_eq!(applied.len(), 2);
+    for member in applied {
+        let documents = member.into_documents();
+        assert_eq!(documents.len(), 4);
+        assert!(documents.iter().all(|document| document.id == stored));
+    }
     assert_eq!(statement_len(&db), 1);
     let read = db.read_txn().unwrap();
     let settlement = crate::space_settlement::read_status(&read).unwrap();
@@ -280,28 +287,32 @@ proptest::proptest! {
         graph in proptest::prelude::any::<bool>(),
         confidence in 0.0f32..=1.0,
     ) {
-        let settlement = if graph {
-            let statement = DerivedStatement::new(
-                StatementId::from_bytes([0x52; 16]),
-                StatementKind::Fact,
-                DerivedNode::Memory,
-                qn("acme:p"),
-                DerivedObject::Text(text),
+        let (origin, settlement) = if graph {
+            let entity = DerivedEntity::new(
+                EntityId::from_bytes([0x52; 16]),
+                qn("fixture:Person"),
+                text,
+                Vec::new(),
                 confidence,
-                ExtractorId::from(3),
-                false,
-                None,
             ).unwrap();
-            DerivationSettlement::Graph(
-                DerivedGraph::new(Vec::new(), vec![statement], Vec::new()).unwrap(),
+            (
+                DerivationOrigin::Request {
+                    request_id: RequestId(uuid::Uuid::from_bytes([0x71; 16])),
+                    request_digest: [1; 32],
+                },
+                DerivationSettlement::Graph(
+                    DerivedGraph::new(vec![entity], Vec::new(), Vec::new()).unwrap()
+                ),
             )
         } else {
-            DerivationSettlement::Abandoned { reason: text }
+            (DerivationOrigin::Extraction { memory_id: memory(1) }, DerivationSettlement::Abandoned {
+                reason: text,
+            })
         };
         let entry = SpaceDerivation::new(
             identity(),
             NAMESPACE,
-            DerivationOrigin::Extraction { memory_id: memory(1) },
+            origin,
             with_subject.then_some(SUBJECT),
             SessionId(session),
             AT,

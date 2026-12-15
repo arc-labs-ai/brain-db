@@ -4646,7 +4646,6 @@ mod tests {
     const NAMESPACE: NamespaceId = NamespaceId(7);
     const SUBJECT: SubjectId = SubjectId::from_bytes([0x22; 16]);
     const AT: u64 = 1_700_000_000_000_000_000;
-    const GRAPH_RELATION_ID: RelationId = RelationId::from_bytes([0x61; 16]);
 
     fn identity() -> SpaceIdentity {
         SpaceIdentity::new(
@@ -4733,73 +4732,16 @@ mod tests {
         .unwrap()
     }
 
-    fn graph() -> DerivedGraph {
-        DerivedGraph::new(
-            vec![
-                entity(0x41, "fixture:Person", "Alice Johnson"),
-                entity(0x42, "fixture:Organization", "Acme Corporation"),
-            ],
-            vec![
-                DerivedStatement::new(
-                    StatementId::from_bytes([0x51; 16]),
-                    StatementKind::Fact,
-                    DerivedNode::Derived(0),
-                    qn("acme:works_at"),
-                    DerivedObject::Node(DerivedNode::Derived(1)),
-                    0.8,
-                    ExtractorId::from(3),
-                    false,
-                    None,
-                )
-                .unwrap(),
-                DerivedStatement::new(
-                    StatementId::from_bytes([0x52; 16]),
-                    StatementKind::Event,
-                    DerivedNode::Memory,
-                    qn("acme:met"),
-                    DerivedObject::Text("a meeting".into()),
-                    0.7,
-                    ExtractorId::from(3),
-                    false,
-                    Some(AT - 10),
-                )
-                .unwrap(),
-            ],
-            vec![DerivedRelation::new(
-                GRAPH_RELATION_ID,
-                qn("acme:employed_by"),
-                DerivedNode::Derived(0),
-                DerivedNode::Derived(1),
-                0.6,
-                ExtractorId::from(3),
-                Vec::new(),
-                None,
-                None,
-            )
-            .unwrap()],
-        )
-        .unwrap()
-    }
-
-    fn extraction(memory_id: MemoryId, graph: DerivedGraph) -> SpaceDerivation {
-        SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            DerivationOrigin::Extraction { memory_id },
-            Some(SUBJECT),
-            SessionId(4),
-            AT,
-            DerivationSettlement::Graph(graph),
-        )
-        .unwrap()
-    }
-
     fn request(graph: DerivedGraph, digest: u8) -> SpaceDerivation {
+        request_with_id(graph, 0x71, digest)
+    }
+
+    fn request_with_id(graph: DerivedGraph, request: u8, digest: u8) -> SpaceDerivation {
         SpaceDerivation::new(
             identity(),
             NAMESPACE,
             DerivationOrigin::Request {
-                request_id: RequestId(uuid::Uuid::from_bytes([0x71; 16])),
+                request_id: RequestId(uuid::Uuid::from_bytes([request; 16])),
                 request_digest: [digest; 32],
             },
             Some(SUBJECT),
@@ -4808,6 +4750,59 @@ mod tests {
             DerivationSettlement::Graph(graph),
         )
         .unwrap()
+    }
+
+    fn abandoned(memory_id: MemoryId) -> SpaceDerivation {
+        SpaceDerivation::new(
+            identity(),
+            NAMESPACE,
+            DerivationOrigin::Extraction { memory_id },
+            Some(SUBJECT),
+            SessionId(4),
+            AT,
+            DerivationSettlement::Abandoned {
+                reason: "provider stopped".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    const EMPLOYMENT: &str = "Alice Johnson works_at Acme Corporation.";
+
+    fn employment(vocabulary: &ActiveVocabulary) -> liveness::FixtureExtraction<'_> {
+        employment_in(vocabulary, EMPLOYMENT)
+    }
+
+    fn employment_in<'a>(
+        vocabulary: &'a ActiveVocabulary,
+        text: &'a str,
+    ) -> liveness::FixtureExtraction<'a> {
+        let mut input = liveness::FixtureExtraction::new(
+            vocabulary,
+            text,
+            &[
+                ("Alice Johnson", "individual"),
+                ("Acme Corporation", "employer"),
+            ],
+        );
+        input.candidate(
+            AssertionKind::State,
+            "works_at",
+            &["Alice Johnson", "Acme Corporation"],
+        );
+        input
+    }
+
+    fn preference<'a>(
+        vocabulary: &'a ActiveVocabulary,
+        text: &'a str,
+        person: &str,
+        object: &str,
+    ) -> liveness::FixtureExtraction<'a> {
+        let mut input =
+            liveness::FixtureExtraction::new(vocabulary, text, &[(person, "individual")]);
+        input.candidate(AssertionKind::State, "likes", &[person, object]);
+        input
     }
 
     fn commit(
@@ -4846,30 +4841,11 @@ mod tests {
         ))
     }
 
-    fn assert_relation_document_row(rtxn: &ReadTransaction, source: MemoryId) -> Statement {
-        let mut hash = blake3::Hasher::new_derive_key("brain:relation-search-document");
-        hash.update(&GRAPH_RELATION_ID.to_bytes());
-        hash.update(&source.to_be_bytes());
-        let mut id = [0; 16];
-        hash.finalize_xof().fill(&mut id);
-        let id = StatementId::from_bytes(id);
-
-        let row = crate::statement::statement_get(rtxn, id).unwrap().unwrap();
-        assert_eq!(row.id, id);
-        assert_eq!(row.kind, StatementKind::Relation);
-        assert_eq!(row.subject, SubjectRef::Memory(source));
-        let predicate = crate::predicate_get(rtxn, row.predicate).unwrap().unwrap();
-        assert_eq!(predicate.name, "relationship_document");
-        assert_eq!(
-            read_space_search_documents(rtxn, scope(), source).unwrap(),
-            [id]
-        );
-        row
-    }
-
     #[test]
     fn space_derivation_body_round_trips_under_the_subject_key() {
-        let derivation = extraction(memory(1), graph());
+        let (_dir, db, memory_id) = fixture();
+        let vocabulary = liveness::vocabulary(&db);
+        let derivation = employment(&vocabulary).prepare(&db, memory_id, AT);
         let sealed = derivation.seal_body(&keys()).unwrap();
         let opened = SpaceDerivation::open(
             identity(),
@@ -4879,7 +4855,7 @@ mod tests {
             AT,
             DerivationSeal {
                 bytes: &sealed,
-                source_text: None,
+                source_text: Some(EMPLOYMENT),
             },
             &keys(),
         )
@@ -4910,7 +4886,7 @@ mod tests {
                 AT,
                 DerivationSeal {
                     bytes: &sealed,
-                    source_text: None
+                    source_text: Some(EMPLOYMENT)
                 },
                 &erased
             ),
@@ -4928,7 +4904,7 @@ mod tests {
                 AT,
                 DerivationSeal {
                     bytes: &sealed,
-                    source_text: None
+                    source_text: Some(EMPLOYMENT)
                 },
                 &keys()
             ),
@@ -4942,7 +4918,7 @@ mod tests {
             AT,
             DerivationSeal {
                 bytes: &sealed[..sealed.len() - 3],
-                source_text: None
+                source_text: Some(EMPLOYMENT)
             },
             &keys()
         )
@@ -5150,7 +5126,13 @@ mod tests {
         let ex = DerivationOrigin::Extraction {
             memory_id: memory(1),
         };
-        let g = || DerivationSettlement::Graph(graph());
+        let g = || {
+            DerivationSettlement::Graph(reserved_relation(
+                0x41,
+                "brain:related_to",
+                vec![memory(1)],
+            ))
+        };
         assert!(matches!(
             make(NamespaceId::SYSTEM, ex, Some(SUBJECT), AT, g()),
             Err(I::SystemNamespace)
@@ -5197,7 +5179,7 @@ mod tests {
         ));
         assert!(matches!(
             make(NAMESPACE, ex, None, AT, g()),
-            Err(I::SubjectRequired)
+            Err(I::SettlementOrigin)
         ));
         assert!(matches!(
             make(NAMESPACE, ex, Some(SubjectId::KNOWLEDGE_BASE), AT, g()),
@@ -5213,7 +5195,7 @@ mod tests {
                     reason: String::new()
                 }
             ),
-            Err(I::EmptyReason)
+            Err(I::EmptyText)
         ));
         let memory_statement = DerivedGraph::new(
             vec![],
@@ -5221,14 +5203,16 @@ mod tests {
             vec![],
         )
         .unwrap();
-        assert!(make(
-            NAMESPACE,
-            ex,
-            None,
-            AT,
-            DerivationSettlement::Graph(memory_statement.clone())
-        )
-        .is_ok());
+        assert!(matches!(
+            make(
+                NAMESPACE,
+                ex,
+                None,
+                AT,
+                DerivationSettlement::Graph(memory_statement.clone())
+            ),
+            Err(I::SettlementOrigin)
+        ));
         assert!(matches!(
             make(
                 NAMESPACE,
@@ -5237,7 +5221,7 @@ mod tests {
                 AT,
                 DerivationSettlement::Graph(memory_statement)
             ),
-            Err(I::MemoryNodeOutsideExtraction)
+            Err(I::SettlementOrigin)
         ));
         let requested = |evidence| {
             DerivationSettlement::Graph(
@@ -5275,7 +5259,7 @@ mod tests {
         ));
         assert!(matches!(
             make(NAMESPACE, ex, Some(SUBJECT), AT, requested(vec![memory(1)])),
-            Err(I::EvidenceCount)
+            Err(I::SettlementOrigin)
         ));
         assert!(matches!(
             make(
@@ -5290,9 +5274,19 @@ mod tests {
     }
 
     #[test]
-    fn space_derivation_apply_writes_graph_and_removes_queue_row_in_one_txn() {
+    fn space_derivation_assertions_and_queue_settlement_commit_atomically() {
         let (_dir, db, memory_id) = fixture();
-        let derivation = extraction(memory_id, graph());
+        let vocabulary = liveness::vocabulary(&db);
+        let timestamp = "2023-11-14T22:13:20Z";
+        let text = format!("{EMPLOYMENT} Alice Johnson attended a meeting at {timestamp}.");
+        let mut input = employment_in(&vocabulary, &text);
+        input.candidate_with_timestamp(
+            AssertionKind::Event,
+            "attended",
+            &["Alice Johnson", "a meeting"],
+            Some(timestamp),
+        );
+        let derivation = input.prepare(&db, memory_id, AT);
         let applied = commit(&db, &derivation, 9).unwrap();
         let SpaceDerivationOutcome::Applied(receipt) = *applied.outcome() else {
             panic!("first apply writes rows");
@@ -5301,60 +5295,47 @@ mod tests {
             receipt.counts(),
             DerivedCounts {
                 entities: 2,
-                mentions: 2,
+                mentions: 3,
                 statements: 2,
                 relations: 1,
-                retracted: 0,
-                proposals: 0,
-                dropped: 0,
+                ..DerivedCounts::default()
             }
         );
         assert_eq!(receipt.lsn(), Lsn(9));
-        assert_eq!(
-            applied.entities(),
-            &[
-                EntityId::from_bytes([0x41; 16]),
-                EntityId::from_bytes([0x42; 16])
-            ]
-        );
-        assert_eq!(applied.relations(), &[GRAPH_RELATION_ID]);
+        assert_eq!(applied.entities().len(), 2);
+        let [alice, employer] = applied.entities() else {
+            panic!("the two grounded roles have entity ids");
+        };
+        let [relation] = applied.relations() else {
+            panic!("the declared relationship has one edge");
+        };
+        let (alice, employer, relation) = (*alice, *employer, *relation);
+        assert_eq!(applied.search_documents().len(), 2);
+        assert!(applied.search_documents().iter().any(|document| matches!(
+            document.path(),
+            DerivedDocumentPath::Occurrence { event: Some(_) }
+        ) && document.source()
+            == memory_id));
         let documents = applied.into_documents();
-        assert_eq!(documents.len(), 3);
-        let entity_document = &documents[0];
-        assert_eq!(entity_document.id, StatementId::from_bytes([0x51; 16]));
-        assert_eq!(entity_document.kind, StatementKind::Fact);
-        assert_eq!(entity_document.subject_name, "Alice Johnson");
-        assert_eq!(entity_document.object_text, "Acme Corporation");
-        assert_eq!(entity_document.predicate_name, "works_at");
-        assert_eq!(entity_document.session_id, 4);
-        assert_eq!(entity_document.space, identity().space());
-        let memory_document = &documents[1];
-        assert_eq!(memory_document.id, StatementId::from_bytes([0x52; 16]));
-        assert_eq!(memory_document.kind, StatementKind::Event);
-        assert!(memory_document.subject_name.is_empty());
-        assert_eq!(memory_document.object_text, "a meeting");
-        assert_eq!(memory_document.predicate_name, "met");
-        assert_eq!(memory_document.session_id, 4);
-        assert_eq!(memory_document.space, identity().space());
-
+        let [document, event_document] = documents.as_slice() else {
+            panic!("each declared predicate has a statement document");
+        };
+        assert_eq!(document.kind, StatementKind::Relation);
+        assert_eq!(document.subject_name, "Alice Johnson");
+        assert_eq!(document.object_text, "Acme Corporation");
+        assert_eq!(document.predicate_name, "works_at");
+        assert_eq!(document.session_id, 4);
+        assert_eq!(document.space, identity().space());
+        assert_eq!(event_document.kind, StatementKind::Event);
+        assert_eq!(event_document.object_text, "a meeting");
+        assert_eq!(event_document.predicate_name, "attended");
         assert_eq!(len(&db, ENTITIES_TABLE), 2);
         assert_eq!(len(&db, ENTITY_MENTIONS_TABLE), 2);
-        assert_eq!(statement_len(&db), 3);
+        assert_eq!(statement_len(&db), 2);
         assert_eq!(len(&db, RELATION_METADATA_TABLE), 1);
         assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 0);
+
         let rtxn = db.read_txn().unwrap();
-        let relation_row = assert_relation_document_row(&rtxn, memory_id);
-        let relation_document = &documents[2];
-        assert_eq!(relation_document.id, relation_row.id);
-        assert_eq!(relation_document.kind, StatementKind::Relation);
-        assert_eq!(
-            relation_document.predicate_name,
-            RELATION_DOCUMENT_PREDICATE
-        );
-        assert_eq!(
-            relation_document.predicate_id,
-            u64::from(relation_row.predicate.raw())
-        );
         let mentioned: HashSet<_> = crate::tables::edge::walk_outgoing(
             &rtxn,
             NodeRef::Memory(memory_id),
@@ -5366,155 +5347,90 @@ mod tests {
         .collect();
         assert_eq!(
             mentioned,
-            HashSet::from([
-                NodeRef::Entity(EntityId::from_bytes([0x41; 16])),
-                NodeRef::Entity(EntityId::from_bytes([0x42; 16]))
-            ])
+            HashSet::from([NodeRef::Entity(alice), NodeRef::Entity(employer)])
         );
-        let alice =
-            crate::entity::ops::entity_get(&rtxn, &keys(), EntityId::from_bytes([0x41; 16]))
-                .unwrap()
-                .unwrap();
-        assert_eq!(alice.canonical_name.as_deref(), Some("Alice Johnson"));
-        let event = crate::statement::statement_get(&rtxn, StatementId::from_bytes([0x52; 16]))
+        let fact = crate::statement::statement_get(&rtxn, document.id)
             .unwrap()
             .unwrap();
-        assert_eq!(event.subject, SubjectRef::Memory(memory_id));
-        assert_eq!(event.event_at_unix_nanos, Some(AT - 10));
+        assert_eq!(fact.subject, SubjectRef::Entity(alice));
+        assert_eq!(fact.asserted_by, Some(SUBJECT));
+        let event = crate::statement::statement_get(&rtxn, event_document.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.subject, SubjectRef::Entity(alice));
         assert_eq!(event.asserted_by, Some(SUBJECT));
-        let relation = crate::relation::ops::relation_get(&rtxn, GRAPH_RELATION_ID)
+        assert_eq!(event.event_at_unix_nanos, Some(AT));
+        let edge = crate::relation::ops::relation_get(&rtxn, relation)
             .unwrap()
             .unwrap();
-        assert_eq!(relation.evidence, vec![memory_id]);
+        assert_eq!(edge.evidence, vec![memory_id]);
         assert_eq!(
             read_space_derivation_receipt(&rtxn, identity(), derivation.origin()).unwrap(),
             Some(receipt)
         );
-        let next = rtxn
-            .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+        let assertion = SpaceAssertionTable::for_generation(identity(), NAMESPACE, &keys())
+            .read(&rtxn, memory_id, Some(SUBJECT), &text)
             .unwrap()
-            .get(())
-            .unwrap()
-            .unwrap()
-            .value();
-        assert_eq!(next, 10);
+            .unwrap();
+        assert_eq!(assertion.1.assertions().len(), 2);
+        assert_eq!(batch::next_lsn(&db), Some(10));
     }
 
     #[test]
-    fn space_derivation_repeat_is_exact_and_different_digest_is_corruption() {
+    fn space_derivation_repeated_assertion_generation_returns_recorded_result() {
         let (_dir, db, memory_id) = fixture();
-        let text = "Alice Johnson works at Acme Corporation.";
-        let txn = db.write_txn().unwrap();
-        crate::tables::memory_payload::put_text(
-            &txn,
-            Some(&keys()),
-            scope(),
-            memory_id,
-            text.as_bytes(),
-        )
-        .unwrap();
-        txn.commit().unwrap();
+        let vocabulary = liveness::vocabulary(&db);
+        let record = employment(&vocabulary).prepare(&db, memory_id, AT);
+        let first = commit(&db, &record, 9).unwrap();
 
-        let DerivedGraph {
-            entities,
-            mut statements,
-            relations,
-            ..
-        } = graph();
-        let fact = statements
-            .remove(0)
-            .with_evidence_span(EvidenceSpan::whole(memory_id, text).unwrap());
-        let fact_id = fact.id();
-        let graph = DerivedGraph::new(entities, vec![fact], relations).unwrap();
-        let derivation = extraction(memory_id, graph.clone());
-        let first = commit(&db, &derivation, 9).unwrap();
-        let repeat = commit(&db, &derivation, 12).unwrap();
-        assert_eq!(
-            repeat.outcome(),
-            &SpaceDerivationOutcome::ExactRepeat(*first.outcome().receipt())
-        );
-        assert!(repeat.entities().is_empty());
-        assert!(repeat.into_documents().is_empty());
-        let mut other = graph;
-        other.entities[0].confidence = 0.5;
-        let conflicting = extraction(memory_id, other);
-        assert!(matches!(
-            commit(&db, &conflicting, 13),
-            Err(SpaceDerivationError::Corruption(
-                SpaceDerivationCorruption::ConflictingRepeat
-            ))
-        ));
+        let txn = db.statement_write_txn().unwrap();
+        let (different, _) = liveness::FixtureExtraction::new(&vocabulary, EMPLOYMENT, &[])
+            .record(&txn, memory_id, 1, AT);
+        drop(txn);
+        assert_ne!(record, different);
+        for delivery in [&record, &different] {
+            let repeat = commit(&db, delivery, 12).unwrap();
+            assert_eq!(
+                repeat.outcome(),
+                &SpaceDerivationOutcome::ExactRepeat(*first.outcome().receipt())
+            );
+            assert_eq!(repeat.extraction_receipt(), first.extraction_receipt());
+            assert!(repeat.entities().is_empty());
+            assert!(repeat.into_documents().is_empty());
+        }
         assert_eq!(len(&db, ENTITIES_TABLE), 2);
         assert_eq!(statement_len(&db), 1);
-        let txn = db.read_txn().unwrap();
-        let fact = crate::statement::statement_get(&txn, fact_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            fact.subject,
-            SubjectRef::Entity(EntityId::from_bytes([0x41; 16]))
-        );
-        let relation = crate::relation::ops::relation_get(&txn, GRAPH_RELATION_ID)
-            .unwrap()
-            .unwrap();
-        assert_eq!(relation.evidence, [memory_id]);
+        assert_eq!(len(&db, RELATION_METADATA_TABLE), 1);
     }
 
-    /// A graph whose every confidence is `confidence`, built through the
-    /// constructors.
-    fn graph_with_confidence(confidence: f32) -> DerivedGraph {
-        let g = graph();
-        let entities = g
-            .entities
-            .iter()
-            .map(|e| {
+    fn graph_with_confidence(confidence: f32, memory: MemoryId) -> DerivedGraph {
+        DerivedGraph::new(
+            vec![
                 DerivedEntity::new(
-                    e.id,
-                    e.entity_type.clone(),
-                    e.spelling.clone(),
-                    e.attributes.clone(),
+                    EntityId::from_bytes([0x41; 16]),
+                    qn("fixture:Person"),
+                    "Alice".into(),
+                    Vec::new(),
                     confidence,
                 )
-                .unwrap()
-            })
-            .collect();
-        let statements = g
-            .statements
-            .iter()
-            .map(|s| {
-                DerivedStatement::new(
-                    s.id,
-                    s.kind,
-                    s.subject,
-                    s.predicate.clone(),
-                    s.object.clone(),
-                    confidence,
-                    s.extractor_id,
-                    s.is_stateful,
-                    s.event_at_unix_nanos,
-                )
-                .unwrap()
-            })
-            .collect();
-        let relations = g
-            .relations
-            .iter()
-            .map(|r| {
-                DerivedRelation::new(
-                    r.id,
-                    r.relation_type.clone(),
-                    r.from,
-                    r.to,
-                    confidence,
-                    r.extractor_id,
-                    r.evidence.clone(),
-                    r.valid_from_unix_nanos,
-                    r.valid_to_unix_nanos,
-                )
-                .unwrap()
-            })
-            .collect();
-        DerivedGraph::new(entities, statements, relations).unwrap()
+                .unwrap(),
+                entity(0x42, "fixture:Person", "Bob"),
+            ],
+            Vec::new(),
+            vec![DerivedRelation::new(
+                RelationId::from_bytes([0x61; 16]),
+                qn("brain:related_to"),
+                DerivedNode::Derived(0),
+                DerivedNode::Derived(1),
+                confidence,
+                ExtractorId::default(),
+                vec![memory],
+                None,
+                None,
+            )
+            .unwrap()],
+        )
+        .unwrap()
     }
 
     #[test]
@@ -5522,10 +5438,10 @@ mod tests {
         for (first, second) in [(0.0f32, -0.0f32), (-0.0, 0.0)] {
             let (_dir, db, memory_id) = fixture();
             let applied =
-                commit(&db, &extraction(memory_id, graph_with_confidence(first)), 9).unwrap();
+                commit(&db, &request(graph_with_confidence(first, memory_id), 1), 9).unwrap();
             let repeat = commit(
                 &db,
-                &extraction(memory_id, graph_with_confidence(second)),
+                &request(graph_with_confidence(second, memory_id), 1),
                 10,
             )
             .unwrap();
@@ -5537,36 +5453,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn space_derivation_inactive_memory_is_stale() {
-        let (_dir, db, memory_id) = fixture();
+    fn deactivate(db: &crate::MetadataDb, memory: MemoryId, forgotten: bool) {
         let txn = db.write_txn().unwrap();
         {
+            use crate::tables::memory::flags;
             let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
-            let mut row = memories
-                .get(&memory_id.to_be_bytes())
-                .unwrap()
-                .unwrap()
-                .value();
-            row.set_flag(crate::tables::memory::flags::ACTIVE, false);
-            memories.insert(&memory_id.to_be_bytes(), row).unwrap();
+            let mut row = memories.get(memory.to_be_bytes()).unwrap().unwrap().value();
+            row.set_flag(flags::ACTIVE, false);
+            row.set_flag(flags::HARD_FORGOTTEN, forgotten);
+            memories.insert(memory.to_be_bytes(), row).unwrap();
         }
         txn.commit().unwrap();
-        let applied = commit(&db, &extraction(memory_id, graph()), 3).unwrap();
-        let SpaceDerivationOutcome::Stale(receipt) = *applied.outcome() else {
-            panic!("an inactive memory settles stale");
-        };
-        assert!(receipt.is_stale());
-        assert_eq!(receipt.counts(), DerivedCounts::default());
-        assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 0);
+    }
+
+    #[test]
+    fn space_derivation_inactive_memory_refuses_assertions_and_settles_stale() {
+        let (_dir, db, memory_id) = fixture();
+        let vocabulary = liveness::vocabulary(&db);
+        let record = employment(&vocabulary).prepare(&db, memory_id, AT);
+        deactivate(&db, memory_id, false);
+        assert!(matches!(
+            commit(&db, &record, 3),
+            Err(SpaceDerivationError::Assertion(
+                OwnerRefusal::SourceNotActive
+            ))
+        ));
+        assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 1);
+        assert_eq!(len(&db, RECEIPTS), 0);
         assert_eq!(len(&db, ENTITIES_TABLE), 0);
         assert_eq!(statement_len(&db), 0);
 
-        let absent = extraction(memory(9), graph());
-        assert!(matches!(
-            commit(&db, &absent, 4).unwrap().outcome(),
-            SpaceDerivationOutcome::Stale(_)
-        ));
+        for (missing, lsn) in [(memory_id, 3), (memory(9), 4)] {
+            let applied = commit(&db, &abandoned(missing), lsn).unwrap();
+            let SpaceDerivationOutcome::Stale(receipt) = *applied.outcome() else {
+                panic!("an inactive or absent source settles stale");
+            };
+            assert!(receipt.is_stale());
+            assert_eq!(receipt.counts(), DerivedCounts::default());
+        }
+        assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 0);
     }
 
     #[test]
@@ -5594,53 +5519,40 @@ mod tests {
 
     #[test]
     fn space_derivation_tags_converge_for_spellings_that_normalise_alike() {
-        let (_dir, db, memory_id) = fixture();
-        let graph = DerivedGraph::new(
-            vec![
-                entity(0x41, "fixture:Person", "Alice Johnson"),
-                entity(0x43, "fixture:Person", "  alice   JOHNSON "),
-            ],
-            vec![],
-            vec![],
-        )
-        .unwrap();
-        let applied = commit(&db, &extraction(memory_id, graph), 2).unwrap();
-        let first = EntityId::from_bytes([0x41; 16]);
-        assert_eq!(applied.entities(), &[first, first]);
-        assert_eq!(len(&db, ENTITIES_TABLE), 1);
-
-        let second_memory = memory(2);
-        seed_memory(&db, second_memory, Some(SUBJECT));
-        let again = DerivedGraph::new(
-            vec![entity(0x44, "fixture:Person", "The Alice Johnson")],
-            vec![],
-            vec![],
-        )
-        .unwrap();
-        let applied = commit(&db, &extraction(second_memory, again), 3).unwrap();
-        assert_eq!(applied.entities(), &[first]);
+        let (_dir, db, first) = fixture();
+        let vocabulary = liveness::vocabulary(&db);
+        let mut alice = None;
+        for (slot, spelling) in [
+            (1, "Alice Johnson"),
+            (2, "alice   JOHNSON"),
+            (3, "Alice JOHNSON"),
+        ] {
+            let id = memory(slot);
+            if id != first {
+                seed_memory(&db, id, Some(SUBJECT));
+            }
+            let text = format!("{spelling} likes tea.");
+            let (applied, _) =
+                preference(&vocabulary, &text, spelling, "tea").publish(&db, id, slot + 1);
+            let expected = *alice.get_or_insert(applied.entities()[0]);
+            assert_eq!(applied.entities(), &[expected]);
+        }
         assert_eq!(len(&db, ENTITIES_TABLE), 1);
     }
 
-    /// One memory's extraction naming `Alice Johnson` under a fresh id, derived at `at`.
-    fn alice_mention(memory_id: MemoryId, id: u8, at: u64) -> SpaceDerivation {
-        SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            DerivationOrigin::Extraction { memory_id },
-            Some(SUBJECT),
-            SessionId(4),
-            at,
-            DerivationSettlement::Graph(
-                DerivedGraph::new(
-                    vec![entity(id, "fixture:Person", "Alice Johnson")],
-                    vec![],
-                    vec![],
-                )
-                .unwrap(),
-            ),
+    fn alice_mention(
+        db: &crate::MetadataDb,
+        vocabulary: &ActiveVocabulary,
+        memory_id: MemoryId,
+        at: u64,
+    ) -> SpaceDerivation {
+        preference(
+            vocabulary,
+            "Alice Johnson likes tea.",
+            "Alice Johnson",
+            "tea",
         )
-        .unwrap()
+        .prepare(db, memory_id, at)
     }
 
     /// Per-mention aggregates of one entity: citing memories, memory→entity
@@ -5668,15 +5580,15 @@ mod tests {
     #[test]
     fn space_derivation_mentions_accumulate_once_per_memory() {
         let (_dir, db, first) = fixture();
-        let alice = EntityId::from_bytes([0x41; 16]);
-        commit(&db, &alice_mention(first, 0x41, AT), 2).unwrap();
-        let mut memories = vec![first];
-        for (slot, id) in [(2, 0x44), (3, 0x46)] {
+        let vocabulary = liveness::vocabulary(&db);
+        let record = alice_mention(&db, &vocabulary, first, AT);
+        let alice = commit(&db, &record, 2).unwrap().entities()[0];
+        for slot in [2, 3] {
             let memory_id = memory(slot);
             seed_memory(&db, memory_id, Some(SUBJECT));
-            let applied = commit(&db, &alice_mention(memory_id, id, AT + slot), slot + 1).unwrap();
+            let record = alice_mention(&db, &vocabulary, memory_id, AT + slot);
+            let applied = commit(&db, &record, slot + 1).unwrap();
             assert_eq!(applied.entities(), &[alice], "memory {slot} converges");
-            memories.push(memory_id);
         }
         assert_eq!(len(&db, ENTITIES_TABLE), 1);
         let (citations, edges, count, last_seen) = mention_aggregates(&db, alice);
@@ -5694,11 +5606,12 @@ mod tests {
     #[test]
     fn space_derivation_replay_adds_no_mention() {
         let (_dir, db, first) = fixture();
-        let alice = EntityId::from_bytes([0x41; 16]);
-        commit(&db, &alice_mention(first, 0x41, AT), 2).unwrap();
+        let vocabulary = liveness::vocabulary(&db);
+        let record = alice_mention(&db, &vocabulary, first, AT);
+        let alice = commit(&db, &record, 2).unwrap().entities()[0];
         let second = memory(2);
         seed_memory(&db, second, Some(SUBJECT));
-        let record = alice_mention(second, 0x44, AT + 5);
+        let record = alice_mention(&db, &vocabulary, second, AT + 5);
         commit(&db, &record, 3).unwrap();
         let graph_rows = |db: &crate::MetadataDb| {
             let mut all = rows(db);
@@ -5722,26 +5635,24 @@ mod tests {
     #[test]
     fn space_derivation_stale_record_adds_no_mention() {
         let (_dir, db, first) = fixture();
-        let alice = EntityId::from_bytes([0x41; 16]);
-        commit(&db, &alice_mention(first, 0x41, AT), 2).unwrap();
+        let vocabulary = liveness::vocabulary(&db);
+        let record = alice_mention(&db, &vocabulary, first, AT);
+        let alice = commit(&db, &record, 2).unwrap().entities()[0];
         let forgotten = memory(2);
         seed_memory(&db, forgotten, Some(SUBJECT));
-        let txn = db.write_txn().unwrap();
-        {
-            let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
-            let mut row = table
-                .get(&forgotten.to_be_bytes())
-                .unwrap()
-                .unwrap()
-                .value();
-            row.set_flag(crate::tables::memory::flags::ACTIVE, false);
-            table.insert(&forgotten.to_be_bytes(), row).unwrap();
-        }
-        txn.commit().unwrap();
+        let record = alice_mention(&db, &vocabulary, forgotten, AT + 5);
+        deactivate(&db, forgotten, true);
+
         let before = mention_aggregates(&db, alice);
-        let applied = commit(&db, &alice_mention(forgotten, 0x44, AT + 5), 3).unwrap();
         assert!(matches!(
-            applied.outcome(),
+            commit(&db, &record, 3),
+            Err(SpaceDerivationError::Assertion(
+                OwnerRefusal::SourceNotActive
+            ))
+        ));
+        let settled = commit(&db, &abandoned(forgotten), 3).unwrap();
+        assert!(matches!(
+            settled.outcome(),
             SpaceDerivationOutcome::Stale(_)
         ));
         assert_eq!(mention_aggregates(&db, alice), before);
@@ -5897,31 +5808,28 @@ mod tests {
     }
 
     #[test]
-    fn space_derivation_extraction_coins_an_undeclared_reserved_relation_type() {
+    fn space_derivation_undeclared_relationship_stays_a_cited_open_assertion() {
         let (_dir, db, memory_id) = fixture();
+        let vocabulary = liveness::vocabulary(&db);
         let types_before = len(&db, RELATION_TYPES_TABLE);
-        let extracted = extraction(
-            memory_id,
-            reserved_relation(0x91, "brain:mentored_by", Vec::new()),
+        let text = "Alice mentored_by Bob.";
+        let mut input = liveness::FixtureExtraction::new(
+            &vocabulary,
+            text,
+            &[("Alice", "individual"), ("Bob", "individual")],
         );
-        let applied = commit(&db, &extracted, 2).unwrap();
-        assert_eq!(len(&db, RELATION_TYPES_TABLE), types_before + 1);
-        let wtxn = db.write_txn().unwrap();
-        let coined = crate::relation::types::relation_type_id_by_qname(
-            &wtxn,
-            DeclScope::space(SYSTEM_SCHEMA_NAMESPACE, identity().space().into()),
-            "mentored_by",
-        )
-        .unwrap()
-        .unwrap();
-        assert!(
-            crate::relation::types::relation_type_system_declared(&wtxn, "mentored_by")
-                .unwrap()
-                .is_none(),
-            "a coined type is not a system declaration"
+        input.candidate(AssertionKind::State, "mentored_by", &["Alice", "Bob"]);
+        let (applied, rows) = input.publish(&db, memory_id, 2);
+        assert_eq!(applied.entities().len(), 2);
+        assert!(applied.relations().is_empty());
+        assert_eq!(applied.search_documents().len(), 1);
+        assert_eq!(len(&db, RELATION_TYPES_TABLE), types_before);
+        let predicate = rows.assertions()[0].predicate().unwrap();
+        assert_eq!(
+            predicate.resolution(),
+            brain_core::nodes::PredicateResolution::Open
         );
-        drop(wtxn);
-        assert_eq!(relation_type_of(&db, applied.relations()[0]), coined);
+        assert_eq!(predicate.text(), Some("mentored_by"));
     }
 
     #[test]
@@ -5986,14 +5894,15 @@ mod tests {
     #[test]
     fn space_derivation_zero_lsn_and_taken_id_are_refused() {
         let (_dir, db, memory_id) = fixture();
-        let derivation = extraction(memory_id, graph());
+        let graph = || reserved_relation(0x41, "brain:related_to", vec![memory_id]);
+        let derivation = request_with_id(graph(), 0x71, 1);
         assert!(matches!(
             commit(&db, &derivation, 0),
             Err(SpaceDerivationError::MissingLsn)
         ));
         seed_memory(&db, memory(2), Some(SUBJECT));
         commit(&db, &derivation, 2).unwrap();
-        let reused = extraction(memory(2), graph());
+        let reused = request_with_id(graph(), 0x72, 2);
         assert!(matches!(
             commit(&db, &reused, 3),
             Err(SpaceDerivationError::Corruption(
@@ -6014,9 +5923,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             commit(&db, &foreign, 4),
-            Err(SpaceDerivationError::Corruption(
-                SpaceDerivationCorruption::WrongOwner
-            ))
+            Err(SpaceDerivationError::Assertion(OwnerRefusal::WrongScope))
         ));
     }
 
@@ -6092,22 +5999,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first_path = dir.path().join("first.redb");
         let second_path = dir.path().join("second.redb");
-        {
+        let derivation = {
             let db = crate::MetadataDb::open(&first_path).unwrap();
             seed_memory(&db, memory(1), Some(SUBJECT));
-        }
+            let vocabulary = liveness::vocabulary(&db);
+            employment(&vocabulary).prepare(&db, memory(1), AT)
+        };
         std::fs::copy(&first_path, &second_path).unwrap();
         let first = crate::MetadataDb::open(&first_path).unwrap();
         let second = crate::MetadataDb::open(&second_path).unwrap();
         assert_eq!(rows(&first), rows(&second));
-        let derivation = extraction(memory(1), graph());
         let a = commit(&first, &derivation, 21).unwrap();
         let b = commit(&second, &derivation, 21).unwrap();
         assert_eq!(a, b);
-        assert_relation_document_row(&first.read_txn().unwrap(), memory(1));
-        assert_relation_document_row(&second.read_txn().unwrap(), memory(1));
+        assert_eq!(a.search_documents().len(), 1);
         let (left, right) = (rows(&first), rows(&second));
-        assert!(left[0].len() == 2 && left[10].len() == 3 && left[19].len() == 1);
+        assert!(left[0].len() == 2 && left[10].len() == 1 && left[19].len() == 1);
         assert_eq!(left, right);
     }
 
@@ -6231,18 +6138,6 @@ mod tests {
             .unwrap()
         }
 
-        fn forget(db: &crate::MetadataDb, id: MemoryId) {
-            let txn = db.write_txn().unwrap();
-            {
-                let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
-                let mut row = memories.get(&id.to_be_bytes()).unwrap().unwrap().value();
-                row.set_flag(crate::tables::memory::flags::ACTIVE, false);
-                row.set_flag(crate::tables::memory::flags::HARD_FORGOTTEN, true);
-                memories.insert(&id.to_be_bytes(), row).unwrap();
-            }
-            txn.commit().unwrap();
-        }
-
         fn abandoned(memory_id: MemoryId, reason: &str) -> SpaceDerivation {
             derivation(
                 DerivationOrigin::Extraction { memory_id },
@@ -6288,7 +6183,26 @@ mod tests {
             assert_eq!(full.entities().len(), MAX_DERIVED_ENTITIES);
             assert_eq!(full.statements().len(), MAX_DERIVED_STATEMENTS);
             assert_eq!(full.relations().len(), MAX_DERIVED_RELATIONS);
-            let record = extraction(memory(1), full);
+            let authored_relations = (0..MAX_DERIVED_RELATIONS)
+                .map(|i| {
+                    DerivedRelation::new(
+                        RelationId::from_bytes(id16(3, i)),
+                        qn("brain:related_to"),
+                        DerivedNode::Derived(0),
+                        existing(9),
+                        0.5,
+                        ExtractorId::default(),
+                        vec![memory(1)],
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let authored =
+                DerivedGraph::new(entities(MAX_DERIVED_ENTITIES), vec![], authored_relations)
+                    .unwrap();
+            let record = request(authored, 1);
             assert_eq!(seal_open(&record), record);
 
             assert!(matches!(
@@ -6388,8 +6302,9 @@ mod tests {
                 assert!(matches!(spelling(blank), Err(I::EmptyText)));
                 assert!(matches!(object(blank), Err(I::EmptyText)));
             }
-            assert!(matches!(reason(""), Err(I::EmptyReason)));
-            assert!(matches!(reason("  "), Err(I::EmptyText)));
+            for blank in ["", "  "] {
+                assert!(matches!(reason(blank), Err(I::EmptyText)));
+            }
         }
 
         #[test]
@@ -6464,7 +6379,7 @@ mod tests {
                 0.0f32.to_bits()
             );
             let graph = DerivedGraph::new(vec![entity(-0.0).unwrap()], vec![], vec![]).unwrap();
-            let opened = seal_open(&extraction(memory(1), graph));
+            let opened = seal_open(&request(graph, 1));
             let Some(graph) = opened.authored_graph() else {
                 panic!("graph settlement");
             };
@@ -6659,55 +6574,48 @@ mod tests {
             }
         }
 
-        /// Seals a one-statement extraction record of `kind` and opens it again.
-        fn kind_round_trip(
-            kind: StatementKind,
-        ) -> Option<(
-            SpaceDerivation,
-            Result<SpaceDerivation, SpaceDerivationError>,
-        )> {
-            let at = (kind == StatementKind::Event).then_some(AT - 1);
-            let statement = DerivedStatement::new(
-                StatementId::from_bytes([2; 16]),
-                kind,
-                DerivedNode::Memory,
-                qn("acme:p"),
-                text("x"),
-                0.5,
-                ExtractorId::default(),
-                false,
-                at,
-            )
-            .ok()?;
-            let record = extraction(
-                memory(1),
-                DerivedGraph::new(vec![], vec![statement], vec![]).unwrap(),
-            );
-            let sealed = record.seal_body(&keys()).unwrap();
-            let opened = SpaceDerivation::open(
-                identity(),
-                NAMESPACE,
-                record.origin(),
-                record.subject(),
-                AT,
-                DerivationSeal {
-                    bytes: &sealed,
-                    source_text: None,
-                },
-                &keys(),
-            );
-            Some((record, opened))
-        }
-
         #[test]
         fn space_derivation_every_canonical_statement_kind_round_trips() {
+            use crate::tables::statement::{metadata_from_statement, statement_from_metadata};
+
             for byte in 0..=u8::MAX {
                 let kind = StatementKind::from_u8(byte);
-                let (record, opened) = kind_round_trip(kind).unwrap();
-                assert!(
-                    matches!(&opened, Ok(o) if *o == record),
-                    "{kind:?} reopened as {opened:?}"
-                );
+                let event_time = (kind == StatementKind::Event).then_some(AT - 1);
+                let derived = DerivedStatement::new(
+                    StatementId::from_bytes([2; 16]),
+                    kind,
+                    DerivedNode::Memory,
+                    qn("acme:p"),
+                    text("x"),
+                    0.5,
+                    ExtractorId::default(),
+                    false,
+                    event_time,
+                )
+                .unwrap();
+                let statement = Statement {
+                    event_at_unix_nanos: event_time,
+                    ..Statement::new_root(
+                        derived.id(),
+                        derived.kind(),
+                        SubjectRef::Memory(memory(1)),
+                        PredicateId::from(1_u32),
+                        StatementObject::Value(StatementValue::Text("x".into())),
+                        Polarity::Affirmed,
+                        TrustTier::Observed,
+                        ASSERTION_WRITER,
+                        0.5,
+                        brain_core::EvidenceRef::default(),
+                        ExtractorId::default(),
+                        AT,
+                        1,
+                    )
+                };
+                let row = metadata_from_statement(&statement, scope());
+                let opened = statement_from_metadata(&row).unwrap();
+                assert_eq!(opened.kind, kind);
+                assert_eq!(opened.kind.as_u8(), byte);
+                assert_eq!(opened.event_at_unix_nanos, event_time);
             }
         }
 
@@ -6733,60 +6641,16 @@ mod tests {
                         "Custom({byte}) with {at:?} gave {refused:?}"
                     );
                 }
-                assert!(kind_round_trip(StatementKind::Custom(byte)).is_none());
             }
         }
 
         #[test]
-        fn space_derivation_entity_nodes_require_a_subject() {
-            let ex = DerivationOrigin::Extraction {
-                memory_id: memory(1),
-            };
-            let without_subject = |graph: DerivedGraph| {
-                derivation(
-                    ex,
-                    None,
-                    SessionId(1),
-                    AT,
-                    DerivationSettlement::Graph(graph),
-                )
-            };
-            let refused = [
-                DerivedGraph::new(vec![entity_n(0)], vec![], vec![]).unwrap(),
-                DerivedGraph::new(
-                    vec![],
-                    vec![],
-                    vec![relation_between([3; 16], existing(4), existing(5))],
-                )
-                .unwrap(),
-                DerivedGraph::new(
-                    vec![],
-                    vec![node_statement([2; 16], existing(4), text("x"))],
-                    vec![],
-                )
-                .unwrap(),
-                DerivedGraph::new(
-                    vec![],
-                    vec![memory_statement([2; 16], DerivedObject::Node(existing(4)))],
-                    vec![],
-                )
-                .unwrap(),
-            ];
-            for graph in refused {
-                assert!(matches!(without_subject(graph), Err(I::SubjectRequired)));
-            }
-            assert!(without_subject(DerivedGraph::new(vec![], vec![], vec![]).unwrap()).is_ok());
-            assert!(without_subject(
-                DerivedGraph::new(vec![], vec![memory_statement([2; 16], text("x"))], vec![])
-                    .unwrap()
-            )
-            .is_ok());
-
+        fn space_derivation_requires_subject_for_authored_relations_and_matches_assertion_owner() {
             let request = DerivationOrigin::Request {
                 request_id: RequestId(uuid::Uuid::from_bytes([0x73; 16])),
                 request_digest: [0x73; 32],
             };
-            let requested = |graph: DerivedGraph| {
+            let requested = |graph| {
                 derivation(
                     request,
                     None,
@@ -6796,20 +6660,32 @@ mod tests {
                 )
             };
             assert!(
-                requested(DerivedGraph::new(vec![entity_n(0)], vec![], vec![]).unwrap()).is_ok(),
-                "a requested entity is the space's own name and needs no subject"
+                requested(DerivedGraph::new(vec![entity_n(0)], vec![], vec![]).unwrap()).is_ok()
             );
             assert!(matches!(
-                requested(
-                    DerivedGraph::new(
-                        vec![],
-                        vec![],
-                        vec![relation_between([3; 16], existing(4), existing(5))],
-                    )
-                    .unwrap()
-                ),
+                requested(reserved_relation(0x41, "brain:related_to", vec![memory(1)])),
                 Err(I::SubjectRequired)
             ));
+
+            let (_dir, db, memory_id) = fixture();
+            let vocabulary = liveness::vocabulary(&db);
+            let prepared = employment(&vocabulary).prepare(&db, memory_id, AT);
+            let wrong_subject = SpaceDerivation::from_body(
+                identity(),
+                NAMESPACE,
+                prepared.origin(),
+                None,
+                prepared.session(),
+                AT,
+                prepared.body,
+            )
+            .unwrap();
+            assert!(matches!(
+                commit(&db, &wrong_subject, 2),
+                Err(SpaceDerivationError::Assertion(OwnerRefusal::WrongScope))
+            ));
+            assert_eq!(len(&db, ENTITIES_TABLE), 0);
+            assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 1);
         }
 
         #[test]
@@ -6855,7 +6731,8 @@ mod tests {
         #[test]
         fn space_derivation_exact_repeat_writes_nothing_but_the_lsn() {
             let (_dir, db, memory_id) = fixture();
-            let record = extraction(memory_id, graph());
+            let vocabulary = liveness::vocabulary(&db);
+            let record = employment(&vocabulary).prepare(&db, memory_id, AT);
             let first = commit(&db, &record, 9).unwrap();
             let before = rows(&db);
             for lsn in [9, 10, 30] {
@@ -6873,25 +6750,32 @@ mod tests {
         }
 
         #[test]
-        fn space_derivation_same_origin_with_another_body_is_conflicting() {
+        fn space_derivation_same_authored_request_with_another_body_is_conflicting() {
             let (_dir, db, memory_id) = fixture();
-            let ex = DerivationOrigin::Extraction { memory_id };
-            let record = extraction(memory_id, graph());
-            commit(&db, &record, 9).unwrap();
+            let graph = || reserved_relation(0x41, "brain:related_to", vec![memory_id]);
+            let request = request(graph(), 1);
+            commit(&db, &request, 9).unwrap();
             let before = rows(&db);
-            let g = || DerivationSettlement::Graph(graph());
-            let conflicting = [
-                derivation(ex, Some(SUBJECT), SessionId(5), AT, g()).unwrap(),
-                derivation(ex, Some(SUBJECT), SessionId(4), AT + 1, g()).unwrap(),
-                abandoned(memory_id, "late failure"),
+            let record = |origin, session, at, graph| {
                 derivation(
-                    ex,
+                    origin,
                     Some(SUBJECT),
-                    SessionId(4),
-                    AT,
-                    DerivationSettlement::Graph(DerivedGraph::new(vec![], vec![], vec![]).unwrap()),
+                    session,
+                    at,
+                    DerivationSettlement::Graph(graph),
                 )
-                .unwrap(),
+                .unwrap()
+            };
+            let conflicting = [
+                record(request.origin(), SessionId(6), AT, graph()),
+                record(request.origin(), request.session(), AT + 1, graph()),
+                request_with_id(graph(), 0x71, 2),
+                record(
+                    request.origin(),
+                    request.session(),
+                    AT,
+                    DerivedGraph::new(vec![], vec![], vec![]).unwrap(),
+                ),
             ];
             for other in &conflicting {
                 assert!(matches!(
@@ -6902,33 +6786,15 @@ mod tests {
                 ));
                 assert_eq!(rows(&db), before);
             }
-
-            let entity_only = || {
-                DerivedGraph::new(
-                    vec![entity(0x45, "acme:Person", "Bob Smith")],
-                    vec![],
-                    vec![],
-                )
-                .unwrap()
-            };
-            commit(&db, &request(entity_only(), 1), 12).unwrap();
-            let before = rows(&db);
-            assert!(matches!(
-                commit(&db, &request(entity_only(), 2), 13),
-                Err(SpaceDerivationError::Corruption(
-                    SpaceDerivationCorruption::ConflictingRepeat
-                ))
-            ));
-            assert_eq!(rows(&db), before);
         }
 
         #[test]
         fn space_derivation_forgotten_memory_is_stale_and_settles_its_queue_row() {
             let (_dir, db, memory_id) = fixture();
-            forget(&db, memory_id);
+            deactivate(&db, memory_id, true);
             assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 1);
             let before = rows(&db);
-            let record = extraction(memory_id, graph());
+            let record = abandoned(memory_id, "source unavailable");
             let applied = commit(&db, &record, 3).unwrap();
             let SpaceDerivationOutcome::Stale(receipt) = *applied.outcome() else {
                 panic!("a forgotten memory settles stale");
@@ -6956,7 +6822,7 @@ mod tests {
             crate::extraction_queue_enqueue(&txn, orphan, AT).unwrap();
             txn.commit().unwrap();
             assert!(matches!(
-                commit(&db, &extraction(orphan, graph()), 5).unwrap().outcome(),
+                commit(&db, &abandoned(orphan, "source unavailable"), 5).unwrap().outcome(),
                 SpaceDerivationOutcome::Stale(r) if r.is_stale()
             ));
             assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 0);
@@ -6986,45 +6852,75 @@ mod tests {
 
         #[test]
         fn space_derivation_taken_statement_and_relation_ids_are_refused() {
-            let (_dir, db, memory_id) = fixture();
-            commit(&db, &extraction(memory_id, graph()), 2).unwrap();
-            seed_memory(&db, memory(2), Some(SUBJECT));
+            let (_dir, db, first) = fixture();
+            let vocabulary = liveness::vocabulary(&db);
+            let record = employment(&vocabulary).prepare(&db, first, AT);
+            let applied = commit(&db, &record, 2).unwrap();
+            let document = applied.into_documents().pop().unwrap();
+            let second = memory(2);
+            seed_memory(&db, second, Some(SUBJECT));
+            let next =
+                preference(&vocabulary, "Bob likes tea.", "Bob", "tea").prepare(&db, second, AT);
+            let DerivationBody::Assertions(set) = &next.body else {
+                panic!("prepared assertion set");
+            };
+            let proposed = StatementId::from_bytes(projection_id(
+                set.rows.rows().next().unwrap().id(),
+                "brain:assertion-statement",
+            ));
+            let taken = Statement {
+                id: proposed,
+                polarity: Polarity::Denied,
+                ..crate::statement::statement_get(&db.read_txn().unwrap(), document.id)
+                    .unwrap()
+                    .unwrap()
+            };
+            let txn = db.statement_write_txn().unwrap();
+            crate::statement::statement_create(&txn, scope(), SessionId(4), &taken, AT).unwrap();
+            txn.commit().unwrap();
             let before = rows(&db);
-            let carol = || entity(0x49, "fixture:Person", "Carol Danvers");
-            let taken_statement = DerivedGraph::new(
-                vec![carol()],
-                vec![node_statement(
-                    [0x51; 16],
-                    DerivedNode::Derived(0),
-                    text("pilot"),
-                )],
+            assert!(matches!(
+                commit(&db, &next, 3),
+                Err(SpaceDerivationError::Statement(StatementOpError::AlreadyExists(id))) if id == proposed
+            ));
+            assert_eq!(rows(&db), before);
+
+            let graph = reserved_relation(0x71, "brain:related_to", vec![first]);
+            let relation = graph.relations()[0].id();
+            let first_request = request(graph, 1);
+            commit(&db, &first_request, 4).unwrap();
+            let graph = DerivedGraph::new(
                 vec![],
+                vec![],
+                vec![DerivedRelation::new(
+                    relation,
+                    qn("brain:related_to"),
+                    existing(0x71),
+                    existing(0x72),
+                    0.5,
+                    ExtractorId::default(),
+                    vec![first],
+                    None,
+                    None,
+                )
+                .unwrap()],
             )
             .unwrap();
-            let taken_relation = DerivedGraph::new(
-                vec![carol()],
-                vec![],
-                vec![relation_between(
-                    [0x61; 16],
-                    DerivedNode::Derived(0),
-                    DerivedNode::Existing(EntityId::from_bytes([0x41; 16])),
-                )],
-            )
-            .unwrap();
-            for graph in [taken_statement, taken_relation] {
-                assert!(matches!(
-                    commit(&db, &extraction(memory(2), graph), 3),
-                    Err(SpaceDerivationError::Corruption(
-                        SpaceDerivationCorruption::IdTaken
-                    ))
-                ));
-                assert_eq!(rows(&db), before);
-            }
+            let before = rows(&db);
+            assert!(matches!(
+                commit(&db, &request_with_id(graph, 0x72, 2), 5),
+                Err(SpaceDerivationError::Corruption(
+                    SpaceDerivationCorruption::IdTaken
+                ))
+            ));
+            assert_eq!(rows(&db), before);
         }
 
         #[test]
         fn space_derivation_failed_apply_commits_nothing() {
             let (_dir, db, memory_id) = fixture();
+            let vocabulary = liveness::vocabulary(&db);
+            let record = employment(&vocabulary).prepare(&db, memory_id, AT);
             let before = rows(&db);
             let refuse = |record: &SpaceDerivation, lsn| {
                 let error = commit(&db, record, lsn).unwrap_err();
@@ -7032,8 +6928,6 @@ mod tests {
                 error
             };
 
-            // The first entity is written inside the transaction before the
-            // second one's undeclared type refuses the record.
             let partial = request(
                 DerivedGraph::new(
                     vec![
@@ -7051,33 +6945,38 @@ mod tests {
                 SpaceDerivationError::Invalid(I::UnknownEntityType(ref t)) if t == "acme:Spaceship"
             ));
             assert!(matches!(
-                refuse(&extraction(memory_id, graph()), 0),
+                refuse(&record, 0),
                 SpaceDerivationError::MissingLsn
             ));
-            let foreign = derivation(
-                DerivationOrigin::Extraction { memory_id },
+            let foreign = SpaceDerivation::from_body(
+                identity(),
+                NAMESPACE,
+                record.origin(),
                 Some(SubjectId::from_bytes([0x23; 16])),
-                SessionId(4),
+                record.session(),
                 AT,
-                DerivationSettlement::Graph(graph()),
+                record.body,
             )
             .unwrap();
             assert!(matches!(
                 refuse(&foreign, 3),
-                SpaceDerivationError::Corruption(SpaceDerivationCorruption::WrongOwner)
+                SpaceDerivationError::Assertion(OwnerRefusal::WrongScope)
             ));
-            let missing_entity = extraction(
-                memory_id,
-                DerivedGraph::new(
-                    vec![entity_n(0)],
-                    vec![],
-                    vec![relation_between(
-                        [3; 16],
-                        DerivedNode::Derived(0),
-                        existing(0x77),
-                    )],
-                )
-                .unwrap(),
+            let absent = DerivedRelation::new(
+                RelationId::from_bytes([3; 16]),
+                qn("brain:related_to"),
+                DerivedNode::Derived(0),
+                existing(0x77),
+                0.5,
+                ExtractorId::default(),
+                vec![memory_id],
+                None,
+                None,
+            )
+            .unwrap();
+            let missing_entity = request(
+                DerivedGraph::new(vec![entity_n(0)], vec![], vec![absent]).unwrap(),
+                2,
             );
             assert!(matches!(
                 refuse(&missing_entity, 4),

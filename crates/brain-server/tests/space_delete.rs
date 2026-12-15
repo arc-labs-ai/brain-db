@@ -29,10 +29,10 @@ use brain_protocol::{
     GraphFetchRequest, GraphFetchResponseFrame, MemoryInspectRequest, MemoryListDirWire,
     MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire, RecallRequest,
     RelationCreateRequest, RelationGetRequest, RelationListFromRequest, RelationListToRequest,
-    RelationTraverseRequest, RelationView, SessionDeleteRequest, SessionDeleteResponse,
-    SpaceCreateResponse, SpaceDeleteRequest, SpaceDeleteResponse, StatementCreateRequest,
-    StatementGetRequest, StatementGetResponse, StatementKindWire, StatementListRequest,
-    StatementObjectWire, StatementValueWire,
+    RelationTraverseRequest, RelationView, SchemaScope, SchemaUploadRequest, SessionDeleteRequest,
+    SessionDeleteResponse, SpaceCreateResponse, SpaceDeleteRequest, SpaceDeleteResponse,
+    StatementCreateRequest, StatementGetRequest, StatementGetResponse, StatementKindWire,
+    StatementListRequest, StatementObjectWire, StatementValueWire,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -42,7 +42,7 @@ use brain_server::config;
 mod support_derived;
 mod support_harness;
 
-use support_derived::{active_records, Client, Space, PERSON};
+use support_derived::{active_records, Client, Space};
 use support_harness::{start_with_real_keystore_drain_disabled, Server};
 
 const NAMESPACE: &str = "tenant_space_delete";
@@ -51,6 +51,12 @@ const SIBLING: Space = Space::new(NAMESPACE, "space-sibling");
 const SUBJECT: &str = "user-alice";
 const BYSTANDER: &str = "user-bob";
 const RELATED_TO: &str = "brain:related_to";
+const LIKES: &str = "tenant_space_delete:likes";
+const SCHEMA: &str = r#"
+namespace tenant_space_delete
+define entity_type Person {}
+define predicate likes { kind: Fact subject: Entity<Person> object: Value<text> }
+"#;
 /// The admin bearer token `config::Config::for_tests` configures.
 const ADMIN_TOKEN: &str = "test-admin-token";
 
@@ -159,9 +165,9 @@ fn memory_list_request(space: Space) -> RequestBody {
     })
 }
 
-fn entity_list_request(space: Space) -> RequestBody {
+fn entity_list_request(space: Space, entity_type_id: u32) -> RequestBody {
     RequestBody::EntityList(EntityListRequest {
-        entity_type_id: PERSON,
+        entity_type_id,
         name_prefix: String::new(),
         mention_count_min: 0,
         include_tombstoned: false,
@@ -262,7 +268,10 @@ fn reads(space: Space, seeded: &Seeded) -> Vec<(&'static str, RequestBody)> {
                 act_as: reader(),
             }),
         ),
-        ("ENTITY_LIST", entity_list_request(space)),
+        (
+            "ENTITY_LIST",
+            entity_list_request(space, seeded.person_type),
+        ),
         (
             "ENTITY_TYPE_LIST",
             RequestBody::EntityTypeList(EntityTypeListRequest { act_as: reader() }),
@@ -272,7 +281,7 @@ fn reads(space: Space, seeded: &Seeded) -> Vec<(&'static str, RequestBody)> {
             RequestBody::EntityResolve(EntityResolveRequest {
                 candidate_name: "Alice".into(),
                 resolution_context: String::new(),
-                entity_type_hint: PERSON,
+                entity_type_hint: seeded.person_type,
                 allow_create: false,
                 act_as: reader(),
             }),
@@ -339,6 +348,7 @@ fn reads(space: Space, seeded: &Seeded) -> Vec<(&'static str, RequestBody)> {
 /// first memory.
 struct Seeded {
     memories: Vec<u128>,
+    person_type: u32,
     alice: [u8; 16],
     bob: [u8; 16],
     relation: [u8; 16],
@@ -363,13 +373,39 @@ async fn encode(
 
 async fn seed(client: &mut Client, space: Space) -> Seeded {
     client.create_space(space, SUBJECT).await;
+    let (_, schema) = client
+        .call(RequestBody::SchemaUpload(SchemaUploadRequest {
+            schema_document: SCHEMA.into(),
+            dry_run: false,
+            act_as: acting(space, SUBJECT, bits::SCHEMA_UPLOAD),
+            scope: SchemaScope::Space,
+        }))
+        .await;
+    let ResponseBody::SchemaUpload(schema) = schema else {
+        panic!("SCHEMA_UPLOAD in {space:?}: {schema:?}");
+    };
+    assert!(schema.validation_errors.is_empty(), "{schema:?}");
+    let (_, types) = client
+        .call(RequestBody::EntityTypeList(EntityTypeListRequest {
+            act_as: space.act_as(SUBJECT),
+        }))
+        .await;
+    let ResponseBody::EntityTypeList(types) = types else {
+        panic!("ENTITY_TYPE_LIST in {space:?}: {types:?}");
+    };
+    let person_type = types
+        .items
+        .iter()
+        .find(|entry| entry.type_qname == "tenant_space_delete:Person")
+        .expect("space-local Person type")
+        .entity_type_id;
     let memories = vec![
         encode(
             client,
             space,
             SUBJECT,
             0,
-            &format!("Alice met Bob in {}", space.name),
+            &format!("Alice met Bob in {}. Alice likes tea.", space.name),
         )
         .await,
         encode(
@@ -381,8 +417,12 @@ async fn seed(client: &mut Client, space: Space) -> Seeded {
         )
         .await,
     ];
-    let alice = client.create_entity(space, SUBJECT, PERSON, "Alice").await;
-    let bob = client.create_entity(space, SUBJECT, PERSON, "Bob").await;
+    let alice = client
+        .create_entity(space, SUBJECT, person_type, "Alice")
+        .await;
+    let bob = client
+        .create_entity(space, SUBJECT, person_type, "Bob")
+        .await;
     let evidence = || {
         EvidenceRefWire::Inline(vec![
             brain_core::MemoryId::from_raw(memories[0]).to_be_bytes()
@@ -412,7 +452,7 @@ async fn seed(client: &mut Client, space: Space) -> Seeded {
         .call(RequestBody::StatementCreate(StatementCreateRequest {
             kind: StatementKindWire::Fact,
             subject: alice,
-            predicate: "facts:likes".into(),
+            predicate: LIKES.into(),
             object: StatementObjectWire::Value(StatementValueWire::Text("tea".into())),
             confidence: 0.8,
             evidence: evidence(),
@@ -420,7 +460,7 @@ async fn seed(client: &mut Client, space: Space) -> Seeded {
             valid_from_unix_nanos: 0,
             valid_to_unix_nanos: 0,
             event_at_unix_nanos: 0,
-            schema_version: 0,
+            schema_version: schema.schema_version,
             session_id: 0,
             act_as: space.act_as(SUBJECT),
         }))
@@ -431,6 +471,7 @@ async fn seed(client: &mut Client, space: Space) -> Seeded {
     };
     Seeded {
         memories,
+        person_type,
         alice,
         bob,
         relation,
@@ -452,8 +493,11 @@ async fn memories(client: &mut Client, space: Space) -> Vec<(u128, u64, String)>
     }
 }
 
-async fn entities(client: &mut Client, space: Space) -> Vec<EntityView> {
-    match client.call(entity_list_request(space)).await {
+async fn entities(client: &mut Client, space: Space, entity_type_id: u32) -> Vec<EntityView> {
+    match client
+        .call(entity_list_request(space, entity_type_id))
+        .await
+    {
         (_, ResponseBody::EntityList(page)) => {
             assert!(page.is_final, "{page:?}");
             page.items.into_iter().map(|item| item.entity).collect()
@@ -516,7 +560,7 @@ async fn contents(client: &mut Client, space: Space, seeded: &Seeded) -> Content
     };
     Contents {
         memories: memories(client, space).await,
-        entities: entities(client, space).await,
+        entities: entities(client, space, seeded.person_type).await,
         relation,
         outgoing,
         claim,
@@ -621,11 +665,21 @@ fn generation(data_dir: &Path, space: Space) -> (uuid::Uuid, std::path::PathBuf)
 // SPACE_DELETE
 // ---------------------------------------------------------------------------
 
+async fn connect_for_seed(server: &Server) -> Client {
+    let token = server.mint_with_may_act(
+        "svc",
+        *uuid::Uuid::now_v7().as_bytes(),
+        bits::ACT_AS | bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD,
+        vec![NAMESPACE.into()],
+    );
+    Client::connect_with_token(server, &token).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deleted_space_is_gone_whole_and_its_sibling_is_complete() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore_drain_disabled(data_dir.path()).await;
-    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    let mut client = connect_for_seed(&server).await;
     let target = seed(&mut client, TARGET).await;
     let sibling = seed(&mut client, SIBLING).await;
     let sibling_before = contents(&mut client, SIBLING, &sibling).await;
@@ -721,7 +775,9 @@ async fn a_deleted_space_is_gone_whole_and_its_sibling_is_complete() {
     assert_ne!(recreated_root, deleted_root);
     assert!(!deleted_root.exists(), "{deleted_root:?}");
     assert!(memories(&mut client, TARGET).await.is_empty());
-    assert!(entities(&mut client, TARGET).await.is_empty());
+    assert!(entities(&mut client, TARGET, target.person_type)
+        .await
+        .is_empty());
     let empty = graph(&mut client, TARGET).await;
     assert!(
         empty.nodes.is_empty() && empty.edges.is_empty(),
@@ -753,7 +809,7 @@ async fn a_deleted_space_is_gone_whole_and_its_sibling_is_complete() {
 async fn a_delete_needs_forget_and_a_legal_hold_refuses_it_with_nothing_changed() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore_drain_disabled(data_dir.path()).await;
-    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    let mut client = connect_for_seed(&server).await;
     let target = seed(&mut client, TARGET).await;
     let before = contents(&mut client, TARGET, &target).await;
 

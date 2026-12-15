@@ -2527,6 +2527,7 @@ mod tests {
         response::{EncodeStageArtifact, ResponseBody},
     };
     use brain_protocol::ops::memory::{RecallRequest, RecallScopeWire};
+    use brain_protocol::shared::enums::RetrieverNameWire;
     use brain_protocol::MemoryInspectRequest;
     use brain_storage::recovery::{MetadataSink, RecoveryError};
     use brain_storage::wal::payload::{
@@ -3379,13 +3380,30 @@ mod tests {
                 assert_eq!(hit.space_id, [number; 16]);
                 assert_eq!(hit.text, expected);
                 assert_eq!(hit.lsn, lsn);
-                assert_eq!(hit.contributing_retrievers.len(), 2);
+                let direct = [RetrieverNameWire::Lexical, RetrieverNameWire::Semantic];
+                assert_eq!(hit.contributing_retrievers.len(), direct.len());
+                assert!(direct
+                    .iter()
+                    .all(|lane| hit.contributing_retrievers.contains(lane)));
                 let trace = recall.trace.expect("native trace should be present");
                 assert_eq!(trace.assembly.order_into_resolution, [memory_id]);
-                assert_eq!(trace.retrievers.len(), 2);
-                assert!(trace.retrievers.iter().all(|lane| {
-                    lane.candidate_count == 1 && lane.candidates[0].item_id == memory_id
-                }));
+                for name in direct {
+                    let mut lanes = trace.retrievers.iter().filter(|lane| lane.name == name);
+                    let lane = lanes.next().expect("direct retrieval lane");
+                    assert_eq!(lane.candidate_count, 1);
+                    assert_eq!(lane.candidates.len(), 1);
+                    assert_eq!(lane.candidates[0].item_id, memory_id);
+                    assert!(lanes.next().is_none());
+                }
+                for lane in trace
+                    .retrievers
+                    .iter()
+                    .filter(|lane| !direct.contains(&lane.name))
+                {
+                    assert_eq!(lane.name, RetrieverNameWire::Statement);
+                    assert_eq!(lane.candidate_count, 0);
+                    assert!(lane.candidates.is_empty());
+                }
             }
             let caller = RequestCaller::from_scope(
                 SpaceId::from([3; 16]),

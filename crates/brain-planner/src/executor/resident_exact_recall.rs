@@ -2146,7 +2146,18 @@ impl ResidentSpaceUse {
                         table: &table,
                     };
                     let visible = |row: &MemoryMetadata| {
-                        admitted.map_or_else(|| accepts(row), |read| read.admits_source(row))
+                        admitted.map_or_else(
+                            || accepts(row),
+                            |read| {
+                                if inputs.overlay.as_ref().is_some_and(|overlay| {
+                                    overlay.encodes.contains_key(&row.memory_id())
+                                }) {
+                                    read.admits_pending_source(row)
+                                } else {
+                                    read.admits_source(row)
+                                }
+                            },
+                        )
                     };
                     let mut lane_ordering = Duration::ZERO;
                     let mut overlay_elapsed = Duration::ZERO;
@@ -2320,7 +2331,7 @@ impl ResidentSpaceUse {
                             overlay.vector_candidates(
                                 context,
                                 lane,
-                                accepts,
+                                &visible,
                                 &mut semantic,
                                 work.as_mut(),
                             )?;
@@ -2764,6 +2775,8 @@ impl ResidentSpaceUse {
                         );
                         metrics.limit = Some(observation(0, rows, 0, 0, elapsed));
                     }
+                    let trace_text_allowance =
+                        selection.remaining_expansion().min(pipeline.hydration.bytes());
                     let hits = self.hydrate_recall(
                         read,
                         &pipeline,
@@ -2783,6 +2796,7 @@ impl ResidentSpaceUse {
                                 &mut payload_keys,
                                 &hits,
                                 metrics,
+                                trace_text_allowance,
                             )?;
                         }
                     }
@@ -3107,11 +3121,10 @@ impl ResidentSpaceUse {
         Ok(hits)
     }
 
-    /// Give each memory a lane surfaced its text, cut to [`TRACE_TEXT_BYTES`]:
-    /// a returned memory's hydrated text, otherwise one row read in this
-    /// recall's snapshot. A memory no longer active, or tombstoned by the
-    /// transaction, keeps an empty text. At most [`TRACE_SAMPLE`] candidates
-    /// per lane are read, whatever the space holds, and each memory once.
+    /// Label surfaced memories with at most [`TRACE_TEXT_BYTES`] of text.
+    /// Use the hydrated text for hits and the pinned snapshot for other
+    /// candidates. Unreturned payload reads share a byte allowance. A memory
+    /// is read at most once across the [`TRACE_SAMPLE`] candidates per lane.
     fn label_trace_candidates<K, F>(
         &self,
         read: RecallRead<'_>,
@@ -3119,6 +3132,7 @@ impl ResidentSpaceUse {
         keys: &mut RecallKeys<'_, K, F>,
         hits: &[ResidentMemoryHit],
         metrics: &mut ExactRecallMetrics,
+        mut text_bytes_left: u64,
     ) -> RecallResult<()>
     where
         K: SubjectDataKeys,
@@ -3144,7 +3158,9 @@ impl ResidentSpaceUse {
                     None => {
                         let text = match returned.get(&id) {
                             Some(text) => Some(trace_text(text)),
-                            None => self.read_trace_text(read, overlay, keys, id)?,
+                            None => {
+                                self.read_trace_text(read, overlay, keys, id, &mut text_bytes_left)?
+                            }
                         };
                         labelled.insert(id, text.clone());
                         text
@@ -3157,13 +3173,14 @@ impl ResidentSpaceUse {
     }
 
     /// The text of a memory no hit returned, cut to [`TRACE_TEXT_BYTES`];
-    /// `None` when the memory is no longer active.
+    /// `None` when the memory is inactive or its text exceeds the remaining allowance.
     fn read_trace_text<K, F>(
         &self,
         read: RecallRead<'_>,
         overlay: Option<&RecallTxnOverlay>,
         keys: &mut RecallKeys<'_, K, F>,
         id: MemoryId,
+        text_bytes_left: &mut u64,
     ) -> RecallResult<Option<String>>
     where
         K: SubjectDataKeys,
@@ -3179,6 +3196,10 @@ impl ResidentSpaceUse {
         let Some(row) = self.read_memory_from(read.table, id)? else {
             return Ok(None);
         };
+        let Some(remaining) = text_bytes_left.checked_sub(u64::from(row.text_size)) else {
+            return Ok(None);
+        };
+        *text_bytes_left = remaining;
         let row_keys = keys.for_subject(read.context, row.subject())?;
         Ok(self
             .read_text(read.snapshot.txn, &row, row_keys)?

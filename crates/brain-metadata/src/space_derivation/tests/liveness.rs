@@ -4,13 +4,13 @@ use brain_core::nodes::assertion_derivation::{
     AssertionSetRows, CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateOutcome,
     CandidatePredicate, CandidateRole, CandidateSlot, CitationRef, ComposeLimits,
     ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationGeneration,
-    DerivationKey, DetectedMatch, DetectedSpans, StageState,
+    DerivationKey, DetectedMatch, DetectedSpans, ProposedTime, ProposedTimeUse, StageState,
 };
 use brain_core::nodes::{
-    AssertionKind, AssertionPredicate, Modality, Polarity, PredicateResolution, Recurrence,
-    StructuralSlot,
+    AssertionKind, AssertionPredicate, AssertionTime, Modality, Polarity, PredicateResolution,
+    Recurrence, StructuralSlot, Zone,
 };
-use brain_core::time::Span;
+use brain_core::time::{Span, TimePrecision, ZoneOffset};
 use brain_protocol::schema::{parse_schema, validator::validate_composed, SchemaItem};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -72,9 +72,14 @@ define predicate likes {
     subject: Entity<acme:Person>
     object: Value<text>
 }
+define predicate attended {
+    kind: Event
+    subject: Entity<acme:Person>
+    object: Value<text>
+}
 "#;
 
-fn vocabulary(db: &crate::MetadataDb) -> Arc<ActiveVocabulary> {
+pub fn vocabulary(db: &crate::MetadataDb) -> Arc<ActiveVocabulary> {
     let system = system_declarations().unwrap();
     let overlay = parse_schema(OVERLAY).unwrap();
     let limits = SchemaSnapshotLimits::EMBEDDED;
@@ -177,15 +182,16 @@ fn citation(text: &str, quote: &str) -> Span {
     .unwrap()
 }
 
-struct FixtureExtraction<'a> {
+pub struct FixtureExtraction<'a> {
     vocabulary: &'a ActiveVocabulary,
     text: &'a str,
     findings: DetectedSpans,
     candidates: Vec<ComposedCandidate>,
+    resolved_subject: Option<&'a str>,
 }
 
 impl<'a> FixtureExtraction<'a> {
-    fn new(vocabulary: &'a ActiveVocabulary, text: &'a str, names: &[(&str, &str)]) -> Self {
+    pub fn new(vocabulary: &'a ActiveVocabulary, text: &'a str, names: &[(&str, &str)]) -> Self {
         let labels = vocabulary.detection_labels();
         let matches = names
             .iter()
@@ -206,10 +212,26 @@ impl<'a> FixtureExtraction<'a> {
             text,
             findings: DetectedSpans::new(matches, labels, text, names.len()).unwrap(),
             candidates: Vec::new(),
+            resolved_subject: None,
         }
     }
 
-    fn candidate(&mut self, kind: AssertionKind, surface: &str, values: &[&str]) {
+    pub fn with_resolved_subject(mut self, name: &'a str) -> Self {
+        self.resolved_subject = Some(name);
+        self
+    }
+
+    pub fn candidate(&mut self, kind: AssertionKind, surface: &str, values: &[&str]) {
+        self.candidate_with_timestamp(kind, surface, values, None);
+    }
+
+    pub fn candidate_with_timestamp(
+        &mut self,
+        kind: AssertionKind,
+        surface: &str,
+        values: &[&str],
+        timestamp: Option<&str>,
+    ) {
         let span = citation(self.text, surface);
         let resolution = match self.vocabulary.resolve_predicate(surface) {
             PredicateMatch::Declared { definition, .. } => {
@@ -233,14 +255,47 @@ impl<'a> FixtureExtraction<'a> {
                             text: (*quote).into(),
                         },
                         |finding| {
-                            CandidateSlot::Entity(CandidateEntity::new(
+                            let mut entity = CandidateEntity::new(
                                 CandidateEntityRef::Finding(finding.id),
                                 None,
                                 false,
-                            ))
+                            );
+                            if let (StructuralSlot::Subject, Some(name)) =
+                                (slot, self.resolved_subject)
+                            {
+                                entity.record_resolved_name(name).unwrap();
+                            }
+                            CandidateSlot::Entity(entity)
                         },
                     );
                 CandidateRole::Slot { slot, value }
+            })
+            .collect();
+        let circumstances = timestamp
+            .into_iter()
+            .map(|timestamp| {
+                let span = citation(self.text, timestamp);
+                let time = AssertionTime::new(
+                    Some(timestamp.into()),
+                    Some(span),
+                    Some(timestamp.into()),
+                    TimePrecision::Second,
+                    Zone::Offset(ZoneOffset::UTC),
+                    false,
+                    None,
+                )
+                .unwrap();
+                CandidateRole::Slot {
+                    slot: StructuralSlot::Time,
+                    value: CandidateSlot::Time(Box::new(
+                        ProposedTime::new(
+                            time,
+                            ProposedTimeUse::Standalone,
+                            Some(CitationRef::Text(span)),
+                        )
+                        .unwrap(),
+                    )),
+                }
             })
             .collect();
         let ordinal = self.candidates.len() as u32 + 1;
@@ -263,7 +318,7 @@ impl<'a> FixtureExtraction<'a> {
             }),
             kind,
             roles,
-            circumstances: Vec::new(),
+            circumstances,
             polarity: Polarity::Positive,
             modality: Modality::Actual,
             recurrence: Recurrence::Single,
@@ -279,16 +334,30 @@ impl<'a> FixtureExtraction<'a> {
         });
     }
 
-    fn publish(
+    pub fn publish(
         self,
         db: &crate::MetadataDb,
         memory_id: MemoryId,
         lsn: u64,
     ) -> (SpaceDerivationApplied, AssertionSetRows) {
         let txn = db.statement_write_txn().unwrap();
+        self.seed_source(&txn, memory_id);
+        let (derivation, rows) = self.record(&txn, memory_id, 1, AT);
+        let applied = commit_space_derivation(txn, &derivation, &keys(), Lsn(lsn)).unwrap();
+        (applied, rows)
+    }
+
+    pub fn prepare(self, db: &crate::MetadataDb, memory: MemoryId, at: u64) -> SpaceDerivation {
+        let txn = db.statement_write_txn().unwrap();
+        self.seed_source(&txn, memory);
+        let (record, _) = self.record(&txn, memory, 1, at);
+        txn.commit().unwrap();
+        record
+    }
+
+    fn seed_source(&self, txn: &StatementWriteTransaction, memory_id: MemoryId) {
         let keys = keys();
-        put_text(&txn, Some(&keys), scope(), memory_id, self.text.as_bytes()).unwrap();
-        let source_revision = 1;
+        put_text(txn, Some(&keys), scope(), memory_id, self.text.as_bytes()).unwrap();
         let row = txn
             .open_table(MEMORIES_TABLE)
             .unwrap()
@@ -298,14 +367,20 @@ impl<'a> FixtureExtraction<'a> {
             .value();
         txn.open_table(MEMORIES_TABLE)
             .unwrap()
-            .insert(
-                memory_id.to_be_bytes(),
-                row.with_encoded_at_lsn(source_revision),
-            )
+            .insert(memory_id.to_be_bytes(), row.with_encoded_at_lsn(1))
             .unwrap();
+    }
+
+    pub fn record(
+        self,
+        txn: &StatementWriteTransaction,
+        memory_id: MemoryId,
+        generation: u64,
+        at: u64,
+    ) -> (SpaceDerivation, AssertionSetRows) {
         let attempt = DerivationAttemptContext::new(
-            DerivationKey::new(memory_id, DerivationGeneration::new(1).unwrap()).unwrap(),
-            source_revision,
+            DerivationKey::new(memory_id, DerivationGeneration::new(generation).unwrap()).unwrap(),
+            1,
             None,
             Arc::clone(self.vocabulary.schema()),
         )
@@ -327,7 +402,7 @@ impl<'a> FixtureExtraction<'a> {
             &compose,
         )
         .unwrap();
-        let prepared = prepare_assertion_set(&txn, &keys, self.vocabulary, input).unwrap();
+        let prepared = prepare_assertion_set(txn, &keys(), self.vocabulary, input).unwrap();
         let rows = prepared.rows().clone();
         assert_eq!(
             rows.schema_generation_id(),
@@ -339,12 +414,11 @@ impl<'a> FixtureExtraction<'a> {
             DerivationOrigin::Extraction { memory_id },
             Some(SUBJECT),
             SessionId(4),
-            AT,
+            at,
             DerivationSettlement::Assertions(prepared),
         )
         .unwrap();
-        let applied = commit_space_derivation(txn, &derivation, &keys, Lsn(lsn)).unwrap();
-        (applied, rows)
+        (derivation, rows)
     }
 }
 

@@ -11,9 +11,7 @@
 //! % 1 == 0` — so what's under test is the *logical* per-space filter, not the
 //! incidental physical separation that distinct shards would provide.
 //!
-//! The test harness embeds with a zero-vector stub dispatcher, so similarity
-//! ranking is degenerate; these tests assert only on *which* `memory_id`s
-//! appear in a result set (membership), never on score ordering.
+//! These tests assert which memories appear in a result set.
 
 #![cfg(target_os = "linux")]
 
@@ -1798,13 +1796,35 @@ struct TxnRecallFixture {
 }
 
 impl TxnRecallFixture {
+    const SUBJECT: [u8; 16] = [0xB6; 16];
+
     async fn start() -> Self {
+        Self::start_with_dispatcher(support_harness::stub_dispatcher()).await
+    }
+
+    async fn start_with_dispatcher(
+        dispatcher: std::sync::Arc<dyn brain_embed::Dispatcher>,
+    ) -> Self {
         let data_dir = tempfile::tempdir().expect("isolated txn recall directory");
         seed_test_namespace(data_dir.path());
         let space = [0xB1u8; 16];
         let sibling_space = [0xB2u8; 16];
-        let server = start_with_real_keystore(data_dir.path()).await;
-        let token = server.mint("test", space, brain_metadata::api_keys::bits::FULL);
+        let server =
+            support_harness::start_with_real_keystore_with_dispatcher(data_dir.path(), dispatcher)
+                .await;
+        let token = server
+            .auth_store
+            .mint(
+                [0; 16],
+                Self::SUBJECT,
+                "test".into(),
+                space,
+                brain_metadata::api_keys::bits::FULL,
+                Vec::new(),
+                0,
+            )
+            .expect("mint fixture subject key")
+            .secret_bytes;
         let sibling_token =
             server.mint("test", sibling_space, brain_metadata::api_keys::bits::FULL);
         let mut client = TcpStream::connect(server.data_plane_addr)
@@ -1963,6 +1983,75 @@ async fn txn_recall_sees_buffered_writes() {
         txn_recall_response(&mut fixture.client, 9, fixture.cue, None).await
     )
     .contains(&memory_id));
+    TxnRecallFixture::abort(&mut fixture.client, 11, fixture.first).await;
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn txn_recall_hides_buffered_writes_after_subject_erasure() {
+    use brain_core::{MemoryId, RequestId, SpaceId, SubjectId};
+    use brain_protocol::shared::enums::RetrieverNameWire;
+
+    let dispatcher = support_harness::KeywordDispatcher::new(&[("buffered", 0)], [0xB6; 16]);
+    let mut fixture = TxnRecallFixture::start_with_dispatcher(dispatcher).await;
+    TxnRecallFixture::begin(&mut fixture.client, 3, fixture.first).await;
+    let (memory_id, _) = encode_in_transaction(
+        &mut fixture.client,
+        5,
+        fixture.cue,
+        [0xB5; 16],
+        fixture.first,
+    )
+    .await;
+    let (_, before) =
+        txn_recall_response(&mut fixture.client, 7, fixture.cue, Some(fixture.first)).await;
+    let ResponseBody::Recall(before) = before else {
+        panic!("expected RECALL response: {before:?}");
+    };
+    let hit = before
+        .memories
+        .iter()
+        .find(|hit| hit.memory_id == memory_id)
+        .expect("pending encode is recalled before erasure");
+    for lane in [RetrieverNameWire::Lexical, RetrieverNameWire::Semantic] {
+        assert!(hit.contributing_retrievers.contains(&lane));
+    }
+
+    fixture.server.as_ref().expect("running server").handles[0]
+        .erase_space_subject(
+            MemoryId::from_raw(memory_id).namespace(),
+            SpaceId::from(fixture.space),
+            SubjectId::from_bytes(TxnRecallFixture::SUBJECT),
+            RequestId::from([0xB7; 16]),
+        )
+        .await
+        .expect("erase the subject of the pending encode");
+    let (opcode, response) = round_trip(
+        &mut fixture.client,
+        9,
+        RequestBody::Recall(RecallRequest {
+            txn_id: Some(fixture.first),
+            trace: true,
+            include_text: true,
+            ..recall_request_for_test(fixture.cue)
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::RecallResp.as_u16(), "{response:?}");
+    let ResponseBody::Recall(after) = response else {
+        panic!("expected RECALL response: {response:?}");
+    };
+    assert!(after.memories.is_empty());
+    let trace = after.trace.expect("traced recall");
+    for name in [RetrieverNameWire::Lexical, RetrieverNameWire::Semantic] {
+        let lane = trace
+            .retrievers
+            .iter()
+            .find(|lane| lane.name == name)
+            .expect("retrieval lane");
+        assert_eq!(lane.candidate_count, 0, "{name:?}");
+        assert!(lane.candidates.is_empty(), "{name:?}");
+    }
     TxnRecallFixture::abort(&mut fixture.client, 11, fixture.first).await;
     fixture.finish().await;
 }
@@ -3956,13 +4045,21 @@ async fn native_txn_forget_only_restart() {
 // ---------------------------------------------------------------------------
 
 use brain_protocol::{
-    AnswerShapeWire, EmptyReasonWire, EvidenceRefWire, ResolvedCell, ShapeDispositionWire,
-    StatementCreateRequest, StatementKindWire, StatementObjectWire, StatementValueWire, WantWire,
+    AnswerShapeWire, EmptyReasonWire, EntityTypeListRequest, EvidenceRefWire, ResolvedCell,
+    SchemaScope, SchemaUploadRequest, ShapeDispositionWire, StatementCreateRequest,
+    StatementKindWire, StatementObjectWire, StatementValueWire, WantWire,
 };
 
-const CLAIM_PREDICATE: &str = "facts:likes";
-/// The built-in Person entity type.
-const PERSON: u32 = 1;
+const CLAIM_PREDICATE: &str = "test:likes";
+const CLAIM_SCHEMA: &str = r#"
+namespace test
+define entity_type Person {}
+define predicate likes {
+    kind: Fact
+    subject: Entity<Person>
+    object: Value<text>
+}
+"#;
 
 /// A connection to a freshly created space, and the claim subject created in it.
 async fn claim_client(server: &support_harness::Server, space: [u8; 16]) -> (TcpStream, [u8; 16]) {
@@ -3972,8 +4069,37 @@ async fn claim_client(server: &support_harness::Server, space: [u8; 16]) -> (Tcp
         .expect("connect claim client");
     handshake_as(&mut client, &token).await;
     create_space(&mut client, 1).await;
+    let (_, schema) = round_trip(
+        &mut client,
+        97,
+        RequestBody::SchemaUpload(SchemaUploadRequest {
+            schema_document: CLAIM_SCHEMA.into(),
+            dry_run: false,
+            act_as: None,
+            scope: SchemaScope::Space,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&schema, ResponseBody::SchemaUpload(upload) if upload.validation_errors.is_empty()),
+        "{schema:?}"
+    );
+    let (_, types) = round_trip(
+        &mut client,
+        99,
+        RequestBody::EntityTypeList(EntityTypeListRequest { act_as: None }),
+    )
+    .await;
+    let ResponseBody::EntityTypeList(types) = types else {
+        panic!("ENTITY_TYPE_LIST failed: {types:?}");
+    };
+    let person = types
+        .items
+        .iter()
+        .find(|item| item.type_qname == "test:Person")
+        .expect("declared person type");
     let request = RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
-        entity_type_id: PERSON,
+        entity_type_id: person.entity_type_id,
         canonical_name: "priya".into(),
         aliases: Vec::new(),
         attributes_blob: Vec::new(),
