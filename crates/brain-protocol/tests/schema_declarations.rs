@@ -1,3 +1,4 @@
+use brain_core::nodes::StructuralSlot;
 use brain_protocol::schema::ops::SchemaValidationErrorWire;
 use brain_protocol::schema::validator::validate_composed;
 use brain_protocol::schema::{
@@ -63,7 +64,153 @@ fn canonical_round_trip_preserves_role_and_label_order() {
 }
 
 #[test]
-fn d11_errors_keep_their_typed_codes() {
+fn structural_slot_clauses_round_trip_and_validate() {
+    const CANONICAL: &str = r#"namespace metrology
+
+define entity_type Kit {
+    attributes {
+    }
+}
+
+define predicate dispenses {
+    kind: Relation
+    object: Entity<Kit>
+    roles: [
+        dispenser: required Entity<Kit> slot subject,
+        material: required Entity<Kit> slot object,
+        dose: required quantity slot quantity of material,
+        destination: optional Entity<Kit> slot destination,
+        note: optional text,
+    ]
+    fact_types: [Relationship]
+}
+"#;
+    let source = CANONICAL.replace(
+        "slot quantity of material",
+        "slot  quantity\n            of material",
+    );
+    let parsed = parse_schema(&source).unwrap();
+    validate_located(&source, &parsed).unwrap();
+    let canonical = render_schema_verified(&parsed).unwrap();
+    assert_eq!(canonical, CANONICAL);
+    let round_trip = parse_schema(&canonical).unwrap();
+    validate_located(&canonical, &round_trip).unwrap();
+    assert_eq!(render_schema_verified(&round_trip).unwrap(), CANONICAL);
+    let [SchemaItem::EntityType(_), SchemaItem::Predicate(predicate)] = round_trip.items.as_slice()
+    else {
+        panic!("expected one entity type and one predicate: {round_trip:?}");
+    };
+    assert_eq!(
+        predicate
+            .roles
+            .iter()
+            .map(|role| (role.name.as_str(), role.slot, role.quantity_of.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            ("dispenser", Some(StructuralSlot::Subject), None),
+            ("material", Some(StructuralSlot::Object), None),
+            ("dose", Some(StructuralSlot::Quantity), Some("material")),
+            ("destination", Some(StructuralSlot::Destination), None),
+            ("note", None, None),
+        ]
+    );
+
+    for (before, after, line, column, length, code, message) in [
+        (
+            "note: optional text,",
+            "note: optional Entity<Kit> slot about,",
+            16,
+            41,
+            5,
+            ValidationErrorCode::InvalidRoleShape,
+            "reserved for unstructured assertions",
+        ),
+        (
+            "dose: required quantity slot quantity",
+            "dose: required quantity | text slot quantity",
+            14,
+            45,
+            8,
+            ValidationErrorCode::InvalidRoleShape,
+            "does not accept every declared value kind",
+        ),
+        (
+            "note: optional text,",
+            "note: optional text slot destination,",
+            16,
+            34,
+            11,
+            ValidationErrorCode::InvalidRoleShape,
+            "permits at most one role",
+        ),
+        (
+            "of material,",
+            "of missing,",
+            14,
+            50,
+            7,
+            ValidationErrorCode::UnknownSchemaReference,
+            "must reference a declared role",
+        ),
+    ] {
+        let document = CANONICAL.replace(before, after);
+        let schema = parse_schema(&document).unwrap();
+        let errors = validate_located(&document, &schema).unwrap_err();
+        let [error] = errors.as_slice() else {
+            panic!("expected one diagnostic for {after:?}: {errors:?}");
+        };
+        assert_eq!(error.code, code);
+        assert!(error.message.contains(message), "{error:?}");
+        assert_eq!(
+            error.source_span,
+            Some(SourceSpan {
+                line,
+                column,
+                length
+            }),
+            "{error:?}"
+        );
+        let wire = SchemaValidationErrorWire::from(error);
+        assert_eq!(
+            (wire.line, wire.column, wire.length, wire.severity),
+            (line, column, length, 2)
+        );
+    }
+
+    for (document, expected) in [
+        (
+            CANONICAL.replace("    fact_types:", "    polarity: optional\n    fact_types:"),
+            (18, 5),
+        ),
+        (
+            CANONICAL.replace("slot destination,", "slot destination of material,"),
+            (15, 60),
+        ),
+    ] {
+        let error = parse_schema(&document).unwrap_err();
+        let wire = SchemaValidationErrorWire::from(&error);
+        assert_eq!(wire.code, "Syntax", "{error:?}");
+        assert_eq!((wire.line, wire.column), expected, "{error:?}");
+    }
+
+    let unknown = CANONICAL.replace("slot destination,", "slot storage,");
+    let error = parse_schema(&unknown).unwrap_err();
+    let wire = SchemaValidationErrorWire::from(&error);
+    assert_eq!(
+        (
+            wire.code.as_str(),
+            wire.line,
+            wire.column,
+            wire.length,
+            wire.severity
+        ),
+        ("InvalidRoleShape", 15, 48, 7, 2),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn schema_errors_keep_their_typed_codes() {
     let system = parse_schema(BASE).unwrap();
     for (declaration, code, wire_code) in [
         (

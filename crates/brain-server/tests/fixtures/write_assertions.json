@@ -40,142 +40,217 @@
         {
           "surface": "took",
           "evidence": "I took my turtles to the beach in Tampa yesterday",
-          "slots": [
-            [
-              "source_role",
-              "speaker"
-            ],
-            [
-              "literal",
-              "took"
-            ],
-            [
-              "entity",
-              "turtles"
-            ],
-            [
-              4,
-              [
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "take",
+          "definition": "move something to a destination",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "turtles"
+              ]
+            },
+            {
+              "slot": "destination",
+              "value": [
                 "entity",
                 "beach"
               ]
-            ]
-          ],
-          "predicate": "brain:move",
-          "times": [
-            {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": 1,
-                "unit": "Day",
-                "align": "None",
-                "direction": "Past",
-                "extent": "point",
-                "approximate": false,
-                "use_as": "event",
-                "quote": "yesterday"
-              }
             }
           ],
-          "event": [
-            "2022-11-10",
-            "2022-11-11",
-            "Day",
-            "yesterday",
-            "SaidAt",
-            false
+          "circumstances": [
+            {
+              "slot": "manner",
+              "value": [
+                "literal",
+                "took"
+              ]
+            }
           ],
-          "reporter": [
+          "attribution": [
             "source_role",
-            "speaker"
+            "creator",
+            {
+              "base_form": "person",
+              "definition": "human participant cited by the source"
+            }
           ],
-          "outcome": "admitted",
-          "kind": "event"
+          "time": {
+            "text": "yesterday",
+            "value": "2022-11-10/2022-11-11",
+            "precision": "day",
+            "zone": "floating",
+            "approximate": false,
+            "anchor": {
+              "target": "created_at",
+              "relation": "before",
+              "offset": {
+                "exact": "P1D"
+              }
+            }
+          }
         },
         {
           "surface": "bring",
           "evidence": "They always bring me peace in the craziness of life",
-          "slots": [
-            [
-              "entity",
-              "turtles"
-            ],
-            [
-              "literal",
-              "peace"
-            ],
-            [
-              "source_role",
-              "speaker"
-            ],
-            [
-              "literal",
-              "in the craziness of life"
-            ]
-          ],
-          "predicate": "brain:affect",
-          "event": "NoExpression",
           "outcome": "admitted",
           "kind": "state",
-          "modality": "habitual"
+          "modality": "actual",
+          "polarity": "positive",
+          "recurrence": "recurring",
+          "base_form": "bring",
+          "definition": "cause someone to feel",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "turtles"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "peace"
+              ]
+            },
+            {
+              "slot": "recipient",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "in the craziness of life"
+              ]
+            }
+          ]
         },
         {
           "surface": "my",
           "evidence": "my turtles",
-          "slots": [
-            [
-              "source_role",
-              "speaker"
-            ],
-            [
-              "entity",
-              "turtles"
-            ]
-          ],
-          "predicate": "brain:owns",
-          "event": "NoExpression",
           "outcome": "admitted",
-          "kind": "relationship",
-          "compose_predicate": "brain:owned_by"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "own",
+          "definition": "have as a possession",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "turtles"
+              ]
+            }
+          ],
+          "circumstances": []
         },
         {
           "surface": "in",
           "evidence": "beach in Tampa",
-          "slots": [
-            [
-              "entity",
-              "beach"
-            ],
-            [
-              "entity",
-              "Tampa"
-            ]
-          ],
-          "predicate": "brain:part_of",
-          "event": "NoExpression",
           "outcome": "admitted",
-          "kind": "relationship"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "be located in",
+          "definition": "lie within a place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "beach"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Tampa"
+              ]
+            }
+          ],
+          "circumstances": []
         },
         {
           "surface": "exciting",
           "evidence": "Wow Joanna, that must have been so exciting",
-          "slots": [
-            [
-              "source_role",
-              "speaker"
-            ],
-            [
-              "entity",
-              "Joanna"
-            ],
-            [
-              "literal",
-              "exciting"
-            ]
-          ],
-          "event": "NoExpression",
           "outcome": "admitted",
-          "kind": "state"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "exciting",
+          "definition": "Wow Joanna, that must have been so exciting",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Joanna"
+              ]
+            },
+            {
+              "slot": "participant",
+              "value": [
+                "literal",
+                "exciting"
+              ]
+            }
+          ],
+          "circumstances": []
         }
       ],
       "used": [
@@ -185,19 +260,24 @@
         "Tampa",
         "yesterday"
       ],
-      "relations": [
-        [
-          "brain:owns",
-          "Nate",
-          "turtles"
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2022-11-11T00:06:00",
+        "creator": "Nate",
+        "audience": [
+          {
+            "agent": "Joanna",
+            "primary": true
+          }
         ],
-        [
-          "brain:part_of",
-          "beach",
-          "Tampa"
+        "attachments": [
+          {
+            "text": "a photo of a turtle in a sink with a reflection of its head",
+            "media_type": "image/png"
+          }
         ]
-      ],
-      "alias": null
+      }
     },
     "F01": {
       "findings": [
@@ -214,49 +294,6 @@
         {
           "surface": "Ran",
           "evidence": "Ran 5 km in 27 minutes this morning along the Charles River trail",
-          "slots": [
-            [
-              "source_role",
-              "speaker"
-            ],
-            [
-              "literal",
-              "Ran"
-            ],
-            [
-              4,
-              [
-                "entity",
-                "Charles River trail"
-              ]
-            ]
-          ],
-          "predicate": "brain:move",
-          "times": [
-            {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": 0,
-                "unit": "Day",
-                "align": {
-                  "PartOfDay": "Morning"
-                },
-                "direction": "Within",
-                "extent": "point",
-                "approximate": false,
-                "use_as": "event",
-                "quote": "this morning"
-              }
-            }
-          ],
-          "event": [
-            "2025-03-04T06:00Z",
-            "2025-03-04T12:00Z",
-            "PartOfDay",
-            "this morning",
-            "SaidAt",
-            false
-          ],
           "quantities": [
             [
               5,
@@ -273,7 +310,52 @@
               false
             ]
           ],
-          "outcome": "admitted"
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "run",
+          "definition": "travel on foot at a run",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "manner",
+              "value": [
+                "literal",
+                "Ran"
+              ]
+            },
+            {
+              "slot": "location",
+              "value": [
+                "entity",
+                "Charles River trail"
+              ]
+            }
+          ],
+          "time": {
+            "text": "this morning",
+            "value": "2025-03-04T06:00Z/2025-03-04T12:00Z",
+            "precision": "part_of_day",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
         }
       ],
       "used": [
@@ -281,7 +363,11 @@
         "this morning"
       ],
       "relations": [],
-      "alias": null
+      "alias": null,
+      "source_context": {
+        "created_at": "2025-03-04T08:15:00Z",
+        "creator": "Priya Nair"
+      }
     },
     "F02": {
       "findings": [
@@ -298,104 +384,144 @@
         {
           "surface": "arrived",
           "evidence": "My order #A-7731 arrived yesterday",
-          "slots": [
-            [
-              "entity",
-              "order #A-7731"
-            ],
-            [
-              "literal",
-              "arrived"
-            ],
-            [
-              5,
-              [
-                "source_role",
-                "speaker"
-              ]
-            ]
-          ],
-          "predicate": "brain:move",
-          "times": [
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "arrive",
+          "definition": "reach a destination",
+          "roles": [
             {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": 1,
-                "unit": "Day",
-                "align": "None",
-                "direction": "Past",
-                "extent": "point",
-                "approximate": false,
-                "use_as": "event",
-                "quote": "yesterday"
-              }
+              "slot": "subject",
+              "value": [
+                "entity",
+                "order #A-7731"
+              ]
+            },
+            {
+              "slot": "recipient",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
             }
           ],
-          "event": [
-            "2024-11-19T00:00Z",
-            "2024-11-20T00:00Z",
-            "Day",
-            "yesterday",
-            "SaidAt",
-            false
+          "circumstances": [
+            {
+              "slot": "manner",
+              "value": [
+                "literal",
+                "arrived"
+              ]
+            }
           ],
-          "outcome": "admitted"
+          "time": {
+            "text": "yesterday",
+            "value": "2024-11-19T00:00Z/2024-11-20T00:00Z",
+            "precision": "day",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": {
+              "target": "created_at",
+              "relation": "before",
+              "offset": {
+                "exact": "P1D"
+              }
+            }
+          }
         },
         {
           "surface": "was cracked",
           "evidence": "the blender lid was cracked",
-          "slots": [
-            [
-              "literal",
-              "blender lid"
-            ],
-            [
-              "literal",
-              "cracked"
-            ]
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "was cracked",
+          "definition": "the blender lid was cracked",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "blender lid"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "cracked"
+              ]
+            }
           ],
-          "times": [
-            "observed_as_of"
-          ],
-          "event": "ObservedAt",
-          "reporter": [
+          "circumstances": [],
+          "attribution": [
             "source_role",
-            "speaker"
-          ],
-          "outcome": "admitted"
+            "creator",
+            {
+              "base_form": "person",
+              "definition": "human participant cited by the source"
+            }
+          ]
         },
         {
           "surface": "My",
           "evidence": "My order #A-7731",
-          "slots": [
-            [
-              "source_role",
-              "speaker"
-            ],
-            [
-              "entity",
-              "order #A-7731"
-            ]
-          ],
-          "predicate": "brain:owns",
-          "event": "NoExpression",
           "outcome": "admitted",
-          "kind": "relationship",
-          "compose_predicate": "brain:owned_by"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "own",
+          "definition": "have as a possession",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "order #A-7731"
+              ]
+            }
+          ],
+          "circumstances": []
         }
       ],
       "used": [
         "order #A-7731",
         "yesterday"
       ],
-      "relations": [
-        [
-          "brain:owns",
-          "Tom Okafor",
-          "order #A-7731"
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2024-11-20T14:02:00Z",
+        "creator": "Tom Okafor",
+        "audience": [
+          {
+            "agent": "support agent",
+            "primary": true
+          }
         ]
-      ],
-      "alias": null
+      }
     },
     "F03": {
       "findings": [
@@ -424,81 +550,58 @@
         {
           "surface": "deploy",
           "evidence": "The payments-api deploy at 02:10 UTC rolled out v4.2",
-          "slots": [
-            [
-              "entity",
-              "payments-api"
-            ],
-            [
-              "literal",
-              "v4.2"
-            ]
-          ],
-          "times": [
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "deploy",
+          "definition": "The payments-api deploy at 02:10 UTC rolled out v4.2",
+          "roles": [
             {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": 450,
-                "unit": "Minute",
-                "align": "None",
-                "direction": "Past",
-                "extent": "point",
-                "approximate": false,
-                "use_as": "event",
-                "quote": "at 02:10 UTC"
-              }
+              "slot": "subject",
+              "value": [
+                "entity",
+                "payments-api"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "v4.2"
+              ]
             }
           ],
-          "event": [
-            "2025-06-12T02:10Z",
-            "2025-06-12T02:11Z",
-            "Minute",
-            "at 02:10 UTC",
-            "SaidAt",
-            false
-          ],
-          "reporter": [
+          "circumstances": [],
+          "attribution": [
             "source_role",
-            "speaker"
+            "creator",
+            {
+              "base_form": "person",
+              "definition": "human participant cited by the source"
+            }
           ],
-          "outcome": "admitted"
+          "time": {
+            "text": "at 02:10 UTC",
+            "value": "2025-06-12T02:10Z/2025-06-12T02:11Z",
+            "precision": "minute",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": {
+              "target": "created_at",
+              "relation": "before",
+              "offset": {
+                "exact": "PT450M"
+              }
+            }
+          }
         },
         {
           "surface": "rose",
           "evidence": "checkout error rates rose to 7% until Marco rolled it back about forty minutes later",
-          "slots": [
-            [
-              "entity",
-              "checkout"
-            ],
-            [
-              "literal",
-              "error rates"
-            ]
-          ],
-          "times": [
-            {
-              "between_assertions": {
-                "start": 0,
-                "end": 2,
-                "quote": "until Marco rolled it back about forty minutes later"
-              }
-            }
-          ],
-          "event": "NoExpression",
-          "validity": [
-            "2025-06-12T02:10Z",
-            "2025-06-12T02:50Z",
-            "Minute",
-            "until Marco rolled it back about forty minutes later",
-            {
-              "BetweenAssertions": {
-                "start": 0,
-                "end": 2
-              }
-            },
-            true
-          ],
           "quantities": [
             [
               7,
@@ -508,53 +611,91 @@
               false
             ]
           ],
-          "outcome": "admitted"
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "rose",
+          "definition": "checkout error rates rose to 7% until Marco rolled it back about forty minutes later",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "checkout"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "error rates"
+              ]
+            }
+          ],
+          "circumstances": [],
+          "time": {
+            "text": "until Marco rolled it back about forty minutes later",
+            "value": "2025-06-12T02:10Z/2025-06-12T02:50Z",
+            "precision": "minute",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": true,
+            "anchor": null
+          }
         },
         {
           "surface": "rolled it back",
           "evidence": "Marco rolled it back about forty minutes later",
-          "slots": [
-            [
-              "entity",
-              "Marco"
-            ],
-            [
-              "entity",
-              "payments-api"
-            ],
-            [
-              "literal",
-              "v4.2"
-            ]
-          ],
-          "times": [
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "rolled it back",
+          "definition": "Marco rolled it back about forty minutes later",
+          "roles": [
             {
-              "relative": {
-                "anchor": {
-                  "Assertion": 0
-                },
-                "offset": 40,
-                "unit": "Minute",
-                "align": "None",
-                "direction": "Future",
-                "extent": "point",
-                "approximate": true,
-                "use_as": "event",
-                "quote": "about forty minutes later"
-              }
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Marco"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "payments-api"
+              ]
+            },
+            {
+              "slot": "participant",
+              "value": [
+                "literal",
+                "v4.2"
+              ]
             }
           ],
-          "event": [
-            "2025-06-12T02:50Z",
-            "2025-06-12T02:51Z",
-            "Minute",
-            "about forty minutes later",
-            {
-              "RelativeTo": 0
+          "circumstances": [],
+          "time": {
+            "text": "about forty minutes later",
+            "value": "2025-06-12T02:50Z/2025-06-12T02:51Z",
+            "precision": "minute",
+            "zone": {
+              "offset": "+00:00"
             },
-            true
-          ],
-          "outcome": "admitted"
+            "approximate": true,
+            "anchor": {
+              "target": 1,
+              "relation": "after",
+              "offset": {
+                "exact": "PT40M"
+              }
+            }
+          }
         }
       ],
       "used": [
@@ -565,7 +706,17 @@
         "about forty minutes later"
       ],
       "relations": [],
-      "alias": null
+      "alias": null,
+      "source_context": {
+        "created_at": "2025-06-12T09:40:00Z",
+        "creator": "Lena Park",
+        "audience": [
+          {
+            "agent": "on-call channel",
+            "primary": true
+          }
+        ]
+      }
     },
     "F04": {
       "findings": [
@@ -582,76 +733,88 @@
         {
           "surface": "reports",
           "evidence": "Patient Jorge Ruiz reports chest tightness for the past two weeks, worse when climbing stairs",
-          "slots": [
-            [
-              "entity",
-              "Jorge Ruiz"
-            ],
-            [
-              "literal",
-              "chest tightness"
-            ],
-            [
-              "literal",
-              "worse when climbing stairs"
-            ]
-          ],
-          "times": [
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "reports",
+          "definition": "Patient Jorge Ruiz reports chest tightness for the past two weeks, worse when climbing stairs",
+          "roles": [
             {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": 0,
-                "unit": "Day",
-                "align": "None",
-                "direction": "Within",
-                "extent": {
-                  "duration": {
-                    "amount": 2,
-                    "unit": "Week"
-                  }
-                },
-                "approximate": false,
-                "use_as": "event",
-                "quote": "for the past two weeks"
-              }
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Jorge Ruiz"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "chest tightness"
+              ]
             }
           ],
-          "event": [
-            "2025-01-20T10:30Z",
-            "2025-02-03T10:30Z",
-            "Day",
-            "for the past two weeks",
-            "SaidAt",
-            false
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "worse when climbing stairs"
+              ]
+            }
           ],
-          "reporter": [
+          "attribution": [
             "entity",
             "Jorge Ruiz"
           ],
-          "outcome": "admitted"
+          "time": {
+            "text": "for the past two weeks",
+            "value": "2025-01-20T10:30Z/2025-02-03T10:30Z",
+            "precision": "day",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
         },
         {
           "surface": "denies",
           "evidence": "denies fever",
-          "slots": [
-            [
-              "entity",
-              "Jorge Ruiz"
-            ],
-            [
-              "literal",
-              "fever"
-            ]
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "negative",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "denies",
+          "definition": "denies fever",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Jorge Ruiz"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "fever"
+              ]
+            }
           ],
-          "times": [
-            "observed_as_of"
-          ],
-          "event": "ObservedAt",
-          "reporter": [
+          "circumstances": [],
+          "attribution": [
             "source_role",
-            "speaker"
-          ],
-          "outcome": "admitted"
+            "creator",
+            {
+              "base_form": "person",
+              "definition": "human participant cited by the source"
+            }
+          ]
         }
       ],
       "used": [
@@ -659,7 +822,11 @@
         "for the past two weeks"
       ],
       "relations": [],
-      "alias": null
+      "alias": null,
+      "source_context": {
+        "created_at": "2025-02-03T10:30:00Z",
+        "creator": "Dr. Amal Haddad"
+      }
     },
     "F05": {
       "findings": [
@@ -676,40 +843,6 @@
         {
           "surface": "goes up",
           "evidence": "Rent for unit 4B goes up from $1,850 to $1,920 starting October 1st",
-          "slots": [
-            [
-              "entity",
-              "unit 4B"
-            ],
-            [
-              "literal",
-              "Rent"
-            ]
-          ],
-          "times": [
-            {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": 32,
-                "unit": "Day",
-                "align": "None",
-                "direction": "Future",
-                "extent": "point",
-                "approximate": false,
-                "use_as": "valid_from",
-                "quote": "starting October 1st"
-              }
-            }
-          ],
-          "event": "NoExpression",
-          "validity": [
-            "2024-10-01T00:00Z",
-            null,
-            "Day",
-            "starting October 1st",
-            "SaidAt",
-            false
-          ],
           "quantities": [
             [
               1850,
@@ -727,47 +860,77 @@
             ]
           ],
           "outcome": "admitted",
-          "kind": "state"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "scheduled",
+          "recurrence": "single",
+          "base_form": "goes up",
+          "definition": "Rent for unit 4B goes up from $1,850 to $1,920 starting October 1st",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "unit 4B"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "Rent"
+              ]
+            }
+          ],
+          "circumstances": [],
+          "time": {
+            "text": "starting October 1st",
+            "value": "2024-10-01T00:00Z/..",
+            "precision": "day",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
         },
         {
           "surface": "included",
           "evidence": "and the parking spot is no longer included",
-          "slots": [
-            [
-              "entity",
-              "unit 4B"
-            ],
-            [
-              "literal",
-              "parking spot"
-            ]
-          ],
-          "times": [
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "negative",
+          "modality": "scheduled",
+          "recurrence": "single",
+          "base_form": "included",
+          "definition": "and the parking spot is no longer included",
+          "roles": [
             {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": 32,
-                "unit": "Day",
-                "align": "None",
-                "direction": "Future",
-                "extent": "point",
-                "approximate": false,
-                "use_as": "valid_from",
-                "quote": "starting October 1st"
-              }
+              "slot": "subject",
+              "value": [
+                "entity",
+                "unit 4B"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "parking spot"
+              ]
             }
           ],
-          "event": "NoExpression",
-          "validity": [
-            "2024-10-01T00:00Z",
-            null,
-            "Day",
-            "starting October 1st",
-            "SaidAt",
-            false
-          ],
-          "outcome": "admitted",
-          "kind": "state"
+          "circumstances": [],
+          "time": {
+            "text": "starting October 1st",
+            "value": "2024-10-01T00:00Z/..",
+            "precision": "day",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
         }
       ],
       "used": [
@@ -775,7 +938,17 @@
         "starting October 1st"
       ],
       "relations": [],
-      "alias": null
+      "alias": null,
+      "source_context": {
+        "created_at": "2024-08-30T17:00:00Z",
+        "creator": "Greta Holm",
+        "audience": [
+          {
+            "agent": "tenant of unit 4B",
+            "primary": true
+          }
+        ]
+      }
     },
     "F06": {
       "findings": [
@@ -788,26 +961,6 @@
         {
           "surface": "terminate",
           "evidence": "Either party may terminate this Agreement on 60 days' written notice",
-          "slots": [
-            [
-              "source_role",
-              "document"
-            ],
-            [
-              "literal",
-              "terminate"
-            ],
-            [
-              "literal",
-              "Either party"
-            ],
-            [
-              "literal",
-              "on 60 days' written notice"
-            ]
-          ],
-          "predicate": "brain:end",
-          "event": "NoExpression",
           "quantities": [
             [
               60,
@@ -817,49 +970,107 @@
               false
             ]
           ],
-          "outcome": "admitted"
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "permitted",
+          "recurrence": "single",
+          "base_form": "terminate",
+          "definition": "bring an agreement to an end",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "this Agreement"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "terminate"
+              ]
+            },
+            {
+              "slot": "participant",
+              "value": [
+                "literal",
+                "Either party"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "on 60 days' written notice"
+              ]
+            }
+          ]
         },
         {
           "surface": "terminate@2",
           "evidence": "except that Supplier may not terminate during the first contract year",
-          "slots": [
-            [
-              "source_role",
-              "document"
-            ],
-            [
-              "literal",
-              "terminate"
-            ],
-            [
-              "literal",
-              "Supplier"
-            ],
-            [
-              4,
-              [
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "negative",
+          "modality": "permitted",
+          "recurrence": "single",
+          "base_form": "terminate",
+          "definition": "bring an agreement to an end",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Supplier"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "terminate"
+              ]
+            },
+            {
+              "slot": "participant",
+              "value": [
+                "literal",
+                "Supplier"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
                 "literal",
                 "during the first contract year"
               ]
-            ]
-          ],
-          "predicate": "brain:end",
-          "times": [
-            {
-              "unanchored": {
-                "quote": "during the first contract year"
-              }
             }
           ],
-          "event": "MissingAnchor",
-          "outcome": "admitted"
+          "time": {
+            "text": "during the first contract year",
+            "value": null,
+            "precision": "day",
+            "zone": "floating",
+            "approximate": false,
+            "anchor": null
+          }
         }
       ],
       "used": [
         "during the first contract year"
       ],
       "relations": [],
-      "alias": null
+      "alias": null,
+      "source_context": {
+        "created_at": "2023-05-15T00:00:00Z",
+        "source": "Supply Agreement"
+      }
     },
     "F07": {
       "findings": [
@@ -880,82 +1091,112 @@
         {
           "surface": "turned down",
           "evidence": "Ana turned down our offer last Friday",
-          "slots": [
-            [
-              "entity",
-              "Ana"
-            ],
-            [
-              "literal",
-              "our offer"
-            ]
-          ],
-          "times": [
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "turned down",
+          "definition": "Ana turned down our offer last Friday",
+          "roles": [
             {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": 0,
-                "unit": "Day",
-                "align": {
-                  "Weekday": 5
-                },
-                "direction": "Past",
-                "extent": "point",
-                "approximate": false,
-                "use_as": "event",
-                "quote": "last Friday"
-              }
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Ana"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "our offer"
+              ]
             }
           ],
-          "event": [
-            "2025-01-10T00:00Z",
-            "2025-01-11T00:00Z",
-            "Day",
-            "last Friday",
-            "SaidAt",
-            false
-          ],
-          "outcome": "admitted"
+          "circumstances": [],
+          "time": {
+            "text": "last Friday",
+            "value": "2025-01-10T00:00Z/2025-01-11T00:00Z",
+            "precision": "day",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
         },
         {
           "surface": "going with",
           "evidence": "she's going with Stripe instead",
-          "slots": [
-            [
-              "entity",
-              "Ana"
-            ],
-            [
-              "entity",
-              "Stripe"
-            ]
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "intended",
+          "recurrence": "single",
+          "base_form": "going with",
+          "definition": "she's going with Stripe instead",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Ana"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Stripe"
+              ]
+            }
           ],
-          "event": "NoExpression",
-          "outcome": "admitted"
+          "circumstances": []
         },
         {
           "surface": "reconsider",
           "evidence": "said she'd reconsider if we could match the remote policy",
-          "slots": [
-            [
-              "entity",
-              "Ana"
-            ],
-            [
-              "literal",
-              "our offer"
-            ],
-            [
-              "literal",
-              "if we could match the remote policy"
-            ]
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "possible",
+          "recurrence": "single",
+          "base_form": "reconsider",
+          "definition": "said she'd reconsider if we could match the remote policy",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Ana"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "our offer"
+              ]
+            }
           ],
-          "event": "NoExpression",
-          "reporter": [
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "if we could match the remote policy"
+              ]
+            }
+          ],
+          "attribution": [
             "source_role",
-            "speaker"
-          ],
-          "outcome": "admitted"
+            "creator",
+            {
+              "base_form": "person",
+              "definition": "human participant cited by the source"
+            }
+          ]
         }
       ],
       "used": [
@@ -964,7 +1205,17 @@
         "last Friday"
       ],
       "relations": [],
-      "alias": null
+      "alias": null,
+      "source_context": {
+        "created_at": "2025-01-17T15:20:00Z",
+        "creator": "Sam Ortiz",
+        "audience": [
+          {
+            "agent": "hiring team",
+            "primary": true
+          }
+        ]
+      }
     },
     "F08": {
       "findings": [
@@ -1005,47 +1256,6 @@
         {
           "surface": "left",
           "evidence": "Truck 12 left the Memphis depot at noon with 18 pallets",
-          "slots": [
-            [
-              "entity",
-              "Truck 12"
-            ],
-            [
-              "literal",
-              "left"
-            ],
-            [
-              3,
-              [
-                "entity",
-                "Memphis depot"
-              ]
-            ]
-          ],
-          "predicate": "brain:move",
-          "times": [
-            {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": 4,
-                "unit": "Hour",
-                "align": "None",
-                "direction": "Past",
-                "extent": "point",
-                "approximate": false,
-                "use_as": "event",
-                "quote": "at noon"
-              }
-            }
-          ],
-          "event": [
-            "2024-12-02T12:00Z",
-            "2024-12-02T13:00Z",
-            "Hour",
-            "at noon",
-            "SaidAt",
-            false
-          ],
           "quantities": [
             [
               18,
@@ -1055,22 +1265,58 @@
               false
             ]
           ],
-          "outcome": "admitted"
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "leave",
+          "definition": "depart from a place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Truck 12"
+              ]
+            },
+            {
+              "slot": "origin",
+              "value": [
+                "entity",
+                "Memphis depot"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "manner",
+              "value": [
+                "literal",
+                "left"
+              ]
+            }
+          ],
+          "time": {
+            "text": "at noon",
+            "value": "2024-12-02T12:00Z/2024-12-02T13:00Z",
+            "precision": "hour",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": {
+              "target": "created_at",
+              "relation": "before",
+              "offset": {
+                "exact": "PT4H"
+              }
+            }
+          }
         },
         {
           "surface": "were for",
           "evidence": "3 of them were for Acme",
-          "slots": [
-            [
-              "literal",
-              "3 of them"
-            ],
-            [
-              "entity",
-              "Acme"
-            ]
-          ],
-          "event": "NoExpression",
           "quantities": [
             [
               3,
@@ -1080,119 +1326,174 @@
               false
             ]
           ],
-          "outcome": "admitted"
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "were for",
+          "definition": "3 of them were for Acme",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "3 of them"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Acme"
+              ]
+            }
+          ],
+          "circumstances": []
         },
         {
           "surface": "dropped",
           "evidence": "will be dropped at their Dallas warehouse tomorrow",
-          "slots": [
-            [
-              "entity",
-              "Truck 12"
-            ],
-            [
-              "literal",
-              "dropped"
-            ],
-            [
-              "literal",
-              "3 of them"
-            ],
-            [
-              4,
-              [
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "scheduled",
+          "recurrence": "single",
+          "base_form": "drop off",
+          "definition": "deliver cargo at a destination",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Truck 12"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "3 of them"
+              ]
+            },
+            {
+              "slot": "destination",
+              "value": [
                 "entity",
                 "Dallas warehouse"
               ]
-            ],
-            [
-              5,
-              [
+            },
+            {
+              "slot": "recipient",
+              "value": [
                 "entity",
                 "Acme"
               ]
-            ]
-          ],
-          "predicate": "brain:move",
-          "times": [
-            {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": 1,
-                "unit": "Day",
-                "align": "None",
-                "direction": "Future",
-                "extent": "point",
-                "approximate": false,
-                "use_as": "event",
-                "quote": "tomorrow"
-              }
             }
           ],
-          "event": [
-            "2024-12-03T00:00Z",
-            "2024-12-04T00:00Z",
-            "Day",
-            "tomorrow",
-            "SaidAt",
-            false
+          "circumstances": [
+            {
+              "slot": "manner",
+              "value": [
+                "literal",
+                "dropped"
+              ]
+            }
           ],
-          "outcome": "admitted"
+          "time": {
+            "text": "tomorrow",
+            "value": "2024-12-03T00:00Z/2024-12-04T00:00Z",
+            "precision": "day",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
         },
         {
           "surface": "the",
           "evidence": "the Memphis depot",
-          "slots": [
-            [
-              "entity",
-              "Memphis depot"
-            ],
-            [
-              "entity",
-              "Memphis"
-            ]
-          ],
-          "predicate": "brain:part_of",
-          "event": "NoExpression",
           "outcome": "admitted",
-          "kind": "relationship"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "be located in",
+          "definition": "lie within a place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Memphis depot"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Memphis"
+              ]
+            }
+          ],
+          "circumstances": []
         },
         {
           "surface": "their",
           "evidence": "their Dallas warehouse",
-          "slots": [
-            [
-              "entity",
-              "Acme"
-            ],
-            [
-              "entity",
-              "Dallas warehouse"
-            ]
-          ],
-          "predicate": "brain:owns",
-          "event": "NoExpression",
           "outcome": "admitted",
-          "kind": "relationship",
-          "compose_predicate": "brain:owned_by"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "own",
+          "definition": "have as a possession",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Acme"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Dallas warehouse"
+              ]
+            }
+          ],
+          "circumstances": []
         },
         {
           "surface": "at@2",
           "evidence": "at their Dallas warehouse",
-          "slots": [
-            [
-              "entity",
-              "Dallas warehouse"
-            ],
-            [
-              "entity",
-              "Dallas"
-            ]
-          ],
-          "predicate": "brain:part_of",
-          "event": "NoExpression",
           "outcome": "admitted",
-          "kind": "relationship"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "be located in",
+          "definition": "lie within a place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Dallas warehouse"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Dallas"
+              ]
+            }
+          ],
+          "circumstances": []
         }
       ],
       "used": [
@@ -1205,24 +1506,12 @@
         "at noon",
         "tomorrow"
       ],
-      "relations": [
-        [
-          "brain:part_of",
-          "Memphis depot",
-          "Memphis"
-        ],
-        [
-          "brain:owns",
-          "Acme",
-          "Dallas warehouse"
-        ],
-        [
-          "brain:part_of",
-          "Dallas warehouse",
-          "Dallas"
-        ]
-      ],
-      "alias": null
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2024-12-02T16:30:00Z",
+        "creator": "dispatcher"
+      }
     },
     "F09": {
       "findings": [
@@ -1251,234 +1540,320 @@
         {
           "surface": "sell",
           "evidence": "Dad didn't actually sell the cabin in Tahoe last spring",
-          "slots": [
-            [
-              "unresolved",
-              "Dad"
-            ],
-            [
-              "entity",
-              "cabin in Tahoe"
-            ]
-          ],
-          "times": [
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "negative",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "sell",
+          "definition": "Dad didn't actually sell the cabin in Tahoe last spring",
+          "roles": [
             {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": 0,
-                "unit": "Month",
-                "align": {
-                  "Season": "Spring"
-                },
-                "direction": "Past",
-                "extent": "point",
-                "approximate": false,
-                "use_as": "event",
-                "quote": "last spring"
-              }
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Dad"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "cabin in Tahoe"
+              ]
             }
           ],
-          "event": [
-            "2023-03-01T00:00Z",
-            "2023-06-01T00:00Z",
-            "Season",
-            "last spring",
-            "SaidAt",
-            false
-          ],
-          "reporter": [
+          "circumstances": [],
+          "attribution": [
             "source_role",
-            "speaker"
+            "creator",
+            {
+              "base_form": "person",
+              "definition": "human participant cited by the source"
+            }
           ],
-          "outcome": "admitted"
+          "time": {
+            "text": "last spring",
+            "value": "2023-03-01T00:00Z/2023-06-01T00:00Z",
+            "precision": "season",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null,
+            "requires_region": true
+          }
         },
         {
           "surface": "listed",
           "evidence": "he only listed it",
-          "slots": [
-            [
-              "unresolved",
-              "Dad"
-            ],
-            [
-              "entity",
-              "cabin in Tahoe"
-            ]
-          ],
-          "times": [
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "listed",
+          "definition": "he only listed it",
+          "roles": [
             {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": 0,
-                "unit": "Month",
-                "align": {
-                  "Season": "Spring"
-                },
-                "direction": "Past",
-                "extent": "point",
-                "approximate": false,
-                "use_as": "event",
-                "quote": "last spring"
-              }
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Dad"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "cabin in Tahoe"
+              ]
             }
           ],
-          "event": [
-            "2023-03-01T00:00Z",
-            "2023-06-01T00:00Z",
-            "Season",
-            "last spring",
-            "SaidAt",
-            false
-          ],
-          "outcome": "admitted"
+          "circumstances": [],
+          "time": {
+            "text": "last spring",
+            "value": "2023-03-01T00:00Z/2023-06-01T00:00Z",
+            "precision": "season",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null,
+            "requires_region": true
+          }
         },
         {
           "surface": "pulled",
           "evidence": "pulled the listing after Mom's surgery in June",
-          "slots": [
-            [
-              "unresolved",
-              "Dad"
-            ],
-            [
-              "literal",
-              "listing"
-            ],
-            [
-              "entity",
-              "cabin in Tahoe"
-            ]
-          ],
-          "times": [
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "pulled",
+          "definition": "pulled the listing after Mom's surgery in June",
+          "roles": [
             {
-              "after_assertion": {
-                "anchor": 3,
-                "quote": "after Mom's surgery in June"
-              }
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Dad"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "listing"
+              ]
+            },
+            {
+              "slot": "participant",
+              "value": [
+                "entity",
+                "cabin in Tahoe"
+              ]
             }
           ],
-          "event": [
-            "2023-06-01T00:00Z",
-            null,
-            "Month",
-            "after Mom's surgery in June",
-            {
-              "AfterAssertion": 3
+          "circumstances": [],
+          "time": {
+            "text": "after Mom's surgery in June",
+            "value": "2023-06-01T00:00Z/..",
+            "precision": "month",
+            "zone": {
+              "offset": "+00:00"
             },
-            false
-          ],
-          "outcome": "admitted"
+            "approximate": false,
+            "anchor": {
+              "target": 4,
+              "relation": "after",
+              "offset": null
+            }
+          }
         },
         {
           "surface": "surgery",
           "evidence": "Mom's surgery in June",
-          "slots": [
-            [
-              "unresolved",
-              "Mom"
-            ]
-          ],
-          "times": [
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "surgery",
+          "definition": "Mom's surgery in June",
+          "roles": [
             {
-              "absolute": {
-                "value": "2023-06-01T00:00Z",
-                "precision": "Month",
-                "use_as": "event",
-                "quote": "in June"
-              }
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Mom"
+              ]
             }
           ],
-          "event": [
-            "2023-06-01T00:00Z",
-            "2023-07-01T00:00Z",
-            "Month",
-            "in June",
-            "Absolute",
-            false
-          ],
-          "outcome": "admitted"
+          "circumstances": [],
+          "time": {
+            "text": "in June",
+            "value": "2023-06-01T00:00Z/2023-07-01T00:00Z",
+            "precision": "month",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
         },
         {
           "surface": "My brother",
           "evidence": "My brother told me",
-          "slots": [
-            [
-              "unresolved",
-              "My brother"
-            ],
-            [
-              "source_role",
-              "speaker"
-            ]
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "my brother",
+          "definition": "My brother told me",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "My brother"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            }
           ],
-          "event": "NoExpression",
-          "outcome": "admitted"
+          "circumstances": []
         },
         {
           "surface": "Dad",
           "evidence": "Dad didn't actually sell",
-          "slots": [
-            [
-              "unresolved",
-              "Dad"
-            ],
-            [
-              "source_role",
-              "speaker"
-            ]
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "dad",
+          "definition": "Dad didn't actually sell",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Dad"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            }
           ],
-          "event": "NoExpression",
-          "outcome": "admitted"
+          "circumstances": []
         },
         {
           "surface": "Mom",
           "evidence": "Mom's surgery",
-          "slots": [
-            [
-              "unresolved",
-              "Mom"
-            ],
-            [
-              "source_role",
-              "speaker"
-            ]
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "mom",
+          "definition": "Mom's surgery",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Mom"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            }
           ],
-          "event": "NoExpression",
-          "outcome": "admitted"
+          "circumstances": []
         },
         {
           "surface": "Dad",
           "evidence": "Dad didn't actually sell the cabin in Tahoe",
-          "slots": [
-            [
-              "unresolved",
-              "Dad"
-            ],
-            [
-              "entity",
-              "cabin in Tahoe"
-            ]
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "dad",
+          "definition": "Dad didn't actually sell the cabin in Tahoe",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Dad"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "cabin in Tahoe"
+              ]
+            }
           ],
-          "event": "NoExpression",
-          "outcome": "admitted"
+          "circumstances": []
         },
         {
           "surface": "in",
           "evidence": "cabin in Tahoe",
-          "slots": [
-            [
-              "entity",
-              "cabin in Tahoe"
-            ],
-            [
-              "entity",
-              "Tahoe"
-            ]
-          ],
-          "predicate": "brain:part_of",
-          "event": "NoExpression",
           "outcome": "admitted",
-          "kind": "relationship"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "be located in",
+          "definition": "lie within a place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "cabin in Tahoe"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Tahoe"
+              ]
+            }
+          ],
+          "circumstances": []
         }
       ],
       "used": [
@@ -1488,14 +1863,18 @@
         "in June",
         "after Mom's surgery in June"
       ],
-      "relations": [
-        [
-          "brain:part_of",
-          "cabin in Tahoe",
-          "Tahoe"
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2023-09-09T19:45:00Z",
+        "creator": "Mei Chen",
+        "audience": [
+          {
+            "agent": "friend",
+            "primary": true
+          }
         ]
-      ],
-      "alias": null
+      }
     },
     "F10": {
       "findings": [
@@ -1520,24 +1899,6 @@
         {
           "surface": "lost",
           "evidence": "Batch 7 of the catalyst lost about 40% activity after two freeze–thaw cycles",
-          "slots": [
-            [
-              "entity",
-              "Batch 7"
-            ],
-            [
-              "literal",
-              "activity"
-            ],
-            [
-              "literal",
-              "after two freeze–thaw cycles"
-            ]
-          ],
-          "times": [
-            "observed_as_of"
-          ],
-          "event": "ObservedAt",
           "quantities": [
             [
               40,
@@ -1554,75 +1915,78 @@
               false
             ]
           ],
-          "outcome": "admitted"
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "lost",
+          "definition": "Batch 7 of the catalyst lost about 40% activity after two freeze–thaw cycles",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Batch 7"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "activity"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "after two freeze–thaw cycles"
+              ]
+            }
+          ]
         },
         {
           "surface": "held steady",
           "evidence": "unlike batch 5, which held steady",
-          "slots": [
-            [
-              "entity",
-              "batch 5"
-            ],
-            [
-              "literal",
-              "activity"
-            ],
-            [
-              "literal",
-              "after two freeze–thaw cycles"
-            ]
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "negative",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "held steady",
+          "definition": "unlike batch 5, which held steady",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "batch 5"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "activity"
+              ]
+            }
           ],
-          "times": [
-            "observed_as_of"
-          ],
-          "event": "ObservedAt",
-          "outcome": "admitted"
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "after two freeze–thaw cycles"
+              ]
+            }
+          ]
         },
         {
           "surface": "switch",
           "evidence": "if this holds for batch 8 we'll switch storage to −80 °C next week",
-          "slots": [
-            [
-              "source_role",
-              "speaker"
-            ],
-            [
-              "entity",
-              "batch 8"
-            ],
-            [
-              "literal",
-              "−80 °C"
-            ],
-            [
-              "literal",
-              "if this holds for batch 8"
-            ]
-          ],
-          "times": [
-            {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": 1,
-                "unit": "Week",
-                "align": "None",
-                "direction": "Future",
-                "extent": "point",
-                "approximate": false,
-                "use_as": "event",
-                "quote": "next week"
-              }
-            }
-          ],
-          "event": [
-            "2025-04-28T00:00Z",
-            "2025-05-05T00:00Z",
-            "Week",
-            "next week",
-            "SaidAt",
-            false
-          ],
           "quantities": [
             [
               -80,
@@ -1632,7 +1996,59 @@
               false
             ]
           ],
-          "outcome": "admitted"
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "possible",
+          "recurrence": "single",
+          "base_form": "switch",
+          "definition": "if this holds for batch 8 we'll switch storage to −80 °C next week",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "batch 8"
+              ]
+            },
+            {
+              "slot": "destination",
+              "value": [
+                "literal",
+                "−80 °C"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "if this holds for batch 8"
+              ]
+            }
+          ],
+          "time": {
+            "text": "next week",
+            "value": "2025-04-28T00:00Z/2025-05-05T00:00Z",
+            "precision": "week",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
         }
       ],
       "used": [
@@ -1642,7 +2058,11 @@
         "next week"
       ],
       "relations": [],
-      "alias": null
+      "alias": null,
+      "source_context": {
+        "created_at": "2025-04-22T13:05:00Z",
+        "creator": "Dr. Kofi Mensah"
+      }
     },
     "F11": {
       "findings": [
@@ -1667,37 +2087,59 @@
         {
           "surface": "is in",
           "evidence": "Harbor Terminal (HT) is in Halifax",
-          "slots": [
-            [
-              "entity",
-              "Harbor Terminal"
-            ],
-            [
-              "entity",
-              "Halifax"
-            ]
-          ],
-          "predicate": "brain:located_in",
-          "event": "NoExpression",
           "outcome": "admitted",
-          "compose_predicate": "brain:contains_place"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "be located in",
+          "definition": "lie within a place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Harbor Terminal"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "location",
+              "value": [
+                "entity",
+                "Halifax"
+              ]
+            }
+          ]
         },
         {
           "surface": "is part of",
           "evidence": "HT is part of North Quay",
-          "slots": [
-            [
-              "entity",
-              "HT@2"
-            ],
-            [
-              "entity",
-              "North Quay"
-            ]
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "be part of",
+          "definition": "be a component of a larger place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "HT@2"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "North Quay"
+              ]
+            }
           ],
-          "predicate": "brain:part_of",
-          "event": "NoExpression",
-          "outcome": "admitted"
+          "circumstances": []
         }
       ],
       "used": [
@@ -1706,23 +2148,15 @@
         "HT@2",
         "North Quay"
       ],
-      "relations": [
-        [
-          "brain:located_in",
-          "Harbor Terminal",
-          "Halifax"
-        ],
-        [
-          "brain:part_of",
-          "Harbor Terminal",
-          "North Quay"
-        ]
-      ],
+      "relations": [],
       "alias": [
         "Harbor Terminal",
         "HT",
         "clinic:Place"
-      ]
+      ],
+      "source_context": {
+        "created_at": "2025-02-10T09:30"
+      }
     },
     "F12": {
       "findings": [
@@ -1735,30 +2169,51 @@
         {
           "surface": "brings",
           "evidence": "My dog Juniper always brings me calm",
-          "slots": [
-            [
-              "entity",
-              "Juniper"
-            ],
-            [
-              "literal",
-              "calm"
-            ],
-            [
-              "source_role",
-              "speaker"
-            ]
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "recurring",
+          "base_form": "bring",
+          "definition": "cause someone to feel",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Juniper"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "calm"
+              ]
+            },
+            {
+              "slot": "participant",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            }
           ],
-          "predicate": "brain:affect",
-          "event": "NoExpression",
-          "outcome": "admitted"
+          "circumstances": []
         }
       ],
       "used": [
         "Juniper"
       ],
       "relations": [],
-      "alias": null
+      "alias": null,
+      "source_context": {
+        "creator": "Ellis Shaw"
+      }
     },
     "F13": {
       "findings": [
@@ -1777,32 +2232,25 @@
         [
           "symptom or clinical sign",
           "hives"
+        ],
+        [
+          "named person",
+          "Dr. Ana Torres"
+        ],
+        [
+          "named person",
+          "Luis Vega"
+        ],
+        [
+          "named thing or product",
+          "cetirizine"
         ]
       ],
       "rows": [
         {
           "surface": "prescribes",
           "evidence": "Dr. Ana Torres prescribes cetirizine 5 mg to Luis Vega for hives",
-          "slots": [
-            [
-              "entity",
-              "Dr. Ana Torres"
-            ],
-            [
-              "entity",
-              "Luis Vega"
-            ],
-            [
-              "entity",
-              "cetirizine"
-            ],
-            [
-              "literal",
-              "5 mg"
-            ]
-          ],
           "predicate": "clinic:prescribes",
-          "event": "NoExpression",
           "quantities": [
             [
               5,
@@ -1812,7 +2260,45 @@
               false
             ]
           ],
-          "outcome": "admitted"
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "prescribe",
+          "definition": "order a medication for a patient",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Dr. Ana Torres"
+              ]
+            },
+            {
+              "slot": "recipient",
+              "value": [
+                "entity",
+                "Luis Vega"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "cetirizine"
+              ]
+            },
+            {
+              "slot": "qualifiers",
+              "value": [
+                "literal",
+                "5 mg"
+              ],
+              "label": "dose"
+            }
+          ],
+          "circumstances": []
         }
       ],
       "used": [
@@ -1827,33 +2313,34 @@
           "Luis Vega"
         ]
       ],
-      "alias": null
+      "alias": null,
+      "source_context": {
+        "created_at": "2025-02-10T09:30Z",
+        "source": {
+          "id": "clinic-fixture-13",
+          "title": "Clinic dossier"
+        }
+      }
     },
     "F13-control": {
-      "findings": [],
+      "findings": [
+        [
+          "named person",
+          "Dr. Ana Torres"
+        ],
+        [
+          "named person",
+          "Luis Vega"
+        ],
+        [
+          "named thing or product",
+          "cetirizine"
+        ]
+      ],
       "rows": [
         {
           "surface": "prescribes",
           "evidence": "Dr. Ana Torres prescribes cetirizine 5 mg to Luis Vega for hives",
-          "slots": [
-            [
-              "unresolved",
-              "Dr. Ana Torres"
-            ],
-            [
-              "unresolved",
-              "Luis Vega"
-            ],
-            [
-              "unresolved",
-              "cetirizine"
-            ],
-            [
-              "literal",
-              "5 mg"
-            ]
-          ],
-          "event": "NoExpression",
           "quantities": [
             [
               5,
@@ -1864,12 +2351,60 @@
             ]
           ],
           "outcome": "admitted",
-          "kind": "relationship"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "prescribe",
+          "definition": "order a medication for a patient",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Dr. Ana Torres"
+              ]
+            },
+            {
+              "slot": "recipient",
+              "value": [
+                "entity",
+                "Luis Vega"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "cetirizine"
+              ]
+            },
+            {
+              "slot": "qualifiers",
+              "value": [
+                "literal",
+                "5 mg"
+              ],
+              "label": "dose"
+            }
+          ],
+          "circumstances": []
         }
       ],
-      "used": [],
+      "used": [
+        "Dr. Ana Torres",
+        "Luis Vega",
+        "cetirizine"
+      ],
       "relations": [],
-      "alias": null
+      "alias": null,
+      "source_context": {
+        "created_at": "2025-02-10T09:30Z",
+        "source": {
+          "id": "clinic-fixture-13",
+          "title": "Clinic dossier"
+        }
+      }
     },
     "stage-controls": {
       "findings": [
@@ -1894,146 +2429,181 @@
         {
           "surface": "Llevé",
           "evidence": "Llevé a 7 Puerto de las Islas del Frente del Sur a Puerto Azul ayer",
-          "slots": [
-            [
-              "source_role",
-              "speaker"
-            ],
-            [
-              "literal",
-              "Llevé"
-            ],
-            [
-              4,
-              [
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "llevar",
+          "definition": "move something to a destination",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            },
+            {
+              "slot": "destination",
+              "value": [
                 "entity",
                 "Puerto Azul"
               ]
-            ]
-          ],
-          "predicate": "brain:move",
-          "times": [
-            {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": 1,
-                "unit": "Day",
-                "align": "None",
-                "direction": "Past",
-                "extent": "point",
-                "approximate": false,
-                "use_as": "event",
-                "quote": "ayer"
-              }
             }
           ],
-          "event": [
-            "2025-03-03",
-            "2025-03-04",
-            "Day",
-            "ayer",
-            "SaidAt",
-            false
+          "circumstances": [
+            {
+              "slot": "manner",
+              "value": [
+                "literal",
+                "Llevé"
+              ]
+            }
           ],
-          "reporter": [
+          "attribution": [
             "source_role",
-            "speaker"
+            "creator",
+            {
+              "base_form": "person",
+              "definition": "human participant cited by the source"
+            }
           ],
-          "outcome": "admitted",
-          "kind": "event"
+          "time": {
+            "text": "ayer",
+            "value": "2025-03-03/2025-03-04",
+            "precision": "day",
+            "zone": "floating",
+            "approximate": false,
+            "anchor": null
+          }
         },
         {
           "surface": "a",
           "evidence": "7 Puerto de las Islas del Frente del Sur a Puerto Azul",
-          "slots": [
-            [
-              "entity",
-              "7 Puerto de las Islas del Frente del Sur"
-            ],
-            [
-              "entity",
-              "Puerto Azul"
-            ]
-          ],
-          "predicate": "brain:located_in",
-          "event": "NoExpression",
           "outcome": "admitted",
-          "kind": "relationship",
-          "compose_predicate": "brain:contains_place"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "estar en",
+          "definition": "lie within a place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "7 Puerto de las Islas del Frente del Sur"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Puerto Azul"
+              ]
+            }
+          ],
+          "circumstances": []
         },
         {
           "surface": "Omití",
           "evidence": "Omití Isla Gris",
-          "slots": [
-            [
-              "unresolved",
-              "Isla Gris"
-            ]
-          ],
-          "event": "NoExpression",
           "outcome": "admitted",
-          "kind": "state"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "omití",
+          "definition": "Omití Isla Gris",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Isla Gris"
+              ]
+            }
+          ],
+          "circumstances": []
         },
         {
           "surface": "ayer",
           "evidence": "Puerto Azul ayer",
-          "slots": [
-            [
-              "entity",
-              "Puerto Azul"
-            ],
-            [
-              "finding",
-              "ayer"
-            ]
-          ],
-          "predicate": "brain:located_in",
-          "event": "NoExpression",
           "outcome": "admitted",
           "downgrade": [
             1,
             "ayer"
           ],
-          "kind": "relationship",
-          "compose_predicate": "brain:contains_place"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "ayer",
+          "definition": "Puerto Azul ayer",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Puerto Azul"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "finding",
+                "ayer"
+              ]
+            }
+          ],
+          "circumstances": []
         },
         {
           "surface": "etiqueta",
           "evidence": "etiqueta final",
-          "slots": [],
-          "times": [
-            {
-              "relative": {
-                "anchor": "SaidAt",
-                "offset": -1,
-                "unit": "Day",
-                "align": "None",
-                "direction": "Past",
-                "extent": "point",
-                "approximate": false,
-                "use_as": "event",
-                "quote": "etiqueta final"
-              }
-            }
-          ],
-          "event": "NoExpression",
           "outcome": "malformed_time",
-          "kind": "state"
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "etiqueta",
+          "definition": "etiqueta final",
+          "roles": [],
+          "circumstances": [],
+          "time": {
+            "text": "etiqueta final",
+            "value": "invalid",
+            "precision": "day",
+            "zone": "floating",
+            "approximate": false,
+            "anchor": null
+          }
         },
         {
           "surface": "Omití",
           "evidence": "Omití Isla Gris",
-          "slots": [
-            [
-              "entity",
-              "Puerto Azul"
-            ]
+          "outcome": "malformed_candidate",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "omití",
+          "definition": "Omití Isla Gris",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Puerto Azul"
+              ]
+            }
           ],
-          "predicate": "brain:located_in",
-          "event": "NoExpression",
-          "outcome": "missing_required_role",
-          "kind": "relationship",
-          "compose_predicate": "brain:contains_place"
+          "circumstances": []
         }
       ],
       "used": [
@@ -2041,15 +2611,14 @@
         "Puerto Azul",
         "ayer"
       ],
-      "relations": [
-        [
-          "brain:located_in",
-          "7 Puerto de las Islas del Frente del Sur",
-          "Puerto Azul"
-        ]
-      ],
+      "relations": [],
       "alias": null,
-      "text": "Llevé a 7 Puerto de las Islas del Frente del Sur a Puerto Azul ayer. Omití Isla Gris y la etiqueta final."
+      "text": "Llevé a 7 Puerto de las Islas del Frente del Sur a Puerto Azul ayer. Omití Isla Gris y la etiqueta final.",
+      "source_context": {
+        "created_at": "2025-03-04T09:15",
+        "creator": "Inés Torres"
+      }
     }
-  }
+  },
+  "user_schema": "namespace clinic\n\ndefine entity_type Clinician { gliner_label: \"named prescribing clinician\" }\ndefine entity_type Patient { gliner_label: \"named patient receiving treatment\" }\ndefine entity_type Medication { gliner_label: \"named medication\" }\ndefine entity_type Symptom { gliner_label: \"symptom or clinical sign\" }\n\ndefine label_group clinical_referents {\n    kind: Entity\n    labels: [\n        clinician: \"named prescribing clinician\" -> Clinician,\n        patient: \"named patient receiving treatment\" -> Patient,\n        medication: \"named medication\" -> Medication,\n        symptom: \"symptom or clinical sign\" -> Symptom\n    ]\n}\n\ndefine relation_type prescribes {\n    from: Clinician\n    to: Patient\n    cardinality: many-to-many\n}\n\ndefine predicate prescribes {\n    kind: Relation\n    subject: Entity<Clinician>\n    object: Entity<Patient>\n    fact_types: [Relationship]\n    roles: [\n        clinician: required Entity<Clinician> slot subject,\n        patient: required Entity<Patient> slot recipient,\n        medication: required Entity<Medication> slot object,\n        dose: required text\n    ]\n    relation: { relation_type: prescribes from_role: clinician to_role: patient }\n}\n"
 }

@@ -11,7 +11,7 @@ use brain_core::nodes::assertion_derivation::{
     ComposeDisposition, ComposeReceiptRow, ComposeRows, DerivationGeneration, DerivationKey,
     DerivationReceipt, DetectFindings, SchemaGenerationId, StageState,
 };
-use brain_core::nodes::relation::RelationQualification;
+use brain_core::nodes::relation::{GenericRelationSlot, RelationQualification};
 use brain_core::nodes::statement::EvidenceSpan;
 use brain_core::nodes::{
     AnchorRelation, Assertion, AssertionKind, AssertionParts, AssertionPredicate, AssertionTime,
@@ -29,6 +29,7 @@ use brain_core::{
     StatementId,
 };
 use brain_metadata::api_keys::bits;
+use brain_metadata::relation::ops::SpaceRelation;
 use brain_metadata::relation::types::relation_type_lookup_by_qname_wtxn;
 use brain_metadata::space_stats::statement_snapshot;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
@@ -37,7 +38,12 @@ use brain_metadata::{
     EventPostingTime, EventProjection, GenerationKeyState, GenerationRootKeys, MetadataDb,
     RelationAttribution, RowScope, SpaceAssertionTable,
 };
-use brain_protocol::ops::assertion_read::CreatedAtView;
+use brain_protocol::connection::handshake::{
+    AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
+};
+use brain_protocol::ops::assertion_read::{
+    AssertionValueView, CreatedAtView, ASSERTION_INSPECT_MAX_ROWS,
+};
 use brain_protocol::ops::graph::GraphEdgeKindWire;
 use brain_protocol::ops::memory::{
     MemoryListDirWire, MemoryListSortWire, MemoryListTimeAxisWire, RecallTraceAdmission,
@@ -45,18 +51,23 @@ use brain_protocol::ops::memory::{
 };
 use brain_protocol::ops::relation::RelationIdentity;
 use brain_protocol::{
-    EncodeRequest, EncodeResponse, EntityTypeListRequest, EvidenceRefWire, GraphFetchRequest,
-    MemoryInspectRequest, MemoryListRequest, RelationGetRequest, RelationListFromRequest,
-    RelationListToRequest, RelationTraverseRequest, RelationView, RequestBody, ResponseBody,
-    SchemaScope, SchemaUploadRequest, SpaceStatusRequest, StatementCreateRequest,
-    StatementKindWire, StatementObjectWire, WaitMode,
+    EncodeRequest, EncodeResponse, EntityTypeListRequest, EvidenceRefWire, Frame,
+    GraphFetchRequest, MemoryInspectRequest, MemoryListRequest, Opcode, RelationGetRequest,
+    RelationListFromRequest, RelationListToRequest, RelationTraverseRequest, RelationView,
+    RequestBody, ResponseBody, SchemaScope, SchemaUploadRequest, SpaceStatusRequest,
+    StatementCreateRequest, StatementKindWire, StatementObjectWire, WaitMode,
 };
 use brain_server::config;
 use brain_storage::wal::Lsn;
+use ciborium::value::Value as Cbor;
 use redb::ReadableTable;
-use support_derived::{active_records, namespace_paths, Client, POLL_DEADLINE, POLL_INTERVAL};
+use support_derived::{
+    active_records, namespace_paths, read_one_frame, Client, FLAG_EOS, POLL_DEADLINE, POLL_INTERVAL,
+};
 use support_exchange::{exchange, hit, recall, request, SESSION, SPACE, SUBJECT};
 use support_harness::Server;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 
 const DISPATCHES: &str = "tenant_exchange:dispatches";
 const COMMISSIONED: &str = "tenant_exchange:commissioned";
@@ -740,7 +751,11 @@ fn seed_event_assertions(
                             None,
                             None,
                             "en".into(),
-                            PredicateResolution::Declared(PredicateId::from(predicate)),
+                            if index == 0 {
+                                PredicateResolution::Open
+                            } else {
+                                PredicateResolution::Declared(PredicateId::from(predicate))
+                            },
                             EVENT_TURN,
                         )
                         .unwrap(),
@@ -762,57 +777,27 @@ fn seed_event_assertions(
                     links: Vec::new(),
                     nested: false,
                     schema_generation: schema,
-                    fallback: Fallback::Declared,
+                    fallback: if index == 0 {
+                        Fallback::Open
+                    } else {
+                        Fallback::Declared
+                    },
                 },
                 EVENT_TURN,
             )
             .expect("valid cited assertion")
         })
         .collect();
-    let receipt = DerivationReceipt::new(
-        StageState::Completed(DetectFindings::new(Vec::new()).unwrap()),
-        StageState::Completed(
-            ComposeRows::new(
-                Vec::new(),
-                Vec::new(),
-                ordinals
-                    .into_iter()
-                    .map(|ordinal| ComposeReceiptRow {
-                        ordinal,
-                        outcome: ComposeDisposition::Decoded,
-                    })
-                    .collect(),
-            )
-            .unwrap(),
-        ),
-        StageState::Completed(
-            AdmitRows::new(
-                ids.into_iter()
-                    .map(|id| AdmitReceiptRow {
-                        ordinal: id.ordinal(),
-                        disposition: AdmissionDisposition::Admitted(id),
-                    })
-                    .collect(),
-                Vec::new(),
-                Vec::new(),
-            )
-            .unwrap(),
-        ),
-    )
-    .unwrap();
-    let set = AssertionSetRows::new(key, source.lsn, schema, assertions, receipt).unwrap();
-    for ((assertion, fact), bounds) in set.rows().zip(facts).zip(times) {
+    let set =
+        AssertionSetRows::new(key, source.lsn, schema, assertions, admitted_receipt(&ids)).unwrap();
+    for (((assertion, fact), predicate), bounds) in set.rows().zip(facts).zip(predicates).zip(times)
+    {
         let source_key =
             EventSourceKey::new(cited, key.generation().get(), assertion.id().ordinal());
-        let PredicateResolution::Declared(predicate) =
-            assertion.assertion().predicate().unwrap().resolution()
-        else {
-            panic!("fixture event predicate must be declared");
-        };
         let event = EventRecord::new(
             EventIdentity::Canonical(EventId::from_source(identity.generation(), source_key)),
             None,
-            predicate,
+            PredicateId::from(predicate),
             EventTimes::new(
                 RecordEventTime::Unresolved {
                     reason: UnresolvedEventTimeReason::Absent,
@@ -838,6 +823,14 @@ fn seed_event_assertions(
     txn.commit().expect("commit assertion fixture");
 
     let read = db.read_txn().expect("persisted posting snapshot");
+    let mut projected = Vec::new();
+    SpaceRelation::new(scope)
+        .visit_generic(&read, actor, true, |edge| {
+            projected.push((edge.origin, edge.ordinal, edge.to));
+            true
+        })
+        .unwrap();
+    assert_eq!(projected, [(ids[0], 1, objects[0])]);
     let page = event_postings(
         &read,
         &EventLookup::Source(memory),
@@ -859,6 +852,193 @@ fn seed_event_assertions(
         assert_eq!(packed.event_time().unwrap().unwrap().bounds, expected);
     }
     ids
+}
+
+fn admitted_receipt(ids: &[AssertionId]) -> DerivationReceipt {
+    DerivationReceipt::new(
+        StageState::Completed(DetectFindings::new(Vec::new()).unwrap()),
+        StageState::Completed(
+            ComposeRows::new(
+                Vec::new(),
+                Vec::new(),
+                ids.iter()
+                    .map(|id| ComposeReceiptRow {
+                        ordinal: id.ordinal(),
+                        outcome: ComposeDisposition::Decoded,
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        ),
+        StageState::Completed(
+            AdmitRows::new(
+                ids.iter()
+                    .copied()
+                    .map(|id| AdmitReceiptRow {
+                        ordinal: id.ordinal(),
+                        disposition: AdmissionDisposition::Admitted(id),
+                    })
+                    .collect(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap(),
+        ),
+    )
+    .unwrap()
+}
+
+const UNSTRUCTURED_TURN: &str = "The relay report is filed.";
+
+fn seed_truncated_inspection(
+    path: &Path,
+    encoded: &EncodeResponse,
+    schema: SchemaGenerationId,
+) -> Vec<AssertionId> {
+    let memory = MemoryId::from_raw(encoded.memory_id);
+    let (identity, db) = fixture_records(path);
+    let txn = db.statement_write_txn().unwrap();
+    let row = txn
+        .open_table(MEMORIES_TABLE)
+        .unwrap()
+        .get(memory.to_be_bytes())
+        .unwrap()
+        .unwrap()
+        .value();
+    let key = DerivationKey::new(memory, DerivationGeneration::new(7).unwrap()).unwrap();
+    let ids: Vec<_> = (1..=ASSERTION_INSPECT_MAX_ROWS as u32 + 1)
+        .map(|ordinal| key.assertion_id(ordinal))
+        .collect();
+    let span = quoted_span(UNSTRUCTURED_TURN, UNSTRUCTURED_TURN);
+    let assertions = ids
+        .iter()
+        .map(|id| {
+            Assertion::new(
+                AssertionParts {
+                    id: id.ordinal(),
+                    text: UNSTRUCTURED_TURN.into(),
+                    span,
+                    predicate: None,
+                    kind: AssertionKind::State,
+                    roles: vec![Role::Content {
+                        value: CitedValue {
+                            value: Value::Literal(UNSTRUCTURED_TURN.into()),
+                            citation: Citation::Span(span),
+                            schema_role: None,
+                        },
+                        question: None,
+                    }],
+                    circumstances: Vec::new(),
+                    polarity: AssertionPolarity::Positive,
+                    modality: AssertionModality::Actual,
+                    recurrence: Recurrence::Single,
+                    attribution: Vec::new(),
+                    links: Vec::new(),
+                    nested: false,
+                    schema_generation: schema,
+                    fallback: Fallback::Unstructured { created_at: None },
+                },
+                UNSTRUCTURED_TURN,
+            )
+            .unwrap()
+        })
+        .collect();
+    let lsn = encoded.lsn;
+    let set = AssertionSetRows::new(key, lsn, schema, assertions, admitted_receipt(&ids)).unwrap();
+    let keys = fixture_payload_keys(path, identity, row.subject());
+    SpaceAssertionTable::for_generation(identity, memory.namespace(), &keys)
+        .put(&txn, &set, row.subject(), Lsn(lsn))
+        .expect("store bounded inspection fixture");
+    txn.commit().unwrap();
+    ids
+}
+
+async fn send_native(
+    stream: &mut TcpStream,
+    stream_id: u32,
+    opcode: Opcode,
+    payload: Vec<u8>,
+) -> Frame {
+    let request = Frame::new(opcode.as_u16(), FLAG_EOS, stream_id, payload);
+    stream.write_all(&request.encode()).await.unwrap();
+    read_one_frame(stream).await
+}
+
+async fn connect_native(server: &Server) -> TcpStream {
+    let mut stream = TcpStream::connect(server.data_plane_addr).await.unwrap();
+    let hello = RequestBody::Hello(HelloPayload {
+        client_id: "assertion-read-contract".into(),
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
+    });
+    stream
+        .write_all(&Frame::new(hello.opcode().as_u16(), FLAG_EOS, 0, hello.encode()).encode())
+        .await
+        .unwrap();
+    assert_eq!(
+        read_one_frame(&mut stream).await.header.opcode_u16(),
+        Opcode::Welcome.as_u16()
+    );
+    let token = server.mint_with_may_act(
+        "svc",
+        *uuid::Uuid::now_v7().as_bytes(),
+        bits::ACT_AS | bits::STANDARD_SPACE,
+        vec![SPACE.namespace.into()],
+    );
+    let auth = RequestBody::Auth(AuthPayload {
+        method: AuthMethod::Token,
+        credentials: AuthCredentials::Token(token),
+    });
+    stream
+        .write_all(&Frame::new(auth.opcode().as_u16(), FLAG_EOS, 0, auth.encode()).encode())
+        .await
+        .unwrap();
+    assert_eq!(
+        read_one_frame(&mut stream).await.header.opcode_u16(),
+        Opcode::AuthOk.as_u16()
+    );
+    stream
+}
+
+async fn native_read(
+    stream: &mut TcpStream,
+    stream_id: u32,
+    request: RequestBody,
+) -> (Cbor, ResponseBody) {
+    let opcode = request.opcode();
+    let response = send_native(
+        stream,
+        stream_id,
+        opcode,
+        support_harness::operation_payload(&request, None),
+    )
+    .await;
+    let opcode = Opcode::from_u16(response.header.opcode_u16()).expect("response opcode");
+    let payload = support_harness::operation_response(&response.payload);
+    (
+        ciborium::from_reader(payload).unwrap(),
+        ResponseBody::decode(opcode, payload).unwrap(),
+    )
+}
+
+fn field<'a>(value: &'a Cbor, name: &str) -> Option<&'a Cbor> {
+    value
+        .as_map()
+        .expect("native STRUCT")
+        .iter()
+        .find_map(|(key, value)| (key.as_text() == Some(name)).then_some(value))
+}
+
+fn wire_assertion_id(value: &Cbor, id: AssertionId) {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&id.memory_id(), &mut bytes).unwrap();
+    let expected_memory: Cbor = ciborium::from_reader(bytes.as_slice()).unwrap();
+    assert_eq!(field(value, "memory_id"), Some(&expected_memory));
+    assert_eq!(
+        field(value, "generation"),
+        Some(&Cbor::from(id.generation().get()))
+    );
+    assert_eq!(field(value, "ordinal"), Some(&Cbor::from(id.ordinal())));
 }
 
 #[test]
@@ -986,7 +1166,7 @@ fn packed_time_keeps_open_bounds_and_civil_precision() {
 }
 
 #[tokio::test]
-async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exchange() {
+async fn native_assertion_read_contract() {
     let data = tempfile::tempdir().expect("isolated native storage");
     let (server, mut client) = boot(data.path()).await;
     let (schema, person_type) = install_schema(&server, &mut client).await;
@@ -1006,9 +1186,7 @@ async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exc
     )
     .unwrap();
     let source = encode(&mut client, EVENT_TURN, Some(&created_at)).await;
-    let neighbour = encode(&mut client, "The relay report is filed.", None)
-        .await
-        .memory_id;
+    let neighbour = encode(&mut client, UNSTRUCTURED_TURN, None).await;
     let early = event_fact(&mut client, source.memory_id, actor, raven).await;
     let late = event_fact(&mut client, source.memory_id, actor, heron).await;
     drop(client);
@@ -1022,21 +1200,41 @@ async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exc
         schema,
     );
 
+    let typed = seed_relations(
+        data.path(),
+        actor,
+        &[(source.memory_id, heron, POSITIVE_ACTUAL)],
+    );
+    let truncated_ids = seed_truncated_inspection(data.path(), &neighbour, schema);
     let (server, mut client) = boot(data.path()).await;
-    let (_, answer) = client
-        .call(RequestBody::MemoryInspect(MemoryInspectRequest {
+    let mut native = connect_native(&server).await;
+    let (raw, answer) = native_read(
+        &mut native,
+        1,
+        RequestBody::MemoryInspect(MemoryInspectRequest {
             memory_id: source.memory_id,
             act_as: SPACE.act_as(SUBJECT),
             trace: true,
-        }))
-        .await;
+        }),
+    )
+    .await;
     let ResponseBody::MemoryInspect(inspected) = answer else {
         panic!("MEMORY_INSPECT failed: {answer:?}");
     };
     assert_eq!(inspected.text, EVENT_TURN);
     let record = inspected.artifact.record.expect("inspected memory record");
     assert_eq!(record.created_at, Some((&created_at).into()));
-    assert!(record.ingested_at > 0);
+    assert_eq!(record.ingested_at, source.ingested_at);
+    let raw_rows = field(field(&raw, "assertion_inspect").unwrap(), "assertions")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(raw_rows.len(), 2);
+    for (row, id) in raw_rows.iter().zip(ids) {
+        wire_assertion_id(field(row, "assertion_id").unwrap(), id);
+        assert!(field(row, "roles").unwrap().is_array());
+        assert!(field(row, "circumstances").unwrap().is_array());
+    }
     let inspection = inspected.assertion_inspect.expect("traced assertion set");
     assert_eq!(
         inspection
@@ -1046,7 +1244,21 @@ async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exc
             .collect::<Vec<_>>(),
         ids
     );
+    assert_eq!(inspection.total_assertions(), 2);
+    assert!(!inspection.truncated());
     let winning_assertion = &inspection.assertions()[1];
+    assert_eq!(winning_assertion.schema_generation_id, schema);
+    let [subject, object] = winning_assertion.roles() else {
+        panic!("expected subject and object");
+    };
+    assert_eq!(subject.slot, brain_core::nodes::StructuralSlot::Subject);
+    assert_eq!(object.slot, brain_core::nodes::StructuralSlot::Object);
+    assert!(
+        matches!(subject.value, AssertionValueView::Entity { id, .. } if id.to_bytes() == actor)
+    );
+    assert!(
+        matches!(object.value, AssertionValueView::Entity { id, .. } if id.to_bytes() == heron)
+    );
     assert_eq!(winning_assertion.text.as_ref(), "Áda commissioned Heron.");
     assert_eq!(
         winning_assertion.span.slice(EVENT_TURN).unwrap(),
@@ -1059,6 +1271,98 @@ async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exc
     assert_eq!(time.precision, TimePrecision::Hour);
     assert!(time.approximate);
     assert_eq!(time.anchor.as_ref().unwrap().target, ids[0]);
+
+    let selector = SPACE.act_as(SUBJECT);
+    let (raw, answer) = native_read(
+        &mut native,
+        3,
+        RequestBody::MemoryInspect(MemoryInspectRequest {
+            memory_id: source.memory_id,
+            act_as: selector.clone(),
+            trace: false,
+        }),
+    )
+    .await;
+    let ResponseBody::MemoryInspect(plain) = answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(plain.memory_id, source.memory_id);
+    assert_eq!(plain.text, EVENT_TURN);
+    assert!(plain.assertion_inspect.is_none());
+    assert!(field(&raw, "assertion_inspect").is_none());
+
+    let (_, answer) = native_read(
+        &mut native,
+        5,
+        RequestBody::MemoryInspect(MemoryInspectRequest {
+            memory_id: neighbour.memory_id,
+            act_as: selector.clone(),
+            trace: true,
+        }),
+    )
+    .await;
+    let ResponseBody::MemoryInspect(truncated) = answer else {
+        panic!("{answer:?}");
+    };
+    let truncated = truncated
+        .assertion_inspect
+        .expect("bounded assertion inspection");
+    assert!(truncated.truncated());
+    assert_eq!(truncated.total_assertions() as usize, truncated_ids.len());
+    assert!(!truncated.assertions().is_empty());
+    assert!(truncated.assertions().len() <= ASSERTION_INSPECT_MAX_ROWS);
+    assert_eq!(
+        truncated
+            .assertions()
+            .iter()
+            .map(|row| row.assertion_id)
+            .collect::<Vec<_>>(),
+        truncated_ids[..truncated.assertions().len()]
+    );
+
+    let (raw, answer) = native_read(
+        &mut native,
+        7,
+        RequestBody::MemoryList(MemoryListRequest {
+            sort: MemoryListSortWire::Created,
+            dir: MemoryListDirWire::Asc,
+            limit: 10,
+            cursor: Vec::new(),
+            kinds: Vec::new(),
+            include_tombstoned: false,
+            time_axis: MemoryListTimeAxisWire::Created,
+            from_unix_nanos: 0,
+            to_unix_nanos: 0,
+            salience_min: 0.0,
+            salience_max: 1.0,
+            text_contains: String::new(),
+            act_as: selector,
+        }),
+    )
+    .await;
+    let ResponseBody::MemoryList(list) = answer else {
+        panic!("{answer:?}");
+    };
+    let [first, second] = list.items.as_slice() else {
+        panic!("two memories: {:?}", list.items);
+    };
+    assert_eq!(
+        (first.memory_id, first.ingested_at),
+        (source.memory_id, source.ingested_at)
+    );
+    assert_eq!(first.created_at, Some((&created_at).into()));
+    assert_eq!(
+        (second.memory_id, second.ingested_at),
+        (neighbour.memory_id, neighbour.ingested_at)
+    );
+    assert_eq!(second.created_at, None);
+    let rows = field(&raw, "items").unwrap().as_array().unwrap();
+    assert!(field(&rows[0], "created_at").is_some());
+    assert_eq!(
+        field(&rows[0], "ingested_at"),
+        Some(&Cbor::from(source.ingested_at))
+    );
+    assert!(field(&rows[1], "created_at").is_none());
 
     let query = brain_protocol::RecallRequest {
         age_bound_unix_nanos: Some(EARLY + MINUTE),
@@ -1079,7 +1383,7 @@ async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exc
     let row = hit(&hits, source.memory_id);
     assert_eq!(row.created_at, Some((&created_at).into()));
     assert_eq!(row.ingested_at, record.ingested_at);
-    exchange(row, &[source.memory_id, neighbour]);
+    exchange(row, &[source.memory_id, neighbour.memory_id]);
     let event = row.promoted_assertion.as_ref().expect("selected event");
     assert_eq!(event.assertion_id, winning_assertion.assertion_id);
     let time = event.time.as_ref().unwrap();
@@ -1097,6 +1401,49 @@ async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exc
     assert_eq!(row.exchange[0].ingested_at, record.ingested_at);
     assert_eq!(row.exchange[1].created_at, None);
     assert!(row.exchange[1].promoted_assertion.is_none());
+
+    for (stream_id, trace) in [(9, false), (11, true)] {
+        let (raw, answer) = native_read(
+            &mut native,
+            stream_id,
+            RequestBody::Recall(brain_protocol::RecallRequest {
+                trace,
+                ..query.clone()
+            }),
+        )
+        .await;
+        let ResponseBody::Recall(answer) = answer else {
+            panic!("{answer:?}");
+        };
+        assert!(answer.is_final);
+        assert_eq!(answer.trace.is_some(), trace);
+        assert_eq!(field(&raw, "trace").is_some(), trace);
+        let promoted = hit(&answer.memories, source.memory_id);
+        assert_eq!(promoted.promoted_assertion.as_ref(), Some(event));
+        assert_eq!(
+            promoted.exchange[0].promoted_assertion.as_ref(),
+            Some(event)
+        );
+        let [row] = field(&raw, "memories")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .as_slice()
+        else {
+            panic!("{raw:?}");
+        };
+        let assertion = field(row, "promoted_assertion").unwrap();
+        wire_assertion_id(field(assertion, "assertion_id").unwrap(), ids[1]);
+        let time = field(assertion, "time").unwrap();
+        assert_eq!(
+            field(time, "text").and_then(Cbor::as_text),
+            Some(EVENT_QUOTES[1])
+        );
+        let members = field(row, "exchange").unwrap().as_array().unwrap();
+        assert_eq!(field(&members[0], "promoted_assertion"), Some(assertion));
+        assert!(field(&members[1], "promoted_assertion").is_none());
+        assert!(field(&members[1], "created_at").is_none());
+    }
 
     let hidden = recall(
         &mut client,
@@ -1128,6 +1475,125 @@ async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exc
     )
     .await
     .is_empty());
+    let (raw, answer) = native_read(
+        &mut native,
+        13,
+        RequestBody::RelationListFrom(RelationListFromRequest {
+            from_entity: actor,
+            relation_type_filter: String::new(),
+            time_range_start_unix_nanos: 0,
+            time_range_end_unix_nanos: 0,
+            include_superseded: false,
+            include_tombstoned: false,
+            limit: 10,
+            cursor: Vec::new(),
+            act_as: SPACE.act_as(SUBJECT),
+        }),
+    )
+    .await;
+    let ResponseBody::RelationListFrom(relations) = answer else {
+        panic!("{answer:?}");
+    };
+    assert!(relations.is_final && relations.next_cursor.is_empty());
+    let typed_relation = relations
+        .items
+        .iter()
+        .find(|row| matches!(row, RelationView::Typed(_)))
+        .expect("typed native projection");
+    assert_relation(typed_relation, &typed[0], actor);
+    let generic_relation = relations
+        .items
+        .iter()
+        .find_map(|row| match row {
+            RelationView::Generic(edge) => Some(edge),
+            RelationView::Typed(_) => None,
+        })
+        .expect("native relation list must include the persisted generic assertion projection");
+    let edge = generic_relation;
+
+    assert_eq!((edge.from_entity, edge.to_entity), (actor, raven));
+    assert_eq!(edge.identity.assertion_id, ids[0]);
+    assert_eq!(edge.identity.ordinal, 1);
+    assert_eq!(edge.identity.label.slot(), GenericRelationSlot::Object);
+    assert_eq!(edge.identity.label.base_form(), "commission");
+    assert_eq!(edge.identity.label.definition(), "put into service");
+    assert_eq!(edge.identity.label.lang(), "en");
+    assert_eq!(relations.items.len(), 2);
+    let relations = field(&raw, "items").unwrap().as_array().unwrap();
+    let generic = relations
+        .iter()
+        .find_map(|item| field(item, "generic"))
+        .expect("generic STRUCT");
+    wire_assertion_id(
+        field(field(generic, "identity").unwrap(), "assertion_id").unwrap(),
+        ids[0],
+    );
+    let typed_row = relations
+        .iter()
+        .find_map(|item| field(item, "typed"))
+        .expect("typed STRUCT");
+    let id = field(field(typed_row, "identity").unwrap(), "relation_id").unwrap();
+    assert_eq!(
+        id.as_bytes().map(Vec::as_slice),
+        Some(typed[0].id.as_slice())
+    );
+
+    let query = RelationListFromRequest {
+        from_entity: actor,
+        relation_type_filter: String::new(),
+        time_range_start_unix_nanos: 0,
+        time_range_end_unix_nanos: 0,
+        include_superseded: false,
+        include_tombstoned: false,
+        limit: 1,
+        cursor: Vec::new(),
+        act_as: SPACE.act_as(SUBJECT),
+    };
+    let (_, first) = native_read(
+        &mut native,
+        15,
+        RequestBody::RelationListFrom(query.clone()),
+    )
+    .await;
+    let ResponseBody::RelationListFrom(first) = first else {
+        panic!("{first:?}");
+    };
+    assert!(matches!(first.items.as_slice(), [RelationView::Typed(_)]));
+    assert_eq!(first.cumulative_count, 1);
+    assert!(!first.next_cursor.is_empty());
+    let (_, second) = native_read(
+        &mut native,
+        17,
+        RequestBody::RelationListFrom(RelationListFromRequest {
+            cursor: first.next_cursor.clone(),
+            ..query.clone()
+        }),
+    )
+    .await;
+    let ResponseBody::RelationListFrom(second) = second else {
+        panic!("{second:?}");
+    };
+    assert_eq!(
+        second.items.as_slice(),
+        &[RelationView::Generic(edge.clone())]
+    );
+    assert_eq!(second.cumulative_count, 1);
+    assert!(second.next_cursor.is_empty());
+    let (_, refused) = native_read(
+        &mut native,
+        19,
+        RequestBody::RelationListFrom(RelationListFromRequest {
+            from_entity: heron,
+            cursor: first.next_cursor,
+            ..query
+        }),
+    )
+    .await;
+    let ResponseBody::Error(refused) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(refused.code, brain_protocol::ErrorCodeWire::InvalidArgument);
+
     drop(client);
     server.stop().await;
 }

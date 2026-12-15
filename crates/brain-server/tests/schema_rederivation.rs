@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use brain_core::bounds::{active, install, space_registry_bounds, MachineBounds};
-use brain_core::nodes::assertion::{Modality, Polarity};
+use brain_core::nodes::{AssertionKind, Polarity, PredicateResolution, StructuralSlot};
 use brain_extractors::{ClassifiedSpan, ClassifierModel, ExtractorError};
 use brain_metadata::api_keys::bits;
 use brain_protocol::codec::opcode::Opcode;
@@ -13,7 +13,7 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload, ServerCapabilities,
 };
 use brain_protocol::envelope::request::SpaceCreateRequest;
-use brain_protocol::ops::assertion_read::AssertionInspectView;
+use brain_protocol::ops::assertion_read::{AssertionFallbackView, AssertionInspectView};
 use brain_protocol::ops::space_state::{SchemaRederivationState, SchemaRederivationStatus};
 use brain_protocol::schema::ops::SchemaValidationErrorWire;
 use brain_protocol::schema::{parse_schema, render_schema};
@@ -40,10 +40,13 @@ use tokio::net::TcpStream;
 
 #[allow(dead_code, unused_imports)]
 mod support_304;
+#[allow(dead_code)]
+mod support_assertions;
 mod support_derived;
 mod support_harness;
 
 use support_304::Provider;
+use support_assertions::{compose_prompt, compose_response, declared_proposal};
 use support_derived::{read_one_frame, Space, FLAG_EOS, POLL_DEADLINE, POLL_INTERVAL};
 
 const NAMESPACE: &str = "tenant_rebuild";
@@ -706,18 +709,6 @@ async fn assert_rejected_upload(client: &mut Client, item: &str, code: &str) {
     }
 }
 
-fn compose_prompt(request: &Value) -> Option<Value> {
-    request["messages"]
-        .as_array()?
-        .iter()
-        .rev()
-        .find_map(|message| {
-            let prompt: Value = serde_json::from_str(message["content"].as_str()?).ok()?;
-            prompt.get("utterance")?;
-            Some(prompt)
-        })
-}
-
 fn fixture_schema(extension: &str) -> brain_protocol::schema::Schema {
     let mut source = parse_schema(INITIAL).unwrap();
     source.items.extend(parse_schema(extension).unwrap().items);
@@ -725,51 +716,40 @@ fn fixture_schema(extension: &str) -> brain_protocol::schema::Schema {
     source
 }
 
-fn unresolved_candidate(prompt: &Value) -> Option<Value> {
+fn open_candidate(prompt: &Value) -> Option<Value> {
     let utterance = prompt["utterance"].as_str()?;
-    let start = utterance.find("joins")?;
-    let span = json!({"start": start, "end": start + "joins".len()});
-    Some(json!({
-        "evidence": [{"span": span}],
-        "reporter": null,
-        "predicate_id": null,
-        "predicate_surface": {"span": span},
-        "fact_type": "state",
-        "polarity": Polarity::Affirmed,
-        "modality": Modality::Actual,
-        "roles": [],
-        "quantities": [],
-        "times": []
-    }))
+    let (subject, _) = utterance.split_once(' ')?;
+    let (_, object) = utterance.rsplit_once(' ')?;
+    let mut row = support_assertions::candidate(utterance, "joins", AssertionKind::State);
+    row["roles"] = json!([
+        {"slot": "subject", "value": support_assertions::literal(utterance, subject)},
+        {"slot": "object", "value": support_assertions::literal(utterance, object)}
+    ]);
+    Some(row)
 }
 
 fn candidate(prompt: &Value, predicate: &str, polarity: Polarity) -> Option<Value> {
     let utterance = prompt["utterance"].as_str()?;
-    let start = utterance.find(predicate)?;
-    let end = start + predicate.len();
+    utterance.find(predicate)?;
     let key = format!("{NAMESPACE}:{predicate}");
-    let predicate = prompt["predicates"]
-        .as_array()?
-        .iter()
-        .find(|p| p["key"] == key)?;
     let findings = prompt["findings"].as_array()?;
     let first = findings.iter().find(|row| row["start"] == 0)?;
     let last = findings.iter().find(|row| row["end"] == utterance.len())?;
-    Some(json!({
-        "evidence": [{"span": {"start": 0, "end": utterance.len()}}],
-        "reporter": null,
-        "predicate_id": predicate["id"],
-        "predicate_surface": {"span": {"start": start, "end": end}},
-        "fact_type": "relationship",
-        "polarity": polarity,
-        "modality": Modality::Actual,
-        "roles": [
-            {"role": predicate["relation"]["from_role"], "value": {"span_id": first["span_id"]}},
-            {"role": predicate["relation"]["to_role"], "value": {"span_id": last["span_id"]}}
+    let mut row = declared_proposal(
+        prompt,
+        &key,
+        predicate,
+        AssertionKind::State,
+        &[
+            ("subject", json!({"entity": {"span_id": first["span_id"]}})),
+            ("object", json!({"entity": {"span_id": last["span_id"]}})),
         ],
-        "quantities": [],
-        "times": []
-    }))
+    )?;
+    row["polarity"] = json!(match polarity {
+        Polarity::Positive => "positive",
+        Polarity::Negative => "negative",
+    });
+    Some(row)
 }
 
 async fn wait_view(client: &mut Client, memory: u128) -> AssertionInspectView {
@@ -835,24 +815,28 @@ async fn schema_rederivation_replaces_assertions_atomically() {
     let first = std::sync::atomic::AtomicBool::new(true);
     let provider = Provider::scripted(move |request| {
         let prompt = compose_prompt(request)?;
-        if let Some(latest) = candidate(&prompt, "fastens", Polarity::Affirmed) {
+        if let Some(latest) = candidate(&prompt, "fastens", Polarity::Positive) {
+            let joined = candidate(&prompt, "joins", Polarity::Positive).unwrap();
             if prompt["utterance"] == SOURCE
                 && first.swap(false, std::sync::atomic::Ordering::Relaxed)
             {
-                current_tx.send(()).unwrap();
+                let predicate_ids = [&latest, &joined].map(|row| {
+                    serde_json::from_value::<brain_core::PredicateId>(
+                        row["predicate"]["resolution"]["declared"].clone(),
+                    )
+                    .unwrap()
+                });
+                current_tx.send(predicate_ids).unwrap();
                 tokio::task::block_in_place(|| publishing.recv_timeout(POLL_DEADLINE)).unwrap();
             }
-            return Some(json!({"candidates": [
-                latest,
-                candidate(&prompt, "joins", Polarity::Affirmed).unwrap()
-            ]}));
+            return Some(compose_response(&prompt, vec![latest, joined]));
         }
-        if let Some(stale) = candidate(&prompt, "brackets", Polarity::Denied) {
+        if let Some(stale) = candidate(&prompt, "brackets", Polarity::Negative) {
             started_tx.send(()).unwrap();
             tokio::task::block_in_place(|| released.recv_timeout(POLL_DEADLINE)).unwrap();
-            return Some(json!({"candidates": [stale]}));
+            return Some(compose_response(&prompt, vec![stale]));
         }
-        Some(json!({"candidates": [unresolved_candidate(&prompt)?]}))
+        Some(compose_response(&prompt, vec![open_candidate(&prompt)?]))
     })
     .await;
     let root = tempfile::tempdir().unwrap();
@@ -867,10 +851,15 @@ async fn schema_rederivation_replaces_assertions_atomically() {
         .encode(TARGET, "C27 joins and brackets and fastens D28")
         .await;
     wait_view(&mut client, forgotten).await;
-    assert_eq!(old.total_assertions(), 1);
-    assert!(old.assertions()[0].predicate.as_ref().is_some_and(
-        |predicate| predicate.resolution == brain_core::nodes::PredicateResolution::Open
-    ));
+    let [open] = old.assertions() else {
+        panic!("{old:?}");
+    };
+    assert_eq!(open.fallback, AssertionFallbackView::Open);
+    let predicate = open.predicate.as_ref().unwrap();
+    assert_eq!(predicate.resolution, PredicateResolution::Open);
+    assert_eq!(predicate.text.as_deref(), Some("joins"));
+    assert_eq!(open.roles()[0].slot, StructuralSlot::Subject);
+    assert_eq!(open.roles()[1].slot, StructuralSlot::Object);
     let initial_generation = client.status(TARGET).await.schema_generation_id();
     assert_eq!(old.assertions()[0].schema_generation_id, initial_generation);
     assert_eq!(
@@ -922,7 +911,7 @@ async fn schema_rederivation_replaces_assertions_atomically() {
     );
     assert_eq!(client.view(memory).await.as_ref(), Some(&old));
     release.send(()).unwrap();
-    tokio::time::timeout(POLL_DEADLINE, current.recv_async())
+    let predicate_ids = tokio::time::timeout(POLL_DEADLINE, current.recv_async())
         .await
         .expect("an obsolete composition must retry against the current schema")
         .unwrap();
@@ -940,15 +929,17 @@ async fn schema_rederivation_replaces_assertions_atomically() {
                 assert_eq!(rows.len(), 2, "{view:?}");
                 assert_eq!(view.total_assertions(), 2);
                 assert!(!view.truncated());
-                for row in rows {
+                for ((row, id), surface) in rows.iter().zip(predicate_ids).zip(["fastens", "joins"])
+                {
                     assert_eq!(row.schema_generation_id, latest_generation);
-                    assert_eq!(row.polarity, brain_core::nodes::Polarity::Positive);
-                    assert!(row.predicate.as_ref().is_some_and(|predicate| matches!(
-                        predicate.resolution,
-                        brain_core::nodes::PredicateResolution::Declared(_)
-                    )));
+                    assert_eq!(row.polarity, Polarity::Positive);
+                    assert_eq!(row.fallback, AssertionFallbackView::Declared);
+                    let predicate = row.predicate.as_ref().unwrap();
+                    assert_eq!(predicate.resolution, PredicateResolution::Declared(id));
+                    assert_eq!(predicate.text.as_deref(), Some(surface));
+                    assert_eq!(row.roles()[0].slot, StructuralSlot::Subject);
+                    assert_eq!(row.roles()[1].slot, StructuralSlot::Object);
                 }
-                assert_ne!(rows[0].predicate, rows[1].predicate);
                 assert_eq!(
                     view.receipt.as_ref().unwrap().schema_generation_id,
                     latest_generation
@@ -1092,10 +1083,10 @@ fn append_synced_activation(path: &Path, memory: u128) {
 async fn restart_distinguishes_a_hint_from_a_synced_activation() {
     let provider = Provider::scripted(|request| {
         let prompt = compose_prompt(request)?;
-        let candidates: Vec<_> = candidate(&prompt, "fastens", Polarity::Affirmed)
+        let candidates: Vec<_> = candidate(&prompt, "fastens", Polarity::Positive)
             .into_iter()
             .collect();
-        Some(json!({"candidates": candidates}))
+        Some(compose_response(&prompt, candidates))
     })
     .await;
     let root = tempfile::tempdir().unwrap();
@@ -1182,16 +1173,16 @@ async fn exhausted_provider_work_is_visible_before_and_after_drainage() {
     let (release, released) = flume::bounded(1);
     let provider = Provider::scripted(move |request| {
         let prompt = compose_prompt(request)?;
-        if let Some(latest) = candidate(&prompt, "fastens", Polarity::Affirmed) {
+        if let Some(latest) = candidate(&prompt, "fastens", Polarity::Positive) {
             if prompt["utterance"] == "P87 fastens Q88" {
                 counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Some(json!("invalid composer response"));
             }
             started_tx.send(()).unwrap();
             tokio::task::block_in_place(|| released.recv_timeout(POLL_DEADLINE)).unwrap();
-            return Some(json!({"candidates": [latest]}));
+            return Some(compose_response(&prompt, vec![latest]));
         }
-        Some(json!({"candidates": []}))
+        Some(compose_response(&prompt, vec![]))
     })
     .await;
     let root = tempfile::tempdir().unwrap();

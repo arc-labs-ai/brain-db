@@ -1,10 +1,11 @@
 //! Exact-space relation reads and relation-create request validation.
 
+use brain_core::nodes::assertion_derivation::{AssertionId, DerivationGeneration, DerivationKey};
 use brain_core::nodes::relation::ValidityInterval;
-use brain_core::{Cardinality, EntityId, Relation, RelationId, RelationTypeId};
+use brain_core::{Cardinality, EntityId, MemoryId, Relation, RelationId, RelationTypeId};
 use brain_metadata::relation::ops::{
     relation_get, relation_get_with_properties, relation_list_from_page, relation_list_to_page,
-    RelationListFilter, RelationOpError,
+    RelationListFilter, RelationOpError, SpaceRelation,
 };
 use brain_metadata::relation::qnames::RelationTypeQnames;
 use brain_metadata::relation::traversal::{
@@ -211,7 +212,10 @@ fn run_list(
         include_tombstoned,
         from_side,
     );
-    let resume_key = decode_relation_cursor(cursor, scope, &filter_sig, entity)?;
+    let resume = decode_relation_cursor(cursor, scope, &filter_sig, entity)?;
+    if !matches!(resume, RelationCursor::Typed(_)) && !type_filter.is_empty() {
+        return Err(OpError::InvalidRequest("malformed cursor".into()));
+    }
     let caller_space = scope.space_id_bytes;
 
     let relation_type = if type_filter.is_empty() {
@@ -249,43 +253,61 @@ fn run_list(
         limit: 0,
     };
 
-    // Page directly from the edge index: seek strictly past the cursor,
-    // apply tombstone / current filters in the walk, and return one page
-    // plus whether more remain. No 1000-row window, so relations past
-    // 1000 are reachable and each page costs one page's worth of scan.
-    let page = if from_side {
-        relation_list_from_page(
-            rtxn,
-            scope,
-            entity,
-            &filter,
-            include_tombstoned,
-            resume_key,
-            limit as usize,
-        )
-    } else {
-        relation_list_to_page(
-            rtxn,
-            scope,
-            entity,
-            &filter,
-            include_tombstoned,
-            resume_key,
-            limit as usize,
-        )
+    let mut out = Vec::new();
+    if let RelationCursor::Typed(resume_key) = resume {
+        let page = if from_side {
+            relation_list_from_page(
+                rtxn,
+                scope,
+                entity,
+                &filter,
+                include_tombstoned,
+                resume_key,
+                limit as usize,
+            )
+        } else {
+            relation_list_to_page(
+                rtxn,
+                scope,
+                entity,
+                &filter,
+                include_tombstoned,
+                resume_key,
+                limit as usize,
+            )
+        }
+        .map_err(map_relation_op_error)?;
+        out.reserve(page.rows.len());
+        let mut qnames = RelationTypeQnames::new();
+        for row in &page.rows {
+            out.push(RelationView::Typed(project_view(rtxn, &mut qnames, row)));
+        }
+        if let (true, Some(key)) = (page.has_more, page.last_key) {
+            let count = out.len() as u32;
+            return Ok((out, count, encode_relation_cursor(scope, &filter_sig, &key)));
+        }
     }
-    .map_err(map_relation_op_error)?;
 
-    let mut qnames = RelationTypeQnames::new();
-    let mut out = Vec::with_capacity(page.rows.len());
-    for r in &page.rows {
-        out.push(RelationView::Typed(project_view(rtxn, &mut qnames, r)));
+    let mut next_cursor = Vec::new();
+    if relation_type.is_none() {
+        let after = match resume {
+            RelationCursor::Typed(_) => None,
+            RelationCursor::Generic(after) => after,
+        };
+        let mut last = after;
+        SpaceRelation::new(scope)
+            .visit_generic_after(rtxn, entity, from_side, after, |row| {
+                if out.len() == limit as usize {
+                    next_cursor = encode_generic_cursor(scope, &filter_sig, entity, last);
+                    return false;
+                }
+                last = Some((row.origin, row.ordinal));
+                out.push(RelationView::from(&row));
+                true
+            })
+            .map_err(map_relation_op_error)?;
     }
     let count = out.len() as u32;
-    let next_cursor = match (page.has_more, page.last_key) {
-        (true, Some(k)) => encode_relation_cursor(scope, &filter_sig, &k),
-        _ => Vec::new(),
-    };
     Ok((out, count, next_cursor))
 }
 
@@ -302,6 +324,14 @@ fn run_list(
 /// `namespace_id(4) + space_id(16) + filter_sig(8)` then the
 /// variable-length raw edge key.
 const RELATION_CURSOR_HEADER: usize = 4 + 16 + 8;
+const GENERIC_CURSOR: u8 = 0xff;
+const GENERIC_POSITION_BYTES: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelationCursor<'a> {
+    Typed(Option<&'a [u8]>),
+    Generic(Option<(AssertionId, u32)>),
+}
 
 fn relation_list_filter_signature(
     type_filter: &str,
@@ -332,14 +362,54 @@ fn encode_relation_cursor(scope: brain_metadata::RowScope, sig: &[u8; 8], key: &
     out
 }
 
+fn encode_generic_cursor(
+    scope: brain_metadata::RowScope,
+    sig: &[u8; 8],
+    anchor: EntityId,
+    after: Option<(AssertionId, u32)>,
+) -> Vec<u8> {
+    let mut key = [0u8; 17 + GENERIC_POSITION_BYTES];
+    key[0] = GENERIC_CURSOR;
+    key[1..17].copy_from_slice(&anchor.to_bytes());
+    let Some((origin, ordinal)) = after else {
+        return encode_relation_cursor(scope, sig, &key[..17]);
+    };
+    key[17..33].copy_from_slice(&origin.memory_id().to_be_bytes());
+    key[33..41].copy_from_slice(&origin.generation().get().to_be_bytes());
+    key[41..45].copy_from_slice(&origin.ordinal().to_be_bytes());
+    key[45..49].copy_from_slice(&ordinal.to_be_bytes());
+    encode_relation_cursor(scope, sig, &key)
+}
+
+fn decode_generic_position(raw: &[u8], anchor: EntityId) -> Option<Option<(AssertionId, u32)>> {
+    let (_, payload) = raw.split_first()?;
+    let (endpoint, position) = payload.split_at_checked(16)?;
+    if endpoint != anchor.to_bytes() {
+        return None;
+    }
+    if position.is_empty() {
+        return Some(None);
+    }
+    if position.len() != GENERIC_POSITION_BYTES {
+        return None;
+    }
+    let memory = MemoryId::from_be_bytes(position[..16].try_into().ok()?);
+    let generation =
+        DerivationGeneration::new(u64::from_be_bytes(position[16..24].try_into().ok()?)).ok()?;
+    let key = DerivationKey::new(memory, generation).ok()?;
+    let assertion = key.assertion_id(u32::from_be_bytes(position[24..28].try_into().ok()?));
+    let ordinal = u32::from_be_bytes(position[28..32].try_into().ok()?);
+    Some(Some((assertion, ordinal)))
+}
+
 fn decode_relation_cursor<'a>(
     cursor: &'a [u8],
     scope: brain_metadata::RowScope,
     sig: &[u8; 8],
     anchor: EntityId,
-) -> Result<Option<&'a [u8]>, OpError> {
+) -> Result<RelationCursor<'a>, OpError> {
     if cursor.is_empty() {
-        return Ok(None);
+        return Ok(RelationCursor::Typed(None));
     }
     if cursor.len() <= RELATION_CURSOR_HEADER {
         return Err(OpError::InvalidRequest("malformed cursor".into()));
@@ -357,6 +427,11 @@ fn decode_relation_cursor<'a>(
         ));
     }
     let raw = &cursor[RELATION_CURSOR_HEADER..];
+    if raw.first() == Some(&GENERIC_CURSOR) {
+        return decode_generic_position(raw, anchor)
+            .map(RelationCursor::Generic)
+            .ok_or_else(|| OpError::InvalidRequest("malformed cursor".into()));
+    }
     let key = brain_metadata::tables::edge::EdgeKey::decode(raw)
         .map_err(|_| OpError::InvalidRequest("malformed cursor".into()))?;
     if key.from != brain_core::NodeRef::Entity(anchor)
@@ -365,12 +440,12 @@ fn decode_relation_cursor<'a>(
     {
         return Err(OpError::InvalidRequest("malformed cursor".into()));
     }
-    Ok(Some(raw))
+    Ok(RelationCursor::Typed(Some(raw)))
 }
 
 #[cfg(test)]
 mod cursor_tests {
-    use super::{decode_relation_cursor, encode_relation_cursor};
+    use super::{decode_relation_cursor, encode_relation_cursor, RelationCursor};
     use brain_core::{EdgeKindRef, EntityId, NodeRef};
     use brain_metadata::{tables::edge::EdgeKey, RowScope};
 
@@ -389,7 +464,7 @@ mod cursor_tests {
         let cursor = encode_relation_cursor(scope, &sig, &key);
         assert_eq!(
             decode_relation_cursor(&cursor, scope, &sig, anchor).unwrap(),
-            Some(key.as_slice())
+            RelationCursor::Typed(Some(key.as_slice()))
         );
         assert!(decode_relation_cursor(&cursor[..cursor.len() - 1], scope, &sig, anchor).is_err());
     }

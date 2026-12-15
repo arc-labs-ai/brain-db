@@ -52,25 +52,13 @@ impl Script {
         let completions = Arc::new(Mutex::new(HashMap::<String, Completion>::new()));
         let replies = Arc::clone(&completions);
         let provider = Provider::scripted_with_delay(delay, move |request| {
-            let prompt: Value = request["messages"]
-                .as_array()?
-                .iter()
-                .filter(|message| message["role"] == "user")
-                .find_map(|message| serde_json::from_str(message["content"].as_str()?).ok())?;
+            let prompt = compose_prompt(request)?;
             let text = prompt["utterance"].as_str()?;
             let replies = replies.lock().unwrap();
-            let mut candidates = replies.get(text).expect(text)(&prompt);
-            for (index, candidate) in candidates.iter_mut().enumerate() {
-                let Some(row) = candidate.as_object_mut() else {
-                    continue;
-                };
-                row.insert("id".into(), json!(index + 1));
-                row.insert(
-                    "schema_generation".into(),
-                    prompt["schema_generation"].clone(),
-                );
-            }
-            Some(json!({"candidates": candidates}))
+            Some(compose_response(
+                &prompt,
+                replies.get(text).expect(text)(&prompt),
+            ))
         })
         .await;
         Self {
@@ -240,6 +228,34 @@ pub fn quote(text: &str, surface: &str) -> Span {
     .unwrap()
 }
 
+pub fn compose_prompt(request: &Value) -> Option<Value> {
+    request["messages"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find_map(|message| {
+            if message["role"] != "user" {
+                return None;
+            }
+            let prompt: Value = serde_json::from_str(message["content"].as_str()?).ok()?;
+            prompt.get("utterance")?.as_str()?;
+            Some(prompt)
+        })
+}
+
+pub fn compose_response(prompt: &Value, mut candidates: Vec<Value>) -> Value {
+    let generation = prompt["schema_generation"]
+        .as_str()
+        .expect("pinned schema generation");
+    for (index, candidate) in candidates.iter_mut().enumerate() {
+        if let Some(row) = candidate.as_object_mut() {
+            row.insert("id".into(), json!(index + 1));
+            row.insert("schema_generation".into(), json!(generation));
+        }
+    }
+    json!({"candidates": candidates})
+}
+
 pub fn finding(prompt: &Value, surface: &str) -> Value {
     let span = quote(prompt["utterance"].as_str().unwrap(), surface);
     let row = prompt["findings"]
@@ -252,17 +268,23 @@ pub fn finding(prompt: &Value, surface: &str) -> Value {
 }
 
 pub fn candidate(text: &str, surface: &str, kind: AssertionKind) -> Value {
+    let mut row = cited_candidate(text, text, kind);
+    row["predicate"] = json!({
+        "base_form": surface, "definition": surface, "text": surface,
+        "span": quote(text, surface), "lang": "en", "resolution": "open"
+    });
+    row
+}
+
+pub fn cited_candidate(text: &str, evidence: &str, kind: AssertionKind) -> Value {
     let kind = match kind {
         AssertionKind::Event => "event",
         AssertionKind::State => "state",
     };
     json!({
-        "text": text,
-        "span": {"start": 0, "end": text.len()},
-        "predicate": {
-            "base_form": surface, "definition": surface, "text": surface,
-            "span": quote(text, surface), "lang": "en", "resolution": "open"
-        },
+        "text": evidence,
+        "span": quote(text, evidence),
+        "predicate": null,
         "kind": kind,
         "roles": [],
         "circumstances": [],
@@ -282,12 +304,22 @@ pub fn declared_candidate(
     kind: AssertionKind,
     bindings: &[(&str, Value)],
 ) -> Value {
+    declared_proposal(prompt, key, surface, kind, bindings)
+        .unwrap_or_else(|| panic!("active predicate {key}"))
+}
+
+pub fn declared_proposal(
+    prompt: &Value,
+    key: &str,
+    surface: &str,
+    kind: AssertionKind,
+    bindings: &[(&str, Value)],
+) -> Option<Value> {
     let declaration = prompt["predicates"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["key"] == key)
-        .unwrap_or_else(|| panic!("active predicate {key}"));
+        .find(|row| row["key"] == key)?;
     let text = prompt["utterance"].as_str().unwrap();
     let mut candidate = candidate(text, surface, kind);
     candidate["predicate"]["base_form"] = json!(key.split_once(':').unwrap().1);
@@ -310,7 +342,7 @@ pub fn declared_candidate(
         };
         candidate[field].as_array_mut().unwrap().push(filler);
     }
-    candidate
+    Some(candidate)
 }
 
 pub fn literal(text: &str, surface: &str) -> Value {

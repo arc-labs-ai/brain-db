@@ -266,21 +266,30 @@ impl<'a> GenerationRecords<'a> {
         }
         let limits = SchemaSnapshotLimits::EMBEDDED;
         let snapshot = read_active_schema_snapshot(self.txn, identity, self.scope, limits)?;
-        let entity_bindings = self
-            .txn
-            .open_table(ENTITY_TYPES_BY_SCOPE_TABLE)
+        let (mut has_entities, mut has_predicates, mut has_relations) = (false, false, false);
+        for declaration in snapshot.declarations() {
+            match declaration {
+                SchemaItem::EntityType(_) => has_entities = true,
+                SchemaItem::Predicate(_) => has_predicates = true,
+                SchemaItem::RelationType(_) => has_relations = true,
+                _ => {}
+            }
+        }
+        let entity_bindings = has_entities
+            .then(|| self.txn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE))
+            .transpose()
             .map_err(MetadataDbError::from)?;
-        let entity_rows = self
-            .txn
-            .open_table(ENTITY_TYPES_TABLE)
+        let entity_rows = has_entities
+            .then(|| self.txn.open_table(ENTITY_TYPES_TABLE))
+            .transpose()
             .map_err(MetadataDbError::from)?;
-        let predicate_bindings = self
-            .txn
-            .open_table(PREDICATES_BY_SCOPE_TABLE)
+        let predicate_bindings = has_predicates
+            .then(|| self.txn.open_table(PREDICATES_BY_SCOPE_TABLE))
+            .transpose()
             .map_err(MetadataDbError::from)?;
-        let relation_bindings = self
-            .txn
-            .open_table(RELATION_TYPES_BY_SCOPE_TABLE)
+        let relation_bindings = has_relations
+            .then(|| self.txn.open_table(RELATION_TYPES_BY_SCOPE_TABLE))
+            .transpose()
             .map_err(MetadataDbError::from)?;
         let mut entities = BTreeMap::new();
         let mut predicates = BTreeMap::new();
@@ -305,11 +314,15 @@ impl<'a> GenerationRecords<'a> {
                         .ok_or_else(missing)?
                         .raw();
                     let id = entity_bindings
+                        .as_ref()
+                        .ok_or_else(missing)?
                         .get((namespace, space, local))
                         .map_err(MetadataDbError::from)?
                         .ok_or_else(missing)?
                         .value();
                     let entity = entity_rows
+                        .as_ref()
+                        .ok_or_else(missing)?
                         .get(id)
                         .map_err(MetadataDbError::from)?
                         .map(|row| row.value())
@@ -319,6 +332,8 @@ impl<'a> GenerationRecords<'a> {
                 }
                 SchemaItem::Predicate(_) => {
                     let id = predicate_bindings
+                        .as_ref()
+                        .ok_or_else(missing)?
                         .get((space, name.as_str()))
                         .map_err(MetadataDbError::from)?
                         .ok_or_else(missing)?
@@ -331,6 +346,8 @@ impl<'a> GenerationRecords<'a> {
                 }
                 SchemaItem::RelationType(_) => {
                     let id = relation_bindings
+                        .as_ref()
+                        .ok_or_else(missing)?
                         .get((space, name.as_str()))
                         .map_err(MetadataDbError::from)?
                         .ok_or_else(missing)?

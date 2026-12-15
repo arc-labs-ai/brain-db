@@ -733,10 +733,11 @@ fn parse_predicate_role(pair: Pair<'_, Rule>) -> Result<PredicateRoleDef, ParseE
             let name = token.as_str();
             structural_slot_from_name(name).ok_or_else(|| {
                 let (line, col) = token.line_col();
-                ParseError::Syntax {
+                ParseError::InvalidStructuralSlot {
                     line,
                     col,
-                    message: format!("unknown structural slot {name:?}"),
+                    field: "slot",
+                    value: name.to_owned(),
                 }
             })
         })

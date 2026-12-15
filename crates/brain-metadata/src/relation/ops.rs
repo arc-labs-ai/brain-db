@@ -291,8 +291,22 @@ impl SpaceRelation {
         txn: &ReadTransaction,
         entity: EntityId,
         outgoing: bool,
+        include: impl FnMut(GenericRelation) -> bool,
+    ) -> Result<(), RelationOpError> {
+        self.visit_generic_after(txn, entity, outgoing, None, include)
+    }
+
+    /// Seek past the last returned assertion edge in the endpoint index.
+    pub fn visit_generic_after(
+        &self,
+        txn: &ReadTransaction,
+        entity: EntityId,
+        outgoing: bool,
+        after: Option<(AssertionId, u32)>,
         mut include: impl FnMut(GenericRelation) -> bool,
     ) -> Result<(), RelationOpError> {
+        use std::ops::Bound::{Excluded, Included};
+
         let endpoints = match txn.open_table(GENERIC_RELATIONS_BY_ENDPOINT) {
             Ok(table) => table,
             Err(TableError::TableDoesNotExist(_)) => return Ok(()),
@@ -306,9 +320,14 @@ impl SpaceRelation {
         }
         let scope = self.scope_key();
         let endpoint = entity.to_bytes();
-        let first = (scope, endpoint, outgoing, FIRST_ORIGIN, 0);
-        let last = (scope, endpoint, outgoing, LAST_ORIGIN, u32::MAX);
-        for entry in endpoints.range(first..=last)? {
+        let first = match after {
+            Some((origin, ordinal)) => {
+                Excluded((scope, endpoint, outgoing, origin_key(origin), ordinal))
+            }
+            None => Included((scope, endpoint, outgoing, FIRST_ORIGIN, 0)),
+        };
+        let last = Included((scope, endpoint, outgoing, LAST_ORIGIN, u32::MAX));
+        for entry in endpoints.range((first, last))? {
             let (key, _) = entry?;
             let (_, _, _, origin, ordinal) = key.value();
             let value = relations

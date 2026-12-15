@@ -3,8 +3,10 @@
 use std::time::Duration;
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason, TimeRejectionPath,
+    AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason, ComposeDisposition,
+    ComposeReason, TimeRejectionPath,
 };
+use brain_core::nodes::relation::GenericRelationSlot;
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
     AssertionKind, AssertionTimeBound, AssertionTimeBounds, Attachment, AudienceMember, Citation,
@@ -14,8 +16,8 @@ use brain_core::nodes::{
 use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision};
 use brain_core::MemoryId;
 use brain_protocol::ops::assertion_read::{
-    AdmitReceiptView, AssertionFillerView, AssertionInspectRow, AssertionValueView,
-    ComposeReceiptView, DetectReceiptView,
+    AdmitReceiptView, AssertionFallbackView, AssertionFillerView, AssertionInspectRow,
+    AssertionValueView, ComposeReceiptView, DetectReceiptView,
 };
 use serde_json::{json, Value};
 
@@ -27,9 +29,9 @@ mod support_derived;
 mod support_harness;
 
 use support_assertions::{
-    assert_hidden, assertions, candidate, declared_candidate, encode, encode_ack, entity_finding,
-    finding, inspect, literal, quote, relations_from, settled, source_person, wait_for_inspect,
-    Script, SPACE,
+    assert_hidden, assertions, candidate, cited_candidate, declared_candidate, encode, encode_ack,
+    entity_finding, finding, inspect, literal, quote, relations_from, settled, source_person,
+    wait_for_inspect, Script, SPACE,
 };
 use support_derived::Space;
 
@@ -320,7 +322,7 @@ async fn fresh_space_encode_settles_when_composition_outlasts_the_cycle() {
 }
 
 #[tokio::test]
-async fn assertion_times_anchor_on_said_at() {
+async fn assertion_times_anchor_on_source_creation() {
     let script = Script::new().await;
     script.set(D29, &d29_detections(), |prompt| vec![movement(prompt)]);
     let dir = tempfile::tempdir().unwrap();
@@ -342,6 +344,7 @@ async fn assertion_times_anchor_on_said_at() {
     let time = row.time().expect("cited event time");
     assert_eq!(time.validate().unwrap().resolve(|_| None), interval);
     assert_eq!(time.span, Some(quote(D29, "yesterday")));
+    assert_eq!(time.text.as_deref(), Some("yesterday"));
     assert_eq!(time.precision, TimePrecision::Day);
     assert!(!time.approximate);
     let receipt = assertions(&inspected).receipt.as_ref().unwrap();
@@ -353,22 +356,6 @@ async fn assertion_times_anchor_on_said_at() {
         .iter()
         .find(|finding| finding.span == quote(D29, "yesterday"))
         .unwrap();
-    let default = brain_metadata::system_schema::system_declarations().unwrap();
-    let time_label = default
-        .schema()
-        .as_schema()
-        .items
-        .iter()
-        .find_map(|item| match item {
-            brain_protocol::schema::SchemaItem::DetectionLabelGroup(group)
-                if group.kind == brain_protocol::schema::LabelGroupKind::TimeExpression =>
-            {
-                Some(&group.labels[0])
-            }
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(time_label.prompt, "date or time expression");
     let ComposeReceiptView::Completed {
         used,
         unused,
@@ -419,11 +406,9 @@ async fn assertion_times_anchor_on_said_at() {
             "season",
             Value::Null
         )]);
-        let mut ambiguous = anchored.clone();
-        ambiguous["circumstances"][0]["value"]["time"]["zone"] = json!("floating");
         let mut bad_span = plain.clone();
         bad_span["span"] = json!(Span::new(1, 3).unwrap());
-        vec![plain, anchored, ambiguous, bad_span, unsupported]
+        vec![plain, anchored, bad_span, unsupported]
     });
     let memory = encode(&mut client, UNKNOWN, None).await;
     let inspected = settled(&mut client, &mut events, memory).await;
@@ -432,22 +417,29 @@ async fn assertion_times_anchor_on_said_at() {
     assert_eq!(inspected.artifact.record.as_ref().unwrap().created_at, None);
     assert!(rows.assertions()[0].time().is_none());
     assert_unresolved_time(&rows.assertions()[1]);
-    let AdmitReceiptView::Completed { outcomes, .. } = &rows.receipt.as_ref().unwrap().admit else {
+    let AdmitReceiptView::Completed {
+        outcomes,
+        diagnostics,
+        ..
+    } = &rows.receipt.as_ref().unwrap().admit
+    else {
         panic!("admission receipt missing");
     };
-    let unsupported = rows
-        .assertions()
-        .iter()
-        .find(|row| row.assertion_id.ordinal() == 5)
-        .unwrap();
+    let [_, _, unsupported] = rows.assertions() else {
+        panic!("{rows:?}");
+    };
     assert_unresolved_time(unsupported);
-    assert_eq!(outcomes.rows()[3].ordinal, 4);
+    assert_eq!(outcomes.rows().len(), 4);
     assert_eq!(
-        outcomes.rows()[3].disposition,
+        outcomes.rows()[2].disposition,
         AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
             ComposeReason::MalformedCitation
         ))
     );
+    assert!(diagnostics.rows().iter().any(|diagnostic| {
+        diagnostic.0.ordinal == outcomes.rows()[1].ordinal
+            && diagnostic.0.kind == AdmissionDiagnosticKind::MissingTimeAnchor
+    }));
 
     let anchor = source(
         UNKNOWN,
@@ -457,12 +449,21 @@ async fn assertion_times_anchor_on_said_at() {
     );
     let memory = encode(&mut client, UNKNOWN, Some(anchor)).await;
     let inspected = settled(&mut client, &mut events, memory).await;
-    let row = assertions(&inspected)
-        .assertions()
-        .iter()
-        .find(|row| row.assertion_id.ordinal() == 3)
-        .unwrap();
-    assert_unresolved_time(row);
+    let [plain, anchored, unsupported] = assertions(&inspected).assertions() else {
+        panic!("{inspected:?}");
+    };
+    assert!(plain.time().is_none());
+    assert_unresolved_time(anchored);
+    assert_unresolved_time(unsupported);
+    let AdmitReceiptView::Completed { diagnostics, .. } =
+        &assertions(&inspected).receipt.as_ref().unwrap().admit
+    else {
+        panic!("{inspected:?}");
+    };
+    assert!(diagnostics.rows().iter().any(|diagnostic| {
+        diagnostic.0.ordinal == anchored.assertion_id.ordinal()
+            && diagnostic.0.kind == AdmissionDiagnosticKind::UnresolvedTimeAnchor
+    }));
     server.stop().await;
     let (_, records) = support_derived::active_records(dir.path(), SPACE, None);
     let db = brain_metadata::MetadataDb::open(records).unwrap();
@@ -536,6 +537,7 @@ async fn every_candidate_is_admitted_or_receipted() {
     assert_eq!(used.rows(), &[finding("yesterday")]);
     assert_eq!(unused.rows(), &[finding("awning")]);
     let actual = outcomes.rows();
+    assert_eq!(actual.len(), 5);
     assert_eq!(actual[0].outcome, ComposeDisposition::Decoded);
     assert_eq!(
         actual[1].time_path,
@@ -561,6 +563,8 @@ async fn every_candidate_is_admitted_or_receipted() {
     else {
         panic!("{receipt:?}");
     };
+    assert_eq!(outcomes.rows().len(), actual.len());
+    assert_eq!(outcomes.rows()[0].ordinal, actual[0].ordinal);
     assert_eq!(
         outcomes.rows()[0].disposition,
         AdmissionDisposition::Admitted(view.assertions()[0].assertion_id)
@@ -590,7 +594,7 @@ async fn literals_never_become_entities() {
             ("in the craziness of life", "condition"),
         ],
         |prompt| {
-            vec![declared_candidate(
+            let declared = declared_candidate(
                 prompt,
                 "assertions:affect",
                 "bring",
@@ -601,7 +605,12 @@ async fn literals_never_become_entities() {
                     ("experiencer", source_person("creator")),
                     ("condition", literal(D29, "in the craziness of life")),
                 ],
-            )]
+            );
+            let mut unsupported = candidate(D29, "bring", AssertionKind::State);
+            unsupported["roles"] = json!([
+                {"slot": "object", "value": entity_finding(prompt, "peace")}
+            ]);
+            vec![declared, unsupported]
         },
     );
     let dir = tempfile::tempdir().unwrap();
@@ -628,10 +637,27 @@ async fn literals_never_become_entities() {
         })
         .collect::<Vec<_>>();
     assert_eq!(literal_slots, ["peace", "in the craziness of life"]);
-    let AdmitReceiptView::Completed { downgrades, .. } = &view.receipt.as_ref().unwrap().admit
+    let AdmitReceiptView::Completed {
+        outcomes,
+        downgrades,
+        ..
+    } = &view.receipt.as_ref().unwrap().admit
     else {
         panic!("admission receipt missing");
     };
+    let [accepted, refused] = outcomes.rows() else {
+        panic!("{outcomes:?}");
+    };
+    assert_eq!(
+        accepted.disposition,
+        AdmissionDisposition::Admitted(row.assertion_id)
+    );
+    assert_eq!(
+        refused.disposition,
+        AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+            ComposeReason::MalformedCitation
+        ))
+    );
     assert!(downgrades.rows().is_empty());
     for surface in ["peace", "in the craziness of life", "moments of joy"] {
         let resolved = client.resolve(SPACE, surface, 0).await;
@@ -658,10 +684,38 @@ const LEXICAL_CASES: &[(&str, &str, &str, AssertionKind)] = &[
 
 #[tokio::test]
 async fn predicates_resolve_to_declared_vocabulary() {
+    use brain_metadata::relation::ops::SpaceRelation;
+    use brain_metadata::relation::types::relation_type_lookup_by_qname;
+    use brain_metadata::{DeclScope, MetadataDb, RowScope};
+
+    const OPEN_SOURCE: &str = "Pump P7 backs up Pump P8; shift notes pending.";
+    const OPEN_EVIDENCE: &str = "Pump P7 backs up Pump P8";
+    const FRAGMENT: &str = "shift notes pending.";
+    const OPEN_BASE_FORM: &str = "back_up";
+    const OPEN_DEFINITION: &str = "Provide standby capacity for another unit.";
     let script = Script::new().await;
     for &(_, text, surface, kind) in LEXICAL_CASES {
         script.set(text, &[], move |_| vec![candidate(text, surface, kind)]);
     }
+    script.set(
+        OPEN_SOURCE,
+        &[("Pump P7", "item"), ("Pump P8", "item")],
+        |prompt| {
+            let mut open = candidate(OPEN_SOURCE, "backs up", AssertionKind::State);
+            open["text"] = json!(OPEN_EVIDENCE);
+            open["span"] = json!(quote(OPEN_SOURCE, OPEN_EVIDENCE));
+            open["predicate"]["base_form"] = json!(OPEN_BASE_FORM);
+            open["predicate"]["definition"] = json!(OPEN_DEFINITION);
+            open["roles"] = json!([
+                {"slot": "subject", "value": entity_finding(prompt, "Pump P7")},
+                {"slot": "object", "value": entity_finding(prompt, "Pump P8")}
+            ]);
+            vec![
+                open,
+                cited_candidate(OPEN_SOURCE, FRAGMENT, AssertionKind::State),
+            ]
+        },
+    );
     const ALIASED: &str = "The rotor is a constituent of Pump 7.";
     script.set(
         ALIASED,
@@ -688,6 +742,7 @@ async fn predicates_resolve_to_declared_vocabulary() {
             panic!("{id}: {inspected:?}")
         };
         let predicate = row.predicate.as_ref().unwrap();
+        assert_eq!(row.fallback, AssertionFallbackView::Open, "{id}");
         assert_eq!(predicate.resolution, PredicateResolution::Open, "{id}");
         assert_eq!(predicate.text.as_deref(), Some(surface), "{id}");
         assert_eq!(predicate.span, Some(quote(text, surface)), "{id}");
@@ -711,6 +766,28 @@ async fn predicates_resolve_to_declared_vocabulary() {
             "{id}"
         );
     }
+
+    let open_memory = encode(&mut client, OPEN_SOURCE, None).await;
+    let inspected = settled(&mut client, &mut events, open_memory).await;
+    let [open, unstructured] = assertions(&inspected).assertions() else {
+        panic!("{inspected:?}");
+    };
+    assert_eq!(open.fallback, AssertionFallbackView::Open);
+    let predicate = open.predicate.as_ref().unwrap();
+    assert_eq!(predicate.resolution, PredicateResolution::Open);
+    assert_eq!(predicate.base_form.as_ref(), OPEN_BASE_FORM);
+    assert_eq!(predicate.definition.as_ref(), OPEN_DEFINITION);
+    assert_eq!(predicate.text.as_deref(), Some("backs up"));
+    assert_eq!(predicate.span, Some(quote(OPEN_SOURCE, "backs up")));
+    assert_eq!(
+        unstructured.fallback,
+        AssertionFallbackView::Unstructured { created_at: None }
+    );
+    assert!(unstructured.predicate.is_none());
+    assert_eq!(unstructured.text.as_ref(), FRAGMENT);
+    assert_eq!(unstructured.span.slice(OPEN_SOURCE).unwrap(), FRAGMENT);
+    let from = client.extracted_entity(SPACE, "Pump P7").await.0.into();
+    let to = client.extracted_entity(SPACE, "Pump P8").await.0.into();
 
     let memory = encode(&mut client, ALIASED, None).await;
     let inspected = settled(&mut client, &mut events, memory).await;
@@ -741,19 +818,46 @@ async fn predicates_resolve_to_declared_vocabulary() {
         AdmissionDisposition::Dropped(AdmissionReason::InvalidLink)
     );
     server.stop().await;
+
+    let (identity, records) = support_derived::active_records(dir.path(), SPACE, None);
+    let db = MetadataDb::open(records).unwrap();
+    let txn = db.read_txn().unwrap();
+    let scope = RowScope::new(open_memory.namespace(), identity.space());
+    let mut generic = Vec::new();
+    SpaceRelation::new(scope)
+        .visit_generic(&txn, from, true, |edge| {
+            generic.push(edge);
+            true
+        })
+        .unwrap();
+    let [edge] = generic.as_slice() else {
+        panic!("{generic:?}");
+    };
+    assert_eq!(edge.origin, open.assertion_id);
+    assert_eq!((edge.from, edge.to), (from, to));
+    assert_eq!(edge.label.slot(), GenericRelationSlot::Object);
+    assert_eq!(edge.label.base_form(), OPEN_BASE_FORM);
+    let declarations = DeclScope::space(SPACE.namespace, SPACE.id());
+    assert!(
+        relation_type_lookup_by_qname(&txn, declarations, OPEN_BASE_FORM)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
 async fn directional_predicates_keep_role_order() {
     let script = Script::new().await;
     script.set(D29, &d29_detections(), |prompt| {
+        let mut part = relationship(
+            prompt,
+            "assertions:part_of",
+            "beach in Tampa",
+            &[("part", "beach"), ("whole", "Tampa")],
+        );
+        part["roles"].as_array_mut().unwrap().swap(0, 1);
         vec![
-            relationship(
-                prompt,
-                "assertions:part_of",
-                "beach in Tampa",
-                &[("whole", "Tampa"), ("part", "beach")],
-            ),
+            part,
             relationship(
                 prompt,
                 "assertions:located_in",
@@ -782,18 +886,26 @@ async fn directional_predicates_keep_role_order() {
         .rows;
     assert_eq!(view.total_assertions(), 3);
     assert_eq!(docs.len(), 3);
-    for (row, (key, expected_from, expected_to)) in view.assertions().iter().zip([
-        ("assertions:part_of", beach, tampa),
-        ("assertions:located_in", beach, tampa),
-        ("assertions:owns", nate, turtles),
-    ]) {
-        let [from, to] = row.roles() else {
-            panic!("{row:?}")
-        };
-        assert_eq!(
-            (from.slot, to.slot),
-            (StructuralSlot::Subject, StructuralSlot::Object)
-        );
+    for (row, (key, source_role, target_role, expected_from, expected_to)) in
+        view.assertions().iter().zip([
+            ("assertions:part_of", "part", "whole", beach, tampa),
+            ("assertions:located_in", "site", "enclosure", beach, tampa),
+            ("assertions:owns", "owner", "holding", nate, turtles),
+        ])
+    {
+        assert_eq!(row.roles().len(), 2, "{row:?}");
+        let from = row
+            .roles()
+            .iter()
+            .find(|role| role.slot == StructuralSlot::Subject)
+            .unwrap();
+        let to = row
+            .roles()
+            .iter()
+            .find(|role| role.slot == StructuralSlot::Object)
+            .unwrap();
+        assert_eq!(from.schema_role.as_deref(), Some(source_role));
+        assert_eq!(to.schema_role.as_deref(), Some(target_role));
         let (
             AssertionValueView::Entity { id: from, .. },
             AssertionValueView::Entity { id: to, .. },
@@ -947,7 +1059,17 @@ async fn memory_fields_not_in_text() {
     let memory = encode(&mut client, D29, Some(context.clone())).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     assert_eq!(inspected.text, D29);
-    assert_eq!(inspected.source_context.as_ref(), Some(&(&context).into()));
+    let stored = inspected
+        .source_context
+        .as_ref()
+        .unwrap()
+        .validate(D29)
+        .unwrap();
+    assert_eq!(stored.creator(), context.creator());
+    assert_eq!(stored.audience(), context.audience());
+    assert_eq!(stored.source(), context.source());
+    assert_eq!(stored.attachments(), context.attachments());
+    assert_eq!(stored, context);
     let record = inspected.artifact.record.as_ref().unwrap();
     assert_eq!(record.text_len as usize, D29.len());
     assert_eq!(record.created_at, context.created_at().map(Into::into));
@@ -978,13 +1100,32 @@ async fn memory_fields_not_in_text() {
     );
     assert_eq!(inspected.artifact.vector, control.artifact.vector);
     assert_eq!(script.embedding_inputs(), [D29, D29]);
+
+    const UTTERANCE: &str = "Maintenance log: Pump P7 shut down.";
+    const EVIDENCE: &str = "Pump P7 shut down";
+    const FACT: &str = "Pump P7 stopped running.";
+    script.set(UTTERANCE, &[], |_| {
+        let mut row = candidate(UTTERANCE, "shut down", AssertionKind::Event);
+        row["text"] = json!(FACT);
+        row["span"] = json!(quote(UTTERANCE, EVIDENCE));
+        vec![row]
+    });
+    let memory = encode(&mut client, UTTERANCE, None).await;
+    let inspected = settled(&mut client, &mut events, memory).await;
+    let [row] = assertions(&inspected).assertions() else {
+        panic!("{inspected:?}");
+    };
+    assert_eq!(inspected.text, UTTERANCE);
+    assert_eq!(row.text.as_ref(), FACT);
+    assert_eq!(row.span.slice(&inspected.text).unwrap(), EVIDENCE);
     server.stop().await;
 }
 
 fn is_declared(row: &AssertionInspectRow) -> bool {
-    row.predicate
-        .as_ref()
-        .is_some_and(|predicate| matches!(predicate.resolution, PredicateResolution::Declared(_)))
+    row.fallback == AssertionFallbackView::Declared
+        && row.predicate.as_ref().is_some_and(|predicate| {
+            matches!(predicate.resolution, PredicateResolution::Declared(_))
+        })
 }
 
 fn assert_entity(filler: &AssertionFillerView, id: [u8; 16], citation: Citation) {

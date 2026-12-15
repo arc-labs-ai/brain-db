@@ -13,14 +13,15 @@ use brain_core::nodes::assertion_derivation::{
     ComposeReceiptRow, ComposeWindowFailure, ComposedAssertions, ComposedCandidate,
     DerivationAttemptContext, DerivationGeneration, DerivationKey, DetectFailure, DetectedMatch,
     DetectedSpans, DowngradeReason, ProposedTime, ProposedTimeUse, SlotDowngrade, SpanId,
-    StageState, TimeRejectionPath,
+    StageState, TimeRejectionPath, MAX_DERIVATION_CANDIDATES,
 };
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
     AnchorOffset, AnchorRelation, AssertionKind, AssertionPredicate, AssertionTime,
-    AssertionTimeBound, AssertionTimeBounds, Citation, Modality as AssertionModality,
-    Polarity as AssertionPolarity, PredicateResolution, Recurrence, SourceContext,
-    SourceContextParts, StructuralSlot, Value as AssertionValue, Zone,
+    AssertionTimeBound, AssertionTimeBounds, AttributionBasis, Citation, CreatedAt, LinkKind,
+    Modality as AssertionModality, Polarity as AssertionPolarity, PredicateResolution,
+    QuantityValue, Question, Recurrence, SourceContext, SourceContextParts, StructuralSlot,
+    Value as AssertionValue, Zone,
 };
 use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision};
 use brain_core::{
@@ -41,7 +42,7 @@ use brain_extractors::framework::assertion_stages::{
     DetectInput, DetectLimits, DetectPort,
 };
 use brain_extractors::framework::item::composition;
-use brain_extractors::llm::LlmComposer;
+use brain_extractors::llm::{LlmComposer, ResponseSchema};
 use brain_extractors::ExtractorError;
 use brain_llm::{client::LlmFuture, FixedResolver, LlmClient, LlmRequest, LlmResponse};
 use brain_metadata::db::SPACE_RECORDS_OWNER_TABLE;
@@ -1451,6 +1452,500 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
 
 const LONG_TURN: &str =
     "Lúna supplies R7 on 2040-03-10. The weather turned unexpectedly. It supplies Q8 the next day.";
+
+const CONTRACT_TURN: &str =
+    "Lúna supplies R7: 5–6 crates, 2040-03-10. Llegará mañana. Avis de dépôt pour le lot R7.";
+const CONTRACT_WINDOWS: [&str; 3] = [
+    "Lúna supplies R7: 5–6 crates, 2040-03-10. ",
+    "Llegará mañana. ",
+    "Avis de dépôt pour le lot R7.",
+];
+
+struct ContractProvider {
+    predicate: PredicateId,
+    clock: Value,
+    replies: [Vec<(Value, bool)>; 3],
+    calls: AtomicUsize,
+}
+
+impl LlmClient for ContractProvider {
+    fn complete(&self, request: LlmRequest) -> LlmFuture<'_> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let prompt: Value = serde_json::from_str(&request.messages[0].content).unwrap();
+            let utterance = prompt["utterance"].as_str().unwrap();
+            let window = CONTRACT_WINDOWS
+                .iter()
+                .position(|text| *text == utterance)
+                .unwrap();
+            assert_eq!(
+                prompt["window"]["start"],
+                quote_in(CONTRACT_TURN, utterance).start()
+            );
+            if self.clock.is_null() {
+                assert_eq!(prompt["source"], Value::Null);
+            } else {
+                assert_eq!(prompt["source"]["created_at"], self.clock);
+                assert!(prompt["source"].get("ingested_at").is_none());
+                assert!(prompt["source"].get("said_at").is_none());
+            }
+            let [predicate] = prompt["predicates"].as_array().unwrap().as_slice() else {
+                panic!("expected only the uploaded predicate");
+            };
+            assert_eq!(predicate["id"], json!(self.predicate));
+            assert_eq!(predicate["key"], PREDICATE);
+            assert_eq!(predicate["aliases"], json!(["provides"]));
+            assert_eq!(
+                predicate["definition"],
+                "Supply from a supplier to a component."
+            );
+            assert_eq!(predicate["roles"][0]["slot"], "subject");
+            assert_eq!(predicate["roles"][1]["slot"], "object");
+            assert!(predicate["roles"][0]["value_kinds"][0]["entity_type"].is_number());
+            assert!(predicate["roles"][1]["value_kinds"][0]["entity_type"].is_number());
+
+            let contract = request.response_schema.unwrap();
+            let (instruction, printed_schema) = request.system_blocks[0]
+                .text
+                .split_once("\nResponse JSON Schema:\n")
+                .unwrap();
+            for descriptor in [
+                "absolute half-open UTF-8 byte offsets",
+                "attribution chain",
+                "alias first, then by definition and compatible role values",
+                "open resolution when no declaration fits",
+                "null predicate, cited literal content and any grounded about topics",
+                "Mark a proposition as nested",
+                "created_at as the anchor target",
+                "Add window.start to byte offsets",
+            ] {
+                assert!(instruction.contains(descriptor), "{descriptor}");
+            }
+            assert_eq!(
+                serde_json::from_str::<Value>(printed_schema).unwrap(),
+                contract
+            );
+            assert_eq!(
+                contract["properties"]["candidates"]["maxItems"],
+                prompt["max_candidates"]
+            );
+            let defs = &contract["$defs"];
+            assert_eq!(
+                defs["candidate"]["properties"]["schema_generation"]["enum"],
+                json!([prompt["schema_generation"]])
+            );
+            assert_eq!(
+                defs["predicate"]["properties"]["resolution"]["anyOf"][1]["properties"]["declared"]
+                    ["enum"],
+                json!([self.predicate])
+            );
+            assert_eq!(
+                defs["time"]["properties"]["anchor"]["anyOf"][0]["properties"]["target"]["anyOf"]
+                    [1]["enum"],
+                json!(["created_at"])
+            );
+            let schema = ResponseSchema::compile(contract).unwrap();
+            let rows: Vec<_> = self.replies[window]
+                .iter()
+                .map(|(row, schema_valid)| {
+                    let mut row = row.clone();
+                    row["schema_generation"] = prompt["schema_generation"].clone();
+                    let doc = json!({"candidates": [row]});
+                    let validated = schema.validate(&doc.to_string());
+                    if *schema_valid {
+                        assert_eq!(validated.unwrap(), doc);
+                    } else {
+                        assert!(validated.is_err(), "{doc}");
+                    }
+                    row
+                })
+                .collect();
+            Ok(LlmResponse {
+                content: json!({"candidates": rows}).to_string(),
+                truncated: false,
+                tokens_in: 1,
+                tokens_out: 1,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                cost_micro_usd: 0,
+                model_version: self.model().into(),
+            })
+        })
+    }
+
+    fn model(&self) -> &str {
+        "scripted-provider"
+    }
+
+    fn model_id_hash(&self) -> u64 {
+        brain_llm::client::model_id_hash(self.model())
+    }
+}
+
+fn compose_contract_windows(
+    owner: &OwnerFixture,
+    source: Option<&SourceContext>,
+    max_candidates: usize,
+    replies: [Vec<(Value, bool)>; 3],
+) -> (ComposedAssertions, DetectedSpans) {
+    let findings = DetectInput {
+        text: CONTRACT_TURN,
+        ..owner.detect_input()
+    }
+    .complete(
+        owner
+            .matches()
+            .into_iter()
+            .map(|mut finding| {
+                finding.span = quote_in(CONTRACT_TURN, finding.span.slice(TURN).unwrap());
+                finding
+            })
+            .collect(),
+    )
+    .unwrap();
+    let input = ComposeInput::new(
+        CONTRACT_TURN,
+        source,
+        &findings,
+        owner.schema(),
+        deadline(),
+        ComposeStageLimits {
+            max_document_bytes: 8192,
+            candidates: ComposeLimits {
+                max_candidates,
+                ..COMPOSE_LIMITS
+            },
+        },
+    )
+    .unwrap();
+    let clock = source.map_or(Value::Null, |_| {
+        json!({"value": {"civil": CivilDateTime::new(2040, 3, 9, 0, 0, 0, 0).unwrap()},
+            "precision": TimePrecision::Day, "zone": "floating"})
+    });
+    let script = Arc::new(ContractProvider {
+        predicate: owner.predicate(),
+        clock,
+        replies,
+        calls: AtomicUsize::new(0),
+    });
+    let resolver = FixedResolver::new(script.clone());
+    let composed = block_on(compose_windows(
+        &LlmComposer::new(&resolver, "fixture", None),
+        input,
+        ComposeWindowLimits::new(42, 3, 2),
+        Duration::from_secs(30),
+        |_| std::future::pending(),
+    ))
+    .unwrap();
+    assert_eq!(script.calls.load(Ordering::Relaxed), CONTRACT_WINDOWS.len());
+    assert_eq!(
+        composed.schema_generation_id(),
+        owner.schema().schema_generation_id()
+    );
+    (composed.into_value(), findings.into_value())
+}
+
+fn contract_relation(owner: &OwnerFixture) -> Value {
+    let mut row = wire_relation(
+        CONTRACT_TURN,
+        CONTRACT_WINDOWS[0].trim_end(),
+        quote_in(CONTRACT_TURN, "supplies"),
+        owner.predicate(),
+        41,
+        1,
+    );
+    for role in row["roles"].as_array_mut().unwrap() {
+        role["value"]["entity"]["proposed_type"] = Value::Null;
+    }
+    row
+}
+
+fn contract_fragment(id: u32, text: &str) -> Value {
+    let span = quote_in(CONTRACT_TURN, text);
+    json!({
+        "id": id, "text": text, "span": span, "kind": "state", "predicate": null,
+        "roles": [{"slot": "content", "question": null,
+            "value": {"literal": {"text": text, "citation": span}}}],
+        "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
+        "attribution": [], "links": [], "nested": false
+    })
+}
+
+fn contract_arrival(id: u32) -> Value {
+    let mut row = contract_fragment(id, CONTRACT_WINDOWS[1].trim_end());
+    row["kind"] = json!("event");
+    row["predicate"] = json!({"base_form": "llegar", "definition": "alcanzar el destino",
+        "text": "Llegará", "span": quote_in(CONTRACT_TURN, "Llegará"), "lang": "es",
+        "resolution": "open"});
+    row["roles"] = json!([]);
+    row
+}
+
+#[test]
+fn compose_contract_agrees_across_windows() {
+    let owner = OwnerFixture::with_uploaded_schema();
+    let source = SourceContext::new(
+        SourceContextParts {
+            created_at: Some(
+                CreatedAt::new(day(9), TimePrecision::Day, Some(Zone::Floating)).unwrap(),
+            ),
+            creator: Some(SourceIdentity::new("Lúna".into()).unwrap()),
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: Some("en".into()),
+            region: None,
+            segments: Vec::new(),
+        },
+        CONTRACT_TURN,
+    )
+    .unwrap();
+    let span = |text| quote_in(CONTRACT_TURN, text);
+    let mut supply = contract_relation(&owner);
+    supply["roles"].as_array_mut().unwrap().push(json!({
+        "slot": "content", "question": {"which": "quantity"},
+        "value": {"assertion": {"id": 9, "citation": span("5–6 crates")}}
+    }));
+    supply["circumstances"] = json!([
+        {"slot": "quantity", "value": {"quantity": {
+            "range": {"low": "5", "high": "6"}, "unit": {"text": "crates", "code": null},
+            "property": "crate count", "of": {"role": "object"}, "approximate": false,
+            "subset_of": null, "inferred": false, "derived": false,
+            "spans": {"value": span("5–6"), "unit": span("crates"), "of": span("R7")},
+            "citation": span("5–6 crates")
+        }}},
+        wire_time("2040-03-10", json!({"span_id": 2}), Some("2040-03-10"), Value::Null),
+    ]);
+    supply["attribution"] = json!([
+        {"agent": {"entity": {"span_id": 0}}, "basis": "observed", "span": span("Lúna")},
+        {"agent": "creator", "basis": "reported", "span": null}
+    ]);
+    supply["links"] = json!([{"kind": "supports", "target": 9}]);
+    let mut nested = contract_fragment(9, "5–6 crates");
+    nested["nested"] = json!(true);
+    let mut arrival = contract_arrival(1);
+    arrival["circumstances"] = json!([wire_time(
+        "mañana",
+        json!(span("mañana")),
+        None,
+        json!({"target": "created_at", "relation": "after", "offset": {"exact": "P1D"}}),
+    )]);
+    let mut fragment = contract_fragment(1, CONTRACT_WINDOWS[2]);
+    fragment["roles"].as_array_mut().unwrap().push(json!({
+        "slot": "about", "value": {"entity": {"span_id": 1, "proposed_type": null}}
+    }));
+    let (composed, findings) = compose_contract_windows(
+        &owner,
+        Some(&source),
+        4,
+        [
+            vec![(supply, true), (nested, true)],
+            vec![(arrival, true)],
+            vec![(fragment, true)],
+        ],
+    );
+    let receipt = composed.receipt_rows(&findings).unwrap();
+    assert!(receipt.window_failures().is_empty());
+    assert_eq!(receipt.used(), &[SpanId(0), SpanId(1), SpanId(2)]);
+    let [supply, nested, arrival, fragment] = composed.as_slice() else {
+        panic!("{composed:?}");
+    };
+    fn parts(row: &ComposedCandidate) -> &AssertionCandidateParts {
+        match &row.outcome {
+            CandidateOutcome::Decoded(candidate) => candidate.parts(),
+            CandidateOutcome::Rejected(reason) => {
+                panic!("proposal {} refused: {reason}", row.ordinal)
+            }
+        }
+    }
+    let supply = parts(supply);
+    assert_eq!(
+        supply.predicate.as_ref().unwrap().sense.resolution(),
+        PredicateResolution::Declared(owner.predicate())
+    );
+    assert!(matches!(&supply.roles[2], CandidateRole::Content {
+        question: Some(Question::Which(StructuralSlot::Quantity)),
+        value: CandidateSlot::Assertion { target: CandidateRef::Local(id), .. }
+    } if *id == nested.ordinal));
+    assert_eq!(supply.links[0].kind, LinkKind::Supports);
+    assert_eq!(supply.links[0].target, CandidateRef::Local(nested.ordinal));
+    assert_eq!(
+        supply
+            .attribution
+            .iter()
+            .map(|step| step.basis)
+            .collect::<Vec<_>>(),
+        [AttributionBasis::Observed, AttributionBasis::Reported]
+    );
+    let CandidateSlot::Quantity { value, .. } = supply.circumstances[0].value() else {
+        panic!("expected a quantity");
+    };
+    assert_eq!(
+        value.parts().value,
+        QuantityValue::Range {
+            low: "5".into(),
+            high: "6".into()
+        }
+    );
+    assert_eq!(
+        value.parts().spans.value,
+        Some(CitationRef::Text(span("5–6")))
+    );
+    assert_eq!(value.parts().unit.text.as_ref(), "crates");
+    assert_eq!(
+        value.parts().spans.unit,
+        Some(CitationRef::Text(span("crates")))
+    );
+    assert_eq!(value.parts().spans.of, Some(CitationRef::Text(span("R7"))));
+    let CandidateSlot::Time(absolute) = supply.circumstances[1].value() else {
+        panic!("expected absolute time");
+    };
+    assert_eq!(absolute.value().value(), Some("2040-03-10"));
+    assert_eq!(absolute.citation(), Some(CitationRef::Finding(SpanId(2))));
+    assert_eq!(absolute.usage(), &ProposedTimeUse::Standalone);
+    assert!(parts(nested).nested);
+    let arrival = parts(arrival);
+    assert_eq!(
+        arrival.predicate.as_ref().unwrap().sense.resolution(),
+        PredicateResolution::Open
+    );
+    let CandidateSlot::Time(time) = arrival.circumstances[0].value() else {
+        panic!("expected source-relative time");
+    };
+    assert_eq!(time.value().span(), Some(span("mañana")));
+    assert_eq!(
+        time.usage(),
+        &ProposedTimeUse::CreatedAt {
+            relation: AnchorRelation::After,
+            offset: Some(AnchorOffset::Exact("P1D".into()))
+        }
+    );
+    let fragment = parts(fragment);
+    assert!(fragment.predicate.is_none());
+    assert!(
+        matches!(fragment.roles[0].value(), CandidateSlot::Literal { text, .. }
+        if text.as_ref() == CONTRACT_WINDOWS[2])
+    );
+    assert!(
+        matches!(fragment.roles[1].value(), CandidateSlot::Entity(entity)
+        if entity.reference == CandidateEntityRef::Finding(SpanId(1)))
+    );
+}
+
+#[test]
+fn compose_contract_receipts_bad_rows() {
+    let owner = OwnerFixture::with_uploaded_schema();
+    owner.seed_source_text(CONTRACT_TURN);
+    let good = contract_arrival(1);
+    let mut legacy = contract_arrival(2);
+    legacy["aspect"] = json!("episodic");
+    let mut wrong_shape = contract_arrival(3);
+    wrong_shape["roles"] = json!([{"slot": "content", "question": null, "value": {"literal": []}}]);
+    let mut wrong_span = contract_arrival(4);
+    let span = quote_in(CONTRACT_TURN, "á");
+    wrong_span["span"] = json!({"start": span.start() + 1, "end": span.end()});
+    let mut missing_finding = contract_arrival(5);
+    missing_finding["roles"] = json!([{"slot": "subject", "value": {
+        "entity": {"span_id": 99, "proposed_type": null}
+    }}]);
+    let mut missing_assertion = contract_arrival(6);
+    missing_assertion["roles"] = json!([{"slot": "content", "question": "whether", "value": {
+        "assertion": {"id": 99, "citation": quote_in(CONTRACT_TURN, "mañana")}
+    }}]);
+    let mut legacy_predicate = contract_arrival(7);
+    legacy_predicate["predicate"]["lemma"] = json!("llegar");
+    let (composed, findings) = compose_contract_windows(
+        &owner,
+        None,
+        8,
+        [
+            vec![(contract_relation(&owner), true)],
+            vec![
+                (good, true),
+                (legacy, false),
+                (wrong_shape, false),
+                (wrong_span, true),
+                (missing_finding, true),
+                (missing_assertion, true),
+                (legacy_predicate, false),
+            ],
+            vec![(contract_fragment(1, CONTRACT_WINDOWS[2]), true)],
+        ],
+    );
+    let prepared = owner
+        .prepare(1, SOURCE_REVISION, CONTRACT_TURN, &findings, &composed)
+        .unwrap();
+    let derivation = owner.derivation(prepared);
+    commit_space_derivation(
+        owner.db.statement_write_txn().unwrap(),
+        &derivation,
+        &owner.keys,
+        Lsn(3),
+    )
+    .unwrap();
+    let txn = owner.db.read_txn().unwrap();
+    let (_, rows) =
+        SpaceAssertionTable::for_generation(owner.identity, owner.scope.namespace(), &owner.keys)
+            .read(&txn, owner.memory, Some(SUBJECT), CONTRACT_TURN)
+            .unwrap()
+            .unwrap();
+    let (StageState::Completed(compose), StageState::Completed(admit)) =
+        (rows.receipt().compose(), rows.receipt().admit())
+    else {
+        panic!("expected completed stage receipts");
+    };
+    let stride = MAX_DERIVATION_CANDIDATES as u32;
+    assert_eq!(
+        rows.assertions()
+            .iter()
+            .map(|row| row.id())
+            .collect::<Vec<_>>(),
+        [1, stride + 1]
+    );
+    let decoded = ComposeDisposition::Decoded;
+    let rejected = ComposeDisposition::Rejected;
+    let drop = AdmissionDisposition::Dropped;
+    let accepted = |ordinal| AdmissionDisposition::Admitted(rows.key().assertion_id(ordinal));
+    let malformed = |reason| {
+        (
+            rejected(reason),
+            drop(AdmissionReason::ComposeRejected(reason)),
+        )
+    };
+    let expected = [
+        (1, (decoded, accepted(1))),
+        (stride + 1, (decoded, accepted(stride + 1))),
+        (stride + 2, malformed(ComposeReason::MalformedCandidate)),
+        (stride + 3, malformed(ComposeReason::InvalidSlot)),
+        (stride + 4, malformed(ComposeReason::MalformedCitation)),
+        (stride + 5, malformed(ComposeReason::MalformedCitation)),
+        (
+            stride + 6,
+            (decoded, drop(AdmissionReason::InvalidReference)),
+        ),
+        (stride + 7, malformed(ComposeReason::MalformedCandidate)),
+    ];
+    assert_eq!(
+        compose.outcomes(),
+        expected.map(|(ordinal, (outcome, _))| ComposeReceiptRow { ordinal, outcome })
+    );
+    assert_eq!(
+        admit.outcomes(),
+        expected.map(|(ordinal, (_, disposition))| AdmitReceiptRow {
+            ordinal,
+            disposition
+        })
+    );
+    assert_eq!(
+        compose.window_failures(),
+        &[ComposeWindowFailure {
+            window: 2,
+            span: quote_in(CONTRACT_TURN, CONTRACT_WINDOWS[2]),
+            reason: ComposeFailure::LimitExceeded
+        }]
+    );
+}
 
 struct WindowProvider {
     predicate: PredicateId,

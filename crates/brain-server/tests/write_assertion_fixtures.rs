@@ -10,24 +10,23 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason, DowngradeReason,
 };
+use brain_core::nodes::relation::{GenericRelation, GenericRelationSlot};
 use brain_core::nodes::source_context::Locale;
 use brain_core::nodes::{
-    AssertionKind, AssertionTimeBound, Attachment, AttributionAgent, AudienceMember, Citation,
-    CreatedAt, Modality as AssertionModality, Polarity as AssertionPolarity, PredicateResolution,
-    QuantityValue, Recurrence, Source, SourceContext, SourceContextParts, Zone,
+    Attachment, AttributionAgent, AudienceMember, Citation, CreatedAt, PredicateResolution,
+    QuantityValue, Source, SourceContext, SourceContextParts, StructuralSlot, Zone,
 };
-use brain_core::time::{
-    AnchorFailure, Bound, CivilDateTime, EventTime, Span, TimeAnchor, TimeInterval, TimePoint,
-    TimePrecision, UnknownTimeReason, ZoneOffset,
-};
+use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision, ZoneOffset};
 use brain_core::{EntityId, MemoryId, PredicateId};
 use brain_extractors::classifier::model::ClassifiedSpan;
 use brain_extractors::{ClassifierConfig, ClassifierModel, ExtractorError};
 use brain_metadata::api_keys::bits;
+use brain_metadata::relation::ops::SpaceRelation;
+use brain_metadata::tables::entity_type::ENTITY_TYPES_BY_SCOPE_TABLE;
+use brain_metadata::{MetadataDb, RowScope};
 use brain_protocol::ops::assertion_read::{
     AdmitReceiptView, AssertionFallbackView, AssertionFillerView, AssertionInspectView,
     AssertionValueView, ComposeReceiptView, DetectReceiptView, ReceiptRows,
@@ -35,10 +34,9 @@ use brain_protocol::ops::assertion_read::{
 use brain_protocol::{
     AuthMethod, EncodeRequest, EntityCreateRequest, EntityGetRequest, EntityResolveRequest,
     ErrorCodeWire, EvidenceRefWire, LlmCredentialPutRequest, MemoryInspectRequest,
-    MemoryInspectResponse, RelationListFromRequest, RequestBody, ResolutionOutcomeWire,
-    ResponseBody, SchemaScope, SchemaUploadRequest, ServerCapabilities, SpaceStatusRequest,
-    SpaceStatusResponse, StatementKindWire, StatementListRequest, StatementObjectWire,
-    StatementValueWire, WaitMode,
+    MemoryInspectResponse, RelationListFromRequest, RelationView, RequestBody,
+    ResolutionOutcomeWire, ResponseBody, SchemaScope, SchemaUploadRequest, ServerCapabilities,
+    SpaceStatusRequest, SpaceStatusResponse, WaitMode,
 };
 use brain_server::config;
 use brain_server::machine::{reserve_boot_memory, SchemaExtractorLimits};
@@ -54,7 +52,7 @@ use brain_server::shard::{
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use support_304::Provider;
-use support_derived::{Client, Space, POLL_DEADLINE, POLL_INTERVAL};
+use support_derived::{active_records, Client, Space, POLL_DEADLINE, POLL_INTERVAL};
 use support_harness::Server;
 
 const ORACLES: &str = include_str!("fixtures/write_assertions.json");
@@ -68,11 +66,13 @@ struct Bundle {
     oracles: BTreeMap<String, String>,
     sha256: BTreeMap<String, String>,
     native: BTreeMap<String, Script>,
+    user_schema: String,
 }
 
 #[derive(Deserialize)]
 struct Script {
     text: Option<String>,
+    source_context: Value,
     findings: Vec<(String, String)>,
     rows: Vec<Row>,
     used: Vec<String>,
@@ -84,21 +84,21 @@ struct Script {
 struct Row {
     surface: String,
     evidence: String,
+    base_form: String,
+    definition: String,
     predicate: Option<String>,
-    compose_predicate: Option<String>,
-    slots: Vec<Role>,
-    reporter: Option<Slot>,
+    roles: Vec<Filler>,
+    circumstances: Vec<Filler>,
+    attribution: Option<Slot>,
     #[serde(default)]
     quantities: Vec<Quantity>,
-    #[serde(default)]
-    times: Vec<Value>,
-    event: Value,
-    validity: Option<Value>,
+    time: Option<Value>,
     outcome: Option<String>,
     downgrade: Option<(u16, String)>,
-    kind: Option<Box<str>>,
-    polarity: Option<Polarity>,
-    modality: Option<Modality>,
+    kind: String,
+    polarity: String,
+    modality: String,
+    recurrence: String,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -107,18 +107,17 @@ enum ValueKind {
     Entity,
     Finding,
     Literal,
-    Unresolved,
     SourceRole,
 }
 
 #[derive(Deserialize)]
-struct Slot(ValueKind, String);
+struct Slot(ValueKind, String, #[serde(default)] Option<Value>);
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum Role {
-    Slot(Slot),
-    Explicit(u16, Slot),
+struct Filler {
+    slot: String,
+    value: Slot,
+    label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -137,23 +136,9 @@ impl Case {
             .unwrap_or_else(|| string(&self.oracle["text"]))
     }
 
-    fn qualifiers(&self, ordinal: usize, row: &Row) -> (AssertionKind, Polarity, Modality) {
-        let fact = &self.oracle["assertions"][ordinal];
-        let kind = match row.kind.as_deref().unwrap_or_else(|| string(&fact["type"])) {
-            "event" | "plan" => AssertionKind::Event,
-            _ => AssertionKind::State,
-        };
-        let polarity = row
-            .polarity
-            .unwrap_or_else(|| optional(&fact["polarity"]).unwrap_or(Polarity::Affirmed));
-        let modality = row
-            .modality
-            .unwrap_or_else(|| optional(&fact["modality"]).unwrap_or(Modality::Actual));
-        (kind, polarity, modality)
-    }
-
-    fn source(&self, id: &str, locale: Option<&str>) -> SourceContext {
-        let created_at = self.oracle["said_at"].as_str().map(|value| {
+    fn source(&self, locale: Option<&str>) -> SourceContext {
+        let fields = &self.script.source_context;
+        let created_at = fields["created_at"].as_str().map(|value| {
             let point = point(value);
             let zone = match point {
                 TimePoint::Instant(_) => Zone::Offset(ZoneOffset::UTC),
@@ -161,40 +146,44 @@ impl Case {
             };
             CreatedAt::new(point, TimePrecision::Minute, Some(zone)).unwrap()
         });
-        let source = match &self.oracle["document"] {
+        let source = match &fields["source"] {
             Value::String(title) => Some(Source {
                 id: None,
                 title: Some(title.as_str().into()),
                 part_of: None,
             }),
-            document @ Value::Object(_) => Some(Source {
-                id: optional(&document["id"]),
-                title: optional(&document["title"]),
-                part_of: optional(&document["part_of"]),
+            record @ Value::Object(_) => Some(Source {
+                id: optional(&record["id"]),
+                title: optional(&record["title"]),
+                part_of: optional(&record["part_of"]),
             }),
             _ => None,
         };
-        let attachments = if id == "D29:6" {
-            vec![Attachment {
-                text: "a photo of a turtle in a sink with a reflection of its head".into(),
-                media_type: "image/png".into(),
-            }]
-        } else {
-            Vec::new()
-        };
+        let audience = fields["audience"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|member| AudienceMember {
+                agent: decode(&member["agent"]),
+                primary: decode(&member["primary"]),
+            })
+            .collect();
+        let attachments = fields["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|attachment| Attachment {
+                text: string(&attachment["text"]).into(),
+                media_type: string(&attachment["media_type"]).into(),
+            })
+            .collect();
         let language = locale.map(|tag| Locale::new(tag.to_owned()).unwrap());
         SourceContext::new(
             SourceContextParts {
                 created_at,
-                creator: optional(&self.oracle["speaker"]),
+                creator: optional(&fields["creator"]),
                 submitter: None,
-                audience: optional(&self.oracle["listener"])
-                    .into_iter()
-                    .map(|agent| AudienceMember {
-                        agent,
-                        primary: true,
-                    })
-                    .collect(),
+                audience,
                 source,
                 attachments,
                 lang: language.as_ref().map(|tag| tag.as_str().into()),
@@ -282,18 +271,15 @@ fn bundle() -> (BTreeMap<String, Case>, Value, String) {
     let single: Value = serde_json::from_str(&bundle.oracles["single"]).unwrap();
     let historical: Value = serde_json::from_str(&bundle.oracles["historical"]).unwrap();
     let clinic = sidecar["fixtures"].as_array().unwrap().last().unwrap();
-    let dsl = string(&clinic["schema"]["dsl"]).to_owned();
     let d29 = json!({
-        "id": "D29:6", "text": single["source"]["text"], "said_at": single["memory"]["said_at"],
-        "speaker": single["source"]["speaker"], "listener": single["source"]["listener"],
+        "id": "D29:6", "text": single["source"]["text"],
         "must_not_be_entities": single["must_not_be_entities"],
     });
     let controls = [
         d29,
-        json!({"id": "stage-controls", "speaker": "Inés Torres", "said_at": "2025-03-04T09:15",
+        json!({"id": "stage-controls",
             "must_not_be_entities": ["Isla Gris", "ayer"]}),
-        json!({"id": "F13-control", "text": clinic["text"], "said_at": clinic["said_at"], "document": clinic["document"],
-            "must_not_be_entities": clinic["entities"].as_array().unwrap().iter().map(|entity| entity["name"].clone()).collect::<Vec<_>>()}),
+        json!({"id": "F13-control", "text": clinic["text"], "must_not_be_entities": ["hives"]}),
     ];
     let cases = frozen["fixtures"]
         .as_array()
@@ -321,22 +307,21 @@ fn bundle() -> (BTreeMap<String, Case>, Value, String) {
         })
         .collect();
     assert!(bundle.native.is_empty());
-    (cases, historical, dsl)
+    (cases, historical, bundle.user_schema)
 }
 
 struct ScriptedDetections(Arc<BTreeMap<String, Case>>);
 
 impl ClassifierModel for ScriptedDetections {
     fn predict(&self, text: &str, labels: &[&str]) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
-        let case = self
-            .0
-            .values()
-            .find(|case| case.text() == text && case.oracle["id"] != "F13-control")
-            .unwrap_or_else(|| panic!("unexpected detection input {text:?}"));
-        Ok(case
-            .script
-            .findings
-            .iter()
+        let cases: Vec<_> = self.0.values().filter(|case| case.text() == text).collect();
+        assert!(!cases.is_empty(), "unexpected detection input {text:?}");
+        let findings: BTreeSet<_> = cases
+            .into_iter()
+            .flat_map(|case| &case.script.findings)
+            .collect();
+        Ok(findings
+            .into_iter()
             .filter(|(label, _)| labels.contains(&label.as_str()))
             .map(|(label, selector)| {
                 let span = span(text, selector);
@@ -384,117 +369,111 @@ fn finding(prompt: &Value, reference: Span, group: Option<&str>) -> Option<u32> 
         .map(|entry| decode(&entry["span_id"]))
 }
 
-fn raw_citation(text: &str, quote: &str) -> Value {
-    json!({"span": span(text, quote)})
-}
-
-fn compose_slot(prompt: &Value, text: &str, Slot(kind, quote): &Slot) -> Value {
+fn compose_slot(prompt: &Value, text: &str, Slot(kind, selector, proposed_type): &Slot) -> Value {
     match kind {
         ValueKind::Entity | ValueKind::Finding => {
-            let entity = matches!(kind, ValueKind::Entity).then_some("Entity");
-            let id = finding(prompt, span(text, quote), entity)
-                .unwrap_or_else(|| panic!("missing scripted finding for {quote}"));
-            json!({"span_id": id})
+            let reference = span(text, selector);
+            let entries = prompt["findings"].as_array().unwrap();
+            let labels = prompt["labels"].as_array().unwrap();
+            let id = if matches!(kind, ValueKind::Entity) {
+                entries
+                    .iter()
+                    .filter(|entry| {
+                        entry["start"] == reference.start() && entry["end"] == reference.end()
+                    })
+                    .filter_map(|entry| {
+                        let label = labels
+                            .iter()
+                            .find(|label| label["id"] == entry["label"])
+                            .unwrap();
+                        (label["group"] == "Entity").then_some((entry, label))
+                    })
+                    .max_by_key(|(_, label)| !label["entity_type"].is_null())
+                    .map(|(entry, _)| decode::<u32>(&entry["span_id"]))
+            } else {
+                finding(prompt, reference, None)
+            }
+            .unwrap_or_else(|| panic!("missing scripted finding for {selector}"));
+            json!({"entity": {"span_id": id, "proposed_type": null}})
         }
         ValueKind::Literal => {
-            json!({"literal": {"citation": raw_citation(text, quote), "value": "text"}})
+            let citation = span(text, selector);
+            json!({"literal": {"citation": citation, "text": citation.slice(text).unwrap()}})
         }
-        ValueKind::Unresolved => json!({"unresolved": {"citation": raw_citation(text, quote)}}),
-        ValueKind::SourceRole => json!({"source_role": quote}),
+        ValueKind::SourceRole => json!({
+            "entity": {"source_role": selector, "proposed_type": proposed_type.as_ref().unwrap()}
+        }),
     }
 }
 
-impl Role {
-    fn bind(&self, index: usize) -> (u16, &Slot) {
-        match self {
-            Self::Slot(slot) => (index.try_into().unwrap(), slot),
-            Self::Explicit(ordinal, slot) => (*ordinal, slot),
-        }
+fn compose_filler(prompt: &Value, text: &str, filler: &Filler) -> Value {
+    let mut value =
+        json!({"slot": filler.slot, "value": compose_slot(prompt, text, &filler.value)});
+    if let Some(label) = &filler.label {
+        value["label"] = json!(label);
     }
-}
-
-fn composed_time(prompt: &Value, text: &str, time: &Value) -> Value {
-    let Some(map) = time.as_object() else {
-        return time.clone();
-    };
-    let (kind, spec) = map.iter().next().unwrap();
-    let mut spec = spec.clone();
-    let quote = string(&spec["quote"]);
-    spec["quote"] = finding(prompt, span(text, quote), Some("TimeExpression"))
-        .map_or_else(|| raw_citation(text, quote), |id| json!({"span_id": id}));
-    if kind == "absolute" {
-        spec["value"] = match point(string(&spec["value"])) {
-            TimePoint::Civil(dt) => json!({"civil": dt}),
-            TimePoint::Instant(nanos) => json!({"instant": nanos.to_string()}),
-        };
-    }
-    json!({kind: spec})
+    value
 }
 
 fn compose(case: &Case, prompt: &Value) -> Value {
     let text = case.text();
-    let candidates: Vec<_> = case
-        .script
-        .rows
-        .iter()
-        .enumerate()
-        .map(|(ordinal, row)| {
-            let (kind, polarity, modality) = case.qualifiers(ordinal, row);
-            let predicate = row.compose_predicate.as_ref().or(row.predicate.as_ref());
-            let predicate_id = predicate.map(|key| &declaration(prompt, key)["id"]);
-            let mut roles: Vec<_> = row
-                .slots
-                .iter()
-                .enumerate()
-                .map(|(index, role)| {
-                    let (ordinal, slot) = role.bind(index);
-                    let model_ordinal = row.compose_predicate.as_ref().map_or(ordinal, |inverse| {
-                        let canonical = declaration(prompt, row.predicate.as_ref().unwrap());
-                        let name = &canonical["roles"][usize::from(ordinal)]["name"];
-                        let target = declaration(prompt, inverse)["roles"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .find(|role| role["name"] == *name)
-                            .unwrap();
-                        decode(&target["ordinal"])
-                    });
-                    (model_ordinal, compose_slot(prompt, text, slot))
-                })
-                .collect();
-            roles.sort_unstable_by_key(|(ordinal, _)| *ordinal);
-            let roles: Vec<_> = roles
-                .into_iter()
-                .map(|(role, value)| json!({"role": role, "value": value}))
-                .collect();
-            let quantities: Vec<_> = row
-                .quantities
-                .iter()
-                .map(|Quantity(value, amount, unit, of, approximate)| {
-                    json!({"value": value, "amount": raw_citation(text, amount),
-                "unit": unit.as_ref().map(|quote| raw_citation(text, quote)),
-                "of": of.as_ref().map(|quote| raw_citation(text, quote)),
-                "approximate": approximate})
-                })
-                .collect();
-            let times: Vec<_> = row
-                .times
-                .iter()
-                .map(|time| composed_time(prompt, text, time))
-                .collect();
-            let kind = match kind {
-                AssertionKind::Event => "event",
-                AssertionKind::State => "state",
+    let candidates: Vec<_> = case.script.rows.iter().enumerate().map(|(ordinal, row)| {
+        let evidence = span(text, &row.evidence);
+        let written = span(text, &row.surface);
+        let resolution = row.predicate.as_ref().map_or_else(
+            || json!("open"),
+            |key| json!({"declared": declaration(prompt, key)["id"]}),
+        );
+        let mut circumstances: Vec<_> = row.circumstances.iter()
+            .map(|filler| compose_filler(prompt, text, filler)).collect();
+        for Quantity(value, amount, unit, of, approximate) in &row.quantities {
+            let citation = span(text, amount);
+            circumstances.push(json!({"slot": "quantity", "value": {"quantity": {
+                "value": value.to_string(), "unit": {"text": unit.as_deref().unwrap(), "code": null},
+                "property": of.as_deref().unwrap_or(unit.as_deref().unwrap()), "of": null,
+                "approximate": approximate, "subset_of": null, "inferred": false, "derived": false,
+                "spans": {"value": citation, "unit": unit.as_ref().map(|quote| span(text, quote)),
+                          "of": of.as_ref().map(|quote| span(text, quote))},
+                "citation": citation,
+            }}}));
+        }
+        if let Some(time) = &row.time {
+            let mut time = time.clone();
+            let reference = span(text, string(&time["text"]));
+            time["span"] = finding(prompt, reference, Some("TimeExpression"))
+                .map_or_else(|| json!(reference), |id| json!({"span_id": id}));
+            if time.as_object_mut().unwrap().remove("requires_region").is_some()
+                && prompt["source"]["region"].is_null()
+            {
+                time["value"] = Value::Null;
+            }
+            circumstances.push(json!({"slot": "time", "value": {"time": time}}));
+        }
+        let attribution: Vec<_> = row.attribution.iter().map(|slot| {
+            let value = compose_slot(prompt, text, slot);
+            let entity = &value["entity"];
+            let (agent, citation) = if let Some(role) = entity.get("source_role") {
+                (role.clone(), Value::Null)
+            } else {
+                let citation = json!({"span_id": entity["span_id"]});
+                (json!({"entity": citation}), citation)
             };
-            json!({
-                "predicate_id": predicate_id, "predicate_surface": raw_citation(text, &row.surface),
-                "evidence": [raw_citation(text, &row.evidence)], "fact_type": kind,
-                "reporter": row.reporter.as_ref().map(|slot| compose_slot(prompt, text, slot)),
-                "roles": roles, "quantities": quantities, "times": times,
-                "polarity": polarity, "modality": modality,
-            })
+            json!({"agent": agent, "basis": "reported", "span": citation})
+        }).collect();
+        json!({
+            "id": ordinal + 1,
+            "text": if row.outcome.as_deref() == Some("malformed_candidate") { "" } else { evidence.slice(text).unwrap() },
+            "span": evidence, "kind": row.kind,
+            "predicate": {"base_form": row.base_form, "definition": row.definition,
+                "text": written.slice(text).unwrap(), "span": written, "lang": "en",
+                "resolution": resolution},
+            "roles": row.roles.iter().map(|filler| compose_filler(prompt, text, filler)).collect::<Vec<_>>(),
+            "circumstances": circumstances,
+            "polarity": row.polarity, "modality": row.modality, "recurrence": row.recurrence,
+            "attribution": attribution, "links": [], "nested": false,
+            "schema_generation": prompt["schema_generation"],
         })
-        .collect();
+    }).collect();
     json!({"candidates": candidates})
 }
 
@@ -510,11 +489,12 @@ async fn provider(cases: Arc<BTreeMap<String, Case>>, prompts: Prompts) -> Provi
             .find(|prompt: &Value| prompt["utterance"].is_string())?;
         let text = string(&prompt["utterance"]);
         let case = if text == cases["F13"].text() {
+            let predicate = cases["F13"].script.rows[0].predicate.as_deref().unwrap();
             let active = prompt["predicates"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|predicate| predicate["key"] == "clinic:prescribes");
+                .any(|declaration| declaration["key"] == predicate);
             &cases[if active { "F13" } else { "F13-control" }]
         } else {
             cases
@@ -661,17 +641,27 @@ fn authorized(scope: Space, grant: u32) -> Option<brain_protocol::ActAs> {
     Some(selector)
 }
 
-async fn fixture_client(server: &Server, provider: &Provider) -> Client {
+async fn fixture_client(server: &Server) -> Client {
     let token = server.mint_with_may_act(
         "svc",
         *uuid::Uuid::now_v7().as_bytes(),
         bits::ACT_AS | bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD,
         vec![PRIMARY.namespace.into()],
     );
-    let mut client = Client::connect_with_token(server, &token).await;
+    Client::connect_with_token(server, &token).await
+}
+
+async fn start_fixtures(
+    path: &Path,
+    cases: Arc<BTreeMap<String, Case>>,
+    provider: &Provider,
+) -> (Server, Client) {
+    let server = boot(path, cases.clone());
+    let mut client = fixture_client(&server).await;
     client.create_space(PRIMARY, OWNER).await;
+    client.create_space(SIBLING, OWNER).await;
     let key = server.mint(PRIMARY.namespace, PRIMARY.id(), bits::LLM_CREDENTIAL);
-    let mut credentials = Client::connect_with_token(server, &key).await;
+    let mut credentials = Client::connect_with_token(&server, &key).await;
     let (_, reply) = credentials
         .call(RequestBody::LlmCredentialPut(LlmCredentialPutRequest {
             kind: "openai".into(),
@@ -686,7 +676,20 @@ async fn fixture_client(server: &Server, provider: &Provider) -> Client {
         matches!(reply, ResponseBody::LlmCredentialPut(_)),
         "{reply:?}"
     );
-    client
+    drop(credentials);
+    drop(client);
+    server.stop().await;
+
+    for scope in [PRIMARY, SIBLING] {
+        let (_, records) = active_records(path, scope, None);
+        let db = MetadataDb::open(records).unwrap();
+        let txn = db.write_txn().unwrap();
+        txn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE).unwrap();
+        txn.commit().unwrap();
+    }
+    let server = boot(path, cases);
+    let client = fixture_client(&server).await;
+    (server, client)
 }
 
 async fn status(client: &mut Client, scope: Space) -> SpaceStatusResponse {
@@ -774,37 +777,13 @@ async fn settled(
     }
 }
 
-fn event_time(text: &str, expected: &Value) -> EventTime {
-    if let Some(rows) = expected.as_array() {
-        let [start, end, precision, quote, anchor, approximate] = rows.as_slice() else {
-            panic!("expected time interval and provenance: {expected}");
-        };
-        let bound = |value: &Value| {
-            value
-                .as_str()
-                .map_or(Bound::Open, |value| Bound::Closed(point(value)))
-        };
-        return EventTime::Resolved {
-            interval: TimeInterval::new(bound(start), bound(end)).unwrap(),
-            precision: decode(precision),
-            approximate: approximate.as_bool().unwrap(),
-            quote: span(text, string(quote)),
-            anchor: if anchor == "SaidAt" {
-                TimeAnchor::CreatedAt
-            } else {
-                decode(anchor)
-            },
-        };
-    }
-    match string(expected) {
-        "ObservedAt" => EventTime::ObservedAt,
-        "NoExpression" => EventTime::Unknown(UnknownTimeReason::NoExpression),
-        "MissingAnchor" => {
-            EventTime::Unknown(UnknownTimeReason::MissingAnchor(AnchorFailure::Absent))
-        }
-        "Ambiguous" => EventTime::Unknown(UnknownTimeReason::Ambiguous),
-        other => panic!("unknown event expectation {other}"),
-    }
+fn assert_wire_text(value: &ciborium::value::Value, field: &str, expected: &str) {
+    let actual = value.as_map().unwrap().iter().find_map(|(key, value)| {
+        (key.as_text() == Some(field))
+            .then(|| value.as_text())
+            .flatten()
+    });
+    assert_eq!(actual, Some(expected), "wire field {field}");
 }
 
 fn expect_count<T>(rows: &ReceiptRows<T>, count: usize) {
@@ -827,10 +806,6 @@ fn verify_findings(case: &Case, prompt: &Value, view: &AssertionInspectView) {
     let ComposeReceiptView::Completed { used, unused, .. } = &receipt.compose else {
         panic!("compose receipt: {:?}", receipt.compose);
     };
-    expect_count(findings, case.script.findings.len());
-    expect_count(used, case.script.used.len());
-    expect_count(unused, case.script.findings.len() - case.script.used.len());
-
     let mut expected = Vec::new();
     for (description, selector) in &case.script.findings {
         let label = prompt["labels"]
@@ -839,12 +814,19 @@ fn verify_findings(case: &Case, prompt: &Value, view: &AssertionInspectView) {
             .iter()
             .find(|row| row["description"] == *description)
             .unwrap_or_else(|| panic!("active schema omitted {description}"));
-        expected.push((
-            span(case.text(), selector),
-            decode::<u16>(&label["id"]),
-            case.script.used.contains(selector),
-        ));
+        let span = span(case.text(), selector);
+        let label_id = decode::<u16>(&label["id"]);
+        let cited = case.script.used.contains(selector)
+            && (!label["entity_type"].is_null()
+                || !case.script.findings.iter().any(|(other, quote)| {
+                    quote == selector
+                        && prompt["labels"].as_array().unwrap().iter().any(|label| {
+                            label["description"] == *other && !label["entity_type"].is_null()
+                        })
+                }));
+        expected.push((span, label_id, cited));
     }
+    expect_count(findings, expected.len());
     expected.sort_unstable_by_key(|(span, label, _)| (span.start(), span.end(), *label));
     let mut expected_used = Vec::new();
     let mut expected_unused = Vec::new();
@@ -860,6 +842,8 @@ fn verify_findings(case: &Case, prompt: &Value, view: &AssertionInspectView) {
             expected_unused.push(actual.id);
         }
     }
+    expect_count(used, expected_used.len());
+    expect_count(unused, expected_unused.len());
     assert_eq!(used.rows(), expected_used);
     assert_eq!(unused.rows(), expected_unused);
 }
@@ -883,9 +867,8 @@ async fn verify_slot(
     scope: Space,
     view: &MemoryInspectResponse,
     case: &Case,
-    prompt: &Value,
     actual: &AssertionFillerView,
-    Slot(kind, citation): &Slot,
+    Slot(kind, citation, _): &Slot,
 ) {
     let text = case.text();
     match (kind, &actual.value, actual.citation) {
@@ -904,18 +887,6 @@ async fn verify_slot(
             } else {
                 assert_eq!(row.canonical_name.as_deref(), Some(quote));
             }
-            let finding_id = finding(prompt, expected, Some("Entity")).unwrap();
-            let label_id = &prompt["findings"][finding_id as usize]["label"];
-            let label = prompt["labels"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|label| label["id"] == *label_id)
-                .unwrap();
-            assert_eq!(
-                u64::from(row.entity_type_id),
-                label["entity_type"].as_u64().unwrap_or(0)
-            );
         }
         (ValueKind::SourceRole, AssertionValueView::Entity { id, .. }, actual) => {
             let source = view
@@ -925,15 +896,15 @@ async fn verify_slot(
                 .validate(text)
                 .unwrap();
             let expected = match citation.as_str() {
-                "speaker" => {
+                "creator" => {
                     assert_eq!(actual, Citation::Creator);
                     source.creator().unwrap().name()
                 }
-                "listener" => {
+                "audience" => {
                     assert_eq!(actual, Citation::PrimaryAudience);
                     source.primary_audience().unwrap().name()
                 }
-                "document" => panic!("source records cannot supply an entity citation"),
+                "source" => panic!("source records cannot supply an entity citation"),
                 role => panic!("unknown fixture source role {role}"),
             };
             assert_eq!(
@@ -942,7 +913,7 @@ async fn verify_slot(
             );
         }
         (
-            ValueKind::Literal | ValueKind::Finding | ValueKind::Unresolved,
+            ValueKind::Literal | ValueKind::Finding,
             AssertionValueView::Literal(literal),
             Citation::Span(actual),
         ) => {
@@ -1007,7 +978,7 @@ async fn check_view(
     for (ordinal, script) in case.script.rows.iter().enumerate() {
         let compose = &composed.rows()[ordinal];
         let admit = &admitted.rows()[ordinal];
-        let local = ordinal as u32;
+        let local = ordinal as u32 + 1;
         assert_eq!((compose.ordinal, admit.ordinal), (local, local));
         match script.outcome.as_deref().unwrap_or("admitted") {
             "malformed_time" => {
@@ -1022,11 +993,16 @@ async fn check_view(
                     ))
                 );
             }
-            "missing_required_role" => {
-                assert_eq!(compose.outcome, ComposeDisposition::Decoded);
+            "malformed_candidate" => {
+                assert_eq!(
+                    compose.outcome,
+                    ComposeDisposition::Rejected(ComposeReason::MalformedCandidate)
+                );
                 assert_eq!(
                     admit.disposition,
-                    AdmissionDisposition::Dropped(AdmissionReason::InvalidRoleShape)
+                    AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                        ComposeReason::MalformedCandidate
+                    ))
                 );
             }
             "admitted" => {
@@ -1045,38 +1021,11 @@ async fn check_view(
                     .find(|row| row.assertion_id == id)
                     .unwrap();
                 assert_eq!(row.schema_generation_id, receipt.schema_generation_id);
-                let (kind, polarity, modality) = case.qualifiers(ordinal, script);
-                assert_eq!(row.kind, kind);
-                assert_eq!(
-                    row.polarity,
-                    if polarity == Polarity::Affirmed {
-                        AssertionPolarity::Positive
-                    } else {
-                        AssertionPolarity::Negative
-                    }
-                );
-                assert_eq!(
-                    row.modality,
-                    match modality {
-                        Modality::Actual | Modality::Habitual => AssertionModality::Actual,
-                        Modality::Planned => AssertionModality::Intended,
-                        Modality::Scheduled => AssertionModality::Scheduled,
-                        Modality::Hypothetical | Modality::Possible => AssertionModality::Possible,
-                        Modality::Permitted => AssertionModality::Permitted,
-                        Modality::Desired => AssertionModality::Desired,
-                        Modality::Expected => AssertionModality::Expected,
-                        Modality::Required => AssertionModality::Required,
-                        Modality::Counterfactual => AssertionModality::Counterfactual,
-                    }
-                );
-                assert_eq!(
-                    row.recurrence,
-                    if modality == Modality::Habitual {
-                        Recurrence::Recurring
-                    } else {
-                        Recurrence::Single
-                    }
-                );
+                let fields = ciborium::value::Value::serialized(row).unwrap();
+                assert_wire_text(&fields, "kind", &script.kind);
+                assert_wire_text(&fields, "polarity", &script.polarity);
+                assert_wire_text(&fields, "modality", &script.modality);
+                assert_wire_text(&fields, "recurrence", &script.recurrence);
                 assert_eq!(row.span, span(text, &script.evidence));
                 assert_eq!(row.text.as_ref(), row.span.slice(text).unwrap());
                 assert!(!row.nested);
@@ -1095,64 +1044,42 @@ async fn check_view(
                     _ => {
                         assert_eq!(row.fallback, AssertionFallbackView::Open);
                         assert_eq!(predicate.resolution, PredicateResolution::Open);
-                        assert_eq!(predicate.text.as_deref(), Some(script.surface.as_str()));
+                        assert_eq!(predicate.base_form.as_ref(), script.base_form);
+                        assert_eq!(predicate.definition.as_ref(), script.definition);
+                        assert_eq!(
+                            predicate.text.as_deref(),
+                            Some(span(text, &script.surface).slice(text).unwrap())
+                        );
                         assert_eq!(predicate.span, Some(span(text, &script.surface)));
                     }
                 }
-                let time = if absent_locale && ordinal < 2 {
-                    let quote: Span =
-                        decode(&case.oracle["source_metadata"]["locale_control"]["citation"]);
-                    let cited = prompt["findings"].as_array().unwrap().iter().any(|entry| {
-                        entry["start"] == quote.start() && entry["end"] == quote.end()
-                    });
-                    assert!(cited);
-                    if ordinal == 0 {
-                        assert!(row
-                            .span
-                            .slice(text)
-                            .unwrap()
-                            .contains(quote.slice(text).unwrap()));
-                    }
-                    EventTime::Unknown(decode(
-                        &case.oracle["source_metadata"]["locale_control"]["event_time"]["unknown"],
-                    ))
-                } else {
-                    event_time(text, &script.event)
-                };
-                let expected_time = script
-                    .validity
-                    .as_ref()
-                    .map_or(time, |validity| event_time(text, validity));
-                let actual_time = row.time();
-                match expected_time {
-                    EventTime::Resolved {
-                        interval,
-                        precision,
-                        approximate,
-                        quote,
-                        ..
-                    } => {
-                        let time = actual_time.unwrap();
-                        assert_eq!(time.precision, precision);
-                        assert_eq!(time.span, Some(quote));
-                        assert_eq!(time.approximate, approximate);
-                        let actual = time.validate().unwrap().resolve(|_| None);
-                        let bound = |bound| match bound {
-                            Bound::Closed(point) if approximate => {
-                                AssertionTimeBound::Uncertain(point)
-                            }
-                            Bound::Closed(point) => AssertionTimeBound::Known(point),
-                            Bound::Open => AssertionTimeBound::Open,
-                        };
+                match (&script.time, row.time()) {
+                    (None, None) => {}
+                    (Some(expected), Some(actual)) => {
+                        let citation = span(text, string(&expected["text"]));
+                        assert_eq!(actual.span, Some(citation));
+                        assert_eq!(actual.text.as_deref(), Some(citation.slice(text).unwrap()));
                         assert_eq!(
-                            (actual.start(), actual.end()),
-                            (bound(interval.start()), bound(interval.end()))
+                            serde_json::to_value(actual.precision)
+                                .unwrap()
+                                .as_str()
+                                .unwrap()
+                                .to_ascii_lowercase()
+                                .replace("partofday", "part_of_day"),
+                            string(&expected["precision"])
+                        );
+                        let value = if absent_locale && expected["requires_region"] == true {
+                            None
+                        } else {
+                            expected["value"].as_str()
+                        };
+                        assert_eq!(actual.value.as_deref(), value);
+                        assert_eq!(
+                            actual.approximate,
+                            expected["approximate"].as_bool().unwrap()
                         );
                     }
-                    EventTime::ObservedAt | EventTime::Unknown(UnknownTimeReason::NoExpression) => {
-                        assert!(actual_time.is_none())
-                    }
-                    _ => assert!(actual_time.is_some_and(|time| time.value.is_none())),
+                    (_, actual) => panic!("unexpected assertion time {actual:?}"),
                 }
                 let slots = row
                     .roles()
@@ -1165,10 +1092,13 @@ async fn check_view(
                         )
                     })
                     .collect::<Vec<_>>();
-                assert_eq!(slots.len(), script.slots.len());
-                for (index, (actual, expected)) in slots.iter().zip(&script.slots).enumerate() {
-                    let (_, slot) = expected.bind(index);
-                    verify_slot(client, scope, view, case, prompt, actual, slot).await;
+                let expected_slots = script.roles.iter().chain(&script.circumstances);
+                assert_eq!(slots.len(), expected_slots.clone().count());
+                for (actual, expected) in slots.iter().zip(expected_slots) {
+                    let fields = ciborium::value::Value::serialized(actual).unwrap();
+                    assert_wire_text(&fields, "slot", &expected.slot);
+                    assert_eq!(actual.label.as_deref(), expected.label.as_deref());
+                    verify_slot(client, scope, view, case, actual, &expected.value).await;
                 }
                 if let Some((filler, quote)) = &script.downgrade {
                     let downgrade = downgrades
@@ -1186,9 +1116,9 @@ async fn check_view(
                     );
                     assert_eq!(actual.citation, Citation::Span(expected));
                 }
-                match (script.reporter.as_ref(), row.attribution()) {
+                match (script.attribution.as_ref(), row.attribution()) {
                     (None, []) => {}
-                    (Some(Slot(ValueKind::Entity, selector)), [attribution]) => {
+                    (Some(Slot(ValueKind::Entity, selector, _)), [attribution]) => {
                         let AttributionAgent::Entity(id) = attribution.agent else {
                             panic!("expected grounded attribution");
                         };
@@ -1199,11 +1129,11 @@ async fn check_view(
                             Some(span.slice(text).unwrap())
                         );
                     }
-                    (Some(Slot(ValueKind::SourceRole, role)), [attribution]) => {
+                    (Some(Slot(ValueKind::SourceRole, role, _)), [attribution]) => {
                         let expected = match role.as_str() {
-                            "speaker" => AttributionAgent::Creator,
-                            "listener" => AttributionAgent::Audience,
-                            "document" => AttributionAgent::Source,
+                            "creator" => AttributionAgent::Creator,
+                            "audience" => AttributionAgent::Audience,
+                            "source" => AttributionAgent::Source,
                             role => panic!("unknown fixture attribution role {role}"),
                         };
                         assert_eq!(attribution.agent, expected);
@@ -1313,8 +1243,8 @@ async fn verify_relations(
             if !evidence.contains(&memory) {
                 continue;
             }
-            assert_eq!(edge.polarity, AssertionPolarity::Positive);
-            assert_eq!(edge.modality, AssertionModality::Actual);
+            assert_eq!(edge.polarity, brain_core::nodes::Polarity::Positive);
+            assert_eq!(edge.modality, brain_core::nodes::Modality::Actual);
             let from = entity(client, scope, EntityId::from_bytes(edge.from_entity))
                 .await
                 .canonical_name
@@ -1334,47 +1264,18 @@ async fn verify_relations(
     );
 }
 
-async fn verify_d29_event(
-    client: &mut Client,
-    view: &MemoryInspectResponse,
-    case: &Case,
-    historical: &Value,
-) {
+fn verify_d29_event(view: &MemoryInspectResponse, case: &Case, historical: &Value) {
     let canonical = &asserted(view).assertions()[0];
-    let AssertionValueView::Entity { id, .. } = &canonical.roles()[0].value else {
-        panic!("D29:6 event has no mover");
-    };
-    let (_, reply) = client
-        .call(RequestBody::StatementList(StatementListRequest {
-            subject: id.to_bytes(),
-            predicate: case.script.rows[0].predicate.clone().unwrap(),
-            kind: StatementKindWire::Event.as_storage_byte() + 1,
-            min_confidence: 0.0,
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            only_current: false,
-            include_tombstoned: false,
-            limit: 8,
-            cursor: Vec::new(),
-            act_as: PRIMARY.act_as(OWNER),
-        }))
-        .await;
-    let ResponseBody::StatementList(page) = reply else {
-        panic!("D29:6 event statement: {reply:?}");
-    };
-    assert!(page.is_final && page.next_cursor.is_empty());
-    assert_eq!(page.items.len(), 1);
+    assert!(matches!(
+        canonical.roles()[0].value,
+        AssertionValueView::Entity { .. }
+    ));
+    assert_eq!(canonical.kind, brain_core::nodes::AssertionKind::Event);
+    assert_eq!(
+        canonical.time().unwrap().value.as_deref(),
+        case.script.rows[0].time.as_ref().unwrap()["value"].as_str()
+    );
     assert!(historical["events"].as_array().unwrap().is_empty());
-    let event = &page.items[0];
-    assert_eq!(event.kind, StatementKindWire::Event);
-    assert_eq!(
-        event.evidence,
-        EvidenceRefWire::Inline(vec![view.memory_id.to_be_bytes()])
-    );
-    assert_eq!(
-        event.object,
-        StatementObjectWire::Value(StatementValueWire::Text("took".into()))
-    );
     assert_ne!(historical["memory"]["text"], view.text);
     assert!(historical["entities_mentioned"]
         .as_array()
@@ -1460,9 +1361,7 @@ async fn native_write_assertion_fixtures() {
     let prompts = Prompts::default();
     let provider = provider(cases.clone(), prompts.clone()).await;
     let dir = tempfile::tempdir().unwrap();
-    let server = boot(dir.path(), cases.clone());
-    let mut client = fixture_client(&server, &provider).await;
-    client.create_space(SIBLING, OWNER).await;
+    let (server, mut client) = start_fixtures(dir.path(), cases.clone(), &provider).await;
     for (id, case) in cases.iter().filter(|(id, _)| !id.starts_with("F13")) {
         let alias = if id == "F11" {
             Some(create_alias(&mut client, PRIMARY, case).await)
@@ -1470,14 +1369,14 @@ async fn native_write_assertion_fixtures() {
             None
         };
         let locale = case.oracle["source_metadata"]["locale"].as_str();
-        let view = settled(&mut client, PRIMARY, case, case.source(id, locale)).await;
+        let view = settled(&mut client, PRIMARY, case, case.source(locale)).await;
         let prompt = prompt_for(&prompts, id, locale);
         check_view(&mut client, PRIMARY, case, &view, &prompt, false).await;
         if id == "D29:6" {
-            verify_d29_event(&mut client, &view, case, &historical).await;
+            verify_d29_event(&view, case, &historical);
         }
         if id == "F09" {
-            let control = settled(&mut client, SIBLING, case, case.source(id, None)).await;
+            let control = settled(&mut client, SIBLING, case, case.source(None)).await;
             let no_locale_prompt = prompt_for(&prompts, id, None);
             check_view(
                 &mut client,
@@ -1511,38 +1410,140 @@ async fn native_write_assertion_fixtures() {
     server.stop().await;
 }
 
+async fn relations_from(client: &mut Client, scope: Space, id: EntityId) -> Vec<RelationView> {
+    let (_, reply) = client
+        .call(RequestBody::RelationListFrom(RelationListFromRequest {
+            from_entity: id.to_bytes(),
+            relation_type_filter: String::new(),
+            time_range_start_unix_nanos: 0,
+            time_range_end_unix_nanos: 0,
+            include_superseded: false,
+            include_tombstoned: false,
+            limit: 32,
+            cursor: Vec::new(),
+            act_as: scope.act_as(OWNER),
+        }))
+        .await;
+    let ResponseBody::RelationListFrom(page) = reply else {
+        panic!("RELATION_LIST_FROM: {reply:?}");
+    };
+    assert!(page.is_final && page.next_cursor.is_empty());
+    page.items
+}
+
+fn entity_role(
+    row: &brain_protocol::ops::assertion_read::AssertionInspectRow,
+    slot: StructuralSlot,
+) -> EntityId {
+    let value = &row
+        .roles()
+        .iter()
+        .find(|filler| filler.slot == slot)
+        .expect("cited role")
+        .value;
+    let AssertionValueView::Entity { id, .. } = value else {
+        panic!("grounded role: {value:?}");
+    };
+    *id
+}
+
+fn generic_projections(
+    path: &Path,
+    scope: Space,
+    memory: u128,
+    from: EntityId,
+) -> Vec<GenericRelation> {
+    let (identity, records) = active_records(path, scope, None);
+    let db = MetadataDb::open(records).unwrap();
+    let txn = db.read_txn().unwrap();
+    let scope = RowScope::new(MemoryId::from_raw(memory).namespace(), identity.space());
+    let mut edges = Vec::new();
+    SpaceRelation::new(scope)
+        .visit_generic(&txn, from, true, |row| {
+            edges.push(row);
+            true
+        })
+        .unwrap();
+    edges
+}
+
+fn assert_open_projections(path: &Path, scope: Space, view: &MemoryInspectResponse) -> EntityId {
+    let [row] = asserted(view).assertions() else {
+        panic!("one open assertion");
+    };
+    let from = entity_role(row, StructuralSlot::Subject);
+    let predicate = row.predicate.as_ref().unwrap();
+    assert_eq!(predicate.resolution, PredicateResolution::Open);
+    let edges = generic_projections(path, scope, view.memory_id, from);
+    assert_eq!(edges.len(), 2);
+    for (slot, label) in [
+        (StructuralSlot::Object, GenericRelationSlot::Object),
+        (StructuralSlot::Recipient, GenericRelationSlot::Recipient),
+    ] {
+        let target = entity_role(row, slot);
+        let edge = edges
+            .iter()
+            .find(|edge| edge.label.slot() == label)
+            .expect("generic projection by structural slot");
+        assert_eq!(edge.origin, row.assertion_id);
+        assert_eq!(
+            edge.ordinal as usize,
+            row.roles()
+                .iter()
+                .position(|filler| filler.slot == slot)
+                .unwrap()
+        );
+        assert_eq!(edge.label.base_form(), predicate.base_form.as_ref());
+        assert_eq!(edge.label.definition(), predicate.definition.as_ref());
+        assert_eq!(edge.label.lang(), predicate.lang.as_ref());
+        assert_eq!((edge.from, edge.to), (from, target));
+        assert_eq!(
+            (
+                edge.qualification.polarity,
+                edge.qualification.modality,
+                edge.qualification.recurrence
+            ),
+            (row.polarity, row.modality, row.recurrence)
+        );
+    }
+    from
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn f13_user_schema_vs_system_only() {
+async fn user_schema_preserves_declared_clinical_assertions() {
+    use brain_protocol::ops::space_state::SchemaRederivationState;
+
     let (cases, _, dsl) = bundle();
     let cases = Arc::new(cases);
     let prompts = Prompts::default();
     let provider = provider(cases.clone(), prompts.clone()).await;
     let dir = tempfile::tempdir().unwrap();
-    let server = boot(dir.path(), cases.clone());
-    let mut client = fixture_client(&server, &provider).await;
-    client.create_space(SIBLING, OWNER).await;
+    let (server, mut client) = start_fixtures(dir.path(), cases.clone(), &provider).await;
 
     let system = &cases["F13-control"];
-    let source = system.source("F13-control", None);
+    let source = system.source(None);
     let before = settled(&mut client, PRIMARY, system, source.clone()).await;
-    let sibling_before = settled(&mut client, SIBLING, system, source.clone()).await;
-    let system_prompt = prompt_for(&prompts, "F13-control", None);
-    check_view(&mut client, PRIMARY, system, &before, &system_prompt, false).await;
+    let main_prompt = prompt_for(&prompts, "F13-control", None);
+    check_view(&mut client, PRIMARY, system, &before, &main_prompt, false).await;
+    let sibling_before = settled(&mut client, SIBLING, system, source).await;
+    let sibling_prompt = prompt_for(&prompts, "F13-control", None);
     check_view(
         &mut client,
         SIBLING,
         system,
         &sibling_before,
-        &system_prompt,
+        &sibling_prompt,
         false,
     )
     .await;
-    let original = asserted(&before)
-        .receipt
-        .as_ref()
-        .unwrap()
-        .schema_generation_id;
+    let original = &asserted(&before).assertions()[0];
     let sibling_status = status(&mut client, SIBLING).await;
+    drop(client);
+    server.stop().await;
+    let original_from = assert_open_projections(dir.path(), PRIMARY, &before);
+    let sibling_from = assert_open_projections(dir.path(), SIBLING, &sibling_before);
+    let server = boot(dir.path(), cases.clone());
+    let mut client = fixture_client(&server).await;
 
     let (_, uploaded) = client
         .call(RequestBody::SchemaUpload(SchemaUploadRequest {
@@ -1556,60 +1557,81 @@ async fn f13_user_schema_vs_system_only() {
         panic!("SCHEMA_UPLOAD: {uploaded:?}");
     };
     assert_eq!(uploaded.namespace, PRIMARY.namespace);
-    assert!(uploaded.schema_version > 0, "{uploaded:?}");
     assert!(uploaded.validation_errors.is_empty(), "{uploaded:?}");
     let generation = status(&mut client, PRIMARY)
         .await
         .schema_rederivation
         .schema_generation_id();
-    assert_ne!(generation, original);
-    let active = &cases["F13"];
-    let after = settled(&mut client, PRIMARY, active, source).await;
-    assert_ne!(after.memory_id, before.memory_id);
-    let active_prompt = prompt_for(&prompts, "F13", None);
-    let active_vocabulary = declaration(&active_prompt, "clinic:prescribes");
-    let names: Vec<_> = active_vocabulary["roles"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|role| &role["name"])
-        .collect();
-    let expected: Vec<_> = active.oracle["assertions"][0]["roles"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|role| &role["role"])
-        .collect();
-    assert_eq!(names, expected);
-    check_view(&mut client, PRIMARY, active, &after, &active_prompt, false).await;
-    let applied = asserted(&after);
-    assert_eq!(
-        applied.receipt.as_ref().unwrap().schema_generation_id,
-        generation
-    );
+    assert_ne!(generation, original.schema_generation_id);
+
+    let after = tokio::time::timeout(POLL_DEADLINE, async {
+        loop {
+            let progress = status(&mut client, PRIMARY).await.schema_rederivation;
+            assert_eq!(progress.schema_generation_id(), generation);
+            assert_eq!(progress.failed(), 0, "{progress:?}");
+            if progress.state() == SchemaRederivationState::Complete {
+                assert_eq!(progress.replaced(), 1);
+                return inspect(&mut client, PRIMARY, before.memory_id).await;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("schema replacement of the original memory");
+    assert_eq!(after.memory_id, before.memory_id);
     assert_eq!(after.source_context, before.source_context);
-    for (index, role) in active.oracle["assertions"][0]["roles"]
-        .as_array()
-        .unwrap()
+    assert_eq!(
+        after.artifact.record.as_ref().unwrap().ingested_at,
+        before.artifact.record.as_ref().unwrap().ingested_at
+    );
+    let active = &cases["F13"];
+    let active_prompt = prompt_for(&prompts, "F13", None);
+    check_view(&mut client, PRIMARY, active, &after, &active_prompt, false).await;
+    let row = &asserted(&after).assertions()[0];
+    assert_eq!(row.schema_generation_id, generation);
+    assert_ne!(row.assertion_id, original.assertion_id);
+    assert_eq!((row.span, &row.text), (original.span, &original.text));
+    let key = active.script.rows[0].predicate.as_deref().unwrap();
+    let vocabulary = declaration(&active_prompt, key);
+    for (filler, declaration) in row
+        .roles()
         .iter()
-        .enumerate()
-        .filter(|(_, role)| role["kind"] == "entity")
+        .zip(vocabulary["roles"].as_array().unwrap())
     {
-        let AssertionValueView::Entity { id, .. } = &applied.assertions()[0].roles()[index].value
-        else {
-            panic!("missing custom entity in {}", role["role"]);
-        };
-        let row = entity(&mut client, PRIMARY, *id).await;
-        assert_eq!(row.canonical_name.as_deref(), role["quote"].as_str());
-        assert_eq!(
-            active_vocabulary["roles"][index]["value_kinds"][0]["entity_type"],
-            row.entity_type_id
-        );
+        assert_eq!(filler.schema_role.as_deref(), declaration["name"].as_str());
+        let fields = ciborium::value::Value::serialized(filler).unwrap();
+        assert_wire_text(&fields, "slot", string(&declaration["slot"]));
+        if let AssertionValueView::Entity { id, .. } = filler.value {
+            assert_eq!(
+                entity(&mut client, PRIMARY, id).await.entity_type_id,
+                decode::<u32>(&declaration["value_kinds"][0]["entity_type"])
+            );
+        }
     }
+    let from = entity_role(row, StructuralSlot::Subject);
+    let to = entity_role(row, StructuralSlot::Recipient);
+    let edges = relations_from(&mut client, PRIMARY, from).await;
+    let [RelationView::Typed(edge)] = edges.as_slice() else {
+        panic!("declared projection: {edges:?}");
+    };
+    assert_eq!(
+        edge.evidence,
+        EvidenceRefWire::Inline(vec![before.memory_id.to_be_bytes()])
+    );
+    assert_eq!(edge.identity.relation_type, key);
+    assert_eq!(
+        (edge.from_entity, edge.to_entity),
+        (from.to_bytes(), to.to_bytes())
+    );
     let sibling_after = inspect(&mut client, SIBLING, sibling_before.memory_id).await;
     assert_eq!(asserted(&sibling_after), asserted(&sibling_before));
     assert_eq!(sibling_after.artifact.graph, sibling_before.artifact.graph);
     assert_eq!(status(&mut client, SIBLING).await, sibling_status);
-    assert!(provider.completions() >= 3);
+    drop(client);
     server.stop().await;
+    assert!(generic_projections(dir.path(), PRIMARY, before.memory_id, original_from).is_empty());
+    assert_eq!(
+        assert_open_projections(dir.path(), SIBLING, &sibling_after),
+        sibling_from
+    );
 }
