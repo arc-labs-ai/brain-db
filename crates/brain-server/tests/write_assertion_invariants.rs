@@ -1130,10 +1130,8 @@ async fn memory_fields_not_in_text() {
 
     const UTTERANCE: &str = "Maintenance log: Pump P7 shut down.";
     const EVIDENCE: &str = "Pump P7 shut down";
-    const FACT: &str = "Pump P7 stopped running.";
     script.set(UTTERANCE, &[], |_| {
         let mut row = candidate(UTTERANCE, "shut down", AssertionKind::Event);
-        row["text"] = json!(FACT);
         row["span"] = json!(quote(UTTERANCE, EVIDENCE));
         vec![row]
     });
@@ -1143,7 +1141,7 @@ async fn memory_fields_not_in_text() {
         panic!("{inspected:?}");
     };
     assert_eq!(inspected.text, UTTERANCE);
-    assert_eq!(row.text.as_ref(), FACT);
+    assert_eq!(row.text.as_ref(), EVIDENCE);
     assert_eq!(row.span.slice(&inspected.text).unwrap(), EVIDENCE);
     server.stop().await;
 }

@@ -6,6 +6,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use crate::error::LlmError;
 use crate::types::{LlmRequest, LlmResponse};
@@ -13,10 +14,93 @@ use crate::types::{LlmRequest, LlmResponse};
 /// Future returned by [`LlmClient::complete`].
 pub type LlmFuture<'a> = Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>>;
 
+/// Diagnostics for the latest HTTP attempt of one completion. Fields are
+/// optional because a deadline can expire before a request or response exists.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct ProviderCallDetail {
+    http_status: Option<u16>,
+    provider_error_code: Option<String>,
+    provider_error_type: Option<String>,
+    provider_error_message: Option<String>,
+    request_body_bytes: Option<usize>,
+    response_format_schema_bytes: Option<usize>,
+}
+
+/// A caller-owned observation of one completion, including cancelled calls.
+#[derive(Clone)]
+pub struct ProviderCallDiagnostics(Arc<ProviderCallObservation>);
+
+struct ProviderCallObservation {
+    detail: Mutex<ProviderCallDetail>,
+    sensitive_text: Box<str>,
+}
+
+impl ProviderCallDiagnostics {
+    #[must_use]
+    pub fn new(sensitive_text: &str) -> Self {
+        Self(Arc::new(ProviderCallObservation {
+            detail: Mutex::default(),
+            sensitive_text: sensitive_text.into(),
+        }))
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> ProviderCallDetail {
+        self.0.detail.lock().unwrap().clone()
+    }
+
+    pub fn start_attempt(&self, request_body_bytes: usize, schema_bytes: usize) {
+        *self.0.detail.lock().unwrap() = ProviderCallDetail {
+            request_body_bytes: Some(request_body_bytes),
+            response_format_schema_bytes: Some(schema_bytes),
+            ..ProviderCallDetail::default()
+        };
+    }
+
+    pub fn response_status(&self, status: u16) {
+        self.0.detail.lock().unwrap().http_status = Some(status);
+    }
+
+    pub fn provider_error(
+        &self,
+        code: Option<String>,
+        kind: Option<String>,
+        message: Option<String>,
+    ) {
+        let sensitive = &*self.0.sensitive_text;
+        let bounded = |value: Option<String>, max_chars: usize| {
+            value.map(|value| {
+                let safe = if !sensitive.is_empty() && value.contains(sensitive) {
+                    value.replace(sensitive, "[redacted]")
+                } else {
+                    value
+                };
+                safe.chars().take(max_chars).collect()
+            })
+        };
+        let code = bounded(code, 96);
+        let kind = bounded(kind, 96);
+        let message = bounded(message, 300);
+        let mut detail = self.0.detail.lock().unwrap();
+        detail.provider_error_code = code;
+        detail.provider_error_type = kind;
+        detail.provider_error_message = message;
+    }
+}
+
 pub trait LlmClient: Send + Sync {
     /// Send the request to the provider and return the
     /// normalised response. Errors map to.
     fn complete<'a>(&'a self, request: LlmRequest) -> LlmFuture<'a>;
+
+    /// Complete with optional transport diagnostics when supported by the client.
+    fn complete_observed(
+        &self,
+        request: LlmRequest,
+        _diagnostics: ProviderCallDiagnostics,
+    ) -> LlmFuture<'_> {
+        self.complete(request)
+    }
 
     /// Model identifier this client serves (e.g.,
     /// `"anthropic/claude-haiku-4-5"`). The provider router uses

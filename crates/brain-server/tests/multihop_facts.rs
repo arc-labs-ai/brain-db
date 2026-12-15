@@ -7,6 +7,9 @@ mod support_derived;
 mod support_extraction_provider;
 mod support_harness;
 
+#[path = "support_assertions/compose_wire.rs"]
+mod compose_wire;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
@@ -150,8 +153,7 @@ fn composed_fact(prompt: &Value, text: &str, evidence: &str, object: Value) -> V
         "recurrence": "single",
         "attribution": [],
         "links": [],
-        "nested": false,
-        "schema_generation": prompt["schema_generation"]
+        "nested": false
     })
 }
 
@@ -608,10 +610,13 @@ async fn fact_has_entity_subject_and_evidence_span() {
     let provider = Provider::scripted(|request| {
         let prompt = compose_prompt(request)?;
         if prompt["utterance"] != EXTRACTED {
-            return Some(json!({"candidates": []}));
+            return Some(compose_wire::lean_reply(&prompt, vec![]));
         }
         let object = entity_slot(&prompt, EXTRACTED, ENTITY_OBJECT);
-        Some(json!({"candidates": [composed_fact(&prompt, EXTRACTED, QUOTE, object)]}))
+        Some(compose_wire::lean_reply(
+            &prompt,
+            vec![composed_fact(&prompt, EXTRACTED, QUOTE, object)],
+        ))
     })
     .await;
     let (server, mut client) = boot(path, &provider).await;
@@ -1037,11 +1042,11 @@ async fn extraction_receipt_records_every_dropped_candidate() {
                 }));
                 let mut candidates = vec![accepted, Value::Null, missing_role, malformed_quantity, invalid_reference];
                 candidates.extend(std::iter::repeat_n(Value::Null, filler));
-                json!({"candidates": candidates})
+                compose_wire::lean_reply(&prompt, candidates)
             }
-            OVERSIZED => json!({"candidates": vec![Value::Null; MAX_DERIVATION_CANDIDATES + EXTRA_CANDIDATES]}),
+            OVERSIZED => compose_wire::lean_reply(&prompt, vec![Value::Null; MAX_DERIVATION_CANDIDATES + EXTRA_CANDIDATES]),
             FAILED => json!({"unexpected": true}),
-            _ => json!({"candidates": []}),
+            _ => compose_wire::lean_reply(&prompt, vec![]),
         };
         Some(response)
     })

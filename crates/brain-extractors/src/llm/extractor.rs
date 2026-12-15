@@ -60,7 +60,7 @@ use crate::idempotency::hash_prompt_context;
 
 mod response_shape;
 
-use response_shape::{compose_response_schema, schema_generation, slot_name, INSTRUCTION};
+use response_shape::{slot_name, INSTRUCTION};
 
 const DEFAULT_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60; // 7 days.
 
@@ -183,7 +183,7 @@ impl ComposePort for LlmComposer<'_> {
             {
                 return Err(ComposeFailure::LimitExceeded);
             }
-            let schema = compose_response_schema(input.schema(), input.limits().candidates);
+            let schema = composition::response_schema(input.limits().candidates);
             let system = format!("{INSTRUCTION}{role}\nResponse JSON Schema:\n{schema}");
             let credential = self.resolver.client_for(self.namespace, None).await;
             let timeout = remaining(deadline)?;
@@ -197,17 +197,18 @@ impl ComposePort for LlmComposer<'_> {
             request.max_tokens = self.max_tokens;
             request.timeout = request.timeout.min(timeout);
 
-            let response = client
-                .complete(request)
-                .await
-                .map_err(|error| match error {
-                    LlmError::Timeout => ComposeFailure::Deadline,
-                    LlmError::RateLimit { .. } => ComposeFailure::Deferred,
-                    LlmError::EmptyContent { .. } | LlmError::OutputDecodeFailed { .. } => {
-                        ComposeFailure::InvalidOutput
-                    }
-                    _ => ComposeFailure::Provider,
-                })?;
+            let call = match input.provider_diagnostics() {
+                Some(diagnostics) => client.complete_observed(request, diagnostics.clone()),
+                None => client.complete(request),
+            };
+            let response = call.await.map_err(|error| match error {
+                LlmError::Timeout => ComposeFailure::Deadline,
+                LlmError::RateLimit { .. } => ComposeFailure::Deferred,
+                LlmError::EmptyContent { .. } | LlmError::OutputDecodeFailed { .. } => {
+                    ComposeFailure::InvalidOutput
+                }
+                _ => ComposeFailure::Provider,
+            })?;
             remaining(deadline)?;
             if response.truncated {
                 return Err(ComposeFailure::LimitExceeded);
@@ -227,14 +228,12 @@ fn remaining(deadline: Instant) -> Result<Duration, ComposeFailure> {
 }
 
 const WINDOW_ROLE: &str = " Compose only facts supported by this utterance window. \
-    Add window.start to byte offsets within the window to cite absolute source positions. \
     Use carried entity span_id and time assertion_id values when referenced by this window.";
 
 #[derive(Serialize)]
 struct ComposePrompt<'a> {
     utterance: &'a str,
     source: Option<Value>,
-    schema_generation: String,
     findings: Vec<ComposeFinding<'a>>,
     labels: Vec<Value>,
     predicates: Vec<Value>,
@@ -287,7 +286,6 @@ fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailure> {
     let prompt = ComposePrompt {
         utterance: input.text(),
         source: input.source().map(compose_source),
-        schema_generation: schema_generation(schema),
         findings: input.window_findings().iter().map(|finding| {
             let text = finding.span.slice(input.memory_text()).map_err(|_| ComposeFailure::InvalidOutput)?;
             surface_budget = surface_budget
@@ -296,8 +294,8 @@ fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailure> {
             Ok(ComposeFinding {
                 span_id: finding.id.0,
                 label: finding.label.0,
-                start: finding.span.start(),
-                end: finding.span.end(),
+                start: finding.span.start() - input.text_start(),
+                end: finding.span.end() - input.text_start(),
                 score: finding.score,
                 text,
             })

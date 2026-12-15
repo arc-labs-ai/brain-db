@@ -15,6 +15,7 @@ use brain_core::nodes::assertion_derivation::{
 use brain_core::nodes::{AssertionTimeBounds, PredicateResolution, SourceContext};
 use brain_core::time::Span;
 use brain_core::MemoryId;
+use brain_llm::client::{ProviderCallDetail, ProviderCallDiagnostics};
 
 mod windows;
 pub use windows::{compose_windows, ComposeWindowLimits, ComposeWindowsError};
@@ -106,6 +107,18 @@ pub struct ComposeInput<'a> {
     deadline: Instant,
     limits: ComposeStageLimits,
     window: Option<ComposeWindowContext<'a>>,
+    failure_observer: Option<&'a dyn Fn(ComposeCallFailure)>,
+    provider_diagnostics: Option<&'a ProviderCallDiagnostics>,
+}
+
+/// A failed compose window's diagnostic receipt for the caller running the stage.
+#[derive(Debug)]
+pub struct ComposeCallFailure {
+    pub window: usize,
+    pub window_count: usize,
+    pub elapsed_ms: u64,
+    pub reason: ComposeFailure,
+    pub provider: ProviderCallDetail,
 }
 
 #[derive(Clone, Copy)]
@@ -136,7 +149,20 @@ impl<'a> ComposeInput<'a> {
             deadline,
             limits,
             window: None,
+            failure_observer: None,
+            provider_diagnostics: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_failure_observer(mut self, observer: &'a dyn Fn(ComposeCallFailure)) -> Self {
+        self.failure_observer = Some(observer);
+        self
+    }
+
+    #[must_use]
+    pub const fn provider_diagnostics(&self) -> Option<&ProviderCallDiagnostics> {
+        self.provider_diagnostics
     }
 
     #[must_use]

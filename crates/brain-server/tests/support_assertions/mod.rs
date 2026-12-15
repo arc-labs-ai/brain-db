@@ -243,17 +243,10 @@ pub fn compose_prompt(request: &Value) -> Option<Value> {
         })
 }
 
-pub fn compose_response(prompt: &Value, mut candidates: Vec<Value>) -> Value {
-    let generation = prompt["schema_generation"]
-        .as_str()
-        .expect("pinned schema generation");
-    for (index, candidate) in candidates.iter_mut().enumerate() {
-        if let Some(row) = candidate.as_object_mut() {
-            row.insert("id".into(), json!(index + 1));
-            row.insert("schema_generation".into(), json!(generation));
-        }
-    }
-    json!({"candidates": candidates})
+mod compose_wire;
+
+pub fn compose_response(prompt: &Value, candidates: Vec<Value>) -> Value {
+    compose_wire::lean_reply(prompt, candidates)
 }
 
 pub fn finding(prompt: &Value, surface: &str) -> Value {

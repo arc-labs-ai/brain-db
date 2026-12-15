@@ -36,6 +36,10 @@ const LIVENESS_TIMEOUT: Duration = Duration::from_secs(1);
 const RESTART_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(8);
 
+fn next_backoff(delay: Duration) -> Duration {
+    (delay * 2).clamp(RESTART_BACKOFF, MAX_RESTART_BACKOFF)
+}
+
 #[derive(Serialize)]
 struct Request<'a> {
     batch_id: u64,
@@ -483,7 +487,7 @@ impl RestartPolicy {
             RestartCause::ModelUnavailable => &mut self.model_delay,
         };
         self.retry = Some((now + *delay, cause));
-        *delay = (*delay * 2).clamp(RESTART_BACKOFF, MAX_RESTART_BACKOFF);
+        *delay = next_backoff(*delay);
     }
 
     fn check(&self, now: Instant) -> Result<(), ExtractorError> {
@@ -931,7 +935,8 @@ fn transact(
     Ok(response)
 }
 
-/// Run one grouped detection against an already listening worker socket.
+/// Run grouped detection against an already listening worker, retrying overload
+/// within the detection deadline and the extraction attempt budget.
 pub fn detect_on_socket(
     socket: &Path,
     model: &str,
@@ -952,17 +957,60 @@ pub fn detect_on_socket(
         }),
     )?;
     let deadline = grouped.deadline();
-    let timeout_ms = remaining(deadline)?.as_millis().min(u128::from(u32::MAX)) as u32;
-    let request = Request {
+    let mut request = Request {
         batch_id: 1,
         threshold: config.threshold(),
         model,
         items: vec![item],
     };
+    let max_attempts = brain_workers::workers::extractor::ExtractorRetryPolicy::default()
+        .max_apply_attempts_per_memory;
+    let mut delay = RESTART_BACKOFF;
+    let mut attempt = 1;
+    let findings = loop {
+        match detect_socket_attempt(socket, &request, deadline, grouped.max_findings()) {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<ExtractorError>(),
+                    Some(ExtractorError::ClassifierUnavailable {
+                        code: "overloaded",
+                        ..
+                    })
+                ) && attempt < max_attempts
+                    && deadline.saturating_duration_since(Instant::now()) > delay =>
+            {
+                std::thread::sleep(delay);
+                if Instant::now() >= deadline {
+                    return Err(error);
+                }
+                delay = next_backoff(delay);
+                attempt += 1;
+                request.batch_id += 1;
+            }
+            result => break result?,
+        }
+    };
+    let findings = findings
+        .into_iter()
+        .flatten()
+        .filter(|finding| finding.score >= config.threshold())
+        .collect();
+    input
+        .complete(findings)
+        .map_err(|error| io::Error::other(format!("detect: {error:?}")).into())
+}
+
+fn detect_socket_attempt(
+    socket: &Path,
+    request: &Request<'_>,
+    deadline: Instant,
+    max_findings: usize,
+) -> Result<Vec<Vec<DetectedMatch>>, Box<dyn std::error::Error>> {
+    let timeout_ms = remaining(deadline)?.as_millis().min(u128::from(u32::MAX)) as u32;
     let mut frame = Vec::new();
     ciborium::into_writer(
         &TimedRequest {
-            request: &request,
+            request,
             timeout_ms,
         },
         &mut frame,
@@ -994,16 +1042,12 @@ pub fn detect_on_socket(
         (None, Some(error)) => return Err(error.into_error("batch").into()),
         _ => return Err(unavailable("internal", "invalid classifier response outcome").into()),
     };
-    let findings = decode_groups(groups, item, grouped.max_findings(), |finding, _, _| {
-        finding
-    })?
-    .into_iter()
-    .flatten()
-    .filter(|finding| finding.score >= config.threshold())
-    .collect();
-    input
-        .complete(findings)
-        .map_err(|error| io::Error::other(format!("detect: {error:?}")).into())
+    Ok(decode_groups(
+        groups,
+        item,
+        max_findings,
+        |finding, _, _| finding,
+    )?)
 }
 
 pub struct ExtractionWorkerClient {

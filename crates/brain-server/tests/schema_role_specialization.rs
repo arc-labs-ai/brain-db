@@ -436,10 +436,7 @@ async fn user_roles_specialise_structural_slots() {
             };
             if let Some(alias_id) = id(ALIAS_PREDICATE) {
                 let definition_id = id(DEFINITION_PREDICATE).unwrap();
-                let generation = prompt["schema_generation"].as_str().unwrap().to_owned();
-                started_tx
-                    .try_send((generation, alias_id, definition_id))
-                    .unwrap();
+                started_tx.try_send((alias_id, definition_id)).unwrap();
                 tokio::task::block_in_place(|| released.recv_timeout(POLL_DEADLINE)).unwrap();
             }
             vec![open_proposal(&prompt, ALIAS, ORIGINAL_ENTITIES)]
@@ -522,22 +519,15 @@ async fn user_roles_specialise_structural_slots() {
     );
 
     upload(&mut admin, SPACE, &specialised_schema()).await;
-    let (prompt_generation, alias_id, definition_id) =
-        tokio::time::timeout(POLL_DEADLINE, started.recv_async())
-            .await
-            .expect("composer starts re-derivation")
-            .unwrap();
+    let (alias_id, definition_id) = tokio::time::timeout(POLL_DEADLINE, started.recv_async())
+        .await
+        .expect("composer starts re-derivation")
+        .unwrap();
     assert_ne!(alias_id, definition_id);
     let running = status(&mut client, SPACE).await;
     assert_eq!(running.state(), SchemaRederivationState::Running);
     let generation = running.schema_generation_id();
     assert_ne!(generation, initial);
-    let generation_hex = generation
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    assert_eq!(prompt_generation, generation_hex);
     assert_eq!(assertions(&inspect(&mut client, memory).await), old);
     assert!(relations_from(
         &mut client,

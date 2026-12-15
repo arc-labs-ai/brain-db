@@ -30,12 +30,14 @@ mod probe {
         MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, SpaceId, SubjectId, TrustTier,
     };
     use brain_extractors::framework::assertion_stages::{
-        compose_windows, ComposeInput, ComposeStageLimits, ComposeWindowLimits, DetectInput,
-        DetectLimits,
+        compose_windows, ComposeCallFailure, ComposeInput, ComposeStageLimits, ComposeWindowLimits,
+        DetectInput, DetectLimits,
     };
     use brain_extractors::llm::{LlmComposer, LLM_INPUT_TOKEN_BUDGET};
-    use brain_llm::client::{model_id_hash, LlmFuture};
-    use brain_llm::{FixedResolver, LlmClient, LlmRequest, OpenAIClient, TenantGate};
+    use brain_extractors::ExtractorError;
+    use brain_llm::client::{model_id_hash, LlmFuture, ProviderCallDiagnostics};
+    use brain_llm::providers::openai::{OpenAIProbeEvent, OpenAIProbeFormat};
+    use brain_llm::{FixedResolver, LlmClient, LlmError, LlmRequest, OpenAIClient, TenantGate};
     use brain_metadata::db::SPACE_RECORDS_OWNER_TABLE;
     use brain_metadata::namespace::namespace_intern_or_get;
     use brain_metadata::recovery::memory::seal_encode_source_context;
@@ -59,6 +61,7 @@ mod probe {
     };
     use brain_protocol::schema::{parse_schema, validator::validate_composed};
     use brain_storage::{wal::Lsn, NamespaceUuid, SpaceIdentity};
+    use brain_workers::workers::extractor::ExtractorRetryPolicy;
     use redb::ReadableTable;
     use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
@@ -66,6 +69,7 @@ mod probe {
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const SUBJECT: SubjectId = SubjectId::from_bytes([0x22; 16]);
     const SOURCE_REVISION: u64 = 10;
+    const COMPOSE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -227,10 +231,89 @@ mod probe {
         score: f32,
     }
 
+    fn schema_properties(schema: &Value) -> usize {
+        match schema {
+            Value::Object(fields) => {
+                fields
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .map_or(0, |fields| fields.len())
+                    + fields.values().map(schema_properties).sum::<usize>()
+            }
+            Value::Array(items) => items.iter().map(schema_properties).sum(),
+            _ => 0,
+        }
+    }
+
     #[derive(Default)]
     struct Capture {
         requests: Mutex<Vec<Value>>,
-        responses: Arc<Mutex<Vec<Value>>>,
+        calls: Mutex<Vec<Arc<Mutex<CallMetrics>>>>,
+    }
+
+    #[derive(Default, Serialize)]
+    struct CallMetrics {
+        elapsed_ms: Option<u128>,
+        ttfb_ms: Option<u128>,
+        http_status: Option<u16>,
+        response_bytes: Option<usize>,
+        usage: Option<Usage>,
+        #[serde(skip)]
+        raw_response: Option<Value>,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    struct Usage {
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+        total_tokens: Option<u64>,
+    }
+
+    impl CallMetrics {
+        fn observe(&mut self, event: OpenAIProbeEvent<'_>, started: Instant) {
+            if self.elapsed_ms.is_some() {
+                return;
+            }
+            match event {
+                OpenAIProbeEvent::Request => *self = Self::default(),
+                OpenAIProbeEvent::Headers(status) => {
+                    self.http_status = Some(status);
+                    self.response_bytes = Some(0);
+                }
+                OpenAIProbeEvent::Chunk(bytes) => {
+                    self.ttfb_ms
+                        .get_or_insert_with(|| started.elapsed().as_millis());
+                    *self.response_bytes.get_or_insert(0) += bytes;
+                }
+                OpenAIProbeEvent::Error => {
+                    self.raw_response = Some(json!({"status": self.http_status, "body": ""}));
+                }
+                OpenAIProbeEvent::Body(body) => {
+                    #[derive(Deserialize)]
+                    struct Envelope {
+                        usage: Option<Usage>,
+                    }
+
+                    self.usage = serde_json::from_slice::<Envelope>(body)
+                        .ok()
+                        .and_then(|envelope| envelope.usage);
+                    self.raw_response = Some(json!({
+                        "status": self.http_status, "body": String::from_utf8_lossy(body)
+                    }));
+                }
+            }
+        }
+    }
+
+    struct CallTimer {
+        started: Instant,
+        metrics: Arc<Mutex<CallMetrics>>,
+    }
+
+    impl Drop for CallTimer {
+        fn drop(&mut self) {
+            self.metrics.lock().unwrap().elapsed_ms = Some(self.started.elapsed().as_millis());
+        }
     }
 
     fn record_window_failures(details: &mut Value, failures: &[ComposeWindowFailure]) {
@@ -251,22 +334,107 @@ mod probe {
         }
     }
 
+    fn call_failure_json(failure: ComposeCallFailure) -> Value {
+        let mut value = json!(failure.provider);
+        value["window"] = json!(failure.window);
+        value["window_count"] = json!(failure.window_count);
+        value["elapsed_ms"] = json!(failure.elapsed_ms);
+        value["reason"] = json!(compose_failure_code(failure.reason));
+        value
+    }
+
     struct ObservedClient {
         client: OpenAIClient,
         capture: Arc<Capture>,
+        attempts: u32,
+        compose_deadline: Option<Duration>,
+        response_format: OpenAIProbeFormat,
     }
 
-    impl LlmClient for ObservedClient {
-        fn complete(&self, request: LlmRequest) -> LlmFuture<'_> {
+    fn compose_backoff(attempt: u32) -> Duration {
+        Duration::from_nanos(brain_metadata::retry_backoff_nanos(
+            u8::try_from(attempt).unwrap_or(u8::MAX),
+        ))
+    }
+
+    impl ObservedClient {
+        fn complete_once(
+            &self,
+            request: LlmRequest,
+            diagnostics: Option<ProviderCallDiagnostics>,
+        ) -> LlmFuture<'_> {
             let prompt = serde_json::from_str::<Value>(&request.messages[0].content)
                 .unwrap_or_else(|_| json!(request.messages[0].content));
+            let schema = request.response_schema.as_ref().expect("compose schema");
             self.capture.requests.lock().unwrap().push(json!({
+                "schema_bytes": schema.to_string().len(),
+                "schema_properties": schema_properties(schema),
                 "model": request.model, "temperature": request.temperature,
                 "max_tokens": request.max_tokens, "timeout_ms": request.timeout.as_millis() as u64,
                 "system": request.system_blocks.iter().map(|block| &block.text).collect::<Vec<_>>(),
                 "prompt": prompt, "response_schema": request.response_schema,
             }));
-            self.client.complete(request)
+            let metrics = Arc::new(Mutex::new(CallMetrics::default()));
+            self.capture
+                .calls
+                .lock()
+                .unwrap()
+                .push(Arc::clone(&metrics));
+            let timer = CallTimer {
+                started: Instant::now(),
+                metrics: Arc::clone(&metrics),
+            };
+            let started = timer.started;
+            let call = self.client.complete_for_probe(
+                request,
+                diagnostics,
+                self.response_format,
+                move |event| metrics.lock().unwrap().observe(event, started),
+            );
+            Box::pin(async move {
+                let result = call.await;
+                drop(timer);
+                result
+            })
+        }
+
+        fn complete_with_capture(
+            &self,
+            mut request: LlmRequest,
+            diagnostics: Option<ProviderCallDiagnostics>,
+        ) -> LlmFuture<'_> {
+            // The compose stage bounds the whole window, including retries and backoff.
+            request.timeout = self
+                .compose_deadline
+                .unwrap_or_else(|| request.timeout.min(COMPOSE_ATTEMPT_TIMEOUT));
+            Box::pin(async move {
+                for attempt in 1..self.attempts {
+                    match self
+                        .complete_once(request.clone(), diagnostics.clone())
+                        .await
+                    {
+                        Err(LlmError::Timeout) => {
+                            tokio::time::sleep(compose_backoff(attempt)).await
+                        }
+                        result => return result,
+                    }
+                }
+                self.complete_once(request, diagnostics).await
+            })
+        }
+    }
+
+    impl LlmClient for ObservedClient {
+        fn complete(&self, request: LlmRequest) -> LlmFuture<'_> {
+            self.complete_with_capture(request, None)
+        }
+
+        fn complete_observed(
+            &self,
+            request: LlmRequest,
+            diagnostics: ProviderCallDiagnostics,
+        ) -> LlmFuture<'_> {
+            self.complete_with_capture(request, Some(diagnostics))
         }
 
         fn model(&self) -> &str {
@@ -288,6 +456,10 @@ mod probe {
         max_tokens: Option<u32>,
         scratch: PathBuf,
         offline_port: Option<u16>,
+        verbose: bool,
+        one_call: bool,
+        compose_deadline: Option<Duration>,
+        response_format: Option<OpenAIProbeFormat>,
     }
 
     fn args() -> Result<Args> {
@@ -300,8 +472,23 @@ mod probe {
         let mut max_tokens = None;
         let mut scratch = None;
         let mut offline_port = None;
+        let mut verbose = false;
+        let mut one_call = false;
+        let mut compose_deadline = None;
+        let mut response_format = None;
         let mut args = std::env::args().skip(1);
         while let Some(option) = args.next() {
+            match option.as_str() {
+                "--verbose" => {
+                    verbose = true;
+                    continue;
+                }
+                "--one-call" => {
+                    one_call = true;
+                    continue;
+                }
+                _ => {}
+            }
             let value = args.next().ok_or("missing option value")?;
             match option.as_str() {
                 "--fixture" => fixture = Some(PathBuf::from(value)),
@@ -313,11 +500,26 @@ mod probe {
                 "--max-tokens" => max_tokens = Some(value.parse::<u32>()?),
                 "--offline-port" => offline_port = Some(value.parse()?),
                 "--scratch" => scratch = Some(PathBuf::from(value)),
+                "--compose-deadline-ms" => {
+                    let millis = value.parse::<std::num::NonZeroU64>()?;
+                    compose_deadline = Some(Duration::from_millis(millis.get()));
+                }
+                "--response-format" => {
+                    response_format = Some(match value.as_str() {
+                        "strict" => OpenAIProbeFormat::Strict,
+                        "json-object" => OpenAIProbeFormat::JsonObject,
+                        _ => return Err("--response-format requires strict or json-object".into()),
+                    });
+                }
+
                 _ => return Err("unknown option".into()),
             }
         }
         if samples == 0 || max_tokens == Some(0) || model.as_deref() == Some("") {
             return Err("samples, model and max tokens must be nonempty".into());
+        }
+        if one_call && samples != 1 {
+            return Err("--one-call requires one sample".into());
         }
         if !matches!(
             (detect.as_str(), socket.is_some()),
@@ -335,6 +537,10 @@ mod probe {
             max_tokens,
             scratch: scratch.ok_or("provide --scratch DIR")?,
             offline_port,
+            verbose,
+            one_call,
+            compose_deadline,
+            response_format,
         })
     }
 
@@ -424,7 +630,13 @@ mod probe {
             let vocabulary =
                 MetadataDb::generation_records(&read, scope).assertion_vocabulary(identity)?;
             let mut entity_types = serde_json::Map::new();
-            for entry in read.open_table(ENTITY_TYPES_TABLE)?.iter()? {
+            let entity_table = match read.open_table(ENTITY_TYPES_TABLE) {
+                Ok(table) => Some(table),
+                Err(redb::TableError::TableDoesNotExist(_)) => None,
+                Err(error) => return Err(error.into()),
+            };
+            let entries = entity_table.as_ref().map(ReadableTable::iter).transpose()?;
+            for entry in entries.into_iter().flatten() {
                 let (key, row) = entry?;
                 let row = row.value();
                 let owner = if row.namespace_id == NamespaceId::SYSTEM.raw() {
@@ -446,7 +658,6 @@ mod probe {
                     json!(format!("{}:{}", row.namespace, row.name)),
                 );
             }
-            drop(read);
             let memory = MemoryId::pack(namespace.raw(), 1, 1);
             let mut keys = InMemoryEntityKeys::new([0x5a; 32]);
             keys.admit_subject(SUBJECT, [0x33; 32]);
@@ -513,7 +724,7 @@ mod probe {
         receipt: Option<DerivationReceiptView>,
     }
 
-    fn write_row(out: &mut impl Write, row: &Sample, secrets: &[&str]) -> Result<()> {
+    fn write_row(out: &mut impl Write, row: &impl Serialize, secrets: &[&str]) -> Result<()> {
         let mut line = serde_json::to_string(row)?;
         for secret in secrets {
             let escaped = serde_json::to_string(secret)?;
@@ -522,6 +733,27 @@ mod probe {
         writeln!(out, "{line}")?;
         out.flush()?;
         Ok(())
+    }
+
+    fn classifier_failure_code(error: &(dyn std::error::Error + 'static)) -> &'static str {
+        if let Some(ExtractorError::ClassifierUnavailable { code, .. }) =
+            error.downcast_ref::<ExtractorError>()
+        {
+            return match *code {
+                "overloaded" => "classifier_overloaded",
+                "deadline" => "classifier_deadline",
+                _ => "classifier_unavailable",
+            };
+        }
+        if error.downcast_ref::<io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+        }) {
+            return "classifier_deadline";
+        }
+        "classifier_failed"
     }
 
     pub fn run() -> Result<()> {
@@ -563,8 +795,44 @@ mod probe {
         let detect = if socket.is_some() { "live" } else { "scripted" };
         let detect_fallback =
             (args.detect == "auto" && socket.is_none()).then_some("worker_socket_unavailable");
+        let sample_details = |sample| {
+            json!({
+                "fixture": fixture.id, "sample": sample, "model": model,
+                "output_shape": "lean",
+                "compose_deadline_ms": args.compose_deadline.map(|deadline| deadline.as_millis()),
+                "response_format": match args.response_format.unwrap_or_default() {
+                    OpenAIProbeFormat::Strict => "strict",
+                    OpenAIProbeFormat::JsonObject => "json-object",
+                },
+                "created_at": created_at, "ingested_at": store.ingested_at,
+                "detect": detect, "detect_fallback": detect_fallback,
+                "entity_types": store.entity_types, "relation_types": store.relation_types,
+                "schema_namespace": store.schema_namespace,
+            })
+        };
+        let mut out = io::stdout().lock();
         let findings = if let Some(socket) = socket {
-            brain_server::detect_on_socket(socket, &args.worker_model, input)?
+            match brain_server::detect_on_socket(socket, &args.worker_model, input) {
+                Ok(findings) => findings,
+                Err(error) => {
+                    let reason = classifier_failure_code(error.as_ref());
+                    for sample in 1..=args.samples {
+                        let mut details = sample_details(sample);
+                        details["detections"] = json!([]);
+                        details["request"] = Value::Null;
+                        details["raw_response"] = Value::Null;
+                        details["calls"] = json!([]);
+                        details["decode"] = json!({"status": "failed", "reason": reason});
+                        let row = Sample {
+                            details,
+                            assertions: Vec::new(),
+                            receipt: None,
+                        };
+                        write_row(&mut out, &row, &[])?;
+                    }
+                    return Ok(());
+                }
+            }
         } else {
             let labels = input.labels();
             let matches = fixture
@@ -588,6 +856,15 @@ mod probe {
                 .complete(matches)
                 .map_err(|failure| format!("detect: {failure:?}"))?
         };
+        let detections: Vec<_> = findings
+            .value()
+            .as_slice()
+            .iter()
+            .map(|finding| {
+                json!({"label": finding.label.0, "start": finding.span.start(),
+                       "end": finding.span.end(), "score": finding.score})
+            })
+            .collect();
 
         let (base, key) = if let Some(port) = args.offline_port {
             brain_llm::egress::configure(brain_llm::EgressPolicy::new(Vec::new(), true));
@@ -603,21 +880,35 @@ mod probe {
         };
         let raw_base = base.trim_end_matches('/');
         let capture = Arc::new(Capture::default());
-        let raw = Arc::clone(&capture.responses);
         let client = OpenAIClient::with_endpoint(
             Arc::new(TenantGate::new(1, 16 * 1024 * 1024)),
             model.clone(),
             key.clone(),
             raw_base,
-        )
-        .with_response_observer(move |status, body| {
-            raw.lock()
-                .unwrap()
-                .push(json!({"status": status, "body": String::from_utf8_lossy(body)}));
+        );
+        let client = if args.one_call || args.response_format.is_some() {
+            client.without_feature_negotiation()
+        } else {
+            client
+        };
+        let attempts = if args.one_call {
+            1
+        } else {
+            ExtractorRetryPolicy::default().max_apply_attempts_per_memory
+        };
+        let window_timeout = args.compose_deadline.unwrap_or_else(|| {
+            COMPOSE_ATTEMPT_TIMEOUT * attempts
+                + (1..attempts).map(compose_backoff).sum::<Duration>()
         });
+        Instant::now()
+            .checked_add(window_timeout)
+            .ok_or("--compose-deadline-ms exceeds the supported clock range")?;
         let resolver = FixedResolver::new(Arc::new(ObservedClient {
             client,
             capture: Arc::clone(&capture),
+            attempts,
+            compose_deadline: args.compose_deadline,
+            response_format: args.response_format.unwrap_or_default(),
         }));
         let composer = LlmComposer::new(&resolver, &store.schema_namespace, args.max_tokens);
         let attempt = DerivationAttemptContext::new(
@@ -626,17 +917,18 @@ mod probe {
             source_context,
             Arc::clone(schema),
         )?;
-        let mut out = io::stdout().lock();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()?;
         for sample in 1..=args.samples {
+            let call_failures = std::cell::RefCell::new(Vec::new());
+            let record_failure = |failure| call_failures.borrow_mut().push(failure);
             let input = ComposeInput::new(
                 &fixture.text,
                 attempt.source_context(),
                 &findings,
                 schema,
-                Instant::now() + Duration::from_secs(30),
+                Instant::now() + window_timeout,
                 ComposeStageLimits {
                     max_document_bytes: brain_protocol::MAX_PAYLOAD_BYTES,
                     candidates: ComposeLimits {
@@ -645,25 +937,38 @@ mod probe {
                     },
                 },
             )
-            .map_err(|failure| format!("compose input: {failure:?}"))?;
+            .map_err(|failure| format!("compose input: {failure:?}"))?
+            .with_failure_observer(&record_failure);
+            let limits = if args.one_call {
+                ComposeWindowLimits::new(usize::MAX, usize::MAX, 1)
+            } else {
+                ComposeWindowLimits::for_prompt(LLM_INPUT_TOKEN_BUDGET as usize, 1)
+            };
+            let started = Instant::now();
             let decoded = runtime.block_on(compose_windows(
                 &composer,
                 input,
-                ComposeWindowLimits::for_prompt(LLM_INPUT_TOKEN_BUDGET as usize, 1),
-                Duration::from_secs(30),
+                limits,
+                window_timeout,
                 tokio::time::sleep,
             ));
+            let compose_elapsed_ms = started.elapsed().as_millis();
             let requests = std::mem::take(&mut *capture.requests.lock().unwrap());
-            let responses = std::mem::take(&mut *capture.responses.lock().unwrap());
-            let mut details = json!({
-                "fixture": fixture.id, "sample": sample, "model": model,
-                "created_at": created_at, "ingested_at": store.ingested_at,
-                "detect": detect, "detect_fallback": detect_fallback,
-                "entity_types": store.entity_types, "relation_types": store.relation_types,
-                "schema_namespace": store.schema_namespace,
-                "request": requests.first(),
-                "raw_response": responses.first(),
-            });
+            let calls = std::mem::take(&mut *capture.calls.lock().unwrap());
+            let (metrics, responses): (Vec<_>, Vec<_>) = calls
+                .iter()
+                .map(|call| {
+                    let mut call = call.lock().unwrap();
+                    (json!(*call), call.raw_response.take())
+                })
+                .unzip();
+            let responses: Vec<_> = responses.into_iter().flatten().collect();
+            let mut details = sample_details(sample);
+            details["detections"] = json!(detections);
+            details["calls"] = json!(metrics);
+            details["compose_elapsed_ms"] = json!(compose_elapsed_ms);
+            details["request"] = json!(requests.first());
+            details["raw_response"] = json!(responses.first());
             if requests.len() > 1 {
                 details["requests"] = json!(requests);
                 details["raw_responses"] = json!(responses);
@@ -724,12 +1029,25 @@ mod probe {
                     record_window_failures(&mut details, &windows);
                 }
             }
+            let mut call_failures = call_failures.into_inner();
+            call_failures.sort_by_key(|failure| failure.window);
+            let call_failures: Vec<_> = call_failures.into_iter().map(call_failure_json).collect();
+            let secrets = &[raw_base, &base, &key];
+            if !call_failures.is_empty() {
+                if args.verbose {
+                    let mut stderr = io::stderr().lock();
+                    for failure in &call_failures {
+                        write_row(&mut stderr, failure, secrets)?;
+                    }
+                }
+                details["decode"]["call_failures"] = json!(call_failures);
+            }
             let row = Sample {
                 details,
                 assertions,
                 receipt: admission_receipt,
             };
-            write_row(&mut out, &row, &[raw_base, &base, &key])?;
+            write_row(&mut out, &row, secrets)?;
         }
         Ok(())
     }

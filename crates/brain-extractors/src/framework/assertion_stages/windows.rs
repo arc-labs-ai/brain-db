@@ -109,12 +109,13 @@ pub async fn compose_windows<F: Future<Output = ()>>(
         return Err(ComposeFailure::InvalidOutput.into());
     }
     if limits.fits(text.chars().count(), findings.len()) {
-        return request(composer, input, timeout, &sleep)
+        return request(composer, input, timeout, &sleep, 0, 1)
             .await
             .map_err(Into::into);
     }
 
     let windows = plan(text, findings, limits)?;
+    let window_count = windows.len();
     let mut merged = Merged::new(input.limits.candidates);
     let mut entities = VecDeque::with_capacity(MAX_CARRIED_ENTITIES);
     let mut times = Vec::new();
@@ -133,37 +134,36 @@ pub async fn compose_windows<F: Future<Output = ()>>(
                 (local, carried)
             })
             .collect::<Vec<_>>();
-        let outputs = join_all(
-            group
-                .iter()
-                .zip(&contexts)
-                .map(|(window, (local, carried))| {
-                    let sleep = &sleep;
-                    let input = &input;
-                    let times = &times;
-                    async move {
-                        if !window.compose {
-                            return Err(ComposeFailure::LimitExceeded);
-                        }
-                        let window = ComposeWindowContext {
-                            span: window.span,
-                            findings: local,
-                            entities: carried,
-                            times,
-                        };
-                        request(
-                            composer,
-                            ComposeInput {
-                                window: Some(window),
-                                ..*input
-                            },
-                            timeout,
-                            sleep,
-                        )
-                        .await
+        let outputs = join_all(group.iter().zip(&contexts).enumerate().map(
+            |(index, (window, (local, carried)))| {
+                let sleep = &sleep;
+                let input = &input;
+                let times = &times;
+                async move {
+                    if !window.compose {
+                        return Err(ComposeFailure::LimitExceeded);
                     }
-                }),
-        )
+                    let window = ComposeWindowContext {
+                        span: window.span,
+                        findings: local,
+                        entities: carried,
+                        times,
+                    };
+                    request(
+                        composer,
+                        ComposeInput {
+                            window: Some(window),
+                            ..*input
+                        },
+                        timeout,
+                        sleep,
+                        next + index,
+                        window_count,
+                    )
+                    .await
+                }
+            },
+        ))
         .await;
         let mut refresh_times = false;
         for (index, (window, output)) in (next..).zip(group.iter().zip(outputs)) {
@@ -198,27 +198,51 @@ pub async fn compose_windows<F: Future<Output = ()>>(
 
 async fn request<F: Future<Output = ()>>(
     composer: &dyn ComposePort,
-    mut input: ComposeInput<'_>,
+    input: ComposeInput<'_>,
     timeout: Duration,
     sleep: &impl Fn(Duration) -> F,
+    window: usize,
+    window_count: usize,
 ) -> Result<StageOutput<ComposedAssertions>, ComposeFailure> {
-    let deadline = Instant::now()
+    let started = Instant::now();
+    let deadline = started
         .checked_add(timeout)
         .ok_or(ComposeFailure::LimitExceeded)?;
-    input.deadline = deadline;
+    let diagnostics = input
+        .failure_observer
+        .map(|_| ProviderCallDiagnostics::new(input.text()));
+    let observed_input = ComposeInput {
+        deadline,
+        provider_diagnostics: diagnostics.as_ref(),
+        ..input
+    };
     let generation = input.schema.schema_generation_id();
-    let output = or(composer.compose(input), async {
+    let result = or(composer.compose(observed_input), async {
         sleep(deadline.saturating_duration_since(Instant::now())).await;
         Err(ComposeFailure::Deadline)
     })
-    .await?;
-    if Instant::now() >= deadline {
-        return Err(ComposeFailure::Deadline);
+    .await
+    .and_then(|output| {
+        if Instant::now() >= deadline {
+            return Err(ComposeFailure::Deadline);
+        }
+        if output.schema_generation_id() != generation {
+            return Err(ComposeFailure::InvalidOutput);
+        }
+        Ok(output)
+    });
+    if let (Some(observer), Some(diagnostics), Err(reason)) =
+        (input.failure_observer, diagnostics, &result)
+    {
+        observer(ComposeCallFailure {
+            window,
+            window_count,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            reason: *reason,
+            provider: diagnostics.snapshot(),
+        });
     }
-    if output.schema_generation_id() != generation {
-        return Err(ComposeFailure::InvalidOutput);
-    }
-    Ok(output)
+    result
 }
 
 fn remember_entities(

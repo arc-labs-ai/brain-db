@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
 
+#[path = "support_assertions/compose_wire.rs"]
+mod compose_wire;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -583,13 +586,7 @@ fn detection_only_spans_keep_open_type_evidence_and_yield_to_user_types() {
                 "proposed_type": {"base_form": "vendor", "definition": "supplier of a component"}
             }}}
         ]);
-        candidate["schema_generation"] = json!(owner
-            .schema()
-            .schema_generation_id()
-            .as_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>());
+
         let input = ComposeInput::new(
             TURN,
             None,
@@ -608,7 +605,8 @@ fn detection_only_spans_keep_open_type_evidence_and_yield_to_user_types() {
             json!("é".repeat(brain_core::nodes::assertion::MAX_PREDICATE_LEMMA_BYTES));
         let composed = composition::decode(
             input,
-            &json!({"candidates": [candidate, oversized]}).to_string(),
+            &compose_wire::lean_reply(&json!({"utterance": TURN}), vec![candidate, oversized])
+                .to_string(),
         )
         .unwrap();
         assert!(matches!(
@@ -765,7 +763,7 @@ impl LlmClient for ProviderScript {
             };
             let (instruction, schema) =
                 system.text.split_once("\nResponse JSON Schema:\n").unwrap();
-            assert!(instruction.contains("unique positive id"));
+            assert!(instruction.contains("unique positive key"));
             assert!(instruction.contains("attribution chain"));
             assert!(instruction.contains("compatible role values"));
             assert!(instruction.contains("recurrence independent of modality"));
@@ -775,17 +773,17 @@ impl LlmClient for ProviderScript {
                 "Supply from a supplier to a component."
             );
             assert_eq!(predicate["aliases"], json!(["provides"]));
-            let candidate = &contract["$defs"]["candidate"]["properties"];
-            assert!(candidate["text"].is_object());
-            assert!(candidate["span"].is_object());
-            assert!(candidate["kind"].is_object());
-            assert!(candidate["recurrence"].is_object());
-            assert!(candidate["predicate"].is_object());
+            let assertion = &contract["$defs"]["Assertion"]["properties"];
+            assert!(assertion["fact"].is_object());
+            assert!(assertion["kind"].is_object());
+            assert!(assertion["recurrence"].is_object());
+            assert!(assertion["predicate_key"].is_object());
+            assert!(assertion.get("schema_generation").is_none());
             assert_eq!(serde_json::from_str::<Value>(schema).unwrap(), *contract);
-            let mut response = self.response.clone();
-            for row in response["candidates"].as_array_mut().unwrap() {
-                row["schema_generation"] = prompt["schema_generation"].clone();
-            }
+            let response = compose_wire::lean_reply(
+                &prompt,
+                self.response["candidates"].as_array().unwrap().clone(),
+            );
             Ok(LlmResponse {
                 content: response.to_string(),
                 truncated: false,
@@ -1510,14 +1508,11 @@ impl LlmClient for ContractProvider {
                 .split_once("\nResponse JSON Schema:\n")
                 .unwrap();
             for descriptor in [
-                "absolute half-open UTF-8 byte offsets",
+                "half-open UTF-8 byte offsets relative to the utterance",
                 "attribution chain",
-                "alias first, then by definition and compatible role values",
-                "open resolution when no declaration fits",
-                "null predicate, cited literal content and any grounded about topics",
-                "Mark a proposition as nested",
+                "meaning and compatible role values",
+                "null predicate_key",
                 "created_at as the anchor target",
-                "Add window.start to byte offsets",
             ] {
                 assert!(instruction.contains(descriptor), "{descriptor}");
             }
@@ -1526,42 +1521,26 @@ impl LlmClient for ContractProvider {
                 contract
             );
             assert_eq!(
-                contract["properties"]["candidates"]["maxItems"],
+                contract["properties"]["assertions"]["maxItems"],
                 prompt["max_candidates"]
             );
-            let defs = &contract["$defs"];
-            assert_eq!(
-                defs["candidate"]["properties"]["schema_generation"]["enum"],
-                json!([prompt["schema_generation"]])
-            );
-            assert_eq!(
-                defs["predicate"]["properties"]["resolution"]["anyOf"][1]["properties"]["declared"]
-                    ["enum"],
-                json!([self.predicate])
-            );
-            assert_eq!(
-                defs["time"]["properties"]["anchor"]["anyOf"][0]["properties"]["target"]["anyOf"]
-                    [1]["enum"],
-                json!(["created_at"])
-            );
             let schema = ResponseSchema::compile(contract).unwrap();
-            let rows: Vec<_> = self.replies[window]
+            let rows = self.replies[window]
                 .iter()
-                .map(|(row, schema_valid)| {
-                    let mut row = row.clone();
-                    row["schema_generation"] = prompt["schema_generation"].clone();
-                    let doc = json!({"candidates": [row]});
-                    let validated = schema.validate(&doc.to_string());
-                    if *schema_valid {
-                        assert_eq!(validated.unwrap(), doc);
-                    } else {
-                        assert!(validated.is_err(), "{doc}");
-                    }
-                    row
-                })
+                .map(|(row, _)| row.clone())
                 .collect();
+            let reply = compose_wire::lean_reply(&prompt, rows);
+            for (index, (_, schema_valid)) in self.replies[window].iter().enumerate() {
+                let doc = json!({"predicates": reply["predicates"], "assertions": [reply["assertions"][index]]});
+                let validated = schema.validate(&doc.to_string());
+                if *schema_valid {
+                    assert_eq!(validated.unwrap(), doc);
+                } else {
+                    assert!(validated.is_err(), "{doc}");
+                }
+            }
             Ok(LlmResponse {
-                content: json!({"candidates": rows}).to_string(),
+                content: reply.to_string(),
                 truncated: false,
                 tokens_in: 1,
                 tokens_out: 1,
@@ -2025,9 +2004,9 @@ impl LlmClient for WindowProvider {
                 object,
             );
             row["circumstances"] = json!([time]);
-            row["schema_generation"] = prompt["schema_generation"].clone();
+            let reply = compose_wire::lean_reply(&prompt, vec![row]);
             Ok(LlmResponse {
-                content: json!({"candidates": [row]}).to_string(),
+                content: reply.to_string(),
                 truncated: false,
                 tokens_in: 1,
                 tokens_out: 1,

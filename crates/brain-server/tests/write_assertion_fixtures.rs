@@ -5,6 +5,9 @@ mod support_derived;
 mod support_extraction_provider;
 mod support_harness;
 
+#[path = "support_assertions/compose_wire.rs"]
+mod compose_wire;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -471,10 +474,9 @@ fn compose(case: &Case, prompt: &Value) -> Value {
             "circumstances": circumstances,
             "polarity": row.polarity, "modality": row.modality, "recurrence": row.recurrence,
             "attribution": attribution, "links": [], "nested": false,
-            "schema_generation": prompt["schema_generation"],
         })
     }).collect();
-    json!({"candidates": candidates})
+    compose_wire::lean_reply(prompt, candidates)
 }
 
 type Prompts = Arc<Mutex<BTreeMap<(String, Option<String>), Value>>>;

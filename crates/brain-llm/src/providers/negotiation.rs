@@ -248,6 +248,41 @@ pub trait Negotiator: Sync {
     /// for a `400` that is about anything else, which keeps an unrelated bad
     /// request an error rather than silently losing part of the call.
     fn refusals(&self, body: &str) -> Features;
+
+    fn bad_request_body_limit(&self) -> Option<usize> {
+        None
+    }
+
+    fn observe_error_chunk(&self, _bytes: usize) {}
+
+    fn bad_request(&self, _body: &Self::Body, message: String) -> LlmError {
+        LlmError::ProviderError {
+            status: 400,
+            message,
+        }
+    }
+}
+
+/// Read a bounded error envelope. An incomplete body has no trustworthy fields.
+pub async fn error_body(
+    mut response: reqwest::Response,
+    limit: usize,
+    observe_chunk: impl Fn(usize),
+) -> String {
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                observe_chunk(chunk.len());
+                if chunk.len() > limit - body.len() {
+                    return String::new();
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return String::from_utf8(body).unwrap_or_default(),
+            Err(_) => return String::new(),
+        }
+    }
 }
 
 /// The response a negotiation settled on, and what it gave up to get it.
@@ -267,7 +302,7 @@ pub struct Outcome {
 /// What the model refused before is dropped before the first send, so a
 /// refusal is paid for once per process rather than once per call. A `400`
 /// naming no feature the body asked for is returned as a provider error
-/// carrying the provider's own body. The caller's deadline covers every
+/// classified by the provider adapter. The caller's deadline covers every
 /// attempt, including refusal bodies and the returned response body.
 pub async fn negotiate<N: Negotiator>(
     memo: &RefusalMemo,
@@ -290,17 +325,22 @@ pub async fn negotiate<N: Negotiator>(
         if response.status() != 400 {
             return Ok(Outcome { response, relaxed });
         }
-        let detail = response.text().await.unwrap_or_default();
+        let detail = match negotiator.bad_request_body_limit() {
+            Some(limit) => {
+                error_body(response, limit, |bytes| {
+                    negotiator.observe_error_chunk(bytes);
+                })
+                .await
+            }
+            None => response.text().await.unwrap_or_default(),
+        };
         let refused = if learned < Feature::ALL.len() {
             negotiator.refusals(&detail).intersection(body.requested())
         } else {
             Features::none()
         };
         if refused.is_empty() {
-            return Err(LlmError::ProviderError {
-                status: 400,
-                message: detail,
-            });
+            return Err(negotiator.bad_request(body, detail));
         }
         tracing::debug!(
             target: "brain_llm::negotiation",

@@ -739,7 +739,7 @@ fn compose_message_includes_citable_finding_surfaces() {
 }
 
 #[test]
-fn compose_response_preserves_declared_open_and_unstructured_proposals() {
+fn compose_lean_rebuilds_every_slot_and_optional_part_and_receipts_bad_references() {
     use brain_core::nodes::assertion_derivation::{
         AssertionPredicateDef, AssertionRole, CandidateOutcome, CandidateRef, CandidateRole,
         ComposeReason, DetectedMatch, DetectionLabel, DetectionLabelGroup, DetectionLabelId,
@@ -813,73 +813,77 @@ fn compose_response_preserves_declared_open_and_unstructured_proposals() {
     )
     .unwrap();
     let limits = ComposeStageLimits {
-        max_document_bytes: 4096,
+        max_document_bytes: 8192,
         candidates: ComposeLimits {
             max_candidates: 3,
-            max_roles: 12,
+            max_roles: 16,
         },
     };
     let input = || ComposeInput::new(text, None, &findings, &schema, deadline, limits).unwrap();
-    let response_schema =
-        ResponseSchema::compile(super::compose_response_schema(&schema, limits.candidates))
-            .unwrap();
-    let generation = super::schema_generation(&schema);
-    let document = json!({"candidates": [
-        {
-            "id": 41, "text": "Élan expédie cinq boîtes par coursier.",
-            "span": span("Élan expédie 5 boîtes par coursier."), "kind": "event",
-            "predicate": {
-                "base_form": "expédier", "definition": "envoyer des objets",
-                "text": "expédie", "span": span("expédie"), "lang": "fr", "resolution": {"declared": 7}
+    let contract = composition::response_schema(limits.candidates);
+    assert_openai_strict_compatible(&contract);
+    let response_schema = ResponseSchema::compile(contract).unwrap();
+    let document = json!({
+        "predicates": [
+            {"key": 1, "base_form": "expédier", "definition": "envoyer des objets", "declared_id": 7},
+            {"key": 2, "base_form": "arriver", "definition": "atteindre une destination"}
+        ],
+        "assertions": [
+            {
+                "fact": {"spans": [span("Élan expédie 5 boîtes par coursier.")]}, "kind": "event",
+                "predicate_key": 1,
+                "slots": [
+                    {"slot": "subject", "value": {"entity": {"span": span("Élan"), "proposed_type": null}}},
+                    {"slot": "object", "value": {"literal": span("boîtes")}},
+                    {"slot": "recipient", "value": {"entity": "audience"}},
+                    {"slot": "participant", "value": {"entity": "creator"}},
+                    {"slot": "origin", "value": {"literal": {"text": "warehouse", "citation": "inferred"}}},
+                    {"slot": "destination", "value": {"literal": span("dépôt")}},
+                    {"slot": "content", "question": {"which": "time"}, "value": {"assertion": {
+                        "id": 2, "citation": span("Arrivée vendredi.")
+                    }}},
+                    {"slot": "qualifiers", "label": "carrier", "value": {"literal": span("coursier")}},
+                    {"slot": "location", "value": {"literal": span("dépôt")}},
+                    {"slot": "reason", "purpose": true, "value": {"assertion": {"id": 2, "citation": "inferred"}}},
+                    {"slot": "manner", "value": {"literal": span("par coursier")}},
+                    {"slot": "condition", "value": {"literal": {"text": "if approved", "citation": "inferred"}}},
+                    {"slot": "quantity", "value": {"quantity": {
+                        "magnitude": {"span": span("5")},
+                        "unit": {"surface": span("boîtes"), "code": null}, "property": "nombre de boîtes",
+                        "of": {"role": "object"}, "approximate": true, "subset_of": {"assertion": 2, "ordinal": 0},
+                        "inferred": false, "derived": true, "value_span": null, "of_span": span("boîtes"),
+                        "citation": span("5 boîtes")
+                    }}}
+                ],
+                "polarity": "positive", "modality": "actual", "recurrence": "single",
+                "parts": [
+                    {"predicate_span": span("expédie")},
+                    {"attribution": {"agent": {"literal": span("coursier")}, "basis": "observed", "span": span("coursier")}},
+                    {"attribution": {"agent": "creator", "basis": "reported", "span": null}},
+                    {"link": {"kind": "supports", "target": 2}}
+                ]
             },
-            "roles": [
-                {"slot": "subject", "value": {"entity": {"span_id": 0}}},
-                {"slot": "qualifiers", "label": "carrier", "value": {"literal": {
-                    "text": "coursier", "citation": span("coursier")
-                }}},
-                {"slot": "content", "question": {"which": "time"}, "value": {"assertion": {
-                    "id": 23, "citation": span("Arrivée vendredi.")
-                }}}
-            ],
-            "circumstances": [{"slot": "quantity", "value": {"quantity": {
-                "value": "5", "unit": {"text": "boîtes", "code": null}, "property": "nombre de boîtes",
-                "of": null, "approximate": false, "subset_of": null, "inferred": false, "derived": false,
-                "spans": {"value": span("5"), "unit": span("boîtes"), "of": null}, "citation": span("5 boîtes")
-            }}}],
-            "polarity": "positive", "modality": "actual", "recurrence": "single",
-            "attribution": [
-                {"agent": {"literal": "coursier"}, "basis": "observed", "span": span("coursier")},
-                {"agent": "creator", "basis": "reported", "span": null}
-            ],
-            "links": [{"kind": "supports", "target": 23}], "nested": false, "schema_generation": generation
-        },
-        {
-            "id": 23, "text": "Les boîtes arrivent vendredi.", "span": span("Arrivée vendredi."), "kind": "event",
-            "predicate": {
-                "base_form": "arriver", "definition": "atteindre une destination",
-                "text": "Arrivée", "span": span("Arrivée"), "lang": "fr", "resolution": "open"
+            {
+                "fact": {"spans": [span("Arrivée"), span("vendredi.")]}, "kind": "event",
+                "predicate_key": 2,
+                "slots": [{"slot": "time", "value": {"time": {
+                    "span": span("vendredi"), "value": null, "precision": "day",
+                    "zone": "floating", "approximate": false,
+                    "parts": [{"anchor": {"target": "created_at", "relation": "after", "offset": {"exact": "P1D"}}}]
+                }}}],
+                "polarity": "positive", "modality": "scheduled", "recurrence": "single",
+                "parts": [{"predicate_span": span("Arrivée")}, "nested"]
             },
-            "roles": [],
-            "circumstances": [{"slot": "time", "value": {"time": {
-                "text": "vendredi", "span": span("vendredi"), "value": null, "precision": "day",
-                "zone": "floating", "approximate": false,
-                "anchor": {"target": "created_at", "relation": "after", "offset": null}
-            }}}],
-            "polarity": "positive", "modality": "scheduled", "recurrence": "single",
-            "attribution": [], "links": [], "nested": true, "schema_generation": generation
-        },
-        {
-            "id": 99, "text": "Info dépôt.", "span": span("Info dépôt."), "kind": "state", "predicate": null,
-            "roles": [
-                {"slot": "about", "value": {"entity": {"span_id": 1}}},
-                {"slot": "content", "question": null, "value": {"literal": {
-                    "text": "Info dépôt.", "citation": span("Info dépôt.")
-                }}}
-            ],
-            "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
-            "attribution": [], "links": [], "nested": false, "schema_generation": generation
-        }
-    ]});
+            {
+                "fact": {"spans": [span("Info dépôt.")]}, "kind": "state", "predicate_key": null,
+                "slots": [
+                    {"slot": "about", "value": {"entity": {"span_id": 1, "proposed_type": null}}},
+                    {"slot": "content", "question": null, "value": {"literal": span("Info dépôt.")}}
+                ],
+                "polarity": "positive", "modality": "actual", "recurrence": "single", "parts": []
+            }
+        ]
+    });
     assert_eq!(
         response_schema.validate(&document.to_string()).unwrap(),
         document
@@ -890,56 +894,137 @@ fn compose_response_preserves_declared_open_and_unstructured_proposals() {
         CandidateOutcome::Rejected(reason) => panic!("proposal {index} refused: {reason}"),
     };
     let declared = parts(0);
-    assert_eq!(declared.id, 41);
+    assert_eq!(declared.id, 1);
     assert_eq!(
-        declared.predicate.as_ref().unwrap().sense.resolution(),
+        declared.text.as_ref(),
+        "Élan expédie 5 boîtes par coursier."
+    );
+    let predicate = &declared.predicate.as_ref().unwrap().sense;
+    assert_eq!(
+        predicate.resolution(),
         PredicateResolution::Declared(predicate_id)
     );
+    assert_eq!(predicate.text(), Some("expédie"));
+    assert_eq!(declared.schema_generation, schema.schema_generation_id());
+    assert_eq!(
+        declared
+            .roles
+            .iter()
+            .map(CandidateRole::slot)
+            .collect::<Vec<_>>(),
+        [
+            StructuralSlot::Subject,
+            StructuralSlot::Object,
+            StructuralSlot::Recipient,
+            StructuralSlot::Participant,
+            StructuralSlot::Origin,
+            StructuralSlot::Destination,
+            StructuralSlot::Content,
+            StructuralSlot::Qualifiers,
+        ]
+    );
+    assert_eq!(
+        declared
+            .circumstances
+            .iter()
+            .map(CandidateRole::slot)
+            .collect::<Vec<_>>(),
+        [
+            StructuralSlot::Location,
+            StructuralSlot::Reason,
+            StructuralSlot::Manner,
+            StructuralSlot::Condition,
+            StructuralSlot::Quantity,
+        ]
+    );
     assert!(
-        matches!(&declared.roles[1], CandidateRole::Qualifier { label, .. } if label.as_ref() == "carrier")
+        matches!(&declared.roles[7], CandidateRole::Qualifier { label, .. } if label.as_ref() == "carrier")
     );
     assert!(matches!(
-        &declared.roles[2],
+        &declared.roles[6],
         CandidateRole::Content {
             question: Some(Question::Which(StructuralSlot::Time)),
             ..
         }
     ));
-    assert_eq!(declared.links[0].target, CandidateRef::Local(23));
+    assert_eq!(declared.links[0].target, CandidateRef::Local(2));
     assert_eq!(declared.attribution.len(), 2);
-    assert_eq!(parts(1).id, 23);
+    assert_eq!(parts(1).text.as_ref(), "Arrivée vendredi.");
     assert_eq!(
         parts(1).predicate.as_ref().unwrap().sense.resolution(),
         PredicateResolution::Open
     );
     assert!(parts(1).nested);
-    assert_eq!(parts(2).id, 99);
     assert!(parts(2).predicate.is_none());
 
-    let mut invalid = document.clone();
-    invalid["candidates"][0]["span"]["start"] = json!(1);
-    invalid["candidates"][1]["polarity"] = json!("affirmed");
-    assert!(response_schema.validate(&invalid.to_string()).is_err());
-    let output = composition::decode(input(), &invalid.to_string()).unwrap();
-    let rows = output.value().as_slice();
-    assert!(matches!(
-        rows[0].outcome,
-        CandidateOutcome::Rejected(ComposeReason::MalformedCitation)
-    ));
-    assert!(matches!(
-        rows[1].outcome,
-        CandidateOutcome::Rejected(ComposeReason::MalformedCandidate)
-    ));
-    assert!(
-        matches!(&rows[2].outcome, CandidateOutcome::Decoded(candidate) if candidate.id() == 99)
-    );
+    for (invalid_span, reason) in [
+        (
+            json!({"start": 1, "end": 4}),
+            ComposeReason::MalformedCitation,
+        ),
+        (
+            json!({"start": 4, "end": 1}),
+            ComposeReason::MalformedCitation,
+        ),
+        (
+            json!({"start": 4, "end": 400}),
+            ComposeReason::MalformedCitation,
+        ),
+    ] {
+        let mut invalid = document.clone();
+        invalid["assertions"][0]["fact"]["spans"][0] = invalid_span;
+        invalid["assertions"][1]["predicate_key"] = json!(404);
+        let output = composition::decode(input(), &invalid.to_string()).unwrap();
+        let rows = output.value().as_slice();
+        assert!(matches!(rows[0].outcome, CandidateOutcome::Rejected(actual) if actual == reason));
+        assert!(matches!(
+            rows[1].outcome,
+            CandidateOutcome::Rejected(ComposeReason::InvalidReference)
+        ));
+        assert!(
+            matches!(&rows[2].outcome, CandidateOutcome::Decoded(candidate) if candidate.id() == 3)
+        );
+    }
+
+    let mut reused = document.clone();
+    reused["assertions"][1]["predicate_key"] = json!(1);
+    let output = composition::decode(input(), &reused.to_string()).unwrap();
+    assert!(output.value().as_slice()[..2].iter().all(|row| matches!(
+        &row.outcome,
+        CandidateOutcome::Decoded(candidate)
+            if candidate.parts().predicate.as_ref().unwrap().sense.base_form() == "expédier"
+    )));
+    reused["predicates"][1] = reused["predicates"][0].clone();
+    reused["predicates"][1]["key"] = json!(2);
+    let output = composition::decode(input(), &reused.to_string()).unwrap();
+    assert!(output.value().as_slice()[..2].iter().all(|row| matches!(
+        row.outcome,
+        CandidateOutcome::Rejected(ComposeReason::DuplicateIdentity)
+    )));
 
     let mut excess = document.clone();
-    excess["candidates"]
+    excess["assertions"]
         .as_array_mut()
         .unwrap()
-        .push(document["candidates"][0].clone());
+        .push(document["assertions"][0].clone());
     assert!(response_schema.validate(&excess.to_string()).is_err());
+}
+
+#[test]
+fn compose_schema_and_instruction_stay_within_the_lean_budget() {
+    let schema = super::composition::response_schema(ComposeLimits {
+        max_candidates: 12,
+        max_roles: 32,
+    });
+    assert_openai_strict_compatible(&schema);
+    let compact = schema.to_string();
+    assert!(!compact.contains("\"oneOf\""));
+    assert!(!compact.contains("\"allOf\""));
+    let schema_bytes = compact.len();
+    let instruction_bytes = super::INSTRUCTION.len();
+    eprintln!("lean schema: {schema_bytes} bytes, instruction: {instruction_bytes} bytes");
+    assert!(schema_bytes < 15_840);
+    assert!(instruction_bytes < 3_200);
 }
 
 #[test]

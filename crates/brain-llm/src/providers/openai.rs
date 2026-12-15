@@ -52,7 +52,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::client::{model_id_hash, LlmClient, LlmFuture};
+use crate::client::{model_id_hash, LlmClient, LlmFuture, ProviderCallDiagnostics};
 use crate::error::LlmError;
 use crate::pricing::ModelPricing;
 use crate::provider_http::{parse_retry_after, run_on_provider_runtime};
@@ -64,8 +64,31 @@ use crate::types::{LlmRequest, LlmResponse, LlmRole};
 /// extractor calls. OpenAI requires a non-empty name when
 /// `response_format = json_schema`.
 const STRUCTURED_OUTPUT_NAME: &str = "brain_extractor_output";
+const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 
-type ResponseObserver = Arc<dyn Fn(u16, &[u8]) + Send + Sync>;
+/// Probe-only choice of provider-side JSON enforcement.
+#[derive(Clone, Copy, Default)]
+pub enum OpenAIProbeFormat {
+    #[default]
+    Strict,
+    JsonObject,
+}
+
+/// Response events for one probe completion. Chunks count body bytes delivered by HTTP.
+pub enum OpenAIProbeEvent<'a> {
+    Request,
+    Headers(u16),
+    Chunk(usize),
+    Body(&'a [u8]),
+    Error,
+}
+
+type ProbeObserver = Box<dyn Fn(OpenAIProbeEvent<'_>) + Send + Sync>;
+
+struct Probe {
+    format: OpenAIProbeFormat,
+    observer: ProbeObserver,
+}
 
 pub struct OpenAIClient {
     http: reqwest::Client,
@@ -74,7 +97,7 @@ pub struct OpenAIClient {
     model: String,
     model_id_hash: u64,
     tenant_gate: Arc<TenantGate>,
-    response_observer: Option<ResponseObserver>,
+    negotiate_features: bool,
 }
 
 impl std::fmt::Debug for OpenAIClient {
@@ -112,7 +135,7 @@ impl OpenAIClient {
             model_id_hash: hash,
             model: model_s,
             tenant_gate: gate,
-            response_observer: None,
+            negotiate_features: true,
         })
     }
 
@@ -133,17 +156,32 @@ impl OpenAIClient {
             model_id_hash: hash,
             model: model_s,
             tenant_gate: gate,
-            response_observer: None,
+            negotiate_features: true,
         }
     }
 
-    /// Observe the final HTTP response body before decoding. Diagnostic bodies
-    /// are capped at 2 MiB, and authorization headers are never passed here.
-    pub fn with_response_observer(
-        mut self,
-        observer: impl Fn(u16, &[u8]) + Send + Sync + 'static,
-    ) -> Self {
-        self.response_observer = Some(Arc::new(observer));
+    /// Sample the OpenAI transport while keeping Brain's completion and compose decoders.
+    pub fn complete_for_probe(
+        &self,
+        request: LlmRequest,
+        diagnostics: Option<ProviderCallDiagnostics>,
+        format: OpenAIProbeFormat,
+        observer: impl Fn(OpenAIProbeEvent<'_>) + Send + Sync + 'static,
+    ) -> LlmFuture<'_> {
+        self.complete_inner(
+            request,
+            diagnostics,
+            Some(Probe {
+                format,
+                observer: Box::new(observer),
+            }),
+        )
+    }
+
+    /// Send the requested feature set in one POST for diagnostics.
+    #[must_use]
+    pub fn without_feature_negotiation(mut self) -> Self {
+        self.negotiate_features = false;
         self
     }
 
@@ -154,10 +192,13 @@ impl OpenAIClient {
     fn chat_url(&self) -> String {
         format!("{}/chat/completions", self.base_url)
     }
-}
 
-impl LlmClient for OpenAIClient {
-    fn complete<'a>(&'a self, request: LlmRequest) -> LlmFuture<'a> {
+    fn complete_inner(
+        &self,
+        request: LlmRequest,
+        diagnostics: Option<ProviderCallDiagnostics>,
+        probe: Option<Probe>,
+    ) -> LlmFuture<'_> {
         // Owned clones so the task is `'static`. `reqwest::Client` is an Arc
         // inside, so this shares one connection pool rather than building one
         // per completion.
@@ -165,7 +206,7 @@ impl LlmClient for OpenAIClient {
         let api_key = self.api_key.clone();
         let url = self.chat_url();
         let tenant_gate = self.tenant_gate.clone();
-        let observer = self.response_observer.clone();
+        let negotiate_features = self.negotiate_features;
 
         Box::pin(run_on_provider_runtime(
             request.timeout,
@@ -193,19 +234,55 @@ impl LlmClient for OpenAIClient {
                 // the durable queue retains deferred work. The request
                 // deadline bounds both the tenant wait and the byte wait.
                 let _admitted = crate::admission::global().admit_bytes(weight).await;
-                let call = ChatCall { http, url, api_key };
+                let call = ChatCall {
+                    http,
+                    url,
+                    api_key,
+                    diagnostics,
+                    probe,
+                };
                 let mut body = OpenAIRequestBody::from(&request);
+                if matches!(
+                    call.probe.as_ref().map(|probe| probe.format),
+                    Some(OpenAIProbeFormat::JsonObject)
+                ) {
+                    body.response_format = Some(OpenAIResponseFormat::JsonObject);
+                }
                 // Ask for every feature the model has yet to refuse and drop
                 // only the features it refuses on this call. Pass any other
                 // 400 response through unchanged.
-                let negotiated =
-                    negotiation::negotiate(negotiation::memo(), &call, &mut body).await?;
-                let mut resp = negotiated.response;
+                let (mut resp, relaxed) = if negotiate_features {
+                    let outcome =
+                        negotiation::negotiate(negotiation::memo(), &call, &mut body).await?;
+                    (outcome.response, outcome.relaxed)
+                } else {
+                    (call.send(&body).await?, Features::none())
+                };
 
                 let status = resp.status();
-                let observed = if let Some(observer) = observer {
+                if !status.is_success() {
+                    let retry_after_ms = parse_retry_after(resp.headers());
+                    let envelope = if call.diagnostics.is_some() {
+                        negotiation::error_body(resp, MAX_ERROR_BODY_BYTES, |bytes| {
+                            call.observe_error_chunk(bytes);
+                        })
+                        .await
+                    } else {
+                        String::new()
+                    };
+                    call.record_error(&envelope, &body);
+                    return Err(match status.as_u16() {
+                        401 | 403 => LlmError::Auth {
+                            provider: crate::router::PROVIDER_OPENAI,
+                        },
+                        429 => LlmError::RateLimit { retry_after_ms },
+                        status => rejected_request(status),
+                    });
+                }
+                let observed = if let Some(probe) = &call.probe {
                     let mut body = Vec::new();
                     while let Some(chunk) = resp.chunk().await.map_err(LlmError::from)? {
+                        call.observe_chunk(chunk.len());
                         if chunk.len() > (2 * 1024 * 1024usize).saturating_sub(body.len()) {
                             return Err(LlmError::OutputDecodeFailed {
                                 reason: "openai diagnostic response exceeds 2 MiB".into(),
@@ -213,40 +290,20 @@ impl LlmClient for OpenAIClient {
                         }
                         body.extend_from_slice(&chunk);
                     }
-                    observer(status.as_u16(), &body);
+                    (probe.observer)(OpenAIProbeEvent::Body(&body));
                     Some(body)
                 } else {
                     None
                 };
-                if status == 401 || status == 403 {
-                    return Err(LlmError::Auth {
-                        provider: crate::router::PROVIDER_OPENAI,
-                    });
-                }
-                if status == 429 {
-                    let retry_after_ms = parse_retry_after(resp.headers());
-                    return Err(LlmError::RateLimit { retry_after_ms });
-                }
-                if !status.is_success() {
-                    let message = match observed {
-                        Some(body) => String::from_utf8_lossy(&body).into_owned(),
-                        None => resp.text().await.unwrap_or_default(),
-                    };
-                    return Err(LlmError::ProviderError {
-                        status: status.as_u16(),
-                        message,
-                    });
-                }
-
                 let payload: OpenAIResponseBody = match observed {
-                    Some(body) => serde_json::from_slice(&body).map_err(|e| e.to_string()),
+                    Some(body) => decode_probe_envelope(&body).map_err(|e| e.to_string()),
                     None => resp.json().await.map_err(|e| e.to_string()),
                 }
                 .map_err(|e| LlmError::OutputDecodeFailed {
                     reason: format!("openai response JSON decode: {e}"),
                 })?;
 
-                decode_openai_response(payload, &request, negotiated.relaxed)
+                decode_openai_response(payload, &request, relaxed)
             },
             || LlmError::Timeout,
             || LlmError::ProviderRuntimeUnavailable,
@@ -254,6 +311,20 @@ impl LlmClient for OpenAIClient {
                 reason: format!("openai completion task failed: {e}"),
             },
         ))
+    }
+}
+
+impl LlmClient for OpenAIClient {
+    fn complete(&self, request: LlmRequest) -> LlmFuture<'_> {
+        self.complete_inner(request, None, None)
+    }
+
+    fn complete_observed(
+        &self,
+        request: LlmRequest,
+        diagnostics: ProviderCallDiagnostics,
+    ) -> LlmFuture<'_> {
+        self.complete_inner(request, Some(diagnostics), None)
     }
 
     fn model(&self) -> &str {
@@ -271,6 +342,73 @@ struct ChatCall {
     http: reqwest::Client,
     url: String,
     api_key: String,
+    diagnostics: Option<ProviderCallDiagnostics>,
+    probe: Option<Probe>,
+}
+
+impl ChatCall {
+    fn observe_chunk(&self, bytes: usize) {
+        if let Some(probe) = &self.probe {
+            if bytes != 0 {
+                (probe.observer)(OpenAIProbeEvent::Chunk(bytes));
+            }
+        }
+    }
+
+    fn record_error(&self, envelope: &str, request: &OpenAIRequestBody) {
+        if let Some(probe) = &self.probe {
+            (probe.observer)(OpenAIProbeEvent::Error);
+        }
+        let Some(diagnostics) = &self.diagnostics else {
+            return;
+        };
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(envelope) else {
+            return;
+        };
+        let error = &payload["error"];
+        if !error.is_object() {
+            return;
+        }
+        let safe = |value: &serde_json::Value| {
+            value.as_str().map(|text| {
+                let base_url = self
+                    .url
+                    .strip_suffix("/chat/completions")
+                    .unwrap_or(&self.url);
+                let mut safe = text
+                    .replace(&self.api_key, "[redacted]")
+                    .replace(base_url, "[redacted]");
+                for message in &request.messages {
+                    if !message.content.is_empty() && safe.contains(&message.content) {
+                        safe = safe.replace(&message.content, "[redacted]");
+                    }
+                }
+                safe
+            })
+        };
+        let input_error = error["param"].as_str().is_some_and(|param| {
+            matches!(
+                param.split(['.', '[']).next(),
+                Some("messages" | "input" | "prompt")
+            )
+        });
+        diagnostics.provider_error(
+            safe(&error["code"]),
+            safe(&error["type"]),
+            if input_error {
+                None
+            } else {
+                safe(&error["message"])
+            },
+        );
+    }
+}
+
+fn rejected_request(status: u16) -> LlmError {
+    LlmError::ProviderError {
+        status,
+        message: "OpenAI rejected the completion request".into(),
+    }
 }
 
 impl Negotiator for ChatCall {
@@ -286,19 +424,58 @@ impl Negotiator for ChatCall {
 
     fn send<'a>(&'a self, body: &'a OpenAIRequestBody) -> SendFuture<'a> {
         Box::pin(async move {
-            self.http
+            let request = self
+                .http
                 .post(&self.url)
                 .bearer_auth(&self.api_key)
                 .header("content-type", "application/json")
                 .json(body)
-                .send()
-                .await
-                .map_err(LlmError::from)
+                .build()?;
+            if let Some(diagnostics) = &self.diagnostics {
+                let request_bytes = request
+                    .body()
+                    .and_then(reqwest::Body::as_bytes)
+                    .map_or(0, <[u8]>::len);
+                let schema_bytes = body
+                    .response_format
+                    .as_ref()
+                    .map_or(0, |format| match format {
+                        OpenAIResponseFormat::JsonSchema { json_schema } => {
+                            json_schema.schema.to_string().len()
+                        }
+                        OpenAIResponseFormat::JsonObject => 0,
+                    });
+                diagnostics.start_attempt(request_bytes, schema_bytes);
+            }
+            if let Some(probe) = &self.probe {
+                (probe.observer)(OpenAIProbeEvent::Request);
+            }
+            let response = self.http.execute(request).await?;
+            if let Some(diagnostics) = &self.diagnostics {
+                diagnostics.response_status(response.status().as_u16());
+            }
+            if let Some(probe) = &self.probe {
+                (probe.observer)(OpenAIProbeEvent::Headers(response.status().as_u16()));
+            }
+            Ok(response)
         })
     }
 
     fn refusals(&self, body: &str) -> Features {
         refused_features(body)
+    }
+
+    fn bad_request_body_limit(&self) -> Option<usize> {
+        Some(MAX_ERROR_BODY_BYTES)
+    }
+
+    fn observe_error_chunk(&self, bytes: usize) {
+        self.observe_chunk(bytes);
+    }
+
+    fn bad_request(&self, body: &OpenAIRequestBody, message: String) -> LlmError {
+        self.record_error(&message, body);
+        rejected_request(400)
     }
 }
 
@@ -359,10 +536,10 @@ struct OpenAIMessage {
 }
 
 #[derive(Serialize, Debug)]
-struct OpenAIResponseFormat {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    json_schema: OpenAIJsonSchema,
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OpenAIResponseFormat {
+    JsonSchema { json_schema: OpenAIJsonSchema },
+    JsonObject,
 }
 
 #[derive(Serialize, Debug)]
@@ -386,7 +563,10 @@ impl Negotiable for OpenAIRequestBody {
         if self.temperature != 0.0 {
             features = features.with(Feature::ExplicitTemperature);
         }
-        if self.response_format.is_some() {
+        if matches!(
+            self.response_format,
+            Some(OpenAIResponseFormat::JsonSchema { .. })
+        ) {
             features = features.with(Feature::SchemaEnforcement);
         }
         if self.reasoning_effort.is_some() {
@@ -445,17 +625,16 @@ impl From<&LlmRequest> for OpenAIRequestBody {
             });
         }
 
-        let response_format = req
-            .response_schema
-            .as_ref()
-            .map(|schema| OpenAIResponseFormat {
-                kind: "json_schema",
-                json_schema: OpenAIJsonSchema {
-                    name: STRUCTURED_OUTPUT_NAME,
-                    strict: true,
-                    schema: schema.clone(),
-                },
-            });
+        let response_format =
+            req.response_schema
+                .as_ref()
+                .map(|schema| OpenAIResponseFormat::JsonSchema {
+                    json_schema: OpenAIJsonSchema {
+                        name: STRUCTURED_OUTPUT_NAME,
+                        strict: true,
+                        schema: schema.clone(),
+                    },
+                });
 
         Self {
             model: req.model.clone(),
@@ -466,6 +645,23 @@ impl From<&LlmRequest> for OpenAIRequestBody {
             response_format,
         }
     }
+}
+
+// Missing usage is allowed for probe replies. The observer receives the original envelope.
+fn decode_probe_envelope(body: &[u8]) -> serde_json::Result<OpenAIResponseBody> {
+    let mut payload: serde_json::Value = serde_json::from_slice(body)?;
+    if let Some(object) = payload.as_object_mut() {
+        let usage = object.entry("usage").or_insert(serde_json::Value::Null);
+        if usage.is_null() {
+            *usage = serde_json::json!({});
+        }
+        if let Some(usage) = usage.as_object_mut() {
+            for field in ["prompt_tokens", "completion_tokens"] {
+                usage.entry(field).or_insert(serde_json::Value::from(0));
+            }
+        }
+    }
+    serde_json::from_value(payload)
 }
 
 #[derive(Deserialize, Debug)]
@@ -869,7 +1065,7 @@ mod tests {
 
             let error = client.complete(request).await.unwrap_err();
             assert!(
-                matches!(&error, LlmError::ProviderError { status: 400, message } if message == &refusal),
+                matches!(&error, LlmError::ProviderError { status: 400, .. }),
                 "{error:?}",
             );
             let seen = seen.lock();

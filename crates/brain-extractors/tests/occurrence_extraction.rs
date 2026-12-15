@@ -167,11 +167,10 @@ fn extract(
         },
     )
     .expect("compose input");
-    let response = json!({ "candidates": candidates.into_iter().enumerate().map(|(index, mut candidate)| {
-        candidate["id"] = json!(index + 1);
-        candidate["schema_generation"] = json!("03".repeat(32));
-        candidate
-    }).collect::<Vec<_>>() });
+    let response = json!({
+        "predicates": [{"key": 1, "base_form": "catalogue", "definition": "record items in a catalogue"}],
+        "assertions": candidates
+    });
     let resolver = FixedResolver::new(Arc::new(Response {
         content: response.to_string(),
         utterance: turn.to_owned(),
@@ -193,21 +192,15 @@ fn span(turn: &str, quote: &str) -> Span {
 
 fn record(turn: &str, evidence: &str, kind: &str, modality: &str, roles: &[Value]) -> Value {
     json!({
-        "text": evidence,
-        "span": { "span": span(turn, evidence) },
+        "fact": {"spans": [span(turn, evidence)]},
         "kind": kind,
-        "predicate": {
-            "base_form": "catalogue", "definition": "record items in a catalogue",
-            "text": null, "span": null, "lang": "en", "resolution": "open"
-        },
-        "roles": roles,
-        "circumstances": [],
+        "predicate_key": 1,
+        "slots": roles,
         "polarity": "positive",
         "modality": modality,
         "recurrence": "single",
-        "attribution": [],
-        "links": [],
-        "nested": false
+        "parts": []
+
     })
 }
 
@@ -217,8 +210,8 @@ fn entity(slot: &str, finding: u32) -> Value {
 
 fn time(quote: &str, value: Option<&str>, precision: &str) -> Value {
     json!({"slot": "time", "value": {"time": {
-        "text": quote, "span": {"span": span(TURN, quote)}, "value": value, "precision": precision,
-        "zone": {"offset": "+00:00"}, "approximate": false, "anchor": null
+        "span": span(TURN, quote), "value": value, "precision": precision,
+        "zone": {"offset": "+00:00"}, "approximate": false, "parts": []
     }}})
 }
 
@@ -262,22 +255,23 @@ fn extractor_role_time_attribution() {
         "actual",
         &[
             entity("subject", 1),
-            json!({"slot": "object", "value": {"literal": {
-                "text": "amber", "citation": {"span": span(TURN, "amber")}
-            }}}),
+            json!({"slot": "object", "value": {"literal": span(TURN, "amber")}}),
         ],
     );
-    report["attribution"] = json!([{"agent": {"entity": {"span_id": 0}}, "basis": "reported", "span": {"span": span(TURN, "Zoë")}}]);
-    report["circumstances"] = json!([entity("location", 2)]);
+    report["parts"] = json!([{"attribution": {"agent": {"entity": {"span_id": 0}}, "basis": "reported", "span": span(TURN, "Zoë")}}]);
+    report["slots"]
+        .as_array_mut()
+        .unwrap()
+        .push(entity("location", 2));
     let plan = record(TURN, planned, "event", "intended", &[entity("subject", 3)]);
     let mut duration = record(TURN, continuing, "state", "actual", &[entity("subject", 4)]);
-    duration["circumstances"] = json!([time(
+    duration["slots"].as_array_mut().unwrap().push(time(
         "5 years",
-        Some("2018-11-14T22:13:20/2023-11-14T22:13:19"),
-        "second"
-    )]);
+        Some("2018-11-14/2023-11-13"),
+        "day",
+    ));
     let mut elliptical = record(TURN, "Yesterday, too.", "event", "actual", &[]);
-    elliptical["circumstances"] = json!([time("Yesterday", Some("2023-11-13"), "day")]);
+    elliptical["slots"] = json!([time("Yesterday", Some("2023-11-13"), "day")]);
 
     let (records, findings) = extract(
         TURN,
@@ -330,9 +324,9 @@ fn extractor_role_time_attribution() {
         (
             2,
             "5 years",
-            TimePrecision::Second,
-            1_542_233_600_000_000_000,
-            ANCHOR,
+            TimePrecision::Day,
+            1_542_153_600_000_000_000,
+            1_699_920_000_000_000_000,
         ),
         (
             3,
@@ -380,12 +374,10 @@ fn occurrence_invalid_role_span() {
         &[entity("subject", 0)],
     );
     let mut invalid = valid.clone();
-    invalid["roles"]
+    invalid["slots"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"slot": "object", "value": {"literal": {
-            "text": "amber", "citation": {"span": {"start": 0, "end": 0}}
-        }}}));
+        .push(json!({"slot": "object", "value": {"literal": {"start": 0, "end": 0}}}));
     let (records, findings) = extract(
         TURN,
         &source(TURN, None),
@@ -408,7 +400,7 @@ fn occurrence_invalid_role_span() {
 #[test]
 fn occurrence_unresolved_time_reference() {
     let mut assertion = record(TURN, "Yesterday, too.", "event", "actual", &[]);
-    assertion["circumstances"] = json!([time("Yesterday", None, "day")]);
+    assertion["slots"] = json!([time("Yesterday", None, "day")]);
     let (records, findings) = extract(TURN, &source(TURN, None), &[], vec![assertion]);
     assert_eq!(records.as_slice().len(), 1);
     let time = candidate_time(decoded(&records, 0));
@@ -445,7 +437,8 @@ fn extraction_binds_turn_speaker_without_replacing_narrated_actor() {
         &[entity("subject", 0)],
     );
     for row in [&mut first, &mut second] {
-        row["attribution"] = json!([{"agent": "creator", "basis": "reported", "span": null}]);
+        row["parts"] =
+            json!([{"attribution": {"agent": "creator", "basis": "reported", "span": null}}]);
     }
     let (records, findings) = extract(turn, &source, &[span(turn, "Alice")], vec![first, second]);
     assert_eq!(records.as_slice().len(), 2);

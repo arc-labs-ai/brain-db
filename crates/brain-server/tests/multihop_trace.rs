@@ -905,8 +905,7 @@ fn occurrence_candidates(prompt: &JsonValue, text: &str, evidence: &str) -> Json
     let labels = prompt["labels"].as_array().unwrap();
     let roles: Vec<_> = NAMES
         .iter()
-        .enumerate()
-        .map(|(role, name)| {
+        .map(|name| {
             let start = evidence.find(name).unwrap();
             let finding = findings
                 .iter()
@@ -918,25 +917,26 @@ fn occurrence_candidates(prompt: &JsonValue, text: &str, evidence: &str) -> Json
                         })
                 })
                 .unwrap_or_else(|| panic!("expected entity evidence for {name}"));
-            json!({"role": role, "value": {"span_id": finding["span_id"]}})
+            json!({"slot": "participant", "value": {"entity": {"span_id": finding["span_id"]}}})
         })
         .collect();
     let predicate_start = text.find("reviewed").unwrap();
     let occurrence = json!({
-        "evidence": [{"span": {"start": 0, "end": evidence.len()}}],
-        "reporter": null,
-        "predicate_id": null,
-        "predicate_surface": {"span": {"start": predicate_start, "end": predicate_start + "reviewed".len()}},
-        "fact_type": "event",
-        "roles": roles,
-        "quantities": [],
-        "polarity": "affirmed",
+        "fact": {"spans": [{"start": 0, "end": evidence.len()}]},
+        "kind": "event",
+        "predicate_key": 1,
+        "slots": roles,
+        "polarity": "positive",
         "modality": "actual",
-        "times": []
+        "recurrence": "single",
+        "parts": [{"predicate_span": {"start": predicate_start, "end": predicate_start + "reviewed".len()}}]
     });
     let mut candidates = vec![occurrence];
     candidates.extend(std::iter::repeat_n(JsonValue::Null, INVALID_CANDIDATES));
-    json!({"candidates": candidates})
+    json!({
+        "predicates": [{"key": 1, "base_form": "review", "definition": "examine the inventory"}],
+        "assertions": candidates
+    })
 }
 
 #[tokio::test]
@@ -964,7 +964,7 @@ async fn native_trace_is_bounded_and_opt_in() {
                 })
                 .find(|prompt| prompt["utterance"].is_string())?;
             if prompt["utterance"] != text {
-                return Some(json!({"candidates": []}));
+                return Some(json!({"predicates": [], "assertions": []}));
             }
             occurrence_calls.fetch_add(1, Ordering::Relaxed);
             Some(occurrence_candidates(&prompt, &text, &evidence))
