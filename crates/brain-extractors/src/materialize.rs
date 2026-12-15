@@ -36,9 +36,9 @@ pub struct MaterializeDeps {
     /// `ModelRouter`.
     pub credential_resolver: Option<Arc<dyn LlmCredentialResolver>>,
     pub llm_cache: Option<Arc<Mutex<LlmCacheDb>>>,
-    /// Output-token ceiling for one LLM extraction call
-    /// (`[extractors.llm] max_tokens`). `None` uses
-    /// [`crate::llm::DEFAULT_LLM_MAX_TOKENS`].
+    /// Optional output-token ceiling for one LLM extraction call
+    /// (`[extractors.llm] max_tokens`). Compose uses the model's own cap
+    /// when omitted. Declared extractor definitions use their tier default.
     pub llm_max_tokens: Option<u32>,
 }
 

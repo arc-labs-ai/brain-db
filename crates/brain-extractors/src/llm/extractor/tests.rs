@@ -20,7 +20,7 @@ use brain_core::{
     StatementObject, StatementValue, SubjectRef,
 };
 use brain_llm::client::LlmFuture;
-use brain_llm::{LlmClient, LlmError, LlmRequest, LlmResponse};
+use brain_llm::{LlmClient, LlmError, LlmRequest, LlmResponse, Provider};
 use brain_metadata::statement::{JudgeError, JudgeVerdict};
 use brain_metadata::LlmCacheDb;
 use brain_protocol::schema::ExtractorTarget;
@@ -2338,10 +2338,45 @@ fn compose_provider_outcomes_take_precedence_over_invalid_output() {
     );
 }
 
-#[tokio::test]
-async fn compose_real_anthropic_adapter_sends_the_cached_compose_schema_and_receipts_budget() {
+struct ComposeTestResolver(Arc<dyn LlmClient>);
+
+impl brain_llm::LlmCredentialResolver for ComposeTestResolver {
+    fn client_for<'a>(
+        &'a self,
+        _namespace: &'a str,
+        _model: Option<&'a str>,
+    ) -> brain_llm::CredentialFuture<'a> {
+        Box::pin(async { brain_llm::CredentialOutcome::Missing })
+    }
+
+    fn client_for_extraction<'a>(
+        &'a self,
+        _namespace: &'a str,
+        _model: Option<&'a str>,
+    ) -> brain_llm::CredentialFuture<'a> {
+        Box::pin(async {
+            brain_llm::CredentialOutcome::Ready(brain_llm::ResolvedCredential {
+                client: self.0.clone(),
+                scope: brain_llm::CredentialScope::HOUSE,
+            })
+        })
+    }
+
+    fn can_serve(&self, _: &str, _: Option<&str>) -> Option<bool> {
+        Some(true)
+    }
+}
+
+async fn compose_provider_request(
+    provider: Provider,
+    model: &str,
+    settings: brain_llm::providers::pool::ExtractionProviderSettings,
+    max_tokens: Option<u32>,
+    exchanges: &[(&'static str, &'static str)],
+) -> Value {
     use brain_core::nodes::assertion_derivation::ComposeFailure;
-    use brain_llm::{AnthropicClient, FixedResolver, TenantGate};
+    use brain_llm::providers::pool::CompletionPurpose;
+    use brain_llm::{ClientPool, CredentialScope};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     use super::LlmComposer;
@@ -2349,34 +2384,39 @@ async fn compose_real_anthropic_adapter_sends_the_cached_compose_schema_and_rece
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let exchanges = exchanges.to_vec();
     let server = tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut socket = BufReader::new(socket);
-        let mut request_line = String::new();
-        socket.read_line(&mut request_line).await.unwrap();
-        assert_eq!(request_line, "POST /v1/messages HTTP/1.1\r\n");
-        let mut body_len = 0;
-        loop {
-            let mut line = String::new();
-            let count = socket.read_line(&mut line).await.unwrap();
-            if count == 0 || line == "\r\n" {
-                break;
+        let mut posted = None;
+        for (route, reply) in exchanges {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut request_line = String::new();
+            socket.read_line(&mut request_line).await.unwrap();
+            assert_eq!(request_line.trim_end(), format!("{route} HTTP/1.1"));
+            let mut body_len = 0;
+            loop {
+                let mut line = String::new();
+                let count = socket.read_line(&mut line).await.unwrap();
+                if count == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    body_len = length.trim().parse().unwrap();
+                }
             }
-            if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                body_len = length.trim().parse().unwrap();
+            if body_len > 0 {
+                let mut body = vec![0; body_len];
+                socket.read_exact(&mut body).await.unwrap();
+                posted = Some(serde_json::from_slice::<Value>(&body).unwrap());
             }
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
         }
-        let mut body = vec![0; body_len];
-        socket.read_exact(&mut body).await.unwrap();
-        let body: Value = serde_json::from_slice(&body).unwrap();
-        let reply = r#"{"model":"claude-sonnet-5-5","content":[],"stop_reason":"max_tokens","usage":{"input_tokens":50,"output_tokens":4096,"output_tokens_details":{"thinking_tokens":4096}}}"#;
-        let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
-        socket
-            .get_mut()
-            .write_all(response.as_bytes())
-            .await
-            .unwrap();
-        body
+        posted.expect("compose posts a request")
     });
 
     let schema = AssertionSchema::new(
@@ -2418,18 +2458,42 @@ async fn compose_real_anthropic_adapter_sends_the_cached_compose_schema_and_rece
         },
     )
     .unwrap();
-    let resolver = FixedResolver::new(Arc::new(AnthropicClient::with_endpoint(
-        Arc::new(TenantGate::new(1, 1 << 20)),
-        "claude-sonnet-5-5",
-        "fake-key",
-        endpoint,
-    )));
-    let composer = LlmComposer::new(&resolver, "test", Some(4096));
+    let pool = ClientPool::new(1, 1, 1, 1 << 20, Duration::from_secs(60))
+        .with_extraction_settings(settings);
+    let client = pool
+        .completion_client_for(
+            provider,
+            &endpoint,
+            model,
+            "fake-key",
+            CredentialScope::HOUSE,
+            CompletionPurpose::Extraction,
+        )
+        .unwrap();
+    let resolver = ComposeTestResolver(client);
+    let composer = LlmComposer::new(&resolver, "test", max_tokens);
     assert!(matches!(
         composer.compose(input).await,
         Err(ComposeFailure::LimitExceeded)
     ));
-    let body = server.await.unwrap();
+    server.await.unwrap()
+}
+
+#[tokio::test]
+async fn compose_anthropic_uses_the_model_cap_and_high_effort_and_receipts_exhaustion() {
+    let body = compose_provider_request(
+        Provider::Anthropic,
+        "claude-sonnet-5-5",
+        Default::default(),
+        None,
+        &[
+            ("GET /v1/models/claude-sonnet-5-5", r#"{"max_tokens":8000}"#),
+            ("POST /v1/messages", ANTHROPIC_COMPOSE_EXHAUSTED),
+        ],
+    )
+    .await;
+    assert_eq!(body["max_tokens"], 8000);
+    assert_eq!(body["output_config"]["effort"], "high");
     assert_eq!(body["output_config"]["format"]["type"], "json_schema");
     assert_eq!(
         body["output_config"]["format"]["schema"]["additionalProperties"],
@@ -2437,7 +2501,62 @@ async fn compose_real_anthropic_adapter_sends_the_cached_compose_schema_and_rece
     );
     assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
     let user = &body["messages"][0]["content"];
-    assert!(user[0]["text"].as_str().unwrap().ends_with(text));
+    assert!(user[0]["text"]
+        .as_str()
+        .unwrap()
+        .ends_with("I walked to the beach."));
     assert_eq!(user[0]["cache_control"]["type"], "ephemeral");
     assert!(user[1].get("cache_control").is_none());
+}
+
+const ANTHROPIC_COMPOSE_EXHAUSTED: &str = r#"{"model":"claude-sonnet-5-5","content":[],"stop_reason":"max_tokens","usage":{"input_tokens":50,"output_tokens":8000,"output_tokens_details":{"thinking_tokens":8000}}}"#;
+
+#[tokio::test]
+async fn compose_anthropic_sends_the_operator_ceiling_and_model_effort_without_a_lookup() {
+    use brain_llm::providers::{anthropic::AnthropicEffort, pool::ExtractionProviderSettings};
+
+    let body = compose_provider_request(
+        Provider::Anthropic,
+        "claude-sonnet-5-5",
+        ExtractionProviderSettings::new(
+            [("claude-sonnet-5-5".into(), AnthropicEffort::Medium)].into(),
+            Default::default(),
+        ),
+        Some(9000),
+        &[("POST /v1/messages", ANTHROPIC_COMPOSE_EXHAUSTED)],
+    )
+    .await;
+    assert_eq!(body["max_tokens"], 9000);
+    assert_eq!(body["output_config"]["effort"], "medium");
+}
+
+#[tokio::test]
+async fn compose_openai_defers_to_the_model_limit_and_sends_configured_effort_and_ceiling() {
+    use brain_llm::providers::{openai::OpenAiReasoningEffort, pool::ExtractionProviderSettings};
+
+    let reply = r#"{"model":"gpt-6.2-sol","choices":[{"message":{"content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":50,"completion_tokens":9000}}"#;
+    let exchanges = &[("POST /v1/chat/completions", reply)];
+    let default = compose_provider_request(
+        Provider::OpenAi,
+        "gpt-6.2-sol",
+        Default::default(),
+        None,
+        exchanges,
+    )
+    .await;
+    assert!(default.get("max_completion_tokens").is_none());
+    assert_eq!(default["reasoning_effort"], "high");
+    let overridden = compose_provider_request(
+        Provider::OpenAi,
+        "gpt-6.2-sol",
+        ExtractionProviderSettings::new(
+            Default::default(),
+            [("gpt-6.2-sol".into(), OpenAiReasoningEffort::Low)].into(),
+        ),
+        Some(9000),
+        exchanges,
+    )
+    .await;
+    assert_eq!(overridden["max_completion_tokens"], 9000);
+    assert_eq!(overridden["reasoning_effort"], "low");
 }

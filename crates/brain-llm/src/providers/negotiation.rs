@@ -153,15 +153,28 @@ impl fmt::Display for Features {
 /// model id.
 ///
 /// A refusal holds for the life of the process: a model that will not take a
-/// forced tool call will not take one on the next write either. Nothing is
-/// removed, so no call re-asks for something its model has already refused.
+/// forced tool call will not take one on the next write either. A bounded
+/// memo keeps existing entries and stops recording new models at capacity.
 ///
 /// The endpoint is part of the key because a model id names no one model: two
 /// tenants can register different servers that answer to `gpt-4.1-mini`, and
 /// what one server refuses says nothing about the other.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RefusalMemo {
-    refused: RwLock<HashMap<String, HashMap<String, Features>>>,
+    refused: RwLock<RefusedModels>,
+    capacity: usize,
+}
+
+#[derive(Debug, Default)]
+struct RefusedModels {
+    by_endpoint: HashMap<String, HashMap<String, Features>>,
+    count: usize,
+}
+
+impl Default for RefusalMemo {
+    fn default() -> Self {
+        Self::bounded(usize::MAX)
+    }
 }
 
 impl RefusalMemo {
@@ -170,12 +183,21 @@ impl RefusalMemo {
         Self::default()
     }
 
+    #[must_use]
+    pub fn bounded(capacity: usize) -> Self {
+        Self {
+            refused: RwLock::default(),
+            capacity,
+        }
+    }
+
     /// What this model has already refused. Empty for a model never called,
     /// which is the optimistic case: everything is asked for.
     #[must_use]
     pub fn refused(&self, endpoint: &str, model: &str) -> Features {
         self.refused
             .read()
+            .by_endpoint
             .get(endpoint)
             .and_then(|models| models.get(model))
             .copied()
@@ -189,12 +211,23 @@ impl RefusalMemo {
             return;
         }
         let mut refused = self.refused.write();
-        let entry = refused
+        if let Some(entry) = refused
+            .by_endpoint
+            .get_mut(endpoint)
+            .and_then(|models| models.get_mut(model))
+        {
+            *entry = entry.union(features);
+            return;
+        }
+        if refused.count == self.capacity {
+            return;
+        }
+        refused
+            .by_endpoint
             .entry(endpoint.to_owned())
             .or_default()
-            .entry(model.to_owned())
-            .or_default();
-        *entry = entry.union(features);
+            .insert(model.to_owned(), features);
+        refused.count += 1;
     }
 }
 
@@ -473,6 +506,20 @@ mod tests {
         assert!(refused.contains(Feature::SchemaEnforcement));
         assert!(memo.refused(PROVIDER, "m2").is_empty());
         assert!(memo.refused("other-endpoint", "m1").is_empty());
+    }
+
+    #[test]
+    fn a_full_refusal_memo_keeps_learning_for_known_models_only() {
+        let memo = RefusalMemo::bounded(1);
+        let effort = Features::of(Feature::ReasoningEffort);
+        let schema = Features::of(Feature::SchemaEnforcement);
+        memo.record("endpoint", "first", effort);
+        memo.record("endpoint", "second", effort);
+        memo.record("elsewhere", "first", effort);
+        memo.record("endpoint", "first", schema);
+        assert_eq!(memo.refused("endpoint", "first"), effort.union(schema));
+        assert!(memo.refused("endpoint", "second").is_empty());
+        assert!(memo.refused("elsewhere", "first").is_empty());
     }
 
     /// Features report by name so an operator reading a log can tell which

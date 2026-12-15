@@ -890,8 +890,8 @@ pub struct LlmSpawnConfig {
     /// Model id extraction falls back to when a tenant's registered
     /// credential does not name one.
     pub model: Option<String>,
-    /// `[extractors.llm] max_tokens`. `None` leaves the LLM extractor on
-    /// its own default.
+    /// `[extractors.llm] max_tokens`. Compose uses the serving model's
+    /// output cap when no ceiling is configured.
     pub extractor_max_tokens: Option<u32>,
     /// The deployment's credential sealing key, and where each shard
     /// publishes its own view of the namespaces it holds.
@@ -1549,7 +1549,7 @@ impl ShardSpawnConfig {
             },
             llm: LlmSpawnConfig {
                 model: cfg.llm.model.clone(),
-                extractor_max_tokens: Some(cfg.extractors.llm.max_tokens),
+                extractor_max_tokens: cfg.extractors.llm.max_tokens(),
                 credentials: deps.credentials,
             },
             embedding_identity: deps.embedding_identity,
@@ -6161,10 +6161,13 @@ fn spawn_shard_with_bounds(
             > = llm_credentials_for_ops
                 .clone()
                 .zip(embedding_identity_for_closure.clone())
-                .map(|(credentials, bound_identity)| {
+                .zip(llm_config_for_closure.credentials.as_ref())
+                .map(|((credentials, bound_identity), deployment)| {
                     Arc::new(self::tenant_embedder::StoreTenantEmbedderResolver::new(
                         credentials,
-                        Arc::new(self::credential_resolver::PooledEmbedTransports::new()),
+                        Arc::new(self::credential_resolver::PooledEmbedTransports::over_pool(
+                            deployment.provider_pool(),
+                        )),
                         bound_identity,
                         dispatcher.fingerprint(),
                         self::tenant_embedder::DEFAULT_TENANT_DISPATCHERS,
@@ -9198,6 +9201,23 @@ mod tests {
         assert_eq!(spawn.frame_reclaim.batch_size, frame_reclaim.batch_size);
         assert_eq!(spawn.frame_reclaim.max_runtime, frame_reclaim.max_runtime);
         assert_eq!(spawn.frame_reclaim_knobs.frame_ceiling, 7);
+    }
+
+    #[test]
+    fn compose_budget_reaches_the_shard_only_when_configured() {
+        let source = include_str!("../../../../config/dev.toml");
+        let cfg = toml::from_str(source).unwrap();
+        let spawn = ShardSpawnConfig::from_config(&cfg, stub_shard_deps()).unwrap();
+        assert_eq!(spawn.llm.extractor_max_tokens, None);
+
+        let mut configured: toml::Value = toml::from_str(source).unwrap();
+        configured["extractors"]["llm"]
+            .as_table_mut()
+            .unwrap()
+            .insert("max_tokens".into(), toml::Value::Integer(32_000));
+        let cfg = configured.try_into().unwrap();
+        let spawn = ShardSpawnConfig::from_config(&cfg, stub_shard_deps()).unwrap();
+        assert_eq!(spawn.llm.extractor_max_tokens, Some(32_000));
     }
 
     #[test]

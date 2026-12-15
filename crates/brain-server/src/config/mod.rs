@@ -19,6 +19,7 @@ pub use live::{LiveConfig, LiveConfigEdit, LiveConfigError, ReloadReport};
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -780,37 +781,60 @@ pub struct ExtractorsConfig {
     pub llm: LlmExtractorConfig,
 }
 
-/// `[extractors.llm]` TOML sub-section. The LLM tier's tuning. The tier
-/// is always-on (no gate) — this only sizes its calls.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+/// `[extractors.llm]` TOML sub-section. Provider settings for extraction.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct LlmExtractorConfig {
-    /// Output-token ceiling for one extraction call.
-    ///
-    /// The tier asks for the whole typed graph of a memory as a single
-    /// JSON document, so the ceiling scales with how much the memory
-    /// says, not how long it is. Hitting it truncates the JSON mid-token,
-    /// which reads downstream as malformed output rather than as a budget
-    /// problem — the provider's `finish_reason` is what tells the two
-    /// apart, and the extractor now reports truncation by name.
-    ///
-    /// Defaults to 4096, which covers a dense paragraph — eight
-    /// entities with their statements and relations. Raise it if
-    /// `response truncated at max_tokens` appears in the extractor log.
-    #[serde(default = "default_llm_max_tokens")]
-    pub max_tokens: u32,
+    /// Optional output ceiling per call, including reasoning tokens.
+    /// Compose defaults to the serving model's output limit.
+    max_tokens: Option<NonZeroU32>,
+    /// Effort overrides keyed by registered model ID. Extraction defaults
+    /// to high on both providers where the model supports it.
+    models: brain_llm::providers::pool::ExtractionProviderSettings,
 }
 
-impl Default for LlmExtractorConfig {
-    fn default() -> Self {
-        Self {
-            max_tokens: default_llm_max_tokens(),
+impl LlmExtractorConfig {
+    pub fn max_tokens(&self) -> Option<u32> {
+        self.max_tokens.map(NonZeroU32::get)
+    }
+
+    pub fn provider_settings(&self) -> &brain_llm::providers::pool::ExtractionProviderSettings {
+        &self.models
+    }
+
+    /// Log the provider policy before any shard serves tenant credentials.
+    #[cfg(target_os = "linux")]
+    pub fn log_provider_summary(&self) {
+        use brain_llm::providers::{anthropic::AnthropicEffort, openai::OpenAiReasoningEffort};
+
+        tracing::info!(
+            compose_budget = if self.max_tokens.is_some() {
+                "configured"
+            } else {
+                "model"
+            },
+            max_tokens = self.max_tokens(),
+            anthropic_default_effort = AnthropicEffort::default().as_str(),
+            openai_default_reasoning_effort = OpenAiReasoningEffort::default().as_str(),
+            "LLM provider settings resolved"
+        );
+        for (model, effort) in self.models.anthropic_overrides() {
+            tracing::info!(
+                provider = "anthropic",
+                model,
+                effort = effort.as_str(),
+                "LLM extraction model override"
+            );
+        }
+        for (model, effort) in self.models.openai_overrides() {
+            tracing::info!(
+                provider = "openai",
+                model,
+                reasoning_effort = effort.as_str(),
+                "LLM extraction model override"
+            );
         }
     }
-}
-
-fn default_llm_max_tokens() -> u32 {
-    4096
 }
 
 /// `[extraction]` settings.
@@ -2750,6 +2774,91 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extraction_provider_config_uses_model_limits_and_high_effort_by_default() {
+        use brain_llm::providers::{anthropic::AnthropicEffort, openai::OpenAiReasoningEffort};
+
+        for config in [
+            LlmExtractorConfig::default(),
+            toml::from_str("").unwrap(),
+            toml::from_str::<Config>(include_str!("../../../../config/dev.toml"))
+                .unwrap()
+                .extractors
+                .llm,
+            toml::from_str::<Config>(include_str!("../../../../config/docker.toml"))
+                .unwrap()
+                .extractors
+                .llm,
+        ] {
+            assert_eq!(config.max_tokens, None);
+            assert_eq!(
+                config.models.anthropic_effort("claude-sonnet-5-5"),
+                Some(AnthropicEffort::High)
+            );
+            assert_eq!(config.models.anthropic_effort("claude-haiku-4-5"), None);
+            assert_eq!(
+                config.models.openai_reasoning_effort("gpt-6.2-sol"),
+                OpenAiReasoningEffort::High
+            );
+        }
+    }
+
+    #[test]
+    fn extraction_provider_config_applies_overrides_to_the_named_models() {
+        use brain_llm::providers::{anthropic::AnthropicEffort, openai::OpenAiReasoningEffort};
+
+        let config: LlmExtractorConfig = toml::from_str(
+            r#"
+            max_tokens = 32000
+            [models.anthropic_effort]
+            "claude-sonnet-5-5" = "medium"
+            [models.openai_reasoning_effort]
+            "gpt-6.2-sol" = "none"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.max_tokens.map(NonZeroU32::get), Some(32_000));
+        assert_eq!(
+            config.models.anthropic_effort("claude-sonnet-5-5"),
+            Some(AnthropicEffort::Medium)
+        );
+        assert_eq!(
+            config.models.anthropic_effort("claude-opus-5-5"),
+            Some(AnthropicEffort::High)
+        );
+        assert_eq!(
+            config.models.openai_reasoning_effort("gpt-6.2-sol"),
+            OpenAiReasoningEffort::None
+        );
+        assert_eq!(
+            config.models.openai_reasoning_effort("gpt-6-luna"),
+            OpenAiReasoningEffort::High
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let events = crate::logging::capture_json(|| config.log_provider_summary());
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[0]["fields"]["max_tokens"], 32_000);
+            assert_eq!(events[1]["fields"]["effort"], "medium");
+            assert_eq!(events[2]["fields"]["reasoning_effort"], "none");
+        }
+    }
+
+    #[test]
+    fn extraction_provider_config_refuses_zero_budget_and_unknown_effort() {
+        for text in [
+            "max_tokens = 0",
+            "[models.anthropic_effort]\nclaude = 'minimal'",
+            "[models.openai_reasoning_effort]\ngpt = 'automatic'",
+        ] {
+            assert!(
+                toml::from_str::<LlmExtractorConfig>(text).is_err(),
+                "{text}"
+            );
+        }
+    }
 
     fn parse_statement_vectors(section: &str) -> Result<Config, toml::de::Error> {
         let base = r#"

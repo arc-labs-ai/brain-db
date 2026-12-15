@@ -185,7 +185,10 @@ impl ComposePort for LlmComposer<'_> {
             }
             let schema = composition::response_schema(input.limits().candidates);
             let system = format!("{INSTRUCTION}{role}\nResponse JSON Schema:\n{schema}");
-            let credential = self.resolver.client_for(self.namespace, None).await;
+            let credential = self
+                .resolver
+                .client_for_extraction(self.namespace, None)
+                .await;
             let timeout = remaining(deadline)?;
             let client = match credential {
                 CredentialOutcome::Ready(credential) => credential.client,
@@ -193,7 +196,7 @@ impl ComposePort for LlmComposer<'_> {
                 CredentialOutcome::Unavailable => return Err(ComposeFailure::Deferred),
             };
             let mut request = LlmRequest::new(client.model(), message);
-            let default_budget = if client.provider() == Provider::Anthropic {
+            if client.provider() == Provider::Anthropic {
                 request.system_blocks.push(SystemBlock::cached(system));
                 request.messages.insert(
                     0,
@@ -205,13 +208,11 @@ impl ComposePort for LlmComposer<'_> {
                         ),
                     },
                 );
-                0
             } else {
                 request.system_blocks.push(SystemBlock::live(system));
-                DEFAULT_LLM_MAX_TOKENS
-            };
+            }
             request.response_schema = Some(schema);
-            request.max_tokens = self.max_tokens.unwrap_or(default_budget);
+            request.max_tokens = self.max_tokens.unwrap_or_default();
             request.timeout = request.timeout.min(timeout);
 
             let call = match input.provider_diagnostics() {
@@ -1880,7 +1881,7 @@ impl LlmExtractor {
             let mem_namespace = ctx.namespace_for(mem.id);
             let credential = match inner
                 .resolver
-                .client_for(mem_namespace, Some(&inner.model))
+                .client_for_extraction(mem_namespace, Some(&inner.model))
                 .await
             {
                 CredentialOutcome::Ready(c) => c,

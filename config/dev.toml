@@ -387,17 +387,18 @@ threads = 0              # use the cores left after shards
 batch_max = 16
 max_inflight_batches = 2
 
-# The LLM tier is always-on; this only sizes its calls.
 [extractors.llm]
-# Output-token ceiling for one extraction call. The tier asks for a memory's
-# whole typed graph as a single JSON document, so the ceiling scales with how
-# much the memory says, not how long it is — and hitting it truncates the JSON
-# mid-token, landing the memory with entities but no statements and no
-# relations. 4096 fits the dense case (eight entities with their statements and
-# relations) with headroom. Raise it when `response truncated at max_tokens`
-# appears in the extractor log, and raise it further on a reasoning model, whose
-# thinking tokens come out of this same budget.
-max_tokens = 4096
+# Compose defaults to the serving model's output limit. Anthropic retrieves it
+# on first authenticated use. OpenAI applies its limit when the field is omitted.
+# A positive override caps both visible output and reasoning tokens.
+# max_tokens = 32000
+#
+# Extraction defaults to high effort on both providers where supported.
+# Keys are the exact model IDs registered with tenant credentials.
+# [extractors.llm.models.anthropic_effort]
+# "claude-sonnet-5-5" = "medium"
+# [extractors.llm.models.openai_reasoning_effort]
+# "gpt-6.2-sol" = "low"
 
 # Index pipeline tuning. Tantivy group-commit cadence (whichever of the
 # two thresholds trips first).

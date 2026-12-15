@@ -7,7 +7,7 @@ mod tests;
 
 use std::collections::{hash_map::RandomState, HashMap};
 use std::num::NonZeroU32;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -34,14 +34,27 @@ const CACHE_BREAKPOINTS: usize = 4;
 const READ_IDLE: ReadIdle = ReadIdle::new(Duration::from_secs(150));
 const TOOL_NAME: &str = "emit_result";
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AnthropicEffort {
     Low,
     Medium,
+    #[default]
     High,
     Xhigh,
     Max,
+}
+
+impl AnthropicEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
 }
 
 /// Settings resolved for a model when the provider client is constructed.
@@ -59,14 +72,14 @@ pub struct AnthropicConfig {
 impl Default for AnthropicConfig {
     fn default() -> Self {
         Self {
-            effort: Some(AnthropicEffort::High),
+            effort: Some(AnthropicEffort::default()),
             max_tokens: None,
         }
     }
 }
 
 impl AnthropicConfig {
-    fn for_model(model: &str) -> Self {
+    pub fn for_model(model: &str) -> Self {
         // These model families predate configurable effort.
         let model = model.strip_prefix("anthropic/").unwrap_or(model);
         if [
@@ -97,6 +110,7 @@ pub struct AnthropicClient {
     model_id_hash: u64,
     tenant_gate: Arc<TenantGate>,
     config: AnthropicConfig,
+    model_caps: Arc<ModelCaps>,
 }
 
 impl std::fmt::Debug for AnthropicClient {
@@ -130,6 +144,18 @@ impl AnthropicClient {
         base_url: impl Into<String>,
         config: AnthropicConfig,
     ) -> Option<Self> {
+        Self::over_with_model_caps(http, gate, model, api_key, base_url, config, Arc::default())
+    }
+
+    pub fn over_with_model_caps(
+        http: reqwest::Client,
+        gate: Arc<TenantGate>,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        base_url: impl Into<String>,
+        config: AnthropicConfig,
+        model_caps: Arc<ModelCaps>,
+    ) -> Option<Self> {
         let api_key = api_key.into();
         if api_key.is_empty() {
             return None;
@@ -141,6 +167,7 @@ impl AnthropicClient {
             api_key,
             base_url.into(),
             config,
+            model_caps,
         ))
     }
 
@@ -159,6 +186,7 @@ impl AnthropicClient {
             api_key.into(),
             base_url.into(),
             config,
+            Arc::default(),
         )
     }
 
@@ -169,6 +197,7 @@ impl AnthropicClient {
         api_key: String,
         base_url: String,
         config: AnthropicConfig,
+        model_caps: Arc<ModelCaps>,
     ) -> Self {
         Self {
             http,
@@ -178,6 +207,7 @@ impl AnthropicClient {
             model,
             tenant_gate,
             config,
+            model_caps,
         }
     }
 
@@ -195,6 +225,7 @@ impl AnthropicClient {
         };
         let gate = Arc::clone(&self.tenant_gate);
         let config = self.config;
+        let model_caps = Arc::clone(&self.model_caps);
         Box::pin(run_on_provider_runtime(
             request.timeout,
             async move {
@@ -220,7 +251,7 @@ impl AnthropicClient {
                 let max_tokens = match NonZeroU32::new(request.max_tokens).or(config.max_tokens) {
                     Some(tokens) => tokens,
                     None => {
-                        call.model_cap(&mut retries, url.clone(), &request.model)
+                        call.model_cap(&model_caps, &mut retries, url.clone(), &request.model)
                             .await?
                     }
                 };
@@ -274,26 +305,28 @@ fn append_path(url: &mut reqwest::Url, segments: &[&str]) -> Result<(), LlmError
 }
 
 type ModelCap = Arc<OnceCell<NonZeroU32>>;
-type ModelCaps = HashMap<reqwest::Url, ModelCap>;
 
-/// The cap belongs to the endpoint and model ID, independent of the caller's
-/// credential. A failed or cancelled lookup leaves the shared cell retryable.
-fn cap_cell(url: &reqwest::Url) -> ModelCap {
-    const MAX_CACHED_MODELS: usize = 1024;
-    static CAPS: OnceLock<Mutex<ModelCaps>> = OnceLock::new();
-    let mut caps = CAPS.get_or_init(|| Mutex::new(HashMap::new())).lock();
-    if let Some(cell) = caps.get(url) {
-        return Arc::clone(cell);
+/// Caps belong to the endpoint and model ID, independent of credentials.
+#[derive(Default)]
+pub struct ModelCaps(Mutex<HashMap<reqwest::Url, ModelCap>>);
+
+impl ModelCaps {
+    fn cell(&self, url: &reqwest::Url) -> ModelCap {
+        const MAX_CACHED_MODELS: usize = 1024;
+        let mut caps = self.0.lock();
+        if let Some(cell) = caps.get(url) {
+            return Arc::clone(cell);
+        }
+        if caps.len() == MAX_CACHED_MODELS {
+            // Failed lookups must leave room for a later credential or model.
+            caps.retain(|_, cell| cell.initialized() || Arc::strong_count(cell) > 1);
+        }
+        let cell = Arc::new(OnceCell::new());
+        if caps.len() < MAX_CACHED_MODELS {
+            caps.insert(url.clone(), Arc::clone(&cell));
+        }
+        cell
     }
-    if caps.len() == MAX_CACHED_MODELS {
-        // Failed lookups must leave room for a later credential or model.
-        caps.retain(|_, cell| cell.initialized() || Arc::strong_count(cell) > 1);
-    }
-    let cell = Arc::new(OnceCell::new());
-    if caps.len() < MAX_CACHED_MODELS {
-        caps.insert(url.clone(), Arc::clone(&cell));
-    }
-    cell
 }
 
 struct Call {
@@ -307,12 +340,13 @@ struct Call {
 impl Call {
     async fn model_cap(
         &self,
+        model_caps: &ModelCaps,
         retries: &mut Retries,
         mut url: reqwest::Url,
         model: &str,
     ) -> Result<NonZeroU32, LlmError> {
         append_path(&mut url, &["models", model])?;
-        let cell = cap_cell(&url);
+        let cell = model_caps.cell(&url);
         let tokens = cell
             .get_or_try_init(|| async {
                 #[derive(Deserialize)]

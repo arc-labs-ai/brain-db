@@ -633,8 +633,13 @@ async fn model_cap_is_loaded_once_and_shared_across_clients() {
     .await;
     let mut request = structured();
     request.max_tokens = 0;
-    let first = client(&url, "fake-key-a");
-    let second = client(&url, "fake-key-b");
+    let pool = crate::ClientPool::new(1, 2, 1, 1 << 20, Duration::from_secs(60));
+    let make_client = |key, scope| {
+        pool.client_for(crate::Provider::Anthropic, &url, MODEL, key, scope)
+            .unwrap()
+    };
+    let first = make_client("fake-key-a", crate::CredentialScope::from_identifier("a"));
+    let second = make_client("fake-key-b", crate::CredentialScope::from_identifier("b"));
     let (a, b) = tokio::join!(first.complete(request.clone()), second.complete(request));
     assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
     let seen = requests.lock().unwrap();

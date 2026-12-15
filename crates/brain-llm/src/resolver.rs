@@ -172,6 +172,15 @@ pub trait LlmCredentialResolver: Send + Sync {
         preferred_model: Option<&'a str>,
     ) -> CredentialFuture<'a>;
 
+    /// Resolve a client with the provider settings for extraction.
+    fn client_for_extraction<'a>(
+        &'a self,
+        namespace: &'a str,
+        preferred_model: Option<&'a str>,
+    ) -> CredentialFuture<'a> {
+        self.client_for(namespace, preferred_model)
+    }
+
     /// Cache-only, non-blocking probe: can this resolver serve `namespace`
     /// (optionally for `preferred_model`) without doing I/O?
     ///

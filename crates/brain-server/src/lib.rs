@@ -516,8 +516,15 @@ mod linux_main {
             );
         }
 
+        let extraction = &cfg.extractors.llm;
+        let pool = brain_llm::ClientPool::for_bounds(brain_core::bounds::active())
+            .with_extraction_settings(extraction.provider_settings().clone());
+        extraction.log_provider_summary();
         Ok(Arc::new(
-            crate::shard::credential_resolver::ShardCredentials::new(Arc::new(ring)),
+            crate::shard::credential_resolver::ShardCredentials::with_provider_pool(
+                Arc::new(ring),
+                Arc::new(pool),
+            ),
         ))
     }
     use std::collections::HashMap;

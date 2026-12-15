@@ -15,7 +15,7 @@
 //!     {"role": "user",    "content": "..."}
 //!   ],
 //!   "max_completion_tokens": 1024,
-//!   "reasoning_effort": "none",                 // GPT-6 Luna only
+//!   "reasoning_effort": "high",                 // configurable for extraction
 //!   "response_format": {                       // optional
 //!     "type": "json_schema",
 //!     "json_schema": {
@@ -48,6 +48,7 @@
 //! }
 //! ```
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -56,7 +57,9 @@ use crate::client::{model_id_hash, LlmClient, LlmFuture, ProviderCallDiagnostics
 use crate::error::LlmError;
 use crate::pricing::ModelPricing;
 use crate::provider_http::{parse_retry_after, run_on_provider_runtime};
-use crate::providers::negotiation::{self, Feature, Features, Negotiable, Negotiator, SendFuture};
+use crate::providers::negotiation::{
+    self, Feature, Features, Negotiable, Negotiator, RefusalMemo, SendFuture,
+};
 use crate::providers::pool::TenantGate;
 use crate::types::{LlmRequest, LlmResponse, LlmRole};
 
@@ -65,6 +68,33 @@ use crate::types::{LlmRequest, LlmResponse, LlmRole};
 /// `response_format = json_schema`.
 const STRUCTURED_OUTPUT_NAME: &str = "brain_extractor_output";
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenAiReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    #[default]
+    High,
+    Xhigh,
+    Max,
+}
+
+impl OpenAiReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
 
 /// Probe-only choice of provider-side JSON enforcement.
 #[derive(Clone, Copy, Default)]
@@ -90,6 +120,12 @@ struct Probe {
     observer: ProbeObserver,
 }
 
+#[derive(Clone)]
+struct ReasoningSettings {
+    effort: OpenAiReasoningEffort,
+    refusals: Arc<RefusalMemo>,
+}
+
 pub struct OpenAIClient {
     http: reqwest::Client,
     base_url: String,
@@ -98,6 +134,7 @@ pub struct OpenAIClient {
     model_id_hash: u64,
     tenant_gate: Arc<TenantGate>,
     negotiate_features: bool,
+    reasoning: Option<ReasoningSettings>,
 }
 
 impl std::fmt::Debug for OpenAIClient {
@@ -136,6 +173,7 @@ impl OpenAIClient {
             model: model_s,
             tenant_gate: gate,
             negotiate_features: true,
+            reasoning: None,
         })
     }
 
@@ -157,6 +195,7 @@ impl OpenAIClient {
             model: model_s,
             tenant_gate: gate,
             negotiate_features: true,
+            reasoning: None,
         }
     }
 
@@ -185,6 +224,16 @@ impl OpenAIClient {
         self
     }
 
+    #[must_use]
+    pub fn with_reasoning_effort(
+        mut self,
+        effort: OpenAiReasoningEffort,
+        refusals: Arc<RefusalMemo>,
+    ) -> Self {
+        self.reasoning = Some(ReasoningSettings { effort, refusals });
+        self
+    }
+
     /// The endpoint one completion is sent to.
     ///
     /// `base_url` carries the version segment the registered row named, so
@@ -207,6 +256,7 @@ impl OpenAIClient {
         let url = self.chat_url();
         let tenant_gate = self.tenant_gate.clone();
         let negotiate_features = self.negotiate_features;
+        let reasoning = self.reasoning.clone();
 
         Box::pin(run_on_provider_runtime(
             request.timeout,
@@ -242,6 +292,9 @@ impl OpenAIClient {
                     probe,
                 };
                 let mut body = OpenAIRequestBody::from(&request);
+                if let Some(settings) = &reasoning {
+                    body.reasoning_effort = Some(settings.effort);
+                }
                 if matches!(
                     call.probe.as_ref().map(|probe| probe.format),
                     Some(OpenAIProbeFormat::JsonObject)
@@ -252,8 +305,11 @@ impl OpenAIClient {
                 // only the features it refuses on this call. Pass any other
                 // 400 response through unchanged.
                 let (mut resp, relaxed) = if negotiate_features {
-                    let outcome =
-                        negotiation::negotiate(negotiation::memo(), &call, &mut body).await?;
+                    let memo = match &reasoning {
+                        Some(settings) => &settings.refusals,
+                        None => negotiation::memo(),
+                    };
+                    let outcome = negotiation::negotiate(memo, &call, &mut body).await?;
                     (outcome.response, outcome.relaxed)
                 } else {
                     (call.send(&body).await?, Features::none())
@@ -527,8 +583,9 @@ struct OpenAIRequestBody {
     #[serde(skip_serializing_if = "is_zero_f32")]
     temperature: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<&'static str>,
-    max_completion_tokens: u32,
+    reasoning_effort: Option<OpenAiReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<NonZeroU32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<OpenAIResponseFormat>,
 }
@@ -644,8 +701,8 @@ impl From<&LlmRequest> for OpenAIRequestBody {
             model: req.model.clone(),
             messages,
             temperature: req.temperature,
-            reasoning_effort: (req.model == "gpt-6-luna").then_some("none"),
-            max_completion_tokens: req.output_budget(1024),
+            reasoning_effort: (req.model == "gpt-6-luna").then_some(OpenAiReasoningEffort::None),
+            max_completion_tokens: NonZeroU32::new(req.max_tokens),
             response_format,
         }
     }
@@ -863,12 +920,12 @@ mod tests {
     }
 
     #[test]
-    fn request_body_minimal_shape() {
+    fn an_implicit_budget_leaves_openai_to_apply_the_model_limit() {
         let req = LlmRequest::new("gpt-4o-mini", "hello");
         let body = OpenAIRequestBody::from(&req);
         let json = serde_json::to_string(&body).unwrap();
         assert!(json.contains("\"model\":\"gpt-4o-mini\""));
-        assert!(json.contains("\"max_completion_tokens\":1024"));
+        assert!(!json.contains("\"max_completion_tokens\""));
         assert!(json.contains("\"role\":\"user\""));
         assert!(!json.contains("\"temperature\"")); // 0.0 skipped
         assert!(!json.contains("\"reasoning_effort\""));
@@ -1058,6 +1115,44 @@ mod tests {
             assert_eq!(seen[2], relaxed);
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_general_effort_does_not_suppress_configured_extraction_effort() {
+        use crate::providers::pool::CompletionPurpose;
+        use crate::{ClientPool, CredentialScope, Provider};
+
+        let (base, seen, server) =
+            reasoning_refusal_endpoint("effort-scope", reasoning_error("unsupported_value")).await;
+        let model = "gpt-6-luna";
+        let pool = ClientPool::new(1, 1, 1, 1 << 20, Duration::from_secs(60));
+        let client = |purpose| {
+            pool.completion_client_for(
+                Provider::OpenAi,
+                &base,
+                model,
+                "fake-key",
+                CredentialScope::HOUSE,
+                purpose,
+            )
+            .unwrap()
+        };
+        let request = LlmRequest::new(model, "extract this");
+        client(CompletionPurpose::General)
+            .complete(request.clone())
+            .await
+            .unwrap();
+        client(CompletionPurpose::Extraction)
+            .complete(request)
+            .await
+            .unwrap();
+
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0]["reasoning_effort"], "none");
+        assert!(seen[1].get("reasoning_effort").is_none());
+        assert_eq!(seen[2]["reasoning_effort"], "high");
+        server.abort();
     }
 
     #[tokio::test]

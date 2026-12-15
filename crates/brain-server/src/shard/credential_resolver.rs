@@ -39,7 +39,7 @@ use std::sync::Arc;
 
 use brain_crypto::KeyRing;
 use brain_llm::embedding::{AuthScheme, EmbedTransport, ReqwestTransport};
-use brain_llm::providers::pool::ClientPool;
+use brain_llm::providers::pool::{ClientPool, CompletionPurpose};
 use brain_llm::{
     CredentialFuture, CredentialOutcome, CredentialScope, LlmClient, LlmCredentialResolver,
     Provider, ResolvedCredential,
@@ -73,6 +73,7 @@ use super::llm_bridge::bridge;
 pub struct ShardCredentials {
     ring: Arc<KeyRing>,
     published: RwLock<Vec<Arc<LlmCredentialAccess>>>,
+    provider_pool: Arc<ClientPool>,
 }
 
 /// Prints how many shards have published, never the key.
@@ -87,10 +88,23 @@ impl std::fmt::Debug for ShardCredentials {
 impl ShardCredentials {
     #[must_use]
     pub fn new(ring: Arc<KeyRing>) -> Self {
+        Self::with_provider_pool(
+            ring,
+            Arc::clone(brain_llm::providers::pool::shared_global()),
+        )
+    }
+
+    #[must_use]
+    pub fn with_provider_pool(ring: Arc<KeyRing>, provider_pool: Arc<ClientPool>) -> Self {
         Self {
             ring,
             published: RwLock::new(Vec::new()),
+            provider_pool,
         }
+    }
+
+    pub fn provider_pool(&self) -> Arc<ClientPool> {
+        Arc::clone(&self.provider_pool)
     }
 
     /// One shard's view over the namespaces it holds, published so a
@@ -122,13 +136,15 @@ impl ShardCredentials {
 /// Resolves each namespace's credential from the shard that holds it.
 pub struct StoreCredentialResolver {
     credentials: Arc<ShardCredentials>,
-    pool: &'static ClientPool,
 }
 
 impl std::fmt::Debug for StoreCredentialResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoreCredentialResolver")
-            .field("pooled_transports", &self.pool.pooled_transports())
+            .field(
+                "pooled_transports",
+                &self.credentials.provider_pool.pooled_transports(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -154,14 +170,7 @@ impl StoreCredentialResolver {
     /// Resolves against the process-wide provider pool.
     #[must_use]
     pub fn new(credentials: Arc<ShardCredentials>) -> Self {
-        Self::over_pool(credentials, brain_llm::providers::pool::global())
-    }
-
-    /// Resolves against a given pool, so a caller can serve a namespace from
-    /// a pool with caps of its own.
-    #[must_use]
-    pub fn over_pool(credentials: Arc<ShardCredentials>, pool: &'static ClientPool) -> Self {
-        Self { credentials, pool }
+        Self { credentials }
     }
 
     /// Read and open the credential for `namespace`.
@@ -251,23 +260,23 @@ impl StoreCredentialResolver {
         base_url: &str,
         model: &str,
         api_key: &str,
+        purpose: CompletionPurpose,
     ) -> Option<Arc<dyn LlmClient>> {
-        let client = self.pool.client_for(
+        let client = self.credentials.provider_pool.completion_client_for(
             Provider::from_name(kind.as_str()),
             base_url,
             model,
             api_key,
             CredentialScope::from_identifier(namespace),
+            purpose,
         )?;
         Some(bridge(client))
     }
-}
 
-impl LlmCredentialResolver for StoreCredentialResolver {
-    fn client_for<'a>(
+    fn resolve<'a>(
         &'a self,
         namespace: &'a str,
-        _preferred_model: Option<&'a str>,
+        purpose: CompletionPurpose,
     ) -> CredentialFuture<'a> {
         // The registered model wins over the caller's preference: it is the
         // only model the tenant's key is known to pay for. An extractor
@@ -291,7 +300,9 @@ impl LlmCredentialResolver for StoreCredentialResolver {
                     base_url,
                     model,
                     api_key,
-                } => match self.client_for_lookup(namespace, kind, &base_url, &model, &api_key) {
+                } => match self
+                    .client_for_lookup(namespace, kind, &base_url, &model, &api_key, purpose)
+                {
                     Some(client) => CredentialOutcome::Ready(ResolvedCredential {
                         client,
                         scope: CredentialScope::from_identifier(namespace),
@@ -304,6 +315,24 @@ impl LlmCredentialResolver for StoreCredentialResolver {
                 Lookup::Unavailable => CredentialOutcome::Unavailable,
             }
         })
+    }
+}
+
+impl LlmCredentialResolver for StoreCredentialResolver {
+    fn client_for<'a>(
+        &'a self,
+        namespace: &'a str,
+        _preferred_model: Option<&'a str>,
+    ) -> CredentialFuture<'a> {
+        self.resolve(namespace, CompletionPurpose::General)
+    }
+
+    fn client_for_extraction<'a>(
+        &'a self,
+        namespace: &'a str,
+        _preferred_model: Option<&'a str>,
+    ) -> CredentialFuture<'a> {
+        self.resolve(namespace, CompletionPurpose::Extraction)
     }
 
     /// Reads the store synchronously. Call this off the reactor.
@@ -334,20 +363,20 @@ impl LlmCredentialResolver for StoreCredentialResolver {
 /// provider pool.
 #[derive(Debug)]
 pub struct PooledEmbedTransports {
-    pool: &'static ClientPool,
+    pool: Arc<ClientPool>,
 }
 
 impl PooledEmbedTransports {
     /// Serves out of the process-wide provider pool.
     #[must_use]
     pub fn new() -> Self {
-        Self::over_pool(brain_llm::providers::pool::global())
+        Self::over_pool(Arc::clone(brain_llm::providers::pool::shared_global()))
     }
 
     /// Serves out of a given pool, so a caller can meter a namespace against
     /// caps of its own.
     #[must_use]
-    pub fn over_pool(pool: &'static ClientPool) -> Self {
+    pub fn over_pool(pool: Arc<ClientPool>) -> Self {
         Self { pool }
     }
 }
@@ -534,19 +563,16 @@ pub mod tests {
     /// A one-shard deployment holding `NS`, with a resolver over it.
     fn resolver(dir: &tempfile::TempDir) -> StoreCredentialResolver {
         let ring = brain_crypto::load_or_create(dir.path()).expect("a sealing key");
-        let credentials = Arc::new(ShardCredentials::new(Arc::new(ring)));
+        let credentials = Arc::new(ShardCredentials::with_provider_pool(
+            Arc::new(ring),
+            test_pool(),
+        ));
         credentials.publish(shard_directory(dir));
+        StoreCredentialResolver::new(credentials)
+    }
 
-        StoreCredentialResolver::over_pool(
-            credentials,
-            Box::leak(Box::new(ClientPool::new(
-                8,
-                8,
-                4,
-                1 << 20,
-                std::time::Duration::from_secs(300),
-            ))),
-        )
+    fn test_pool() -> Arc<ClientPool> {
+        Arc::new(ClientPool::new(8, 8, 4, 1 << 20, Duration::from_secs(300)))
     }
 
     fn register(r: &StoreCredentialResolver, base_url: &str, key: &str) {
@@ -704,8 +730,15 @@ pub mod tests {
             panic!("a credential is installed");
         };
         assert_eq!(base_url, "https://api.openai.com/v1");
-        r.client_for_lookup(NS, kind, &base_url, &model, &api_key)
-            .expect("a client for the first host");
+        r.client_for_lookup(
+            NS,
+            kind,
+            &base_url,
+            &model,
+            &api_key,
+            CompletionPurpose::General,
+        )
+        .expect("a client for the first host");
 
         // Same namespace, same model, same registration instant: the endpoint
         // is the only thing that moved.
@@ -724,11 +757,18 @@ pub mod tests {
             panic!("the re-pointed credential is installed");
         };
         assert_eq!(base_url, "https://acme-eu.openai.azure.example/openai/v1");
-        r.client_for_lookup(NS, kind, &base_url, &model, &api_key)
-            .expect("a client for the second host");
+        r.client_for_lookup(
+            NS,
+            kind,
+            &base_url,
+            &model,
+            &api_key,
+            CompletionPurpose::General,
+        )
+        .expect("a client for the second host");
 
         assert_eq!(
-            r.pool.pooled_transports(),
+            r.credentials.provider_pool.pooled_transports(),
             2,
             "one pooled transport per host; sharing one would send a tenant's \
              key to the host they moved off"
@@ -749,10 +789,11 @@ pub mod tests {
                 "https://llm.acme.example/v1",
                 "a-model",
                 "sk-tenant",
+                CompletionPurpose::General,
             )
             .expect("a client per dialect");
         }
-        assert_eq!(r.pool.pooled_transports(), 2);
+        assert_eq!(r.credentials.provider_pool.pooled_transports(), 2);
     }
 
     /// The dialect decides the wire shape, and a stored credential can only
@@ -769,7 +810,8 @@ pub mod tests {
                     kind,
                     "https://llm.acme.example/v1",
                     "a-model",
-                    "sk-tenant"
+                    "sk-tenant",
+                    CompletionPurpose::General,
                 )
                 .is_some(),
                 "{} must build a client",
@@ -790,7 +832,8 @@ pub mod tests {
                 ProviderKind::OpenAi,
                 "https://llm.acme.example/v1",
                 "a-model",
-                ""
+                "",
+                CompletionPurpose::General,
             )
             .is_none());
     }
@@ -809,11 +852,12 @@ pub mod tests {
                 "https://llm.acme.example/v1",
                 "a-model",
                 "sk-tenant",
+                CompletionPurpose::General,
             )
             .expect("a client per namespace");
         }
         assert_eq!(
-            r.pool.pooled_transports(),
+            r.credentials.provider_pool.pooled_transports(),
             1,
             "one endpoint is one connection pool however many namespaces reach it"
         );
@@ -833,11 +877,12 @@ pub mod tests {
                 "https://llm.acme.example/v1",
                 "a-model",
                 "sk-tenant",
+                CompletionPurpose::General,
             )
             .expect("a client per namespace");
         }
         assert_eq!(
-            r.pool.tenant_gates(),
+            r.credentials.provider_pool.tenant_gates(),
             2,
             "a share one namespace could spend on another's behalf is no share"
         );
@@ -846,14 +891,8 @@ pub mod tests {
     /// Two namespaces embedding at one endpoint are one set of sockets.
     #[test]
     fn two_namespaces_embedding_at_one_endpoint_share_one_entry() {
-        let pool: &'static ClientPool = Box::leak(Box::new(ClientPool::new(
-            8,
-            8,
-            4,
-            1 << 20,
-            std::time::Duration::from_secs(300),
-        )));
-        let transports = PooledEmbedTransports::over_pool(pool);
+        let pool = test_pool();
+        let transports = PooledEmbedTransports::over_pool(Arc::clone(&pool));
         for namespace in ["acme", "globex"] {
             assert!(
                 transports
@@ -882,14 +921,8 @@ pub mod tests {
     /// request is framed in one shape whatever the dialect.
     #[test]
     fn every_dialect_is_served_an_embed_transport() {
-        let pool: &'static ClientPool = Box::leak(Box::new(ClientPool::new(
-            8,
-            8,
-            4,
-            1 << 20,
-            std::time::Duration::from_secs(300),
-        )));
-        let transports = PooledEmbedTransports::over_pool(pool);
+        let pool = test_pool();
+        let transports = PooledEmbedTransports::over_pool(Arc::clone(&pool));
         for kind in [ProviderKind::OpenAi, ProviderKind::Anthropic] {
             assert!(
                 transports

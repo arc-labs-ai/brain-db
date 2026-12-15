@@ -41,16 +41,20 @@
 //! second budget: every byte still passes `crate::admission`, so no sum over
 //! tenants can exceed what the machine was sized for.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::client::LlmClient;
 use crate::embedding::transport::{EmbedHttpFuture, EmbedHttpRequest, EmbedTransport};
+use crate::providers::anthropic::{AnthropicClient, AnthropicConfig, AnthropicEffort, ModelCaps};
+use crate::providers::negotiation::RefusalMemo;
+use crate::providers::openai::{OpenAIClient, OpenAiReasoningEffort};
 use crate::resolver::CredentialScope;
 use crate::router::Provider;
 
@@ -67,6 +71,7 @@ pub const TRANSPORT_IDLE_TTL: Duration = Duration::from_secs(300);
 /// Permits are kibibytes, so a tenant ceiling of many gibibytes still fits the
 /// `u32` that `acquire_many` takes.
 const BYTES_PER_PERMIT: u64 = 1024;
+const MAX_EXTRACTION_REFUSAL_MODELS: usize = 1024;
 
 /// The idle sockets the whole pool may hold must stay inside half the
 /// descriptor soft limit a container ships with; the rest belongs to the
@@ -94,6 +99,54 @@ struct Registered {
     last_used: Instant,
 }
 
+/// Extraction effort overrides keyed by the exact registered model ID.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExtractionProviderSettings {
+    anthropic_effort: BTreeMap<String, AnthropicEffort>,
+    openai_reasoning_effort: BTreeMap<String, OpenAiReasoningEffort>,
+}
+
+impl ExtractionProviderSettings {
+    pub fn new(
+        anthropic_effort: BTreeMap<String, AnthropicEffort>,
+        openai_reasoning_effort: BTreeMap<String, OpenAiReasoningEffort>,
+    ) -> Self {
+        Self {
+            anthropic_effort,
+            openai_reasoning_effort,
+        }
+    }
+
+    pub fn anthropic_effort(&self, model: &str) -> Option<AnthropicEffort> {
+        self.anthropic_effort
+            .get(model)
+            .copied()
+            .or_else(|| AnthropicConfig::for_model(model).effort)
+    }
+
+    pub fn openai_reasoning_effort(&self, model: &str) -> OpenAiReasoningEffort {
+        self.openai_reasoning_effort
+            .get(model)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn anthropic_overrides(&self) -> &BTreeMap<String, AnthropicEffort> {
+        &self.anthropic_effort
+    }
+
+    pub fn openai_overrides(&self) -> &BTreeMap<String, OpenAiReasoningEffort> {
+        &self.openai_reasoning_effort
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum CompletionPurpose {
+    General,
+    Extraction,
+}
+
 /// The process's provider transports and the tenants drawing on them.
 pub struct ClientPool {
     transports: Mutex<HashMap<TransportKey, Pooled>>,
@@ -105,6 +158,11 @@ pub struct ClientPool {
     idle_ttl: Duration,
     evicted_idle: AtomicU64,
     evicted_for_room: AtomicU64,
+    model_caps: Arc<ModelCaps>,
+    extraction: ExtractionProviderSettings,
+    /// Refusing one effort level does not rule out the level sent by a
+    /// general completion on the same model.
+    extraction_refusals: Arc<RefusalMemo>,
 }
 
 impl std::fmt::Debug for ClientPool {
@@ -121,17 +179,12 @@ impl std::fmt::Debug for ClientPool {
 /// The process-wide pool, built on first use at the caps the resolved sizing
 /// table carries. The caps are fixed for the life of the process.
 pub fn global() -> &'static ClientPool {
-    static POOL: OnceLock<ClientPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let bounds = brain_core::bounds::active();
-        ClientPool::new(
-            bounds.provider_transports_max,
-            bounds.max_requests_in_flight,
-            bounds.tenant_llm_calls,
-            bounds.tenant_llm_budget_bytes,
-            TRANSPORT_IDLE_TTL,
-        )
-    })
+    shared_global().as_ref()
+}
+
+pub fn shared_global() -> &'static Arc<ClientPool> {
+    static POOL: OnceLock<Arc<ClientPool>> = OnceLock::new();
+    POOL.get_or_init(|| Arc::new(ClientPool::for_bounds(brain_core::bounds::active())))
 }
 
 /// The client for one tenant's resolved credential, from the process-wide
@@ -147,6 +200,22 @@ pub fn client_for(
 }
 
 impl ClientPool {
+    pub fn for_bounds(bounds: &brain_core::bounds::MachineBounds) -> Self {
+        Self::new(
+            bounds.provider_transports_max,
+            bounds.max_requests_in_flight,
+            bounds.tenant_llm_calls,
+            bounds.tenant_llm_budget_bytes,
+            TRANSPORT_IDLE_TTL,
+        )
+    }
+
+    #[must_use]
+    pub fn with_extraction_settings(mut self, settings: ExtractionProviderSettings) -> Self {
+        self.extraction = settings;
+        self
+    }
+
     /// A pool holding at most `transports_max` endpoint transports and
     /// `gates_max` idle tenant gates, where one tenant may hold `tenant_calls`
     /// calls and `tenant_budget_bytes` bytes in flight.
@@ -170,6 +239,9 @@ impl ClientPool {
             idle_ttl,
             evicted_idle: AtomicU64::new(0),
             evicted_for_room: AtomicU64::new(0),
+            model_caps: Arc::default(),
+            extraction: ExtractionProviderSettings::default(),
+            extraction_refusals: Arc::new(RefusalMemo::bounded(MAX_EXTRACTION_REFUSAL_MODELS)),
         }
     }
 
@@ -188,22 +260,55 @@ impl ClientPool {
         api_key: &str,
         scope: CredentialScope,
     ) -> Option<Arc<dyn LlmClient>> {
+        self.completion_client_for(
+            dialect,
+            base_url,
+            model,
+            api_key,
+            scope,
+            CompletionPurpose::General,
+        )
+    }
+
+    pub fn completion_client_for(
+        &self,
+        dialect: Provider,
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+        scope: CredentialScope,
+        purpose: CompletionPurpose,
+    ) -> Option<Arc<dyn LlmClient>> {
         let http = self.transport(dialect, base_url);
         let client: Arc<dyn LlmClient> = match dialect {
-            Provider::OpenAi => Arc::new(crate::providers::OpenAIClient::over(
-                http,
-                self.gate(scope),
-                model,
-                api_key,
-                base_url,
-            )?),
-            Provider::Anthropic => Arc::new(crate::providers::AnthropicClient::over(
-                http,
-                self.gate(scope),
-                model,
-                api_key,
-                base_url,
-            )?),
+            Provider::OpenAi => {
+                let client = OpenAIClient::over(http, self.gate(scope), model, api_key, base_url)?;
+                Arc::new(match purpose {
+                    CompletionPurpose::General => client,
+                    CompletionPurpose::Extraction => client.with_reasoning_effort(
+                        self.extraction.openai_reasoning_effort(model),
+                        Arc::clone(&self.extraction_refusals),
+                    ),
+                })
+            }
+            Provider::Anthropic => {
+                let config = match purpose {
+                    CompletionPurpose::General => AnthropicConfig::for_model(model),
+                    CompletionPurpose::Extraction => AnthropicConfig {
+                        effort: self.extraction.anthropic_effort(model),
+                        ..AnthropicConfig::default()
+                    },
+                };
+                Arc::new(AnthropicClient::over_with_model_caps(
+                    http,
+                    self.gate(scope),
+                    model,
+                    api_key,
+                    base_url,
+                    config,
+                    Arc::clone(&self.model_caps),
+                )?)
+            }
             Provider::Unknown => return None,
         };
         Some(client)
