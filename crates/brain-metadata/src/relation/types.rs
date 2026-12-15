@@ -736,6 +736,23 @@ pub fn relation_type_id_by_qname(
     Ok(found)
 }
 
+/// Resolves a declared relation type in the exact user scope.
+pub fn relation_type_space_declared(
+    txn: &WriteTransaction,
+    scope: DeclScope<'_>,
+    name: &str,
+) -> Result<Option<RelationTypeId>, RelationTypeOpError> {
+    let qname = qname(scope.namespace(), name);
+    let Some(id) = scope_get_exact_wtxn(txn, &qname, scope.space_id())? else {
+        return Ok(None);
+    };
+    let table = txn.open_table(RELATION_TYPES_TABLE)?;
+    let declared = table
+        .get(id)?
+        .is_some_and(|row| row.value().origin().is_schema_declared());
+    Ok(declared.then(|| RelationTypeId::from(id)))
+}
+
 /// The reserved relation type `brain:name` when the system schema declares
 /// it. A reserved name the system schema does not declare is `None`, even
 /// when an open-vocabulary write coined a row under it.
@@ -1132,7 +1149,7 @@ mod tests {
     fn a_replace_that_omits_a_relation_type_retires_its_identifier() {
         let (_dir, db) = open_db();
         let owns = rt_at(&db, SPACE_BASE, "acme", "owns");
-        let reports = rt_at(&db, SPACE_BASE, "acme", "reports_to");
+        let reports = rt_at(&db, SPACE_BASE, "acme", "managed_by");
         let wtxn = db.begin_write().unwrap();
         assert_eq!(
             relation_type_drop_schema_declared(
@@ -1156,7 +1173,7 @@ mod tests {
             Some(owns.raw())
         );
         assert_eq!(
-            rt_declares_exactly(&db, SPACE_BASE, "acme", "reports_to"),
+            rt_declares_exactly(&db, SPACE_BASE, "acme", "managed_by"),
             None
         );
         let next = rt_at(&db, SPACE_BASE, "acme", "escalates_to");
@@ -1472,7 +1489,7 @@ mod tests {
         let _ = relation_type_intern(
             &wtxn,
             DeclScope::base("acme"),
-            "reports_to",
+            "managed_by",
             Some(EntityTypeId(1)),
             Some(EntityTypeId(1)),
             Cardinality::ManyToOne,
@@ -1513,7 +1530,7 @@ mod tests {
         let id = relation_type_intern(
             &wtxn,
             DeclScope::base("acme"),
-            "reports_to",
+            "managed_by",
             Some(EntityTypeId(1)),
             Some(EntityTypeId(1)),
             Cardinality::ManyToOne,
@@ -1572,7 +1589,7 @@ mod tests {
         let v1_id = relation_type_intern(
             &wtxn,
             DeclScope::base("acme"),
-            "reports_to",
+            "managed_by",
             Some(EntityTypeId(1)),
             Some(EntityTypeId(1)),
             Cardinality::ManyToOne,
@@ -1585,7 +1602,7 @@ mod tests {
         let v2_id = relation_type_intern(
             &wtxn,
             DeclScope::base("acme"),
-            "reports_to",
+            "managed_by",
             Some(EntityTypeId(1)),
             Some(EntityTypeId(1)),
             Cardinality::ManyToOne,
@@ -1618,7 +1635,7 @@ mod tests {
         let _ = relation_type_intern(
             &wtxn,
             DeclScope::base("acme"),
-            "reports_to",
+            "managed_by",
             Some(EntityTypeId(1)),
             Some(EntityTypeId(1)),
             Cardinality::ManyToOne,
@@ -1631,7 +1648,7 @@ mod tests {
         let err = relation_type_intern(
             &wtxn,
             DeclScope::base("acme"),
-            "reports_to",
+            "managed_by",
             Some(EntityTypeId(1)),
             Some(EntityTypeId(1)),
             Cardinality::OneToOne, // changed

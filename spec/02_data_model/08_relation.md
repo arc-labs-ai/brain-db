@@ -13,6 +13,11 @@ Relations express the graph structure of the data model. They are distinct in me
 
 A typed relation's `(from, type, to)` triple is a row in the shared edge table pair under `EdgeKindRef::Typed(RelationTypeId)`. Typed relation metadata lives in its sidecar. Generic projections are keyed by exact space, assertion ID and edge ordinal, with outgoing and incoming endpoint indexes.
 
+Direct relation writes can also carry an open label on `brain:related_to`.
+The label retains the author's text and definition. These rows keep the
+caller's endpoint order, evidence and relation ID. Two such edges with
+different labels can connect the same endpoints.
+
 ## Assertion projections
 
 An open assertion with a grounded entity subject projects a directed edge to
@@ -82,7 +87,7 @@ the assertion's cited time bounds.
 ## Relation type declaration
 
 ```
-define relation_type reports_to {
+define relation_type managed_by {
     from: Person
     to: Person
     properties {
@@ -133,9 +138,9 @@ Properties:
 
 For `many-to-one` (each Person reports to at most one Person):
 
-When a new `reports_to` is asserted for Priya:
-- If Priya has no current `reports_to`: just create.
-- If Priya has a current `reports_to` to someone else: supersede the old one. New one's `supersedes` points to old; old's `superseded_by` and `valid_to` are set.
+When a new `managed_by` is asserted for Priya:
+- If Priya has no current `managed_by`: just create.
+- If Priya has a current `managed_by` to someone else: supersede the old one. New one's `supersedes` points to old; old's `superseded_by` and `valid_to` are set.
 
 For `many-to-many`: no automatic supersession. Multiple concurrent `discussed_with` relations between the same pair are valid (and may have different `topic` properties).
 
@@ -202,7 +207,7 @@ hop2 = relations WHERE to ∈ coworkers AND type = manages
         → managers of coworkers
 
 # Cycle-safe traversal: "Anyone in Priya's reporting chain (up or down) up to 3 hops"
-BFS from priya through reports_to, depth ≤ 3, cycle detection via visited set.
+BFS from priya through managed_by, depth ≤ 3, cycle detection via visited set.
 ```
 
 The planner enforces a depth bound (default 3) on traversals to prevent runaway queries. Configurable per-query, capped server-side.
@@ -285,7 +290,7 @@ Cardinality is declared on the `RelationType`, not on individual relations. All 
 |---|---|---|
 | `OneToOne` | At most one current relation of this type touching either `from` OR `to`. | `married_to` (symmetric); `holds_seat_X` (asymmetric, X is unique). |
 | `OneToMany` | At most one current relation of this type touching the `to` side. Many `from` allowed. | `employed_by` (a Person can have at most one employer per period, but a company can employ many). |
-| `ManyToOne` | At most one current relation of this type touching the `from` side. Many `to` allowed. | `reports_to` (each Person reports to at most one Person; one Person can have many reports). |
+| `ManyToOne` | At most one current relation of this type touching the `from` side. Many `to` allowed. | `managed_by` (each Person reports to at most one Person; one Person can have many reports). |
 | `ManyToMany` | No cardinality constraint. | `discussed_with`, `attended`. |
 
 "Touching" means the entity appears as either `from` or `to`, considering the canonical ordering for symmetric relations (see §"Symmetric storage and indexing" below).
@@ -336,7 +341,7 @@ Common case. No lookup; new relation inserts cleanly. Two existing `discussed_wi
 
 #### `ManyToOne`
 
-Common case for "Person → Person" hierarchies (`reports_to`, `managed_by`). Auto-supersedes the prior `(from, type)` current relation. Old's `superseded_by` and `valid_to` set per the statement-side supersession contract.
+Common case for "Person → Person" hierarchies (`managed_by`, `managed_by`). Auto-supersedes the prior `(from, type)` current relation. Old's `superseded_by` and `valid_to` set per the statement-side supersession contract.
 
 #### `OneToMany`
 
@@ -380,7 +385,7 @@ Unit tests cover:
 
 ## Symmetric storage and indexing
 
-Storage + read semantics for relations whose `RelationType` declares `symmetric = true`. Symmetric relations express edges where the direction doesn't carry meaning (`discussed_with`, `co_authored`, `married_to`).
+Storage + read semantics for relations whose `RelationType` declares `symmetric = true`. Symmetric relations express edges where the direction doesn't carry meaning (`discussed_with`, `collaborated_with`, `married_to`).
 
 Cross-references:
 - §"Symmetric relations overview" above.

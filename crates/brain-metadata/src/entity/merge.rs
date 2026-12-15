@@ -1136,7 +1136,7 @@ fn rewrite_relation_edges(
     Ok(())
 }
 
-/// A merge collision matches the ordered endpoints, type and both qualifications.
+/// A merge collision matches the ordered endpoints, type, qualifications and open label.
 fn find_current_duplicate(
     edges: &redb::Table<'_, &[u8], EdgeData>,
     sidecar: &redb::Table<'_, [u8; 16], RelationMetadata>,
@@ -1171,6 +1171,7 @@ fn find_current_duplicate(
             && other.is_current()
             && other.polarity() == row.polarity()
             && other.modality() == row.modality()
+            && row.same_open_label(&other)
         {
             return Ok(Some(other_id));
         }
@@ -1264,7 +1265,11 @@ mod tests {
     }
 
     fn fresh_db(dir: &TempDir) -> MetadataDb {
-        MetadataDb::open(db_path(dir)).expect("open")
+        let db = MetadataDb::open(db_path(dir)).expect("open");
+        let txn = db.write_txn().unwrap();
+        crate::test_support::fixture_entity_type(&txn, test_scope().namespace_id, "Person");
+        txn.commit().unwrap();
+        db
     }
 
     fn person(canonical: &str) -> Entity {
@@ -2131,7 +2136,7 @@ mod tests {
         put(&mut db, &survivor);
         put(&mut db, &merged);
         put(&mut db, &other);
-        let rt = intern_rel_type(&db, "reports_to", false);
+        let rt = intern_rel_type(&db, "managed_by", false);
 
         // merged -> other (from side), other -> merged (to side).
         let from_rel = make_relation(&db, rt, merged.id, other.id, false);
@@ -2230,7 +2235,7 @@ mod tests {
         put(&mut db, &merged);
         put(&mut db, &other);
         let pred = intern_fact_entity_pred(&db, "knows");
-        let rt = intern_rel_type(&db, "reports_to", false);
+        let rt = intern_rel_type(&db, "managed_by", false);
 
         let subj_fact = make_fact(&db, merged.id, pred, other.id);
         let obj_fact = make_fact(&db, other.id, pred, merged.id);

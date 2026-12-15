@@ -120,7 +120,7 @@ pub struct StatementMention {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelationMention {
-    /// Canonical relation-type qname e.g. `"brain:reports_to"`.
+    /// Canonical relation-type qname e.g. `"example:managed_by"`.
     pub relation_type_qname: String,
     /// Required: relation mentions always carry both endpoints.
     pub subject_text: String,
@@ -1076,7 +1076,7 @@ mod tests {
     #[test]
     fn relation_mention_requires_subject_and_object() {
         let m = RelationMention {
-            relation_type_qname: "brain:reports_to".into(),
+            relation_type_qname: "example:managed_by".into(),
             subject_text: "Bob".into(),
             object_text: "Priya".into(),
             confidence: 0.9,

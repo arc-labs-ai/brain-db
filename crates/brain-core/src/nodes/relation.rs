@@ -24,9 +24,7 @@ use crate::MemoryId;
 /// A registered relation type.
 ///
 /// `from_type` / `to_type` constrain the endpoints to specific
-/// entity types (the seeded `family_of` requires both to be `Person`).
-/// `None` means any entity type is allowed, which is what the other
-/// three seeded types declare.
+/// entity types. `None` accepts any entity type.
 ///
 /// `is_symmetric` triggers canonical from/to ordering at write time
 /// and dual-index population so reads from either endpoint
@@ -65,6 +63,35 @@ impl RelationType {
 // Relation — the value type.
 // ---------------------------------------------------------------------------
 
+/// The verbatim relation surface and sense supplied by the author of an open edge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenRelationLabel {
+    /// The wording the caller supplied.
+    /// Chat “I made room for Imani” → `"made room for"`.
+    /// Research note “S7 was subsampled from S5” → `"was subsampled from"`.
+    pub text: String,
+    /// The sense intended by the caller.
+    /// Chat “I made room for Imani” → `"reserved space for another person"`.
+    /// Research note “S7 was subsampled from S5” → `"is a portion sampled from a larger specimen"`.
+    pub definition: String,
+}
+
+impl OpenRelationLabel {
+    pub fn new(text: String, definition: String) -> Result<Self, ValueError> {
+        AssertionPredicate::new(
+            text.as_str().into(),
+            definition.as_str().into(),
+            None,
+            None,
+            "und".into(),
+            PredicateResolution::Open,
+            "",
+        )?;
+        Ok(Self { text, definition })
+    }
+}
+
 /// A typed edge between two entities.
 ///
 /// Pure value type. The brain-metadata storage layer holds the rkyv-
@@ -72,15 +99,13 @@ impl RelationType {
 /// `RelationView`. Conversion between this and those layers is the
 /// respective layer's responsibility.
 ///
-/// `is_symmetric` is mirrored from the row's `RelationType` for fast
-/// access on the read path (the storage row carries the bit so
-/// callers don't need to dereference the type registry for every
-/// projection). Writers set it from the `RelationType` lookup at
-/// create time.
+/// `is_symmetric` carries the type's traversal rule on the row for
+/// fast reads. An open label retains the author's direction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Relation {
     pub id: RelationId,
     pub relation_type: RelationTypeId,
+    pub open_label: Option<OpenRelationLabel>,
     pub from_entity: EntityId,
     pub to_entity: EntityId,
     pub polarity: Polarity,
@@ -320,6 +345,7 @@ impl Relation {
         Self {
             id,
             relation_type,
+            open_label: None,
             from_entity,
             to_entity,
             polarity: Polarity::Affirmed,

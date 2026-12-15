@@ -2646,6 +2646,30 @@ async fn native_owner_materialize() {
         .with_fixture_extractor_drain_disabled();
     config.rerank.enabled = false;
     let (handle, joiner) = spawn_two_namespace_shard(config);
+    let mut schema_admin = caller.clone();
+    schema_admin.permissions |= brain_metadata::api_keys::bits::SCHEMA_UPLOAD;
+    let declared = handle
+        .dispatch_op(
+            RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+                schema_document: format!(
+                    r#"namespace {NAMESPACE}
+define entity_type Organization {{}}
+define predicate conciseness {{ kind: Preference object: Value<text> }}
+define predicate formatting {{ kind: Preference object: Value<text> }}
+"#
+                ),
+                dry_run: false,
+                act_as: None,
+                scope: brain_protocol::SchemaScope::Space,
+            }),
+            schema_admin,
+            tracing::Span::none(),
+        )
+        .await;
+    assert!(
+        matches!(&declared, Ok(DispatchOutcome::Single(ResponseBody::SchemaUpload(result))) if result.validation_errors.is_empty()),
+        "{declared:?}"
+    );
     let DispatchOutcome::Single(ResponseBody::Encode(inserted)) = handle
         .dispatch_op(
             RequestBody::Encode(EncodeRequest {
@@ -2755,9 +2779,9 @@ async fn native_owner_materialize() {
 
     let mut ids = Vec::new();
     for (index, (predicate, text, confidence)) in [
-        ("brain:behavior_tone", "be concise", 0.9),
-        ("brain:behavior_prefers", "use bullets", 0.8),
-        ("brain:behavior_avoids", "avoid jargon", 0.4),
+        ("resident_fixture:conciseness", "be concise", 0.9),
+        ("resident_fixture:formatting", "use bullets", 0.8),
+        ("resident_fixture:jargon", "avoid jargon", 0.4),
     ]
     .into_iter()
     .enumerate()
@@ -2817,11 +2841,18 @@ async fn native_owner_materialize() {
     assert!(capped.system_block.contains("trimmed from 2"));
 
     let mut category = request.clone();
-    category.categories = vec!["prefers".into()];
+    category.categories = vec!["formatting".into()];
     let category = response(materialize(category, caller.clone()).await);
     assert_eq!(category.statement_ids, [ids[1]]);
     assert_eq!(category.total_candidates, 1);
     assert!(!category.trimmed_by_budget);
+
+    let mut open_category = request.clone();
+    open_category.categories = vec!["resident_fixture:jargon".into()];
+    let open_category = response(materialize(open_category, caller.clone()).await);
+    assert_eq!(open_category.statement_ids, [ids[2]]);
+    assert_eq!(open_category.total_candidates, 1);
+    assert!(open_category.system_block.contains("avoid jargon (0.40)"));
 
     let foreign = response(materialize(request.clone(), sibling).await);
     assert!(foreign.statement_ids.is_empty());

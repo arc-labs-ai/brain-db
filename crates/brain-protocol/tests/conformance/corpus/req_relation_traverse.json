@@ -21,7 +21,7 @@
     ],
     "relation_types": [
       "org:mentors",
-      "org:reports_to"
+      "org:managed_by"
     ],
     "direction": 2,
     "max_depth": 4,

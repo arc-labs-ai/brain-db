@@ -11,7 +11,7 @@ use brain_core::nodes::assertion_derivation::{
     DerivationError, DerivationGeneration, DerivationKey, DerivationReceipt, SchemaGenerationId,
     StageState,
 };
-use brain_core::nodes::relation::RelationQualification;
+use brain_core::nodes::relation::{OpenRelationLabel, RelationQualification};
 use brain_core::nodes::{
     statement::{CanonicalFact, EvidenceSpan},
     AssertionEntityType, AssertionKind, AssertionTimeBound, AssertionTimeBounds, AttributionAgent,
@@ -47,7 +47,7 @@ use crate::entity::types::entity_type_lookup;
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
 use crate::relation::ops::{relation_create, RelationOpError};
 use crate::relation::types::{
-    relation_type_intern_or_get, relation_type_system_declared, RelationTypeOpError,
+    relation_type_space_declared, relation_type_system_declared, RelationTypeOpError,
 };
 use crate::row_aad::push_hex;
 use crate::schema::declared::{ActiveVocabulary, PredicateMatch};
@@ -204,6 +204,8 @@ pub enum SpaceDerivationInvalid {
     UnknownEntityType(String),
     #[error("relation type {0:?} is not declared")]
     UnknownRelationType(String),
+    #[error("invalid open relation label: {0}")]
+    OpenRelationLabel(#[source] brain_core::nodes::ValueError),
     #[error("a derivation batch requires at least one member")]
     EmptyBatch,
     #[error("derivation batch members must share one space identity and namespace")]
@@ -779,6 +781,7 @@ impl DerivedStatement {
 pub struct DerivedRelation {
     id: RelationId,
     relation_type: QualifiedName,
+    open_label: Option<OpenRelationLabel>,
     from: DerivedNode,
     to: DerivedNode,
     confidence: f32,
@@ -826,6 +829,7 @@ impl DerivedRelation {
         Ok(Self {
             id,
             relation_type,
+            open_label: None,
             from,
             to,
             confidence,
@@ -834,6 +838,18 @@ impl DerivedRelation {
             valid_from_unix_nanos,
             valid_to_unix_nanos,
         })
+    }
+
+    pub fn with_open_label(
+        mut self,
+        text: String,
+        definition: String,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        self.open_label = Some(
+            OpenRelationLabel::new(text, definition)
+                .map_err(SpaceDerivationInvalid::OpenRelationLabel)?,
+        );
+        Ok(self)
     }
 
     pub fn id(&self) -> RelationId {
@@ -2210,7 +2226,7 @@ fn apply_space_derivation_member(
                     SpaceDerivationOutcome::ExactRepeat(stored),
                 ));
             }
-            apply_graph(txn, derivation, graph, keys, lsn, scope)?
+            apply_graph(txn, derivation, graph, keys, scope)?
         }
         DerivationBody::Abandoned { .. } => {
             let DerivationOrigin::Extraction { memory_id } = derivation.origin else {
@@ -2540,7 +2556,6 @@ fn apply_graph(
     derivation: &SpaceDerivation,
     graph: &DerivedGraph,
     keys: &dyn EntityKeys,
-    lsn: Lsn,
     scope: RowScope,
 ) -> Result<GraphRows, SpaceDerivationError> {
     require_unused_ids(txn, graph)?;
@@ -2651,29 +2666,32 @@ fn apply_graph(
                 rows.counts.dropped += 1;
                 continue;
             }
-            let relation_type =
-                relation_type_id(txn, &derived.relation_type, scope.space_id_bytes, lsn, at)?;
-            let mut relation = Relation::new_root(
-                derived.id,
-                relation_type,
-                from,
-                to,
-                derived.confidence,
-                derived.evidence.clone(),
-                derived.extractor_id,
-                at,
-                false,
-            );
-            relation.valid_from_unix_nanos = derived.valid_from_unix_nanos;
-            relation.valid_to_unix_nanos = derived.valid_to_unix_nanos;
+            let (relation_type, open_label) = authored_relation_type(txn, scope, derived)?;
+            let relation = Relation {
+                open_label,
+                valid_from_unix_nanos: derived.valid_from_unix_nanos,
+                valid_to_unix_nanos: derived.valid_to_unix_nanos,
+                ..Relation::new_root(
+                    derived.id,
+                    relation_type,
+                    from,
+                    to,
+                    derived.confidence,
+                    derived.evidence.clone(),
+                    derived.extractor_id,
+                    at,
+                    false,
+                )
+            };
             let attribution = RelationAttribution::Subject { subject, keys };
             let id = relation_create(txn, scope, &attribution, derivation.session, &relation, at)?;
             let from_name = entity_name(txn, keys, from)?.unwrap_or_default();
             let to_name = entity_name(txn, keys, to)?.unwrap_or_default();
-            let mut text = format!(
-                "{from_name} {} {to_name}",
-                derived.relation_type.name().replace('_', " ")
+            let surface = relation.open_label.as_ref().map_or_else(
+                || std::borrow::Cow::Owned(derived.relation_type.name().replace('_', " ")),
+                |label| std::borrow::Cow::Borrowed(label.text.as_str()),
             );
+            let mut text = format!("{from_name} {surface} {to_name}");
             text.truncate(text.floor_char_boundary(text.len().min(MAX_DERIVED_TEXT_BYTES)));
             for &memory in &relation.evidence {
                 let row = active_memory(txn, scope, memory)?
@@ -3731,25 +3749,29 @@ fn entity_type_id(
         .ok_or_else(|| SpaceDerivationInvalid::UnknownEntityType(qname.as_str().to_owned()).into())
 }
 
-fn relation_type_id(
+const GENERIC_RELATION_TYPE: &str = "related_to";
+
+fn authored_relation_type(
     txn: &WriteTransaction,
-    qname: &QualifiedName,
-    space: [u8; 16],
-    lsn: Lsn,
-    at: u64,
-) -> Result<RelationTypeId, SpaceDerivationError> {
-    if qname.namespace() == SYSTEM_SCHEMA_NAMESPACE {
-        return relation_type_system_declared(txn, qname.name())?.ok_or_else(|| {
-            SpaceDerivationInvalid::UnknownRelationType(qname.as_str().to_owned()).into()
-        });
+    scope: RowScope,
+    relation: &DerivedRelation,
+) -> Result<(RelationTypeId, Option<OpenRelationLabel>), SpaceDerivationError> {
+    let qname = &relation.relation_type;
+    if qname.namespace() != SYSTEM_SCHEMA_NAMESPACE {
+        let declarations = DeclScope::space(qname.namespace(), scope.space_id_bytes);
+        if let Some(id) = relation_type_space_declared(txn, declarations, qname.name())? {
+            return Ok((id, None));
+        }
     }
-    Ok(relation_type_intern_or_get(
-        txn,
-        DeclScope::space(qname.namespace(), space),
-        qname.name(),
-        lsn.raw(),
-        at,
-    )?)
+    if relation.open_label.is_none()
+        && (qname.namespace() != SYSTEM_SCHEMA_NAMESPACE || qname.name() != GENERIC_RELATION_TYPE)
+    {
+        return Err(SpaceDerivationInvalid::UnknownRelationType(qname.as_str().to_owned()).into());
+    }
+    let id = relation_type_system_declared(txn, GENERIC_RELATION_TYPE)?.ok_or_else(|| {
+        SpaceDerivationInvalid::UnknownRelationType("brain:related_to".to_owned())
+    })?;
+    Ok((id, relation.open_label.clone()))
 }
 
 fn table_error(error: crate::entity::types::EntityTypeOpError) -> redb::TableError {
@@ -4010,7 +4032,7 @@ fn decode_receipt(
 const NODE_DERIVED: u8 = 0;
 const NODE_EXISTING: u8 = 1;
 const NODE_MEMORY: u8 = 2;
-const SETTLE_GRAPH: u8 = 2;
+const SETTLE_GRAPH: u8 = 5;
 const SETTLE_ASSERTIONS: u8 = 3;
 const SETTLE_ABANDONED: u8 = 1;
 const SETTLE_FAILED: u8 = 4;
@@ -4061,6 +4083,14 @@ fn encode_body(session: SessionId, body: &DerivationBody) -> Result<Vec<u8>, Spa
             for r in &graph.relations {
                 out.extend_from_slice(&r.id.to_bytes());
                 put_bytes(&mut out, r.relation_type.as_str().as_bytes());
+                match &r.open_label {
+                    Some(label) => {
+                        out.push(1);
+                        put_bytes(&mut out, label.text.as_bytes());
+                        put_bytes(&mut out, label.definition.as_bytes());
+                    }
+                    None => out.push(0),
+                }
                 put_node(&mut out, r.from);
                 put_node(&mut out, r.to);
                 out.extend_from_slice(&r.confidence.to_bits().to_be_bytes());
@@ -4216,6 +4246,14 @@ fn decode_body(
             for _ in 0..r.len().ok_or_else(corrupt)? {
                 let id = RelationId::from_bytes(r.array().ok_or_else(corrupt)?);
                 let relation_type = QualifiedName::parse(&r.string().ok_or_else(corrupt)?)?;
+                let open_label = match r.u8() {
+                    Some(0) => None,
+                    Some(1) => Some((
+                        r.string().ok_or_else(corrupt)?,
+                        r.string().ok_or_else(corrupt)?,
+                    )),
+                    _ => return Err(corrupt()),
+                };
                 let from = r.node().ok_or_else(corrupt)?;
                 let to = r.node().ok_or_else(corrupt)?;
                 let confidence = r.f32().ok_or_else(corrupt)?;
@@ -4226,7 +4264,7 @@ fn decode_body(
                 }
                 let valid_from = r.opt().ok_or_else(corrupt)?;
                 let valid_to = r.opt().ok_or_else(corrupt)?;
-                relations.push(DerivedRelation::new(
+                let relation = DerivedRelation::new(
                     id,
                     relation_type,
                     from,
@@ -4236,7 +4274,11 @@ fn decode_body(
                     evidence,
                     valid_from,
                     valid_to,
-                )?);
+                )?;
+                relations.push(match open_label {
+                    Some((text, definition)) => relation.with_open_label(text, definition)?,
+                    None => relation,
+                });
             }
             DerivationBody::Graph(DerivedGraph::new(entities, Vec::new(), relations)?)
         }

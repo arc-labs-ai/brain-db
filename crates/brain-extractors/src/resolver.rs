@@ -1229,7 +1229,7 @@ pub fn resolve_or_create_with_deps(
         // trigram overlap below the fuzzy floor — yet in a personal-knowledge
         // graph first-name / short references are the dominant coref case, and
         // missing them mints duplicate person nodes that fragment every
-        // relation across name variants (Niraj's reports_to lands on one node,
+        // relation across name variants (Niraj's managed_by lands on one node,
         // his family_of on another), which is what breaks multi-hop reads.
         // Token containment is far stricter than cosine (no "Tokyo"≈"Japan"
         // risk), so it's safe where the embedding tier is deliberately

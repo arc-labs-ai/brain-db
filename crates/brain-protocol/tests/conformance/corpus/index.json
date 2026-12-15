@@ -102,6 +102,12 @@
     "payload_len": 230
   },
   {
+    "name": "req_relation_create_open",
+    "opcode": "0x0150",
+    "kind": "request",
+    "payload_len": 279
+  },
+  {
     "name": "req_schema_upload",
     "opcode": "0x0120",
     "kind": "request",
@@ -934,6 +940,12 @@
     "opcode": "0x01D1",
     "kind": "response",
     "payload_len": 807
+  },
+  {
+    "name": "resp_relation_get_open",
+    "opcode": "0x01D1",
+    "kind": "response",
+    "payload_len": 796
   },
   {
     "name": "resp_relation_supersede",

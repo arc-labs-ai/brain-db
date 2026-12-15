@@ -1,12 +1,10 @@
-//! Default extraction configuration and bootstrap for authored and explicit graph declarations.
+//! Default extraction configuration and generic graph vocabulary.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use brain_protocol::schema::validator::{predicate_surface_key, SCHEMA_NAME_MAX_LEN};
 use brain_protocol::schema::{
     parse_schema, render_schema_verified, validate_system_schema, ExtractorField, ParseError,
-    PredicateDef, SchemaItem, ValidatedSchema, ValidationErrors,
+    SchemaItem, ValidatedSchema, ValidationErrors,
 };
 use redb::{Database, WriteTransaction};
 
@@ -15,7 +13,7 @@ use crate::schema::store::{schema_active_wtxn, schema_upload, SchemaStoreError};
 use crate::space_schema::{ActiveSchemaError, SchemaSnapshotLimits, SystemSchemaBaseline};
 use crate::tables::scope::DeclScope;
 
-/// Embedded detector, extractor, authored predicate and explicit graph declarations.
+/// Embedded detector, extractor and generic graph declarations.
 pub const SYSTEM_SCHEMA_SOURCE: &str = include_str!("schema.brain");
 
 /// The namespace name the system schema declares. Reserved.
@@ -42,7 +40,6 @@ pub struct SystemDeclarations {
     registry: ValidatedSchema,
     baseline: Arc<SystemSchemaBaseline>,
     compose_prompt: Box<str>,
-    authored_predicate_surfaces: BTreeMap<String, usize>,
 }
 
 impl SystemDeclarations {
@@ -58,21 +55,6 @@ impl SystemDeclarations {
 
     pub fn compose_prompt(&self) -> &str {
         &self.compose_prompt
-    }
-
-    /// Resolves predicates for authored procedural claims.
-    pub fn predicate(&self, surface: &str) -> Option<&PredicateDef> {
-        if surface.len() > SCHEMA_NAME_MAX_LEN * char::len_utf8(char::MAX) {
-            return None;
-        }
-        let ordinal = self.authored_predicate_surfaces.get(surface).or_else(|| {
-            self.authored_predicate_surfaces
-                .get(&predicate_surface_key(surface))
-        })?;
-        match &self.registry.as_schema().items[*ordinal] {
-            SchemaItem::Predicate(predicate) => Some(predicate),
-            _ => None,
-        }
     }
 
     fn load() -> Result<Arc<Self>, SystemDeclarationError> {
@@ -94,14 +76,6 @@ impl SystemDeclarations {
             })
             .ok_or(SystemDeclarationError::MissingComposePrompt)?
             .into();
-        let mut authored_predicate_surfaces = BTreeMap::new();
-        for (ordinal, item) in schema.as_schema().items.iter().enumerate() {
-            if let SchemaItem::Predicate(predicate) = item {
-                for surface in std::iter::once(&predicate.name).chain(&predicate.aliases) {
-                    authored_predicate_surfaces.insert(predicate_surface_key(surface), ordinal);
-                }
-            }
-        }
         let baseline =
             SystemSchemaBaseline::new(schema.as_schema(), SchemaSnapshotLimits::EMBEDDED)
                 .map_err(|error| SystemDeclarationError::Baseline(Arc::new(error)))?;
@@ -109,7 +83,6 @@ impl SystemDeclarations {
             registry: schema,
             baseline: Arc::new(baseline),
             compose_prompt,
-            authored_predicate_surfaces,
         }))
     }
 }
@@ -264,6 +237,7 @@ mod tests {
     use crate::schema::store::{schema_active, schema_get, schema_list};
     use redb::ReadableDatabase;
     use redb::{ReadableTable, ReadableTableMetadata};
+    use std::collections::BTreeMap;
 
     #[test]
     fn system_schema_parses_and_validates() {
@@ -465,27 +439,25 @@ define label_group devices { kind: Entity labels: [thing: "medical device"] }
     }
 
     #[test]
-    fn system_schema_predicate_ids_are_stable() {
-        use crate::schema::predicate::predicate_lookup_by_qname;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.redb");
-        let db = Database::create(&path).unwrap();
-        seed_system_schema(&db).unwrap();
-
-        let rtxn = db.begin_read().unwrap();
-        for (expected_id, name) in [
-            (1u32, "behavior_tone"),
-            (2, "behavior_style"),
-            (3, "behavior_avoids"),
-            (4, "behavior_prefers"),
-            (5, "behavior_constraint"),
-        ] {
-            let row = predicate_lookup_by_qname(&rtxn, DeclScope::base("brain"), name)
-                .unwrap()
-                .unwrap_or_else(|| panic!("brain:{name} predicate missing"));
-            assert_eq!(row.id.raw(), expected_id, "brain:{name}");
-        }
+    fn system_schema_declares_only_detection_extraction_and_generic_relation() {
+        let system = system_declarations().unwrap();
+        let items = &system.schema().as_schema().items;
+        assert_eq!(items.len(), 6);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item, SchemaItem::DetectionLabelGroup(_)))
+                .count(),
+            3
+        );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item, SchemaItem::Extractor(_)))
+                .count(),
+            2
+        );
+        assert!(items.iter().any(|item| matches!(item, SchemaItem::RelationType(relation) if relation.name == "related_to")));
     }
 
     #[test]

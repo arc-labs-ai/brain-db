@@ -91,7 +91,7 @@ Three properties, stated exactly:
   caller chose, not to a global constant.
 - **Empty at construction, populated lazily.** `new` reserves nothing. There is
   **no module-init pass** that pre-allocates a slot for every `EdgeKind`,
-  `StatementKind` or `behavior_*` predicate — a name gets a vector the first
+  `StatementKind` or procedural predicate — a name gets a vector the first
   time it is asked for, derived from the codebook's seed and the name.
 - **Three role names.** `ROLE_SUBJECT`, `ROLE_PREDICATE`, `ROLE_OBJECT`, kept as
   constants so producers and consumers of a triple cannot drift on a typo. Any

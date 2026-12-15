@@ -202,7 +202,7 @@ fn duplicate_predicate_fails() {
 #[test]
 fn unresolved_relation_from_type_fails() {
     let rel = SchemaItem::RelationType(RelationTypeDef {
-        name: "reports_to".into(),
+        name: "managed_by".into(),
         from_type: "Persoon".into(), // typo
         to_type: "Person".into(),
         cardinality: CardinalityAst::ManyToOne,
@@ -403,7 +403,7 @@ fn full_example_schema_validates() {
             kind: Fact
             object: Value<text>
         }
-        define relation_type reports_to {
+        define relation_type managed_by {
             from: Person
             to: Person
             cardinality: many-to-one

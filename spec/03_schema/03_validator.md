@@ -312,7 +312,7 @@ fields. The typed issue determines the code independently of its message.
 ```text
 ValidationError {
     code: UnresolvedTypeRef,
-    message: "relation_type \"reports_to\": from_type \"Persoon\" \
+    message: "relation_type \"managed_by\": from_type \"Persoon\" \
               is not declared",
     source_span: Some(SourceSpan { line: 47, column: 14, length: 7 }),
 }

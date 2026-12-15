@@ -493,10 +493,6 @@ pub fn predicate_list(
 /// predicate, of the form `qname (Kind, single|set): description`,
 /// ordered by namespace then name so the block is deterministic.
 ///
-/// Predicates whose name starts with `behavior_` are excluded; they are
-/// procedural-memory sinks materialized by `MATERIALIZE_PROCEDURAL`, not
-/// extraction targets.
-///
 /// No production call site. The LLM extractor prompt has no
 /// `{DECLARED_PREDICATES}` placeholder: its predicate vocabulary comes
 /// from `{CANDIDATE_PREDICATES}`, which the extractor worker fills from
@@ -510,9 +506,6 @@ pub fn render_declared_predicates_block(
     preds.sort_by(|a, b| (a.namespace.as_str(), a.name.as_str()).cmp(&(&b.namespace, &b.name)));
     let mut out = String::new();
     for p in &preds {
-        if p.name.starts_with("behavior_") {
-            continue;
-        }
         let kind = match p.kind_constraint {
             Some(StatementKind::Fact) => "Fact",
             Some(StatementKind::Preference) => "Preference",
@@ -1133,28 +1126,6 @@ pub fn predicate_id_by_qname(
     let q = qname(namespace, name);
     let found = scope_get_wtxn(wtxn, q.as_str(), space)?.map(PredicateId::from);
     Ok(found)
-}
-
-/// The reserved predicate `brain:name` when the system schema declares it.
-/// A reserved name the system schema does not declare is `None`, even when an
-/// open-vocabulary write coined a row under it.
-///
-/// # Errors
-/// [`PredicateOpError::InvalidIdentifier`] for an invalid name, and storage
-/// failures.
-pub fn predicate_system_declared(
-    wtxn: &WriteTransaction,
-    name: &str,
-) -> Result<Option<PredicateId>, PredicateOpError> {
-    let scope = DeclScope::base(crate::system_schema::SYSTEM_SCHEMA_NAMESPACE);
-    let Some(id) = predicate_id_by_qname(wtxn, scope, name)? else {
-        return Ok(None);
-    };
-    let row = wtxn
-        .open_table(PREDICATES_TABLE)?
-        .get(&id.raw())?
-        .map(|g| g.value());
-    Ok(row.filter(|r| r.origin().is_schema_declared()).map(|_| id))
 }
 
 /// Point a fresh open-vocab qname at an already-interned predicate id,

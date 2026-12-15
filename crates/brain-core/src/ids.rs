@@ -471,7 +471,7 @@ u32_id! {
 
 u32_id! {
     /// Interned predicate identifier. A predicate is a
-    /// namespaced string (e.g. `acme:reports_to`); the namespace+name
+    /// namespaced string (e.g. `acme:managed_by`); the namespace+name
     /// pair is the primary key in the `predicates` table.
     PredicateId
 }

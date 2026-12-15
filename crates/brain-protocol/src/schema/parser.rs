@@ -1913,7 +1913,7 @@ mod tests {
             namespace t
             define extractor x {
                 kind: classifier
-                target: relation reports_to
+                target: relation managed_by
                 trigger: on encode where memory.text matches /report.*to/ and confidence >= 0.5
                 model: "m"
             }
@@ -1999,7 +1999,7 @@ mod tests {
             namespace t
             define extractor x {
                 kind: classifier
-                target: relation reports_to
+                target: relation managed_by
                 trigger: on encode where ((memory.text matches /a/) and (confidence >= 0.5))
                 model: "m"
             }
@@ -2058,7 +2058,7 @@ mod tests {
             namespace t
             define extractor x {
                 kind: classifier
-                target: relation reports_to
+                target: relation managed_by
                 trigger: on encode where memory.text matches /[A-Z]{2,4}/
                 model: "m"
             }

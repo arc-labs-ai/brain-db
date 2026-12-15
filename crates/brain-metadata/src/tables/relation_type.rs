@@ -35,7 +35,7 @@ pub const RELATION_TYPE_ID_HIGH_WATER_TABLE: TableDefinition<'static, (), u32> =
 /// the canonical `"namespace:name"`; value is the type id.
 ///
 /// The qname already carries the namespace, so a relation type needs no
-/// system-namespace rung — `brain:reports_to` is addressed as itself.
+/// system-namespace rung — `brain:related_to` is addressed as itself.
 /// `space` separates applications: two applications inside a tenant can
 /// mean different things by the same relation, and each keeps its own
 /// row.
@@ -289,7 +289,7 @@ mod tests {
         let rt = RelationType {
             id: RelationTypeId::from(3),
             namespace: "acme".into(),
-            name: "reports_to".into(),
+            name: "managed_by".into(),
             cardinality: Cardinality::ManyToOne,
             is_symmetric: false,
             from_type: Some(EntityTypeId(1)),
@@ -305,7 +305,7 @@ mod tests {
             let mut t = wtxn.open_table(RELATION_TYPES_TABLE).unwrap();
             t.insert(&row.relation_type_id, &row).unwrap();
             let mut q = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
-            q.insert(&(SPACE_BASE, "acme:reports_to"), &row.relation_type_id)
+            q.insert(&(SPACE_BASE, "acme:managed_by"), &row.relation_type_id)
                 .unwrap();
         }
         wtxn.commit().unwrap();
@@ -323,7 +323,7 @@ mod tests {
 
         let q = rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
         let at_base = q
-            .get(&(SPACE_BASE, "acme:reports_to"))
+            .get(&(SPACE_BASE, "acme:managed_by"))
             .unwrap()
             .unwrap()
             .value();

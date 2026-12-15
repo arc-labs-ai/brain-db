@@ -952,7 +952,8 @@ pub fn relation_create(
     let from_entity_type = require_entity_exists(wtxn, scope, r.from_entity)?;
     let to_entity_type = require_entity_exists(wtxn, scope, r.to_entity)?;
     let declared = lookup_type(wtxn, r.relation_type)?;
-    let (cardinality, is_symmetric) = (declared.cardinality, declared.is_symmetric);
+    let cardinality = declared.cardinality;
+    let is_symmetric = declared.is_symmetric && r.open_label.is_none();
 
     // Declared endpoint types are enforced on write, exactly like the
     // declared cardinality below. Checked before the symmetric
@@ -1165,7 +1166,10 @@ fn supersede_relation(
     };
     let new_version = old.version.saturating_add(1);
 
-    let mut new_to_insert = new_relation.clone();
+    let mut new_to_insert = Relation {
+        open_label: old.open_label(),
+        ..new_relation.clone()
+    };
     new_to_insert.version = new_version;
     new_to_insert.supersedes = Some(old_id);
     new_to_insert.superseded_by = None;
@@ -1478,6 +1482,7 @@ fn find_identical_active_relation(
 
 fn has_same_qualification(row: &RelationMetadata, relation: &Relation) -> bool {
     (row.polarity(), row.modality()) == (relation.polarity, relation.modality)
+        && row.matches_open_label(relation.open_label.as_ref())
 }
 
 fn collect_typed_conflicts(
@@ -1676,7 +1681,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::MetadataDb::open(dir.path().join("md.redb")).unwrap();
         let txn = db.write_txn().unwrap();
-        crate::test_support::fixture_entity_type(&txn, test_scope().namespace_id, "Person");
+        for name in [
+            "Person",
+            "Organization",
+            "Project",
+            "Event",
+            "Place",
+            "Concept",
+        ] {
+            crate::test_support::fixture_entity_type(&txn, test_scope().namespace_id, name);
+        }
         txn.commit().unwrap();
         (dir, db)
     }
@@ -2922,8 +2936,7 @@ mod tests {
 
     #[test]
     fn any_endpoint_type_permits_every_entity_type() {
-        // `from: Any / to: Any` — the shape every seeded `brain:`
-        // relation type but `family_of` uses. Must stay unconstrained.
+        // Any endpoints accept independently typed entities.
         let (_dir, mut db) = open_db();
         let concept = make_entity_typed(&mut db, "a-concept", brain_core::EntityTypeId(6));
         let place = make_entity_typed(&mut db, "a-place", brain_core::EntityTypeId(5));
@@ -3015,26 +3028,17 @@ mod tests {
         .unwrap();
         wtxn.commit().unwrap();
 
-        // Every other seeded relation type is `Any / Any`: a fresh boot
-        // must neither reject nor swap. `reports_to` is asymmetric, so
-        // the stored row proves the caller's direction survived intact.
-        let reports_to = {
-            let rtxn = db.read_txn().unwrap();
-            crate::relation::types::relation_type_lookup_by_qname(
-                &rtxn,
-                crate::tables::scope::DeclScope::base("brain"),
-                "reports_to",
-            )
-            .unwrap()
-            .expect("brain:reports_to is seeded at open")
+        // Open labels keep the caller's direction on the generic type.
+        let r = Relation {
+            open_label: Some(
+                brain_core::nodes::relation::OpenRelationLabel::new(
+                    "belongs to".into(),
+                    "is part of another entity".into(),
+                )
+                .unwrap(),
+            ),
+            ..fresh_rel(related_to.id, place, person_b, false)
         };
-        assert_eq!(reports_to.from_type, None);
-        assert_eq!(reports_to.to_type, None);
-        assert!(!reports_to.is_symmetric);
-
-        // A Place → Person edge is nonsense semantically but the seeded
-        // declaration constrains nothing, so it must be stored verbatim.
-        let r = fresh_rel(reports_to.id, place, person_b, reports_to.is_symmetric);
         let wtxn = db.write_txn().unwrap();
         relation_create(
             &wtxn,
@@ -3059,7 +3063,7 @@ mod tests {
         let priya = make_entity(&mut db, "priya");
         let alice = make_entity(&mut db, "alice");
         let bob = make_entity(&mut db, "bob");
-        let t = intern_type(&mut db, "reports_to", Cardinality::ManyToOne, false);
+        let t = intern_type(&mut db, "managed_by", Cardinality::ManyToOne, false);
 
         let r1 = fresh_rel(t, priya, alice, false);
         let wtxn = db.write_txn().unwrap();
@@ -3370,7 +3374,7 @@ mod tests {
         let priya = make_entity(&mut db, "p-card");
         let alice = make_entity(&mut db, "a-card");
         let bob = make_entity(&mut db, "b-card");
-        let t = intern_type(&mut db, "reports_to_card", Cardinality::ManyToOne, false);
+        let t = intern_type(&mut db, "managed_by_card", Cardinality::ManyToOne, false);
 
         let r1 = fresh_rel(t, priya, alice, false);
         let wtxn = db.write_txn().unwrap();
@@ -3416,7 +3420,7 @@ mod tests {
         let a = make_entity(&mut db, "a-hist");
         let b = make_entity(&mut db, "b-hist");
         let c = make_entity(&mut db, "c-hist");
-        let t = intern_type(&mut db, "reports_to_hist", Cardinality::ManyToOne, false);
+        let t = intern_type(&mut db, "managed_by_hist", Cardinality::ManyToOne, false);
 
         let r1 = fresh_rel(t, priya, a, false);
         let r2 = fresh_rel(t, priya, b, false);

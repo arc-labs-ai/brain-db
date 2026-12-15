@@ -248,7 +248,7 @@ pub enum Opcode {
     GraphFetchResp = 0x01E3,
 
     // Procedural-memory materialization. Renders an space's stored
-    // `brain:behavior_*` Preferences into a system block for LLM prompt
+    // textual Preference claims into a system block for LLM prompt
     // injection.
     MaterializeProceduralReq = 0x0164,
     MaterializeProceduralResp = 0x01E4,

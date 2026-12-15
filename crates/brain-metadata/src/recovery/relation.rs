@@ -435,6 +435,7 @@ fn relation_from_payload(
         relation_type: relation_type_id,
         from_entity,
         to_entity,
+        open_label: None,
         properties_blob: Vec::new(),
         confidence: p.confidence,
         polarity: p.polarity,

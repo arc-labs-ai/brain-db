@@ -485,7 +485,7 @@ fn bounds_refuse() {
     let dangling = SpaceSchemaDecls::new(
         vec![],
         vec![],
-        vec![RelationTypeDecl::new(name("org:reports_to"), Some("org:person"), None).unwrap()],
+        vec![RelationTypeDecl::new(name("org:managed_by"), Some("org:person"), None).unwrap()],
     )
     .unwrap();
     assert!(matches!(

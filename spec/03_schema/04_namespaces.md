@@ -95,7 +95,7 @@ namespace:
 namespace acme
 
 define entity_type Person { ... }
-define relation_type reports_to {
+define relation_type managed_by {
     from: Person     # resolves to acme:Person
     to: Person
 }
@@ -111,7 +111,7 @@ Wire requests + responses use canonical qnames `namespace:name` wherever
 a **type** is referenced:
 
 - `STATEMENT_CREATE.predicate: "acme:role"`.
-- `RELATION_CREATE.relation_type: "acme:reports_to"`.
+- `RELATION_CREATE.relation_type: "acme:managed_by"`.
 - `ENTITY_CREATE.entity_type_id` is the ID of a visible declaration such as `acme:Person`.
 
 The **owner** namespace of the resulting rows is NOT taken from these

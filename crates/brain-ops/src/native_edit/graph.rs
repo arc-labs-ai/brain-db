@@ -441,6 +441,11 @@ fn replacement(request: &RelationCreateRequest) -> Result<RelationReplacement, O
             ExactSpaceRefusal::relation_properties("RELATION_SUPERSEDE"),
         ));
     }
+    if request.definition.is_some() {
+        return Err(OpError::InvalidRequest(
+            "RELATION_SUPERSEDE inherits the original open relation label; omit definition".into(),
+        ));
+    }
     let evidence = evidence_memory_ids_from_wire(&request.evidence)
         .map_err(|error| OpError::InvalidRequest(format!("evidence decode: {error}")))?;
     let optional = |value: u64| (value != 0).then_some(value);

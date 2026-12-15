@@ -643,6 +643,7 @@ impl<'k> GraphBuilder<'k> {
                             relation_id: disamb,
                             relation_type: qname,
                             assertion_id: None,
+                            open_label: meta.open_label().map(Box::new),
                         })),
                         polarity: Some(qualification.polarity),
                         modality: Some(qualification.modality),

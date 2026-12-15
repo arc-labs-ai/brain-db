@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 
 use brain_core::nodes::assertion::{Modality, Polarity};
+use brain_core::nodes::relation::OpenRelationLabel;
 use brain_core::{EntityId, RelationId, RelationTypeId};
 
 use super::ops::{relation_list_for_expansion, RelationListFilter, RelationOpError};
@@ -81,6 +82,7 @@ pub struct TraversalStep {
     pub from: EntityId,
     pub to: EntityId,
     pub relation_type: RelationTypeId,
+    pub open_label: Option<OpenRelationLabel>,
     pub polarity: Polarity,
     pub modality: Modality,
     /// 1-indexed depth from `start`.
@@ -154,6 +156,7 @@ pub fn traverse(
                     from: n.directed_from,
                     to: n.directed_to,
                     relation_type: n.relation_type,
+                    open_label: n.open_label,
                     polarity: n.polarity,
                     modality: n.modality,
                     depth: current_depth,
@@ -185,6 +188,7 @@ pub fn traverse(
 struct Edge {
     relation_id: RelationId,
     relation_type: RelationTypeId,
+    open_label: Option<OpenRelationLabel>,
     polarity: Polarity,
     modality: Modality,
     /// The entity on the **other** side of this edge from the
@@ -253,6 +257,7 @@ fn expand(
                 out.push(Edge {
                     relation_id: r.id,
                     relation_type: r.relation_type,
+                    open_label: r.open_label,
                     polarity: r.polarity,
                     modality: r.modality,
                     other,
@@ -286,6 +291,9 @@ mod tests {
     fn open_db() -> (tempfile::TempDir, crate::MetadataDb) {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::MetadataDb::open(dir.path().join("md.redb")).unwrap();
+        let txn = db.write_txn().unwrap();
+        crate::test_support::fixture_entity_type(&txn, test_scope().namespace_id, "Person");
+        txn.commit().unwrap();
         (dir, db)
     }
 
@@ -534,7 +542,7 @@ mod tests {
         let (_dir, mut db) = open_db();
         let a = make_entity(&mut db, "a-sym-tr");
         let b = make_entity(&mut db, "b-sym-tr");
-        let t = intern_type(&mut db, "co_authored", Cardinality::ManyToMany, true);
+        let t = intern_type(&mut db, "collaborated_with", Cardinality::ManyToMany, true);
         link(&mut db, t, a, b, true);
 
         let rtxn = db.read_txn().unwrap();

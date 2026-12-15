@@ -610,7 +610,7 @@ struct GraphFetchRequest {
 
 ### 31. MATERIALIZE_PROCEDURAL_REQ (0x164)
 
-Renders a space's stored `brain:behavior_*` Preference statements into a system block ready for LLM prompt injection.
+Renders the subject's current textual Preference claims in the calling space into a system block ready for LLM prompt injection.
 
 ```rust
 struct MaterializeProceduralRequest {

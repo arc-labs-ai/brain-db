@@ -59,7 +59,7 @@ define predicate scheduled {
 
 # ─── Relations ────────────────────────────────────────────────
 
-define relation_type reports_to {
+define relation_type managed_by {
     from: Person
     to: Person
     cardinality: many-to-one
@@ -101,7 +101,7 @@ define extractor preferences {
 
 define extractor reporting_lines {
     kind: classifier
-    target: relation reports_to
+    target: relation managed_by
     trigger: on encode where memory.text matches /.*report.*to.*/
     model: "brain-reporting-line-classifier"
     confidence_threshold: 0.8
@@ -209,9 +209,9 @@ fn relations_with_properties_and_cardinality() {
         })
         .collect();
     assert_eq!(rels.len(), 2);
-    let reports_to = rels.iter().find(|r| r.name == "reports_to").unwrap();
-    assert_eq!(reports_to.cardinality, CardinalityAst::ManyToOne);
-    assert!(reports_to.properties.is_empty());
+    let managed_by = rels.iter().find(|r| r.name == "managed_by").unwrap();
+    assert_eq!(managed_by.cardinality, CardinalityAst::ManyToOne);
+    assert!(managed_by.properties.is_empty());
     let owns = rels.iter().find(|r| r.name == "owns").unwrap();
     assert_eq!(owns.cardinality, CardinalityAst::ManyToMany);
     assert_eq!(owns.properties.len(), 1);
@@ -329,7 +329,7 @@ fn classifier_extractor_with_matches_trigger() {
     assert_eq!(ext.kind, ExtractorKindAst::Classifier);
     assert!(matches!(
         ext.target,
-        ExtractorTarget::Relation { ref relation_type } if relation_type == "reports_to"
+        ExtractorTarget::Relation { ref relation_type } if relation_type == "managed_by"
     ));
     let trigger = ext
         .fields

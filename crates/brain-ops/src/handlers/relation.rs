@@ -510,6 +510,7 @@ fn relation_traverse(
                     relation_id: s.relation_id.to_bytes(),
                     relation_type: qname,
                     assertion_id: None,
+                    open_label: s.open_label.map(Box::new),
                 }),
                 from: s.from.to_bytes(),
                 to: s.to.to_bytes(),
@@ -615,10 +616,8 @@ fn validate_qname(q: &str) -> Result<(), OpError> {
     Ok(())
 }
 
-/// The request-shape checks of a RELATION_CREATE, made before any store is
-/// read: a `namespace:name` relation type within its byte cap, a confidence
-/// in `[0, 1]`, a properties blob within its byte cap, and a validity
-/// interval that does not end before it starts.
+/// Checks the relation name or open surface and definition, bounded confidence
+/// and properties, and validity interval before reading the store.
 ///
 /// # Errors
 /// `InvalidRequest` or `InvalidField` naming the offending field.
@@ -628,7 +627,28 @@ pub fn validate_relation_create_request(req: &RelationCreateRequest) -> Result<(
 
 /// The validity interval of a well-formed RELATION_CREATE.
 fn relation_create_interval(req: &RelationCreateRequest) -> Result<ValidityInterval, OpError> {
-    validate_qname(&req.relation_type)?;
+    if let Some(definition) = &req.definition {
+        use brain_core::nodes::assertion::{MAX_PREDICATE_GLOSS_BYTES, MAX_PREDICATE_SPAN_BYTES};
+        check_byte_len(
+            "relation_type surface",
+            req.relation_type.len(),
+            MAX_PREDICATE_SPAN_BYTES,
+        )?;
+        check_byte_len(
+            "relation definition",
+            definition.len(),
+            MAX_PREDICATE_GLOSS_BYTES,
+        )?;
+        for value in [&req.relation_type, definition] {
+            if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+                return Err(OpError::InvalidRequest(
+                    "relation surface and definition must be non-empty, trimmed text".into(),
+                ));
+            }
+        }
+    } else {
+        validate_qname(&req.relation_type)?;
+    }
     if req.confidence.is_nan() || !(0.0..=1.0).contains(&req.confidence) {
         return Err(OpError::InvalidRequest(
             "confidence must be in [0, 1] and not NaN".into(),
@@ -856,6 +876,7 @@ mod validate_relation_tests {
     fn req(properties_blob: Vec<u8>) -> RelationCreateRequest {
         RelationCreateRequest {
             relation_type: "test:works_at".into(),
+            definition: None,
             from_entity: [0u8; 16],
             to_entity: [1u8; 16],
             properties_blob,

@@ -235,7 +235,7 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
         other => panic!("encode failed: opcode={opcode} body={other:?}"),
     }
 }
-/// The built-in Person entity type.
+/// The first entity type declared in the fixture space.
 const PERSON: u32 = 1;
 
 /// Creates the claim subject in the connection's space and returns its id.
@@ -273,7 +273,7 @@ fn claim_request(
         StatementCreateRequest {
             kind: StatementKindWire::Fact,
             subject,
-            predicate: "facts:likes".into(),
+            predicate: "test:likes".into(),
             object: StatementObjectWire::Value(StatementValueWire::Text("tea".into())),
             confidence: 0.8,
             evidence: EvidenceRefWire::Inline(vec![
@@ -374,6 +374,20 @@ impl Fixture {
         .await;
         if create {
             create_space(&mut client, 1).await;
+            let (_, upload) = round_trip(
+                &mut client,
+                99,
+                RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+                    schema_document: "namespace test\ndefine entity_type Person {}\ndefine predicate likes { kind: Fact object: Value<text> }".into(),
+                    dry_run: false,
+                    act_as: None,
+                    scope: brain_protocol::SchemaScope::Space,
+                }),
+            ).await;
+            assert!(
+                matches!(&upload, ResponseBody::SchemaUpload(result) if result.validation_errors.is_empty()),
+                "{upload:?}"
+            );
         }
         client
     }
@@ -861,7 +875,7 @@ async fn claim_reads_serve_the_exact_generation() {
     assert_eq!(view.statement_id, id);
     assert_eq!(view.schema_version, 5, "schema_version round-trips");
     assert_eq!(view.subject, subject);
-    assert_eq!(view.predicate, "facts:likes");
+    assert_eq!(view.predicate, "test:likes");
     assert_eq!(
         view.object,
         StatementObjectWire::Value(StatementValueWire::Text("tea".into()))
@@ -873,11 +887,11 @@ async fn claim_reads_serve_the_exact_generation() {
         vec![id]
     );
     assert_eq!(
-        listed(&mut client, 11, list_claims([0; 16], "facts:likes")).await,
+        listed(&mut client, 11, list_claims([0; 16], "test:likes")).await,
         vec![id]
     );
     assert_eq!(
-        listed(&mut client, 13, list_claims(subject, "facts:likes")).await,
+        listed(&mut client, 13, list_claims(subject, "test:likes")).await,
         vec![id],
         "the (subject, predicate) cell lists the claim"
     );
@@ -916,10 +930,10 @@ async fn claim_reads_serve_the_exact_generation() {
     assert!(listed(&mut other, 7, list_claims(subject, ""))
         .await
         .is_empty());
-    assert!(listed(&mut other, 9, list_claims([0; 16], "facts:likes"))
+    assert!(listed(&mut other, 9, list_claims([0; 16], "test:likes"))
         .await
         .is_empty());
-    assert!(listed(&mut other, 11, list_claims(subject, "facts:likes"))
+    assert!(listed(&mut other, 11, list_claims(subject, "test:likes"))
         .await
         .is_empty());
 

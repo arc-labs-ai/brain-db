@@ -61,6 +61,7 @@ impl Generation {
         let evidence = MemoryId::pack(NS, 1, 1);
         let wtxn = db.write_txn().unwrap();
         materialize_space_edit_receipts(&wtxn).unwrap();
+        brain_metadata::test_support::fixture_entity_type(&wtxn, scope.namespace_id, "Person");
         brain_metadata::test_support::write_memory(&wtxn, scope, evidence).unwrap();
         wtxn.commit().unwrap();
         Self {
@@ -252,6 +253,7 @@ fn supersede(
             old_relation_id: old.to_bytes(),
             new_relation: RelationCreateRequest {
                 relation_type: "facts:knows".into(),
+                definition: None,
                 from_entity: from.to_bytes(),
                 to_entity: to.to_bytes(),
                 properties_blob: Vec::new(),

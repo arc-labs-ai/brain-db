@@ -778,6 +778,7 @@ async fn create_entity(client: &mut TcpStream, name: &str) -> [u8; 16] {
 fn relation_body(from: [u8; 16], to: [u8; 16], memory: u128) -> RelationCreateRequest {
     RelationCreateRequest {
         relation_type: RELATED_TO.into(),
+        definition: None,
         from_entity: from,
         to_entity: to,
         properties_blob: Vec::new(),
@@ -861,6 +862,19 @@ struct Graph {
 }
 
 async fn seed_graph(client: &mut TcpStream) -> Graph {
+    let (_, upload) = call(
+        client,
+        RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+            schema_document: "namespace test\ndefine entity_type Person {}\ndefine relation_type managed_by { from: Person to: Person cardinality: many-to-one }".into(),
+            dry_run: false,
+            act_as: None,
+            scope: brain_protocol::SchemaScope::Space,
+        }),
+    ).await;
+    assert!(
+        matches!(&upload, ResponseBody::SchemaUpload(result) if result.validation_errors.is_empty()),
+        "{upload:?}"
+    );
     let memory = encode(client, "ada knows bob and met carol").await;
     let ada = create_entity(client, "ada").await;
     let lovelace = create_entity(client, "lovelace").await;
@@ -1120,7 +1134,7 @@ async fn each_graph_correction_commits_one_edit_of_the_space() {
     let itself = error_of(call(&mut client, RequestBody::EntityMerge(itself)).await);
     assert!(itself.message.contains("itself"), "{itself:?}");
     let mut retyped = relation_body(graph.ada, graph.bob, graph.memory);
-    retyped.relation_type = "brain:reports_to".into();
+    retyped.relation_type = "test:managed_by".into();
     let retyped = error_of(
         call(
             &mut client,

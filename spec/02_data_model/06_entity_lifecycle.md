@@ -14,7 +14,7 @@ Entities are distinct from:
 
 - **Memories** — raw experience text. Memories *mention* entities; entities are the things being mentioned.
 - **Statements** — claims *about* entities (`Statement(subject=priya, predicate=role, object="manager")`). Entities are the subject; statements are the claim.
-- **Relations** — edges *between* entities (`Relation(from=bob, to=priya, type=reports_to)`). Entities are the endpoints; relations are the edges.
+- **Relations** — edges *between* entities (`Relation(from=bob, to=priya, type=managed_by)`). Entities are the endpoints; relations are the edges.
 
 ### Entity record shape
 

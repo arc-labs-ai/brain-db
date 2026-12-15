@@ -56,8 +56,8 @@ const PERSON: u32 = 1;
 const UNKNOWN_TYPE: u32 = 999_999;
 /// A built-in relation type.
 const RELATED_TO: &str = "brain:related_to";
-/// A built-in, non-symmetric relation type: both directions are distinct relations.
-const REPORTS_TO: &str = "brain:reports_to";
+/// A user-declared directed relation type.
+const MANAGED_BY: &str = "tenant_space_graph:managed_by";
 /// Most times one request is sent while the space owner answers Overloaded.
 const OWNER_BUSY_MAX_ATTEMPTS: usize = 20;
 
@@ -267,7 +267,7 @@ async fn create_space(client: &mut Client, space: &str) {
         .call_keyed((
             rid(),
             RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
-                schema_document: format!("namespace {NAMESPACE}\ndefine entity_type Person {{}}"),
+                schema_document: format!("namespace {NAMESPACE}\ndefine entity_type Person {{}}\ndefine relation_type managed_by {{ from: Person to: Person cardinality: many-to-many }}"),
                 dry_run: false,
                 act_as: Some(identity),
                 scope: brain_protocol::SchemaScope::Space,
@@ -362,6 +362,7 @@ fn relation_body(
 ) -> RelationCreateRequest {
     RelationCreateRequest {
         relation_type: RELATED_TO.into(),
+        definition: None,
         from_entity: from,
         to_entity: to,
         properties_blob: Vec::new(),
@@ -375,9 +376,9 @@ fn relation_body(
     }
 }
 
-/// RELATION_CREATE of the non-symmetric `brain:reports_to`: each direction is
+/// RELATION_CREATE of the user-declared `tenant_space_graph:managed_by`: each direction is
 /// its own relation.
-fn reports_to_create(
+fn managed_by_create(
     space: &str,
     from: [u8; 16],
     to: [u8; 16],
@@ -385,7 +386,7 @@ fn reports_to_create(
     request_id: [u8; 16],
 ) -> ([u8; 16], RequestBody) {
     let mut body = relation_body(space, from, to, memories);
-    body.relation_type = REPORTS_TO.into();
+    body.relation_type = MANAGED_BY.into();
     (request_id, RequestBody::RelationCreate(body))
 }
 
@@ -1126,7 +1127,7 @@ async fn relation_create_cites_evidence_and_every_graph_read_shows_it() {
 
     let one_request = rid();
     let one = created_relation(
-        svc.call_keyed(reports_to_create(
+        svc.call_keyed(managed_by_create(
             TARGET,
             alice,
             bob,
@@ -1137,7 +1138,7 @@ async fn relation_create_cites_evidence_and_every_graph_read_shows_it() {
         "one evidence memory",
     );
     refused(
-        svc.call_keyed(reports_to_create(
+        svc.call_keyed(managed_by_create(
             TARGET,
             alice,
             bob,
@@ -1149,7 +1150,7 @@ async fn relation_create_cites_evidence_and_every_graph_read_shows_it() {
         "replay",
     );
     refused(
-        svc.call_keyed(reports_to_create(
+        svc.call_keyed(managed_by_create(
             TARGET,
             alice,
             bob,
@@ -1161,7 +1162,7 @@ async fn relation_create_cites_evidence_and_every_graph_read_shows_it() {
         "same request id, different evidence",
     );
     let eight = created_relation(
-        svc.call_keyed(reports_to_create(TARGET, bob, alice, &memories, rid()))
+        svc.call_keyed(managed_by_create(TARGET, bob, alice, &memories, rid()))
             .await,
         "eight evidence memories",
     );
@@ -1169,7 +1170,7 @@ async fn relation_create_cites_evidence_and_every_graph_read_shows_it() {
 
     let got = get_relation(&mut svc, TARGET, one).await;
     assert_eq!(got.identity.relation_id, one);
-    assert_eq!(got.identity.relation_type, REPORTS_TO);
+    assert_eq!(got.identity.relation_type, MANAGED_BY);
     assert_eq!((got.from_entity, got.to_entity), (alice, bob));
     assert_eq!(evidence_ids(&got), sorted(&memories[..1]));
     assert!(got.properties_blob.is_empty());
@@ -1215,7 +1216,7 @@ async fn relation_create_cites_evidence_and_every_graph_read_shows_it() {
         .collect();
     assert_eq!(
         steps,
-        [(one, alice, bob, REPORTS_TO.to_owned())],
+        [(one, alice, bob, MANAGED_BY.to_owned())],
         "{walked:?}"
     );
 
@@ -1767,21 +1768,26 @@ async fn entities_and_relations_survive_a_restart() {
     );
     let memories = encode_many(&mut svc, TARGET, 2).await;
     let relation_request = rid();
+    let mut request = relation_body(TARGET, alice, bob, &memories);
+    request.relation_type = "coordinated with".into();
+    request.definition = Some("organized joint work with a partner".into());
+    let request = RequestBody::RelationCreate(request);
     let relation = created_relation(
-        svc.call_keyed(relation_create(
-            TARGET,
-            alice,
-            bob,
-            &memories,
-            relation_request,
-        ))
-        .await,
-        "relation",
+        svc.call_keyed((relation_request, request.clone())).await,
+        "open relation",
     );
     let before = read_written(&mut svc, alice, bob, relation).await;
     assert_eq!(before.alice.canonical_name.as_deref(), Some("Alice"));
     assert_eq!(before.bob.canonical_name.as_deref(), Some("Bob"));
     assert_eq!(relation_ids(&before.outgoing), [relation]);
+    let label = before
+        .relation
+        .identity
+        .open_label
+        .as_ref()
+        .expect("open relation label");
+    assert_eq!(label.text, "coordinated with");
+    assert_eq!(label.definition, "organized joint work with a partner");
     drop(svc);
     server.stop().await;
 
@@ -1812,16 +1818,9 @@ async fn entities_and_relations_survive_a_restart() {
         "a recorded request id with another name after restart",
     );
     refused(
-        svc.call_keyed(relation_create(
-            TARGET,
-            alice,
-            bob,
-            &memories,
-            relation_request,
-        ))
-        .await,
+        svc.call_keyed((relation_request, request)).await,
         ErrorCodeWire::IdempotencyConflict,
-        "relation replay after restart",
+        "open relation replay after restart",
     );
     assert_eq!(
         read_written(&mut svc, alice, bob, relation).await,

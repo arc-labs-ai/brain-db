@@ -405,7 +405,7 @@ mod tests {
     fn run_for_relation_target_requires_two_groups() {
         let reg = ExtractorRegistry::new();
         let target = ExtractorTarget::Relation {
-            relation_type: "brain:reports_to".into(),
+            relation_type: "example:managed_by".into(),
         };
         // Only one capture group → no items emitted.
         let ext = build(target, &[r"(\w+) reports"], 0.7);
@@ -421,7 +421,7 @@ mod tests {
     fn run_for_relation_target_emits_subject_object_from_groups() {
         let reg = ExtractorRegistry::new();
         let target = ExtractorTarget::Relation {
-            relation_type: "brain:reports_to".into(),
+            relation_type: "example:managed_by".into(),
         };
         let ext = build(target, &[r"(\w+) reports to (\w+)"], 0.9);
         let mem = memory("Bob reports to Priya");
@@ -432,7 +432,7 @@ mod tests {
         };
         assert_eq!(m.subject_text, "Bob");
         assert_eq!(m.object_text, "Priya");
-        assert_eq!(m.relation_type_qname, "brain:reports_to");
+        assert_eq!(m.relation_type_qname, "example:managed_by");
         assert!((m.confidence - 0.9).abs() < 1e-6);
     }
 

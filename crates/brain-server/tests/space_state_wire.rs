@@ -163,6 +163,7 @@ async fn space_state_wire_matches_mixed_write_recount() {
     let response = client
         .call(RequestBody::RelationCreate(RelationCreateRequest {
             relation_type: "brain:related_to".into(),
+            definition: None,
             from_entity: alice,
             to_entity: bob,
             properties_blob: Vec::new(),

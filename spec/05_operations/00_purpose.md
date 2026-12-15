@@ -27,7 +27,7 @@ These are:
 - **MEMORY_LIST** — enumerate what is stored, paginated, without ranking.
 - **MEMORY_INSPECT** — one memory's write-artifact bundle.
 - **GRAPH_FETCH** — paginated export of the typed graph.
-- **MATERIALIZE_PROCEDURAL** — render the space's standing `behavior_*` preferences as one system-prompt block.
+- **MATERIALIZE_PROCEDURAL** — render the subject's current textual preferences as one system-prompt block.
 - **SPACE_CREATE / SPACE_LIST / SPACE_DELETE**, **SESSION_CREATE / SESSION_LIST / SESSION_DELETE** — tenancy, on the data plane.
 - **TXN_BEGIN** / **TXN_COMMIT** / **TXN_ABORT** — transactional bracket.
 - **SUBSCRIBE** — stream changes to memories.

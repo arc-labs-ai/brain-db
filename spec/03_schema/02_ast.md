@@ -260,7 +260,7 @@ those namespaces. The effective snapshot uses qualified keys.
 
 ```rust
 pub struct RelationTypeDef {
-    pub name: String,                  // "reports_to"
+    pub name: String,                  // "managed_by"
     pub from_type: String,             // entity-type name
     pub to_type: String,
     pub cardinality: CardinalityAst,

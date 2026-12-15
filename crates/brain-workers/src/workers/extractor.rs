@@ -6822,7 +6822,7 @@ fn embed_predicate_if_absent(
 /// Cosine floor for embedding-based predicate consolidation.
 ///
 /// Embedding models can place antonyms close in embedding space:
-/// `reports_to`↔`manages`, `likes`↔`dislikes`, `parent_of`↔`child_of`.
+/// `managed_by`↔`manages`, `likes`↔`dislikes`, `parent_of`↔`child_of`.
 /// Merging any of those would be a correctness disaster — it
 /// makes "who does X report to" and "who does X manage" return the same
 /// answer. The floor is therefore deliberately high: it should catch only
@@ -6909,8 +6909,6 @@ const CANDIDATE_PREDICATE_K: usize = 20;
 /// by [`brain_metadata::schema::predicate::predicate_consolidation_candidates_rtxn`].
 ///
 /// Rules:
-/// - `behavior_`-prefixed predicates are excluded — they are procedural-memory
-///   sinks materialized by `MATERIALIZE_PROCEDURAL`, not extraction targets;
 /// - only candidates at positive cosine qualify (a zero-norm / mismatched
 ///   vector scores `0.0` and is dropped);
 /// - highest cosine wins; ties break to the LOWEST (oldest) id so the block
@@ -6950,7 +6948,6 @@ fn select_candidate_predicates(
 ) -> Vec<String> {
     let mut scored: Vec<(f32, brain_core::PredicateId, &str)> = candidates
         .iter()
-        .filter(|(_, name, _, _)| !name.starts_with("behavior_"))
         .filter_map(|(id, name, emb, _)| {
             let sim = predicate_cosine(query, emb);
             if sim > 0.0 {
@@ -8666,6 +8663,10 @@ mod tests {
 
     fn seed_cited_memory(store: &MetadataStore, id: MemoryId, text: &str) {
         __seed_memory_row(store, id, __ts());
+        set_cited_text(store, id, text);
+    }
+
+    fn set_cited_text(store: &MetadataStore, id: MemoryId, text: &str) {
         let wtxn = store.write_txn().unwrap();
         brain_metadata::tables::memory_payload::put_text_self_scoped(
             &wtxn,
@@ -8831,31 +8832,16 @@ mod tests {
     }
 
     #[test]
-    fn candidate_predicates_excludes_behavior_prefixed() {
-        let query = unit_at(0.0);
-        let cands = vec![
-            cand(1, "behavior_tone", unit_at(0.0), false), // perfect cosine but excluded
-            cand(2, "works_at", unit_at(0.1), false),
-        ];
-        let names = select_candidate_predicates(&query, &cands, 20);
-        assert_eq!(
-            names,
-            vec!["works_at"],
-            "behavior_ sinks are never reuse candidates",
-        );
-    }
-
-    #[test]
     fn candidate_predicates_includes_declared_and_open_vocab() {
         // Both a schema-declared and an open-vocab predicate are valid reuse
         // targets — is_declared must NOT filter here (unlike consolidation).
         let query = unit_at(0.0);
         let cands = vec![
-            cand(1, "declared_pred", unit_at(0.02), true),
+            cand(1, "behavior_format", unit_at(0.02), true),
             cand(2, "open_pred", unit_at(0.05), false),
         ];
         let names = select_candidate_predicates(&query, &cands, 20);
-        assert_eq!(names, vec!["declared_pred", "open_pred"]);
+        assert_eq!(names, vec!["behavior_format", "open_pred"]);
     }
 
     #[test]
@@ -9683,21 +9669,34 @@ mod tests {
         }
     }
 
-    /// One entity mention plus one entity-subject statement about it.
-    fn __subject_tier_outcome(who: &str, whom: &str, predicate: &str) -> PipelineOutcome {
+    fn subject_tier_scope(
+        ctx: &WorkerContext,
+        metadata: &MetadataStore,
+    ) -> brain_metadata::RowScope {
+        __upload_schema_scope(
+            ctx,
+            metadata,
+            "namespace fixture\ndefine entity_type Person {}",
+            "fixture",
+        )
+    }
+
+    /// Two cited entity mentions and one statement about their relationship.
+    fn subject_tier_outcome(who: &str, whom: &str, classifier: u32) -> (String, PipelineOutcome) {
         use brain_core::StatementKind;
         use brain_extractors::StatementMention;
-        let mention = |text: &str| {
+        let source = format!("{who} is managed by {whom}.");
+        let mention = |text: &str, start: usize| {
             ExtractedItem::EntityMention(EntityMention {
                 entity_type_qname: "fixture:Person".into(),
                 text: text.into(),
-                start: 0,
-                end: text.chars().count(),
+                start,
+                end: start + text.len(),
                 confidence: 0.95,
-                extractor_id: 2,
+                extractor_id: classifier,
             })
         };
-        PipelineOutcome {
+        let outcome = PipelineOutcome {
             classification: Default::default(),
             pattern_run: tier_status::ABSENT,
             classifier_progress: HashMap::new(),
@@ -9706,13 +9705,13 @@ mod tests {
             completed_tiers: HashMap::new(),
             provider: Default::default(),
             items: vec![
-                mention(who),
-                mention(whom),
+                mention(who, 0),
+                mention(whom, who.len() + " is managed by ".len()),
                 ExtractedItem::StatementMention(StatementMention {
                     kind: StatementKind::Fact.as_u8(),
                     subject_text: Some(who.into()),
                     subject_is_memory: false,
-                    predicate_qname: predicate.into(),
+                    predicate_qname: "fixture:managed_by".into(),
                     object_text: Some(whom.into()),
                     confidence: 0.9,
                     extractor_id: 3,
@@ -9732,7 +9731,8 @@ mod tests {
             failure_reason: None,
             llm_failure_class: ExtractionFailureClass::Unclassified,
             llm_cost_micro_usd: 0,
-        }
+        };
+        (source, outcome)
     }
 
     /// §12a: "A statement extracted from `REPORTED` text WOULD BE
@@ -9769,29 +9769,21 @@ mod tests {
         };
         let (_tx, rx) = flume::unbounded();
         let worker = ExtractorWorker::new(rx);
+        let scope = subject_tier_scope(&ctx, &metadata);
+        let classifier = fixture_classifier_id(&metadata);
 
         let subject = brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
-        let reported_mem = MemoryId::pack(0, 1, 1);
-        let asserted_mem = MemoryId::pack(0, 2, 1);
-        __seed_memory_row_as(
-            &metadata,
-            reported_mem,
-            __ts(),
-            subject,
-            TrustTier::Reported,
-        );
-        __seed_memory_row_as(
-            &metadata,
-            asserted_mem,
-            __ts(),
-            subject,
-            TrustTier::Asserted,
-        );
+        let reported_mem = MemoryId::pack(scope.namespace_id, 1, 1);
+        let asserted_mem = MemoryId::pack(scope.namespace_id, 2, 1);
+        __seed_memory_row_as(&metadata, reported_mem, scope, subject, TrustTier::Reported);
+        __seed_memory_row_as(&metadata, asserted_mem, scope, subject, TrustTier::Asserted);
 
-        let out = __subject_tier_outcome("Priya", "Dana", "brain:reports_to");
+        let (text, out) = subject_tier_outcome("Priya", "Dana", classifier);
+        set_cited_text(&metadata, reported_mem, &text);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, reported_mem, &out))
             .expect("apply over the REPORTED memory");
-        let out2 = __subject_tier_outcome("Mina", "Kofi", "brain:reports_to");
+        let (text, out2) = subject_tier_outcome("Mina", "Kofi", classifier);
+        set_cited_text(&metadata, asserted_mem, &text);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, asserted_mem, &out2))
             .expect("apply over the ASSERTED memory");
 
@@ -9800,7 +9792,7 @@ mod tests {
             let e = entity_lookup_by_name_tag(
                 &rtxn,
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                __ts(),
+                scope,
                 EntityType::PERSON_ID,
                 name,
             )
@@ -9808,7 +9800,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} created by the apply pass"));
             let rows = statement_list(
                 &rtxn,
-                __ts(),
+                scope,
                 &StatementListFilter {
                     subject: Some(e),
                     ..StatementListFilter::default()
@@ -9871,26 +9863,22 @@ mod tests {
         };
         let (_tx, rx) = flume::unbounded();
         let worker = ExtractorWorker::new(rx);
+        let scope = subject_tier_scope(&ctx, &metadata);
+        let classifier = fixture_classifier_id(&metadata);
 
-        let alices_mem = MemoryId::pack(0, 11, 1);
-        let bobs_mem = MemoryId::pack(0, 12, 1);
-        __seed_memory_row_as(&metadata, alices_mem, __ts(), alice, TrustTier::Asserted);
-        __seed_memory_row_as(&metadata, bobs_mem, __ts(), bob, TrustTier::Asserted);
+        let alices_mem = MemoryId::pack(scope.namespace_id, 11, 1);
+        let bobs_mem = MemoryId::pack(scope.namespace_id, 12, 1);
+        __seed_memory_row_as(&metadata, alices_mem, scope, alice, TrustTier::Asserted);
+        __seed_memory_row_as(&metadata, bobs_mem, scope, bob, TrustTier::Asserted);
 
-        futures_lite::future::block_on(apply_outcome(
-            &worker,
-            &ctx,
-            alices_mem,
-            &__subject_tier_outcome("Priya", "Dana", "brain:reports_to"),
-        ))
-        .expect("apply over alice's memory");
-        futures_lite::future::block_on(apply_outcome(
-            &worker,
-            &ctx,
-            bobs_mem,
-            &__subject_tier_outcome("Mina", "Kofi", "brain:reports_to"),
-        ))
-        .expect("apply over bob's memory");
+        let (text, outcome) = subject_tier_outcome("Priya", "Dana", classifier);
+        set_cited_text(&metadata, alices_mem, &text);
+        futures_lite::future::block_on(apply_outcome(&worker, &ctx, alices_mem, &outcome))
+            .expect("apply over alice's memory");
+        let (text, outcome) = subject_tier_outcome("Mina", "Kofi", classifier);
+        set_cited_text(&metadata, bobs_mem, &text);
+        futures_lite::future::block_on(apply_outcome(&worker, &ctx, bobs_mem, &outcome))
+            .expect("apply over bob's memory");
 
         let keys = {
             use brain_metadata::tables::entity_mention::{InMemoryEntityKeys, KEY_LEN};
@@ -9904,7 +9892,7 @@ mod tests {
         };
         let rtxn = metadata.read_txn().unwrap();
         let subjects_of = |name: &str| -> Vec<SubjectId> {
-            let e = entity_lookup_by_name_tag(&rtxn, &keys, __ts(), EntityType::PERSON_ID, name)
+            let e = entity_lookup_by_name_tag(&rtxn, &keys, scope, EntityType::PERSON_ID, name)
                 .unwrap()
                 .unwrap_or_else(|| panic!("{name} created by the apply pass"));
             entity_mentions(&rtxn, e)
@@ -9994,7 +9982,7 @@ mod tests {
             wtxn.commit().unwrap();
         }
 
-        let outcome = __subject_tier_outcome("Priya", "Dana", "brain:reports_to");
+        let (_, outcome) = subject_tier_outcome("Priya", "Dana", fixture_classifier_id(&metadata));
         let got =
             futures_lite::future::block_on(apply_outcome(&worker, &ctx, delegated_mem, &outcome))
                 .expect("apply must report a skip, not an error");
@@ -10046,7 +10034,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        use brain_core::{EntityType, MemoryId, StatementKind};
+        use brain_core::{MemoryId, StatementKind};
         use brain_embed::{Dispatcher, VECTOR_DIM};
 
         use brain_metadata::entity::ops::entity_lookup_by_name_tag;
@@ -10075,9 +10063,6 @@ mod tests {
             }
         }
 
-        // Fixture: temp metadata (seeds the brain: system schema). reports_to
-        // is a seeded relation_type; member_of and the open predicates here are
-        // coined on the fly by the apply pass.
         let tempdir = tempfile::tempdir().unwrap();
 
         let fx = crate::test_support::shard_fixture(
@@ -10094,6 +10079,30 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
         };
 
+        let scope = __upload_schema_scope(
+            &ctx,
+            &metadata,
+            "namespace fixture\ndefine entity_type Person {}\ndefine entity_type Organization {}",
+            "fixture",
+        );
+        let txn = metadata.write_txn().unwrap();
+        let person =
+            brain_metadata::test_support::fixture_entity_type(&txn, scope.namespace_id, "Person");
+        brain_metadata::test_support::fixture_entity_type(&txn, scope.namespace_id, "Organization");
+        brain_metadata::relation::types::relation_type_intern(
+            &txn,
+            brain_metadata::DeclScope::base("fixture"),
+            "managed_by",
+            None,
+            None,
+            brain_core::Cardinality::ManyToOne,
+            false,
+            1,
+            "",
+            0,
+        )
+        .unwrap();
+        txn.commit().unwrap();
         let (_tx, rx) = flume::unbounded();
         let worker = ExtractorWorker::new(rx);
 
@@ -10124,15 +10133,15 @@ mod tests {
                 mention("Acme", "fixture:Organization"),
                 mention("Melanie's kids", "fixture:Person"),
                 // Emitted as a statement with an open predicate. Even though
-                // `brain:reports_to` also exists as a seeded relation_type,
+                // `fixture:managed_by` also exists as a relation type,
                 // open-vocab apply is axis-faithful: it writes the statement
-                // (coining the reports_to predicate), it does not re-axis it
+                // (coining the managed_by predicate), it does not re-axis it
                 // into a relation.
                 ExtractedItem::StatementMention(StatementMention {
                     kind: StatementKind::Fact.as_u8(),
                     subject_text: Some("Priya".into()),
                     subject_is_memory: false,
-                    predicate_qname: "brain:reports_to".into(),
+                    predicate_qname: "fixture:managed_by".into(),
                     object_text: Some("Dana".into()),
                     confidence: 0.9,
                     extractor_id: 3,
@@ -10215,21 +10224,22 @@ mod tests {
             llm_cost_micro_usd: 0,
         };
 
-        let memory_id = MemoryId::pack(0, 1, 1);
-        seed_cited_memory(&metadata, memory_id, source);
+        let memory_id = MemoryId::pack(scope.namespace_id, 1, 1);
+        __seed_memory_row(&metadata, memory_id, scope);
+        set_cited_text(&metadata, memory_id, source);
         let _ = futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
-        // Resolve the ids the apply pass coined. reports_to was written as a
+        // Resolve the ids the apply pass coined. managed_by was written as a
         // predicate (the StatementMention axis); member_of was written as a
         // relation_type (the RelationMention axis). intern_or_get is
         // idempotent by qname, so it returns the rows the apply pass produced.
-        let (reports_to_pred, member_of_rt) = {
+        let (managed_by_pred, member_of_rt) = {
             let wtxn = metadata.write_txn().unwrap();
             let p = predicate_intern_or_get(
                 &wtxn,
-                brain_metadata::DeclScope::base("brain"),
-                "reports_to",
+                brain_metadata::DeclScope::base("fixture"),
+                "managed_by",
                 0,
                 0,
             )
@@ -10250,21 +10260,21 @@ mod tests {
         let priya = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
-            EntityType::PERSON_ID,
+            scope,
+            person,
             "Priya",
         )
         .unwrap()
         .expect("Priya created during apply pass 1");
 
-        // (a) The reports_to StatementMention is written as a *statement* on the
-        // coined reports_to predicate — axis-faithful, not flipped to a relation.
+        // (a) The managed_by StatementMention is written as a *statement* on the
+        // coined managed_by predicate — axis-faithful, not flipped to a relation.
         let stmts = statement_list(
             &rtxn,
-            __ts(),
+            scope,
             &StatementListFilter {
                 subject: Some(priya),
-                predicate: Some(reports_to_pred),
+                predicate: Some(managed_by_pred),
                 ..StatementListFilter::default()
             },
         )
@@ -10272,16 +10282,16 @@ mod tests {
         assert_eq!(
             stmts.len(),
             1,
-            "reports_to StatementMention must persist as a statement"
+            "managed_by StatementMention must persist as a statement"
         );
-        assert_eq!(stmts[0].predicate, reports_to_pred);
+        assert_eq!(stmts[0].predicate, managed_by_pred);
 
         // (b) The member_of RelationMention is written as a *relation* on the
         // coined member_of relation_type — axis-faithful, not flipped to a
         // statement and not dropped.
         let rels = relation_list_from(
             &rtxn,
-            __ts(),
+            scope,
             priya,
             &RelationListFilter {
                 relation_type: Some(member_of_rt),
@@ -10322,7 +10332,7 @@ mod tests {
         };
         let partner_rels = relation_list_from(
             &rtxn,
-            __ts(),
+            scope,
             priya,
             &RelationListFilter {
                 relation_type: Some(partner_rt),
@@ -10338,7 +10348,7 @@ mod tests {
         assert_eq!(partner_rels[0].relation_type, partner_rt);
         let partner_stmts = statement_list(
             &rtxn,
-            __ts(),
+            scope,
             &StatementListFilter {
                 subject: Some(priya),
                 predicate: Some(partner_pred),
@@ -10368,14 +10378,14 @@ mod tests {
         let kids = brain_metadata::entity_resolve_canonical_all_types(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
+            scope,
             "Melanie's kids",
         )
         .unwrap();
         assert_eq!(kids.len(), 1, "the cited subject should resolve once");
         let kids_stmts = statement_list(
             &rtxn,
-            __ts(),
+            scope,
             &StatementListFilter {
                 subject: Some(kids[0]),
                 predicate: Some(likes_id),
@@ -10388,7 +10398,7 @@ mod tests {
             brain_metadata::entity_resolve_canonical_all_types(
                 &rtxn,
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                __ts(),
+                scope,
                 "they"
             )
             .unwrap()

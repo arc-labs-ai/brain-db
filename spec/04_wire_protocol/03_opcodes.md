@@ -352,7 +352,7 @@ read path. Structured typed-graph lookup ("list every statement with predicate
 X on entity Y") is served by the LIST ops (`STATEMENT_LIST`, `RELATION_LIST_*`,
 `ENTITY_RESOLVE` / `ENTITY_LIST`), not a fused ranked list.
 
-`MATERIALIZE_PROCEDURAL` (`0x0164` request, `0x01E4` response) renders the space's procedural-memory predicates (`brain:behavior_*` — see [`../03_schema/06_system_schema.md`](../03_schema/06_system_schema.md)) into a single system-prompt block the agent can re-inject at conversation start. The response carries the `statement_ids` it was rendered from, so every line traces back to a stored statement. Semantically a read-only structured query under the hood; conceptually a memory primitive because the agent treats the materialised block as a separate handle.
+`MATERIALIZE_PROCEDURAL` (`0x0164` request, `0x01E4` response) renders the subject’s current textual preferences in the calling space as a system-prompt block.
 
 The substrate `RECALL` opcode (`0x0021`) is the primary vector recall. The pipeline (semantic + lexical + memory-edge graph fused by RRF) is the **only** `RECALL` path; every shard runs it on every request. The response always carries `contributing_retrievers` and `fused_score`. Declaring a user schema does not toggle a different retrieval path — it makes typed entity-anchored graph traversal and predicate-vocabulary checking available to callers, and lets extracted typed rows persist; the fan-out, fusion, and filter chain are the same shape regardless.
 

@@ -66,6 +66,7 @@ use crate::tables::entity_mention::{
 };
 use crate::tables::scope::RowScope;
 use brain_core::nodes::assertion::{Modality, Polarity};
+use brain_core::nodes::relation::OpenRelationLabel;
 use brain_core::Relation;
 use brain_core::{
     EntityId, ExtractorId, MemoryId, NamespaceId, NodeRef, RelationId, RelationTypeId, SpaceId,
@@ -450,6 +451,7 @@ pub struct RelationMetadata {
     pub to_tag: u8,
     pub to_bytes: [u8; 16],
     pub relation_type_id: u32,
+    open_label: Option<(String, String)>,
     #[rkyv(with = qualification_codec::PolarityTag)]
     polarity: Polarity,
     #[rkyv(with = qualification_codec::ModalityTag)]
@@ -492,6 +494,26 @@ pub struct RelationMetadata {
 }
 
 impl RelationMetadata {
+    pub fn open_label(&self) -> Option<OpenRelationLabel> {
+        self.open_label
+            .as_ref()
+            .map(|(text, definition)| OpenRelationLabel {
+                text: text.clone(),
+                definition: definition.clone(),
+            })
+    }
+
+    pub fn matches_open_label(&self, label: Option<&OpenRelationLabel>) -> bool {
+        self.open_label
+            .as_ref()
+            .map(|(text, definition)| (text, definition))
+            == label.map(|label| (&label.text, &label.definition))
+    }
+
+    pub fn same_open_label(&self, other: &Self) -> bool {
+        self.open_label == other.open_label
+    }
+
     /// Decode the source endpoint of this relation row.
     ///
     /// # Errors
@@ -699,6 +721,10 @@ pub fn metadata_from_relation(
         to_tag: NodeRef::Entity(r.to_entity).tag(),
         to_bytes: r.to_entity.to_bytes(),
         relation_type_id: r.relation_type.raw(),
+        open_label: r
+            .open_label
+            .as_ref()
+            .map(|label| (label.text.clone(), label.definition.clone())),
         polarity: r.polarity,
         modality: r.modality,
         chain_root_bytes: r.chain_root.to_bytes(),
@@ -745,6 +771,7 @@ pub fn relation_from_metadata(id: RelationId, m: &RelationMetadata) -> Relation 
     Relation {
         id,
         relation_type: RelationTypeId::from(m.relation_type_id),
+        open_label: m.open_label(),
         from_entity,
         to_entity,
         polarity: m.polarity(),

@@ -848,7 +848,8 @@ sense (`base_form`, `definition`, `lang`). The typed form identifies the edge
 by its relation ID and carries the canonical relation type qname. For a typed
 assertion projection, this qname comes from the active declaration and the
 view retains the originating assertion ID. An authored typed edge without an
-assertion has no assertion origin.
+assertion has no assertion origin. A direct open edge uses the typed identity
+with `relation_type: "brain:related_to"` and `open_label: {text, definition}`.
 
 The typed form's relation fields are as follows.
 
@@ -886,7 +887,8 @@ Relations carry the same `chain_root` / `supersedes` / `superseded_by` triple as
 
 ```rust
 pub struct RelationCreateRequest {
-    pub relation_type: String,         // "namespace:name"; open-vocabulary in schemaless mode
+    pub relation_type: String,         // qualified type or open relation surface
+    pub definition: Option<String>,    // required for an unmatched relation surface
     pub from_entity: WireUuid,
     pub to_entity: WireUuid,
     pub properties_blob: RelationPropertiesBlob,
@@ -901,10 +903,16 @@ pub struct RelationCreateRequest {
 
 Semantics:
 
-1. Resolve `relation_type` (a `"namespace:name"` qname). If the namespace has no active schema, intern the qname with `RelationTypeOrigin::ImplicitFromWrite` on first use; implicit types default to `cardinality: many_to_many` and carry no `from_type` / `to_type` constraint. If a schema is active for the namespace, the qname must be declared — unknown qnames produce `RelationTypeNotInSchema` (0x004C).
+1. Resolve `relation_type` against the active user schema in the calling space.
+   A matching declaration takes precedence. An unmatched surface requires a
+   `definition` and uses `brain:related_to` without interning a type. The
+   relation identity includes an `open_label` map containing `text` (the
+   supplied surface) and `definition`. Each field accepts up to 256 UTF-8
+   bytes. Open edges keep the supplied endpoint order. An explicit
+   `brain:related_to` without a definition uses the symmetric declaration.
 2. Validate `from_entity` / `to_entity` exist. → `ENTITY_NOT_FOUND`.
-3. Validate **type-signature** (schema-declared types only): `from_entity.entity_type` and `to_entity.entity_type` match the relation's declared `from_type` / `to_type`. → `ENTITY_TYPE_MISMATCH`. Implicit types skip this check.
-4. Validate **cardinality**. Only schema-declared types carry an enforceable cardinality contract. For declared `one_to_one` / `one_to_many` / `many_to_one`, the server checks existing edges before inserting; violation → `CardinalityViolation` (0x0065). Implicit types are always `many_to_many` and never trigger this error.
+3. Validate **type-signature** (schema-declared types only): `from_entity.entity_type` and `to_entity.entity_type` match the relation's declared `from_type` / `to_type`. → `ENTITY_TYPE_MISMATCH`. The generic type accepts either endpoint type.
+4. Validate **cardinality**. Only schema-declared types carry an enforceable cardinality contract. For declared `one_to_one` / `one_to_many` / `many_to_one`, the server checks existing edges before inserting; violation → `CardinalityViolation` (0x0065). `brain:related_to` is many-to-many.
 5. Allocate `RelationId` (UUIDv7).
 6. Write to `relations` + `relations_by_from` + `relations_by_to` indexes inside one redb transaction.
 7. Emit `RELATION_CREATED` event.
@@ -923,7 +931,7 @@ pub struct RelationCreateResponse {
 
 #### Errors
 
-- `RelationTypeNotInSchema` (`0x004C`) — strict mode only; relation type qname is not declared in the active schema for the namespace.
+- `INVALID_ARGUMENT` for an undeclared relation type without a definition or invalid open label text.
 - `ENTITY_NOT_FOUND`, `ENTITY_TYPE_MISMATCH`.
 - `CardinalityViolation` (`0x0065`) — write would violate the declared cardinality of a schema-declared relation type.
 - `INVALID_ARGUMENT` — malformed `relation_type` qname, malformed `properties_blob`, confidence out of `[0, 1]`.
@@ -952,6 +960,11 @@ Generic detail uses the assertion ID and edge ordinal as its identity.
 Errors: substrate `NotFound` (no typed-graph-specific "relation_not_found" code currently — re-uses `MemoryNotFound` per [`./07_error_handling.md`](./07_error_handling.md) Strategy B until that strategy lands).
 
 ### RELATION_SUPERSEDE (0x0152)
+
+An open relation replacement uses the stored `brain:related_to` type and the
+original endpoint order. Omit `definition`. The replacement inherits the
+original open label.
+
 
 ```rust
 pub struct RelationSupersedeRequest {

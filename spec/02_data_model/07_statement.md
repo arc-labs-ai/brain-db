@@ -50,7 +50,7 @@ A write supersedes the prior current row when **either** the kind is single-valu
 
 Two consequences a caller must know:
 
-- **`stateful` is an override on any non-Event kind.** A `Fact` predicate declared `stateful: true` — `works_at`, say — supersedes exactly as an `Attribute` does. **The gate is the flag, not the kind.** This is how a Preference comes to supersede: the seeded `behavior_*` predicates are all declared `stateful: true`, so a fresh observation of the agent's tone displaces the prior one. A Preference on a predicate that is *not* stateful accumulates as a set.
+- **`stateful` is an override on any non-Event kind.** A stateful user predicate lets a new qualifying Fact or Preference replace the prior current value.
 - **Event is never superseded.** Each event is its own row by design. A correction adds a row; it does not displace one.
 
 What falls through the supersession branch — Fact, Preference, Event and the other cumulative kinds — is deduplicated instead: a byte-identical active `(subject, predicate, object, event_at)` returns the existing id rather than writing a second row, so a re-run of the extractor pipeline cannot double a row it already committed. Distinct objects and distinct event times never match, so legitimate accumulation is kept.
@@ -295,7 +295,7 @@ source memory through the statement vote path.
 - **`valid_to`**: set to the superseding row's time when superseded.
 - **`event_at`**: must be `None`.
 - **Cardinality**: Set, State, **with polarity** — Preference is the one kind carrying a ± sign, so "wants X" and "does not want X" are distinguishable claims rather than a contradiction.
-- **Supersession**: **not by kind.** A Preference supersedes only on a predicate declared `stateful: true`, which is how every seeded `behavior_*` predicate behaves: a fresh observation of the agent's tone displaces the prior one. On a non-stateful predicate, preferences accumulate and a read returns the whole set.
+- **Supersession** follows the declaration. A stateful user predicate can replace the prior current preference. Open and multi-valued preferences accumulate.
 - **Default query**: current (non-superseded) rows.
 
 ### Event
@@ -324,7 +324,7 @@ source memory through the statement vote path.
 - **Object**: typically `Value` — a prompt fragment, since procedural memory is consumed by an LLM rather than by the typed-graph retriever.
 - **Cardinality**: **Single**, State. One directive per `(subject, predicate)` key.
 - **Supersession**: **by kind.**
-- **Read path**: `MATERIALIZE_PROCEDURAL` walks the `behavior_*` predicates and renders them as a system block. It resolves them **by qname**, which is why those five predicates are the only ones the system schema seeds.
+- **Read path**: `MATERIALIZE_PROCEDURAL` renders current textual Preference claims for the subject.
 
 ### Custom
 
@@ -460,7 +460,7 @@ So on a create whose kind or predicate makes it single-valued:
 
 That keeps callers from issuing two opcodes for the common case.
 
-The seeded `behavior_*` predicates ride this path from the Set side: they are Preference predicates declared `stateful: true`, so a fresh observation of the agent's tone displaces the prior one and `MATERIALIZE_PROCEDURAL` renders one current directive per key rather than an accumulated pile.
+A user schema can declare a stateful Preference predicate for a standing value, such as a reply format. A newer qualifying value displaces the prior one and `MATERIALIZE_PROCEDURAL` reads the current value.
 
 #### Why Set kinds don't, by default
 

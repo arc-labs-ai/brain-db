@@ -15,12 +15,14 @@ use crate::ops::statement::EvidenceRefWire;
 
 /// `RELATION_CREATE` (`0x0150`).
 ///
-/// Server allocates `relation_id`. `relation_type` is the canonical
-/// `"namespace:name"` form; handler resolves via
-/// `brain_metadata::relation_type_lookup_by_qname`.
+/// Server allocates `relation_id`. An active user relation type uses its canonical
+/// `"namespace:name"` form. With a definition, an unmatched surface is retained
+/// as a directed open label on a `brain:related_to` edge.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RelationCreateRequest {
     pub relation_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
     #[serde(with = "serde_bytes")]
     pub from_entity: WireUuid,
     #[serde(with = "serde_bytes")]
@@ -224,6 +226,8 @@ pub struct TypedRelationIdentity {
         with = "assertion_id::optional"
     )]
     pub assertion_id: Option<AssertionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_label: Option<Box<brain_core::nodes::relation::OpenRelationLabel>>,
 }
 
 /// An open edge is identified by its source assertion and projection ordinal.
@@ -413,6 +417,7 @@ impl TypedRelationView {
             identity: TypedRelationIdentity {
                 relation_id: r.id.to_bytes(),
                 relation_type,
+                open_label: r.open_label.clone().map(Box::new),
                 assertion_id,
             },
             chain_root: r.chain_root.to_bytes(),
@@ -465,6 +470,7 @@ impl TypedRelationView {
             modality: StoredModality::Actual,
             from_entity: EntityId::from_bytes(self.from_entity),
             to_entity: EntityId::from_bytes(self.to_entity),
+            open_label: self.identity.open_label.as_deref().cloned(),
             properties_blob: self.properties_blob.clone(),
             confidence: self.confidence,
             evidence,
@@ -631,6 +637,7 @@ mod tests {
             identity: TypedRelationIdentity {
                 relation_id: sample_uuid(10),
                 relation_type: "test:knows".into(),
+                open_label: None,
                 assertion_id: None,
             },
             chain_root: sample_uuid(10),
@@ -663,7 +670,14 @@ mod tests {
 
     #[test]
     fn view_round_trip() {
-        let view = sample_view();
+        let mut view = sample_view();
+        view.identity.open_label = Some(Box::new(
+            brain_core::nodes::relation::OpenRelationLabel::new(
+                "knows".into(),
+                "is acquainted with".into(),
+            )
+            .unwrap(),
+        ));
         let r = view.to_relation(RelationTypeId::from(7));
         let view2 = TypedRelationView::from_relation(&r, "test:knows".into(), None);
         assert_eq!(view, view2);

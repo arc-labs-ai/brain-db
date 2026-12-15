@@ -1219,201 +1219,35 @@ directly.
 
 ## MATERIALIZE_PROCEDURAL
 
-The MATERIALIZE_PROCEDURAL primitive: render an agent's procedural memory into a single system-prompt block.
+Write a procedure with `STATEMENT_CREATE` using kind `Preference`, an entity
+subject, a text object, and evidence from the calling space. The exact-space
+owner resolves the predicate against the active user schema. An undeclared
+user-qualified name with a nonempty text object is stored as an open
+preference with its cited evidence. User-declared kinds and constraints
+govern matching declarations.
 
-### 1. Semantic contract
+`MATERIALIZE_PROCEDURAL` renders the subject's current textual preferences
+from the calling space in a single Markdown block. A zero `space_id` uses the
+calling space ID as the subject. A nonzero value selects a subject entity in
+the same scope.
 
-```
-MATERIALIZE_PROCEDURAL(space_id, session_filter?, top_k, min_confidence,
-                       categories, request_id, act_as?)
-  → MaterializeProceduralResponse {
-      system_block: String,          // the rendered Markdown block
-      statement_ids: Vec<[u8; 16]>,  // the statements that contributed, in render order
-      total_candidates: u32,         // active candidates before the top_k cap
-      trimmed_by_budget: bool,       // true when total_candidates > the effective top_k
-    }
-```
-
-Procedural memory in Brain is not a separate data type — it is the set of `Statement{kind: Preference}` rows whose `subject` entity is the space itself and whose `predicate` is one of the five `brain:behavior_*` predicates (see [`../03_schema/06_system_schema.md`](../03_schema/06_system_schema.md) §"behavior_*"). MATERIALIZE_PROCEDURAL is the read path that turns those statements into a system-prompt-shaped block the agent re-injects at conversation start.
-
-### 2. The arguments
-
-#### space_id
-
-The space whose procedural memory is being materialised. All-zeros means "the
-authenticated caller's own space", which is the normal call. The op reads only
-Preferences whose `subject` entity is that space id and whose predicate is one
-of the five `behavior_*` names.
-
-#### categories
-
-Optional. The `behavior_*` suffixes to include — `"tone"`, `"style"`,
-`"prefers"`, `"avoids"`, `"constraint"`. Empty means all five. At most 32
-entries, each 1 byte to `CATEGORY_MAX_BYTES`.
-
-Use cases:
-- A coding agent might materialise only `tone` + `style` for a code-generation flow.
-- A scheduling agent might materialise only `avoids` + `constraint`.
-
-#### top_k
-
-Cap on statements rendered. `0` means the default, 20; the hard maximum is 100,
-and a larger value is refused rather than clamped.
-
-#### min_confidence
-
-Drop statements below this calibrated confidence. Must be a number in [0, 1];
-`NaN` is refused. `0.0` (the default) applies no floor.
-
-#### session_filter
-
-Optional. Restrict to statements whose evidence touches one of these sessions.
-At most 1024 entries, matching the bound RECALL applies to the same field.
-
-#### request_id
-
-Required, and carried for uniformity with the rest of the surface. The op is a
-read: it writes no idempotency row and **there is no response cache**, so two
-calls with the same RequestId each re-read the statement set.
-
-### 3. The response
-
-`system_block` is a single Markdown string ready to inject as a system message.
-It opens with a heading and a one-line instruction to the model, then up to
-three sections — the five predicates collapse into exactly three, and a section
-with no rows is omitted entirely:
-
-| Section | Predicates |
+| Argument | Semantics |
 |---|---|
-| `## Tone & style` | `behavior_tone`, `behavior_style` |
-| `## Preferences` | `behavior_prefers` |
-| `## Constraints` | `behavior_avoids`, `behavior_constraint` |
+| `categories` | Local or qualified predicate names compared with ASCII case folding, for example `formatting` or `writing:formatting`. Empty selects every category. At most 32 nonempty entries within the category byte limit. |
+| `top_k` | Maximum rows rendered. Zero defaults to 20. Values above 100 are refused. |
+| `min_confidence` | Inclusive floor in [0, 1]. |
+| `session_filter` | Omit or send null. A supplied list is refused because sessions belong to evidence memories. |
 
-Each row is the statement's rendered object text followed by its confidence to
-two decimals. The block closes with a provenance footer naming the first five
-statement ids in render order, so a caller can debug surprising behaviour
-without going to the audit log:
+The block lists matching preferences by descending confidence, followed by
+descending extraction time and statement ID for ties. A `Procedures` section
+contains each text and its confidence. The footer names up to five contributing
+statement IDs. `statement_ids` contains every rendered ID in order.
+`total_candidates` counts matching textual preferences before the cap.
+`trimmed_by_budget` is true when that count exceeds the effective cap.
+An empty result returns the standard empty heading and an empty ID list.
 
-```
-# Learned behaviors (procedural memory)
-
-The following are behaviors the space has learned over prior sessions.
-They are sorted by confidence; ignore any that seem inconsistent with the current request.
-
-## Tone & style
-
-- async-first communication (0.91)
-- terse explanations over verbose ones (0.84)
-
-## Constraints
-
-- never modify .env files without confirmation (0.97)
-
-(generated from 3 active procedural statements; ids for audit: 1a2b3c4d, 5e6f7a8b, 9c0d1e2f)
-```
-
-`statement_ids` is the full id list in render order, so the footer's five-id
-sample is never the only provenance a caller has. `total_candidates` is the
-active-statement count **before** the `top_k` cap, and `trimmed_by_budget` is
-`true` exactly when the cap dropped some — together they say "you are seeing 20
-of 34" without the caller inferring it.
-
-There is **no fingerprint and no generation timestamp.** The response carries
-neither a BLAKE3 hash of the statement set nor a `generated_at`; a caller that
-wants to detect change hashes `statement_ids` itself.
-
-### 4. Code path
-
-1. Validate `top_k` (≤ 100), `min_confidence` (a number in [0, 1]), `categories` (≤ 32 entries) and `session_filter` (≤ 1024 entries).
-2. Resolve the space: all-zeros means the authenticated caller's own.
-3. Resolve the `behavior_*` predicate ids from the registry, narrowed by `categories`. Each lookup is scoped to `DeclScope::base("brain")` — the seeded system namespace, not the caller's.
-4. For each resolved predicate, list `kind: Preference` statements on the narrow `STATEMENTS_BY_SUBJECT_TABLE` index with `current_only`, skipping tombstoned and superseded rows and any row whose evidence misses the `session_filter`.
-5. Record `total_candidates` from the union, then sort **confidence descending**, tie-broken by `extracted_at_unix_nanos` descending — newer evidence wins.
-6. Truncate to the effective `top_k`.
-7. Project each surviving row's predicate name and object text. A statement whose object is not text is dropped rather than rendered as an opaque placeholder.
-8. Render the three sections and the provenance footer.
-
-The op is a structured read: one `rtxn`, no WAL record, no idempotency-table
-write, no extractor call — and no response cache. Every call re-reads.
-
-### 5. Why this is a separate primitive
-
-A client could do this themselves by issuing a `STATEMENT_LIST` with the right filters and rendering the result. MATERIALIZE_PROCEDURAL exists because:
-
-1. **The renderer is opinionated.** The three-section split, the confidence annotation and the instruction line are the server's, so the block reads the same across spaces and across clients.
-2. **The predicate scope is the server's.** The five `behavior_*` names resolve against the seeded `brain:` namespace, and the caller does not get to name a predicate as procedural. A client composing this from `STATEMENT_LIST` would have to hard-code that set and would drift from the system schema.
-3. **The ordering and the trim are the server's.** Confidence-descending with a newer-evidence tie-break, capped, with `total_candidates` and `trimmed_by_budget` reported — a client-side renderer would have to re-derive all of it from raw rows.
-
-### 6. Latency promise
-
-One `rtxn`, at most five registry lookups and one narrow index listing per
-resolved predicate, over a typically-small set (a few dozen preferences per
-space). p99 **target**: ~5 ms. No percentile has been measured.
-
-### 7. Consistency
-
-Returns whatever the current statement set says at op time. Procedural memory is the agent's standing instructions: a preference extracted moments ago may not be in the block yet, because extraction is asynchronous, and that is tolerable here in a way it would not be for a direct read.
-
-If an ENCODE that produces a new `behavior_*` Preference is in flight, the materialised block may not include it until the next call. This is acceptable; procedural memory is consulted at conversation start, not on every turn.
-
-### 8. Worked example
-
-```
-agent-001 ENCODE "I prefer short answers"
-  → extractor produces Statement{
-      kind: Preference, subject: agent-001,
-      predicate: brain:behavior_style, object: "short answers"
-    }
-
-agent-001 MATERIALIZE_PROCEDURAL
-  → MaterializeProceduralResponse {
-      system_block: "# Learned behaviors (procedural memory)\n…\n## Tone & style\n\n- short answers (0.80)\n…",
-      statement_ids: [<that statement's id>],
-      total_candidates: 1,
-      trimmed_by_budget: false,
-    }
-```
-
-Note the lag: the Preference does not exist until the **extractor** stage of
-that ENCODE commits, so a MATERIALIZE_PROCEDURAL issued straight after the
-encode's ack sees the old block. §7 explains why that is tolerable here.
-
-The agent re-injects `system_block` at the start of its next conversation; the
-model now knows the preference without the agent re-fetching individual
-statements.
-
-### 9. Failure modes
-
-#### `InvalidArgument` (0x0040)
-
-`top_k` above 100, a `min_confidence` that is `NaN` or outside [0, 1], more than
-32 categories, an empty or oversized category string, or a `session_filter`
-above 1024 entries. These are the op's only refusals.
-
-#### An unknown space is not an error
-
-There is no `AgentNotFound` code and no such check. A `space_id` with no
-procedural statements against it — because it is empty, or because it does not
-exist — reads as the empty block with `total_candidates = 0`. The two are
-deliberately indistinguishable: distinguishing them would let a caller probe
-which spaces exist.
-
-#### Unseeded procedural predicates
-
-Not a failure mode, and not conditioned on the caller's namespace. The five `behavior_*` predicates resolve against the seeded `brain:` system namespace — `DeclScope::base("brain")` — so whether the caller's own namespace has declared a schema has no bearing on this op. A predicate the registry has no row for is skipped and logged at debug; when none of the five resolve, the op returns the empty block below with `total_candidates = 0`. No space can hold a procedural statement under a predicate that was never registered, so there is nothing here for an error to protect.
-
-There is no `SchemaNotDeclared` code: it is not a member of `ErrorCodeWire` and no branch of the write path raises one. The schema gate is per-type and per-read-transaction, keyed on the active schema version for the scope the caller writes into. With a version active, a qname that scope does not declare is rejected — `PredicateNotInSchema` (0x004B) on `STATEMENT_CREATE`, `RelationTypeNotInSchema` (0x004C) on `RELATION_CREATE`, both category `Validation` and both with no retry hint. With no version active the gate falls through to an implicit intern: the qname is created and the write is accepted, because there is no contract to hold it to. A namespace that has never had a schema is a state the server writes into normally, not one it refuses. See [`../04_wire_protocol/07_error_handling.md`](../04_wire_protocol/07_error_handling.md) §3.10.2.
-
-#### The empty block
-
-No matching preferences is not an error and not a distinct code. The response is
-`system_block` = the heading plus
-`(no procedural statements stored for this space yet)`, an empty
-`statement_ids`, `total_candidates = 0` and `trimmed_by_budget = false`.
-
-### 10. Wire shape
-
-Opcode `0x0164` (request) / `0x01E4` (response). Typed-graph namespace. See [`../04_wire_protocol/03_opcodes.md`](../04_wire_protocol/03_opcodes.md) for the opcode table and [`../04_wire_protocol/08_typed_graph_frames.md`](../04_wire_protocol/08_typed_graph_frames.md) for the request/response shape.
+Each request reads one exact-space snapshot. The operation uses opcode
+`0x0164` for the request and `0x01E4` for the response.
 
 ---
 

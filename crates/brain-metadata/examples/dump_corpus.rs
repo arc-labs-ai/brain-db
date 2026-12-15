@@ -206,12 +206,9 @@ fn main() {
         }
     }
 
-    // ---- coined predicates (non-behavior) -------------------------------
-    println!("\n== predicates coined this run (excluding seeded behavior_*) ==");
+    // ---- coined predicates ----------------------------------------------
+    println!("\n== predicates coined this run ==");
     for p in &preds {
-        if p.namespace == "brain" && p.name.starts_with("behavior_") {
-            continue;
-        }
         println!("  {}:{}", p.namespace, p.name);
     }
 }

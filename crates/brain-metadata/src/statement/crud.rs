@@ -1398,9 +1398,12 @@ mod tests {
     #[test]
     fn reference_count_by_predicate_counts_every_row_that_names_it() {
         let (_dir, mut db) = open_db();
+        let txn = db.write_txn().unwrap();
+        crate::test_support::fixture_entity_type(&txn, test_scope().namespace_id, "Person");
+        txn.commit().unwrap();
         let subj = make_entity(&mut db, "priya");
         let obj = make_entity(&mut db, "manager-role");
-        let pred = intern_fact_entity_pred(&mut db, "reports_to");
+        let pred = intern_fact_entity_pred(&mut db, "managed_by");
         {
             let wtxn = db.write_txn().unwrap();
             assert_eq!(

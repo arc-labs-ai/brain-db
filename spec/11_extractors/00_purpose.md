@@ -198,7 +198,7 @@ Limitations: regex is brittle. Can't handle paraphrase, declension, or semantic 
 ```
 define extractor reporting_lines {
     kind: classifier
-    target: relation reports_to
+    target: relation managed_by
     model: "brain-reporting-line-classifier"
     feature_extraction: builtin     # builtin | custom_function_id
     confidence_threshold: 0.8

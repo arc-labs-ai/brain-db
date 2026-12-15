@@ -581,7 +581,7 @@ mod relation_prereqs {
     use crate::relation::types::relation_type_intern;
     use crate::tables::scope::{DeclScope, RowScope};
     use crate::MetadataDb;
-    use brain_core::{Cardinality, Entity, EntityId, EntityType, RelationTypeId, SessionId};
+    use brain_core::{Cardinality, Entity, EntityId, RelationTypeId, SessionId};
 
     /// Register one entity row per id in `scope` and intern `type_name` in
     /// `namespace`, returning the interned relation type id. Entity names are
@@ -596,15 +596,10 @@ mod relation_prereqs {
         entities: &[EntityId],
     ) -> RelationTypeId {
         let wtxn = db.write_txn().unwrap();
+        let person = crate::test_support::fixture_entity_type(&wtxn, scope.namespace_id, "Person");
         for id in entities {
             let name = format!("endpoint-{}", uuid::Uuid::from_bytes(id.to_bytes()));
-            let entity = Entity::new_active(
-                *id,
-                EntityType::PERSON_ID,
-                name.clone(),
-                normalize_name(&name),
-                1,
-            );
+            let entity = Entity::new_active(*id, person, name.clone(), normalize_name(&name), 1);
             entity_put_named(
                 &wtxn,
                 &crate::tables::entity_mention::fixture_entity_keys(),

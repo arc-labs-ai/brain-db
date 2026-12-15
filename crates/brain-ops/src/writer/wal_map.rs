@@ -1561,6 +1561,7 @@ mod tests {
             relation_type: RelationTypeId::from(7),
             from_entity: EntityId::new(),
             to_entity: EntityId::new(),
+            open_label: None,
             properties_blob: vec![],
             confidence: 0.9,
             polarity: Polarity::Affirmed,

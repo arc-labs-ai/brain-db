@@ -200,11 +200,7 @@ predicate_intern_or_get(wtxn, scope, name, 0, now) -> PredicateId
 relation_type_intern_or_get(wtxn, scope, name, 0, now) -> RelationTypeId
 ```
 
-An unknown predicate or relation type is **coined**, not refused. Predicates
-are an open vocabulary by design (see
-[`../03_schema/06_system_schema.md`](../03_schema/06_system_schema.md)); only
-five `behavior_*` predicates are seeded, and domain predicates are deliberately
-not.
+An unknown predicate or relation type is **coined**, not refused. The [system schema](../03_schema/06_system_schema.md) supplies an open vocabulary and a generic graph type.
 
 ## 4. Auto-creation policy, and the merge-review queue
 

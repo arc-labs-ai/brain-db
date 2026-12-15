@@ -29,7 +29,7 @@ Brain stores four record types in one unified database:
 | **Memory** | Raw episodic / semantic / consolidated experience text + 384-d embedding | `MemoryId` — packed `(shard, slot, version)` |
 | **Entity** | Canonical nouns — Person, Organization, Project, Place… | `EntityId` — UUIDv7 |
 | **Statement** | Typed claims about entities — Fact, Preference, Event, Attribute, Relation, Directive, or a workspace-declared kind — with provenance and confidence | `StatementId` — UUIDv7 |
-| **Relation** | Typed binary edges between entities (`reports_to`, `works_at`, …) | `RelationId` — UUIDv7 |
+| **Relation** | Typed binary edges between entities (`managed_by`, `works_at`, …) | `RelationId` — UUIDv7 |
 
 All four are stored in the same per-shard redb + HNSW + tantivy stack. They share one wire protocol, one schema model, one extractor pipeline, one query path. There is no separate "typed graph" sitting on top of a "memory layer" — the four record types are co-equal nouns in one DB. Statements and Relations cite Memories as evidence; that's a `Vec<MemoryId>` field, not a layer boundary.
 

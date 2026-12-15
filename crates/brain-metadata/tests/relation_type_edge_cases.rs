@@ -106,7 +106,7 @@ fn unicode_letter_in_name_is_rejected() {
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
     let err =
-        relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "reports_to\u{0301}", 0, 0)
+        relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "managed_by\u{0301}", 0, 0)
             .unwrap_err();
     assert_invalid(err);
 }
@@ -199,16 +199,16 @@ fn same_name_different_namespaces_are_independent_types() {
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
     let a =
-        relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "reports_to", 0, 0).unwrap();
-    let b = relation_type_intern_or_get(&wtxn, DeclScope::base("crm"), "reports_to", 0, 0).unwrap();
+        relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "managed_by", 0, 0).unwrap();
+    let b = relation_type_intern_or_get(&wtxn, DeclScope::base("crm"), "managed_by", 0, 0).unwrap();
     wtxn.commit().unwrap();
     assert_ne!(a, b);
 
     let rtxn = db.begin_read().unwrap();
-    let a_row = relation_type_lookup_by_qname(&rtxn, DeclScope::base("acme"), "reports_to")
+    let a_row = relation_type_lookup_by_qname(&rtxn, DeclScope::base("acme"), "managed_by")
         .unwrap()
         .unwrap();
-    let b_row = relation_type_lookup_by_qname(&rtxn, DeclScope::base("crm"), "reports_to")
+    let b_row = relation_type_lookup_by_qname(&rtxn, DeclScope::base("crm"), "managed_by")
         .unwrap()
         .unwrap();
     assert_eq!(a_row.id, a);

@@ -19,7 +19,7 @@
       115,
       115
     ],
-    "relation_type_filter": "org:reports_to",
+    "relation_type_filter": "org:managed_by",
     "time_range_start_unix_nanos": 1767218400000000000,
     "time_range_end_unix_nanos": 1767227400000000000,
     "include_superseded": false,

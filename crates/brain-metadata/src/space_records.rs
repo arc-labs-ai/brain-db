@@ -2369,7 +2369,6 @@ mod space_encode_commit {
         use super::*;
         use crate::entity::types::{entity_type_list_scoped, entity_type_lookup_rtxn};
         use crate::relation::types::relation_type_lookup_by_qname;
-        use crate::schema::predicate::predicate_lookup_by_qname;
         use crate::schema::store::schema_active;
         use crate::system_schema::{seed_system_schema_in, SYSTEM_SCHEMA_NAMESPACE};
         use crate::tables::{
@@ -2453,6 +2452,9 @@ mod space_encode_commit {
                     ENTITY_TYPES_TABLE.name(),
                     ENTITY_TYPES_BY_SCOPE_TABLE.name(),
                     ENTITY_TYPE_ID_CURSOR_TABLE.name(),
+                    PREDICATES_TABLE.name(),
+                    PREDICATES_BY_SCOPE_TABLE.name(),
+                    PREDICATE_ID_HIGH_WATER_TABLE.name(),
                     KINDS_TABLE.name(),
                     KINDS_BY_BYTE_TABLE.name(),
                     KIND_BYTE_CURSOR_TABLE.name()
@@ -2484,9 +2486,6 @@ mod space_encode_commit {
 
             let brain = DeclScope::space(SYSTEM_SCHEMA_NAMESPACE, SPACE);
             assert_eq!(schema_active(&txn, brain).unwrap(), Some(1));
-            assert!(predicate_lookup_by_qname(&txn, brain, "behavior_tone")
-                .unwrap()
-                .is_some());
             assert!(relation_type_lookup_by_qname(&txn, brain, "related_to")
                 .unwrap()
                 .is_some());

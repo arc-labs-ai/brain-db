@@ -20,12 +20,16 @@ carry an open proposed type or no type when a user declaration is unavailable.
 A detected label is evidence for a span and does not by itself declare its
 type. A surface without grounded entity evidence can remain a cited literal.
 
-The full system namespace also holds predicates for explicitly authored
-procedural statements and relation types for explicit graph writes. The
-authored procedure path resolves its predicates by qualified name.
-These declarations do not supply extraction predicates or automatic
-relation-type choices. Authorized callers can read the system declarations
-through `SCHEMA_GET` in namespace `brain`.
+The system namespace adds one generic relation type, `brain:related_to`.
+The three detector groups and two extractors supply the extraction baseline.
+Authorized callers can inspect the declarations through `SCHEMA_GET` in
+namespace `brain`.
+
+Authored relation writes use active user relation types when present. An
+unmatched relation surface with a definition uses `brain:related_to` and
+retains the surface, definition and caller's endpoint order. Authored
+procedures use the active user predicate or an open preference predicate in
+their own space.
 
 ## 2. Fixed assertion structure
 

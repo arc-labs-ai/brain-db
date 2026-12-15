@@ -43,6 +43,9 @@ fn scope() -> RowScope {
 fn open_db() -> (tempfile::TempDir, MetadataDb) {
     let dir = tempfile::tempdir().unwrap();
     let db = MetadataDb::open(dir.path().join("md.redb")).unwrap();
+    let txn = db.write_txn().unwrap();
+    brain_metadata::test_support::fixture_entity_type(&txn, scope().namespace_id, "Person");
+    txn.commit().unwrap();
     (dir, db)
 }
 
@@ -505,7 +508,7 @@ fn many_to_one_supersedes_prior_from_side() {
     let a = make_entity(&db, "mto-a");
     let b = make_entity(&db, "mto-b");
     let c = make_entity(&db, "mto-c");
-    let t = intern_type(&db, "reports_to_bk", Cardinality::ManyToOne, false);
+    let t = intern_type(&db, "managed_by_bk", Cardinality::ManyToOne, false);
 
     try_create(&db, &fresh_rel(t, a, b, false));
     try_create(&db, &fresh_rel(t, a, c, false)); // same `from` — supersedes

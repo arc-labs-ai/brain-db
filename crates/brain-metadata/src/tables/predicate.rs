@@ -5,9 +5,8 @@
 //! owns outright — `retention_seconds` and `is_volatile`. A
 //! `predicates_by_scope` index
 //! resolves `(space, qname)` to a `PredicateId`. The schema DSL
-//! populates user predicates at `SCHEMA_UPLOAD` time; the system schema
-//! seeds the five `behavior_*` predicates, and every other predicate is
-//! interned on demand from an open-vocabulary write.
+//! populates user predicates at `SCHEMA_UPLOAD` time. Open-vocabulary
+//! writes intern predicate keys on demand.
 
 use crate::impl_redb_rkyv_value;
 use brain_core::PredicateId;
@@ -355,7 +354,7 @@ mod tests {
         let pred = Predicate {
             id: PredicateId::from(7),
             namespace: "acme".into(),
-            name: "reports_to".into(),
+            name: "managed_by".into(),
             kind_constraint: Some(StatementKind::Fact),
             object_type_constraint_byte: 1,
             object_entity_type_id: 5,
@@ -374,7 +373,7 @@ mod tests {
             let mut t = wtxn.open_table(PREDICATES_TABLE).unwrap();
             t.insert(&row.predicate_id, &row).unwrap();
             let mut q = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
-            q.insert(&(SPACE_BASE, "acme:reports_to"), &row.predicate_id)
+            q.insert(&(SPACE_BASE, "acme:managed_by"), &row.predicate_id)
                 .unwrap();
         }
         wtxn.commit().unwrap();
@@ -390,7 +389,7 @@ mod tests {
 
         let q = rtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
         let at_base = q
-            .get(&(SPACE_BASE, "acme:reports_to"))
+            .get(&(SPACE_BASE, "acme:managed_by"))
             .unwrap()
             .unwrap()
             .value();

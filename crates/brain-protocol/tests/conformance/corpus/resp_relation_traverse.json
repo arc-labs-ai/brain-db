@@ -154,7 +154,7 @@
                   114,
                   114
                 ],
-                "relation_type": "org:reports_to",
+                "relation_type": "org:managed_by",
                 "assertion_id": {
                   "memory_id": 554597137599862185103829696512,
                   "generation": 3,

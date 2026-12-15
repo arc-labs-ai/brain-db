@@ -164,6 +164,35 @@ async fn start_in_space() -> Space {
             if opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
         "SPACE_CREATE failed: {body:?}"
     );
+    let (_, upload) = round_trip(
+        &mut client,
+        95,
+        RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+            schema_document: r#"namespace test
+define entity_type Person {}
+define relation_type managed_by {
+    from: Person
+    to: Person
+    cardinality: many-to-one
+}
+define relation_type collaborated_with {
+    from: Person
+    to: Person
+    cardinality: many-to-many
+    symmetric: true
+}
+"#
+            .into(),
+            dry_run: false,
+            act_as: None,
+            scope: brain_protocol::SchemaScope::Space,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&upload, ResponseBody::SchemaUpload(result) if result.validation_errors.is_empty()),
+        "{upload:?}"
+    );
     let (opcode, body) = round_trip(
         &mut client,
         99,
@@ -230,6 +259,7 @@ fn create_request(
 ) -> RelationCreateRequest {
     RelationCreateRequest {
         relation_type: relation_type.into(),
+        definition: None,
         from_entity: from,
         to_entity: to,
         properties_blob: Vec::new(),
@@ -364,7 +394,7 @@ fn assert_tombstoned(op: u16, body: ResponseBody) {
 // Tests
 // ---------------------------------------------------------------------------
 
-/// An asymmetric relation (`brain:reports_to`) round-trips with its evidence;
+/// An asymmetric relation (`test:managed_by`) round-trips with its evidence;
 /// relation properties are refused on a space and write nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn create_asymmetric_round_trips_and_properties_are_refused() {
@@ -377,7 +407,7 @@ async fn create_asymmetric_round_trips_and_properties_are_refused() {
     let a = make_entity(&mut client, 1, "A-asym").await;
     let b = make_entity(&mut client, 3, "B-asym").await;
 
-    let mut with_properties = create_request("brain:reports_to", a, b, memory);
+    let mut with_properties = create_request("test:managed_by", a, b, memory);
     with_properties.properties_blob = b"since=2024-03-01".to_vec();
     let (op, body) = round_trip(&mut client, 5, RequestBody::RelationCreate(with_properties)).await;
     assert_error(
@@ -392,15 +422,13 @@ async fn create_asymmetric_round_trips_and_properties_are_refused() {
         other => panic!("{other:?}"),
     }
 
-    let rel_id = create_relation(
-        &mut client,
-        9,
-        create_request("brain:reports_to", a, b, memory),
-    )
-    .await;
+    let mut declared = create_request("test:managed_by", a, b, memory);
+    declared.definition = Some("works under the supervision of".into());
+    let rel_id = create_relation(&mut client, 9, declared).await;
     let relation = get_relation(&mut client, 11, rel_id).await;
     assert_eq!(relation.identity.relation_id, rel_id);
-    assert_eq!(relation.identity.relation_type, "brain:reports_to");
+    assert_eq!(relation.identity.relation_type, "test:managed_by");
+    assert!(relation.identity.open_label.is_none());
     assert_eq!(relation.from_entity, a);
     assert_eq!(relation.to_entity, b);
     assert_eq!(relation.polarity, Polarity::Positive);
@@ -522,44 +550,76 @@ fn assert_invalid_interval(op: u16, body: ResponseBody) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn create_unknown_relation_type_returns_error() {
+async fn undeclared_relation_uses_generic_type_with_its_open_label() {
     let Space {
         server,
         mut client,
         memory,
     } = start_in_space().await;
-    let a = make_entity(&mut client, 1, "A-unk").await;
-    let b = make_entity(&mut client, 3, "B-unk").await;
+    let a = make_entity(&mut client, 1, "Open A").await;
+    let b = make_entity(&mut client, 3, "Open B").await;
 
     let (op, body) = round_trip(
         &mut client,
         5,
-        // The seeded `brain:` namespace is strict, so an undeclared relation
-        // type there is rejected.
-        RequestBody::RelationCreate(create_request("brain:does_not_exist", a, b, memory)),
+        RequestBody::RelationCreate(create_request("test:unlisted", a, b, memory)),
     )
     .await;
-    assert_eq!(
-        op,
-        Opcode::Error.as_u16(),
-        "an undeclared relation type in the strict brain: namespace is refused: {body:?}"
-    );
     assert_field_error(op, body, "relation type", "relation_type");
 
-    // The refusal registered no type: a declared one still writes.
-    let declared = create_relation(
+    let mut authored = create_request("made room for", a, b, memory);
+    authored.definition = Some("reserved space for another person".into());
+    let id = create_relation(&mut client, 7, authored.clone()).await;
+    let row = get_relation(&mut client, 9, id).await;
+    assert_eq!(row.identity.relation_type, "brain:related_to");
+    let label = row.identity.open_label.unwrap();
+    assert_eq!(label.text, "made room for");
+    assert_eq!(label.definition, "reserved space for another person");
+    assert_eq!((row.from_entity, row.to_entity), (a, b));
+    assert_eq!(create_relation(&mut client, 11, authored.clone()).await, id);
+    authored.definition = Some("cleared a path for another person".into());
+    assert_ne!(create_relation(&mut client, 13, authored.clone()).await, id);
+
+    authored.definition = Some("x".repeat(257));
+    let (op, body) = round_trip(&mut client, 15, RequestBody::RelationCreate(authored)).await;
+    assert_error(
+        op,
+        body,
+        ErrorCodeWire::InvalidArgument,
+        "relation definition",
+    );
+
+    let mut replacement = create_request("brain:related_to", a, b, memory);
+    replacement.definition = Some("an updated definition".into());
+    let (op, refusal) = round_trip(
         &mut client,
-        7,
-        create_request("brain:related_to", a, b, memory),
+        17,
+        RequestBody::RelationSupersede(RelationSupersedeRequest {
+            old_relation_id: id,
+            new_relation: replacement.clone(),
+            act_as: None,
+        }),
     )
     .await;
-    assert_eq!(
-        get_relation(&mut client, 9, declared)
-            .await
-            .identity
-            .relation_type,
-        "brain:related_to"
-    );
+    assert_error(op, refusal, ErrorCodeWire::InvalidArgument, "inherits");
+    replacement.definition = None;
+    let (_, superseded) = round_trip(
+        &mut client,
+        19,
+        RequestBody::RelationSupersede(RelationSupersedeRequest {
+            old_relation_id: id,
+            new_relation: replacement,
+            act_as: None,
+        }),
+    )
+    .await;
+    let ResponseBody::RelationSupersede(superseded) = superseded else {
+        panic!("supersede failed: {superseded:?}");
+    };
+    let replaced = get_relation(&mut client, 21, superseded.new_relation_id).await;
+    assert_eq!(replaced.identity.open_label, Some(label));
+    assert_eq!((replaced.from_entity, replaced.to_entity), (a, b));
+
     server.stop().await;
 }
 
@@ -602,7 +662,7 @@ async fn create_symmetric_canonicalises() {
     let rel_id = create_relation(
         &mut client,
         5,
-        create_request("brain:co_authored", caller_from, caller_to, memory),
+        create_request("test:collaborated_with", caller_from, caller_to, memory),
     )
     .await;
     let relation = get_relation(&mut client, 7, rel_id).await;
@@ -624,20 +684,20 @@ async fn create_many_to_one_auto_supersedes() {
     let alice = make_entity(&mut client, 3, "alice").await;
     let bob = make_entity(&mut client, 5, "bob").await;
 
-    // First relation: priya reports_to alice.
+    // First relation: priya managed_by alice.
     create_relation(
         &mut client,
         7,
-        create_request("brain:reports_to", priya, alice, memory),
+        create_request("test:managed_by", priya, alice, memory),
     )
     .await;
 
-    // Second relation: priya reports_to bob — auto-supersedes the
+    // Second relation: priya managed_by bob — auto-supersedes the
     // first (ManyToOne on `from` side).
     create_relation(
         &mut client,
         9,
-        create_request("brain:reports_to", priya, bob, memory),
+        create_request("test:managed_by", priya, bob, memory),
     )
     .await;
 
@@ -647,7 +707,7 @@ async fn create_many_to_one_auto_supersedes() {
         11,
         RequestBody::RelationListFrom(RelationListFromRequest {
             from_entity: priya,
-            relation_type_filter: "brain:reports_to".into(),
+            relation_type_filter: "test:managed_by".into(),
             time_range_start_unix_nanos: 0,
             time_range_end_unix_nanos: 0,
             include_superseded: false,
@@ -833,7 +893,7 @@ async fn list_to_filters_by_type() {
     create_relation(
         &mut client,
         9,
-        create_request("brain:reports_to", c, b, memory),
+        create_request("test:managed_by", c, b, memory),
     )
     .await;
 
@@ -842,7 +902,7 @@ async fn list_to_filters_by_type() {
         11,
         RequestBody::RelationListTo(RelationListToRequest {
             to_entity: b,
-            relation_type_filter: "brain:reports_to".into(),
+            relation_type_filter: "test:managed_by".into(),
             time_range_start_unix_nanos: 0,
             time_range_end_unix_nanos: 0,
             include_superseded: false,
@@ -879,7 +939,7 @@ async fn traverse_one_hop() {
     create_relation(
         &mut client,
         5,
-        create_request("brain:reports_to", a, b, memory),
+        create_request("test:managed_by", a, b, memory),
     )
     .await;
 
@@ -915,17 +975,17 @@ async fn traverse_two_hop() {
     let b = make_entity(&mut client, 3, "b-tr2").await;
     let c = make_entity(&mut client, 5, "c-tr2").await;
 
-    // A → B and B → C via brain:reports_to (asymmetric chain).
+    // A → B and B → C via test:managed_by (asymmetric chain).
     let ab = create_relation(
         &mut client,
         7,
-        create_request("brain:reports_to", a, b, memory),
+        create_request("test:managed_by", a, b, memory),
     )
     .await;
     create_relation(
         &mut client,
         9,
-        create_request("brain:reports_to", b, c, memory),
+        create_request("test:managed_by", b, c, memory),
     )
     .await;
 
@@ -949,7 +1009,7 @@ async fn traverse_two_hop() {
     let (op, body) = round_trip(
         &mut client,
         11,
-        traverse(a, vec!["brain:reports_to".into()], 2),
+        traverse(a, vec!["test:managed_by".into()], 2),
     )
     .await;
     assert_two_paths(op, body);
@@ -960,7 +1020,7 @@ async fn traverse_two_hop() {
     let (op, body) = round_trip(
         &mut client,
         15,
-        traverse(a, vec!["brain:reports_to".into()], 2),
+        traverse(a, vec!["test:managed_by".into()], 2),
     )
     .await;
     assert_eq!(op, Opcode::RelationTraverseResp.as_u16());

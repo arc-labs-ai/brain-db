@@ -389,6 +389,7 @@ async fn seed(client: &mut Client, space: Space) -> Seeded {
     let relation = match client
         .call(RequestBody::RelationCreate(RelationCreateRequest {
             relation_type: RELATED_TO.into(),
+            definition: None,
             from_entity: alice,
             to_entity: bob,
             properties_blob: Vec::new(),

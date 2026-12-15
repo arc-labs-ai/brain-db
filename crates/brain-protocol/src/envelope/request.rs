@@ -151,7 +151,7 @@ pub enum RequestBody {
     QueryTrace(QueryTraceRequest),
 
     // Procedural-memory materialization. Reads an space's stored
-    // `brain:behavior_*` Preferences and renders a system block for
+    // textual Preference claims and renders a system block for
     // LLM prompt injection.
     MaterializeProcedural(MaterializeProceduralRequest),
 
@@ -1391,6 +1391,7 @@ mod tests {
 
         let relation_create = RequestBody::RelationCreate(RelationCreateRequest {
             relation_type: "r".into(),
+            definition: None,
             from_entity: sample_uuid(1),
             to_entity: sample_uuid(2),
             properties_blob: Vec::new(),
@@ -1502,6 +1503,7 @@ mod tests {
 
         let relation_create = RelationCreateRequest {
             relation_type: "r".into(),
+            definition: None,
             from_entity: sample_uuid(1),
             to_entity: sample_uuid(2),
             properties_blob: Vec::new(),

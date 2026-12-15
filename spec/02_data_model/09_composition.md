@@ -77,7 +77,7 @@ The query engine supports queries that span all four record types:
 
 - "Get the memories that supported this Fact" → Statement → evidence list → fetch Memories.
 - "Find recent memories mentioning Priya" → Entity → mention index → Memories with timestamp filter.
-- "Find statements about anyone who reports to Priya" → Entity (Priya) → Relations (reports_to, reverse) → Entities (subordinates) → Statements (subjects in subordinate set).
+- "Find statements about anyone who reports to Priya" → Entity (Priya) → Relations (managed_by, reverse) → Entities (subordinates) → Statements (subjects in subordinate set).
 
 The planner ([12. Query Optimizer](../12_query_optimizer/00_purpose.md)) plans cross-layer queries by composing per-layer retrievers and joins.
 
@@ -232,7 +232,7 @@ Two things are worth borrowing:
 
 1. **The triple as an API abstraction.** When a user writes a Fact, they think `(Priya, role, "engineering manager")`. A client constructs this shape. Internally it becomes a property-graph edge or node-with-property.
 
-2. **URI-style identifiers for predicates.** Brain uses namespaced predicate strings like `brain:prefers` or `crm:reports_to` to avoid collisions. This is RDF's convention and it's good.
+2. **URI-style identifiers for predicates.** Brain uses namespaced predicate strings like `brain:prefers` or `crm:managed_by` to avoid collisions. This is RDF's convention and it's good.
 
 Brain does *not* keep:
 

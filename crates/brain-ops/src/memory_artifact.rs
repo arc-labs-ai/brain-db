@@ -2696,7 +2696,7 @@ mod tests {
                 edges: vec![
                     edge(priya, updates, "brain:prefers"),
                     edge(priya, nil, "brain:works_at"),
-                    edge(nil, priya, "brain:reports_to"),
+                    edge(nil, priya, "example:managed_by"),
                 ],
             });
         })

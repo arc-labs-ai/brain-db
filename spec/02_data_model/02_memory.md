@@ -556,7 +556,7 @@ Brain considered:
 - **Two kinds (episodic, semantic).** Closer to classical cognitive science. Loses the explicit category for "things Brain noticed", which is what `Consolidated` represents.
 - **Many kinds** (working, autobiographical, procedural, declarative, etc.). Most of the additional categories don't have clear operational distinctions in Brain.
 
-Procedural memory is the one candidate with a real operational distinction, and Brain expresses it without a memory kind: the five seeded `brain:behavior_*` predicates hold an agent's standing behaviour, and `MATERIALIZE_PROCEDURAL` renders them as a system-prompt block. It is a statement-level vocabulary, not a fourth memory kind.
+Procedural memory is the one candidate with a real operational distinction, and Brain expresses it without a memory kind: textual preferences under user-declared or open predicates hold an agent's standing behaviour, and `MATERIALIZE_PROCEDURAL` renders them as a system-prompt block. It is a statement-level vocabulary, not a fourth memory kind.
 
 The chosen three are two from classical theory plus one operational category for Brain-derived patterns. They map onto distinct decay profiles and distinct creation paths.
 

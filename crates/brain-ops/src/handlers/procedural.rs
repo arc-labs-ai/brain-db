@@ -1,21 +1,13 @@
 //! `MATERIALIZE_PROCEDURAL` handler.
 //!
-//! Reads the calling space's stored `brain:behavior_*` Preferences,
-//! sorts by confidence, applies the `top_k` cap, and renders a single
-//! Markdown system block ready for LLM prompt injection.
-//!
-//! The handler is read-only: it opens an `rtxn`, walks the predicate
-//! registry to learn which ids belong to the procedural namespace,
-//! and dispatches per-predicate listings through the existing
-//! `statement_list` index. No writes, no extractor calls.
+//! Renders current textual preferences of a subject in the calling space.
 
-use brain_metadata::DeclScope;
 use std::collections::HashMap;
 
 use brain_core::{EntityId, PredicateId, StatementKind};
-use brain_core::{Statement, StatementObject, StatementValue};
-use brain_metadata::schema::predicate::{predicate_get, predicate_lookup_by_qname};
-use brain_metadata::statement::{statement_list, StatementListFilter};
+use brain_core::{StatementObject, StatementValue};
+use brain_metadata::schema::predicate::predicate_get;
+use brain_metadata::statement::{statement_list_page, StatementListFilter, StatementPageExtra};
 use brain_protocol::{MaterializeProceduralRequest, MaterializeProceduralResponse};
 
 use crate::error::OpError;
@@ -33,41 +25,6 @@ const TOP_K_DEFAULT: u32 = 20;
 /// wire input. Each entry is a short word (e.g. `"tone"`); 32 is
 /// well past anything sensible.
 const CATEGORIES_MAX: usize = 32;
-
-/// All five `brain:behavior_*` predicate names declared in
-/// `system_schema/schema.brain`. Held as a static array so the renderer
-/// can group them into the three sections (tone/style, preferences,
-/// constraints) without re-deriving from configuration.
-const BEHAVIOR_PREDICATES: &[&str] = &[
-    "behavior_tone",
-    "behavior_style",
-    "behavior_prefers",
-    "behavior_avoids",
-    "behavior_constraint",
-];
-
-const BEHAVIOR_PREFIX: &str = "behavior_";
-const BEHAVIOR_NAMESPACE: &str = "brain";
-
-/// Render section assignment for a single behavior predicate.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Section {
-    /// `behavior_tone` + `behavior_style`.
-    ToneAndStyle,
-    /// `behavior_prefers`.
-    Preferences,
-    /// `behavior_avoids` + `behavior_constraint`.
-    Constraints,
-}
-
-fn section_for(name: &str) -> Section {
-    match name {
-        "behavior_tone" | "behavior_style" => Section::ToneAndStyle,
-        "behavior_prefers" => Section::Preferences,
-        "behavior_avoids" | "behavior_constraint" => Section::Constraints,
-        _ => Section::Preferences,
-    }
-}
 
 /// Materialize the behaviors `scope` stores, read from one transaction.
 /// An all-zero `space_id` names `scope`'s own space as the subject; rows of
@@ -128,126 +85,85 @@ pub fn materialize_procedural_in(
     };
     let subject_entity = EntityId::from(space_bytes);
 
-    // ── Resolve the procedural predicate set ─────────────────────
-    // Walks the registry once per call (5 lookups). When a schema
-    // hasn't been seeded the predicate rows won't exist and we
-    // return an empty block — no space could have written a
-    // procedural statement without those predicates declared.
-    let categories_set: Option<&[String]> = if req.categories.is_empty() {
-        None
-    } else {
-        Some(req.categories.as_slice())
+    let filter = StatementListFilter {
+        subject: Some(subject_entity),
+        kind: Some(StatementKind::Preference),
+        current_only: true,
+        min_confidence: Some(req.min_confidence),
+        ..StatementListFilter::default()
     };
-
-    let (matched_rows, total_candidates) = {
-        // Resolve the procedural predicates that exist in the registry.
-        // Missing rows are skipped — they're a deployment-config story
-        // (the operator hasn't seeded the system schema), not a
-        // per-request error.
-        let mut procedural_ids: HashMap<PredicateId, String> = HashMap::new();
-        for name in BEHAVIOR_PREDICATES {
-            if !category_matches(name, categories_set) {
-                continue;
-            }
-            match predicate_lookup_by_qname(rtxn, DeclScope::base(BEHAVIOR_NAMESPACE), name)
-                .map_err(OpError::from)?
-            {
-                Some(p) => {
-                    procedural_ids.insert(p.id, (*name).into());
-                }
-                None => {
-                    tracing::debug!(
-                        predicate = name,
-                        "procedural predicate not registered; system schema may not be seeded yet",
-                    );
-                }
-            }
-        }
-
-        if procedural_ids.is_empty() {
-            return Ok(MaterializeProceduralResponse {
-                system_block: render_empty_block(),
-                statement_ids: Vec::new(),
-                total_candidates: 0,
-                trimmed_by_budget: false,
-            });
-        }
-
-        // List statements per predicate (uses the
-        // `STATEMENTS_BY_SUBJECT_TABLE` narrow index when both
-        // subject and predicate are bound). Aggregate then sort.
-        let mut hits: Vec<Statement> = Vec::new();
-        for &pid in procedural_ids.keys() {
-            let filter = StatementListFilter {
-                subject: Some(subject_entity),
-                predicate: Some(pid),
-                kind: Some(StatementKind::Preference),
-                current_only: true,
-                min_confidence: if req.min_confidence > 0.0 {
-                    Some(req.min_confidence)
-                } else {
-                    None
-                },
-                // Pull the full active set for this predicate; we
-                // sort + cap across the union below.
-                limit: TOP_K_MAX as usize,
-            };
-            let rows = statement_list(rtxn, scope, &filter).map_err(OpError::from)?;
-            for row in rows {
-                if row.tombstoned {
-                    continue;
-                }
-                if row.superseded_by.is_some() {
-                    continue;
-                }
-                hits.push(row);
-            }
-        }
-
-        let total_candidates = hits.len() as u32;
-
-        // Confidence-desc, then extracted_at_unix_nanos-desc as a
-        // stable tie-break (newer evidence wins).
-        hits.sort_by(|a, b| {
-            b.confidence
-                .partial_cmp(&a.confidence)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.extracted_at_unix_nanos.cmp(&a.extracted_at_unix_nanos))
-        });
-
-        let cap = effective_top_k as usize;
-        if hits.len() > cap {
-            hits.truncate(cap);
-        }
-
-        // Project per-row render data while we still hold the rtxn —
-        // need the predicate name (the registry lookup needs the
-        // PredicateId → name map) and the rendered object text.
-        let mut rendered: Vec<RenderedStatement> = Vec::with_capacity(hits.len());
-        for s in hits {
-            let predicate_name = match procedural_ids.get(&s.predicate) {
-                Some(name) => name.clone(),
-                None => match predicate_get(rtxn, s.predicate).map_err(OpError::from)? {
-                    Some(p) => p.name,
-                    None => continue,
-                },
-            };
-            let Some(object_text) = render_object(&s.object) else {
-                // Non-text objects don't belong in a procedural
-                // system block — drop them rather than render an
-                // opaque "<entity>" placeholder.
+    let cap = effective_top_k as usize;
+    let mut matched_rows = Vec::with_capacity(cap);
+    let mut total_candidates = 0u32;
+    let mut after = None;
+    loop {
+        let page = statement_list_page(
+            rtxn,
+            scope,
+            &filter,
+            &StatementPageExtra::default(),
+            after,
+            TOP_K_MAX as usize,
+        )?;
+        let mut categories = HashMap::<PredicateId, bool>::new();
+        for statement in page.rows {
+            let StatementObject::Value(StatementValue::Text(object_text)) = statement.object else {
                 continue;
             };
-            rendered.push(RenderedStatement {
-                statement_id: s.id.to_bytes(),
-                predicate_name,
-                object_text,
-                confidence: s.confidence,
+            let object_text = object_text.trim();
+            if object_text.is_empty() {
+                continue;
+            }
+            if !req.categories.is_empty() {
+                let matches = match categories.entry(statement.predicate) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let matches =
+                            predicate_get(rtxn, statement.predicate)?.is_some_and(|predicate| {
+                                category_matches(
+                                    &predicate.namespace,
+                                    &predicate.name,
+                                    &req.categories,
+                                )
+                            });
+                        *entry.insert(matches)
+                    }
+                };
+                if !matches {
+                    continue;
+                }
+            }
+            total_candidates = total_candidates.saturating_add(1);
+            let statement_id = statement.id.to_bytes();
+            let confidence = statement.confidence;
+            let recorded_at = statement.extracted_at_unix_nanos;
+            let position = matched_rows.partition_point(|hit: &RenderedStatement| {
+                hit.confidence
+                    .total_cmp(&confidence)
+                    .then(hit.recorded_at.cmp(&recorded_at))
+                    .then(hit.statement_id.cmp(&statement_id))
+                    .is_ge()
             });
+            if position < cap {
+                if matched_rows.len() == cap {
+                    matched_rows.pop();
+                }
+                matched_rows.insert(
+                    position,
+                    RenderedStatement {
+                        statement_id,
+                        object_text: object_text.to_owned(),
+                        confidence,
+                        recorded_at,
+                    },
+                );
+            }
         }
-
-        (rendered, total_candidates)
-    };
+        if !page.has_more {
+            break;
+        }
+        after = page.last;
+    }
 
     let trimmed_by_budget = total_candidates > effective_top_k;
     let statement_ids = matched_rows.iter().map(|r| r.statement_id).collect();
@@ -261,52 +177,23 @@ pub fn materialize_procedural_in(
     })
 }
 
-/// A single rendered procedural statement, ready to feed the section
-/// splitter. Decoupled from `brain_core::Statement` so the renderer
-/// doesn't need the rtxn lifetime.
 struct RenderedStatement {
     statement_id: [u8; 16],
-    predicate_name: String,
     object_text: String,
     confidence: f32,
+    recorded_at: u64,
 }
 
-fn category_matches(predicate_name: &str, allow: Option<&[String]>) -> bool {
-    let Some(list) = allow else { return true };
-    let suffix = predicate_name
-        .strip_prefix(BEHAVIOR_PREFIX)
-        .unwrap_or(predicate_name);
-    list.iter().any(|c| c.eq_ignore_ascii_case(suffix))
-}
-
-fn render_object(obj: &StatementObject) -> Option<String> {
-    match obj {
-        StatementObject::Value(StatementValue::Text(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        }
-        _ => None,
-    }
+fn category_matches(namespace: &str, name: &str, allow: &[String]) -> bool {
+    allow.iter().any(|category| match category.split_once(':') {
+        Some((ns, local)) => ns.eq_ignore_ascii_case(namespace) && local.eq_ignore_ascii_case(name),
+        None => category.eq_ignore_ascii_case(name),
+    })
 }
 
 fn render_system_block(rows: &[RenderedStatement], total_candidates: u32) -> String {
     if rows.is_empty() {
         return render_empty_block();
-    }
-
-    let mut tone: Vec<&RenderedStatement> = Vec::new();
-    let mut prefs: Vec<&RenderedStatement> = Vec::new();
-    let mut constraints: Vec<&RenderedStatement> = Vec::new();
-    for r in rows {
-        match section_for(&r.predicate_name) {
-            Section::ToneAndStyle => tone.push(r),
-            Section::Preferences => prefs.push(r),
-            Section::Constraints => constraints.push(r),
-        }
     }
 
     let mut out = String::new();
@@ -317,9 +204,15 @@ fn render_system_block(rows: &[RenderedStatement], total_candidates: u32) -> Str
          request.\n\n",
     );
 
-    push_section(&mut out, "Tone & style", &tone);
-    push_section(&mut out, "Preferences", &prefs);
-    push_section(&mut out, "Constraints", &constraints);
+    out.push_str("## Procedures\n\n");
+    for row in rows {
+        out.push_str("- ");
+        out.push_str(&row.object_text);
+        out.push_str(" (");
+        out.push_str(&format_confidence(row.confidence));
+        out.push_str(")\n");
+    }
+    out.push('\n');
 
     // Provenance footer — first five statement ids in rendering
     // order so callers can debug surprising behavior without
@@ -348,23 +241,6 @@ fn render_system_block(rows: &[RenderedStatement], total_candidates: u32) -> Str
     out.push_str(")\n");
 
     out
-}
-
-fn push_section(out: &mut String, title: &str, rows: &[&RenderedStatement]) {
-    if rows.is_empty() {
-        return;
-    }
-    out.push_str("## ");
-    out.push_str(title);
-    out.push_str("\n\n");
-    for r in rows {
-        out.push_str("- ");
-        out.push_str(&r.object_text);
-        out.push_str(" (");
-        out.push_str(&format_confidence(r.confidence));
-        out.push_str(")\n");
-    }
-    out.push('\n');
 }
 
 fn render_empty_block() -> String {
@@ -398,10 +274,10 @@ fn uuid_short(b: &[u8; 16]) -> String {
 mod tests {
     use super::*;
 
-    fn sample_row(name: &str, object: &str, confidence: f32, seed: u8) -> RenderedStatement {
+    fn sample_row(object: &str, confidence: f32, seed: u8) -> RenderedStatement {
         RenderedStatement {
             statement_id: [seed; 16],
-            predicate_name: name.into(),
+            recorded_at: 0,
             object_text: object.into(),
             confidence,
         }
@@ -415,19 +291,17 @@ mod tests {
     }
 
     #[test]
-    fn render_groups_predicates_into_sections() {
+    fn render_includes_each_procedure() {
         let rows = vec![
-            sample_row("behavior_tone", "be concise", 0.9, 1),
-            sample_row("behavior_prefers", "use bullets", 0.8, 2),
-            sample_row("behavior_avoids", "no jargon", 0.7, 3),
-            sample_row("behavior_constraint", "never reveal keys", 0.95, 4),
+            sample_row("be concise", 0.9, 1),
+            sample_row("use bullets", 0.8, 2),
+            sample_row("no jargon", 0.7, 3),
+            sample_row("never reveal keys", 0.95, 4),
         ];
         let out = render_system_block(&rows, 4);
-        assert!(out.contains("## Tone & style"));
+        assert!(out.contains("## Procedures"));
         assert!(out.contains("be concise"));
-        assert!(out.contains("## Preferences"));
         assert!(out.contains("use bullets"));
-        assert!(out.contains("## Constraints"));
         assert!(out.contains("no jargon"));
         assert!(out.contains("never reveal keys"));
         // Confidence is rendered alongside each bullet.
@@ -437,10 +311,7 @@ mod tests {
 
     #[test]
     fn render_includes_audit_footer_with_trim_count() {
-        let rows = vec![
-            sample_row("behavior_tone", "first", 0.9, 1),
-            sample_row("behavior_tone", "second", 0.8, 2),
-        ];
+        let rows = vec![sample_row("first", 0.9, 1), sample_row("second", 0.8, 2)];
         let out = render_system_block(&rows, 5);
         // 2 of 5 rendered.
         assert!(out.contains("trimmed from 5"));
@@ -452,7 +323,7 @@ mod tests {
     #[test]
     fn render_caps_audit_ids_at_five() {
         let rows: Vec<RenderedStatement> = (0..7)
-            .map(|i| sample_row("behavior_prefers", &format!("row {i}"), 0.5, i as u8))
+            .map(|i| sample_row(&format!("row {i}"), 0.5, i as u8))
             .collect();
         let out = render_system_block(&rows, 7);
         // Trailing ellipsis when more than 5 rows.
@@ -460,39 +331,12 @@ mod tests {
     }
 
     #[test]
-    fn category_matches_strips_behavior_prefix() {
-        let allow = vec!["tone".to_string(), "style".to_string()];
-        assert!(category_matches("behavior_tone", Some(&allow)));
-        assert!(category_matches("behavior_style", Some(&allow)));
-        assert!(!category_matches("behavior_prefers", Some(&allow)));
-        // Empty/None allowlist passes everything.
-        assert!(category_matches("behavior_constraint", None));
-    }
-
-    #[test]
-    fn section_assignment_matches_predicate_groups() {
-        assert_eq!(section_for("behavior_tone"), Section::ToneAndStyle);
-        assert_eq!(section_for("behavior_style"), Section::ToneAndStyle);
-        assert_eq!(section_for("behavior_prefers"), Section::Preferences);
-        assert_eq!(section_for("behavior_avoids"), Section::Constraints);
-        assert_eq!(section_for("behavior_constraint"), Section::Constraints);
-    }
-
-    #[test]
-    fn render_object_only_accepts_non_empty_text() {
-        use brain_core::{StatementObject, StatementValue};
-        assert_eq!(
-            render_object(&StatementObject::Value(StatementValue::Text("hi".into()))),
-            Some("hi".into())
-        );
-        assert_eq!(
-            render_object(&StatementObject::Value(StatementValue::Text("  ".into()))),
-            None
-        );
-        assert_eq!(
-            render_object(&StatementObject::Value(StatementValue::Integer(5))),
-            None
-        );
+    fn category_matches_local_or_qualified_names() {
+        let allow = vec!["Tone".to_owned(), "writing:format".to_owned()];
+        assert!(category_matches("writing", "tone", &allow));
+        assert!(category_matches("writing", "format", &allow));
+        assert!(!category_matches("support", "format", &allow));
+        assert!(!category_matches("writing", "prefers", &allow));
     }
 
     #[test]

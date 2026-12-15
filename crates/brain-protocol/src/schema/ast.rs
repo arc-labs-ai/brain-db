@@ -715,7 +715,7 @@ mod tests {
                     retention: None,
                 }),
                 SchemaItem::RelationType(RelationTypeDef {
-                    name: "reports_to".into(),
+                    name: "managed_by".into(),
                     from_type: "Person".into(),
                     to_type: "Person".into(),
                     cardinality: CardinalityAst::ManyToOne,

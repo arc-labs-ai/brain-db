@@ -1600,6 +1600,15 @@ impl GraphRequest {
             Self::Relation { request, evidence } => {
                 hasher.update(b"R");
                 put(&mut hasher, request.relation_type.as_bytes());
+                match &request.definition {
+                    Some(definition) => {
+                        hasher.update(&[1]);
+                        put(&mut hasher, definition.as_bytes());
+                    }
+                    None => {
+                        hasher.update(&[0]);
+                    }
+                }
                 hasher.update(&request.from_entity);
                 hasher.update(&request.to_entity);
                 hasher.update(&(evidence.len() as u32).to_le_bytes());
@@ -1675,9 +1684,18 @@ impl GraphRequest {
             return Err(OpError::Internal("not a RELATION_CREATE".into()));
         };
         let optional = |value: u64| (value != 0).then_some(value);
-        DerivedRelation::new(
+        let relation_type = QualifiedName::parse(&request.relation_type)
+            .or_else(|error| {
+                if request.definition.is_some() {
+                    QualifiedName::parse("brain:related_to")
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(invalid_graph)?;
+        let relation = DerivedRelation::new(
             id,
-            QualifiedName::parse(&request.relation_type).map_err(invalid_graph)?,
+            relation_type,
             DerivedNode::Existing(EntityId::from(request.from_entity)),
             DerivedNode::Existing(EntityId::from(request.to_entity)),
             request.confidence,
@@ -1686,7 +1704,13 @@ impl GraphRequest {
             optional(request.valid_from_unix_nanos),
             optional(request.valid_to_unix_nanos),
         )
-        .map_err(invalid_graph)
+        .map_err(invalid_graph)?;
+        match &request.definition {
+            Some(definition) => relation
+                .with_open_label(request.relation_type.clone(), definition.clone())
+                .map_err(invalid_graph),
+            None => Ok(relation),
+        }
     }
 
     /// The id a recorded request answers: the entity its name resolves to, or

@@ -1108,6 +1108,21 @@ async fn space_refusal_unsupported_exact_space() {
 async fn space_refusal_relation_properties() {
     let data = tempfile::tempdir().expect("test data directory");
     let (server, mut owner) = start_active_space(data.path()).await;
+    let (_, upload) = round_trip(
+        &mut owner,
+        101,
+        RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+            schema_document: "namespace test\ndefine entity_type Person {}".into(),
+            dry_run: false,
+            act_as: None,
+            scope: brain_protocol::SchemaScope::Space,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&upload, ResponseBody::SchemaUpload(result) if result.validation_errors.is_empty()),
+        "{upload:?}"
+    );
     let (opcode, body) = round_trip(
         &mut owner,
         3,
@@ -1149,7 +1164,8 @@ async fn space_refusal_relation_properties() {
         entities.push(entity.entity_id);
     }
     let create = RelationCreateRequest {
-        relation_type: "brain:reports_to".into(),
+        relation_type: "brain:related_to".into(),
+        definition: None,
         from_entity: entities[0],
         to_entity: entities[1],
         properties_blob: vec![],

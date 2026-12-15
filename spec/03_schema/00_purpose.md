@@ -91,7 +91,7 @@ define predicate scheduled {
 
 # ─── Relations ────────────────────────────────────────────────
 
-define relation_type reports_to {
+define relation_type managed_by {
     from: Person
     to: Person
     cardinality: many-to-one
@@ -140,7 +140,7 @@ define extractor preferences {
 
 define extractor reporting_lines {
     kind: classifier
-    target: relation reports_to
+    target: relation managed_by
     trigger: on encode where memory.text matches ".*report.*to.*"
     model: "brain-reporting-line-classifier"
     confidence_threshold: 0.8

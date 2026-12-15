@@ -757,6 +757,7 @@ fn sample_statement_create() -> StatementCreateRequest {
 fn sample_relation_create() -> RelationCreateRequest {
     RelationCreateRequest {
         relation_type: "org:mentors".into(),
+        definition: None,
         from_entity: EID,
         to_entity: SPACE,
         properties_blob: Vec::new(),
@@ -871,6 +872,7 @@ fn sample_typed_relation_identity(
         relation_id,
         relation_type: relation_type.into(),
         assertion_id,
+        open_label: None,
     }
 }
 
@@ -1782,6 +1784,16 @@ fn corpus() -> Vec<Case> {
         "req_relation_create",
         RequestBody::RelationCreate(sample_relation_create()),
         &sample_relation_create(),
+    ));
+    let open_relation_create = RelationCreateRequest {
+        relation_type: "makes room for".into(),
+        definition: Some("reserves space for another person".into()),
+        ..sample_relation_create()
+    };
+    cases.push(req_case(
+        "req_relation_create_open",
+        RequestBody::RelationCreate(open_relation_create.clone()),
+        &open_relation_create,
     ));
     let schema_upload = SchemaUploadRequest {
         schema_document: "namespace org\ndefine entity_type Person { attributes {} }\n".into(),
@@ -3748,7 +3760,8 @@ define predicate calibrated {
     let relation_supersede = RelationSupersedeRequest {
         old_relation_id: REL_OLD_ID,
         new_relation: RelationCreateRequest {
-            relation_type: "org:reports_to".into(),
+            relation_type: "org:managed_by".into(),
+            definition: None,
             from_entity: EID,
             to_entity: REL_TO_EID,
             properties_blob: b"since=2024-03-01;weight=0.80".to_vec(),
@@ -3814,7 +3827,7 @@ define predicate calibrated {
     // produces different bytes rather than a coincidental match.
     let relation_list_to = RelationListToRequest {
         to_entity: REL_TO_EID,
-        relation_type_filter: "org:reports_to".into(),
+        relation_type_filter: "org:managed_by".into(),
         time_range_start_unix_nanos: EVENT_AT - 7_200_000_000_000,
         time_range_end_unix_nanos: EVENT_AT + 1_800_000_000_000,
         include_superseded: false,
@@ -3837,7 +3850,7 @@ define predicate calibrated {
     // transposition of the two adjacent u32s is visible.
     let relation_traverse = RelationTraverseRequest {
         start_entity: EID,
-        relation_types: vec!["org:mentors".into(), "org:reports_to".into()],
+        relation_types: vec!["org:mentors".into(), "org:managed_by".into()],
         direction: 2,
         max_depth: 4,
         max_nodes: 500,
@@ -3868,7 +3881,7 @@ define predicate calibrated {
     let rel_view_tip = RelationView::Typed(TypedRelationView {
         identity: sample_typed_relation_identity(
             REL_NEW_ID,
-            "org:reports_to",
+            "org:managed_by",
             Some(sample_relation_origin()),
         ),
         chain_root: REL_ID,
@@ -3935,6 +3948,28 @@ define predicate calibrated {
         "resp_relation_get",
         ResponseBody::RelationGet(relation_get_resp.clone()),
         &relation_get_resp,
+    ));
+
+    let RelationView::Typed(mut open_relation) = rel_view_prior.clone() else {
+        unreachable!("fixture is a directly authored relation");
+    };
+    open_relation.identity.relation_type = "brain:related_to".into();
+    open_relation.identity.open_label = Some(Box::new(
+        brain_core::nodes::relation::OpenRelationLabel::new(
+            "makes room for".into(),
+            "reserves space for another person".into(),
+        )
+        .unwrap(),
+    ));
+    open_relation.properties_blob.clear();
+    let open_relation_get = RelationGetResponse {
+        relation: RelationView::Typed(open_relation),
+        returned_via_supersession: false,
+    };
+    cases.push(resp_case(
+        "resp_relation_get_open",
+        ResponseBody::RelationGet(open_relation_get.clone()),
+        &open_relation_get,
     ));
 
     // RELATION_SUPERSEDE reply (0x01D2). Two fields of different types; the
@@ -4004,7 +4039,7 @@ define predicate calibrated {
                     TraversalStepWire {
                         identity: RelationIdentity::Typed(sample_typed_relation_identity(
                             REL_NEW_ID,
-                            "org:reports_to",
+                            "org:managed_by",
                             Some(sample_relation_origin()),
                         )),
                         from: REL_TO_EID,
