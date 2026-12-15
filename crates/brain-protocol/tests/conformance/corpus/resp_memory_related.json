@@ -1,0 +1,171 @@
+{
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 54,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "groups": [
+      {
+        "group": "shared_entity",
+        "count": 3,
+        "items": [
+          {
+            "memory": {
+              "memory_id": 554597137599862466578806276096,
+              "space_id": [
+                34,
+                34,
+                34,
+                34,
+                34,
+                34,
+                34,
+                34,
+                34,
+                34,
+                34,
+                34,
+                34,
+                34,
+                34,
+                34
+              ],
+              "session_id": 1,
+              "session_ordinal": null,
+              "speaker": null,
+              "text": "clouds scatter sunlight",
+              "kind": 0,
+              "lifecycle": {
+                "state": "current"
+              },
+              "created_at_unix_nanos": 1700000000000000000,
+              "occurred_at_unix_nanos": 0,
+              "salience_now": 0.5,
+              "salience_initial": 0.5,
+              "counts": {
+                "state": "exact",
+                "value": {
+                  "statements": 0,
+                  "entities": 2,
+                  "people": 1,
+                  "relations": 0,
+                  "links_in": 0,
+                  "links_out": 0
+                }
+              },
+              "pipeline": {
+                "state": "unknown",
+                "reason": "unavailable"
+              },
+              "source": {
+                "client_request_id": "encode-clouds",
+                "key_id": [
+                  51,
+                  51,
+                  51,
+                  51,
+                  51,
+                  51,
+                  51,
+                  51,
+                  51,
+                  51,
+                  51,
+                  51,
+                  51,
+                  51,
+                  51,
+                  51
+                ]
+              }
+            },
+            "via": [
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68
+            ]
+          }
+        ],
+        "next_cursor": [
+          43,
+          0,
+          255
+        ]
+      }
+    ]
+  }
+}

@@ -1,10 +1,17 @@
 //! Source-local occurrence assertions and generation-local role postings.
 
-use brain_core::{EntityId, MemoryId};
+use brain_core::{EntityId, MemoryId, NamespaceId, StatementId};
+use brain_storage::SpaceIdentity;
 use redb::{ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 
-use crate::{CandidateRefusal, SourceSpan, StatementWriteTransaction};
+use crate::tables::entity_mention::MentionSeal;
+use crate::tables::memory::MEMORIES_TABLE;
+use crate::tables::scope::RowScope;
+use crate::{
+    CandidateRefusal, RowAad, SourceSpan, SpaceDerivationCorruption, StatementWriteTransaction,
+    SubjectDataKeys,
+};
 
 pub const MAX_OCCURRENCE_RECORDS: usize = 8;
 pub const MAX_OCCURRENCE_ROLES: usize = 16;
@@ -312,15 +319,17 @@ pub struct ResolvedOccurrenceCitation {
     span: SourceSpan,
 }
 
-/// A validated assertion and the entity ordinals supported by its cited roles.
+/// A statement's validated assertion and the entity ordinals supported by its cited roles.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OccurrenceProjection {
+    statement: StatementId,
     assertion: OccurrenceAssertion,
     bindings: Vec<(OccurrenceRole, u16)>,
 }
 
 impl OccurrenceProjection {
     pub fn new(
+        statement: StatementId,
         assertion: OccurrenceAssertion,
         turn: &str,
         mut resolve: impl FnMut(&str) -> Option<u16>,
@@ -336,6 +345,7 @@ impl OccurrenceProjection {
             })
             .collect();
         Self {
+            statement,
             assertion,
             bindings,
         }
@@ -364,7 +374,11 @@ type OwnedSourcePosting = ([u8; 16], u8, String, u64);
 type SourcePosting<'a> = (SourceKey, Dimension<'a>, u64);
 
 const ASSERTIONS: TableDefinition<SourceKey, &[u8]> = TableDefinition::new("occurrence_assertions");
+const STATEMENT_SOURCES: TableDefinition<([u8; 16], [u8; 16]), u16> =
+    TableDefinition::new("occurrence_statement_sources");
 const HEADERS: TableDefinition<SourceKey, &[u8]> = TableDefinition::new("occurrence_headers");
+const MEMORY_COUNTS: TableDefinition<[u8; 16], u64> =
+    TableDefinition::new("occurrence_memory_counts");
 const POSTINGS: TableDefinition<PostingKey<'_>, u64> =
     TableDefinition::new("occurrence_role_postings");
 const SOURCE_POSTINGS: TableDefinition<SourcePosting<'_>, ()> =
@@ -395,6 +409,7 @@ const LAST_DIMENSION: Dimension<'static> = ([255; 16], u8::MAX, "\u{10ffff}");
 
 #[derive(Serialize, Deserialize)]
 struct AssertionHeader {
+    statement: StatementId,
     predicate: String,
     kind: OccurrenceKind,
     polarity: OccurrencePolarity,
@@ -482,19 +497,29 @@ fn find_link(
 pub fn publish(
     txn: &StatementWriteTransaction,
     source: MemoryId,
-    assertion: &OccurrenceAssertion,
+    projection: &OccurrenceProjection,
     sealed: &[u8],
     observed_at: u64,
     roles: impl IntoIterator<Item = ResolvedOccurrenceRole>,
     citation: Option<ResolvedOccurrenceCitation>,
 ) -> StorageResult<()> {
+    let assertion = projection.assertion();
     let source = (source.to_be_bytes(), assertion.local_id());
+    let mut statement_sources = txn.open_table(STATEMENT_SOURCES)?;
+    let statement = (source.0, projection.statement.to_bytes());
+    if statement_sources
+        .get(statement)?
+        .is_some_and(|entry| entry.value() != source.1)
+    {
+        return Err(SpaceDerivationCorruption::IdTaken.into());
+    }
     let start = assertion.time().and_then(|time| time.start_unix_nanos);
     let end = assertion.time().and_then(|time| match time.kind {
         TemporalKind::Point => time.start_unix_nanos,
         _ => time.end_unix_nanos,
     });
     let candidate = AssertionHeader {
+        statement: projection.statement,
         predicate: assertion.predicate().to_owned(),
         kind: assertion.kind,
         polarity: assertion.polarity,
@@ -526,9 +551,20 @@ pub fn publish(
         }
     }
     let encoded = serde_json::to_vec(&candidate).map_err(|_| corruption())?;
-    txn.open_table(HEADERS)?
-        .insert(source, encoded.as_slice())?;
+    let mut headers = txn.open_table(HEADERS)?;
+    if let Some(previous) = headers.insert(source, encoded.as_slice())? {
+        let previous = (source.0, header(previous.value())?.statement.to_bytes());
+        if previous != statement {
+            statement_sources.remove(previous)?;
+        }
+    } else {
+        let mut counts = txn.open_table(MEMORY_COUNTS)?;
+        let count = counts.get(source.0)?.map_or(0, |value| value.value());
+        counts.insert(source.0, count.checked_add(1).ok_or_else(corruption)?)?;
+    }
+    drop(headers);
     txn.open_table(ASSERTIONS)?.insert(source, sealed)?;
+    statement_sources.insert(statement, source.1)?;
     update_distinct(txn, source, identity, &candidate, true)?;
     if !assertion.is_asserted_occurrence() {
         return Ok(());
@@ -727,8 +763,10 @@ fn detach(
 pub fn forget(txn: &StatementWriteTransaction, source: MemoryId) -> StorageResult<()> {
     let source = source.to_be_bytes();
     let mut assertions = txn.open_table(ASSERTIONS)?;
+    let mut statement_sources = txn.open_table(STATEMENT_SOURCES)?;
     let mut links = txn.open_table(LINKS)?;
     let mut incoming = txn.open_table(INCOMING)?;
+    let mut counts = txn.open_table(MEMORY_COUNTS)?;
     for entry in assertions.extract_if(key_range(source), |_, _| true)? {
         let (key, _) = entry?;
         let key = key.value();
@@ -738,6 +776,14 @@ pub fn forget(txn: &StatementWriteTransaction, source: MemoryId) -> StorageResul
             .map(|raw| header(raw.value()))
             .transpose()?
             .ok_or_else(corruption)?;
+        statement_sources.remove((source, stored.statement.to_bytes()))?;
+        let count = counts.get(source)?.map_or(0, |value| value.value());
+        let remaining = count.checked_sub(1).ok_or_else(corruption)?;
+        if remaining == 0 {
+            counts.remove(source)?;
+        } else {
+            counts.insert(source, remaining)?;
+        }
         let mut identity = key;
         if let Some(link) = links.remove(key)? {
             let (target, kind) = link.value();
@@ -1011,6 +1057,148 @@ pub fn occurrence_distinct(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryOccurrenceRow {
+    pub local_id: u16,
+    pub kind: OccurrenceKind,
+    pub polarity: OccurrencePolarity,
+    pub valid_from: u64,
+    pub start: Option<u64>,
+    pub end: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+pub struct MemoryOccurrencePage {
+    pub rows: Vec<MemoryOccurrenceRow>,
+    pub total: u64,
+}
+
+/// Read a prefix in local ID order and the source memory's exact occurrence total.
+pub fn memory_occurrence_page(
+    txn: &redb::ReadTransaction,
+    source: MemoryId,
+    limit: usize,
+) -> StorageResult<MemoryOccurrencePage> {
+    let source = source.to_be_bytes();
+    let counts = match txn.open_table(MEMORY_COUNTS) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(MemoryOccurrencePage::default()),
+        Err(error) => return Err(error.into()),
+    };
+    let total = counts.get(source)?.map_or(0, |value| value.value());
+    if total == 0 || limit == 0 {
+        return Ok(MemoryOccurrencePage {
+            rows: Vec::new(),
+            total,
+        });
+    }
+    let headers = txn.open_table(HEADERS)?;
+    let rows = headers
+        .range(key_range(source))?
+        .take(limit.min(MAX_OCCURRENCE_RECORDS))
+        .map(|entry| {
+            let (key, value) = entry?;
+            let record = header(value.value())?;
+            Ok(MemoryOccurrenceRow {
+                local_id: key.value().1,
+                kind: record.kind,
+                polarity: record.polarity,
+                valid_from: record.valid_from,
+                start: record.start,
+                end: record.end,
+            })
+        })
+        .collect::<StorageResult<Vec<_>>>()?;
+    Ok(MemoryOccurrencePage { rows, total })
+}
+
+pub fn occurrence_aad(identity: SpaceIdentity, memory: MemoryId, local_id: u16) -> RowAad {
+    RowAad::new(
+        identity.namespace().to_string(),
+        format!(
+            "occurrence/{}/{}/{:032x}/{local_id}",
+            identity.space().0,
+            identity.generation(),
+            u128::from(memory),
+        ),
+        "brain:occurrence",
+    )
+}
+
+/// Read full assertions in statement ID order within the memory's exact space.
+pub fn memory_occurrence_assertions(
+    txn: &redb::ReadTransaction,
+    namespace: NamespaceId,
+    identity: SpaceIdentity,
+    memory: MemoryId,
+    limit: usize,
+    keys: &dyn SubjectDataKeys,
+) -> StorageResult<Vec<(StatementId, OccurrenceAssertion)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let sources = match txn.open_table(STATEMENT_SOURCES) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let memories = txn.open_table(MEMORIES_TABLE)?;
+    let Some(row) = memories.get(memory.to_be_bytes())? else {
+        return Ok(Vec::new());
+    };
+    let row = row.value();
+    let scope = RowScope::new(namespace, identity.space());
+    if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes {
+        return Ok(Vec::new());
+    }
+
+    let assertions = txn.open_table(ASSERTIONS)?;
+    let source = memory.to_be_bytes();
+    let mut rows = Vec::new();
+    for entry in sources
+        .range((source, [0; 16])..=(source, [u8::MAX; 16]))?
+        .take(limit.min(MAX_OCCURRENCE_RECORDS))
+    {
+        let (key, local_id) = entry?;
+        let statement = StatementId::from_bytes(key.value().1);
+        let local_id = local_id.value();
+        let corrupt = || SpaceDerivationCorruption::OccurrenceStatement(statement);
+        let value = assertions.get((source, local_id))?.ok_or_else(corrupt)?;
+        let mut bytes = rkyv::util::AlignedVec::<16>::with_capacity(value.value().len());
+        bytes.extend_from_slice(value.value());
+        let seal =
+            rkyv::from_bytes::<MentionSeal, rkyv::rancor::Error>(&bytes).map_err(|_| corrupt())?;
+        let aad = occurrence_aad(identity, memory, local_id);
+        let plain = match (row.subject(), &seal) {
+            (Some(subject), MentionSeal::Subject(sealed)) => {
+                keys.open_subject_payload(subject, &aad, sealed)
+            }
+            (None, MentionSeal::Space(sealed)) => keys.open_space_payload(&aad, sealed),
+            _ => return Err(corrupt().into()),
+        }
+        .map_err(|_| corrupt())?;
+        let projection: OccurrenceProjection =
+            serde_json::from_slice(&plain).map_err(|_| corrupt())?;
+        if projection.statement != statement || projection.assertion.local_id() != local_id {
+            return Err(corrupt().into());
+        }
+        rows.push((statement, projection.assertion));
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+pub fn replace_sealed_assertion(
+    txn: &StatementWriteTransaction,
+    memory: MemoryId,
+    local_id: u16,
+    bytes: &[u8],
+) -> StorageResult<()> {
+    txn.open_table(ASSERTIONS)?
+        .insert((memory.to_be_bytes(), local_id), bytes)?;
+    Ok(())
+}
+
 /// One source record and its role-qualified index dimensions.
 pub struct OccurrenceSeed {
     pub local_id: u16,
@@ -1183,5 +1371,140 @@ pub fn has_occurrence_index(txn: &redb::ReadTransaction) -> StorageResult<bool> 
         Ok(table) => Ok(!table.is_empty()?),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use redb::{Database, ReadableDatabase};
+
+    use super::*;
+
+    fn assertion(local_id: u16) -> OccurrenceAssertion {
+        let turn = "It rained yesterday.";
+        OccurrenceAssertion {
+            local_id,
+            kind: OccurrenceKind::Occurrence,
+            predicate: "weather::rain".to_owned(),
+            modality: OccurrenceModality::Asserted,
+            polarity: OccurrencePolarity::Negated,
+            reporter: None,
+            speaker: None,
+            evidence: SourceSpan::locate(turn, turn).unwrap(),
+            roles: Vec::new(),
+            time: Some(OccurrenceTime {
+                kind: TemporalKind::Interval,
+                precision: crate::TimePrecision::Day,
+                raw: "yesterday".to_owned(),
+                reference_turn: None,
+                reference_unix_nanos: None,
+                start_unix_nanos: Some(10),
+                end_unix_nanos: Some(20),
+            }),
+            numbers: Vec::new(),
+            questions: Vec::new(),
+            plan_status: None,
+            link: None,
+        }
+    }
+
+    fn projection(local_id: u16) -> OccurrenceProjection {
+        OccurrenceProjection::new(
+            StatementId::from_bytes((u128::from(local_id) + 1).to_be_bytes()),
+            assertion(local_id),
+            "It rained yesterday.",
+            |_| None,
+        )
+    }
+
+    #[test]
+    fn memories_occurrence_page_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("test.redb")).unwrap();
+        let source = MemoryId::from_be_bytes([1; 16]);
+        let key = source.to_be_bytes();
+        let read = db.begin_read().unwrap();
+        let empty = memory_occurrence_page(&read, source, 2).unwrap();
+        assert_eq!(empty.total, 0);
+        assert!(empty.rows.is_empty());
+        drop(read);
+
+        for fan_out in [3u16, 20] {
+            let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+            for local_id in (0..fan_out).rev() {
+                publish(&txn, source, &projection(local_id), b"sealed", 30, [], None).unwrap();
+            }
+            txn.commit().unwrap();
+
+            let read = db.begin_read().unwrap();
+            let page = memory_occurrence_page(&read, source, usize::MAX).unwrap();
+            assert_eq!(page.total, u64::from(fan_out));
+            assert_eq!(
+                page.rows.len(),
+                usize::from(fan_out).min(MAX_OCCURRENCE_RECORDS)
+            );
+            let ids: Vec<_> = page.rows.iter().map(|row| row.local_id).collect();
+            assert_eq!(ids, (0..page.rows.len() as u16).collect::<Vec<_>>());
+            let prefix = memory_occurrence_page(&read, source, 2).unwrap();
+            assert_eq!(prefix.total, page.total);
+            assert_eq!(prefix.rows, page.rows[..2]);
+            assert_eq!(
+                prefix.rows[0],
+                MemoryOccurrenceRow {
+                    local_id: 0,
+                    kind: OccurrenceKind::Occurrence,
+                    polarity: OccurrencePolarity::Negated,
+                    valid_from: 10,
+                    start: Some(10),
+                    end: Some(20),
+                },
+            );
+            drop(read);
+
+            let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+            publish(&txn, source, &projection(0), b"sealed again", 30, [], None).unwrap();
+            txn.commit().unwrap();
+            let read = db.begin_read().unwrap();
+            let count_only = memory_occurrence_page(&read, source, 0).unwrap();
+            assert_eq!(count_only.total, u64::from(fan_out));
+            assert!(count_only.rows.is_empty());
+            drop(read);
+
+            let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+            txn.open_table(MEMORY_COUNTS)
+                .unwrap()
+                .insert(key, 0)
+                .unwrap();
+            assert!(matches!(
+                forget(&txn, source),
+                Err(crate::SpaceDerivationError::Corruption(_))
+            ));
+            txn.abort().unwrap();
+
+            let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+            txn.open_table(MEMORY_COUNTS)
+                .unwrap()
+                .insert(key, u64::MAX)
+                .unwrap();
+            assert!(matches!(
+                publish(&txn, source, &projection(fan_out), b"sealed", 30, [], None),
+                Err(crate::SpaceDerivationError::Corruption(_))
+            ));
+            txn.abort().unwrap();
+
+            let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+            forget(&txn, source).unwrap();
+            txn.commit().unwrap();
+            let read = db.begin_read().unwrap();
+            let empty = memory_occurrence_page(&read, source, 2).unwrap();
+            assert_eq!(empty.total, 0);
+            assert!(empty.rows.is_empty());
+            assert!(read
+                .open_table(MEMORY_COUNTS)
+                .unwrap()
+                .get(key)
+                .unwrap()
+                .is_none());
+        }
     }
 }

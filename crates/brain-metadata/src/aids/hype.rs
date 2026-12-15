@@ -10,13 +10,23 @@
 //!
 //! A memory's generation record stores the hash of its text and neighborhood.
 
+use std::collections::BTreeMap;
+use std::ops::Bound::{self, Excluded, Included, Unbounded};
+
 use brain_core::{MemoryId, VECTOR_DIM};
 use redb::ReadableTable;
 
 use super::tables::{
-    HYPE_GENERATION_BYTES, HYPE_GENERATION_TABLE, HYPE_QUESTION_VECTORS_TABLE, HYPE_VECTOR_BYTES,
+    HYPE_GENERATION_BYTES, HYPE_GENERATION_TABLE, HYPE_QUESTION_KEY_BYTES,
+    HYPE_QUESTION_VECTORS_TABLE, HYPE_VECTOR_BYTES,
 };
 use super::{AidRead, AidWrite};
+use crate::tables::memory_artifacts::{
+    ArtifactQuestionSource, ArtifactSection, ArtifactSectionData,
+};
+use crate::tables::memory_payload::{ArtifactReader, ArtifactSectionError, MemoryPayloadError};
+
+const QUESTION_ORDINAL_COUNT: usize = u8::MAX as usize + 1;
 
 /// Errors from the HyPE CRUD layer.
 #[derive(thiserror::Error, Debug)]
@@ -26,6 +36,12 @@ pub enum HypeOpError {
 
     #[error("redb table error: {0}")]
     Table(#[from] redb::TableError),
+
+    #[error(transparent)]
+    Artifact(#[from] ArtifactSectionError),
+
+    #[error("corrupt key in {table}: invalid length {len}")]
+    CorruptKey { table: &'static str, len: usize },
 }
 
 /// Little-endian byte image of a question vector. Mirrors
@@ -51,48 +67,99 @@ fn bytes_to_vector(bytes: &[u8; HYPE_VECTOR_BYTES]) -> [f32; VECTOR_DIM] {
     out
 }
 
-/// Build the 17-byte row key: `memory_id (16) ++ question_index (1)`.
-fn row_key(memory_id: MemoryId, question_index: u8) -> [u8; 17] {
-    let mut key = [0u8; 17];
+/// Build the key for one question ordinal in a memory revision.
+fn row_key(
+    memory_id: MemoryId,
+    revision: u64,
+    question_index: u8,
+) -> [u8; HYPE_QUESTION_KEY_BYTES] {
+    let mut key = [0u8; HYPE_QUESTION_KEY_BYTES];
     key[..16].copy_from_slice(&memory_id.to_be_bytes());
-    key[16] = question_index;
+    key[16..24].copy_from_slice(&revision.to_be_bytes());
+    key[24] = question_index;
     key
 }
 
-/// Persist one question vector for `memory_id` at slot `question_index`.
-/// Idempotent on the (memory_id, index) key, so re-running extraction for
-/// the same memory overwrites rather than duplicating.
+fn decode_key(key: &[u8]) -> Result<(MemoryId, u64, u8), HypeOpError> {
+    let key: &[u8; HYPE_QUESTION_KEY_BYTES] =
+        key.try_into().map_err(|_| HypeOpError::CorruptKey {
+            table: "hype_question_vectors",
+            len: key.len(),
+        })?;
+    let mut memory = [0u8; 16];
+    memory.copy_from_slice(&key[..16]);
+    let mut revision = [0u8; 8];
+    revision.copy_from_slice(&key[16..24]);
+    Ok((
+        MemoryId::from_be_bytes(memory),
+        u64::from_be_bytes(revision),
+        key[24],
+    ))
+}
+
+fn next_prefix(prefix: [u8; 16]) -> Option<[u8; 16]> {
+    u128::from_be_bytes(prefix)
+        .checked_add(1)
+        .map(u128::to_be_bytes)
+}
+
+fn memory_range<'a>(
+    prefix: &'a [u8; 16],
+    next: &'a Option<[u8; 16]>,
+) -> (Bound<&'a [u8]>, Bound<&'a [u8]>) {
+    (
+        Included(prefix.as_slice()),
+        next.as_ref()
+            .map_or(Unbounded, |end| Excluded(end.as_slice())),
+    )
+}
+
+/// Persist a question vector. Writing revision `r` leaves only `r`'s vectors
+/// for this memory. Writing an existing ordinal at `r` overwrites it.
 pub fn hype_vector_put(
     wtxn: &AidWrite,
     memory_id: MemoryId,
+    revision: u64,
     question_index: u8,
     vector: &[f32; VECTOR_DIM],
 ) -> Result<(), HypeOpError> {
-    let bytes = vector_to_bytes(vector);
+    let prefix = memory_id.to_be_bytes();
+    let next = next_prefix(prefix);
     let mut t = wtxn.inner().open_table(HYPE_QUESTION_VECTORS_TABLE)?;
-    t.insert(&row_key(memory_id, question_index), &bytes)?;
+    let mut stale = Vec::new();
+    for entry in t.range(memory_range(&prefix, &next))? {
+        let (key, _) = entry?;
+        let (_, stored_revision, ordinal) = decode_key(key.value())?;
+        if stored_revision != revision {
+            stale.push(row_key(memory_id, stored_revision, ordinal));
+        }
+    }
+    for key in stale {
+        t.remove(key.as_slice())?;
+    }
+    t.insert(
+        row_key(memory_id, revision, question_index).as_slice(),
+        &vector_to_bytes(vector),
+    )?;
     Ok(())
 }
 
-/// Whether `memory_id` already owns at least one HyPE question vector.
-///
-/// The write-time generator uses this to skip regeneration on re-ingest:
-/// HyPE runs once per memory, gated on its OWN vector presence rather than
-/// on the extraction audit row, so re-encoding an already-extracted memory
-/// still generates its questions exactly once and never double-inserts
-/// them into the live index.
-pub fn hype_has_vectors(rtxn: &AidRead, memory_id: MemoryId) -> Result<bool, HypeOpError> {
+/// Whether the memory owns a HyPE vector at the requested artifact revision.
+pub fn hype_has_vectors(
+    rtxn: &AidRead,
+    memory_id: MemoryId,
+    revision: u64,
+) -> Result<bool, HypeOpError> {
     let prefix = memory_id.to_be_bytes();
-    let lo = row_key(memory_id, 0);
-    let hi = row_key(memory_id, u8::MAX);
+    let next = next_prefix(prefix);
     let t = rtxn.inner().open_table(HYPE_QUESTION_VECTORS_TABLE)?;
-    for entry in t.range(lo..=hi)? {
-        let (k, _) = entry?;
-        if k.value()[..16] == prefix {
-            return Ok(true);
-        }
+    let mut found = false;
+    for entry in t.range(memory_range(&prefix, &next))? {
+        let (key, _) = entry?;
+        let (_, stored_revision, _) = decode_key(key.value())?;
+        found |= stored_revision == revision;
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// Retire everything HyPE holds for `memory_id`: every question vector, and the
@@ -104,8 +171,7 @@ pub fn hype_vectors_delete_memory(
     memory_id: MemoryId,
 ) -> Result<usize, HypeOpError> {
     let prefix = memory_id.to_be_bytes();
-    let lo = row_key(memory_id, 0);
-    let hi = row_key(memory_id, u8::MAX);
+    let next = next_prefix(prefix);
     let mut removed = 0usize;
     {
         let mut generations = wtxn.inner().open_table(HYPE_GENERATION_TABLE)?;
@@ -114,7 +180,7 @@ pub fn hype_vectors_delete_memory(
         }
     }
     let mut t = wtxn.inner().open_table(HYPE_QUESTION_VECTORS_TABLE)?;
-    for entry in t.extract_if(lo..=hi, |key, _| key[..16] == prefix)? {
+    for entry in t.extract_if(memory_range(&prefix, &next), |_, _| true)? {
         entry?;
         removed += 1;
     }
@@ -176,27 +242,111 @@ pub fn hype_generation_is_current(
     Ok(hype_generation_get(rtxn, memory_id)? == Some(HypeGeneration::current(input_hash)))
 }
 
-/// One row yielded by [`hype_iter_all_vectors`]: `(MemoryId, vector)`.
-/// Several rows may share a `MemoryId` (one per generated question).
-pub type HypeRebuildRow = (MemoryId, [f32; VECTOR_DIM]);
+/// A committed question and its stored embedding.
+#[derive(Debug)]
+pub struct HypeStoredQuestion {
+    pub ordinal: u8,
+    pub source: ArtifactQuestionSource,
+    pub text: String,
+    pub vector: [f32; VECTOR_DIM],
+}
 
-/// Iterate every stored question vector, returning `(MemoryId, vector)`
-/// pairs in key order. The boot rebuild feeds these straight into a fresh
-/// `HypeHnswIndex` — no LLM, no embedder.
-pub fn hype_iter_all_vectors(rtxn: &AidRead) -> Result<Vec<HypeRebuildRow>, HypeOpError> {
-    let t = rtxn.inner().open_table(HYPE_QUESTION_VECTORS_TABLE)?;
-    let mut out = Vec::new();
-    for entry in t.iter()? {
-        let (k, v) = entry?;
-        let key = k.value();
-        let mut id_bytes = [0u8; 16];
-        id_bytes.copy_from_slice(&key[..16]);
-        out.push((
-            MemoryId::from_be_bytes(id_bytes),
-            bytes_to_vector(&v.value()),
-        ));
+/// Read up to 256 committed questions in ordinal order. The reader must be
+/// scoped to the memory's space and the aid cache's namespace.
+pub fn hype_question_vectors_by_memory(
+    rtxn: &AidRead,
+    artifacts: &ArtifactReader<'_>,
+    memory_id: MemoryId,
+    revision: u64,
+) -> Result<Vec<HypeStoredQuestion>, HypeOpError> {
+    match artifacts.questions_revision(memory_id) {
+        Ok(Some(committed)) if committed == revision => {}
+        Ok(_)
+        | Err(ArtifactSectionError {
+            source: MemoryPayloadError::NoRow,
+            ..
+        }) => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error.into()),
     }
+    let Some(page) = artifacts.section(
+        memory_id,
+        ArtifactSection::Questions,
+        QUESTION_ORDINAL_COUNT,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+    let ArtifactSectionData::Questions(questions) = page.data else {
+        return Err(ArtifactSectionError {
+            section: ArtifactSection::Questions,
+            source: MemoryPayloadError::Unreadable,
+        }
+        .into());
+    };
+    let mut by_ordinal = BTreeMap::new();
+    for question in questions {
+        if let Ok(ordinal) = u8::try_from(question.ordinal) {
+            by_ordinal.insert(ordinal, question);
+        }
+    }
+
+    let table = rtxn.inner().open_table(HYPE_QUESTION_VECTORS_TABLE)?;
+    let first = row_key(memory_id, revision, 0);
+    let last = row_key(memory_id, revision, u8::MAX);
+    let mut stored = Vec::new();
+    for entry in table.range(first.as_slice()..=last.as_slice())? {
+        let (key, value) = entry?;
+        let (_, _, ordinal) = decode_key(key.value())?;
+        if let Some(question) = by_ordinal.remove(&ordinal) {
+            stored.push(HypeStoredQuestion {
+                ordinal,
+                source: question.source,
+                text: question.text,
+                vector: bytes_to_vector(&value.value()),
+            });
+        }
+    }
+    Ok(stored)
+}
+
+/// One stored question: memory, revision, ordinal and vector.
+pub type HypeRebuildRow = (MemoryId, u64, u8, [f32; VECTOR_DIM]);
+
+/// Read the stored question vectors and their identities in key order.
+pub fn hype_iter_all_vectors(rtxn: &AidRead) -> Result<Vec<HypeRebuildRow>, HypeOpError> {
+    let mut out = Vec::new();
+    hype_visit_vectors(rtxn, |row| {
+        out.push(row);
+        Ok::<(), HypeOpError>(())
+    })?;
     Ok(out)
+}
+
+/// Visit stored question vectors in key order, decoding one row at a time.
+///
+/// # Errors
+/// Returns the first table, row decoding, or visitor error.
+pub fn hype_visit_vectors<E: From<HypeOpError>>(
+    rtxn: &AidRead,
+    mut visit: impl FnMut(HypeRebuildRow) -> Result<(), E>,
+) -> Result<(), E> {
+    let table = rtxn
+        .inner()
+        .open_table(HYPE_QUESTION_VECTORS_TABLE)
+        .map_err(HypeOpError::from)?;
+    for entry in table.iter().map_err(HypeOpError::from)? {
+        let (key, value) = entry.map_err(HypeOpError::from)?;
+        let (memory_id, revision, ordinal) = decode_key(key.value())?;
+        visit((
+            memory_id,
+            revision,
+            ordinal,
+            bytes_to_vector(&value.value()),
+        ))?;
+    }
+    Ok(())
 }
 
 #[cfg(all(test, not(miri)))]
@@ -222,20 +372,253 @@ mod tests {
     }
 
     #[test]
+    fn memories_question_vectors_by_memory() {
+        use crate::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+        use crate::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
+        use crate::tables::memory_artifacts::ArtifactQuestion;
+        use crate::tables::memory_payload::{put_artifact_questions, MemoryKeying};
+        use crate::{MetadataDb, RowScope};
+        use brain_core::{MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+        use brain_storage::wal::Lsn;
+
+        let (dir, cache) = open();
+        let metadata = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let keys = fixture_entity_keys();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::from([1; 16]);
+        let scope = RowScope::new(namespace, space);
+        let (a, b) = (mem(1), mem(2));
+        let question = |ordinal, source, text: &str| ArtifactQuestion {
+            ordinal,
+            source,
+            text: text.into(),
+            answer: None,
+        };
+        use ArtifactQuestionSource::{Hyde, Turn};
+
+        let write = metadata.write_txn().unwrap();
+        let seed_memory = |id: MemoryId| {
+            let row = MemoryMetadata::new_active(
+                id,
+                namespace,
+                space,
+                SessionId::from(0),
+                id.slot(),
+                id.version(),
+                Some(MemorySubject::new(FIXTURE_SUBJECT).unwrap()),
+                TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                0,
+                1_000,
+            );
+            let keying = MemoryKeying::of_row(scope, &row).unwrap();
+            write
+                .open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(id.to_be_bytes(), row)
+                .unwrap();
+            keying
+        };
+        let a_keying = seed_memory(a);
+        let b_keying = seed_memory(b);
+        put_artifact_questions(
+            &write,
+            Some(&keys),
+            &a_keying,
+            Lsn(1),
+            vec![question(1, Hyde, "old")],
+        )
+        .unwrap();
+        put_artifact_questions(
+            &write,
+            Some(&keys),
+            &b_keying,
+            Lsn(2),
+            vec![question(1, Turn, "other memory")],
+        )
+        .unwrap();
+        write.commit().unwrap();
+        let write = cache.write_txn().unwrap();
+        hype_vector_put(&write, a, 1, 1, &vec_seed(1.0)).unwrap();
+        hype_vector_put(&write, b, 2, 1, &vec_seed(2.0)).unwrap();
+        write.commit().unwrap();
+
+        let old_vectors = cache.read_txn().unwrap();
+        let read = metadata.read_txn().unwrap();
+        let artifacts = ArtifactReader::open(&read, Some(&keys), scope).unwrap();
+        let old = hype_question_vectors_by_memory(&old_vectors, &artifacts, a, 1).unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].text, "old");
+
+        let write = metadata.write_txn().unwrap();
+        put_artifact_questions(
+            &write,
+            Some(&keys),
+            &a_keying,
+            Lsn(2),
+            vec![
+                question(255, Turn, "later"),
+                question(1, Hyde, "earlier"),
+                question(2, Hyde, "text only"),
+                question(257, Turn, "outside ordinal range"),
+            ],
+        )
+        .unwrap();
+        write.commit().unwrap();
+        let read = metadata.read_txn().unwrap();
+        let artifacts = ArtifactReader::open(&read, Some(&keys), scope).unwrap();
+        assert!(
+            hype_question_vectors_by_memory(&old_vectors, &artifacts, a, 1)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            hype_question_vectors_by_memory(&old_vectors, &artifacts, a, 2)
+                .unwrap()
+                .is_empty()
+        );
+        drop(old_vectors);
+
+        let write = cache.write_txn().unwrap();
+        hype_vector_put(&write, a, 2, 255, &vec_seed(3.0)).unwrap();
+        hype_vector_put(&write, a, 2, 1, &vec_seed(4.0)).unwrap();
+        hype_vector_put(&write, a, 2, 3, &vec_seed(5.0)).unwrap();
+        write.commit().unwrap();
+
+        let vectors = cache.read_txn().unwrap();
+        let stored = hype_question_vectors_by_memory(&vectors, &artifacts, a, 2).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].ordinal, 1);
+        assert!(matches!(stored[0].source, Hyde));
+        assert_eq!(stored[0].text, "earlier");
+        assert_eq!(stored[0].vector, vec_seed(4.0));
+        assert_eq!(stored[1].ordinal, 255);
+        assert!(matches!(stored[1].source, Turn));
+        assert_eq!(stored[1].text, "later");
+        assert_eq!(stored[1].vector, vec_seed(3.0));
+        assert!(
+            hype_question_vectors_by_memory(&vectors, &artifacts, mem(3), 2)
+                .unwrap()
+                .is_empty()
+        );
+        let unreadable = ArtifactReader::open(&read, None, scope).unwrap();
+        assert!(matches!(
+            hype_question_vectors_by_memory(&vectors, &unreadable, a, 2),
+            Err(HypeOpError::Artifact(ArtifactSectionError {
+                section: ArtifactSection::Questions,
+                ..
+            }))
+        ));
+
+        let mut malformed = row_key(a, 2, 1).to_vec();
+        malformed.push(0);
+        let write = cache.write_txn().unwrap();
+        write
+            .inner()
+            .open_table(HYPE_QUESTION_VECTORS_TABLE)
+            .unwrap()
+            .insert(malformed.as_slice(), &vector_to_bytes(&vec_seed(6.0)))
+            .unwrap();
+        write.commit().unwrap();
+        let vectors = cache.read_txn().unwrap();
+        assert!(matches!(
+            hype_question_vectors_by_memory(&vectors, &artifacts, a, 2),
+            Err(HypeOpError::CorruptKey {
+                table: "hype_question_vectors",
+                len: 26
+            })
+        ));
+    }
+
+    #[test]
+    fn memories_question_index_key() {
+        let (_d, db) = open();
+        let (a, b) = (mem(1), mem(2));
+        let wtxn = db.write_txn().unwrap();
+        for ordinal in 0..3 {
+            hype_vector_put(&wtxn, a, 1, ordinal, &vec_seed(1.0)).unwrap();
+        }
+        hype_vector_put(&wtxn, b, 1, 0, &vec_seed(3.0)).unwrap();
+        wtxn.commit().unwrap();
+
+        let wtxn = db.write_txn().unwrap();
+        for ordinal in 0..2 {
+            hype_vector_put(&wtxn, a, 2, ordinal, &vec_seed(2.0)).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert!(!hype_has_vectors(&rtxn, a, 1).unwrap());
+        assert!(hype_has_vectors(&rtxn, a, 2).unwrap());
+        assert!(hype_has_vectors(&rtxn, b, 1).unwrap());
+        assert_eq!(
+            hype_iter_all_vectors(&rtxn).unwrap(),
+            vec![
+                (a, 2, 0, vec_seed(2.0)),
+                (a, 2, 1, vec_seed(2.0)),
+                (b, 1, 0, vec_seed(3.0))
+            ]
+        );
+        drop(rtxn);
+
+        let wtxn = db.write_txn().unwrap();
+        assert_eq!(hype_vectors_delete_memory(&wtxn, a).unwrap(), 2);
+        wtxn.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            hype_iter_all_vectors(&rtxn).unwrap(),
+            vec![(b, 1, 0, vec_seed(3.0))]
+        );
+    }
+
+    #[test]
+    fn memories_question_index_key_wrong_length_is_typed_corruption() {
+        let (_d, db) = open();
+        let id = mem(1);
+        let mut malformed = [0u8; 17];
+        malformed[..16].copy_from_slice(&id.to_be_bytes());
+        let wtxn = db.write_txn().unwrap();
+        wtxn.inner()
+            .open_table(HYPE_QUESTION_VECTORS_TABLE)
+            .unwrap()
+            .insert(malformed.as_slice(), &vector_to_bytes(&vec_seed(1.0)))
+            .unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert!(matches!(
+            hype_iter_all_vectors(&rtxn),
+            Err(HypeOpError::CorruptKey {
+                table: "hype_question_vectors",
+                len: 17
+            })
+        ));
+        assert!(matches!(
+            hype_has_vectors(&rtxn, id, 1),
+            Err(HypeOpError::CorruptKey {
+                table: "hype_question_vectors",
+                len: 17
+            })
+        ));
+    }
+
+    #[test]
     fn put_then_iter_round_trips() {
         let (_d, db) = open();
         let wtxn = db.write_txn().unwrap();
-        hype_vector_put(&wtxn, mem(1), 0, &vec_seed(0.5)).unwrap();
-        hype_vector_put(&wtxn, mem(1), 1, &vec_seed(0.7)).unwrap();
-        hype_vector_put(&wtxn, mem(2), 0, &vec_seed(0.9)).unwrap();
+        hype_vector_put(&wtxn, mem(1), 1, 0, &vec_seed(0.5)).unwrap();
+        hype_vector_put(&wtxn, mem(1), 1, 1, &vec_seed(0.7)).unwrap();
+        hype_vector_put(&wtxn, mem(2), 1, 0, &vec_seed(0.9)).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
         let rows = hype_iter_all_vectors(&rtxn).unwrap();
         assert_eq!(rows.len(), 3);
-        let mem1_count = rows.iter().filter(|(m, _)| *m == mem(1)).count();
+        let mem1_count = rows.iter().filter(|(m, _, _, _)| *m == mem(1)).count();
         assert_eq!(mem1_count, 2, "memory 1 owns two question vectors");
-        let (_, v) = rows.iter().find(|(m, _)| *m == mem(2)).unwrap();
+        let (_, _, _, v) = rows.iter().find(|(m, _, _, _)| *m == mem(2)).unwrap();
         assert!((v[0] - 0.9).abs() < 1e-6, "vector round-trips");
     }
 
@@ -243,16 +626,16 @@ mod tests {
     fn has_vectors_reports_presence_per_memory() {
         let (_d, db) = open();
         let wtxn = db.write_txn().unwrap();
-        hype_vector_put(&wtxn, mem(1), 0, &vec_seed(0.5)).unwrap();
+        hype_vector_put(&wtxn, mem(1), 1, 0, &vec_seed(0.5)).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
         assert!(
-            hype_has_vectors(&rtxn, mem(1)).unwrap(),
+            hype_has_vectors(&rtxn, mem(1), 1).unwrap(),
             "mem 1 has a vector"
         );
         assert!(
-            !hype_has_vectors(&rtxn, mem(2)).unwrap(),
+            !hype_has_vectors(&rtxn, mem(2), 1).unwrap(),
             "mem 2 has none — the idempotency gate must let it generate"
         );
     }
@@ -261,9 +644,9 @@ mod tests {
     fn delete_memory_removes_only_its_rows() {
         let (_d, db) = open();
         let wtxn = db.write_txn().unwrap();
-        hype_vector_put(&wtxn, mem(1), 0, &vec_seed(0.1)).unwrap();
-        hype_vector_put(&wtxn, mem(1), 1, &vec_seed(0.2)).unwrap();
-        hype_vector_put(&wtxn, mem(2), 0, &vec_seed(0.3)).unwrap();
+        hype_vector_put(&wtxn, mem(1), 1, 0, &vec_seed(0.1)).unwrap();
+        hype_vector_put(&wtxn, mem(1), 1, 1, &vec_seed(0.2)).unwrap();
+        hype_vector_put(&wtxn, mem(2), 1, 0, &vec_seed(0.3)).unwrap();
         wtxn.commit().unwrap();
 
         let wtxn = db.write_txn().unwrap();
@@ -318,7 +701,7 @@ mod tests {
         let (_d, db) = open();
         let input = [6u8; 32];
         let wtxn = db.write_txn().unwrap();
-        hype_vector_put(&wtxn, mem(1), 0, &vec_seed(0.4)).unwrap();
+        hype_vector_put(&wtxn, mem(1), 1, 0, &vec_seed(0.4)).unwrap();
         hype_generation_put(&wtxn, mem(1), HypeGeneration::current(input)).unwrap();
         wtxn.commit().unwrap();
 
@@ -351,12 +734,12 @@ mod tests {
     fn put_is_idempotent_on_index() {
         let (_d, db) = open();
         let wtxn = db.write_txn().unwrap();
-        hype_vector_put(&wtxn, mem(1), 0, &vec_seed(0.1)).unwrap();
-        hype_vector_put(&wtxn, mem(1), 0, &vec_seed(0.2)).unwrap();
+        hype_vector_put(&wtxn, mem(1), 1, 0, &vec_seed(0.1)).unwrap();
+        hype_vector_put(&wtxn, mem(1), 1, 0, &vec_seed(0.2)).unwrap();
         wtxn.commit().unwrap();
         let rtxn = db.read_txn().unwrap();
         let rows = hype_iter_all_vectors(&rtxn).unwrap();
-        assert_eq!(rows.len(), 1, "same (memory, index) overwrites");
-        assert!((rows[0].1[0] - 0.2).abs() < 1e-6);
+        assert_eq!(rows.len(), 1, "same (memory, revision, ordinal) overwrites");
+        assert!((rows[0].3[0] - 0.2).abs() < 1e-6);
     }
 }

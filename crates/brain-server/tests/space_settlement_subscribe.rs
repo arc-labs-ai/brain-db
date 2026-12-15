@@ -168,9 +168,13 @@ impl Peer {
         let ResponseBody::SubscribeEvent(event) = decode(&frame) else {
             panic!("expected bare subscription event");
         };
-        *event
+        let journal = event
             .journal
-            .expect("lifecycle or lag event despite business filter")
+            .expect("lifecycle or lag event despite business filter");
+        if matches!(journal.as_ref(), SubscriptionJournalEvent::Lagged(_)) {
+            assert_eq!(event.memory_id, None, "lag events carry no memory id");
+        }
+        *journal
     }
 
     async fn lifecycle(&mut self, stream: u32) -> LifecycleEvent {

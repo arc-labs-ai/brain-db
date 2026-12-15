@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use brain_core::{ExtractorId, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId};
+use brain_core::{
+    ExtractorId, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId, StatementId,
+};
 use brain_extractors::framework::extractor::{ExtractionContext, ExtractionStatus, Extractor};
 use brain_extractors::{ExtractedItem, ExtractorRegistry, LlmExtractor};
 use brain_llm::{client::LlmFuture, LlmClient, LlmRequest, LlmResponse};
@@ -68,7 +70,7 @@ fn extract_turn(
         })
         .expect("shipped response schema");
     let response = json!({
-        "version": 1, "entities": [], "statements": [], "relations": [], "questions": [],
+        "version": 1, "entities": [], "statements": [], "relations": [], "questions": [], "hyde_questions": [],
         "records": records
     });
     let extractor = LlmExtractor::build(
@@ -272,11 +274,16 @@ fn extraction_binds_turn_speaker_without_replacing_narrated_actor() {
         ],
     );
     let actor = |assertion: &OccurrenceAssertion| {
-        brain_metadata::OccurrenceProjection::new(assertion.clone(), turn, |name| match name {
-            "zoë" => Some(1),
-            "Alice" => Some(2),
-            _ => None,
-        })
+        brain_metadata::OccurrenceProjection::new(
+            StatementId::new(),
+            assertion.clone(),
+            turn,
+            |name| match name {
+                "zoë" => Some(1),
+                "Alice" => Some(2),
+                _ => None,
+            },
+        )
         .bindings()
         .to_vec()
     };

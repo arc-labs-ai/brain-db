@@ -1,61 +1,12 @@
-//! SUBSCRIBE — change-feed for new memories matching a filter.
+//! In-process subscription filters, registry, and one-shot dispatcher.
 //!
-//! - **EventBus**: in-process [`tokio::sync::broadcast`] of
-//!   [`EventEnvelope`]. The writer publishes one envelope per
-//!   successful committed mutation (single-op encode/forget +
-//!   each encode/forget inside a TXN_COMMIT batch). WAL records
-//!   carry their own stamped LSN; the bus's [`LsnAllocator`]
-//!   numbers the events that have none and is held at or above
-//!   the WAL-stamped LSNs, so both sources share one
-//!   strictly-increasing sequence. Allocation order is not
-//!   delivery order: the server's subscription task compares
-//!   each live event against the highest LSN it has already
-//!   delivered and terminates the subscription with
-//!   `ERROR(Overloaded)` when one arrives below it.
-//! - **SubscriptionRegistry**: tracks active subscriptions by
-//!   `target_stream_id`, caches the parsed filter, and remembers the
-//!   `started_at_lsn` and the last-delivered `final_lsn` per stream.
-//! - **Dispatcher**: [`handle_subscribe`] registers + awaits the
-//!   first matching event (bounded poll, default 5s), then returns.
-//!   This single-event, bounded-poll shape is **not** what real
-//!   client connections experience: `brain-server`'s connection
-//!   layer (`SubscriptionRegistry` / `run_subscription_task`) calls
-//!   [`SubscriptionRegistry::register`] directly and bypasses this
-//!   dispatcher entirely, framing a genuine long-lived event stream
-//!   out of the returned receiver, with WAL-tail replay-then-live
-//!   cutover and proper `UNSUBSCRIBE`/cancel handling — that is the
-//!   real, live-today implementation. This handler exists only to
-//!   satisfy the shared `brain-ops` dispatch surface and shares its
-//!   filter parsing (`ParsedFilter`) with the real path; it is not
-//!   itself reachable from a real client connection.
-//! - **Backpressure**: a lagged subscriber returns
-//!   [`broadcast::error::RecvError::Lagged`], which is surfaced as
-//!   `OpError::Overloaded` from the dispatcher path; the registry's
-//!   `final_lsn` for that stream stays frozen.
+//! The dispatcher waits for the first matching live event on the event bus.
+//! Native streaming reads the exact-space journal
+//! (`brain-server/src/network/subscribe.rs:838`) and shares filter parsing
+//! with the dispatcher.
 //!
-//! ## What this path does not serve
-//!
-//! - No WAL-tail history replay: `from_cursor` or `include_history` is
-//!   refused as `NotFound { what: "wal_segment", ... }`. Replay lives
-//!   on the connection-layer path.
-//! - `Reclaimed` / `KindChanged` are background-worker concerns; the
-//!   writer never produces them.
-//! - `min_salience` is a [`ParsedFilter`] field the wire
-//!   `SubscriptionFilter` has no counterpart for, so it is always
-//!   `None` and gates nothing.
-//! - A session filter scopes memory events only. Typed-graph, edge
-//!   and stage events carry no session, so they reach every
-//!   subscriber regardless of its session filter; scoping them needs a
-//!   session on the graph rows themselves.
-//!
-//! The writer does publish edge events: a committed `Phase::Link`
-//! becomes `EdgeAdded` and a `Phase::Unlink` becomes `EdgeRemoved`,
-//! each carrying the `edge_payload` sidecar. `filter.similar_to` is
-//! honoured too — [`parse_filter`] validates the threshold, and the
-//! reference vector is injected shard-side through
-//! [`ParsedFilter::set_similarity_reference`], after which an event
-//! matches only when its envelope carries a vector within the
-//! threshold.
+//! A lagged receiver returns `OpError::Overloaded` on the dispatcher path.
+//! The registry keeps that stream's last delivered LSN.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,7 +23,6 @@ use tokio::sync::broadcast;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::event_payload::{edge_payload_to_event, memory_id_from_node_ref};
 
 /// Default broadcast channel capacity. A subscriber that lags by more
 /// than this many envelopes will receive
@@ -94,10 +44,7 @@ pub const MAX_SUBSCRIBE_FILTER_ENTRIES: usize = 1024;
 /// without a durable WAL LSN draw from this allocator;
 /// [`LsnAllocator::bump_to`] holds it at or above the WAL-stamped
 /// LSNs so both sources share one strictly-increasing sequence.
-/// Delivery order is not thereby guaranteed by construction: the
-/// server's subscription task compares each live event against the
-/// highest LSN it has already delivered and terminates the
-/// subscription with `ERROR(Overloaded)` when one arrives below it.
+/// Allocation order does not guarantee delivery order.
 #[derive(Debug, Default)]
 pub struct LsnAllocator(AtomicU64);
 
@@ -163,9 +110,7 @@ pub struct EventEnvelope {
     pub stage_payload: Option<brain_protocol::StagePayload>,
     /// Space the event was attributed to. Substrate writers stamp
     /// their bound space; typed-graph handlers stamp the auth-time
-    /// space the request ran under. Default (nil) for tests +
-    /// events synthesized from WAL records that didn't capture an
-    /// space (none today — every WAL payload carries space_id).
+    /// space the request ran under.
     pub space_id: brain_core::SpaceId,
     /// Embedding vector of the memory this event is about — `Some`
     /// only on memory/encode events (the writer has the freshly-
@@ -184,7 +129,7 @@ impl EventEnvelope {
     pub fn to_wire(&self) -> SubscriptionEvent {
         SubscriptionEvent {
             event_type: self.event_type,
-            memory_id: self.memory_id.into(),
+            memory_id: (!self.memory_id.is_null()).then_some(self.memory_id.into()),
             session_id: self.session_id.into(),
             text: self.text.clone().unwrap_or_default(),
             kind: self.kind.into(),
@@ -198,260 +143,6 @@ impl EventEnvelope {
             stage_payload: self.stage_payload.clone(),
             journal: None,
         }
-    }
-
-    /// Project a WAL record into the business events it represents.
-    ///
-    /// Substrate records project directly. Typed-graph records project only
-    /// when they carry the change-feed flag. An encode with attached edges
-    /// projects one memory event and one event per edge.
-    #[must_use]
-    pub fn from_wal_record(record: &brain_storage::wal::record::WalRecord) -> Vec<Self> {
-        use brain_storage::wal::payload::WalPayload;
-
-        let lsn = record.lsn.raw();
-        let timestamp_unix_nanos = record.timestamp_ns;
-        if record.flags & brain_storage::wal::record::FLAG_SUBSCRIBE_EVENT != 0 {
-            let Ok(WalPayload::PhaseBody(body_record)) =
-                WalPayload::decode_change_feed(record.kind, &record.payload)
-            else {
-                return Vec::new();
-            };
-            return Self::from_change_feed_record(lsn, timestamp_unix_nanos, &body_record);
-        }
-        let Ok(payload) = record.typed_payload() else {
-            return Vec::new();
-        };
-        match payload {
-            WalPayload::Encode(p) => {
-                let mut out = Vec::with_capacity(1 + p.edges.len());
-                let space_id = p.space_id;
-                let session_id = p.session_id;
-                let kind = p.kind;
-                out.push(Self {
-                    lsn,
-                    event_type: EventType::Encoded,
-                    memory_id: p.memory_id,
-                    session_id,
-                    kind,
-                    salience: p.salience_initial,
-                    timestamp_unix_nanos,
-                    // A replayed Encoded event carries no text. The record
-                    // holds ciphertext and this projection is a pure function on
-                    // it, with no store access and no key. It also closes a hole:
-                    // while the record held plaintext, this path served an erased
-                    // subject's text out of the WAL to a subscriber that presents
-                    // no key. The live publish is unaffected — it projects the
-                    // request's own plaintext, above the seal.
-                    text: None,
-                    graph_payload: None,
-                    edge_payload: None,
-                    stage_kind: None,
-                    stage_outcome: None,
-                    stage_payload: None,
-                    space_id,
-                    vector: None,
-                });
-                for e in p.edges {
-                    out.push(Self {
-                        lsn,
-                        event_type: EventType::EdgeAdded,
-                        memory_id: memory_id_from_node_ref(e.source),
-                        session_id,
-                        kind: MemoryKind::Episodic,
-                        salience: 0.0,
-                        timestamp_unix_nanos,
-                        text: None,
-                        graph_payload: None,
-                        edge_payload: Some(edge_payload_to_event(
-                            e.source,
-                            e.target,
-                            e.kind,
-                            e.weight,
-                            None,
-                            None,
-                            e.origin as u8,
-                        )),
-                        stage_kind: None,
-                        stage_outcome: None,
-                        stage_payload: None,
-                        space_id,
-                        vector: None,
-                    });
-                }
-                out
-            }
-            WalPayload::Forget(p) => vec![Self {
-                lsn,
-                event_type: EventType::Forgotten,
-                memory_id: p.memory_id,
-                // A forget event carries no session, kind or salience: the
-                // live publish stamps these same defaults, so a replayed
-                // forget is indistinguishable from the original. A subscriber
-                // that needs the memory's metadata resolves it by id.
-                session_id: SessionId::default(),
-                kind: MemoryKind::Episodic,
-                salience: 0.0,
-                timestamp_unix_nanos,
-                text: None,
-                graph_payload: None,
-                edge_payload: None,
-                stage_kind: None,
-                stage_outcome: None,
-                stage_payload: None,
-                space_id: p.space_id,
-                vector: None,
-            }],
-            WalPayload::Link(p) => vec![Self {
-                lsn,
-                event_type: EventType::EdgeAdded,
-                memory_id: memory_id_from_node_ref(p.source),
-                session_id: SessionId::default(),
-                kind: MemoryKind::Episodic,
-                salience: 0.0,
-                timestamp_unix_nanos,
-                text: None,
-                graph_payload: None,
-                edge_payload: Some(edge_payload_to_event(
-                    p.source,
-                    p.target,
-                    p.edge_kind,
-                    p.weight,
-                    None,
-                    None,
-                    p.origin as u8,
-                )),
-                stage_kind: None,
-                stage_outcome: None,
-                stage_payload: None,
-                // The LINK record carries the space it ran under, so a
-                // replayed edge event reaches exactly the space-scoped
-                // subscribers the live publish reached.
-                space_id: p.space_id,
-                vector: None,
-            }],
-            WalPayload::Unlink(p) => vec![Self {
-                lsn,
-                event_type: EventType::EdgeRemoved,
-                memory_id: memory_id_from_node_ref(p.source),
-                session_id: SessionId::default(),
-                kind: MemoryKind::Episodic,
-                salience: 0.0,
-                timestamp_unix_nanos,
-                text: None,
-                graph_payload: None,
-                edge_payload: Some(edge_payload_to_event(
-                    p.source,
-                    p.target,
-                    p.edge_kind,
-                    0.0,
-                    None,
-                    None,
-                    brain_metadata::tables::edge::origin::EXPLICIT,
-                )),
-                stage_kind: None,
-                stage_outcome: None,
-                stage_payload: None,
-                // The UNLINK record carries the space it ran under, so a
-                // replayed edge event reaches exactly the space-scoped
-                // subscribers the live publish reached.
-                space_id: p.space_id,
-                vector: None,
-            }],
-            // TXN brackets, checkpoints, salience updates, reclaims,
-            // consolidations, kind/context
-            // updates are durable-only — no subscriber event today.
-            _ => Vec::new(),
-        }
-    }
-
-    /// Project a change-feed WAL record back into the event the live
-    /// publish delivered. A change-feed record carries the published
-    /// event, not the state the mutation wrote: its body is
-    /// `space_id (16 B) || CBOR`, and what it decodes to is the event a
-    /// live subscriber received — the same event type, the same payload,
-    /// the same space.
-    fn from_change_feed_record(
-        lsn: u64,
-        timestamp_unix_nanos: u64,
-        body_record: &brain_storage::wal::payload::PhaseBodyRecord,
-    ) -> Vec<Self> {
-        use brain_protocol::GraphEventPayload;
-
-        // `StageCompleted` has no durable write-record counterpart
-        // (unlike the typed-graph kinds below) — the flagged
-        // notification record decoded here is the sole durable
-        // trace of the event. Its body shape differs from
-        // `GraphEventPayload` (it carries `memory_id` directly), so
-        // it gets its own decode arm ahead of the generic one.
-        if body_record.kind == brain_storage::wal::kinds::WalRecordKind::StageCompleted {
-            let Ok(stage_body) = ciborium::from_reader::<brain_protocol::StageCompletedEventBody, _>(
-                &body_record.body[..],
-            ) else {
-                return Vec::new();
-            };
-            return vec![Self {
-                lsn,
-                event_type: EventType::StageCompleted,
-                memory_id: MemoryId::from(stage_body.memory_id),
-                session_id: SessionId::default(),
-                kind: MemoryKind::Episodic,
-                salience: 0.0,
-                timestamp_unix_nanos,
-                text: None,
-                graph_payload: None,
-                edge_payload: None,
-                stage_kind: Some(stage_body.stage_kind),
-                stage_outcome: Some(stage_body.stage_outcome),
-                stage_payload: Some(stage_body.stage_payload),
-                // The notification record carries the space in the
-                // 16-byte prefix every opaque-body record is framed
-                // with, so a stage event replays into the space it
-                // was produced in.
-                space_id: body_record.space_id,
-                vector: None,
-            }];
-        }
-        // Decode the CBOR body back into the typed-graph event so a
-        // subscriber sees the shape the live publish delivered. Pair with
-        // `wal_kind_for_event` in `crate::handlers::events` and
-        // `OpsContext::publish_notification`.
-        let Ok(payload) = ciborium::from_reader::<GraphEventPayload, _>(&body_record.body[..])
-        else {
-            return Vec::new();
-        };
-        let event_type = match &payload {
-            GraphEventPayload::EntityCreated(_) => EventType::EntityCreated,
-            GraphEventPayload::EntityUpdated(_) => EventType::EntityUpdated,
-            GraphEventPayload::EntityRenamed(_) => EventType::EntityRenamed,
-            GraphEventPayload::EntityMerged(_) => EventType::EntityMerged,
-            GraphEventPayload::EntityUnmerged(_) => EventType::EntityUnmerged,
-            GraphEventPayload::EntityTombstoned(_) => EventType::EntityTombstoned,
-            GraphEventPayload::StatementCreated(_) => EventType::StatementCreated,
-            GraphEventPayload::StatementSuperseded(_) => EventType::StatementSuperseded,
-            GraphEventPayload::StatementTombstoned(_) => EventType::StatementTombstoned,
-            GraphEventPayload::RelationCreated(_) => EventType::RelationCreated,
-            GraphEventPayload::RelationSuperseded(_) => EventType::RelationSuperseded,
-            GraphEventPayload::RelationTombstoned(_) => EventType::RelationTombstoned,
-            GraphEventPayload::SchemaUpdated(_) => EventType::SchemaUpdated,
-        };
-        vec![Self {
-            lsn,
-            event_type,
-            memory_id: MemoryId::NULL,
-            session_id: SessionId::default(),
-            kind: MemoryKind::Episodic,
-            salience: 0.0,
-            timestamp_unix_nanos,
-            text: None,
-            graph_payload: Some(payload),
-            edge_payload: None,
-            stage_kind: None,
-            stage_outcome: None,
-            stage_payload: None,
-            space_id: body_record.space_id,
-            vector: None,
-        }]
     }
 }
 
@@ -777,10 +468,8 @@ struct RegistryInner {
     streams: HashMap<u32, SubEntry>,
 }
 
-/// Tracks active subscriptions. The connection task calls
-/// [`Self::register`] to get a receiver + handle and frames events
-/// directly; the dispatcher path uses the same surface but returns
-/// only the first matching event.
+/// Tracks in-process subscriptions by stream ID and records the last
+/// delivered LSN for each stream.
 pub struct SubscriptionRegistry {
     bus: Arc<EventBus>,
     inner: Mutex<RegistryInner>,
@@ -899,14 +588,13 @@ impl SubscriptionRegistry {
 
 /// — one-shot dispatcher contract.
 ///
-/// 1. Reject `from_cursor = Some(_)` (no WAL replay yet).
-/// 2. Reject `similar_to` filter (no per-event vector lookup yet).
-/// 3. Register the subscription, get a receiver.
-/// 4. Poll the receiver with a bounded window (default 5 s;
+/// 1. Register a live subscription. The registry refuses `from_cursor` and
+///    `include_history`.
+/// 2. Poll the receiver with a bounded window (default 5 s;
 ///    configured per-context via
 ///    [`OpsContext::with_subscribe_poll_window`]) for the first event
 ///    that matches the filter.
-/// 5. On match → update `final_lsn`, return the wire event.
+/// 3. On match → update `final_lsn`, return the wire event.
 ///    On `Lagged` → return `Overloaded`.
 ///    On timeout → return `Overloaded` ("retry / use the streaming
 ///    path").

@@ -531,7 +531,7 @@ pub fn statement_matches<K, F>(
     read: RecallRead<'_>,
     inputs: &ExactRecallInputs<'_>,
     admitted: &AdmittedStatementLane<'_, '_>,
-    accepts: &impl Fn(&MemoryMetadata) -> bool,
+    accepts: &impl Fn(&MemoryMetadata) -> RecallResult<bool>,
     keys: &mut RecallKeys<'_, K, F>,
     capture_trace: bool,
 ) -> RecallResult<StatementMatches>
@@ -626,9 +626,10 @@ where
                     Err(ResidentSpaceRecordsError::MemoryOwnerMismatch) => return Ok(None),
                     Err(error) => return Err(error.into()),
                 };
-                if row.is_some_and(|row| {
-                    eligible.accepts_source(&row, memory, scope) && accepts(&row)
-                }) {
+                if let Some(row) = row {
+                    if !eligible.accepts_source(&row, memory, scope) || !accepts(&row)? {
+                        return Ok(None);
+                    }
                     if !search_document {
                         result.by_memory.entry(memory).or_default().push(id);
                         if capture_trace {

@@ -24,7 +24,7 @@ use brain_core::{
     StatementKind, StatementObject, SubjectRef, TrustTier, WriterChannel,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_index::{IndexParams, SemanticRetrieval, SharedHnsw};
 use brain_metadata::entity::ops::{entity_put, MentionWrite};
 use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::statement_create;
@@ -67,7 +67,7 @@ impl brain_index::SemanticRetriever for FixtureSemantic {
         scope: brain_index::SemanticScope,
         config: &brain_index::SemanticRetrieverConfig,
         _: Option<&dyn brain_index::SpaceVectorSource>,
-    ) -> Result<Vec<brain_index::RankedItem>, brain_index::SemanticError> {
+    ) -> Result<SemanticRetrieval, brain_index::SemanticError> {
         assert_eq!(scope, brain_index::SemanticScope::Memory);
         assert!(config.filters.0.session_ids.is_empty());
         let brain_index::SemanticQuery::Vector(vector) = query else {
@@ -76,10 +76,8 @@ impl brain_index::SemanticRetriever for FixtureSemantic {
         let hits = self
             .0
             .search_active(vector, config.top_k, Some(config.ef_search));
-        Ok(brain_index::project_memory_hits(
-            hits,
-            config.similarity_threshold,
-        ))
+        let items = brain_index::project_memory_hits(hits, config.similarity_threshold);
+        Ok(SemanticRetrieval::new(items, Default::default()))
     }
 }
 

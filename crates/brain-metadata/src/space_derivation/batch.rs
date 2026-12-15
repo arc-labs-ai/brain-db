@@ -6,13 +6,23 @@
 //! member or none, advances the generation's next LSN once, and records the
 //! shared LSN in every member's receipt.
 
-use crate::StatementWriteTransaction;
-use brain_core::NamespaceId;
-use brain_storage::{wal::Lsn, SpaceIdentity};
+use std::borrow::Cow;
+
+use brain_core::{MemoryId, NamespaceId};
+use brain_storage::{
+    wal::{
+        payload::{SpaceDerivationOrigin, SpaceDerivationPayload},
+        Lsn,
+    },
+    SpaceIdentity,
+};
+
+use crate::{StatementWriteTransaction, WriteKey};
 
 use super::{
-    advance_next_lsn, apply_space_derivation_member, SpaceDerivation, SpaceDerivationApplied,
-    SpaceDerivationError, SpaceDerivationInvalid,
+    advance_next_lsn, apply_space_derivation_member, publication_failure,
+    settle_question_publication_with_progress, DerivationHistory, DerivationOrigin,
+    SpaceDerivation, SpaceDerivationApplied, SpaceDerivationError, SpaceDerivationInvalid,
 };
 use crate::entity::ops::EntityOpError;
 use crate::extraction::queue::ExtractionQueueError;
@@ -21,10 +31,26 @@ use crate::relation::types::RelationTypeOpError;
 use crate::schema::predicate::PredicateOpError;
 use crate::statement::StatementOpError;
 use crate::tables::edge::EdgeOpError;
-use crate::tables::entity_mention::EntityKeys;
+use crate::tables::entity_mention::{EntityKeys, MentionKeyError, SubjectId, SubjectKeyState};
 
 /// The most derivations one record carries.
 pub const MAX_DERIVATIONS_PER_RECORD: usize = 16;
+
+// Terminal publication transitions use the raw WAL member index. Starts and
+// graph transitions use disjoint ranges so mixed records can apply every step.
+pub fn publication_start_key(terminal: WriteKey) -> WriteKey {
+    WriteKey::new(
+        terminal.lsn(),
+        terminal.member() + MAX_DERIVATIONS_PER_RECORD as u32,
+    )
+}
+
+pub fn graph_progress_key(lsn: Lsn, member: u32) -> WriteKey {
+    WriteKey::new(
+        lsn.raw(),
+        2 * MAX_DERIVATIONS_PER_RECORD as u32 + member * 8,
+    )
+}
 
 /// The LSN a check applies under. A check is rolled back, so its receipts
 /// never persist; the committed LSN is known only once the record is logged.
@@ -51,38 +77,171 @@ pub fn check_space_derivations(
     check_members(db_txn, &members, keys)
 }
 
-/// Applies every member in order, advances the generation's next LSN past
-/// `lsn` once, and commits `txn`. Every member's receipt records `lsn`.
-///
-/// All or nothing: an empty batch, more than [`MAX_DERIVATIONS_PER_RECORD`]
-/// members, mixed owners, a repeated origin, or any member's refusal commits
-/// nothing. Repeating a committed batch gives `ExactRepeat` for each member.
-pub fn commit_space_derivations(
+/// A live graph batch or a WAL record containing graphs and publication settlements.
+pub enum SpaceDerivationBatch<'a> {
+    Graphs(&'a [SpaceDerivation]),
+    Record(&'a SpaceDerivationPayload),
+}
+
+impl<'a> From<&'a [SpaceDerivation]> for SpaceDerivationBatch<'a> {
+    fn from(derivations: &'a [SpaceDerivation]) -> Self {
+        Self::Graphs(derivations)
+    }
+}
+
+impl<'a, const N: usize> From<&'a [SpaceDerivation; N]> for SpaceDerivationBatch<'a> {
+    fn from(derivations: &'a [SpaceDerivation; N]) -> Self {
+        Self::Graphs(derivations)
+    }
+}
+
+impl<'a> From<&'a SpaceDerivationPayload> for SpaceDerivationBatch<'a> {
+    fn from(record: &'a SpaceDerivationPayload) -> Self {
+        Self::Record(record)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchOrigin {
+    Graph([u8; 17]),
+    Publication(MemoryId),
+}
+
+/// Applies every member in order, advances the next LSN, and commits atomically.
+/// The returned graph outcomes omit settlements and erased-subject entries.
+/// An empty, oversized, mixed-owner or repeated-origin batch commits nothing.
+/// A record with only erased-subject entries leaves the next LSN untouched.
+pub fn commit_space_derivations<'a>(
     txn: StatementWriteTransaction,
-    derivations: &[SpaceDerivation],
+    batch: impl Into<SpaceDerivationBatch<'a>>,
     keys: &dyn EntityKeys,
     lsn: Lsn,
 ) -> Result<Vec<SpaceDerivationApplied>, SpaceDerivationError> {
-    if derivations.is_empty() {
-        return Err(SpaceDerivationInvalid::EmptyBatch.into());
-    }
-    if derivations.len() > MAX_DERIVATIONS_PER_RECORD {
+    let batch = batch.into();
+    let (count, batch_owner) = match batch {
+        SpaceDerivationBatch::Graphs(graphs) => (
+            graphs.len(),
+            owner(graphs.first().ok_or(SpaceDerivationInvalid::EmptyBatch)?),
+        ),
+        SpaceDerivationBatch::Record(record) => (
+            record.entries().len(),
+            (record.identity(), record.local_namespace()),
+        ),
+    };
+    if count > MAX_DERIVATIONS_PER_RECORD {
         return Err(too_many().into());
     }
-    let mut applied = Vec::with_capacity(derivations.len());
-    for (index, derivation) in derivations.iter().enumerate() {
-        require_batch_member(&derivations[..index], owner(&derivations[0]), derivation)?;
-        applied.push(apply_space_derivation_member(
-            &txn,
-            derivation,
-            keys,
-            lsn,
-            Some(index as u32),
-        )?);
+    if lsn.raw() == 0 {
+        return Err(SpaceDerivationError::MissingLsn);
     }
-    advance_next_lsn(&txn, lsn)?;
-    txn.commit()?;
+    let mut seen = [None; MAX_DERIVATIONS_PER_RECORD];
+    let mut applied = Vec::new();
+    let mut history = DerivationHistory::default();
+    let mut record_time = 0;
+    let mut erased = 0;
+    for index in 0..count {
+        let graph = match batch {
+            SpaceDerivationBatch::Graphs(graphs) => {
+                let graph = &graphs[index];
+                register_member(
+                    &mut seen,
+                    index,
+                    batch_owner,
+                    owner(graph),
+                    BatchOrigin::Graph(graph.origin.key()),
+                )?;
+                Cow::Borrowed(graph)
+            }
+            SpaceDerivationBatch::Record(record) => {
+                let entry = &record.entries()[index];
+                let origin = match entry.origin() {
+                    SpaceDerivationOrigin::QuestionPublicationSettlement {
+                        memory_id,
+                        revision,
+                        outcome,
+                    } => {
+                        register_member(
+                            &mut seen,
+                            index,
+                            batch_owner,
+                            batch_owner,
+                            BatchOrigin::Publication(memory_id),
+                        )?;
+                        settle_question_publication_with_progress(
+                            &txn,
+                            memory_id,
+                            revision,
+                            publication_failure(outcome),
+                            WriteKey::new(lsn.raw(), index as u32),
+                            record.derived_at_unix_nanos(),
+                        )?;
+                        continue;
+                    }
+                    SpaceDerivationOrigin::Extraction { memory_id } => {
+                        DerivationOrigin::Extraction { memory_id }
+                    }
+                    SpaceDerivationOrigin::Request {
+                        request_id,
+                        request_hash,
+                    } => DerivationOrigin::Request {
+                        request_id,
+                        request_digest: request_hash,
+                    },
+                };
+                register_member(
+                    &mut seen,
+                    index,
+                    batch_owner,
+                    batch_owner,
+                    BatchOrigin::Graph(origin.key()),
+                )?;
+                let subject = entry.subject().map(SubjectId::from_bytes);
+                match SpaceDerivation::open(
+                    record.identity(),
+                    record.local_namespace(),
+                    origin,
+                    subject,
+                    record.derived_at_unix_nanos(),
+                    entry.sealed_body(),
+                    keys,
+                ) {
+                    Ok(graph) => Cow::Owned(graph),
+                    Err(SpaceDerivationError::Seal(MentionKeyError::NoSubjectKey))
+                        if subject.is_some_and(|id| {
+                            keys.subject_key_state(id) == SubjectKeyState::Erased
+                        }) =>
+                    {
+                        erased += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        let (outcome, events) =
+            apply_space_derivation_member(&txn, &graph, keys, lsn, Some(applied.len() as u32))?;
+        history.extend(events);
+        record_time = record_time.max(graph.derived_at_unix_nanos);
+        applied.push(outcome);
+    }
+    if erased != count {
+        history.append(&txn, record_time, lsn)?;
+        advance_next_lsn(&txn, lsn)?;
+        txn.commit()?;
+    }
     Ok(applied)
+}
+
+fn register_member(
+    seen: &mut [Option<BatchOrigin>],
+    index: usize,
+    batch: BatchOwner,
+    member: BatchOwner,
+    origin: BatchOrigin,
+) -> Result<(), SpaceDerivationInvalid> {
+    require_batch_member(batch, member, seen[..index].contains(&Some(origin)))?;
+    seen[index] = Some(origin);
+    Ok(())
 }
 
 /// The members of a batch that passed one check together, and the members
@@ -164,9 +323,12 @@ fn check_members(
         .iter()
         .enumerate()
         .map(|(index, derivation)| {
-            let earlier = members[..index].iter().copied();
-            require_batch_member(earlier, batch, derivation)?;
+            let repeated = members[..index]
+                .iter()
+                .any(|earlier| earlier.origin.key() == derivation.origin.key());
+            require_batch_member(batch, owner(derivation), repeated)?;
             apply_space_derivation_member(db_txn, derivation, keys, CHECK_LSN, None)
+                .map(|(applied, _)| applied)
         })
         .collect()
 }
@@ -178,16 +340,15 @@ fn owner(derivation: &SpaceDerivation) -> BatchOwner {
     (derivation.identity(), derivation.namespace())
 }
 
-fn require_batch_member<'a>(
-    earlier: impl IntoIterator<Item = &'a SpaceDerivation>,
+fn require_batch_member(
     batch: BatchOwner,
-    derivation: &SpaceDerivation,
+    member: BatchOwner,
+    repeated: bool,
 ) -> Result<(), SpaceDerivationInvalid> {
-    if owner(derivation) != batch {
+    if member != batch {
         return Err(SpaceDerivationInvalid::MixedOwners);
     }
-    let key = derivation.origin.key();
-    if earlier.into_iter().any(|e| e.origin.key() == key) {
+    if repeated {
         return Err(SpaceDerivationInvalid::DuplicateOrigin);
     }
     Ok(())

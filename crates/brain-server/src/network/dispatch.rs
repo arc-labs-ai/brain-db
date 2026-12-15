@@ -1430,13 +1430,7 @@ pub fn error_frame(stream_id: u32, code: ErrorCode, message: &str) -> Frame {
     build_response_frame(stream_id, true, body)
 }
 
-/// The structured detail block for an `OpError`, when the error knows which
-/// input it is complaining about.
-///
-/// Clients branch on `details.field` rather than parsing the message, so
-/// every error that carries the offending input's name must surface it here.
-/// Errors that only have a sentence return `None` and the client falls back
-/// to the message.
+/// Structured input and lifecycle details clients can use to handle a refusal.
 fn error_details_for(e: &OpError) -> Option<ErrorDetails> {
     match e {
         OpError::InvalidField {
@@ -1448,11 +1442,19 @@ fn error_details_for(e: &OpError) -> Option<ErrorDetails> {
             field: Some(field.clone()),
             expected: expected.clone(),
             actual: actual.clone(),
+            lifecycle_reason: None,
         }),
         OpError::PlanError(PlanError::InvalidParameters { field, .. }) => Some(ErrorDetails {
             field: Some((*field).to_owned()),
             expected: None,
             actual: None,
+            lifecycle_reason: None,
+        }),
+        OpError::MemoryLifecycle(reason) => Some(ErrorDetails {
+            field: None,
+            expected: None,
+            actual: None,
+            lifecycle_reason: Some(*reason),
         }),
         _ => None,
     }
@@ -3398,6 +3400,7 @@ mod tests {
             permissions: 0,
             may_act: Vec::new(),
             key_hash: [0u8; 32],
+            key_id: brain_metadata::api_keys::KeyId::derive(&[0; 32]),
         }
     }
 
@@ -3797,6 +3800,48 @@ mod tests {
             if expected == ErrorCodeWire::TransactionConflict {
                 assert_eq!(error.category as u8, ErrorCategoryWire::Conflict as u8);
             }
+        }
+    }
+
+    #[test]
+    fn memories_lifecycle_error_wire() {
+        use brain_protocol::error::MemoryLifecycleReason;
+
+        for (opcode, reason) in [
+            (
+                Opcode::MemorySupersedeReq,
+                MemoryLifecycleReason::AlreadySuperseded,
+            ),
+            (Opcode::ReextractReq, MemoryLifecycleReason::Forgotten),
+            (Opcode::RestoreReq, MemoryLifecycleReason::HardForgotten),
+            (
+                Opcode::RestoreReq,
+                MemoryLifecycleReason::RestoreWindowClosed,
+            ),
+        ] {
+            let frames = frames_from_dispatch_result(
+                opcode,
+                7,
+                Err(DispatchError::Op(OpError::MemoryLifecycle(reason))),
+            );
+            let [frame] = frames.as_slice() else {
+                panic!("{reason:?} must emit exactly one error frame");
+            };
+            assert_eq!(frame.header.stream_id_u32(), 7);
+            assert_eq!(frame.header.flags_u8(), FLAG_EOS);
+            assert_eq!(frame.header.opcode_u16(), Opcode::Error.as_u16());
+            let ResponseBody::Error(error) =
+                ResponseBody::decode(Opcode::Error, &frame.payload).unwrap()
+            else {
+                panic!("expected an error response");
+            };
+            assert_eq!(error.code, ErrorCodeWire::TransactionConflict);
+            assert_eq!(error.category, ErrorCategoryWire::Conflict);
+            assert_eq!(error.retry_after_ms, None);
+            assert_eq!(
+                error.details.expect("lifecycle details").lifecycle_reason,
+                Some(reason)
+            );
         }
     }
 

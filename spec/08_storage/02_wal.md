@@ -83,7 +83,7 @@ Each WAL record carries:
 
 The record header is exactly 32 bytes and holds:
 - `lsn` (8 bytes)
-- `record_type` (1 byte) — encode, forget, link, etc.
+- `record_type` (1 byte) — encode, link, space transaction, etc.
 - `flags` (1 byte)
 - 2 reserved bytes
 - `payload_length` (4 bytes)
@@ -258,7 +258,7 @@ The `record_type` byte:
 |---|---|---|
 | 0 | Reserved | Never used |
 | 1 | ENCODE | A new memory was created |
-| 2 | FORGET | A memory was forgotten |
+| 2 (0x02) | Reserved | Retired standalone FORGET |
 | 3 | LINK | An edge was added |
 | 4 | UNLINK | An edge was removed |
 | 5 | UPDATE_SALIENCE | A memory's salience was updated |
@@ -340,21 +340,40 @@ in the record because replay cannot infer them from ciphertext or current
 credentials. Consolidate uses the same sealed-payload
 framing. No record kind may materialize its embedding in the arena.
 
-### 6. FORGET record payload
+### 6. Grouped memory lifecycle members
 
-```
-struct ForgetPayload {
-    memory_id: MemoryId,             // 16 bytes
-    request_id: RequestId,           // 16 bytes
-    space_id: SpaceId,               // 16 bytes
-    mode: ForgetMode,                // 0 = Soft, 1 = Hard
-    reason: ForgetReason,            // 0 = ClientRequest, 1 = Eviction
-}
-```
+`SPACE_TRANSACTION` (`0x66`) carries an ordered set of typed members for one
+namespace, space and physical generation, identified by the transaction ID
+within that scope. The member wrapper carries its own request ID, request hash
+and operation timestamp. The nested request ID must match the wrapper. The
+nested namespace and space must match the group, and the memory ID must belong
+to that namespace.
+(`crates/brain-storage/src/wal/payload/space_transaction.rs:710–729,776–810,950–975,1085–1099`)
 
-`space_id` is carried so subscribe-replay can route a replayed `Forgotten` event through the same per-space allowlist that filters a live publish. Without it a multi-tenant subscriber filtering by `spaces` would silently drop every replayed forget.
+| Member tag | Member | Nested body in byte order |
+|---|---|---|
+| `0x01` | FORGET | Memory ID, request ID and space ID (16 bytes each), namespace ID (u32 LE), mode (u8), reason (u8) |
+| `0x04` | RESTORE | Memory ID, request ID and space ID (16 bytes each), namespace ID (u32 LE) |
 
-`ForgetReason::Eviction` is a **decodable value no producer writes.** It exists in the enum and in the decoder's match, and nothing in the engine constructs it, because there is no eviction ([`01_arena.md`](01_arena.md) §6 under Growth). Every forget on disk carries `ClientRequest`.
+FORGET mode is `0` for soft or `1` for hard. The reason byte is `0` for
+client request or `1` for eviction. The decoder requires complete consumption
+of each nested body.
+(`crates/brain-storage/src/wal/payload.rs:1480–1518`,
+`crates/brain-storage/src/wal/payload/space_transaction.rs:617–635,776–810`)
+
+The generation owner applies the members in order in one records transaction.
+FORGET applies the tombstone and cascade. RESTORE reactivates the soft-forgotten
+memory and reverses the applicable cascade effects. State changes, receipts and
+per-memory history at the group LSN commit together. A failed application
+commits none of these effects. Recovery uses the same grouped application path.
+A matching committed transaction receipt skips member application, so replay
+does not append lifecycle history a second time for that group LSN.
+(`crates/brain-metadata/src/recovery/memory.rs:2044–2054,2166–2180,2243–2275,2380–2412`)
+
+Raw WAL tags `0x02` and `0x64` are reserved. The raw record decoder rejects
+them as unknown record types (`crates/brain-storage/src/wal/kinds.rs:19`).
+The nested member tags are internal to the WAL. Public native FORGET and
+RESTORE use the [native opcode registry](../04_wire_protocol/03_opcodes.md).
 
 ### 7. LINK record payload
 
@@ -599,8 +618,8 @@ Entity / statement / relation / schema / audit mutations go through the same WAL
 | 0x51 | STAGE_COMPLETED | background-stage completion — **change feed only**, see below |
 | 0x60 | SPACE_CREATE | space registry row provisioned |
 | 0x61 | SPACE_DELETE | space scope-prefix delete (registry + cascade) |
-| 0x64 | RESTORE_MEMORY | un-tombstone a soft-forgotten memory |
-| 0x66 | SPACE_TRANSACTION | exact-generation transaction, including session create and delete members |
+| 0x64 | Reserved | Retired standalone RESTORE_MEMORY |
+| 0x66 | SPACE_TRANSACTION | Exact-generation transaction, including grouped memory lifecycle (§6) and session members |
 
 The generation-scoped derivation body uses typed settlement decoding after
 authentication. The link body starts with the source count and requires
@@ -611,11 +630,15 @@ kind to select entity or statement embeddings. Entity vector bodies use the
 `crates/brain-metadata/src/space_link.rs`,
 `crates/brain-metadata/src/space_entity_vectors.rs`).
 
-Most of these travel as an **opaque body**: the framing layer transports the bytes unchanged and the typed schema is layered above. Three do not, and are first-class typed payloads instead — relation create / supersede / tombstone, so recovery can rebuild the unified edge row and its sidecar atomically, and `RESTORE_MEMORY`, which is the exact mirror of `FORGET` and re-activates the row, clears `tombstoned_at`, re-inserts the timeline entry and restores the dedup fingerprint, idempotently.
+Most of these travel as an **opaque body**: the framing layer transports the bytes unchanged and the typed schema is layered above. Relation create, supersede and tombstone use typed payloads so recovery can rebuild the unified edge row and its sidecar atomically. `SPACE_TRANSACTION` uses the grouped member decoder for memory lifecycle mutations (§6).
 
 **`STAGE_COMPLETED` (0x51) is not state.** It is a subscribe-replay change-feed record — the durable backing for a `StageCompleted` event — and there is no table it hydrates, unlike every typed-graph write which has a durable counterpart. It is always flagged `FLAG_SUBSCRIBE_EVENT` and **recovery skips it**, exactly like the flagged typed-graph event records. A replay that applied it would be replaying a notification.
 
-Recovery: on startup, the WAL is replayed. Memory frames (§3) hydrate memory state; entity / statement / relation / registry frames hydrate the rest. Derived indexes (tantivy, entity / statement HNSW) are rebuilt from the authoritative redb tables (see [`../10_metadata/02_table_layout.md`](../10_metadata/02_table_layout.md) §14) if missing or corrupt.
+On startup, recovery replays standalone records by their supported kinds and
+dispatches `SPACE_TRANSACTION` records to the exact generation owner. Derived
+indexes (tantivy, entity / statement HNSW) are rebuilt from the authoritative
+redb tables (see [`../10_metadata/02_table_layout.md`](../10_metadata/02_table_layout.md)
+§14) if missing or corrupt.
 
 A replay failure caused by the **record's own illegality** — a create the API already refused — is a skip, not corruption; see [`04_recovery.md`](04_recovery.md) §5a. The distinction is what keeps one legitimately-refused request from making a shard permanently unbootable.
 

@@ -5,18 +5,18 @@
 //!
 //! ## Discriminant ranges
 //!
-//! - **1..=4, 6 and 8..=14** — substrate kinds.
+//! - **1, 3..=4, 6 and 8..=14** — substrate kinds.
 //! - **0x10..=0x51** — typed-graph kinds ("WAL frame types") carried as
 //!   opaque bodies, with reserved gaps inside the block for grouping.
 //!   `0x23..=0x25` are the three currency-moving statement operations
 //!   (§6c): resolve-conflict, retroactive invalidation and re-tier.
 //! - **0x60..=0x61** — space registry kinds, also opaque-bodied.
-//! - **0x64..=0x70** — typed memory lifecycle and space generation records.
+//! - **0x65..=0x70** — typed memory lifecycle and space generation records.
 //!   `0x6B..=0x6D` are the space edit, schema and usage requests; `0x6E`
 //!   retires one space generation; `0x6F` erases one subject from one space
 //!   generation; `0x70` commits one consolidation step of one space
 //!   generation.
-//! - Unassigned discriminants are rejected.
+//! - Discriminants `0x02` and `0x64` are reserved. Unassigned discriminants are rejected.
 //!
 //! opaque-body bodies are treated as opaque `Vec<u8>` payloads by
 //! the framing layer; the typed body schemas (entities, statements,
@@ -31,7 +31,6 @@
 pub enum WalRecordKind {
     // ---- Substrate ----
     Encode = 1,
-    Forget = 2,
     Link = 3,
     Unlink = 4,
     Reclaim = 6,
@@ -97,12 +96,6 @@ pub enum WalRecordKind {
     SpaceDelete = 0x61,
 
     // ---- Memory lifecycle ----
-    /// 0x64 — un-tombstone a soft-forgotten memory (FORGET soft-cascade
-    /// revert). Carries a first-class typed payload (not an opaque body),
-    /// the mirror of [`Self::Forget`]: recovery re-activates the row,
-    /// clears `tombstoned_at`, re-inserts the timeline entry, and restores
-    /// the dedup fingerprint — idempotently.
-    RestoreMemory = 0x64,
     /// A sealed ENCODE scoped to a physical space generation.
     SpaceEncode = 0x65,
     /// A bounded transaction group scoped to a physical generation.
@@ -135,14 +128,11 @@ pub enum WalRecordKind {
 }
 
 impl WalRecordKind {
-    /// Inverse of the `#[repr(u8)]` cast. Returns `None` for `0`
-    /// (reserved) and any value not in a defined slot of the
-    /// substrate (1..=4, 6 and 8..=14) or opaque-body tables.
+    /// Inverse of the `#[repr(u8)]` cast. Reserved and unassigned bytes return `None`.
     pub const fn from_u8(b: u8) -> Option<Self> {
         Some(match b {
             // Substrate.
             1 => Self::Encode,
-            2 => Self::Forget,
             3 => Self::Link,
             4 => Self::Unlink,
             6 => Self::Reclaim,
@@ -174,7 +164,6 @@ impl WalRecordKind {
             0x51 => Self::StageCompleted,
             0x60 => Self::SpaceCreate,
             0x61 => Self::SpaceDelete,
-            0x64 => Self::RestoreMemory,
             0x65 => Self::SpaceEncode,
             0x66 => Self::SpaceTransaction,
             0x67 => Self::SpaceClaim,
@@ -196,8 +185,7 @@ impl WalRecordKind {
     }
 
     /// `true` for opaque-body kinds: the typed-graph block
-    /// (`0x10..=0x51`) and the registry block (`0x60..=0x61`). `false` for
-    /// `RestoreMemory`, which carries a first-class typed payload. The
+    /// (`0x10..=0x51`) and the registry block (`0x60..=0x61`). The
     /// substrate WAL apply-paths ignore opaque bodies; their hydration
     /// goes through the typed-graph sinks.
     #[must_use]
@@ -211,7 +199,6 @@ impl WalRecordKind {
 pub const ALL_KINDS: &[WalRecordKind] = &[
     // Substrate.
     WalRecordKind::Encode,
-    WalRecordKind::Forget,
     WalRecordKind::Link,
     WalRecordKind::Unlink,
     WalRecordKind::Reclaim,
@@ -245,7 +232,6 @@ pub const ALL_KINDS: &[WalRecordKind] = &[
     WalRecordKind::SpaceCreate,
     WalRecordKind::SpaceDelete,
     // Memory-lifecycle extension.
-    WalRecordKind::RestoreMemory,
     WalRecordKind::SpaceEncode,
     WalRecordKind::SpaceTransaction,
     WalRecordKind::SpaceClaim,
@@ -268,7 +254,6 @@ mod tests {
     fn discriminants_match_spec_table() {
         // Substrate.
         assert_eq!(WalRecordKind::Encode.as_u8(), 1);
-        assert_eq!(WalRecordKind::Forget.as_u8(), 2);
         assert_eq!(WalRecordKind::Link.as_u8(), 3);
         assert_eq!(WalRecordKind::Unlink.as_u8(), 4);
         assert_eq!(WalRecordKind::Reclaim.as_u8(), 6);
@@ -303,7 +288,6 @@ mod tests {
         // Registry and memory-lifecycle kinds.
         assert_eq!(WalRecordKind::SpaceCreate.as_u8(), 0x60);
         assert_eq!(WalRecordKind::SpaceDelete.as_u8(), 0x61);
-        assert_eq!(WalRecordKind::RestoreMemory.as_u8(), 0x64);
         assert_eq!(WalRecordKind::SpaceEncode.as_u8(), 0x65);
         assert_eq!(WalRecordKind::SpaceTransaction.as_u8(), 0x66);
         assert_eq!(WalRecordKind::SpaceClaim.as_u8(), 0x67);
@@ -351,10 +335,10 @@ mod tests {
         let seen: std::collections::HashSet<u8> = ALL_KINDS.iter().map(|k| k.as_u8()).collect();
         assert_eq!(
             seen.len(),
-            45,
-            "12 substrate + 18 graph + 2 registry + 13 typed memory and space kinds"
+            43,
+            "11 substrate + 18 graph + 2 registry + 12 typed memory and space kinds"
         );
-        for v in [1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 13, 14] {
+        for v in [1, 3, 4, 6, 8, 9, 10, 11, 12, 13, 14] {
             assert!(
                 seen.contains(&v),
                 "substrate kind {v} missing from ALL_KINDS"
@@ -362,13 +346,10 @@ mod tests {
         }
         for v in [
             0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31,
-            0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B,
-            0x6C, 0x6D, 0x6E, 0x6F, 0x70,
+            0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C,
+            0x6D, 0x6E, 0x6F, 0x70,
         ] {
-            assert!(
-                seen.contains(&v),
-                "opaque-body kind 0x{v:02X} missing from ALL_KINDS"
-            );
+            assert!(seen.contains(&v), "kind 0x{v:02X} missing from ALL_KINDS");
         }
     }
 
@@ -377,7 +358,7 @@ mod tests {
         // Substrate and space generation kinds carry typed payloads.
         for k in [
             WalRecordKind::Encode,
-            WalRecordKind::Forget,
+            WalRecordKind::SpaceTransaction,
             WalRecordKind::SpaceDerivation,
             WalRecordKind::SpaceLink,
             WalRecordKind::SpaceEntityVectors,

@@ -2,6 +2,7 @@
 //! REASON / FORGET.
 
 use crate::envelope::request::{WireMemoryId, WireSessionId, WireUuid};
+use crate::ops::space_state::{Known, UnknownReason};
 use crate::shared::enums::ClaimStateWire;
 use crate::shared::primitives::{
     EdgeKindWire, ForgetMode, MemoryKindWire, ObservationInput, PlanState, PlanStrategy,
@@ -75,6 +76,67 @@ pub struct ActAs {
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes `&T`.
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
+}
+
+/// Nonempty caller-supplied correlation identifier, at most 128 UTF-8 bytes.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String")]
+pub struct ClientRequestId(String);
+
+impl ClientRequestId {
+    pub const MAX_BYTES: usize = 128;
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ClientRequestIdError {
+    #[error("client_request_id must not be empty")]
+    Empty,
+    #[error(
+        "client_request_id is {len} bytes, exceeding the {} byte limit",
+        ClientRequestId::MAX_BYTES
+    )]
+    TooLong { len: usize },
+}
+
+impl TryFrom<String> for ClientRequestId {
+    type Error = ClientRequestIdError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.is_empty() {
+            return Err(ClientRequestIdError::Empty);
+        }
+        if value.len() > Self::MAX_BYTES {
+            return Err(ClientRequestIdError::TooLong { len: value.len() });
+        }
+        Ok(Self(value))
+    }
+}
+
+/// Attribution stored with a memory. Session attribution is carried by the row.
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySourceWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_request_id: Option<ClientRequestId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::cbor::opt_byte_array16"
+    )]
+    pub key_id: Option<WireUuid>,
+}
+
+impl std::fmt::Debug for MemorySourceWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemorySourceWire")
+            .field("client_request_id", &self.client_request_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `ENCODE_REQ` body. Expresses client *intent* only: the text to
@@ -271,7 +333,20 @@ pub struct RecallRequest {
     /// the current-state default. Distinct from `age_bound_unix_nanos`,
     /// which is a lower-bound *event-time* cutoff.
     pub as_of_record_time_unix_nanos: Option<u64>,
-    pub kind_filter: Option<Vec<MemoryKindWire>>,
+    /// Empty selects all kinds.
+    #[serde(default)]
+    pub kinds: Vec<MemoryKindWire>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub speaker: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        with = "crate::cbor::opt_byte_array16"
+    )]
+    pub entity: Option<WireUuid>,
+    /// Selects current memories when omitted.
+    #[serde(default)]
+    pub state: MemoryListStateWire,
     pub salience_floor: f32,
     pub include_edges: bool,
     /// Enable bounded one-hop expansion from the highest fused hits.
@@ -504,22 +579,269 @@ pub struct ForgetRequest {
     pub act_as: Option<ActAs>,
 }
 
+fn lifecycle_memory_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<WireMemoryId, D::Error> {
+    let raw = <WireMemoryId as serde::Deserialize>::deserialize(deserializer)?;
+    let id = brain_core::MemoryId::from_raw(raw);
+    if id.version() == 0 || id.reserved() != 0 {
+        return Err(serde::de::Error::custom("invalid memory_id"));
+    }
+    Ok(raw)
+}
+
+fn lifecycle_page_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let limit = <u32 as serde::Deserialize>::deserialize(deserializer)?;
+    if !(1..=100).contains(&limit) {
+        return Err(serde::de::Error::custom("limit must be between 1 and 100"));
+    }
+    Ok(limit)
+}
+
+const fn history_default_limit() -> u32 {
+    50
+}
+
+const fn related_default_limit() -> u32 {
+    5
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryHistoryRequest {
+    #[serde(deserialize_with = "lifecycle_memory_id")]
+    pub memory_id: WireMemoryId,
+    #[serde(
+        default = "history_default_limit",
+        deserialize_with = "lifecycle_page_limit"
+    )]
+    pub limit: u32,
+    /// Empty on the first page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cursor: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act_as: Option<ActAs>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryHistoryKind {
+    Stored,
+    FactAdded,
+    FactSuperseded,
+    FactRetracted,
+    RelationAdded,
+    RelationSuperseded,
+    Linked,
+    Unlinked,
+    Superseded,
+    Forgotten,
+    Restored,
+    Reextracted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryHistoryEntry {
+    /// Change record time in Unix nanoseconds.
+    pub at: u64,
+    pub change: MemoryHistoryKind,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::cbor::opt_byte_array16"
+    )]
+    pub object_id: Option<WireUuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_memory: Option<WireMemoryId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::cbor::opt_byte_array16"
+    )]
+    pub actor: Option<WireUuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryHistoryResponse {
+    /// Entries in chronological order.
+    pub items: Vec<MemoryHistoryEntry>,
+    /// Empty when the page exhausts the results.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_cursor: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_before: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryRelatedGroupKind {
+    SharedEntity,
+    SharedRelation,
+    Contradicts,
+    Supersedes,
+    SupersededBy,
+    SameExchange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct MemoryRelatedRequest {
+    pub memory_id: WireMemoryId,
+    pub limit: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<MemoryRelatedGroupKind>,
+    /// A continuation cursor belongs to exactly one group.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cursor: Vec<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub act_as: Option<ActAs>,
+}
+
+impl<'de> serde::Deserialize<'de> for MemoryRelatedRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            #[serde(deserialize_with = "lifecycle_memory_id")]
+            memory_id: WireMemoryId,
+            #[serde(
+                default = "related_default_limit",
+                deserialize_with = "lifecycle_page_limit"
+            )]
+            limit: u32,
+            group: Option<MemoryRelatedGroupKind>,
+            #[serde(default)]
+            cursor: Vec<u8>,
+            act_as: Option<ActAs>,
+        }
+
+        let Fields {
+            memory_id,
+            limit,
+            group,
+            cursor,
+            act_as,
+        } = <Fields as serde::Deserialize>::deserialize(deserializer)?;
+        if group.is_none() && !cursor.is_empty() {
+            return Err(serde::de::Error::custom("cursor requires a related group"));
+        }
+        Ok(Self {
+            memory_id,
+            limit,
+            group,
+            cursor,
+            act_as,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryRelatedItem {
+    pub memory: MemoryListItem,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::cbor::opt_byte_array16"
+    )]
+    pub via: Option<WireUuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryRelatedGroup {
+    pub group: MemoryRelatedGroupKind,
+    pub count: u64,
+    /// Items in descending strength order.
+    pub items: Vec<MemoryRelatedItem>,
+    /// Empty when the page exhausts the results.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_cursor: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryRelatedResponse {
+    pub groups: Vec<MemoryRelatedGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySupersedeRequest {
+    #[serde(deserialize_with = "lifecycle_memory_id")]
+    pub memory_id: WireMemoryId,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    pub session_id: WireSessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_at_unix_nanos: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act_as: Option<ActAs>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemorySupersedeResponse {
+    pub memory_id: WireMemoryId,
+    pub superseded_id: WireMemoryId,
+    pub lsn: u64,
+    pub pending_stages: Vec<StageKind>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreRequest {
+    #[serde(deserialize_with = "lifecycle_memory_id")]
+    pub memory_id: WireMemoryId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act_as: Option<ActAs>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreOutcome {
+    Restored,
+    AlreadyActive,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RestoreResponse {
+    pub memory_id: WireMemoryId,
+    pub outcome: RestoreOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReextractRequest {
+    #[serde(deserialize_with = "lifecycle_memory_id")]
+    pub memory_id: WireMemoryId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act_as: Option<ActAs>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReextractOutcome {
+    Queued,
+    AlreadyExtracted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReextractResponse {
+    pub memory_id: WireMemoryId,
+    pub outcome: ReextractOutcome,
+    pub write_lsn: u64,
+}
+
 // ============================================================
 // MEMORY_LIST — paginated enumeration read
 // ============================================================
 
-/// Sort axis for `MEMORY_LIST`. `Created` is the only axis backed by a
-/// tenant-scoped index today; the others are declared here so the wire
-/// shape is stable while their server-side index support lands.
+/// Sort key for `MEMORY_LIST`.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
 )]
 #[repr(u8)]
 pub enum MemoryListSortWire {
     Created = 0,
-    Salience = 1,
-    Occurred = 2,
-    LastAccessed = 3,
 }
 
 /// Sort direction for `MEMORY_LIST`.
@@ -532,62 +854,60 @@ pub enum MemoryListDirWire {
     Desc = 1,
 }
 
-/// Which time field a `from`/`to` range filters on. `Created` is the
-/// write time (indexed); `Occurred` is the client-supplied event time
-/// (not indexed for memories yet).
-#[derive(
-    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
-)]
-#[repr(u8)]
-pub enum MemoryListTimeAxisWire {
-    Created = 0,
-    /// Refused: with no index on a memory's occurred_at, a range
-    /// over it would be a full tenant scan.
-    Occurred = 1,
+/// Lifecycle predicate for `MEMORY_LIST` and `RECALL`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryListStateWire {
+    #[default]
+    Current,
+    Superseded,
+    Forgotten,
 }
 
-/// `MEMORY_LIST` (0x0027) — a pure paginated enumeration of the caller's
-/// `(namespace, space)` memories. This is not RECALL: there is no query,
-/// no ranking, no relevance suppression. It walks the tenant timeline in
-/// a stable order and returns a page plus an opaque keyset cursor.
-///
-/// The cursor is opaque and signed: it encodes the sort, direction, the
-/// last key seen, and a signature over the active filters. Echoing a
-/// cursor back after changing any filter or the sort is rejected
-/// (`stale_cursor`), because the resumed page would otherwise belong to a
-/// different result set.
+/// Settlement predicate for `MEMORY_LIST`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryListPipelineWire {
+    Settled,
+    Processing,
+    Failed,
+}
+
+/// `MEMORY_LIST` (0x0027) — a scoped keyset page in creation order.
+/// A resume cursor is valid only for the scope, order and filters that minted it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryListRequest {
-    /// Only `Created` is served; every other order is refused,
-    /// because the cursor is a keyset over the creation index.
     pub sort: MemoryListSortWire,
     pub dir: MemoryListDirWire,
     /// Page size, validated server-side to `1..=100`.
     pub limit: u32,
-    /// Empty on the first page; otherwise the opaque `next_cursor` from a
-    /// previous response.
+    /// Empty on the first page; otherwise the opaque `next_cursor`.
     pub cursor: Vec<u8>,
-    /// Empty = all kinds; otherwise only these memory kinds are returned.
+    /// Empty selects all kinds.
     pub kinds: Vec<MemoryKindWire>,
-    /// When false (the default), tombstoned memories are excluded; when
-    /// true, both active and tombstoned rows are enumerated.
-    pub include_tombstoned: bool,
-    /// Which time field the `from`/`to` bounds apply to.
-    pub time_axis: MemoryListTimeAxisWire,
-    /// Inclusive lower time bound in unix-nanos; `0` = no lower bound.
-    pub from_unix_nanos: u64,
-    /// Inclusive upper time bound in unix-nanos; `0` = no upper bound.
-    pub to_unix_nanos: u64,
-    /// Inclusive salience floor in `[0, 1]`.
-    pub salience_min: f32,
-    /// Inclusive salience ceiling in `[0, 1]`.
-    pub salience_max: f32,
-    /// Substring/token filter over memory text; empty = no filter.
-    /// Only the empty value is served: a non-empty filter is
-    /// refused rather than answered by scanning every text body. RECALL
-    /// is the supported way to find memories by their content.
-    pub text_contains: String,
+    /// Literal lexical query over memory text and speaker.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub state: MemoryListStateWire,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub pipeline: Option<MemoryListPipelineWire>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub speaker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub entity: Option<WireUuid>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub session: Option<WireSessionId>,
+    /// Empty selects all IDs. A nonempty set may contain at most 100 IDs.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub ids: Vec<WireMemoryId>,
+    /// Inclusive lower creation bound in unix nanoseconds.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub created_from: Option<u64>,
+    /// Inclusive upper creation bound in unix nanoseconds.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub created_to: Option<u64>,
     /// Effective identity this list runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -597,9 +917,117 @@ pub struct MemoryListRequest {
     pub act_as: Option<ActAs>,
 }
 
-/// One memory in a `MEMORY_LIST` response batch. Carries the
-/// enumeration-relevant fields plus relationship-handle counts so a UI
-/// row can show link counts without a second call.
+/// Lifecycle fields present on a memory read row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[serde(try_from = "MemoryLifecycleFields")]
+pub enum MemoryLifecycleWire {
+    Current,
+    Superseded {
+        superseded_by: WireMemoryId,
+    },
+    Forgotten {
+        forgotten_at: u64,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        restore_until: Option<u64>,
+    },
+}
+
+#[derive(serde::Deserialize)]
+struct MemoryLifecycleFields {
+    state: MemoryLifecycleState,
+    superseded_by: Option<WireMemoryId>,
+    forgotten_at: Option<u64>,
+    restore_until: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MemoryLifecycleState {
+    Current,
+    Superseded,
+    Forgotten,
+}
+
+impl TryFrom<MemoryLifecycleFields> for MemoryLifecycleWire {
+    type Error = &'static str;
+
+    fn try_from(fields: MemoryLifecycleFields) -> Result<Self, Self::Error> {
+        match (
+            fields.state,
+            fields.superseded_by,
+            fields.forgotten_at,
+            fields.restore_until,
+        ) {
+            (MemoryLifecycleState::Current, None, None, None) => Ok(Self::Current),
+            (MemoryLifecycleState::Superseded, Some(superseded_by), None, None) => {
+                Ok(Self::Superseded { superseded_by })
+            }
+            (MemoryLifecycleState::Forgotten, None, Some(forgotten_at), restore_until) => {
+                Ok(Self::Forgotten {
+                    forgotten_at,
+                    restore_until,
+                })
+            }
+            _ => Err("memory lifecycle fields do not match state"),
+        }
+    }
+}
+
+/// Provenance and memory link counts for a memory read row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryRowCounts {
+    pub statements: u64,
+    pub entities: u64,
+    /// Entities of the built-in Person type; included in `entities`.
+    pub people: u64,
+    pub relations: u64,
+    pub links_in: u64,
+    pub links_out: u64,
+}
+
+/// Stage of the per-memory pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryPipelineStageWire {
+    Extraction,
+    EntityResolution,
+    StatementIndexing,
+    LexicalPublication,
+    StatementVectors,
+    AutoEdges,
+    TemporalEdges,
+}
+
+/// Failure cause of a memory pipeline stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryPipelineCauseWire {
+    PermanentProviderFailure,
+    RetryExhausted,
+    PublicationFailed,
+    InvalidData,
+}
+
+/// Settlement summary for a memory read row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MemoryPipelineWire {
+    Settled,
+    Processing {
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        stage: Option<MemoryPipelineStageWire>,
+    },
+    Failed {
+        stage: MemoryPipelineStageWire,
+        cause: MemoryPipelineCauseWire,
+    },
+    Unknown {
+        reason: UnknownReason,
+    },
+}
+
+/// One memory in a `MEMORY_LIST` page.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryListItem {
     pub memory_id: WireMemoryId,
@@ -608,103 +1036,313 @@ pub struct MemoryListItem {
     pub space_id: [u8; 16],
     /// Session (conversation) the memory was encoded under; `0` = default.
     pub session_id: WireSessionId,
+    pub session_ordinal: Option<u64>,
+    pub speaker: Option<String>,
     pub text: String,
     /// Raw memory-kind byte (0 = Episodic, 1 = Semantic, 2 = Consolidated).
     pub kind: u8,
-    /// Lifecycle state byte (0 = active, 1 = tombstoned).
-    pub state: u8,
+    pub lifecycle: MemoryLifecycleWire,
     pub created_at_unix_nanos: u64,
     /// Client-supplied event time; `0` when the memory has none.
     pub occurred_at_unix_nanos: u64,
-    pub last_accessed_at_unix_nanos: u64,
-    /// Point-in-time salience — it decays, so callers must treat it as a
-    /// snapshot, not a stored constant.
-    pub salience: f32,
-    pub access_count: u32,
-    #[serde(with = "serde_bytes")]
-    pub source_request_id: [u8; 16],
-    pub statement_count: u32,
-    pub entity_count: u32,
-    pub relation_count: u32,
+    /// Point-in-time salience snapshot.
+    pub salience_now: f32,
+    pub salience_initial: f32,
+    pub counts: Known<MemoryRowCounts>,
+    pub pipeline: MemoryPipelineWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<MemorySourceWire>,
 }
 
-/// Response body for `MEMORY_LIST` (`0x00A7`). One frame carries a page
-/// of items; a single frame with `is_final = true` is the whole page.
-/// Empty `next_cursor` means the enumeration is exhausted; a non-empty
-/// `next_cursor` is the opaque token to resume from.
+/// Cardinality of the selected result set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "exactness", rename_all = "snake_case")]
+pub enum MemoryListTotalWire {
+    Exact { value: u64 },
+    Estimate { value: u64 },
+    Unknown,
+}
+
+/// Response body for `MEMORY_LIST` (`0x00A7`). Each request returns one page.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryListResponseFrame {
     pub items: Vec<MemoryListItem>,
     /// Empty when exhausted; otherwise the keyset token to resume with.
     pub next_cursor: Vec<u8>,
-    /// Cumulative count of items emitted across this stream so far.
-    pub cumulative_count: u32,
-    pub is_final: bool,
+    pub total: MemoryListTotalWire,
+    /// Creation time reached when the visit budget stopped the page.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub scanned_through: Option<u64>,
 }
 
-impl MemoryListResponseFrame {
-    /// True for the final tail frame. Mirrors the body-side `is_final`
-    /// signal used by the other streaming list responses.
-    #[must_use]
-    pub fn is_final(&self) -> bool {
-        self.is_final
-    }
+/// `MEMORY_GET_REQ`. Reads canonical detail for one memory.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryGetRequest {
+    pub memory_id: WireMemoryId,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
-/// `MEMORY_INSPECT_REQ` — fetch the durable write-artifact bundle for one
-/// memory. Single-shot (not paginated): the reply carries the whole bundle.
+/// Outcome of a stage in the durable pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MemoryPipelineStageStateWire {
+    Queued,
+    Started,
+    Retrying,
+    Completed,
+    Failed { cause: MemoryPipelineCauseWire },
+    Skipped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryPipelineStageRecordWire {
+    pub stage: MemoryPipelineStageWire,
+    #[serde(flatten)]
+    pub state: MemoryPipelineStageStateWire,
+    pub attempt: u64,
+    pub at: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryPipelineDetailWire {
+    pub settled: bool,
+    pub stages: Vec<MemoryPipelineStageRecordWire>,
+}
+
+/// Full memory row and durable pipeline from one snapshot.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryGetResponse {
+    pub memory: MemoryListItem,
+    pub text_len: u32,
+    pub lsn: u64,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub occurred_at: Option<u64>,
+    pub stored_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub supersedes: Option<WireMemoryId>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub superseded_by: Option<WireMemoryId>,
+    pub pipeline: Known<MemoryPipelineDetailWire>,
+}
+
+/// `MEMORY_SIMILAR_REQ`. Searches using a memory's stored embedding.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySimilarRequest {
+    pub memory_id: WireMemoryId,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub min_score: Option<f32>,
+    #[serde(default)]
+    pub same_speaker: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MemorySimilarItem {
+    pub memory: MemoryListItem,
+    pub score: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MemorySimilarResponse {
+    pub items: Vec<MemorySimilarItem>,
+    /// The search budget stopped the query before it could complete.
+    pub incomplete: bool,
+}
+
+/// `MEMORY_INSPECT_REQ` — fetch the anatomy of one memory.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryInspectRequest {
     pub memory_id: WireMemoryId,
+    /// Maximum rows per section and per link direction, from 1 to 200. Defaults to 50.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub section_limit: Option<u32>,
+    /// Record time in Unix nanoseconds.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub as_of: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub include: Vec<MemoryInspectInclude>,
     /// Effective identity for the read, on behalf of the connection principal.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
 }
 
-/// `MEMORY_INSPECT_RESP` — the durable per-memory artifact bundle: what each
-/// write stage produced (embedding vector, redb record, analyzed keyword terms,
-/// the extracted knowledge graph), plus the memory
-/// text. Reuses [`EncodeStageArtifact`] as the bundle shape so the live ENCODE
-/// trace and the stored inspection view are one type.
-///
-/// There is no `found` flag. An id with no memory behind it — or one owned by
-/// another `(namespace, space)`, which is deliberately indistinguishable — is
-/// answered with `MemoryNotFound` in the `NotFound` category, as every sibling
-/// read already does. It was the only `found`-style flag in the protocol, and
-/// a client needing a second mechanism for one verb is what was wrong with it.
-///
-/// A memory that exists but whose bundle has not been written yet is still a
-/// success, with an empty `artifact`. That is a different condition from the
-/// memory being absent, and keeping the two apart is the point.
-///
-/// The edge view is bounded per direction, so a memory with an arbitrarily
-/// large edge set is still inspectable; `edge_total_count`, when reported,
-/// and `edges_truncated` tell the caller when the view is partial, and
-/// `GRAPH_FETCH` enumerates the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryInspectInclude {
+    Vector,
+}
+
+/// `MEMORY_INSPECT_RESP` — the available anatomy of one memory.
+/// Missing and foreign memories return `MemoryNotFound`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryInspectResponse {
     pub memory_id: WireMemoryId,
     pub text: String,
     pub artifact: EncodeStageArtifact,
-    /// Memory↔memory edges anchored at this memory, both directions.
-    pub edges: Vec<MemoryEdgeWire>,
-    /// How many memory↔memory edges are anchored at this memory, both
-    /// directions, counted before the per-direction cap is applied.
-    /// `edges.len()` is smaller than this when the view was cut.
-    ///
-    /// This is an `Option` because an absent total and a total of zero are
-    /// different claims — defaulting an absent total to `0` would tell a
-    /// caller that the memory has no edges when the server simply did not
-    /// say.
-    pub edge_total_count: Option<u32>,
-    /// True when `edges` carries only part of the set, because at least one
-    /// direction holds more edges than this verb returns. A caller that needs
-    /// the complete enumeration reads it from `GRAPH_FETCH`, which paginates;
-    /// this verb is a single-shot diagnostic and answers with a bounded view
-    /// plus the count it did not show.
-    pub edges_truncated: bool,
+    pub links: MemoryInspectSection<MemoryEdgeWire>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub statements: Option<MemoryInspectSection<InspectStatementWire>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub entities: Option<MemoryInspectSection<InspectEntityWire>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub relations: Option<MemoryInspectSection<InspectRelationWire>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub questions: Option<MemoryInspectSection<InspectQuestionWire>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub keywords: Option<MemoryInspectSection<InspectKeywordWire>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub indexing: Option<MemoryInspectSection<InspectIndexWire>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub exchange: Option<MemoryInspectSection<ExchangeMember>>,
+    pub pending: Vec<MemoryInspectSectionName>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryInspectSection<T> {
+    pub rows: Vec<T>,
+    /// Exact row count before truncation, when available.
+    pub total: Option<u64>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryInspectSectionName {
+    Statements,
+    Entities,
+    Relations,
+    Links,
+    Questions,
+    Keywords,
+    Indexing,
+    Exchange,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectStatementWire {
+    #[serde(with = "serde_bytes")]
+    pub id: WireUuid,
+    #[serde(with = "serde_bytes")]
+    pub subject: WireUuid,
+    pub predicate: String,
+    pub object: crate::ops::statement::StatementObjectWire,
+    pub kind: crate::ops::statement::StatementKindWire,
+    pub confidence: f32,
+    pub state: ClaimStateWire,
+    pub valid_from: u64,
+    pub valid_to: Option<u64>,
+    #[serde(with = "crate::cbor::opt_byte_array16")]
+    pub superseded_by: Option<WireUuid>,
+    pub templated_questions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub occurrence: Option<InspectOccurrenceWire>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectOccurrenceWire {
+    pub kind: String,
+    pub actor: Option<String>,
+    pub object: Option<String>,
+    pub place: Option<String>,
+    pub time: Option<InspectOccurrenceTimeWire>,
+    pub reporter: Option<String>,
+    pub role_ranges: std::collections::BTreeMap<String, Vec<InspectTextRangeWire>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectOccurrenceTimeWire {
+    pub value: Option<u64>,
+    pub precision: String,
+    pub raw: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectEntityWire {
+    #[serde(with = "serde_bytes")]
+    pub id: WireUuid,
+    pub name: Option<String>,
+    pub type_qname: String,
+    pub aliases: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectRelationWire {
+    #[serde(with = "serde_bytes")]
+    pub id: WireUuid,
+    #[serde(with = "serde_bytes")]
+    pub subject: WireUuid,
+    pub predicate: String,
+    #[serde(with = "serde_bytes")]
+    pub object: WireUuid,
+    pub valid_from: u64,
+    pub valid_to: Option<u64>,
+    pub state: InspectRelationStateWire,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectRelationStateWire {
+    Active,
+    Superseded,
+    Tombstoned,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectQuestionWire {
+    pub ordinal: u32,
+    pub text: String,
+    pub source: MatchedQuestionSourceWire,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub answer_range: Option<InspectTextRangeWire>,
+}
+
+/// Half-open byte range in the source text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectTextRangeWire {
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectKeywordWire {
+    pub field: String,
+    pub term: String,
+    pub ranges: Vec<InspectTextRangeWire>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectIndexWire {
+    pub index: InspectIndexNameWire,
+    pub state: MemoryPipelineWire,
+    pub at: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectIndexNameWire {
+    Text,
+    Meaning,
+    Question,
+    Graph,
+    RelationshipSearch,
 }
 
 /// One memory↔memory edge as returned by `MEMORY_INSPECT`.
@@ -2223,6 +2861,22 @@ pub struct MatchedStatement {
     pub event_at_unix_nanos: Option<u64>,
 }
 
+/// The indexed question that matched a recalled memory.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchedQuestion {
+    pub ordinal: u32,
+    pub source: MatchedQuestionSourceWire,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchedQuestionSourceWire {
+    Hyde,
+    Turn,
+}
+
 /// One source turn in a recalled exchange, in session apply order.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExchangeMember {
@@ -2244,10 +2898,12 @@ pub struct MemoryResult {
     pub memory_id: WireMemoryId,
     pub text: String,
     pub matched_statements: Vec<MatchedStatement>,
+    /// Null when no indexed question matched this hit.
+    pub matched_question: Option<MatchedQuestion>,
     pub exchange: Vec<ExchangeMember>,
     pub similarity_score: f32,
     pub confidence: f32,
-    pub salience: f32,
+    pub salience_now: f32,
     pub kind: MemoryKindWire,
     /// Space that owns this memory row — always the calling key's own
     /// space, since recall is isolated to the caller. Echoed for
@@ -2255,8 +2911,11 @@ pub struct MemoryResult {
     #[serde(with = "serde_bytes")]
     pub space_id: WireUuid,
     pub session_id: WireSessionId,
+    pub session_ordinal: Option<u64>,
+    pub lifecycle: MemoryLifecycleWire,
+    pub counts: Known<MemoryRowCounts>,
+    pub pipeline: MemoryPipelineWire,
     pub created_at_unix_nanos: u64,
-    pub last_accessed_at_unix_nanos: u64,
     pub edges: Option<Vec<EdgeView>>,
     /// Retrievers that surfaced this memory. Empty when no schema is
     /// declared and inside transactions; populated when the server
@@ -2274,12 +2933,8 @@ pub struct MemoryResult {
     pub rerank_score: Option<f32>,
     // ── Memory provenance + decay signals ──
     /// Salience the row was first written with. Together with
-    /// `salience` this shows how much decay has happened.
+    /// `salience_now` this shows how much decay has happened.
     pub salience_initial: f32,
-    /// How many times this memory has been accessed (RECALL hits +
-    /// explicit gets). Hotness signal — clients can sort by it for
-    /// a recency-vs-popularity tradeoff.
-    pub access_count: u32,
     /// WAL LSN this row was written at — derived from
     /// `MemoryMetadata.created_at_unix_nanos` + the shard's
     /// next_lsn watermark. `0` for no-schema deployments that
@@ -2661,6 +3316,8 @@ pub struct ForgetResponse {
     pub memory_id: WireMemoryId,
     pub was_already_forgotten: bool,
     pub edges_removed: u32,
+    /// Restore deadline in Unix nanoseconds for a soft tombstone.
+    pub restore_until: Option<u64>,
 }
 
 // ============================================================
@@ -2739,6 +3396,99 @@ mod memory_list_tests {
     use crate::envelope::request::RequestBody;
     use crate::envelope::response::ResponseBody;
 
+    #[test]
+    fn memories_lifecycle_payload() {
+        fn decode<T: serde::de::DeserializeOwned>(
+            value: &serde_json::Value,
+        ) -> Result<T, ciborium::de::Error<std::io::Error>> {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(value, &mut bytes).expect("encode fixture");
+            ciborium::from_reader(bytes.as_slice())
+        }
+
+        use serde_json::json;
+
+        let id = 1u64 << 16;
+        let history: MemoryHistoryRequest = decode(&json!({"memory_id": id})).unwrap();
+        assert_eq!((history.memory_id, history.limit), (u128::from(id), 50));
+        let related: MemoryRelatedRequest = decode(&json!({"memory_id": id})).unwrap();
+        assert_eq!(related.limit, 5);
+        assert!(decode::<MemoryRelatedRequest>(&json!({
+            "memory_id": id, "cursor": [1]
+        }))
+        .is_err());
+        let related: MemoryRelatedRequest = decode(&json!({
+            "memory_id": id, "limit": 100, "cursor": [1], "group": "same_exchange"
+        }))
+        .unwrap();
+        assert_eq!(related.group, Some(MemoryRelatedGroupKind::SameExchange));
+        assert_eq!(related.cursor, vec![1]);
+
+        for invalid in [0, 101] {
+            let value = json!({"memory_id": id, "limit": invalid});
+            assert!(decode::<MemoryHistoryRequest>(&value).is_err());
+            assert!(decode::<MemoryRelatedRequest>(&value).is_err());
+        }
+        for invalid in [json!(0), json!(id + 1), json!("not an id")] {
+            let value = json!({"memory_id": invalid});
+            assert!(decode::<MemoryHistoryRequest>(&value).is_err());
+            assert!(decode::<MemoryRelatedRequest>(&value).is_err());
+            assert!(decode::<MemorySupersedeRequest>(&json!({
+                "memory_id": invalid, "text": "replacement", "session_id": 0
+            }))
+            .is_err());
+            assert!(decode::<RestoreRequest>(&value).is_err());
+            assert!(decode::<ReextractRequest>(&value).is_err());
+        }
+        assert!(decode::<MemoryRelatedRequest>(&json!({
+            "memory_id": id, "group": "unknown"
+        }))
+        .is_err());
+        assert!(decode::<MemoryHistoryEntry>(&json!({"at": 1, "change": "unknown"})).is_err());
+        assert!(decode::<RestoreResponse>(&json!({"memory_id": id, "outcome": "queued"})).is_err());
+        assert!(decode::<ReextractResponse>(&json!({
+            "memory_id": id, "outcome": "restored", "write_lsn": 2
+        }))
+        .is_err());
+
+        let raw_id = (1u128 << 96) | u128::from(id);
+        let restore = RestoreRequest {
+            memory_id: raw_id,
+            act_as: None,
+        };
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&restore, &mut bytes).unwrap();
+        assert_eq!(
+            ciborium::from_reader::<RestoreRequest, _>(bytes.as_slice()).unwrap(),
+            restore
+        );
+    }
+
+    #[test]
+    fn memory_lifecycle_rejects_mismatched_fields() {
+        use ciborium::Value;
+
+        let state = |name: &str| (Value::Text("state".into()), Value::Text(name.into()));
+        for fields in [
+            vec![
+                state("current"),
+                (Value::Text("superseded_by".into()), Value::from(1_u64)),
+            ],
+            vec![state("superseded")],
+            vec![state("forgotten")],
+        ] {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&Value::Map(fields.clone()), &mut bytes).expect("encode fields");
+            let err = ciborium::from_reader::<MemoryLifecycleWire, _>(bytes.as_slice())
+                .expect_err("mismatched lifecycle fields must be rejected");
+            assert!(
+                err.to_string()
+                    .contains("memory lifecycle fields do not match state"),
+                "{fields:?}: {err}"
+            );
+        }
+    }
+
     fn sample_request() -> MemoryListRequest {
         MemoryListRequest {
             sort: MemoryListSortWire::Created,
@@ -2746,13 +3496,15 @@ mod memory_list_tests {
             limit: 50,
             cursor: vec![1, 2, 3, 4],
             kinds: vec![MemoryKindWire::Episodic, MemoryKindWire::Semantic],
-            include_tombstoned: true,
-            time_axis: MemoryListTimeAxisWire::Created,
-            from_unix_nanos: 1_700_000_000_000_000_000,
-            to_unix_nanos: 1_710_000_000_000_000_000,
-            salience_min: 0.1,
-            salience_max: 0.9,
-            text_contains: String::new(),
+            q: Some("sky".into()),
+            state: MemoryListStateWire::Forgotten,
+            pipeline: Some(MemoryListPipelineWire::Failed),
+            speaker: Some("Ada".into()),
+            entity: Some([0x42; 16]),
+            session: Some(7),
+            ids: vec![u128::MAX],
+            created_from: Some(1_700_000_000_000_000_000),
+            created_to: Some(1_710_000_000_000_000_000),
             act_as: None,
         }
     }
@@ -2785,31 +3537,44 @@ mod memory_list_tests {
     fn memory_list_response_round_trips() {
         let frame = MemoryListResponseFrame {
             items: vec![MemoryListItem {
+                source: None,
                 memory_id: u128::from_be_bytes([0x11; 16]),
                 space_id: [0x33; 16],
                 session_id: 0,
+                session_ordinal: None,
+                speaker: None,
                 text: "the sky is blue".into(),
                 kind: 0,
-                state: 0,
+                lifecycle: MemoryLifecycleWire::Superseded {
+                    superseded_by: u128::MAX,
+                },
                 created_at_unix_nanos: 1_700_000_000_000_000_000,
                 occurred_at_unix_nanos: 0,
-                last_accessed_at_unix_nanos: 1_700_000_001_000_000_000,
-                salience: 0.5,
-                access_count: 3,
-                source_request_id: [0x22; 16],
-                statement_count: 0,
-                entity_count: 0,
-                relation_count: 0,
+                salience_now: 0.5,
+                salience_initial: 0.5,
+                counts: Known::Exact {
+                    value: MemoryRowCounts {
+                        statements: 0,
+                        entities: 0,
+                        people: 0,
+                        relations: 0,
+                        links_in: 0,
+                        links_out: 0,
+                    },
+                },
+                pipeline: MemoryPipelineWire::Unknown {
+                    reason: UnknownReason::Unavailable,
+                },
             }],
             next_cursor: vec![9, 8, 7],
-            cumulative_count: 1,
-            is_final: true,
+            total: MemoryListTotalWire::Exact { value: 2 },
+            scanned_through: Some(1_700_000_000_000_000_000),
         };
         let body = ResponseBody::MemoryList(frame);
         let bytes = body.encode();
         let decoded = ResponseBody::decode(Opcode::MemoryListResp, &bytes).expect("decode");
         assert_eq!(decoded, body);
-        assert_eq!(body.is_final(), Some(true));
+        assert_eq!(body.is_final(), None);
     }
 
     #[test]
@@ -2817,8 +3582,8 @@ mod memory_list_tests {
         let frame = MemoryListResponseFrame {
             items: Vec::new(),
             next_cursor: Vec::new(),
-            cumulative_count: 0,
-            is_final: true,
+            total: MemoryListTotalWire::Unknown,
+            scanned_through: None,
         };
         let body = ResponseBody::MemoryList(frame);
         let bytes = body.encode();
@@ -2859,20 +3624,20 @@ mod serde_smoke {
     }
 
     #[test]
-    fn memory_inspect_requires_edge_view() {
+    fn memory_inspect_requires_link_section() {
         #[derive(serde::Serialize)]
-        struct InspectionWithoutEdges {
+        struct InspectionWithoutLinks {
             memory_id: WireMemoryId,
             text: String,
             artifact: EncodeStageArtifact,
-            edges_truncated: bool,
+            pending: Vec<MemoryInspectSectionName>,
         }
 
-        let bytes = crate::cbor::to_cbor_bytes(&InspectionWithoutEdges {
+        let bytes = crate::cbor::to_cbor_bytes(&InspectionWithoutLinks {
             memory_id: 9,
             text: "memory".into(),
             artifact: EncodeStageArtifact::default(),
-            edges_truncated: false,
+            pending: Vec::new(),
         });
         assert!(crate::envelope::response::ResponseBody::decode(
             crate::codec::opcode::Opcode::MemoryInspectResp,

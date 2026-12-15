@@ -821,7 +821,7 @@ mod tests {
             .map(|i| make_record(i, WalRecordKind::Encode, vec![i as u8; 4]))
             .collect();
         let seg1: Vec<WalRecord> = (11..=20)
-            .map(|i| make_record(i, WalRecordKind::Forget, vec![i as u8; 4]))
+            .map(|i| make_record(i, WalRecordKind::Link, vec![i as u8; 4]))
             .collect();
         write_segment(dir.path(), 0, 1, uuid(2), &seg0);
         write_segment(dir.path(), 1, 11, uuid(2), &seg1);

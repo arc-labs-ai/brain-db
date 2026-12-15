@@ -253,6 +253,7 @@ async fn create_space(client: &mut TcpStream) {
         metadata: None,
 
         act_as: None,
+        extraction: brain_protocol::ExtractionMode::Enabled,
     });
     match call(client, request).await {
         (_, ResponseBody::SpaceCreate(created)) => assert!(created.created),

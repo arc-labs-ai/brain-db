@@ -59,7 +59,10 @@ pub fn handle_query_explain<K: brain_metadata::SubjectDataKeys>(
         session_filter: query.session_filter,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: Default::default(),
         salience_floor: 0.0,
         include_edges: false,
         include_graph: query.entity_anchor.is_some(),
@@ -72,6 +75,10 @@ pub fn handle_query_explain<K: brain_metadata::SubjectDataKeys>(
         resolved_cell: None,
         claims_cursor: Vec::new(),
     };
-    let stats = crate::handlers::recall::resident_recall_stats(resident, &recall.cue_text, keys)?;
-    crate::handlers::recall::explain_resident_recall(recall, resident.identity(), stats, deadline)
+    crate::handlers::recall::explain_resident_recall_with_stats(
+        recall,
+        resident.identity(),
+        deadline,
+        |cue| crate::handlers::recall::resident_recall_stats(resident, cue, keys),
+    )
 }

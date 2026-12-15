@@ -20,6 +20,7 @@ use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::executor::{QueryExecutionError, QueryInterrupted, ResidentSpaceRecordsError};
 use brain_planner::query::{ExactRecallLoweringError, UnsupportedShape};
 use brain_planner::{ExecError, PlanError, WriterError};
+use brain_protocol::error::MemoryLifecycleReason;
 use brain_storage::SpaceIdentity;
 
 use crate::native_route::ExactSpaceRefusal;
@@ -180,6 +181,10 @@ pub enum OpError {
     /// the first; the detail each call site passes names it.
     #[error("conflict: {0}")]
     Conflict(String),
+
+    /// The scoped memory's current lifecycle state precludes the operation.
+    #[error("{}", memory_lifecycle_message(*.0))]
+    MemoryLifecycle(MemoryLifecycleReason),
 
     /// A write rejected by a domain rule.
     #[error(transparent)]
@@ -409,6 +414,17 @@ fn not_found_code(what: &str) -> ErrorCode {
     }
 }
 
+fn memory_lifecycle_message(reason: MemoryLifecycleReason) -> &'static str {
+    match reason {
+        MemoryLifecycleReason::AlreadySuperseded => "the memory already has a replacement",
+        MemoryLifecycleReason::Forgotten => "the memory has been forgotten",
+        MemoryLifecycleReason::HardForgotten => "the memory was permanently forgotten",
+        MemoryLifecycleReason::RestoreWindowClosed => {
+            "the time allowed to restore the memory has expired"
+        }
+    }
+}
+
 fn refusal_code(refusal: &WriteRefusal) -> ErrorCode {
     match refusal {
         WriteRefusal::EntityMergeConflict(_) => ErrorCode::EntityMergeConflict,
@@ -481,6 +497,7 @@ impl OpError {
             Self::NotFound { what, .. } => not_found_code(what),
             Self::Refused(refusal) => refusal_code(refusal),
             Self::Conflict(_) => ErrorCode::Conflict,
+            Self::MemoryLifecycle(_) => ErrorCode::StateConflict,
             Self::LlmCredentialMissing { .. } => ErrorCode::LlmCredentialMissing,
             Self::ShardStorageFaulted { .. } => ErrorCode::ShardStorageFaulted,
             Self::NamespaceCustodyLost { .. } => ErrorCode::PermanentFault,
@@ -592,6 +609,7 @@ impl OpError {
             | Self::RecallLowering(_)
             | Self::RecallQuota(_)
             | Self::Conflict(_)
+            | Self::MemoryLifecycle(_)
             | Self::Refused(_)
             | Self::QuotaExceeded(_)
             | Self::Unauthorized(_)
@@ -640,6 +658,43 @@ mod tests {
     use brain_core::MemoryId;
     use brain_metadata::statement::StatementOpError;
     use brain_planner::ExecError;
+
+    #[test]
+    fn memories_lifecycle_error_reasons() {
+        use ciborium::value::Value;
+
+        for (reason, wire_name) in [
+            (
+                MemoryLifecycleReason::AlreadySuperseded,
+                "already_superseded",
+            ),
+            (MemoryLifecycleReason::Forgotten, "forgotten"),
+            (MemoryLifecycleReason::HardForgotten, "hard_forgotten"),
+            (
+                MemoryLifecycleReason::RestoreWindowClosed,
+                "restore_window_closed",
+            ),
+        ] {
+            let error = OpError::MemoryLifecycle(reason);
+            assert_eq!(error.error_code(), ErrorCode::StateConflict);
+            assert_eq!(error.retry_after_ms(), None);
+            assert_eq!(error.server_detail(), None);
+
+            let mut cbor = Vec::new();
+            ciborium::into_writer(&reason, &mut cbor).unwrap();
+            assert_eq!(
+                ciborium::from_reader::<Value, _>(cbor.as_slice()).unwrap(),
+                Value::Text(wire_name.into()),
+            );
+            assert_eq!(
+                ciborium::from_reader::<MemoryLifecycleReason, _>(cbor.as_slice()).unwrap(),
+                reason,
+            );
+        }
+
+        assert_eq!(not_found_code("memory"), ErrorCode::MemoryNotFound);
+        assert_eq!(not_found_code("space"), ErrorCode::InvalidRequest);
+    }
 
     /// An apply-side refusal of the caller's input must keep its
     /// invalid-request classification all the way to the wire. Collapsing it

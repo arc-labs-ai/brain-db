@@ -53,8 +53,10 @@ impl SubscriptionMetrics {
     }
 }
 
-use brain_core::{ShardId, SpaceId};
-use brain_metadata::{FailureCause, JournalItem, Obligation, Stage, WriteEvent};
+use brain_core::{MemoryId, ShardId, SpaceId};
+use brain_metadata::{
+    FailureCause, HistoryForgetMode, JournalItem, Obligation, ReportedStage, Stage, WriteEvent,
+};
 use brain_ops::{parse_filter, EventEnvelope, ParsedFilter};
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::envelope::request::{
@@ -66,10 +68,12 @@ use brain_protocol::envelope::response::{
 };
 use brain_protocol::error::{ErrorCode, ProtocolError};
 use brain_protocol::ops::subscribe::{
-    LaggedEvent, LifecycleEvent, LifecycleObligation, LifecycleState, SubscriptionCursor,
-    SubscriptionEvent, SubscriptionJournalEvent,
+    ForgottenEvent, LaggedEvent, LifecycleEvent, LifecycleObligation, LifecycleState,
+    RestoredEvent, SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent,
+    SupersededEvent,
 };
 use brain_protocol::shared::enums::{LifecycleFailureCause, LifecycleStage};
+use brain_protocol::ForgetMode;
 use brain_protocol::Frame;
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, watch};
@@ -478,23 +482,25 @@ impl Delivery {
                 return Ok(());
             }
             if read_journal {
-                let (missed, events) = self
+                let page = self
                     .owner
                     .read_events(self.position, self.page_limit)
-                    .await?
-                    .into_parts();
-                read_journal = missed.is_some() || !events.is_empty();
-                if let Some(missed) = missed {
+                    .await?;
+                read_journal = page.missed().is_some() || !page.events().is_empty();
+                if let Some(missed) = page.missed() {
                     let first_missed = missed.first_missed();
                     let last_missed = missed.last_missed();
                     if !self
                         .send_journal(
                             last_missed,
-                            SubscriptionJournalEvent::Lagged(LaggedEvent {
-                                cursor: self.cursor(last_missed),
-                                first_missed,
-                                last_missed,
-                            }),
+                            journal_frame(
+                                self.slot.stream_id,
+                                SubscriptionJournalEvent::Lagged(LaggedEvent {
+                                    cursor: self.cursor(last_missed),
+                                    first_missed,
+                                    last_missed,
+                                }),
+                            ),
                         )
                         .await?
                     {
@@ -502,15 +508,29 @@ impl Delivery {
                     }
                     self.metrics.record_lag(last_missed - first_missed + 1);
                 }
-                for item in events {
-                    let position = item.position();
-                    let event = project_lifecycle(self.cursor(position), item);
-                    if !self
-                        .send_journal(position, SubscriptionJournalEvent::Lifecycle(event))
+                let mut entries = page.events().iter();
+                while let Some(&(item, memory_id)) = entries.next() {
+                    let cursor = self.cursor(item.position());
+                    let delivered = if self
+                        .withhold_extraction_completion(item, entries.as_slice())
                         .await?
                     {
+                        self.slot.advance_cursor(cursor)
+                    } else {
+                        self.slot
+                            .deliver_journal_entry(
+                                &self.frame_tx,
+                                &self.filter,
+                                cursor,
+                                item,
+                                memory_id,
+                            )
+                            .await
+                    };
+                    if !delivered {
                         return Ok(());
                     }
+                    self.position = cursor.position;
                 }
             }
 
@@ -541,6 +561,37 @@ impl Delivery {
         }
     }
 
+    async fn withhold_extraction_completion(
+        &self,
+        completion: JournalItem,
+        remaining: &[(JournalItem, Option<MemoryId>)],
+    ) -> Result<bool, OpError> {
+        if let Some(admitted) =
+            question_vector_successor(completion, remaining.iter().map(|&(item, _)| item))
+        {
+            return Ok(admitted);
+        }
+        let mut after = remaining
+            .last()
+            .map_or(completion.position(), |(item, _)| item.position());
+        loop {
+            let page = self.owner.read_events(after, PAGE_LIMIT).await?;
+            // A lagged page cannot establish that extraction had no successors.
+            if page.missed().is_some() {
+                return Ok(true);
+            }
+            let Some((last, _)) = page.events().last() else {
+                return Ok(false);
+            };
+            if let Some(admitted) =
+                question_vector_successor(completion, page.events().iter().map(|&(item, _)| item))
+            {
+                return Ok(admitted);
+            }
+            after = last.position();
+        }
+    }
+
     fn cursor(&self, position: u64) -> SubscriptionCursor {
         SubscriptionCursor {
             generation: self.generation,
@@ -551,10 +602,9 @@ impl Delivery {
     async fn send_journal(
         &mut self,
         position: u64,
-        event: SubscriptionJournalEvent,
+        frame: Result<Frame, OpError>,
     ) -> Result<bool, OpError> {
-        let frame = event_frame(self.slot.stream_id, SubscriptionEvent::from_journal(event))
-            .map_err(|_| OpError::OversizeEvent)?;
+        let frame = frame?;
         if !self
             .slot
             .enqueue(&self.frame_tx, frame, Some(self.cursor(position)), false)
@@ -568,6 +618,47 @@ impl Delivery {
 }
 
 impl SubscriptionSlot {
+    async fn deliver_journal_entry(
+        &self,
+        frame_tx: &flume::Sender<OutgoingFrame>,
+        filter: &ParsedFilter,
+        cursor: SubscriptionCursor,
+        item: JournalItem,
+        memory_id: Option<MemoryId>,
+    ) -> bool {
+        if filter
+            .memory_ids
+            .as_ref()
+            .is_some_and(|ids| !memory_id.is_some_and(|id| ids.contains(&id)))
+        {
+            return self.advance_cursor(cursor);
+        }
+        match lifecycle_frame(self.stream_id, cursor, item, memory_id) {
+            Ok(Some(frame)) => self.enqueue(frame_tx, frame, Some(cursor), false).await,
+            Ok(None) => self.advance_cursor(cursor),
+            Err(error) => {
+                warn!(position = cursor.position, error = %error, "skipped oversized journal event");
+                self.advance_cursor(cursor)
+            }
+        }
+    }
+
+    /// Record a consumed journal position that produced no frame.
+    fn advance_cursor(&self, cursor: SubscriptionCursor) -> bool {
+        let Some(inner) = self.inner.upgrade() else {
+            return false;
+        };
+        let mut inner = inner.lock();
+        let Some(entry) = inner.streams.get_mut(&self.stream_id) else {
+            return false;
+        };
+        if *entry.cancel.borrow() {
+            return false;
+        }
+        entry.final_cursor = Some(cursor);
+        true
+    }
+
     /// Publish the frame and its resume position under the same registration lock.
     async fn enqueue(
         &self,
@@ -605,30 +696,65 @@ impl SubscriptionSlot {
     }
 }
 
-fn project_stage(stage: Stage) -> LifecycleStage {
+fn project_stage(stage: ReportedStage) -> LifecycleStage {
     match stage {
-        Stage::Extraction => LifecycleStage::Extraction,
-        Stage::EntityResolution => LifecycleStage::EntityResolution,
-        Stage::StatementIndexing => LifecycleStage::StatementIndexing,
-        Stage::LexicalPublication => LifecycleStage::LexicalPublication,
-        Stage::StatementVectors => LifecycleStage::StatementVectors,
-        Stage::AutoEdges => LifecycleStage::AutoEdges,
-        Stage::TemporalEdges => LifecycleStage::TemporalEdges,
+        ReportedStage::Extraction => LifecycleStage::Extraction,
+        ReportedStage::EntityResolution => LifecycleStage::EntityResolution,
+        ReportedStage::StatementIndexing => LifecycleStage::StatementIndexing,
+        ReportedStage::LexicalPublication => LifecycleStage::LexicalPublication,
+        ReportedStage::StatementVectors => LifecycleStage::StatementVectors,
+        ReportedStage::AutoEdges => LifecycleStage::AutoEdges,
+        ReportedStage::TemporalEdges => LifecycleStage::TemporalEdges,
     }
 }
 
 fn project_obligation(work: Obligation) -> LifecycleObligation {
     LifecycleObligation {
-        stage: project_stage(work.stage()),
+        stage: project_stage(work.stage().reported()),
         item: work.item(),
         token: work.token(),
     }
 }
 
-fn project_lifecycle(cursor: SubscriptionCursor, item: JournalItem) -> LifecycleEvent {
+/// Successor admissions immediately follow their completion in the journal
+/// (brain-metadata/src/space_settlement.rs:1182–1185).
+/// An exhausted page needs lookahead to resolve the handoff.
+fn question_vector_successor(
+    completion: JournalItem,
+    entries: impl IntoIterator<Item = JournalItem>,
+) -> Option<bool> {
+    if !matches!(
+        completion.event(),
+        WriteEvent::Completed { obligation, .. } if obligation.stage() == Stage::Extraction
+    ) {
+        return Some(false);
+    }
+    for entry in entries {
+        if entry.write() != completion.write() || entry.attempt() != completion.attempt() {
+            return Some(false);
+        }
+        match entry.event() {
+            WriteEvent::Queued(work) if work.stage() == Stage::QuestionVectors => {
+                return Some(true)
+            }
+            WriteEvent::Queued(_) => {}
+            _ => return Some(false),
+        }
+    }
+    None
+}
+
+fn lifecycle_frame(
+    stream_id: u32,
+    cursor: SubscriptionCursor,
+    item: JournalItem,
+    memory_id: Option<MemoryId>,
+) -> Result<Option<Frame>, OpError> {
     let state = match item.event() {
         WriteEvent::Accepted => LifecycleState::Accepted,
         WriteEvent::RepairStarted => LifecycleState::RepairStarted,
+        // Question-vector admission continues the extraction stage.
+        WriteEvent::Queued(work) if work.stage() == Stage::QuestionVectors => return Ok(None),
         WriteEvent::Queued(work) => LifecycleState::Queued {
             obligation: project_obligation(work),
         },
@@ -641,6 +767,9 @@ fn project_lifecycle(cursor: SubscriptionCursor, item: JournalItem) -> Lifecycle
         WriteEvent::Completed { obligation, count } => LifecycleState::Completed {
             obligation: project_obligation(obligation),
             count,
+        },
+        WriteEvent::Skipped(work) => LifecycleState::Skipped {
+            obligation: project_obligation(work),
         },
         WriteEvent::Replaced {
             obligation,
@@ -661,14 +790,73 @@ fn project_lifecycle(cursor: SubscriptionCursor, item: JournalItem) -> Lifecycle
             },
         },
         WriteEvent::Settled => LifecycleState::Settled,
+        WriteEvent::Superseded {
+            memory_id,
+            by_memory,
+            ..
+        } => {
+            let Some(superseded_by) = by_memory.map(u128::from_be_bytes) else {
+                debug!(
+                    position = cursor.position,
+                    "skipped superseded journal notice without replacement"
+                );
+                return Ok(None);
+            };
+            return journal_frame(
+                stream_id,
+                SubscriptionJournalEvent::Superseded(SupersededEvent {
+                    cursor,
+                    memory_id: u128::from_be_bytes(memory_id),
+                    superseded_by,
+                }),
+            )
+            .map(Some);
+        }
+        WriteEvent::Forgotten {
+            memory_id, mode, ..
+        } => {
+            return journal_frame(
+                stream_id,
+                SubscriptionJournalEvent::Forgotten(ForgottenEvent {
+                    cursor,
+                    memory_id: u128::from_be_bytes(memory_id),
+                    mode: match mode {
+                        HistoryForgetMode::Soft => ForgetMode::Soft,
+                        HistoryForgetMode::Hard => ForgetMode::Hard,
+                    },
+                }),
+            )
+            .map(Some);
+        }
+        WriteEvent::Restored { memory_id, .. } => {
+            return journal_frame(
+                stream_id,
+                SubscriptionJournalEvent::Restored(RestoredEvent {
+                    cursor,
+                    memory_id: u128::from_be_bytes(memory_id),
+                }),
+            )
+            .map(Some);
+        }
+        WriteEvent::HistoryChanged { ordinal, .. } => LifecycleState::HistoryChanged { ordinal },
     };
-    LifecycleEvent {
-        cursor,
-        write_lsn: item.write().lsn(),
-        member: item.write().member(),
-        attempt: item.attempt(),
-        state,
-    }
+    journal_frame(
+        stream_id,
+        SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+            cursor,
+            memory_id: memory_id.map(MemoryId::raw),
+            write_lsn: item.write().lsn(),
+            member: item.write().member(),
+            attempt: item.attempt(),
+            state,
+        }),
+    )
+    .map(Some)
+}
+
+fn journal_frame(stream_id: u32, journal: SubscriptionJournalEvent) -> Result<Frame, OpError> {
+    event_frame(stream_id, SubscriptionEvent::from_journal(journal))
+        .map_err(|_| OpError::OversizeEvent)
 }
 
 fn event_frame(stream_id: u32, event: SubscriptionEvent) -> Result<Frame, ProtocolError> {
@@ -745,6 +933,326 @@ mod slot_reclaim_tests {
             broadcast_capacity: 16,
         };
         (hub, tx)
+    }
+
+    #[test]
+    fn memories_settlement_skip_encodes_skipped_lifecycle_state() {
+        use brain_metadata::{
+            apply_transition, initialize_settlement, read_events, ProgressChange,
+        };
+        use brain_metadata::{Transition, WriteKey};
+        use redb::ReadableDatabase;
+
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let write = WriteKey::new(1, 3);
+        let work = Obligation::new(Stage::Extraction, [2; 16], 5);
+        let txn = db.begin_write().unwrap();
+        initialize_settlement(&txn).unwrap();
+        apply_transition(
+            &txn,
+            Transition::new(
+                write,
+                write,
+                ProgressChange::Accept {
+                    obligations: vec![work],
+                },
+            ),
+        )
+        .unwrap();
+        apply_transition(
+            &txn,
+            Transition::new(WriteKey::new(2, 0), write, ProgressChange::Skip(work)),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+
+        let (_, events) = read_events(&db.begin_read().unwrap(), 0, 8)
+            .unwrap()
+            .into_parts();
+        let skipped = events
+            .into_iter()
+            .find(|item| item.event() == WriteEvent::Skipped(work))
+            .unwrap();
+        let cursor = SubscriptionCursor {
+            generation: [4; 16],
+            position: skipped.position(),
+        };
+        let memory_id = MemoryId::from(42u128);
+        let frame = lifecycle_frame(7, cursor, skipped, Some(memory_id))
+            .unwrap()
+            .unwrap();
+        let event =
+            ciborium::from_reader::<SubscriptionEvent, _>(frame.payload.as_slice()).unwrap();
+        assert_eq!(event.event_type, EventType::Lifecycle);
+        let Some(SubscriptionJournalEvent::Lifecycle(lifecycle)) = event.journal.as_deref() else {
+            panic!("expected a lifecycle journal event");
+        };
+        assert_eq!(lifecycle.cursor, cursor);
+        assert_eq!(lifecycle.memory_id, Some(memory_id.raw()));
+        assert_eq!(lifecycle.write_lsn, 1);
+        assert_eq!(lifecycle.member, 3);
+        assert_eq!(lifecycle.attempt, 0);
+        assert_eq!(
+            lifecycle.state,
+            LifecycleState::Skipped {
+                obligation: LifecycleObligation {
+                    stage: LifecycleStage::Extraction,
+                    item: [2; 16],
+                    token: 5,
+                },
+            }
+        );
+    }
+
+    enum ExtractionOutcome {
+        NoQuestions,
+        Published,
+        PublicationFailed,
+    }
+
+    #[test]
+    fn memories_extraction_completed_once() {
+        assert_extraction_events(ExtractionOutcome::NoQuestions);
+        assert_extraction_events(ExtractionOutcome::Published);
+    }
+
+    #[test]
+    fn memories_question_vector_stage_events() {
+        assert_extraction_events(ExtractionOutcome::PublicationFailed);
+    }
+
+    fn assert_extraction_events(result: ExtractionOutcome) {
+        use brain_metadata::{
+            apply_transition, initialize_settlement, read_events, ProgressChange, Transition,
+            WriteKey,
+        };
+        use redb::ReadableDatabase;
+
+        let write = WriteKey::new(1, 0);
+        let extraction = Obligation::new(Stage::Extraction, [2; 16], 5);
+        let vectors = Obligation::new(Stage::QuestionVectors, [2; 16], 6);
+        let extraction_wire = LifecycleObligation {
+            stage: LifecycleStage::Extraction,
+            item: [2; 16],
+            token: 5,
+        };
+        let vectors_wire = LifecycleObligation {
+            stage: LifecycleStage::Extraction,
+            item: [2; 16],
+            token: 6,
+        };
+        let (outcome, terminal) = match result {
+            ExtractionOutcome::PublicationFailed => (
+                Some(ProgressChange::Fail {
+                    obligation: vectors,
+                    cause: FailureCause::PublicationFailed,
+                }),
+                LifecycleState::Failed {
+                    stage: LifecycleStage::Extraction,
+                    cause: LifecycleFailureCause::PublicationFailed,
+                },
+            ),
+            ExtractionOutcome::Published => (
+                Some(ProgressChange::Complete {
+                    obligation: vectors,
+                    count: 2,
+                    successors: vec![],
+                }),
+                LifecycleState::Completed {
+                    obligation: vectors_wire,
+                    count: 2,
+                },
+            ),
+            ExtractionOutcome::NoQuestions => (
+                None,
+                LifecycleState::Completed {
+                    obligation: extraction_wire,
+                    count: 1,
+                },
+            ),
+        };
+
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        initialize_settlement(&txn).unwrap();
+        let has_questions = outcome.is_some();
+        let mut changes = vec![
+            ProgressChange::Accept {
+                obligations: vec![extraction],
+            },
+            ProgressChange::Start(extraction),
+            ProgressChange::Complete {
+                obligation: extraction,
+                count: 1,
+                successors: has_questions.then_some(vectors).into_iter().collect(),
+            },
+        ];
+        if let Some(outcome) = outcome {
+            changes.extend([ProgressChange::Start(vectors), outcome]);
+        }
+        for (i, change) in changes.into_iter().enumerate() {
+            let transition = Transition::new(WriteKey::new(i as u64 + 1, 0), write, change);
+            apply_transition(&txn, transition).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let (_, events) = read_events(&db.begin_read().unwrap(), 0, 16)
+            .unwrap()
+            .into_parts();
+        let memory_id = MemoryId::from(42u128);
+        let mut states = Vec::new();
+        let mut entries = events.iter().copied();
+        while let Some(item) = entries.next() {
+            if question_vector_successor(item, entries.clone())
+                .expect("fixture includes the full successor run")
+            {
+                continue;
+            }
+            let cursor = SubscriptionCursor {
+                generation: [4; 16],
+                position: item.position(),
+            };
+            if let Some(frame) = lifecycle_frame(7, cursor, item, Some(memory_id)).unwrap() {
+                let event: SubscriptionEvent =
+                    ciborium::from_reader(frame.payload.as_slice()).unwrap();
+                let Some(SubscriptionJournalEvent::Lifecycle(lifecycle)) = event.journal.as_deref()
+                else {
+                    panic!("expected a lifecycle journal event");
+                };
+                assert_eq!(lifecycle.cursor, cursor);
+                assert_eq!(lifecycle.memory_id, Some(memory_id.raw()));
+                if !matches!(
+                    lifecycle.state,
+                    LifecycleState::Accepted | LifecycleState::Settled
+                ) {
+                    states.push(lifecycle.state);
+                }
+            }
+        }
+        let mut expected = vec![
+            LifecycleState::Queued {
+                obligation: extraction_wire,
+            },
+            LifecycleState::Started {
+                obligation: extraction_wire,
+            },
+        ];
+        if has_questions {
+            expected.push(LifecycleState::Started {
+                obligation: vectors_wire,
+            });
+        }
+        expected.push(terminal);
+        assert_eq!(states, expected);
+    }
+
+    #[tokio::test]
+    async fn memories_subscribe_delivery_edges() {
+        use brain_metadata::{
+            append_history, apply_transition, initialize_settlement, read_events, HistoryChange,
+            HistoryEvent, HistoryRetention, ProgressChange, Transition, WriteKey,
+        };
+        use redb::ReadableDatabase;
+
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        initialize_settlement(&txn).unwrap();
+        let write = WriteKey::new(1, 0);
+        apply_transition(
+            &txn,
+            Transition::new(
+                write,
+                write,
+                ProgressChange::Accept {
+                    obligations: vec![Obligation::new(Stage::Extraction, [2; 16], 5)],
+                },
+            ),
+        )
+        .unwrap();
+        let memory_id = MemoryId::from(42u128);
+        append_history(
+            &txn,
+            memory_id,
+            1,
+            2,
+            &[
+                HistoryEvent {
+                    change: HistoryChange::Superseded,
+                    by_memory: None,
+                    actor: None,
+                },
+                HistoryEvent {
+                    change: HistoryChange::Restored,
+                    by_memory: None,
+                    actor: None,
+                },
+            ],
+            HistoryRetention::DEFAULT,
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        let (_, events) = read_events(&db.begin_read().unwrap(), 0, 8)
+            .unwrap()
+            .into_parts();
+        let accepted = events
+            .iter()
+            .copied()
+            .find(|item| item.event() == WriteEvent::Accepted)
+            .unwrap();
+        let [superseded, restored] = events[events.len() - 2..] else {
+            panic!("expected two history notices");
+        };
+        let (hub, _) = test_hub();
+        let registry = SubscriptionRegistry::new(hub, 1);
+        let mut filter = ParsedFilter::default();
+        let cursor = |item: JournalItem| SubscriptionCursor {
+            generation: [4; 16],
+            position: item.position(),
+        };
+        let frame = lifecycle_frame(7, cursor(accepted), accepted, None)
+            .unwrap()
+            .unwrap();
+        let event: SubscriptionEvent = ciborium::from_reader(frame.payload.as_slice()).unwrap();
+        assert!(matches!(
+            event.journal.as_deref(),
+            Some(SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+                memory_id: None,
+                state: LifecycleState::Accepted,
+                ..
+            }))
+        ));
+
+        for filtered in [false, true] {
+            if filtered {
+                filter.memory_ids = Some([memory_id].into_iter().collect());
+            }
+            let slot = registry.reserve(7, SpaceId::NIL).unwrap();
+            let (tx, rx) = flume::unbounded();
+            for (item, id, should_send) in [
+                (accepted, None, !filtered),
+                (superseded, Some(memory_id), false),
+                (restored, Some(memory_id), true),
+            ] {
+                assert!(
+                    slot.deliver_journal_entry(&tx, &filter, cursor(item), item, id)
+                        .await
+                );
+                assert_eq!(rx.len(), usize::from(should_send));
+                if should_send {
+                    rx.try_recv().unwrap();
+                }
+                assert_eq!(
+                    registry.inner.lock().streams[&7].final_cursor,
+                    Some(cursor(item))
+                );
+            }
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use super::image::{GraphCensus, MemoryCensus, StatsDelta, StatsFacet};
 
 /// Bytes of an encoded [`SpaceStatsHeader`].
-pub const HEADER_LEN: usize = 119;
+pub const HEADER_LEN: usize = 127;
 
 pub const CHECKSUM_LEN: usize = 8;
 const CHECKSUM_DOMAIN: &[u8] = b"brain.space_stats.row";
@@ -22,6 +22,13 @@ pub enum StatsBank {
 }
 
 impl StatsBank {
+    pub const fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+
     pub const fn flag(self) -> u8 {
         match self {
             Self::A => 0,
@@ -106,7 +113,7 @@ impl From<SpaceStatsError> for brain_storage::recovery::MetadataSinkError {
     }
 }
 
-/// The per-space bound on the bitmap index. Counts are never bounded.
+/// The per-space bound on facet allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatsBudget {
     max_bitmap_bytes: NonZeroU64,
@@ -114,8 +121,8 @@ pub struct StatsBudget {
 }
 
 impl StatsBudget {
-    /// 64 MiB of containers (about 6 bytes per live memory, so ~11 M memories
-    /// with dense slots) and 65 536 distinct sessions per space.
+    /// 64 MiB of bitmap containers and tombstone rank rows, and 65 536
+    /// distinct sessions per space.
     pub const PER_SPACE: Self = Self {
         max_bitmap_bytes: NonZeroU64::new(64 << 20).unwrap(),
         max_session_keys: NonZeroU32::new(1 << 16).unwrap(),
@@ -142,7 +149,7 @@ impl StatsBudget {
 
 /// Availability, active bank and accounting for one space's bitmap index.
 ///
-/// `bitmap_bytes` is the key plus value bytes of every stored container row;
+/// `bitmap_bytes` accounts for bitmap container and tombstone rank rows;
 /// `session_keys` the number of sessions with at least one live memory
 /// indexed. A saturated facet took an add the budget refused: it accepts no
 /// further adds until the index is rebuilt, and reads of it are unindexed.
@@ -155,6 +162,7 @@ pub struct SpaceStatsHeader {
     bitmap_bytes: u64,
     census: MemoryCensus,
     graph: GraphCensus,
+    ranked_tombstones: u64,
     sessions: u64,
     memory_vectors: u64,
     entity_vectors: u64,
@@ -176,6 +184,14 @@ impl SpaceStatsHeader {
     pub fn apply_memory_transition(&mut self, delta: &StatsDelta) -> Result<(), SpaceStatsError> {
         self.census = delta.apply_census(self.census)?;
         Ok(())
+    }
+
+    pub const fn ranked_tombstones(&self) -> u64 {
+        self.ranked_tombstones
+    }
+
+    pub fn set_ranked_tombstones(&mut self, count: u64) {
+        self.ranked_tombstones = count;
     }
 
     pub const fn graph_census(&self) -> GraphCensus {
@@ -239,6 +255,10 @@ impl SpaceStatsHeader {
         (self.bank, self.state)
     }
 
+    pub const fn inactive_bank(&self) -> StatsBank {
+        self.bank.other()
+    }
+
     pub const fn ready_bank(&self) -> Option<StatsBank> {
         match self.state {
             ControlState::Ready { .. } => Some(self.bank),
@@ -265,7 +285,7 @@ impl SpaceStatsHeader {
         self.bitmap_bytes
     }
 
-    /// Whether `extra` more container bytes stay within `budget`.
+    /// Whether `extra` more index bytes stay within `budget`.
     #[must_use]
     pub const fn admits_bytes(&self, budget: &StatsBudget, extra: u64) -> bool {
         match self.bitmap_bytes.checked_add(extra) {
@@ -280,7 +300,7 @@ impl SpaceStatsHeader {
         self.session_keys < budget.max_session_keys()
     }
 
-    /// Apply a container's size change: `before` and `after` are its row's
+    /// Apply an index row's size change: `before` and `after` are its row's
     /// accounted bytes, `0` for an absent row.
     pub fn resize(&mut self, before: u64, after: u64) {
         self.bitmap_bytes = self
@@ -341,6 +361,7 @@ impl SpaceStatsHeader {
         out[87..95].copy_from_slice(&self.sessions.to_be_bytes());
         out[95..103].copy_from_slice(&self.memory_vectors.to_be_bytes());
         out[103..111].copy_from_slice(&self.entity_vectors.to_be_bytes());
+        out[111..119].copy_from_slice(&self.ranked_tombstones.to_be_bytes());
         let (payload, digest) = out.split_at_mut(HEADER_LEN - CHECKSUM_LEN);
         digest.copy_from_slice(&row_checksum(key, payload));
         out
@@ -372,7 +393,12 @@ impl SpaceStatsHeader {
         if saturated & !StatsFacet::ALL.iter().fold(0, |all, f| all | f.bit()) != 0 {
             return Err(SpaceStatsError::CorruptHeader);
         }
+        let ranked_tombstones = u64::from_be_bytes(body[111..119].try_into().unwrap());
+        if ranked_tombstones > super::image::MAX_PACKED_SLOT + 1 {
+            return Err(SpaceStatsError::CorruptHeader);
+        }
         Self {
+            ranked_tombstones,
             saturated,
             session_keys,
             bitmap_bytes,

@@ -1859,7 +1859,10 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                     session_filter: None,
                     age_bound_unix_nanos: None,
                     as_of_record_time_unix_nanos: None,
-                    kind_filter: None,
+                    kinds: Vec::new(),
+                    speaker: None,
+                    entity: None,
+                    state: brain_protocol::ops::memory::MemoryListStateWire::Current,
                     salience_floor: 0.0,
                     include_edges: true,
                     include_graph: false,
@@ -2444,7 +2447,10 @@ mod byo_recall {
                 session_filter: None,
                 age_bound_unix_nanos: None,
                 as_of_record_time_unix_nanos: None,
-                kind_filter: None,
+                kinds: Vec::new(),
+                speaker: None,
+                entity: None,
+                state: brain_protocol::ops::memory::MemoryListStateWire::Current,
                 salience_floor: 0.0,
                 include_edges: false,
                 include_graph: false,
@@ -2599,7 +2605,10 @@ fn exact_recall_analysis_preserves_results() {
                 session_filter: Some(vec![u64::from(SessionId::DEFAULT)]),
                 age_bound_unix_nanos: None,
                 as_of_record_time_unix_nanos: None,
-                kind_filter: None,
+                kinds: Vec::new(),
+                speaker: None,
+                entity: None,
+                state: brain_protocol::ops::memory::MemoryListStateWire::Current,
                 salience_floor: floor,
                 include_edges: false,
                 include_graph: false,
@@ -7588,23 +7597,34 @@ mod stats_crash {
         }
     }
 
-    /// The rows the stats index, `None` while the stats are `Unindexed`.
+    fn census(read: &redb::ReadTransaction, scope: RowScope) -> SpaceStateResponse {
+        use brain_metadata::cascade::ForgetGrace;
+
+        read_space_state(read, scope, 0, ForgetGrace::DEFAULT).expect("read SPACE_STATE snapshot")
+    }
+
+    /// The rows the stats index, once their generation is published.
     /// Exact stats must equal a recount: cardinality, members and live count.
     fn indexed_rows(read: &redb::ReadTransaction, scope: RowScope) -> Option<Vec<MemoryId>> {
+        use brain_protocol::ops::space_state::Count;
+
         let stats = RedbSpaceStats::new(read, scope);
-        let state = read_space_state(read, scope).expect("read SPACE_STATE snapshot");
+        let state = census(read, scope);
+        let Known::Exact { value: census } = state.counts else {
+            assert!(matches!(state.by_kind, Known::Unknown { .. }));
+            assert!(matches!(state.stored_bytes, Known::Unknown { .. }));
+            return None;
+        };
         let cardinality = stats.cardinality(KIND).expect("read stats cardinality");
         let members = stats.members(KIND).expect("read stats members");
         match (cardinality, members) {
-            (StatsAnswer::Unindexed, StatsAnswer::Unindexed) => {
-                assert!(matches!(state.counts, Known::Unknown { .. }));
-                assert!(matches!(state.stored_bytes, Known::Unknown { .. }));
-                None
-            }
             (StatsAnswer::Exact(count), StatsAnswer::Exact(members)) => {
                 let rows = recount(read, scope);
-                assert!(
-                    matches!(state.counts, Known::Exact { value } if value.memories == rows.len() as u64)
+                assert_eq!(
+                    census.memories,
+                    Count::Exact {
+                        value: rows.len() as u64
+                    }
                 );
                 assert!(matches!(state.stored_bytes, Known::Exact { value }
                         if value.vectors == rows.len() as u64 * brain_storage::frames::VECTOR_BYTES as u64));
@@ -7663,7 +7683,7 @@ mod stats_crash {
                         match indexed_rows(&read, scope) {
                             Some(rows) => {
                                 assert_eq!(rows, expected, "{what}");
-                                return read_space_state(&read, scope).expect("read exact state");
+                                return census(&read, scope);
                             }
                             None => assert!(rebuilding, "{what}: stats became unindexed"),
                         }
@@ -7752,6 +7772,7 @@ mod stats_crash {
         ] {
             let replayed = recover(window, image).await;
             assert_eq!(replayed.counts, baseline.counts, "{window:?}/{image:?}");
+            assert_eq!(replayed.by_kind, baseline.by_kind, "{window:?}/{image:?}");
             assert_eq!(
                 replayed.stored_bytes, baseline.stored_bytes,
                 "{window:?}/{image:?}"
@@ -7861,6 +7882,7 @@ mod native_encode_owner {
                 owner.call_as(RequestBody::SpaceCreate(SpaceCreateRequest {
                     metadata: None,
                     act_as: None,
+                    extraction: brain_protocol::ExtractionMode::Enabled,
                 }), owner.caller.clone().with_operation_key([99; 16])).await.unwrap(),
                 ResponseBody::SpaceCreate(response) if response.created
             ));
@@ -8009,6 +8031,7 @@ mod native_encode_owner {
             RequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: None,
                 act_as: None,
+                extraction: brain_protocol::ExtractionMode::Enabled,
             })
         };
         let delete = || RequestBody::SpaceDelete(SpaceDeleteRequest { act_as: None });
@@ -8036,6 +8059,9 @@ mod native_encode_owner {
         let inspect = || {
             RequestBody::MemoryInspect(MemoryInspectRequest {
                 memory_id: memory.memory_id,
+                section_limit: None,
+                as_of: None,
+                include: Vec::new(),
                 act_as: None,
             })
         };

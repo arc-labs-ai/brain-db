@@ -8,8 +8,7 @@ use super::{LexicalChange, LexicalUpdates};
 use crate::index::text_indexer::{
     MemoryTextDispatcher, MemoryTextOp, StatementTextDispatcher, StatementTextOp,
 };
-use crate::write::phase::TombstoneMode;
-use crate::write::{Phase, TombstoneTarget};
+use crate::write::Phase;
 
 fn namespace() -> NamespaceId {
     NamespaceId::from(7)
@@ -58,21 +57,6 @@ fn every_memory_phase_that_changes_indexed_fields_maps_to_its_change() {
             session: 9,
         }),
     );
-    for (mode, hard) in [(TombstoneMode::Soft, false), (TombstoneMode::Hard, true)] {
-        let phase = Phase::Tombstone {
-            target: TombstoneTarget::Memory { id: memory(), mode },
-            reason: 1,
-            at_unix_nanos: 1,
-        };
-        assert_eq!(
-            LexicalChange::from_phase(namespace(), space(), &phase),
-            Some(LexicalChange::MemoryForgotten {
-                id: memory(),
-                space: space(),
-                hard,
-            }),
-        );
-    }
     for phase in [
         Phase::UpdateKind {
             id: memory(),
@@ -149,6 +133,29 @@ fn a_written_memory_reaches_its_space_index_queue() {
             assert_eq!(target, space());
         }
         other => panic!("expected an upsert, got {other:?}"),
+    }
+}
+
+#[test]
+fn memories_lexical_memory_forgotten() {
+    let (updates, memory_rx, _statement_rx) = updates_with_queues();
+    for hard in [false, true] {
+        let change = LexicalChange::memory_forgotten(memory(), space(), hard);
+        futures_lite::future::block_on(updates.publish(change, None));
+        let op = memory_rx
+            .try_recv()
+            .expect("the memory indexer received the forget");
+        let MemoryTextOp::Forget {
+            id,
+            space: target,
+            hard: purge,
+        } = op
+        else {
+            panic!("expected a memory document removal, got {op:?}");
+        };
+        assert_eq!(id, memory());
+        assert_eq!(target, space());
+        assert_eq!(purge, hard);
     }
 }
 

@@ -142,6 +142,7 @@ async fn create_space(client: &mut TcpStream, stream_id: u32) {
     let req = SpaceCreateRequest {
         metadata: None,
         act_as: None,
+        extraction: brain_protocol::ExtractionMode::Enabled,
     };
     let (opcode, body) = round_trip(client, stream_id, RequestBody::SpaceCreate(req)).await;
     match body {

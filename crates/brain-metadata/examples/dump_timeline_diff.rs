@@ -7,7 +7,9 @@
 //!   cargo run -p brain-metadata --example dump_timeline_diff -- <metadata.redb> [space_hex]
 
 use brain_metadata::tables::memory::{
-    space_timeline_key, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE, SPACE_TIMELINE_KEY_LEN,
+    space_timeline_created_at, space_timeline_key, space_timeline_memory_id,
+    space_timeline_session_id, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
+    SPACE_TIMELINE_KEY_LEN,
 };
 use redb::{Database, ReadableDatabase, ReadableTable};
 
@@ -46,10 +48,9 @@ fn main() {
 
     for entry in tt.iter().expect("iter") {
         let (k, _) = entry.expect("row");
-        let key = k.value();
-        if key.len() != SPACE_TIMELINE_KEY_LEN {
+        let Ok(key) = <&[u8; SPACE_TIMELINE_KEY_LEN]>::try_from(k.value()) else {
             continue;
-        }
+        };
         let mut space = [0u8; 16];
         space.copy_from_slice(&key[4..20]);
         if let Some(f) = space_filter {
@@ -57,8 +58,7 @@ fn main() {
                 continue;
             }
         }
-        let mut id = [0u8; 16];
-        id.copy_from_slice(&key[36..52]);
+        let id = space_timeline_memory_id(key);
         let Some(row) = mt.get(&id).expect("get").map(|g| g.value()) else {
             continue;
         };
@@ -70,23 +70,23 @@ fn main() {
             row.memory_id_bytes,
         );
         checked += 1;
-        if recon != key {
+        if &recon != key {
             let key_ns = be64(&[0, 0, 0, 0, key[0], key[1], key[2], key[3]]);
-            let key_created = be64(&key[20..28]);
-            let key_ctx = be64(&key[28..36]);
+            let key_created = space_timeline_created_at(key);
+            let key_ctx = space_timeline_session_id(key);
             if recon[0..4] != key[0..4] {
                 mism_ns += 1;
             }
             if recon[4..20] != key[4..20] {
                 mism_space += 1;
             }
-            if recon[20..28] != key[20..28] {
+            if space_timeline_created_at(&recon) != key_created {
                 mism_created += 1;
             }
-            if recon[28..36] != key[28..36] {
+            if space_timeline_session_id(&recon) != key_ctx {
                 mism_context += 1;
             }
-            if recon[36..52] != key[36..52] {
+            if space_timeline_memory_id(&recon) != id {
                 mism_memid += 1;
             }
             if examples < 5 {

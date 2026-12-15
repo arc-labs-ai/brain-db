@@ -1,10 +1,17 @@
 //! Durable settlement state for one exact-space records generation.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 use std::ops::Bound::{Excluded, Unbounded};
 
-use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
+#[cfg(target_os = "linux")]
+use brain_storage::SpaceIdentity;
+use redb::{ReadTransaction, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
 use rkyv::{Archive, Deserialize, Serialize};
+
+#[cfg(target_os = "linux")]
+use crate::space_history::HistoryForgetMode;
+use crate::{PublishedSpaceRecords, SpaceRecordsError};
 
 type RootKey = (u64, u32);
 type ObligationKey = (RootKey, u8, [u8; 16], u64);
@@ -21,7 +28,11 @@ const FAILURE_ORDER: TableDefinition<FailureOrder, ()> =
 const APPLIED: TableDefinition<RootKey, ()> = TableDefinition::new("__settlement_applied");
 const JOURNAL: TableDefinition<u64, &[u8]> = TableDefinition::new("__settlement_journal");
 
-const RETAINED_EVENTS: u64 = 1024;
+const PIPELINES: TableDefinition<RootKey, &[u8]> = TableDefinition::new("__settlement_pipelines");
+const INACTIVE_PIPELINES: TableDefinition<RootKey, &[u8]> =
+    TableDefinition::new("__settlement_pipelines_inactive");
+
+const RETAINED_EVENTS: NonZeroU64 = NonZeroU64::new(1024).unwrap();
 const PAGE_EVENTS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Archive, Deserialize, Serialize)]
@@ -43,6 +54,19 @@ impl WriteKey {
         self.member
     }
 
+    /// Whether the extraction stage was skipped in the caller's snapshot.
+    pub fn extraction_was_skipped(self, txn: &ReadTransaction) -> Result<bool, SettlementError> {
+        match txn.open_table(PIPELINES) {
+            Ok(table) => Ok(skipped_extraction(&table, self)?.is_some()),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn extraction_skipped(self, txn: &WriteTransaction) -> Result<bool, SettlementError> {
+        Ok(skipped_extraction(&txn.open_table(PIPELINES)?, self)?.is_some())
+    }
+
     fn key(self) -> RootKey {
         (self.lsn, self.member)
     }
@@ -58,10 +82,29 @@ pub enum Stage {
     StatementVectors,
     AutoEdges,
     TemporalEdges,
+    QuestionVectors,
 }
 
 impl Stage {
-    const ALL: [Self; 7] = [
+    const EXTRACTION_DEPENDENTS: [Self; 4] = [
+        Self::EntityResolution,
+        Self::StatementIndexing,
+        Self::LexicalPublication,
+        Self::StatementVectors,
+    ];
+
+    const ALL: [Self; 8] = [
+        Self::Extraction,
+        Self::EntityResolution,
+        Self::StatementIndexing,
+        Self::LexicalPublication,
+        Self::StatementVectors,
+        Self::AutoEdges,
+        Self::TemporalEdges,
+        Self::QuestionVectors,
+    ];
+
+    const PROJECTED: [Self; 7] = [
         Self::Extraction,
         Self::EntityResolution,
         Self::StatementIndexing,
@@ -70,6 +113,58 @@ impl Stage {
         Self::AutoEdges,
         Self::TemporalEdges,
     ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Extraction => 0,
+            Self::EntityResolution => 1,
+            Self::StatementIndexing => 2,
+            Self::LexicalPublication => 3,
+            Self::StatementVectors => 4,
+            Self::AutoEdges => 5,
+            Self::TemporalEdges => 6,
+            Self::QuestionVectors => 7,
+        }
+    }
+
+    /// The lifecycle stage that owns this work in read projections.
+    pub fn reported(self) -> ReportedStage {
+        match self {
+            Self::Extraction | Self::QuestionVectors => ReportedStage::Extraction,
+            Self::EntityResolution => ReportedStage::EntityResolution,
+            Self::StatementIndexing => ReportedStage::StatementIndexing,
+            Self::LexicalPublication => ReportedStage::LexicalPublication,
+            Self::StatementVectors => ReportedStage::StatementVectors,
+            Self::AutoEdges => ReportedStage::AutoEdges,
+            Self::TemporalEdges => ReportedStage::TemporalEdges,
+        }
+    }
+}
+
+/// The set of lifecycle stages shown on every external surface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReportedStage {
+    Extraction,
+    EntityResolution,
+    StatementIndexing,
+    LexicalPublication,
+    StatementVectors,
+    AutoEdges,
+    TemporalEdges,
+}
+
+impl ReportedStage {
+    fn index(self) -> usize {
+        match self {
+            Self::Extraction => 0,
+            Self::EntityResolution => 1,
+            Self::StatementIndexing => 2,
+            Self::LexicalPublication => 3,
+            Self::StatementVectors => 4,
+            Self::AutoEdges => 5,
+            Self::TemporalEdges => 6,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -121,8 +216,8 @@ impl Failure {
         self.write
     }
 
-    pub fn stage(self) -> Stage {
-        self.stage
+    pub fn stage(self) -> ReportedStage {
+        self.stage.reported()
     }
 
     pub fn cause(self) -> FailureCause {
@@ -148,6 +243,9 @@ pub enum ProgressChange {
         count: u64,
         successors: Vec<Obligation>,
     },
+    Skip(Obligation),
+    SkipExtractionOnAdmission(Obligation),
+    Withdraw(Obligation),
     Replace {
         obligation: Obligation,
         replacement: Obligation,
@@ -162,18 +260,26 @@ pub enum ProgressChange {
 }
 
 pub struct Transition {
-    operation: WriteKey,
+    operation: Option<WriteKey>,
     write: WriteKey,
     change: ProgressChange,
+    at_unix_nanos: Option<u64>,
 }
 
 impl Transition {
     pub fn new(operation: WriteKey, write: WriteKey, change: ProgressChange) -> Self {
         Self {
-            operation,
+            operation: Some(operation),
             write,
             change,
+            at_unix_nanos: None,
         }
+    }
+
+    /// Supply the event time recorded by the operation being applied or replayed.
+    pub fn with_event_time(mut self, at_unix_nanos: u64) -> Self {
+        self.at_unix_nanos = Some(at_unix_nanos);
+        self
     }
 }
 
@@ -205,12 +311,32 @@ pub enum WriteEvent {
         obligation: Obligation,
         count: u64,
     },
+    /// For question vectors this records withdrawal of the publication revision.
+    Skipped(Obligation),
     Replaced {
         obligation: Obligation,
         replacement: Obligation,
     },
     Failed(Failure),
     Settled,
+    Superseded {
+        memory_id: [u8; 16],
+        by_memory: Option<[u8; 16]>,
+        ordinal: u16,
+    },
+    Forgotten {
+        memory_id: [u8; 16],
+        mode: HistoryForgetMode,
+        ordinal: u16,
+    },
+    Restored {
+        memory_id: [u8; 16],
+        ordinal: u16,
+    },
+    HistoryChanged {
+        memory_id: [u8; 16],
+        ordinal: u16,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -219,6 +345,7 @@ pub struct JournalItem {
     write: WriteKey,
     attempt: u64,
     event: WriteEvent,
+    at_unix_nanos: Option<u64>,
 }
 
 impl JournalItem {
@@ -226,6 +353,7 @@ impl JournalItem {
         self.position
     }
 
+    /// The pipeline write key, or the WAL position of a history notice.
     pub fn write(self) -> WriteKey {
         self.write
     }
@@ -236,6 +364,199 @@ impl JournalItem {
 
     pub fn event(self) -> WriteEvent {
         self.event
+    }
+
+    pub fn at_unix_nanos(self) -> Option<u64> {
+        self.at_unix_nanos
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum PipelineStageState {
+    Queued,
+    Started,
+    Retrying,
+    Completed,
+    Failed(FailureCause),
+    Skipped,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct PipelineStage {
+    state: PipelineStageState,
+    attempt: u64,
+    at_unix_nanos: Option<u64>,
+}
+
+impl PipelineStage {
+    pub fn state(self) -> PipelineStageState {
+        self.state
+    }
+
+    pub fn attempt(self) -> u64 {
+        self.attempt
+    }
+
+    pub fn at_unix_nanos(self) -> Option<u64> {
+        self.at_unix_nanos
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum PipelineSummary {
+    #[default]
+    Processing,
+    Settled,
+    Failed(Failure),
+}
+
+#[derive(Debug, Default, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct MemoryPipeline {
+    stages: [Option<PipelineStage>; Stage::ALL.len()],
+    outstanding: [u64; Stage::ALL.len()],
+    summary: PipelineSummary,
+}
+
+impl MemoryPipeline {
+    fn skipped_extraction(&self) -> Option<PipelineStage> {
+        self.stages[Stage::Extraction.index()]
+            .filter(|stage| stage.state() == PipelineStageState::Skipped)
+    }
+
+    pub fn stage(&self, stage: Stage) -> Option<PipelineStage> {
+        let entry = self.stages[stage.index()];
+        if stage != Stage::Extraction {
+            return entry;
+        }
+        self.stages[Stage::QuestionVectors.index()]
+            .filter(|vectors| entry.is_none_or(|extraction| extraction.attempt <= vectors.attempt))
+            .or(entry)
+    }
+
+    pub fn stages(&self) -> impl Iterator<Item = (ReportedStage, PipelineStage)> + '_ {
+        Stage::PROJECTED
+            .into_iter()
+            .filter_map(|stage| self.stage(stage).map(|entry| (stage.reported(), entry)))
+    }
+
+    pub fn summary(&self) -> PipelineSummary {
+        self.summary
+    }
+
+    pub fn settled(&self) -> bool {
+        self.summary == PipelineSummary::Settled
+    }
+
+    pub fn failure(&self) -> Option<Failure> {
+        match self.summary {
+            PipelineSummary::Failed(failure) => Some(failure),
+            PipelineSummary::Processing | PipelineSummary::Settled => None,
+        }
+    }
+
+    pub fn processing_stage(&self) -> Option<ReportedStage> {
+        Stage::PROJECTED
+            .into_iter()
+            .find(|stage| {
+                self.outstanding[stage.index()] != 0
+                    || (*stage == Stage::Extraction
+                        && self.outstanding[Stage::QuestionVectors.index()] != 0)
+            })
+            .map(Stage::reported)
+    }
+
+    fn reduce_row(row: &mut Option<Self>, item: JournalItem) -> Result<(), SettlementError> {
+        if let Some(pipeline) = row {
+            return pipeline.reduce(item);
+        }
+
+        // A terminal event without a tracked attempt establishes only the summary.
+        let summary = match item.event {
+            WriteEvent::Accepted | WriteEvent::RepairStarted => PipelineSummary::Processing,
+            WriteEvent::Failed(failure) => PipelineSummary::Failed(failure),
+            WriteEvent::Settled => PipelineSummary::Settled,
+            _ => return Ok(()),
+        };
+        *row = Some(Self {
+            summary,
+            ..Self::default()
+        });
+        Ok(())
+    }
+
+    fn reduce(&mut self, item: JournalItem) -> Result<(), SettlementError> {
+        let (stage, state) = match item.event {
+            WriteEvent::Accepted | WriteEvent::RepairStarted => {
+                self.summary = PipelineSummary::Processing;
+                return Ok(());
+            }
+            WriteEvent::Settled => {
+                self.summary = PipelineSummary::Settled;
+                return Ok(());
+            }
+            WriteEvent::Superseded { .. }
+            | WriteEvent::Forgotten { .. }
+            | WriteEvent::Restored { .. }
+            | WriteEvent::HistoryChanged { .. } => return Ok(()),
+            WriteEvent::Queued(obligation) => {
+                let outstanding = &mut self.outstanding[obligation.stage.index()];
+                *outstanding = outstanding
+                    .checked_add(1)
+                    .ok_or(SettlementError::Overflow)?;
+                (obligation.stage, PipelineStageState::Queued)
+            }
+            WriteEvent::Started(obligation) => (obligation.stage, PipelineStageState::Started),
+            WriteEvent::Retrying(obligation) => (obligation.stage, PipelineStageState::Retrying),
+            WriteEvent::Replaced { obligation, .. } => {
+                self.release(obligation.stage)?;
+                return Ok(());
+            }
+            WriteEvent::Completed { obligation, .. } | WriteEvent::Skipped(obligation) => {
+                self.release(obligation.stage)?;
+                if self.outstanding[obligation.stage.index()] != 0 {
+                    return Ok(());
+                }
+                let state = match item.event {
+                    WriteEvent::Skipped(_) => PipelineStageState::Skipped,
+                    _ => PipelineStageState::Completed,
+                };
+                (obligation.stage, state)
+            }
+            WriteEvent::Failed(failure) => {
+                self.summary = PipelineSummary::Failed(failure);
+                if self.outstanding[Stage::QuestionVectors.index()] != 0 {
+                    self.stages[Stage::Extraction.index()] = None;
+                }
+                self.outstanding.fill(0);
+                for stage in &mut self.stages {
+                    if stage.is_some_and(|entry| {
+                        matches!(
+                            entry.state,
+                            PipelineStageState::Queued
+                                | PipelineStageState::Started
+                                | PipelineStageState::Retrying
+                        )
+                    }) {
+                        *stage = None;
+                    }
+                }
+                (failure.stage, PipelineStageState::Failed(failure.cause))
+            }
+        };
+        self.stages[stage.index()] = Some(PipelineStage {
+            state,
+            attempt: item.attempt,
+            at_unix_nanos: item.at_unix_nanos,
+        });
+        Ok(())
+    }
+
+    fn release(&mut self, stage: Stage) -> Result<(), SettlementError> {
+        let outstanding = &mut self.outstanding[stage.index()];
+        *outstanding = outstanding
+            .checked_sub(1)
+            .ok_or(SettlementError::Inconsistent)?;
+        Ok(())
     }
 }
 
@@ -266,13 +587,20 @@ impl EventPage {
     }
 }
 
-#[derive(Default, Archive, Deserialize, Serialize)]
+#[derive(Archive, Deserialize, Serialize)]
 struct Summary {
     accepted: Option<WriteKey>,
-    queued: [u64; 7],
-    running: [u64; 7],
+    queued: [u64; Stage::PROJECTED.len()],
+    running: [u64; Stage::PROJECTED.len()],
     failed_writes: u64,
     tail: u64,
+    retained_events: NonZeroU64,
+}
+
+impl Default for Summary {
+    fn default() -> Self {
+        Self::new(RETAINED_EVENTS)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -303,6 +631,110 @@ pub struct SpaceSettlement {
 }
 
 impl SpaceSettlement {
+    /// Replay up to one page from the pinned generation. A fresh step clears the
+    /// inactive bank in the same transaction, then replays from the journal floor.
+    /// A continuation resumes strictly after the returned position.
+    /// Commit the cursor with the bank writes and abort the transaction on error.
+    /// The returned boolean says the source snapshot's tail was reached. Before
+    /// publication, continue from the same cursor with a newer source read
+    /// transaction to catch up to the current tail of the same generation.
+    #[cfg(target_os = "linux")]
+    pub fn rebuild_pipeline_step(
+        source: &ReadTransaction,
+        destination: &WriteTransaction,
+        identity: SpaceIdentity,
+        after: Option<u64>,
+    ) -> Result<(u64, bool), SettlementError> {
+        if PublishedSpaceRecords::read_records_owner(destination)
+            .map_err(|error| SettlementError::RecordsOwner(Box::new(error)))?
+            != Some(identity)
+            || PublishedSpaceRecords::read_snapshot_owner(source)
+                .map_err(|error| SettlementError::RecordsOwner(Box::new(error)))?
+                != Some(identity)
+        {
+            return Err(SettlementError::ForeignGeneration);
+        }
+
+        let summary = read_summary(source)?.unwrap_or_default();
+        let tail = summary.tail;
+        let floor = summary.journal_floor();
+        let start = after.unwrap_or(floor);
+        if start > tail {
+            return Err(SettlementError::CursorAhead);
+        }
+        if start < floor {
+            return Err(SettlementError::Invalid("rebuild journal cursor expired"));
+        }
+
+        let end = start.saturating_add(PAGE_EVENTS as u64).min(tail);
+        let mut events = Vec::new();
+        if start < end {
+            let journal = source.open_table(JOURNAL)?;
+            let mut position = start;
+            for entry in journal.range((Excluded(start), std::ops::Bound::Included(end)))? {
+                let (key, row) = entry?;
+                position += 1;
+                let item = decode_journal_item(row.value())?;
+                if key.value() != position || item.position() != position {
+                    return Err(SettlementError::Inconsistent);
+                }
+                events.push(item);
+            }
+            if position != end {
+                return Err(SettlementError::Inconsistent);
+            }
+        }
+
+        if after.is_none() {
+            destination.delete_table(INACTIVE_PIPELINES)?;
+        }
+        let mut bank = destination.open_table(INACTIVE_PIPELINES)?;
+        for item in events {
+            let root = item.write.key();
+            let mut pipeline = bank
+                .get(root)?
+                .map(|row| decode_pipeline(row.value()))
+                .transpose()?;
+            MemoryPipeline::reduce_row(&mut pipeline, item)?;
+            if let Some(pipeline) = pipeline {
+                let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&pipeline)?;
+                bank.insert(root, bytes.as_slice())?;
+            }
+        }
+        Ok((end, end == tail))
+    }
+
+    /// Switch banks in the transaction that publishes readiness for this generation.
+    /// Abort the transaction on error.
+    pub fn publish_rebuilt_pipelines(
+        txn: &WriteTransaction,
+        cursor: u64,
+    ) -> Result<(), SettlementError> {
+        let mut has_summary = false;
+        let mut has_bank = false;
+        for table in txn.list_tables()? {
+            has_summary |= table.name() == SUMMARY.name();
+            has_bank |= table.name() == INACTIVE_PIPELINES.name();
+        }
+        if !has_bank {
+            return Err(SettlementError::Invalid(
+                "inactive pipeline bank is missing",
+            ));
+        }
+        if !has_summary {
+            return Err(SettlementError::Inconsistent);
+        }
+        let summary = decode_summary(&txn.open_table(SUMMARY)?)?;
+        if cursor != summary.tail {
+            return Err(SettlementError::Invalid(
+                "rebuild cursor must match journal tail",
+            ));
+        }
+        txn.delete_table(PIPELINES)?;
+        txn.rename_table(INACTIVE_PIPELINES, PIPELINES)?;
+        Ok(())
+    }
+
     pub fn accepted_write_lsn(&self) -> u64 {
         self.summary.accepted.map_or(0, WriteKey::lsn)
     }
@@ -315,10 +747,11 @@ impl SpaceSettlement {
         self.settled_through_lsn == self.accepted_write_lsn()
     }
 
-    pub fn counts(&self, stage: Stage) -> StageCounts {
+    pub fn counts(&self, stage: ReportedStage) -> StageCounts {
+        let index = stage.index();
         StageCounts {
-            queued: self.summary.queued[stage as usize],
-            running: self.summary.running[stage as usize],
+            queued: self.summary.queued[index],
+            running: self.summary.running[index],
         }
     }
 
@@ -341,6 +774,12 @@ impl SpaceSettlement {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SettlementError {
+    #[cfg(target_os = "linux")]
+    #[error("settlement rebuild requires the owning records generation")]
+    ForeignGeneration,
+    #[cfg(target_os = "linux")]
+    #[error("settlement rebuild records owner: {0}")]
+    RecordsOwner(#[source] Box<SpaceRecordsError>),
     #[error(transparent)]
     Table(#[from] redb::TableError),
     #[error(transparent)]
@@ -357,11 +796,30 @@ pub enum SettlementError {
     CursorAhead,
 }
 
+/// Whether the write still has this obligation queued or running.
+pub fn obligation_is_open(
+    txn: &WriteTransaction,
+    write: WriteKey,
+    obligation: Obligation,
+) -> Result<bool, SettlementError> {
+    Ok(txn
+        .open_table(OBLIGATIONS)?
+        .get(obligation.key(write.key()))?
+        .is_some())
+}
+
 /// Initialize the settlement ledger in the transaction creating the generation.
 pub fn initialize_settlement(txn: &WriteTransaction) -> Result<(), SettlementError> {
+    initialize_with_summary(txn, Summary::default())
+}
+
+fn initialize_with_summary(
+    txn: &WriteTransaction,
+    summary: Summary,
+) -> Result<(), SettlementError> {
     let mut table = txn.open_table(SUMMARY)?;
     if table.get(())?.is_none() {
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&Summary::default())?;
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&summary)?;
         table.insert((), bytes.as_slice())?;
     }
     txn.open_table(PENDING)?;
@@ -370,6 +828,7 @@ pub fn initialize_settlement(txn: &WriteTransaction) -> Result<(), SettlementErr
     txn.open_table(FAILURE_ORDER)?;
     txn.open_table(APPLIED)?;
     txn.open_table(JOURNAL)?;
+    txn.open_table(PIPELINES)?;
     Ok(())
 }
 
@@ -385,6 +844,20 @@ fn aligned(bytes: &[u8]) -> rkyv::util::AlignedVec<16> {
     let mut aligned = rkyv::util::AlignedVec::with_capacity(bytes.len());
     aligned.extend_from_slice(bytes);
     aligned
+}
+
+fn decode_pipeline(bytes: &[u8]) -> Result<MemoryPipeline, SettlementError> {
+    let bytes = aligned(bytes);
+    Ok(rkyv::from_bytes::<MemoryPipeline, rkyv::rancor::Error>(
+        &bytes,
+    )?)
+}
+
+fn decode_journal_item(bytes: &[u8]) -> Result<JournalItem, SettlementError> {
+    let bytes = aligned(bytes);
+    Ok(rkyv::from_bytes::<JournalItem, rkyv::rancor::Error>(
+        &bytes,
+    )?)
 }
 
 fn decode_failure(bytes: &[u8]) -> Result<FailureRow, SettlementError> {
@@ -446,6 +919,21 @@ pub fn read_status(txn: &ReadTransaction) -> Result<SpaceSettlement, SettlementE
     })
 }
 
+/// Read this write member within the records generation owning the transaction.
+pub fn read_pipeline(
+    txn: &ReadTransaction,
+    write: WriteKey,
+) -> Result<Option<MemoryPipeline>, SettlementError> {
+    match txn.open_table(PIPELINES) {
+        Ok(table) => table
+            .get(write.key())?
+            .map(|row| decode_pipeline(row.value()))
+            .transpose(),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Read positions strictly after `after`.
 ///
 /// The caller validates the cursor generation and clips `limit` to the
@@ -460,7 +948,7 @@ pub fn read_events(
         return Err(SettlementError::CursorAhead);
     }
     let limit = limit.min(PAGE_EVENTS);
-    let evicted_through = summary.tail.saturating_sub(RETAINED_EVENTS);
+    let evicted_through = summary.journal_floor();
     if limit == 0 || after == summary.tail {
         return Ok(EventPage {
             missed: None,
@@ -478,24 +966,10 @@ pub fn read_events(
         .take(limit - usize::from(missed.is_some()))
         .map(|entry| {
             let (_, row) = entry?;
-            let bytes = aligned(row.value());
-            Ok(rkyv::from_bytes::<JournalItem, rkyv::rancor::Error>(
-                &bytes,
-            )?)
+            decode_journal_item(row.value())
         })
         .collect::<Result<Vec<_>, SettlementError>>()?;
     Ok(EventPage { missed, items })
-}
-
-/// A token is outstanding while it is queued or running for this write.
-pub fn has_outstanding_obligation(
-    txn: &WriteTransaction,
-    write: WriteKey,
-    obligation: Obligation,
-) -> Result<bool, SettlementError> {
-    let obligations = txn.open_table(OBLIGATIONS)?;
-    let outstanding = obligations.get(obligation.key(write.key()))?.is_some();
-    Ok(outstanding)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -519,13 +993,59 @@ impl WorkState {
 }
 
 impl Summary {
+    fn new(retained_events: NonZeroU64) -> Self {
+        Self {
+            accepted: None,
+            queued: [0; Stage::PROJECTED.len()],
+            running: [0; Stage::PROJECTED.len()],
+            failed_writes: 0,
+            tail: 0,
+            retained_events,
+        }
+    }
+
+    fn journal_floor(&self) -> u64 {
+        self.tail.saturating_sub(self.retained_events.get())
+    }
+
+    fn append_events(
+        &mut self,
+        txn: &WriteTransaction,
+        events: impl ExactSizeIterator<Item = WriteEvent>,
+        mut item: impl FnMut(u64, WriteEvent) -> Result<JournalItem, SettlementError>,
+    ) -> Result<(), SettlementError> {
+        let count = u64::try_from(events.len()).map_err(|_| SettlementError::Overflow)?;
+        let previous_tail = self.tail;
+        let previous_floor = self.journal_floor();
+        let tail = previous_tail
+            .checked_add(count)
+            .ok_or(SettlementError::Overflow)?;
+        let floor = tail.saturating_sub(self.retained_events.get());
+        let mut journal = txn.open_table(JOURNAL)?;
+        for position in previous_floor + 1..=floor.min(previous_tail) {
+            journal.remove(position)?;
+        }
+        for (position, event) in (previous_tail..tail)
+            .map(|position| position + 1)
+            .zip(events)
+        {
+            let item = item(position, event)?;
+            if position > floor {
+                let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&item)?;
+                journal.insert(position, bytes.as_slice())?;
+            }
+        }
+        self.tail = tail;
+        Ok(())
+    }
+
     fn adjust(
         &mut self,
         stage: Stage,
         previous: Option<WorkState>,
         next: Option<WorkState>,
     ) -> Result<(), SettlementError> {
-        let index = stage as usize;
+        let index = stage.reported().index();
         let mut queued = self.queued[index];
         let mut running = self.running[index];
         if let Some(state) = previous {
@@ -639,6 +1159,7 @@ impl Effects {
         transition: Transition,
         summary: &mut Summary,
         table: &impl ReadableTable<ObligationKey, bool>,
+        pipeline: Option<&MemoryPipeline>,
     ) -> Result<(), SettlementError> {
         let root = transition.write.key();
         let obligation = match &transition.change {
@@ -647,6 +1168,9 @@ impl Effects {
             }
             ProgressChange::Start(obligation)
             | ProgressChange::Retry(obligation)
+            | ProgressChange::Skip(obligation)
+            | ProgressChange::SkipExtractionOnAdmission(obligation)
+            | ProgressChange::Withdraw(obligation)
             | ProgressChange::Complete { obligation, .. }
             | ProgressChange::Replace { obligation, .. }
             | ProgressChange::Fail { obligation, .. } => *obligation,
@@ -671,10 +1195,55 @@ impl Effects {
                         "completion requires a running obligation",
                     ));
                 }
+                if obligation.stage != Stage::Extraction
+                    && successors
+                        .iter()
+                        .any(|work| work.stage == Stage::QuestionVectors)
+                {
+                    return Err(SettlementError::Invalid(
+                        "question vectors require extraction completion",
+                    ));
+                }
                 self.release(key, obligation.stage, current, summary)?;
                 self.events
                     .push(WriteEvent::Completed { obligation, count });
                 self.enqueue(root, summary, table, successors)?;
+            }
+            ProgressChange::Skip(_) | ProgressChange::SkipExtractionOnAdmission(_) => {
+                let skip_dependents = matches!(
+                    transition.change,
+                    ProgressChange::SkipExtractionOnAdmission(_)
+                );
+                if skip_dependents && obligation.stage != Stage::Extraction {
+                    return Err(SettlementError::Invalid(
+                        "extraction admission skip requires an extraction obligation",
+                    ));
+                }
+                if obligation.stage == Stage::QuestionVectors {
+                    return Err(SettlementError::Invalid(
+                        "question vectors cannot be skipped",
+                    ));
+                }
+                if current != WorkState::Queued {
+                    return Err(SettlementError::Invalid(
+                        "skip requires a queued obligation",
+                    ));
+                }
+                self.release(key, obligation.stage, current, summary)?;
+                self.events.push(WriteEvent::Skipped(obligation));
+                if skip_dependents {
+                    self.skip_extraction_dependents(obligation, None);
+                }
+            }
+            ProgressChange::Withdraw(_) => {
+                if obligation.stage != Stage::QuestionVectors {
+                    return Err(SettlementError::Invalid(
+                        "withdrawal requires a question-vector obligation",
+                    ));
+                }
+                self.release(key, obligation.stage, current, summary)?;
+                // Question-vector withdrawal projects as skipped extraction work.
+                self.events.push(WriteEvent::Skipped(obligation));
             }
             ProgressChange::Replace { replacement, .. } => {
                 if replacement.stage != obligation.stage || replacement.item != obligation.item {
@@ -714,11 +1283,14 @@ impl Effects {
                     cause,
                 };
                 self.failure = Some(FailureRow {
-                    operation: transition.operation,
+                    operation: transition.operation.ok_or(SettlementError::Inconsistent)?,
                     attempt: self.progress.attempt,
                     failure,
                 });
                 self.events.push(WriteEvent::Failed(failure));
+                if obligation.stage == Stage::Extraction {
+                    self.skip_extraction_dependents(obligation, pipeline);
+                }
             }
             ProgressChange::Accept { .. } | ProgressChange::Repair { .. } => {
                 return Err(SettlementError::Invalid("write already pending"));
@@ -726,6 +1298,107 @@ impl Effects {
         }
         Ok(())
     }
+
+    fn skip_extraction_dependents(
+        &mut self,
+        extraction: Obligation,
+        pipeline: Option<&MemoryPipeline>,
+    ) {
+        for stage in Stage::EXTRACTION_DEPENDENTS {
+            if matches!(
+                pipeline
+                    .and_then(|pipeline| pipeline.stage(stage))
+                    .map(PipelineStage::state),
+                Some(
+                    PipelineStageState::Completed
+                        | PipelineStageState::Skipped
+                        | PipelineStageState::Failed(_)
+                )
+            ) {
+                continue;
+            }
+            let dependent = Obligation::new(stage, extraction.item, extraction.token);
+            self.events.push(WriteEvent::Queued(dependent));
+            self.events.push(WriteEvent::Skipped(dependent));
+        }
+    }
+}
+
+fn skipped_extraction(
+    table: &impl ReadableTable<RootKey, &'static [u8]>,
+    write: WriteKey,
+) -> Result<Option<PipelineStage>, SettlementError> {
+    Ok(table
+        .get(write.key())?
+        .map(|row| decode_pipeline(row.value()))
+        .transpose()?
+        .and_then(|pipeline| pipeline.skipped_extraction()))
+}
+
+/// Append notices for history changes admitted by the history replay guard.
+pub fn append_history_notices(
+    txn: &WriteTransaction,
+    operation: WriteKey,
+    at_unix_nanos: u64,
+    events: impl ExactSizeIterator<Item = WriteEvent>,
+) -> Result<(), SettlementError> {
+    let needs_initialization = txn.open_table(SUMMARY)?.get(())?.is_none();
+    if needs_initialization {
+        initialize_settlement(txn)?;
+    }
+    let mut table = txn.open_table(SUMMARY)?;
+    let mut summary = decode_summary(&table)?;
+    summary.append_events(txn, events, |position, event| {
+        Ok(JournalItem {
+            position,
+            write: operation,
+            attempt: 0,
+            event,
+            at_unix_nanos: Some(at_unix_nanos),
+        })
+    })?;
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&summary)?;
+    table.insert((), bytes.as_slice())?;
+    Ok(())
+}
+
+/// Withdraw the exact revision when its publication is removed in this transaction.
+pub fn withdraw_question_vectors(
+    txn: &WriteTransaction,
+    write: WriteKey,
+    obligation: Obligation,
+) -> Result<(), SettlementError> {
+    if !obligation_is_open(txn, write, obligation)? {
+        return Ok(());
+    }
+    // Removing the exact obligation makes replay idempotent without a WAL member.
+    apply_transition(
+        txn,
+        Transition {
+            operation: None,
+            write,
+            change: ProgressChange::Withdraw(obligation),
+            at_unix_nanos: None,
+        },
+    )
+}
+
+/// Skip queued extraction and its dependent stages in the admission transaction.
+pub fn skip_extraction_on_admission(
+    txn: &WriteTransaction,
+    write: WriteKey,
+    obligation: Obligation,
+    at_unix_nanos: u64,
+) -> Result<(), SettlementError> {
+    apply_transition(
+        txn,
+        Transition {
+            operation: None,
+            write,
+            change: ProgressChange::SkipExtractionOnAdmission(obligation),
+            at_unix_nanos: Some(at_unix_nanos),
+        },
+    )
 }
 
 /// Apply one WAL operation member. The owner must abort the transaction on error.
@@ -733,24 +1406,37 @@ pub fn apply_transition(
     txn: &WriteTransaction,
     transition: Transition,
 ) -> Result<(), SettlementError> {
-    let operation = transition.operation.key();
+    let operation = transition.operation.map(WriteKey::key);
     let root = transition.write.key();
-    if root.0 == 0 || operation.0 < root.0 {
+    if root.0 == 0 || operation.is_some_and(|operation| operation.0 < root.0) {
         return Err(SettlementError::Invalid("invalid root or operation LSN"));
     }
 
     let mut summary_table = txn.open_table(SUMMARY)?;
     let mut summary = decode_summary(&summary_table)?;
     let mut applied = txn.open_table(APPLIED)?;
-    if applied.get(operation)?.is_some() {
-        return Ok(());
+    if let Some(operation) = operation {
+        if applied.get(operation)?.is_some() {
+            return Ok(());
+        }
+    }
+    if let ProgressChange::Accept { obligations } | ProgressChange::Repair { obligations } =
+        &transition.change
+    {
+        if obligations
+            .iter()
+            .any(|work| work.stage == Stage::QuestionVectors)
+        {
+            return Err(SettlementError::Invalid(
+                "question vectors require extraction completion",
+            ));
+        }
     }
 
     let mut pending = txn.open_table(PENDING)?;
     let mut failed = txn.open_table(FAILED)?;
     let mut failure_order = txn.open_table(FAILURE_ORDER)?;
     let mut obligations = txn.open_table(OBLIGATIONS)?;
-    let mut journal = txn.open_table(JOURNAL)?;
     let previous_failure = failed
         .get(root)?
         .map(|row| decode_failure(row.value()))
@@ -760,6 +1446,12 @@ pub fn apply_transition(
         .map(|row| WriteProgress::from(row.value()));
 
     let write = transition.write;
+    let at_unix_nanos = transition.at_unix_nanos;
+    let mut pipelines = txn.open_table(PIPELINES)?;
+    let mut pipeline = pipelines
+        .get(root)?
+        .map(|row| decode_pipeline(row.value()))
+        .transpose()?;
     let mut effects = match (transition.change, progress, previous_failure) {
         (
             ProgressChange::Accept {
@@ -767,7 +1459,7 @@ pub fn apply_transition(
             },
             None,
             None,
-        ) if write.key() == operation
+        ) if Some(write.key()) == operation
             && summary.accepted.is_none_or(|accepted| write > accepted) =>
         {
             summary.accepted = Some(write);
@@ -798,6 +1490,30 @@ pub fn apply_transition(
             effects.enqueue(root, &mut summary, &obligations, initial)?;
             effects
         }
+        (
+            ProgressChange::Repair {
+                obligations: initial,
+            },
+            progress,
+            None,
+        ) if initial.len() == 1 && initial[0].stage == Stage::Extraction => {
+            let attempt = pipeline
+                .as_ref()
+                .and_then(MemoryPipeline::skipped_extraction)
+                .ok_or(SettlementError::Invalid("extraction was not skipped"))?
+                .attempt()
+                .checked_add(1)
+                .ok_or(SettlementError::Overflow)?;
+            let mut progress = progress.unwrap_or(WriteProgress {
+                attempt,
+                outstanding: 0,
+            });
+            progress.attempt = attempt;
+            let mut effects = Effects::new(progress);
+            effects.events.push(WriteEvent::RepairStarted);
+            effects.enqueue(root, &mut summary, &obligations, initial)?;
+            effects
+        }
         (change, Some(progress), _) => {
             let mut effects = Effects::new(progress);
             effects.update(
@@ -807,6 +1523,7 @@ pub fn apply_transition(
                 },
                 &mut summary,
                 &obligations,
+                pipeline.as_ref(),
             )?;
             effects
         }
@@ -839,29 +1556,26 @@ pub fn apply_transition(
         }
     }
 
-    let event_count = u64::try_from(effects.events.len()).map_err(|_| SettlementError::Overflow)?;
-    let previous_tail = summary.tail;
-    summary.tail = previous_tail
-        .checked_add(event_count)
-        .ok_or(SettlementError::Overflow)?;
-    let evicted_through = summary.tail.saturating_sub(RETAINED_EVENTS);
-    let events = (previous_tail + 1..=summary.tail)
-        .zip(effects.events)
-        .filter(|(position, _)| *position > evicted_through)
-        .map(|(position, event)| {
-            let item = JournalItem {
-                position,
-                write,
-                attempt: effects.progress.attempt,
-                event,
-            };
-            Ok((position, rkyv::to_bytes::<rkyv::rancor::Error>(&item)?))
-        })
-        .collect::<Result<Vec<_>, SettlementError>>()?;
+    summary.append_events(txn, effects.events.into_iter(), |position, event| {
+        let item = JournalItem {
+            position,
+            write,
+            attempt: effects.progress.attempt,
+            event,
+            at_unix_nanos,
+        };
+        MemoryPipeline::reduce_row(&mut pipeline, item)?;
+        Ok(item)
+    })?;
+    let pipeline_bytes = pipeline
+        .map(|pipeline| rkyv::to_bytes::<rkyv::rancor::Error>(&pipeline))
+        .transpose()?;
     let summary_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&summary)?;
     let failure_bytes = effects
         .failure
-        .map(|row| rkyv::to_bytes::<rkyv::rancor::Error>(&row))
+        .map(|row| {
+            rkyv::to_bytes::<rkyv::rancor::Error>(&row).map(|bytes| (row.operation.key(), bytes))
+        })
         .transpose()?;
 
     for (key, state) in effects.obligations {
@@ -876,7 +1590,7 @@ pub fn apply_transition(
             failure_order.remove((previous.operation.key(), root))?;
             failed.remove(root)?;
         }
-        if let Some(bytes) = failure_bytes {
+        if let Some((operation, bytes)) = failure_bytes {
             failed.insert(root, bytes.as_slice())?;
             failure_order.insert((operation, root), ())?;
         }
@@ -887,14 +1601,1215 @@ pub fn apply_transition(
         )?;
     }
 
-    let previous_eviction = previous_tail.saturating_sub(RETAINED_EVENTS);
-    for position in previous_eviction + 1..=evicted_through.min(previous_tail) {
-        journal.remove(position)?;
-    }
-    for (position, bytes) in events {
-        journal.insert(position, bytes.as_slice())?;
+    if let Some(bytes) = pipeline_bytes {
+        pipelines.insert(root, bytes.as_slice())?;
     }
     summary_table.insert((), summary_bytes.as_slice())?;
-    applied.insert(operation, ())?;
+    if let Some(operation) = operation {
+        applied.insert(operation, ())?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use redb::{Database, ReadableDatabase, ReadableTableMetadata};
+
+    use super::*;
+
+    #[test]
+    fn memories_reported_stage() {
+        assert_eq!(
+            Stage::ALL.map(Stage::reported),
+            [
+                ReportedStage::Extraction,
+                ReportedStage::EntityResolution,
+                ReportedStage::StatementIndexing,
+                ReportedStage::LexicalPublication,
+                ReportedStage::StatementVectors,
+                ReportedStage::AutoEdges,
+                ReportedStage::TemporalEdges,
+                ReportedStage::Extraction,
+            ]
+        );
+
+        let mut summary = Summary::default();
+        summary.queued = [1, 2, 3, 4, 5, 6, 7];
+        summary.running = [7, 6, 5, 4, 3, 2, 1];
+        let status = SpaceSettlement {
+            summary,
+            settled_through_lsn: 0,
+            first_failure: None,
+            latest_failure: None,
+        };
+        for (stage, queued, running) in [
+            (ReportedStage::Extraction, 1, 7),
+            (ReportedStage::EntityResolution, 2, 6),
+            (ReportedStage::StatementIndexing, 3, 5),
+            (ReportedStage::LexicalPublication, 4, 4),
+            (ReportedStage::StatementVectors, 5, 3),
+            (ReportedStage::AutoEdges, 6, 2),
+            (ReportedStage::TemporalEdges, 7, 1),
+        ] {
+            let counts = status.counts(stage);
+            assert_eq!(
+                (counts.queued(), counts.running()),
+                (queued, running),
+                "{stage:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn identity(generation: u8) -> SpaceIdentity {
+        SpaceIdentity::new(
+            brain_storage::NamespaceUuid::from_bytes([1; 16]),
+            brain_core::SpaceId::from([2; 16]),
+            uuid::Uuid::from_bytes([generation; 16]),
+        )
+        .unwrap()
+    }
+
+    fn generation() -> Database {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        initialize_settlement(&txn).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let mut owner = [4; 64];
+            owner[..16].fill(1);
+            owner[16..32].fill(2);
+            owner[32..48].fill(3);
+            txn.open_table(crate::db::SPACE_RECORDS_OWNER_TABLE)
+                .unwrap()
+                .insert("generation", owner.as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        db
+    }
+
+    #[test]
+    fn memories_journal_durable_notices() {
+        use brain_core::MemoryId;
+
+        use crate::space_history::{
+            append_history_at, initialize_history, HistoryChange, HistoryEvent, HistoryRetention,
+        };
+
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        initialize_history(&txn).unwrap();
+        initialize_with_summary(&txn, Summary::new(NonZeroU64::new(3).unwrap())).unwrap();
+        txn.commit().unwrap();
+
+        let memory = MemoryId::pack(7, 1, 1);
+        let replacement = MemoryId::pack(7, 2, 1);
+        let superseded = HistoryEvent {
+            change: HistoryChange::Superseded,
+            by_memory: Some(replacement),
+            actor: None,
+        };
+        let restored = HistoryEvent {
+            change: HistoryChange::Restored,
+            by_memory: None,
+            actor: None,
+        };
+        let edited = HistoryEvent {
+            change: HistoryChange::FactAdded([3; 16]),
+            ..restored.clone()
+        };
+        let retention = HistoryRetention::DEFAULT;
+        let restore_changes = [restored, edited];
+        let append = |txn: &WriteTransaction, memory, lsn, step, events: &[HistoryEvent]| {
+            append_history_at(txn, memory, 10, (lsn, step), events, retention).unwrap();
+        };
+
+        let initial = db.begin_write().unwrap();
+        append(&initial, memory, 1, 0, std::slice::from_ref(&superseded));
+        initial.commit().unwrap();
+        let txn = db.begin_write().unwrap();
+        append(&txn, memory, 2, 3, &restore_changes);
+        txn.abort().unwrap();
+
+        let read = db.begin_read().unwrap();
+        let (_, items) = read_events(&read, 1, 32).unwrap().into_parts();
+        assert!(items.is_empty());
+        drop(read);
+
+        let txn = db.begin_write().unwrap();
+        append(&txn, memory, 2, 3, &restore_changes);
+        append(&txn, memory, 2, 3, &restore_changes);
+        txn.commit().unwrap();
+
+        let read = db.begin_read().unwrap();
+        let (missed, items) = read_events(&read, 0, 32).unwrap().into_parts();
+        assert_eq!(missed, None);
+        let memory_id = memory.to_be_bytes();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| (item.position(), item.event()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    1,
+                    WriteEvent::Superseded {
+                        memory_id,
+                        by_memory: Some(replacement.to_be_bytes()),
+                        ordinal: 0,
+                    }
+                ),
+                (
+                    2,
+                    WriteEvent::Restored {
+                        memory_id,
+                        ordinal: 0
+                    }
+                ),
+                (
+                    3,
+                    WriteEvent::HistoryChanged {
+                        memory_id,
+                        ordinal: 1
+                    }
+                ),
+            ],
+        );
+        assert_eq!(items[2].write(), WriteKey::new(2, 3));
+        assert_eq!(items[2].at_unix_nanos(), Some(10));
+        assert_eq!(read_pipeline(&read, WriteKey::new(2, 3)).unwrap(), None);
+        drop(read);
+
+        for slot in 3..=11 {
+            let txn = db.begin_write().unwrap();
+            let stored = HistoryEvent {
+                change: HistoryChange::Stored,
+                by_memory: None,
+                actor: None,
+            };
+            append(&txn, MemoryId::pack(7, slot, 1), slot + 1, 0, &[stored]);
+            txn.commit().unwrap();
+
+            if slot == 3 || slot == 11 {
+                let read = db.begin_read().unwrap();
+                let tail = slot + 1;
+                let (missed, items) = read_events(&read, 0, 32).unwrap().into_parts();
+                let missed = missed.unwrap();
+                assert_eq!((missed.first_missed(), missed.last_missed()), (1, tail - 3));
+                assert_eq!(
+                    items.iter().map(|item| item.position()).collect::<Vec<_>>(),
+                    [tail - 2, tail - 1, tail]
+                );
+                assert_eq!(read.open_table(JOURNAL).unwrap().len().unwrap(), 3);
+                let (missed, resumed) = read_events(&read, tail - 1, 32).unwrap().into_parts();
+                assert_eq!(missed, None);
+                assert_eq!(resumed, items[2..]);
+            }
+        }
+
+        let txn = db.begin_write().unwrap();
+        append(&txn, memory, 1, 0, &[superseded]);
+        txn.commit().unwrap();
+        let read = db.begin_read().unwrap();
+        let (_, items) = read_events(&read, 12, 32).unwrap().into_parts();
+        assert!(items.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_question_vector_stage() {
+        let root = WriteKey::new(1, 0);
+        let extraction = Obligation::new(Stage::Extraction, [1; 16], 1);
+        let vectors = Obligation::new(Stage::QuestionVectors, [1; 16], 1);
+        let cause = FailureCause::PublicationFailed;
+
+        for outcome in [
+            ProgressChange::Withdraw(vectors),
+            ProgressChange::Complete {
+                obligation: vectors,
+                count: 1,
+                successors: vec![],
+            },
+            ProgressChange::Fail {
+                obligation: vectors,
+                cause,
+            },
+        ] {
+            let db = generation();
+            let apply = |lsn, change| {
+                let txn = db.begin_write().unwrap();
+                match apply_transition(&txn, Transition::new(WriteKey::new(lsn, 0), root, change)) {
+                    Ok(()) => {
+                        txn.commit().unwrap();
+                        Ok(())
+                    }
+                    Err(error) => {
+                        txn.abort().unwrap();
+                        Err(error)
+                    }
+                }
+            };
+            let projection = || {
+                let txn = db.begin_read().unwrap();
+                let pipeline = read_pipeline(&txn, root).unwrap().unwrap();
+                let counts = read_status(&txn).unwrap().counts(ReportedStage::Extraction);
+                (pipeline, counts)
+            };
+
+            assert!(matches!(
+                apply(
+                    1,
+                    ProgressChange::Accept {
+                        obligations: vec![vectors]
+                    }
+                ),
+                Err(SettlementError::Invalid(
+                    "question vectors require extraction completion"
+                ))
+            ));
+            apply(
+                1,
+                ProgressChange::Accept {
+                    obligations: vec![extraction],
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                apply(2, ProgressChange::Start(vectors)),
+                Err(SettlementError::Invalid("unknown obligation token"))
+            ));
+            assert!(matches!(
+                apply(2, ProgressChange::Withdraw(extraction)),
+                Err(SettlementError::Invalid(
+                    "withdrawal requires a question-vector obligation"
+                ))
+            ));
+            apply(2, ProgressChange::Start(extraction)).unwrap();
+            apply(
+                3,
+                ProgressChange::Complete {
+                    obligation: extraction,
+                    count: 1,
+                    successors: vec![vectors],
+                },
+            )
+            .unwrap();
+
+            let (queued, counts) = projection();
+            assert_eq!(queued.processing_stage(), Some(ReportedStage::Extraction));
+            let stages: Vec<_> = queued
+                .stages()
+                .map(|(stage, entry)| (stage, entry.state()))
+                .collect();
+            assert_eq!(
+                stages,
+                [(ReportedStage::Extraction, PipelineStageState::Queued)]
+            );
+            assert_eq!((counts.queued(), counts.running()), (1, 0));
+            assert!(matches!(
+                apply(4, ProgressChange::Skip(vectors)),
+                Err(SettlementError::Invalid(
+                    "question vectors cannot be skipped"
+                ))
+            ));
+
+            apply(4, ProgressChange::Start(vectors)).unwrap();
+            let (running, counts) = projection();
+            assert_eq!(running.processing_stage(), Some(ReportedStage::Extraction));
+            assert_eq!(
+                running.stage(Stage::Extraction).unwrap().state(),
+                PipelineStageState::Started
+            );
+            assert_eq!((counts.queued(), counts.running()), (0, 1));
+
+            let expected = match outcome {
+                ProgressChange::Withdraw(_) => PipelineStageState::Skipped,
+                ProgressChange::Fail { .. } => PipelineStageState::Failed(cause),
+                _ => PipelineStageState::Completed,
+            };
+            apply(5, outcome).unwrap();
+            let (terminal, counts) = projection();
+            assert_eq!(terminal.processing_stage(), None);
+            assert_eq!(terminal.stage(Stage::Extraction).unwrap().state(), expected);
+            assert_eq!(counts.pending(), 0);
+            if matches!(
+                expected,
+                PipelineStageState::Completed | PipelineStageState::Skipped
+            ) {
+                assert!(terminal.settled());
+            } else {
+                let failure = terminal.failure().unwrap();
+                assert_eq!(
+                    (failure.stage(), failure.cause()),
+                    (ReportedStage::Extraction, cause)
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extraction_off_skip_projects_all_dependents() {
+        use brain_core::MemoryId;
+        use brain_storage::wal::Lsn;
+
+        use crate::space_derivation::{
+            admit_memory_write, memory_obligation, skip_memory_extraction,
+        };
+
+        let db = generation();
+        let write = WriteKey::new(1, 0);
+        let memory = MemoryId::pack(1, 1, 1);
+        let txn = db.begin_write().unwrap();
+        admit_memory_write(&txn, memory, Lsn(1), 0, 10).unwrap();
+        txn.commit().unwrap();
+
+        let txn = db.begin_write().unwrap();
+        let extraction = memory_obligation(write, memory, Stage::Extraction);
+        apply_transition(
+            &txn,
+            Transition::new(
+                WriteKey::new(2, 0),
+                write,
+                ProgressChange::Start(extraction),
+            ),
+        )
+        .unwrap();
+        let journal_len = txn.open_table(JOURNAL).unwrap().len().unwrap();
+        assert!(matches!(
+            skip_memory_extraction(&txn, memory, 20),
+            Err(SettlementError::Invalid(
+                "skip requires a queued obligation"
+            ))
+        ));
+        assert_eq!(txn.open_table(JOURNAL).unwrap().len().unwrap(), journal_len);
+        txn.abort().unwrap();
+
+        let txn = db.begin_write().unwrap();
+        skip_memory_extraction(&txn, memory, 20).unwrap();
+        assert_eq!(txn.open_table(OBLIGATIONS).unwrap().len().unwrap(), 2);
+        txn.commit().unwrap();
+
+        let source = db.begin_read().unwrap();
+        let live = read_pipeline(&source, write).unwrap().unwrap();
+        use PipelineStageState::{Queued, Skipped};
+        assert_eq!(
+            live.stages()
+                .map(|(stage, entry)| (stage, entry.state()))
+                .collect::<Vec<_>>(),
+            [
+                (ReportedStage::Extraction, Skipped),
+                (ReportedStage::EntityResolution, Skipped),
+                (ReportedStage::StatementIndexing, Skipped),
+                (ReportedStage::LexicalPublication, Skipped),
+                (ReportedStage::StatementVectors, Skipped),
+                (ReportedStage::AutoEdges, Queued),
+                (ReportedStage::TemporalEdges, Queued),
+            ]
+        );
+        assert_eq!(live.outstanding, [0, 0, 0, 0, 0, 1, 1, 0]);
+        assert_eq!(live.summary(), PipelineSummary::Processing);
+
+        let txn = db.begin_write().unwrap();
+        let (cursor, done) =
+            SpaceSettlement::rebuild_pipeline_step(&source, &txn, identity(3), None).unwrap();
+        assert!(done);
+        SpaceSettlement::publish_rebuilt_pipelines(&txn, cursor).unwrap();
+        txn.commit().unwrap();
+        let rebuilt = read_pipeline(&db.begin_read().unwrap(), write)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebuilt, live);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn space_settlement_extraction_failure_projects_all_dependents() {
+        let db = generation();
+        let write = WriteKey::new(1, 0);
+        let extraction = Obligation::new(Stage::Extraction, [1; 16], 1);
+        let cause = FailureCause::PermanentProviderFailure;
+        let txn = db.begin_write().unwrap();
+        for (lsn, change) in [
+            (
+                1,
+                ProgressChange::Accept {
+                    obligations: vec![extraction],
+                },
+            ),
+            (2, ProgressChange::Start(extraction)),
+            (
+                3,
+                ProgressChange::Fail {
+                    obligation: extraction,
+                    cause,
+                },
+            ),
+        ] {
+            apply_transition(&txn, Transition::new(WriteKey::new(lsn, 0), write, change)).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let pipeline = read_pipeline(&db.begin_read().unwrap(), write)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pipeline.stage(Stage::Extraction).map(|entry| entry.state()),
+            Some(PipelineStageState::Failed(cause))
+        );
+        for stage in [
+            Stage::EntityResolution,
+            Stage::StatementIndexing,
+            Stage::LexicalPublication,
+            Stage::StatementVectors,
+        ] {
+            assert_eq!(
+                pipeline.stage(stage).map(|entry| entry.state()),
+                Some(PipelineStageState::Skipped),
+                "{stage:?}"
+            );
+        }
+        assert_eq!(
+            pipeline.summary(),
+            PipelineSummary::Failed(Failure {
+                write,
+                stage: Stage::Extraction,
+                cause,
+            })
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn space_settlement_extraction_failure_keeps_terminal_dependents() {
+        let db = generation();
+        let write = WriteKey::new(100, 0);
+        let extraction = Obligation::new(Stage::Extraction, [1; 16], 1);
+        let lexical = Obligation::new(Stage::LexicalPublication, [1; 16], 1);
+        let indexing = Obligation::new(Stage::StatementIndexing, [1; 16], 1);
+        let txn = db.begin_write().unwrap();
+        for (lsn, change) in [
+            (
+                100,
+                ProgressChange::Accept {
+                    obligations: vec![extraction, lexical, indexing],
+                },
+            ),
+            (101, ProgressChange::Skip(lexical)),
+            (102, ProgressChange::Start(extraction)),
+            (
+                103,
+                ProgressChange::Fail {
+                    obligation: extraction,
+                    cause: FailureCause::PermanentProviderFailure,
+                },
+            ),
+        ] {
+            apply_transition(
+                &txn,
+                Transition::new(WriteKey::new(lsn, 0), write, change).with_event_time(lsn),
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+
+        let pipeline = read_pipeline(&db.begin_read().unwrap(), write)
+            .unwrap()
+            .unwrap();
+        for (stage, at) in [(lexical.stage(), 101), (indexing.stage(), 103)] {
+            let entry = pipeline.stage(stage).unwrap();
+            assert_eq!(entry.state(), PipelineStageState::Skipped);
+            assert_eq!(entry.at_unix_nanos(), Some(at), "{stage:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_settlement_skip_distinguishes_zero_count_completion_on_rebuild() {
+        let db = generation();
+        let write = WriteKey::new(1, 0);
+        let extraction = Obligation::new(Stage::Extraction, [0; 16], 1);
+        let vectors = Obligation::new(Stage::StatementVectors, [0; 16], 1);
+        let txn = db.begin_write().unwrap();
+        for (lsn, change) in [
+            (
+                1,
+                ProgressChange::Accept {
+                    obligations: vec![extraction, vectors],
+                },
+            ),
+            (2, ProgressChange::Skip(extraction)),
+            (3, ProgressChange::Start(vectors)),
+            (
+                4,
+                ProgressChange::Complete {
+                    obligation: vectors,
+                    count: 0,
+                    successors: vec![],
+                },
+            ),
+        ] {
+            apply_transition(&txn, Transition::new(WriteKey::new(lsn, 0), write, change)).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let source = db.begin_read().unwrap();
+        let (_, events) = read_events(&source, 0, PAGE_EVENTS).unwrap().into_parts();
+        assert_eq!(
+            events.iter().map(|item| item.event()).collect::<Vec<_>>(),
+            [
+                WriteEvent::Accepted,
+                WriteEvent::Queued(extraction),
+                WriteEvent::Queued(vectors),
+                WriteEvent::Skipped(extraction),
+                WriteEvent::Started(vectors),
+                WriteEvent::Completed {
+                    obligation: vectors,
+                    count: 0,
+                },
+                WriteEvent::Settled,
+            ]
+        );
+        let live = read_pipeline(&source, write).unwrap().unwrap();
+        assert_eq!(
+            live.stage(Stage::Extraction).unwrap().state(),
+            PipelineStageState::Skipped
+        );
+        assert_eq!(
+            live.stage(Stage::StatementVectors).unwrap().state(),
+            PipelineStageState::Completed
+        );
+
+        let txn = db.begin_write().unwrap();
+        assert!(txn
+            .open_table(PIPELINES)
+            .unwrap()
+            .remove(write.key())
+            .unwrap()
+            .is_some());
+        let (cursor, done) =
+            SpaceSettlement::rebuild_pipeline_step(&source, &txn, identity(3), None).unwrap();
+        assert!(done);
+        SpaceSettlement::publish_rebuilt_pipelines(&txn, cursor).unwrap();
+        txn.commit().unwrap();
+        let rebuilt = read_pipeline(&db.begin_read().unwrap(), write)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebuilt, live);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_settlement_rebuild_restarts() {
+        let db = generation();
+        let owner = identity(3);
+        let txn = db.begin_write().unwrap();
+        let obligation = Obligation::new(Stage::Extraction, [0; 16], 1);
+        for lsn in 1..=20 {
+            let write = WriteKey::new(lsn, 0);
+            apply_transition(
+                &txn,
+                Transition::new(
+                    write,
+                    write,
+                    ProgressChange::Accept {
+                        obligations: vec![obligation],
+                    },
+                ),
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+        let source = db.begin_read().unwrap();
+
+        let rows = |table: redb::ReadOnlyTable<RootKey, &'static [u8]>| {
+            table
+                .iter()
+                .unwrap()
+                .map(|entry| {
+                    let (key, row) = entry.unwrap();
+                    (key.value(), row.value().to_vec())
+                })
+                .collect::<Vec<_>>()
+        };
+        let finish = || {
+            let txn = db.begin_write().unwrap();
+            let (cursor, done) =
+                SpaceSettlement::rebuild_pipeline_step(&source, &txn, owner, None).unwrap();
+            assert!(!done);
+            txn.commit().unwrap();
+
+            let txn = db.begin_write().unwrap();
+            let (tail, done) =
+                SpaceSettlement::rebuild_pipeline_step(&source, &txn, owner, Some(cursor)).unwrap();
+            assert!(done);
+            txn.commit().unwrap();
+            tail
+        };
+        let publish = |tail| {
+            let txn = db.begin_write().unwrap();
+            SpaceSettlement::publish_rebuilt_pipelines(&txn, tail).unwrap();
+            txn.commit().unwrap();
+            rows(db.begin_read().unwrap().open_table(PIPELINES).unwrap())
+        };
+
+        let uninterrupted = publish(finish());
+        assert_eq!(uninterrupted.len(), 20);
+
+        let txn = db.begin_write().unwrap();
+        let (_, done) = SpaceSettlement::rebuild_pipeline_step(&source, &txn, owner, None).unwrap();
+        assert!(!done);
+        // A candidate from an earlier attempt may include a key absent from this journal.
+        txn.open_table(INACTIVE_PIPELINES)
+            .unwrap()
+            .insert((99, 0), uninterrupted[0].1.as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+        let interrupted = rows(
+            db.begin_read()
+                .unwrap()
+                .open_table(INACTIVE_PIPELINES)
+                .unwrap(),
+        );
+        assert!(interrupted.len() > 1 && interrupted.len() < uninterrupted.len());
+
+        let txn = db.begin_write().unwrap();
+        assert!(matches!(
+            SpaceSettlement::rebuild_pipeline_step(&source, &txn, identity(9), None),
+            Err(SettlementError::ForeignGeneration)
+        ));
+        txn.commit().unwrap();
+        assert_eq!(
+            rows(
+                db.begin_read()
+                    .unwrap()
+                    .open_table(INACTIVE_PIPELINES)
+                    .unwrap()
+            ),
+            interrupted
+        );
+
+        let tail = finish();
+        assert_eq!(
+            rows(db.begin_read().unwrap().open_table(PIPELINES).unwrap()),
+            uninterrupted
+        );
+        assert_eq!(publish(tail), uninterrupted);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_rebuild_settlement_history() {
+        let obligation = Obligation::new(Stage::Extraction, [0; 16], 1);
+        let truncated = WriteKey::new(1, 0);
+        let complete = WriteKey::new(1, 1);
+        let mut page_ends = Vec::new();
+        for members in [10, 15] {
+            let db = generation();
+            let txn = db.begin_write().unwrap();
+            apply_transition(
+                &txn,
+                Transition::new(
+                    truncated,
+                    truncated,
+                    ProgressChange::Accept {
+                        obligations: vec![obligation],
+                    },
+                ),
+            )
+            .unwrap();
+            let floor = 1;
+            let tail = floor + RETAINED_EVENTS.get();
+            assert!(matches!(
+                SpaceSettlement::publish_rebuilt_pipelines(&txn, floor + 1),
+                Err(SettlementError::Invalid(
+                    "inactive pipeline bank is missing"
+                ))
+            ));
+            let mut active = txn.open_table(PIPELINES).unwrap();
+            assert!(active.remove(truncated.key()).unwrap().is_some());
+            drop(active);
+            let mut journal = txn.open_table(JOURNAL).unwrap();
+            assert!(journal.remove(floor).unwrap().is_some());
+            for position in floor + 2..=tail {
+                let (write, event) = match position - floor {
+                    3 => (complete, WriteEvent::Accepted),
+                    4 => (complete, WriteEvent::Queued(obligation)),
+                    33 => (complete, WriteEvent::Skipped(obligation)),
+                    34 => (complete, WriteEvent::Settled),
+                    _ => (
+                        WriteKey::new(2 + position % (members - 2), 0),
+                        WriteEvent::Accepted,
+                    ),
+                };
+                let item = JournalItem {
+                    position,
+                    write,
+                    event,
+                    attempt: 0,
+                    at_unix_nanos: Some(position),
+                };
+                let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&item).unwrap();
+                journal.insert(position, bytes.as_slice()).unwrap();
+            }
+            drop(journal);
+            let mut summary_table = txn.open_table(SUMMARY).unwrap();
+            let mut summary = decode_summary(&summary_table).unwrap();
+            summary.tail = tail;
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&summary).unwrap();
+            summary_table.insert((), bytes.as_slice()).unwrap();
+            drop(summary_table);
+            txn.commit().unwrap();
+            let source = db.begin_read().unwrap();
+
+            let txn = db.begin_write().unwrap();
+            assert_eq!(
+                SpaceSettlement::rebuild_pipeline_step(&source, &txn, identity(3), None).unwrap(),
+                (floor + PAGE_EVENTS as u64, false)
+            );
+            txn.abort().unwrap();
+            assert!(matches!(
+                db.begin_read().unwrap().open_table(INACTIVE_PIPELINES),
+                Err(redb::TableError::TableDoesNotExist(_))
+            ));
+
+            let mut after = None;
+            let cursor = loop {
+                let txn = db.begin_write().unwrap();
+                let (end, done) =
+                    SpaceSettlement::rebuild_pipeline_step(&source, &txn, identity(3), after)
+                        .unwrap();
+                assert_eq!(end - after.unwrap_or(floor), PAGE_EVENTS as u64);
+                assert_eq!(done, end == tail);
+                if after.is_none() {
+                    page_ends.push(end);
+                }
+                txn.commit().unwrap();
+                assert!(read_pipeline(&db.begin_read().unwrap(), complete)
+                    .unwrap()
+                    .is_none());
+                if done {
+                    break end;
+                }
+                after = Some(end);
+            };
+
+            let txn = db.begin_write().unwrap();
+            let (change, expected) = if members == 10 {
+                (ProgressChange::Skip(obligation), PipelineSummary::Settled)
+            } else {
+                let cause = FailureCause::PermanentProviderFailure;
+                apply_transition(
+                    &txn,
+                    Transition::new(
+                        WriteKey::new(20, 0),
+                        truncated,
+                        ProgressChange::Start(obligation),
+                    ),
+                )
+                .unwrap();
+                (
+                    ProgressChange::Fail { obligation, cause },
+                    PipelineSummary::Failed(Failure {
+                        write: truncated,
+                        stage: obligation.stage(),
+                        cause,
+                    }),
+                )
+            };
+            apply_transition(
+                &txn,
+                Transition::new(WriteKey::new(21, 0), truncated, change),
+            )
+            .unwrap();
+            assert!(matches!(
+                SpaceSettlement::publish_rebuilt_pipelines(&txn, cursor),
+                Err(SettlementError::Invalid(
+                    "rebuild cursor must match journal tail"
+                ))
+            ));
+            txn.commit().unwrap();
+
+            let latest = db.begin_read().unwrap();
+            assert!(read_pipeline(&latest, complete).unwrap().is_none());
+            let live = read_pipeline(&latest, truncated).unwrap().unwrap();
+            assert_eq!(live.summary(), expected);
+            let expected_stages = match expected {
+                PipelineSummary::Failed(_) => Stage::EXTRACTION_DEPENDENTS.len(),
+                _ => 0,
+            };
+            assert_eq!(live.stages().count(), expected_stages);
+            let current_tail = read_status(&latest).unwrap().event_tail();
+            assert!(current_tail > cursor);
+
+            let txn = db.begin_write().unwrap();
+            assert_eq!(
+                SpaceSettlement::rebuild_pipeline_step(&latest, &txn, identity(3), Some(cursor))
+                    .unwrap(),
+                (current_tail, true)
+            );
+            SpaceSettlement::publish_rebuilt_pipelines(&txn, current_tail).unwrap();
+            txn.commit().unwrap();
+
+            let read = db.begin_read().unwrap();
+            assert_eq!(read_pipeline(&read, truncated).unwrap(), Some(live));
+            let rebuilt = read_pipeline(&read, complete).unwrap().unwrap();
+            assert!(rebuilt.settled());
+            let stage = rebuilt.stage(Stage::Extraction).unwrap();
+            assert_eq!(stage.state(), PipelineStageState::Skipped);
+            assert_eq!(stage.at_unix_nanos(), Some(floor + 33));
+            assert!(read_pipeline(&read, WriteKey::new(1, 2)).unwrap().is_none());
+
+            let txn = db.begin_write().unwrap();
+            txn.open_table(JOURNAL)
+                .unwrap()
+                .remove(current_tail)
+                .unwrap();
+            txn.commit().unwrap();
+            let missing = db.begin_read().unwrap();
+            let txn = db.begin_write().unwrap();
+            assert!(matches!(
+                SpaceSettlement::rebuild_pipeline_step(
+                    &missing,
+                    &txn,
+                    identity(3),
+                    Some(current_tail - 1)
+                ),
+                Err(SettlementError::Inconsistent)
+            ));
+            assert!(matches!(
+                SpaceSettlement::rebuild_pipeline_step(
+                    &missing,
+                    &txn,
+                    identity(3),
+                    Some(floor - 1)
+                ),
+                Err(SettlementError::Invalid("rebuild journal cursor expired"))
+            ));
+            txn.abort().unwrap();
+        }
+        assert_eq!(page_ends[0], page_ends[1]);
+    }
+
+    #[test]
+    fn memory_pipeline_projection_replays_and_keeps_failed_and_skipped() {
+        let uninitialized = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let missing = WriteKey::new(1, 0);
+        assert_eq!(
+            read_pipeline(&uninitialized.begin_read().unwrap(), missing).unwrap(),
+            None,
+            "an uninitialized generation has no stage projection"
+        );
+
+        let without_projection = generation();
+        let extraction = Obligation::new(Stage::Extraction, [0; 16], 1);
+        let txn = without_projection.begin_write().unwrap();
+        apply_transition(
+            &txn,
+            Transition::new(
+                missing,
+                missing,
+                ProgressChange::Accept {
+                    obligations: vec![extraction],
+                },
+            ),
+        )
+        .unwrap();
+        txn.open_table(PIPELINES)
+            .unwrap()
+            .remove(missing.key())
+            .unwrap();
+        txn.commit().unwrap();
+        assert!(!read_status(&without_projection.begin_read().unwrap())
+            .unwrap()
+            .settled());
+        for (lsn, change) in [
+            (2, ProgressChange::Start(extraction)),
+            (
+                3,
+                ProgressChange::Complete {
+                    obligation: extraction,
+                    count: 0,
+                    successors: vec![],
+                },
+            ),
+        ] {
+            let txn = without_projection.begin_write().unwrap();
+            apply_transition(
+                &txn,
+                Transition::new(WriteKey::new(lsn, 0), missing, change),
+            )
+            .expect("a missing projection must not prevent settlement");
+            txn.commit().unwrap();
+        }
+        let read = without_projection.begin_read().unwrap();
+        assert_eq!(
+            read_status(&read).unwrap().settled_through_lsn(),
+            missing.lsn()
+        );
+        let terminal = read_pipeline(&read, missing).unwrap().unwrap();
+        assert!(terminal.settled());
+        assert_eq!(terminal.stages().count(), 0);
+        let (_, events) = read_events(&read, 0, PAGE_EVENTS).unwrap().into_parts();
+        assert!(matches!(
+            events.last().unwrap().event(),
+            WriteEvent::Settled
+        ));
+
+        let live = generation();
+        let replay = generation();
+        let failed = WriteKey::new(1, 0);
+        let skipped = WriteKey::new(1, 1);
+        let auto_edges = Obligation::new(Stage::AutoEdges, [0; 16], 1);
+        let lexical = Obligation::new(Stage::LexicalPublication, [0; 16], 1);
+        let skipped_extraction = Obligation::new(Stage::Extraction, [1; 16], 1);
+        let vectors = Obligation::new(Stage::StatementVectors, [2; 16], 1);
+        let second_vectors = Obligation::new(Stage::StatementVectors, [3; 16], 1);
+        let replacement = Obligation::new(Stage::StatementVectors, [3; 16], 2);
+        for db in [&live, &replay] {
+            let apply = |operation: WriteKey, write, change| {
+                let txn = db.begin_write().unwrap();
+                apply_transition(
+                    &txn,
+                    Transition::new(operation, write, change)
+                        .with_event_time(100 + operation.lsn()),
+                )
+                .unwrap();
+                txn.commit().unwrap();
+            };
+            for root in [failed, skipped] {
+                let obligations = if root == failed {
+                    vec![extraction, auto_edges, lexical]
+                } else {
+                    vec![skipped_extraction, vectors, second_vectors]
+                };
+                apply(root, root, ProgressChange::Accept { obligations });
+            }
+            for lsn in 2..=4 {
+                let root = WriteKey::new(lsn, 0);
+                apply(
+                    root,
+                    root,
+                    ProgressChange::Accept {
+                        obligations: vec![],
+                    },
+                );
+            }
+            let snapshot = db.begin_read().unwrap();
+            let queued = read_pipeline(&snapshot, failed).unwrap().unwrap();
+            assert_eq!(queued.summary(), PipelineSummary::Processing);
+            assert_eq!(queued.processing_stage(), Some(ReportedStage::Extraction));
+            assert_eq!(
+                queued.stage(Stage::Extraction).unwrap().state(),
+                PipelineStageState::Queued
+            );
+
+            let start = WriteKey::new(10, 0);
+            if std::ptr::eq(db, &live) {
+                let txn = db.begin_write().unwrap();
+                apply_transition(
+                    &txn,
+                    Transition::new(start, failed, ProgressChange::Start(extraction))
+                        .with_event_time(999),
+                )
+                .unwrap();
+                txn.abort().unwrap();
+                assert_eq!(
+                    read_pipeline(&db.begin_read().unwrap(), failed).unwrap(),
+                    Some(queued)
+                );
+            }
+            apply(start, failed, ProgressChange::Start(extraction));
+            assert_eq!(
+                read_pipeline(&db.begin_read().unwrap(), failed)
+                    .unwrap()
+                    .unwrap()
+                    .stage(Stage::Extraction)
+                    .unwrap()
+                    .state(),
+                PipelineStageState::Started
+            );
+
+            apply(
+                WriteKey::new(11, 0),
+                failed,
+                ProgressChange::Retry(extraction),
+            );
+            assert_eq!(
+                read_pipeline(&db.begin_read().unwrap(), failed)
+                    .unwrap()
+                    .unwrap()
+                    .stage(Stage::Extraction)
+                    .unwrap()
+                    .state(),
+                PipelineStageState::Retrying
+            );
+            apply(
+                WriteKey::new(12, 0),
+                failed,
+                ProgressChange::Start(extraction),
+            );
+            apply(
+                WriteKey::new(12, 1),
+                failed,
+                ProgressChange::Start(auto_edges),
+            );
+            apply(WriteKey::new(12, 2), failed, ProgressChange::Skip(lexical));
+            apply(
+                WriteKey::new(13, 0),
+                failed,
+                ProgressChange::Fail {
+                    obligation: extraction,
+                    cause: FailureCause::PermanentProviderFailure,
+                },
+            );
+            apply(
+                WriteKey::new(14, 0),
+                skipped,
+                ProgressChange::Skip(skipped_extraction),
+            );
+            apply(
+                WriteKey::new(15, 0),
+                skipped,
+                ProgressChange::Start(vectors),
+            );
+            apply(
+                WriteKey::new(16, 0),
+                skipped,
+                ProgressChange::Complete {
+                    obligation: vectors,
+                    count: 0,
+                    successors: vec![],
+                },
+            );
+            let partial = read_pipeline(&db.begin_read().unwrap(), skipped)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                partial.stage(Stage::StatementVectors).unwrap().state(),
+                PipelineStageState::Started,
+                "the first completion must leave the stage live"
+            );
+            assert_eq!(
+                partial.processing_stage(),
+                Some(ReportedStage::StatementVectors)
+            );
+            apply(
+                WriteKey::new(17, 0),
+                skipped,
+                ProgressChange::Replace {
+                    obligation: second_vectors,
+                    replacement,
+                },
+            );
+            let replaced = read_pipeline(&db.begin_read().unwrap(), skipped)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                replaced.processing_stage(),
+                Some(ReportedStage::StatementVectors)
+            );
+            assert_eq!(
+                replaced.stage(Stage::StatementVectors).unwrap().state(),
+                PipelineStageState::Queued
+            );
+            assert_eq!(replaced.summary(), PipelineSummary::Processing);
+            apply(
+                WriteKey::new(18, 0),
+                skipped,
+                ProgressChange::Start(replacement),
+            );
+            apply(
+                WriteKey::new(19, 0),
+                skipped,
+                ProgressChange::Complete {
+                    obligation: replacement,
+                    count: 0,
+                    successors: vec![],
+                },
+            );
+            let tail = read_status(&db.begin_read().unwrap()).unwrap().event_tail();
+            apply(start, failed, ProgressChange::Start(extraction));
+            assert_eq!(
+                read_status(&db.begin_read().unwrap()).unwrap().event_tail(),
+                tail
+            );
+            let read = db.begin_read().unwrap();
+            let failure = read_pipeline(&read, failed).unwrap().unwrap();
+            assert_eq!(
+                failure.stage(Stage::AutoEdges),
+                None,
+                "failure clears live sibling stages"
+            );
+            assert_eq!(
+                failure.stage(Stage::LexicalPublication).unwrap().state(),
+                PipelineStageState::Skipped
+            );
+            let extraction_failure = failure.stage(Stage::Extraction).unwrap();
+            assert_eq!(
+                failure.failure().unwrap().cause(),
+                FailureCause::PermanentProviderFailure
+            );
+            assert_eq!(
+                extraction_failure.state(),
+                PipelineStageState::Failed(FailureCause::PermanentProviderFailure)
+            );
+            assert_eq!(extraction_failure.at_unix_nanos(), Some(113));
+            assert_eq!(extraction_failure.attempt(), 0);
+            let skipped_pipeline = read_pipeline(&read, skipped).unwrap().unwrap();
+            assert!(skipped_pipeline.settled());
+            assert_eq!(
+                skipped_pipeline.stage(Stage::Extraction).unwrap().state(),
+                PipelineStageState::Skipped
+            );
+            assert_eq!(
+                skipped_pipeline
+                    .stage(Stage::StatementVectors)
+                    .unwrap()
+                    .state(),
+                PipelineStageState::Completed
+            );
+            assert!(skipped_pipeline.stage(Stage::EntityResolution).is_none());
+            assert_eq!(skipped_pipeline.stages().count(), 2);
+            let mut after = 0;
+            let mut from_journal = MemoryPipeline::default();
+            while after < tail {
+                let (_, events) = read_events(&read, after, PAGE_EVENTS).unwrap().into_parts();
+                after = events.last().unwrap().position();
+                for item in events.into_iter().filter(|item| item.write() == skipped) {
+                    from_journal.reduce(item).unwrap();
+                }
+            }
+            assert_eq!(from_journal, skipped_pipeline);
+            assert!(read_pipeline(&read, WriteKey::new(1, 2)).unwrap().is_none());
+            apply(
+                WriteKey::new(20, 0),
+                failed,
+                ProgressChange::Repair {
+                    obligations: vec![extraction],
+                },
+            );
+            let repaired = read_pipeline(&db.begin_read().unwrap(), failed)
+                .unwrap()
+                .unwrap();
+            assert_eq!(repaired.summary(), PipelineSummary::Processing);
+            assert_eq!(repaired.processing_stage(), Some(ReportedStage::Extraction));
+            let stage = repaired.stage(Stage::Extraction).unwrap();
+            assert_eq!(stage.state(), PipelineStageState::Queued);
+            assert_eq!(stage.attempt(), 1);
+        }
+        for write in [failed, skipped] {
+            assert_eq!(
+                read_pipeline(&live.begin_read().unwrap(), write).unwrap(),
+                read_pipeline(&replay.begin_read().unwrap(), write).unwrap()
+            );
+        }
+    }
 }

@@ -1,9 +1,7 @@
 //! Frame envelope: the 31-byte [`Header`] together with its raw payload bytes.
 //!
-//! This module gives the wire-protocol codec for a single frame. It does NOT
-//! interpret the payload — that's the job of higher layers (CBOR decoders for
-//! structured data, `bytemuck` views over raw vector bytes).
-//! Here, the payload is simply `Vec<u8>`.
+//! The frame codec stores the payload as `Vec<u8>`. Typed payload codecs
+//! interpret structured data and raw vector bytes.
 //!
 //! [`Frame::encode`] is the canonical sealing point: it recomputes
 //! `payload_len`, `payload_crc32c`, and `header_crc32c` so callers don't have
@@ -159,6 +157,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::codec::opcode::Opcode;
     use crate::MAGIC;
 
     const REQ_SPACE_STATUS_IMPLICIT: &str =
@@ -280,6 +279,181 @@ mod tests {
             server_request_id: id,
             receipt,
             trace_id: None,
+        }
+    }
+
+    #[test]
+    fn memories_lifecycle_opcode() {
+        use crate::envelope::request::act_as_of;
+        use crate::envelope::response::{
+            ErrorCategoryWire, ErrorCodeWire, ErrorResponse, ResponseBody,
+        };
+        use crate::ops::memory::*;
+        use crate::receipt::ReceiptOutcome;
+        use crate::RequestBody;
+
+        const EOS: u8 = 0x80;
+        let memory_id = 1 << 16;
+        let selector = ActAs {
+            namespace: "acme".into(),
+            space: "acme:u1".into(),
+            subject: String::new(),
+            grant: 1 << 4,
+        };
+        let error_code = ErrorCodeWire::InvalidArgument;
+        let error = ResponseBody::Error(ErrorResponse {
+            code: error_code,
+            category: ErrorCategoryWire::Validation,
+            message: "memory not found".into(),
+            details: None,
+            retry_after_ms: None,
+        });
+        let cases = [
+            (
+                0x0035,
+                0x00B5,
+                RequestBody::MemoryHistory(MemoryHistoryRequest {
+                    memory_id,
+                    limit: 50,
+                    cursor: vec![],
+                    act_as: Some(selector.clone()),
+                }),
+                ResponseBody::MemoryHistory(MemoryHistoryResponse {
+                    items: vec![],
+                    next_cursor: vec![],
+                    truncated_before: None,
+                }),
+            ),
+            (
+                0x0036,
+                0x00B6,
+                RequestBody::MemoryRelated(MemoryRelatedRequest {
+                    memory_id,
+                    limit: 5,
+                    group: None,
+                    cursor: vec![],
+                    act_as: Some(selector.clone()),
+                }),
+                ResponseBody::MemoryRelated(MemoryRelatedResponse { groups: vec![] }),
+            ),
+            (
+                0x0037,
+                0x00B7,
+                RequestBody::MemorySupersede(MemorySupersedeRequest {
+                    memory_id,
+                    text: "replacement".into(),
+                    speaker: None,
+                    session_id: 0,
+                    occurred_at_unix_nanos: None,
+                    act_as: Some(selector.clone()),
+                }),
+                ResponseBody::MemorySupersede(MemorySupersedeResponse {
+                    memory_id: 2 << 16,
+                    superseded_id: memory_id,
+                    lsn: 1,
+                    pending_stages: vec![],
+                }),
+            ),
+            (
+                0x0038,
+                0x00B8,
+                RequestBody::Restore(RestoreRequest {
+                    memory_id,
+                    act_as: Some(selector.clone()),
+                }),
+                ResponseBody::Restore(RestoreResponse {
+                    memory_id,
+                    outcome: RestoreOutcome::Restored,
+                }),
+            ),
+            (
+                0x0039,
+                0x00B9,
+                RequestBody::Reextract(ReextractRequest {
+                    memory_id,
+                    act_as: Some(selector.clone()),
+                }),
+                ResponseBody::Reextract(ReextractResponse {
+                    memory_id,
+                    outcome: ReextractOutcome::Queued,
+                    write_lsn: 2,
+                }),
+            ),
+        ];
+
+        for (req, resp, request, response) in cases {
+            let request_opcode = Opcode::from_u16(req).unwrap();
+            assert_eq!(request.opcode(), request_opcode);
+            assert_eq!(request.opcode().as_u16(), req);
+            assert_eq!(act_as_of(&request), Some(&selector), "{request_opcode:?}");
+            let decoded = RequestBody::decode(request_opcode, &request.encode()).unwrap();
+            assert_eq!(decoded, request);
+            assert_eq!(act_as_of(&decoded), Some(&selector));
+            assert_eq!(response.opcode().as_u16(), resp);
+            assert_eq!(response.opcode(), Opcode::from_u16(resp).unwrap());
+            assert_eq!(request.is_read_only(), req <= 0x0036);
+
+            let envelope = settlement_envelope(req);
+            let mut payload = Vec::new();
+            envelope.encode_into(&mut payload);
+            let envelope_len = payload.len();
+            response.encode_into(&mut payload);
+            let wire = Frame::new(resp, EOS, 7, payload.clone()).encode();
+            let (frame, tail) = Frame::decode(&wire).unwrap();
+            assert!(tail.is_empty());
+            assert_eq!(
+                ResponseBody::decode_memory_lifecycle_response(&frame, request_opcode).unwrap(),
+                (envelope, response)
+            );
+
+            let other_response = if resp == 0x00B8 { 0x00B9 } else { 0x00B8 };
+            let mismatched = Frame::new(other_response, EOS, 7, payload.clone());
+            assert!(matches!(
+                ResponseBody::decode_memory_lifecycle_response(&mismatched, request_opcode),
+                Err(ProtocolError::BadFrame(message)) if message.starts_with("expected reply opcode")
+            ));
+
+            let unassigned = Frame::new(0x0200, EOS, 7, payload);
+            assert!(matches!(
+                ResponseBody::decode_memory_lifecycle_response(&unassigned, request_opcode),
+                Err(ProtocolError::UnknownOpcode(0x0200))
+            ));
+
+            let mut wrong_receipt = Vec::new();
+            settlement_envelope(other_response - 0x80).encode_into(&mut wrong_receipt);
+            wrong_receipt.extend_from_slice(&frame.payload[envelope_len..]);
+            let mismatched = Frame::new(resp, EOS, 7, wrong_receipt);
+            assert!(matches!(
+                ResponseBody::decode_memory_lifecycle_response(&mismatched, request_opcode),
+                Err(ProtocolError::BadFrame(message)) if message.starts_with("expected receipt opcode")
+            ));
+
+            let mut error_envelope = settlement_envelope(req);
+            error_envelope.receipt.outcome = ReceiptOutcome::Refused {
+                code: error_code as u16,
+            };
+            let mut error_payload = Vec::new();
+            error_envelope.encode_into(&mut error_payload);
+            let error_envelope_len = error_payload.len();
+            error.encode_into(&mut error_payload);
+
+            let wire = Frame::new(Opcode::Error.as_u16(), EOS, 7, error_payload).encode();
+            let (frame, tail) = Frame::decode(&wire).unwrap();
+            assert!(tail.is_empty());
+            let (decoded, body) =
+                ResponseBody::decode_memory_lifecycle_response(&frame, request_opcode).unwrap();
+            assert_eq!(decoded, error_envelope);
+            assert_eq!(body, error);
+
+            error_envelope.receipt.op = other_response - 0x80;
+            let mut wrong_receipt = Vec::new();
+            error_envelope.encode_into(&mut wrong_receipt);
+            wrong_receipt.extend_from_slice(&frame.payload[error_envelope_len..]);
+            let mismatched = Frame::new(Opcode::Error.as_u16(), EOS, 7, wrong_receipt);
+            assert!(matches!(
+                ResponseBody::decode_memory_lifecycle_response(&mismatched, request_opcode),
+                Err(ProtocolError::BadFrame(message)) if message.starts_with("expected receipt opcode")
+            ));
         }
     }
 
@@ -447,6 +621,7 @@ mod tests {
         let lifecycle = |position, state| {
             SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
                 cursor: cursor(position),
+                memory_id: Some(u128::MAX - 1),
                 write_lsn: BIG,
                 member: u32::MAX,
                 attempt: 1,
@@ -522,6 +697,57 @@ mod tests {
         assert_eq!(eos.header.flags_u8(), EOS);
         assert!(eos.payload.is_empty());
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn memories_lifecycle_event_skipped_roundtrip() {
+        use crate::{
+            LifecycleEvent, LifecycleObligation, LifecycleStage, LifecycleState, ResponseBody,
+            SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent,
+        };
+
+        let obligation = LifecycleObligation {
+            stage: LifecycleStage::Extraction,
+            item: [0x22; 16],
+            token: u64::MAX,
+        };
+        let skipped = LifecycleState::Skipped { obligation };
+        assert_eq!(
+            serde_json::to_value(skipped).expect("serialize skipped lifecycle state"),
+            serde_json::json!({ "state": "skipped", "obligation": obligation })
+        );
+
+        let roundtrip = |state| {
+            let body = ResponseBody::SubscribeEvent(SubscriptionEvent::from_journal(
+                SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+                    cursor: SubscriptionCursor {
+                        generation: [0x11; 16],
+                        position: (1 << 53) + 1,
+                    },
+                    memory_id: Some(u128::MAX - 1),
+                    write_lsn: (1 << 53) + 2,
+                    member: 0,
+                    attempt: 1,
+                    state,
+                }),
+            ));
+            let opcode = body.opcode();
+            let wire = Frame::new(opcode.as_u16(), 0, 7, body.encode()).encode();
+            let (frame, rest) = Frame::decode(&wire).expect("decode subscription event frame");
+            assert!(rest.is_empty());
+            assert_eq!(
+                ResponseBody::decode(opcode, &frame.payload).expect("decode subscription event"),
+                body
+            );
+            wire
+        };
+        assert_ne!(
+            roundtrip(skipped),
+            roundtrip(LifecycleState::Completed {
+                obligation,
+                count: 0,
+            })
+        );
     }
 
     fn sample_frame() -> Frame {

@@ -389,6 +389,65 @@ vulnerabilities privately**, never as a public issue.
 
 ---
 
+## Memory lifecycle
+
+Memory commands operate in the caller’s exact namespace and space. Create the
+space with `SPACE_CREATE` before issuing memory commands. Set `extraction` to
+`enabled` (the default) or `disabled` at creation. The mode is fixed for the
+life of the space, and a replay with a different mode fails with
+`InvalidField(extraction)`.
+
+| Command | Required grant | Result |
+|---|---|---|
+| `MEMORY_INSPECT` | `RECALL` | Read memory anatomy. Supply `as_of` in Unix nanoseconds to read statements, relations and links at a record time. The time must fall between memory creation and the request time and within retained history. |
+| `MEMORY_HISTORY` | `RECALL` | Page through the durable memory history oldest first. Each entry has `at` and `change`, with optional `object_id`, `by_memory` and `actor`. The page size is 1–100 (default 50). Pass `next_cursor` as `cursor` for the next page. `truncated_before` is the record time of the retention boundary when older entries have been trimmed. |
+| `MEMORY_RELATED` | `RECALL` | Read `shared_entity`, `shared_relation`, `contradicts`, `supersedes`, `superseded_by` and `same_exchange` groups. Each gives the exact count of (memory, via) pairs and a strongest-first page with a requested limit of 1–100 pairs (default 5). Supply the same `group` with its `next_cursor` to continue. |
+| `MEMORY_SUPERSEDE` | `ENCODE` and `FORGET` | Store the replacement and mark its predecessor superseded in one transaction. Returns `memory_id`, `superseded_id`, `lsn` and `pending_stages`. |
+| `RESTORE` | `FORGET` | Restore one soft-forgotten memory before its deadline. Returns `memory_id` and `outcome` of `restored` or `already_active`. |
+| `REEXTRACT` | `ENCODE` | Re-run failed or skipped extraction for one memory. Returns `memory_id`, `outcome` of `queued` or `already_extracted`, and `write_lsn`. A forgotten memory returns the named conflict `forgotten`. |
+
+History change names are `stored`, `fact_added`, `fact_superseded`,
+`fact_retracted`, `relation_added`, `relation_superseded`, `linked`,
+`unlinked`, `superseded`, `forgotten`, `restored` and `reextracted`.
+
+Server settings under `[memory]` control listing work, the restore window and
+history retention.
+
+| Setting | Default | Effect |
+|---|---:|---|
+| `list_visit_budget` | 4096 candidates per page | Counts rejected candidates too. When the budget stops the scan, continue with `next_cursor` even if the page is empty. `scanned_through` gives the last visited creation time. |
+| `forget_grace` | 604800 seconds (7 days) | Time from the committed soft forget until restore is refused. `FORGET` returns the deadline in `restore_until` as Unix nanoseconds, with null for a hard forget. |
+| `max_entries_per_memory` | 5000 | Maximum history entries retained per memory. |
+| `max_age` | 2592000 seconds (30 days) | Maximum age of a retained history entry. |
+
+`ENCODE` and `MEMORY_SUPERSEDE` accept an optional `client_request_id` in the
+request envelope. Supply a nonempty opaque string of at most 128 UTF-8 bytes.
+For key-authenticated writes the memory row’s `source` carries the optional
+request ID and the authenticated connection principal’s `key_id`. The row
+carries `session_id` and `session_ordinal` alongside `source`.
+
+For lifecycle notifications and resume behavior, see the
+[native streaming specification](spec/04_wire_protocol/06_streaming.md#journal-events-and-resume).
+For named failures, see the
+[native error mapping](spec/04_wire_protocol/07_error_handling.md#named-memory-lifecycle-conflicts).
+
+## Memory reads
+
+These native operations read the effective namespace and space.
+
+| Operation | Result |
+|---|---|
+| `MEMORY_LIST` | Page by creation time with literal lexical search and filters for kind, lifecycle state, pipeline, speaker, entity, session, IDs and creation range. Totals are tagged exact, estimated or unknown. |
+| `RECALL` | Rank matches with kind, speaker, entity and lifecycle filters. Use `state=forgotten` to recall soft-forgotten memories before their restore deadline. Each hit includes its matched question when available. |
+| `MEMORY_GET` | Read one memory’s text, metadata, lifecycle and durable pipeline stages by ID. A soft-forgotten memory is readable until its restore deadline. An extraction-disabled space reports extraction and stages that depend solely on it as `skipped`. |
+| `MEMORY_INSPECT` | Read anatomy sections with totals and truncation indicators, plus pending sections for work in progress. The vector is opt-in. |
+| `SPACE_STATE` | Read the space census, including statement counts, restorable forgotten counts and counts by kind. |
+| `SESSION_GET` | Read one session’s title, timestamps and memory count. Filter `MEMORY_LIST` by session to read its memories. |
+| `MEMORY_SIMILAR` | Rank peers by cosine similarity to a stored memory vector, with an optional same-speaker filter. Returns the ranked prefix that fits in the response frame. `incomplete` signals that the scan budget left rows unvisited or the frame budget omitted ranked peers. |
+
+See the [native frame layouts](spec/04_wire_protocol/05_frame_layouts.md) for
+request and response fields.
+
 ## Limitations
 
 Listed so they are not mistaken for bugs. Each one is the current state of this

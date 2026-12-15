@@ -13,8 +13,9 @@ use brain_core::{
 };
 use redb::{ReadableTable, WriteTransaction};
 
-use super::{SpaceEditAnswer, SpaceEditError, SpaceEditInvalid};
+use super::{EditHistory, SpaceEditAnswer, SpaceEditError, SpaceEditInvalid};
 use crate::relation::ops::{relation_supersede, relation_tombstone, RelationOpError};
+use crate::space_history::{HistoryChange, HistoryRelation};
 use crate::tables::relation::{RelationAttribution, RelationMetadata, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
 
@@ -74,6 +75,7 @@ pub fn supersede(
     at_unix_nanos: u64,
     old_id: RelationId,
     new: &RelationReplacement,
+    history: &mut EditHistory,
 ) -> Result<SpaceEditAnswer, SpaceEditError> {
     let old = row_in_scope(txn, scope, old_id)?;
     let (from, to) = old
@@ -99,6 +101,7 @@ pub fn supersede(
         subject,
         properties: None,
     };
+    record_retirement(txn, history, old_id, &old)?;
     let new_id = relation_supersede(
         txn,
         scope,
@@ -109,6 +112,11 @@ pub fn supersede(
         at_unix_nanos,
     )?;
     let stored = row_in_scope(txn, scope, new_id)?;
+    history.record(
+        txn,
+        stored.evidence_inline.iter().copied(),
+        HistoryChange::RelationAdded(new_id.to_bytes()),
+    )?;
     Ok(SpaceEditAnswer::RelationSuperseded {
         old: old_id,
         new: new_id,
@@ -123,12 +131,41 @@ pub fn tombstone(
     scope: RowScope,
     at_unix_nanos: u64,
     id: RelationId,
+    history: &mut EditHistory,
 ) -> Result<SpaceEditAnswer, SpaceEditError> {
-    if row_in_scope(txn, scope, id)?.is_tombstoned() {
+    let old = row_in_scope(txn, scope, id)?;
+    if old.is_tombstoned() {
         return Ok(SpaceEditAnswer::RelationAlreadyTombstoned { id });
     }
+    record_retirement(txn, history, id, &old)?;
     relation_tombstone(txn, id, at_unix_nanos)?;
     Ok(SpaceEditAnswer::RelationTombstoned { id })
+}
+
+fn record_retirement(
+    txn: &WriteTransaction,
+    history: &mut EditHistory,
+    id: RelationId,
+    row: &RelationMetadata,
+) -> Result<(), SpaceEditError> {
+    let before = HistoryRelation {
+        id: id.to_bytes(),
+        source: row
+            .source_node()
+            .map_err(|_| RelationOpError::EndpointMismatch)?,
+        target: row
+            .target_node()
+            .map_err(|_| RelationOpError::EndpointMismatch)?,
+        relation_type_id: row.relation_type_id,
+        valid_from: row.valid_from_unix_nanos,
+        valid_to: row.valid_to_unix_nanos,
+        superseded_by: row.superseded_by_bytes,
+    };
+    history.record(
+        txn,
+        row.evidence_inline.iter().copied(),
+        HistoryChange::RelationSuperseded(before),
+    )
 }
 
 /// The row `id` names in `scope`; a row of another scope reads as absent.

@@ -154,6 +154,7 @@ async fn create_space(client: &mut TcpStream, stream_id: &mut u32) {
     let request = RequestBody::SpaceCreate(SpaceCreateRequest {
         metadata: None,
         act_as: None,
+        extraction: brain_protocol::ExtractionMode::Enabled,
     });
     match call(client, stream_id, request).await {
         (_, ResponseBody::SpaceCreate(created)) => assert!(created.created),

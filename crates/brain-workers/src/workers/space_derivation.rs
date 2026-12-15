@@ -13,6 +13,8 @@
 //! [`MAX_DERIVATIONS_PER_RECORD`]: brain_metadata::MAX_DERIVATIONS_PER_RECORD
 
 use std::collections::HashMap;
+
+use brain_storage::wal::payload::QuestionPublicationSettlementOutcome;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -22,14 +24,19 @@ use brain_core::{
     EntityId, ExtractorId, MemoryId, MemoryKind, NamespaceId, RelationId, SessionId, SpaceId,
     StatementId, StatementKind, SubjectId,
 };
+use brain_extractors::llm::LlmExtractor;
 use brain_extractors::{ExtractedItem, RelationMention, StatementMention};
 use brain_metadata::entity::FuzzyVerdict;
 use brain_metadata::space_schema::{PredicateDecl, SpaceSchemaDecls};
+use brain_metadata::tables::memory_artifacts::{
+    ArtifactQuestion, ArtifactQuestionAnswer, ArtifactQuestionSource,
+};
 use brain_metadata::{
     normalize_name, ClaimRoles, DerivationSettlement, DerivedCounts, DerivedEntity, DerivedGraph,
     DerivedNode, DerivedObject, DerivedRelation, DerivedRetraction, DerivedStatement,
-    QualifiedName, SpaceStatementDocument, MAX_DERIVED_ENTITIES, MAX_DERIVED_QUESTIONS,
-    MAX_DERIVED_RELATIONS, MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
+    QualifiedName, SpaceStatementDocument, MAX_ARTIFACT_QUESTION_BYTES, MAX_DERIVED_ENTITIES,
+    MAX_DERIVED_QUESTIONS, MAX_DERIVED_RELATIONS, MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS,
+    MAX_DERIVED_TEXT_BYTES,
 };
 
 use super::extractor::{statement_subject_mintable, RETRACT_MIN_CONFIDENCE};
@@ -404,6 +411,13 @@ pub enum DerivationMemberOutcome {
     Refused(String),
 }
 
+/// The owner settled the revision, or it no longer awaits publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionPublicationSettled {
+    Settled,
+    Stale,
+}
+
 /// The exact-space owner as the extractor sees it.
 ///
 /// - `QueueFull` from any call means the space's write queue is full; the
@@ -454,6 +468,27 @@ pub trait SpaceDerivationPort {
         subject: SubjectId,
         lookups: Vec<(QualifiedName, String)>,
     ) -> PortFuture<'_, Vec<FuzzyVerdict>>;
+    /// Read the questions and their revision from one committed snapshot.
+    fn committed_questions(
+        &self,
+        target: SpaceDerivationTarget,
+        memory: MemoryId,
+    ) -> PortFuture<'_, Option<(u64, Vec<ArtifactQuestion>)>>;
+    /// Page the target's pending publications after an exclusive cursor.
+    fn pending_question_publications(
+        &self,
+        target: SpaceDerivationTarget,
+        after: Option<(MemoryId, u64)>,
+        limit: NonZeroUsize,
+    ) -> PortFuture<'_, Vec<(MemoryId, u64)>>;
+    /// Settle a publication only while its exact revision is pending.
+    fn settle_question_publication(
+        &self,
+        target: SpaceDerivationTarget,
+        memory: MemoryId,
+        revision: u64,
+        outcome: QuestionPublicationSettlementOutcome,
+    ) -> PortFuture<'_, QuestionPublicationSettled>;
     fn commit_batch(
         &self,
         target: SpaceDerivationTarget,
@@ -587,7 +622,8 @@ struct Planner<'v> {
     mentions: Vec<MentionCandidate>,
     mention_index: HashMap<(String, String), usize>,
     statements: Vec<StatementCandidate>,
-    questions: Vec<DerivedStatement>,
+    questions: Vec<(DerivedStatement, ArtifactQuestion)>,
+    hyde_questions: Vec<String>,
     occurrences: Vec<(brain_metadata::OccurrenceAssertion, ExtractorId)>,
     retractions: Vec<RetractionCandidate>,
     relations: Vec<RelationCandidate>,
@@ -603,6 +639,7 @@ impl<'v> Planner<'v> {
             mention_index: HashMap::new(),
             statements: Vec::new(),
             questions: Vec::new(),
+            hyde_questions: Vec::new(),
             occurrences: Vec::new(),
             retractions: Vec::new(),
             relations: Vec::new(),
@@ -655,7 +692,16 @@ impl<'v> Planner<'v> {
                 answer,
                 extractor_id,
             } => self.offer_question(turn, text, *answer, *extractor_id),
-
+            ExtractedItem::HypotheticalQuestion { text, .. } => {
+                let text = text.trim();
+                if self.hyde_questions.len() < LlmExtractor::MAX_HYDE_QUESTIONS
+                    && !text.is_empty()
+                    && text.len() <= MAX_ARTIFACT_QUESTION_BYTES
+                {
+                    self.hyde_questions.push(text.to_owned());
+                }
+                true
+            }
             ExtractedItem::RelationMention(m) => self.offer_relation(m),
         };
         if !kept {
@@ -670,7 +716,12 @@ impl<'v> Planner<'v> {
         answer: brain_metadata::SourceSpan,
         extractor: u32,
     ) -> bool {
-        if self.questions.len() >= MAX_DERIVED_QUESTIONS || answer.text(turn).is_none() {
+        let text = text.trim();
+        if self.questions.len() >= MAX_DERIVED_QUESTIONS
+            || text.is_empty()
+            || text.len() > MAX_ARTIFACT_QUESTION_BYTES
+            || answer.text(turn).is_none()
+        {
             return false;
         }
         match DerivedStatement::question(
@@ -679,8 +730,14 @@ impl<'v> Planner<'v> {
             answer,
             ExtractorId::from(extractor),
         ) {
-            Ok(question) => {
-                self.questions.push(question);
+            Ok(statement) => {
+                let question = ArtifactQuestion {
+                    ordinal: self.questions.len() as u32,
+                    text: text.to_owned(),
+                    source: ArtifactQuestionSource::Turn,
+                    answer: Some(ArtifactQuestionAnswer::new(answer, statement.id())),
+                };
+                self.questions.push((statement, question));
                 true
             }
             Err(reason) => {
@@ -907,12 +964,8 @@ impl<'v> Planner<'v> {
 
         let mut occurrences = Vec::with_capacity(self.occurrences.len());
         for (assertion, extractor) in self.occurrences {
-            match DerivedStatement::occurrence_document(
-                StatementId::new(),
-                &assertion,
-                turn,
-                extractor,
-            ) {
+            let statement = StatementId::new();
+            match DerivedStatement::occurrence_document(statement, &assertion, turn, extractor) {
                 Ok(document) => derived_statements.push(document),
                 Err(reason) => {
                     tracing::debug!(%reason, "occurrence search record refused");
@@ -921,6 +974,7 @@ impl<'v> Planner<'v> {
                 }
             }
             occurrences.push(brain_metadata::OccurrenceProjection::new(
+                statement,
                 assertion,
                 turn,
                 |quote| {
@@ -943,10 +997,23 @@ impl<'v> Planner<'v> {
                 },
             ));
         }
-        derived_statements.append(&mut self.questions);
+        let mut questions = Vec::with_capacity(self.questions.len() + self.hyde_questions.len());
+        for (statement, question) in self.questions {
+            derived_statements.push(statement);
+            questions.push(question);
+        }
+        for text in self.hyde_questions {
+            questions.push(ArtifactQuestion {
+                ordinal: questions.len() as u32,
+                source: ArtifactQuestionSource::Hyde,
+                text,
+                answer: None,
+            });
+        }
         let graph = DerivedGraph::new(entities, derived_statements, derived_relations)
             .and_then(|graph| graph.with_retractions(derived_retractions))
-            .and_then(|graph| graph.with_occurrences(occurrences));
+            .and_then(|graph| graph.with_occurrences(occurrences))
+            .and_then(|graph| graph.with_questions(questions));
         match graph {
             Ok(graph) => PlannedSpaceGraph {
                 graph,
@@ -1525,6 +1592,33 @@ mod tests {
             assert_eq!(spellings, ["Alice Johnson", "Bob Smith"]);
             Box::pin(std::future::ready(Ok(self.verdicts.clone())))
         }
+        fn committed_questions(
+            &self,
+            _: SpaceDerivationTarget,
+            _: MemoryId,
+        ) -> PortFuture<'_, Option<(u64, Vec<super::ArtifactQuestion>)>> {
+            unreachable!("duplicate search test does not commit")
+        }
+
+        fn pending_question_publications(
+            &self,
+            _: SpaceDerivationTarget,
+            _: Option<(MemoryId, u64)>,
+            _: NonZeroUsize,
+        ) -> PortFuture<'_, Vec<(MemoryId, u64)>> {
+            unreachable!("resolution only searches")
+        }
+
+        fn settle_question_publication(
+            &self,
+            _: SpaceDerivationTarget,
+            _: MemoryId,
+            _: u64,
+            _: super::QuestionPublicationSettlementOutcome,
+        ) -> PortFuture<'_, super::QuestionPublicationSettled> {
+            unreachable!("resolution only searches")
+        }
+
         fn commit_batch(
             &self,
             _: SpaceDerivationTarget,

@@ -59,14 +59,14 @@ use crate::tables::entity::{
     ENTITY_BY_TYPE_TABLE, ENTITY_MERGED_FROM_TABLE, ENTITY_VECTORS_TABLE, ENTITY_VECTOR_BYTES,
 };
 use crate::tables::entity_mention::{
-    citation_key_of_by_session, citations_for_mention_bounds, mention_key_of_by_subject,
-    mentions_of_entity_bounds, mentions_of_session_bounds, mentions_of_subject_bounds,
-    put_mention_and_citation, AttributeIntent, EntityKeys, EntityMentionRow, MentionAad,
-    MentionBySubjectKey, MentionCitation, MentionCitationKey, MentionCitationRow, MentionIdentity,
-    MentionKey, MentionKeyError, MentionPayload, MentionSequence, MentionStorageError, NameTag,
-    SubjectId, ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE,
-    ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE,
-    ENTITY_MENTION_CITATIONS_TABLE,
+    citation_key_of_by_session, citations_for_mention_bounds, citations_of_entity_bounds,
+    mention_key_of_by_subject, mentions_of_entity_bounds, mentions_of_session_bounds,
+    mentions_of_subject_bounds, put_mention_and_citation, AttributeIntent, EntityKeys,
+    EntityMentionRow, MentionAad, MentionBySubjectKey, MentionCitation, MentionCitationKey,
+    MentionCitationRow, MentionIdentity, MentionKey, MentionKeyError, MentionPayload,
+    MentionSequence, MentionStorageError, NameTag, SubjectId, ENTITY_MENTIONS_BY_MEMORY_TABLE,
+    ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
+    ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
@@ -454,7 +454,8 @@ fn record_mention(
     if previous.as_ref().is_some_and(|old| old.is_archived()) {
         citation = citation.with_archived(false);
     }
-    put_mention_and_citation(wtxn, scope, &stable, &citation)?;
+    let identity = super::wtxn_rows::mention_records_identity(wtxn, scope)?;
+    put_mention_and_citation(wtxn, scope, identity, &stable, &citation)?;
 
     Ok(())
 }
@@ -2374,6 +2375,7 @@ pub fn entity_retype(
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
         t.put_graph_row(wtxn, &next.entity_id_bytes, &next)?;
     }
+    mark_retyped_memory_counts_dirty(wtxn, scope, id)?;
     // Re-index every surviving spelling under the new type.
     for m in &mentions {
         let spelling = m.spelling();
@@ -2381,6 +2383,39 @@ pub fn entity_retype(
         if let Ok(plain) = keys.open_mention(spelling.subject(), &aad, spelling.sealed()) {
             if let Ok(payload) = MentionPayload::decode(&plain) {
                 index_spelling(wtxn, keys, &next, &payload.spelling)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mark_retyped_memory_counts_dirty(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    entity: EntityId,
+) -> Result<(), EntityOpError> {
+    let Some(identity) = super::wtxn_rows::mention_records_identity(wtxn, scope)? else {
+        return Ok(());
+    };
+    let merged = entity_merged_from_inside_wtxn(wtxn, scope, entity)?;
+    let citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+    let memories = wtxn.open_table(MEMORIES_TABLE)?;
+    for entity in std::iter::once(entity).chain(merged.entities) {
+        let (low, high) = citations_of_entity_bounds(scope, entity);
+        for entry in citations.range(low..=high)? {
+            let (key, _) = entry?;
+            let memory = key.value().5;
+            if memories.get(memory)?.is_some_and(|row| {
+                let row = row.value();
+                scope.owns(row.namespace_id, row.space_id_bytes)
+            }) {
+                crate::MemoryCounts::mark_dirty(
+                    wtxn,
+                    scope,
+                    identity,
+                    MemoryId::from_be_bytes(memory),
+                )
+                .map_err(MentionStorageError::from)?;
             }
         }
     }
@@ -2989,6 +3024,276 @@ mod tests {
         assert_eq!(after.canonical_name, "Priya Patel");
         assert_eq!(after.attributes.as_slice(), b"A");
         assert!(after.aliases.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    mod anatomy_counts {
+        use super::*;
+        use brain_storage::{NamespaceUuid, SpaceIdentity};
+
+        use crate::entity::{
+            lifecycle::{
+                entity_erase_subject_step, entity_forget_grace_expire, entity_forget_memory,
+                try_collect, Collected,
+            },
+            wtxn_rows::{memory_mention_keys, remove_mention},
+        };
+        use crate::tables::{
+            read_memory_counts, recount_memory_counts,
+            space::{space_key, SpaceMetadata, SPACES_TABLE},
+        };
+
+        const MEMORY: MemoryId = MemoryId::from_raw(1);
+
+        fn install_records(db: &MetadataDb) -> SpaceIdentity {
+            let scope = test_scope();
+            let namespace = [2; 16];
+            let generation = [3; 16];
+            let identity = SpaceIdentity::new(
+                NamespaceUuid::from_bytes(namespace),
+                scope.space(),
+                uuid::Uuid::from_bytes(generation),
+            )
+            .unwrap();
+            let mut owner = [4; 64];
+            owner[..16].copy_from_slice(&namespace);
+            owner[16..32].copy_from_slice(&scope.space_id_bytes);
+            owner[32..48].copy_from_slice(&generation);
+            let txn = db.write_txn().unwrap();
+            txn.open_table(crate::db::SPACE_RECORDS_OWNER_TABLE)
+                .unwrap()
+                .insert("generation", owner.as_slice())
+                .unwrap();
+            txn.open_table(SPACES_TABLE)
+                .unwrap()
+                .insert(
+                    space_key(scope.namespace_id, scope.space_id_bytes),
+                    SpaceMetadata::new(1, String::new(), None),
+                )
+                .unwrap();
+            txn.commit().unwrap();
+            seed_memory(db, 1);
+            identity
+        }
+
+        fn assert_count(db: &MetadataDb, identity: SpaceIdentity, memory: MemoryId, expected: u64) {
+            let txn = db.read_txn().unwrap();
+            let stored = read_memory_counts(&txn, test_scope(), identity, identity, memory)
+                .unwrap()
+                .entities();
+            assert_eq!(stored, expected);
+            assert_eq!(
+                stored,
+                recount_memory_counts(&txn, test_scope(), memory)
+                    .unwrap()
+                    .entities()
+            );
+        }
+
+        fn cite(db: &MetadataDb, id: EntityId, spelling: &str) {
+            let txn = db.write_txn().unwrap();
+            entity_mention_record(
+                &txn,
+                db.entity_keys().unwrap(),
+                id,
+                &mention(1, NOW + 2, spelling),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        }
+
+        fn citations(db: &MetadataDb) -> Vec<(EntityId, MentionCitationKey)> {
+            let txn = db.write_txn().unwrap();
+            memory_mention_keys(&txn, test_scope(), MEMORY).unwrap()
+        }
+
+        fn remove(db: &MetadataDb, identity: SpaceIdentity, key: MentionCitationKey) -> bool {
+            let txn = db.write_txn().unwrap();
+            let removed = remove_mention(&txn, test_scope(), Some(identity), key).unwrap();
+            txn.commit().unwrap();
+            removed
+        }
+
+        #[test]
+        fn memories_count_entities_first_last() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let id = put(&db, "Alice");
+            assert_count(&db, identity, MEMORY, 1);
+            cite(&db, id, "Alice");
+            assert_count(&db, identity, MEMORY, 1);
+            let key = citations(&db)[0].1;
+            assert!(remove(&db, identity, key));
+            assert_count(&db, identity, MEMORY, 0);
+            assert!(!remove(&db, identity, key));
+            assert_count(&db, identity, MEMORY, 0);
+        }
+
+        #[test]
+        fn memories_count_entities_two_spellings() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let id = put(&db, "Alice Johnson");
+            cite(&db, id, "A. Johnson");
+            let keys = citations(&db);
+            assert_eq!(keys.len(), 2);
+            assert_count(&db, identity, MEMORY, 1);
+            assert!(remove(&db, identity, keys[0].1));
+            assert_count(&db, identity, MEMORY, 1);
+            assert!(remove(&db, identity, keys[1].1));
+            assert_count(&db, identity, MEMORY, 0);
+        }
+
+        #[test]
+        fn memories_count_entities_delete() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let id = put(&db, "Alice");
+            let other = put(&db, "Bob");
+            let mut keys = fixture_entity_keys();
+            let second_subject = SubjectId::from_bytes([0xC3; 16]);
+            keys.admit_subject(second_subject, [0x33; 32]);
+            let txn = db.write_txn().unwrap();
+            entity_mention_record(
+                &txn,
+                &keys,
+                other,
+                &MentionWrite::named(second_subject, SessionId::DEFAULT, MEMORY, NOW + 1, "Bobby"),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            assert_count(&db, identity, MEMORY, 2);
+
+            assert!(keys.destroy_subject(FIXTURE_SUBJECT));
+            let txn = db.write_txn().unwrap();
+            assert!(matches!(
+                try_collect(&txn, &keys, test_scope(), id).unwrap(),
+                Collected::Yes
+            ));
+            txn.commit().unwrap();
+            assert_count(&db, identity, MEMORY, 1);
+            assert!(citations(&db).iter().all(|(entity, _)| *entity == other));
+        }
+
+        #[test]
+        fn memories_count_entities_after_merge() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let source = put(&db, "A. Johnson");
+            assert_count(&db, identity, MEMORY, 1);
+            seed_memory(&db, 2);
+            let survivor = EntityId::new();
+            let txn = db.write_txn().unwrap();
+            entity_put(
+                &txn,
+                db.entity_keys().unwrap(),
+                test_scope(),
+                survivor,
+                EntityType::PERSON_ID,
+                &mention(2, NOW, "Alice Johnson"),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            assert_count(&db, identity, MEMORY, 1);
+            merge_for_resolution(&db, source, survivor);
+            assert_count(&db, identity, MEMORY, 1);
+
+            cite(&db, survivor, "Alice Johnson");
+            let keys = citations(&db);
+            assert_eq!(keys.len(), 2);
+            assert_count(&db, identity, MEMORY, 1);
+            let survivor_key = keys.iter().find(|(id, _)| *id == survivor).unwrap().1;
+            assert!(remove(&db, identity, survivor_key));
+            assert_count(&db, identity, MEMORY, 1);
+        }
+
+        #[test]
+        fn memories_count_entities_forget_expire() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            put(&db, "Alice");
+            assert_count(&db, identity, MEMORY, 1);
+
+            let keys = db.entity_keys().unwrap();
+            let txn = db.write_txn().unwrap();
+            entity_forget_memory(&txn, keys, test_scope(), MEMORY).unwrap();
+            txn.commit().unwrap();
+            assert_count(&db, identity, MEMORY, 1);
+
+            let txn = db.write_txn().unwrap();
+            let report = entity_forget_grace_expire(&txn, keys, test_scope(), MEMORY).unwrap();
+            txn.commit().unwrap();
+            assert_eq!(report.deleted_mentions, 1);
+            assert_count(&db, identity, MEMORY, 0);
+        }
+
+        #[test]
+        fn memories_count_entities_subject_erasure() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            put(&db, "Alice");
+
+            let mut keys = fixture_entity_keys();
+            let second_subject = SubjectId::from_bytes([0xC3; 16]);
+            keys.admit_subject(second_subject, [0x33; 32]);
+            let other = EntityId::new();
+            let txn = db.write_txn().unwrap();
+            entity_put(
+                &txn,
+                &keys,
+                test_scope(),
+                other,
+                EntityType::PERSON_ID,
+                &MentionWrite::named(second_subject, SessionId::DEFAULT, MEMORY, NOW + 1, "Bob"),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            assert_count(&db, identity, MEMORY, 2);
+
+            assert!(keys.destroy_subject(FIXTURE_SUBJECT));
+            let txn = db.write_txn().unwrap();
+            let step = entity_erase_subject_step(
+                &txn,
+                &keys,
+                test_scope(),
+                FIXTURE_SUBJECT,
+                std::num::NonZeroUsize::MIN,
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            assert_eq!(step.report().mentions_removed, 1);
+            let remaining = citations(&db);
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].0, other);
+            assert_count(&db, identity, MEMORY, 1);
+        }
+
+        #[test]
+        fn memories_count_entities_unscoped_memory() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let id = put(&db, "Alice");
+            assert_count(&db, identity, MEMORY, 1);
+
+            let txn = db.write_txn().unwrap();
+            entity_mention_record(
+                &txn,
+                db.entity_keys().unwrap(),
+                id,
+                &mention(2, NOW + 2, "Alice"),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            assert_count(&db, identity, MemoryId::from_raw(2), 0);
+            assert_count(&db, identity, MEMORY, 1);
+        }
     }
 
     /// An active memory row for `memory` in the test scope.

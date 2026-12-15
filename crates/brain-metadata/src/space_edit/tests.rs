@@ -1524,3 +1524,126 @@ fn entity_and_relation_constructors_enforce_bounds() {
         SpaceEditInvalid::ForeignEvidence(foreign)
     );
 }
+
+#[test]
+fn memories_history_apply_encode_explicit_fact_edit() {
+    use crate::space_history::HistorySnapshot;
+    use std::num::NonZeroUsize;
+
+    let f = fixture();
+    let write = f.db.write_txn().unwrap();
+    for slot in 2..=6 {
+        crate::test_support::write_memory(
+            &write,
+            f.scope,
+            MemoryId::pack(f.namespace.raw(), slot, 1),
+        )
+        .unwrap();
+    }
+    write.commit().unwrap();
+
+    let old = f.claim("Oslo", Polarity::Affirmed, TrustTier::Observed);
+    let new = StatementId::new();
+    let request = RequestId::from([7; 16]);
+    let op = SpaceEditOp::Supersede {
+        old,
+        new: f.replacement(new, "Bergen", T0 + 1),
+    };
+    let edit = f.edit(request, 1, T0 + 100, op);
+    assert!(matches!(
+        f.commit(&edit, 40).unwrap(),
+        SpaceEditOutcome::Applied(_)
+    ));
+    assert!(matches!(
+        f.commit(&edit, 40).unwrap(),
+        SpaceEditOutcome::ExactRepeat { .. }
+    ));
+    let refused = f.edit(request, 2, T0 + 200, SpaceEditOp::Retract { id: new });
+    assert!(matches!(
+        f.commit(&refused, 41),
+        Err(SpaceEditError::Corruption(
+            SpaceEditCorruption::ConflictingRepeat
+        ))
+    ));
+    let tentative = f.edit(
+        RequestId::new(),
+        5,
+        T0 + 250,
+        SpaceEditOp::Retract { id: new },
+    );
+    assert!(matches!(
+        f.check(&tentative).unwrap(),
+        SpaceEditAnswer::Retracted { .. }
+    ));
+    assert!(f.row(new).is_current());
+
+    let other = f.entity("byron");
+    let relation = f.relation(f.subject, other);
+    let before = f.relation_row(relation);
+    let replacement = RelationId::new();
+    let edit = f.edit(
+        RequestId::new(),
+        3,
+        T0 + 300,
+        SpaceEditOp::RelationSupersede {
+            old: relation,
+            new: f.relation_replacement(replacement, T0 + 50),
+        },
+    );
+    f.commit(&edit, 42).unwrap();
+    let edit = f.edit(
+        RequestId::new(),
+        4,
+        T0 + 400,
+        SpaceEditOp::RelationTombstone { id: replacement },
+    );
+    f.commit(&edit, 43).unwrap();
+    assert!(matches!(
+        f.commit(&edit, 43).unwrap(),
+        SpaceEditOutcome::ExactRepeat { .. }
+    ));
+
+    let Fixture {
+        _dir, db, evidence, ..
+    } = f;
+    drop(db);
+    let db = crate::MetadataDb::open(_dir.path().join("metadata.redb")).unwrap();
+    let txn = db.read_txn().unwrap();
+    let history = HistorySnapshot::open(&txn, db.history_retention(), T0 + 400).unwrap();
+    let page = history
+        .page(evidence, None, NonZeroUsize::new(10).unwrap())
+        .unwrap();
+    let actual: Vec<_> = page
+        .items
+        .into_iter()
+        .map(|item| (item.position.parts(), item.event.change))
+        .collect();
+    assert_eq!(actual.len(), 5);
+    assert_eq!(
+        &actual[..2],
+        &[
+            (
+                (T0 + 100, 40, 0),
+                HistoryChange::FactSuperseded(old.to_bytes())
+            ),
+            ((T0 + 100, 40, 1), HistoryChange::FactAdded(new.to_bytes())),
+        ]
+    );
+    assert!(
+        matches!(actual[2], ((_, 42, 0), HistoryChange::RelationSuperseded(image))
+        if image.id == relation.to_bytes()
+            && image.valid_to == before.valid_to_unix_nanos
+            && image.superseded_by == before.superseded_by_bytes)
+    );
+    assert_eq!(
+        actual[3],
+        (
+            (T0 + 300, 42, 1),
+            HistoryChange::RelationAdded(replacement.to_bytes())
+        )
+    );
+    assert!(
+        matches!(actual[4], ((_, 43, 0), HistoryChange::RelationSuperseded(image))
+        if image.id == replacement.to_bytes() && image.valid_from == Some(T0 + 50))
+    );
+}

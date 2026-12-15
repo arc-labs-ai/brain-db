@@ -376,7 +376,7 @@ async fn exchange_omits_neighbours_outside_explicit_filters() {
         &[earlier, anchor],
     );
     let mut kind = request("conversation anchor", 10);
-    kind.kind_filter = Some(vec![MemoryKindWire::Episodic]);
+    kind.kinds = vec![MemoryKindWire::Episodic];
     exchange(hit(&recall(&mut client, kind).await, anchor), &[anchor]);
 
     let mut salience = request("conversation anchor", 10);

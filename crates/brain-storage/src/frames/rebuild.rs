@@ -35,7 +35,8 @@ pub struct Step {
 ///
 /// Codes precede both lexical indexes; dropped aid pools come last. Each step
 /// budgets at most one scan of the space's rows. Only codes open vector frames.
-/// HyPE questions are sealed in `memory_artifacts`, and statement questions
+/// HyPE questions are sealed in the Questions section of
+/// `ARTIFACT_SECTIONS_TABLE` (keyed by memory id plus section byte), and statement questions
 /// are templated from their rows, so all planned steps are self-sufficient.
 #[must_use]
 pub fn plan(rows: u64, frames: u64, aids_were_dropped: bool) -> Vec<Step> {

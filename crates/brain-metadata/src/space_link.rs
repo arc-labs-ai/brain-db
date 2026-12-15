@@ -12,20 +12,25 @@
 //! [`CONSOLIDATION_SIMILARITY_MIN`] queues both endpoints for consolidation in
 //! the same transaction.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef};
 use brain_storage::{wal::Lsn, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, Table, TableDefinition, WriteTransaction};
 
 use crate::space_derivation::{memory_obligation, memory_write_root};
+use crate::space_history::{
+    append_history, HistoryChange, HistoryEvent, HistoryLinkKey, HistoryRetention,
+    HistoryStoreError,
+};
 use crate::space_settlement::{
-    apply_transition, has_outstanding_obligation, ProgressChange, SettlementError, Stage,
-    Transition, WriteKey,
+    apply_transition, obligation_is_open, ProgressChange, SettlementError, Stage, Transition,
+    WriteKey,
 };
 use crate::tables::edge::{
-    derived_by, link, origin as edge_origin, range_bounds, reverse_index_key, zero_disambiguator,
-    EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
+    derived_by, origin as edge_origin, range_bounds, reverse_index_key, zero_disambiguator,
+    EdgeData, EdgeKey, EdgeOpError, ScopedEdgeError, ScopedEdgeWriter, EDGES_REVERSE_TABLE,
+    EDGES_TABLE,
 };
 use crate::tables::memory::{space_timeline_key, MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::scope::RowScope;
@@ -112,8 +117,8 @@ pub enum SpaceLinkInvalid {
     BodyEncoding,
 }
 
-/// Stored link data is corrupt or names another owner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+/// Stored link data is corrupt, names another owner, or triggers a settlement ledger refusal.
+#[derive(Debug, thiserror::Error)]
 pub enum SpaceLinkCorruption {
     #[error("link batch was repeated with different content")]
     ConflictingRepeat,
@@ -121,6 +126,8 @@ pub enum SpaceLinkCorruption {
     WrongOwner,
     #[error("link receipt encoding is invalid")]
     ReceiptEncoding,
+    #[error("link settlement: {0}")]
+    Settlement(#[source] SettlementError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -133,6 +140,8 @@ pub enum SpaceLinkError {
     MissingLsn,
     #[error("edge operation: {0}")]
     Edge(#[from] EdgeOpError),
+    #[error("scoped link counts: {0}")]
+    Counts(#[from] ScopedEdgeError),
     #[error("redb table: {0}")]
     Table(#[from] redb::TableError),
     #[error("redb storage: {0}")]
@@ -742,12 +751,12 @@ impl SpaceLinkApplied {
 // Queue.
 // ---------------------------------------------------------------------------
 
-/// Creates the link queue, consolidation queue and receipt tables in `wtxn`,
-/// so a read transaction finds them on a fresh generation.
+/// Creates link and related-memory index tables for a fresh generation.
 pub fn materialize_space_link_tables(wtxn: &WriteTransaction) -> Result<(), redb::TableError> {
     wtxn.open_table(QUEUE)?;
     wtxn.open_table(RECEIPTS)?;
     wtxn.open_table(CONSOLIDATION_QUEUE)?;
+    crate::space_related::initialize_related(wtxn)?;
     Ok(())
 }
 
@@ -840,6 +849,71 @@ fn consolidation_enqueue(
 // Apply.
 // ---------------------------------------------------------------------------
 
+/// The complete set of link changes for each endpoint at one WAL position.
+#[derive(Default)]
+pub struct LinkHistory(BTreeMap<MemoryId, Vec<HistoryEvent>>);
+
+impl LinkHistory {
+    pub fn record(
+        &mut self,
+        from: NodeRef,
+        kind: EdgeKindRef,
+        to: NodeRef,
+        change: impl FnOnce(HistoryLinkKey) -> HistoryChange,
+    ) {
+        let (NodeRef::Memory(source), NodeRef::Memory(target)) = (from, to) else {
+            return;
+        };
+        let link = HistoryLinkKey {
+            source,
+            target,
+            kind,
+        };
+        Self::record_endpoints(link, change(link), |memory, event| {
+            self.0.entry(memory).or_default().push(event);
+        });
+    }
+
+    /// Records one logical change for each distinct memory endpoint.
+    pub fn record_endpoints(
+        link: HistoryLinkKey,
+        change: HistoryChange,
+        mut push: impl FnMut(MemoryId, HistoryEvent),
+    ) {
+        push(
+            link.source,
+            HistoryEvent {
+                change: change.clone(),
+                by_memory: Some(link.target),
+                actor: None,
+            },
+        );
+        if link.target != link.source {
+            push(
+                link.target,
+                HistoryEvent {
+                    change,
+                    by_memory: Some(link.source),
+                    actor: None,
+                },
+            );
+        }
+    }
+
+    pub fn append(
+        self,
+        txn: &WriteTransaction,
+        record_time: u64,
+        lsn: u64,
+        retention: HistoryRetention,
+    ) -> Result<(), HistoryStoreError> {
+        for (memory, events) in self.0 {
+            append_history(txn, memory, record_time, lsn, &events, retention)?;
+        }
+        Ok(())
+    }
+}
+
 /// Applies `batch` inside `db_txn` under a placeholder LSN. The caller rolls
 /// `db_txn` back; the result shows what a commit would settle against the
 /// same state.
@@ -847,7 +921,7 @@ pub fn check_space_link(
     db_txn: &WriteTransaction,
     batch: &SpaceLinkBatch,
 ) -> Result<SpaceLinkApplied, SpaceLinkError> {
-    apply_space_link_in_txn(db_txn, batch, CHECK_LSN)
+    apply_space_link_batch(db_txn, batch, CHECK_LSN, None)
 }
 
 /// Applies the record, advances the generation's next LSN past `lsn`, and
@@ -856,8 +930,9 @@ pub fn commit_space_link(
     txn: WriteTransaction,
     batch: &SpaceLinkBatch,
     lsn: Lsn,
+    retention: HistoryRetention,
 ) -> Result<SpaceLinkApplied, SpaceLinkError> {
-    let applied = apply_space_link_batch(&txn, batch, lsn, true)?;
+    let applied = apply_space_link_in_txn(&txn, batch, lsn, retention)?;
     advance_next_lsn(&txn, lsn)?;
     txn.commit()?;
     Ok(applied)
@@ -866,23 +941,27 @@ pub fn commit_space_link(
 /// Writes the record's surviving edges, removes every source's queue row,
 /// queues both endpoints of every written `SimilarTo` edge of weight at least
 /// [`CONSOLIDATION_SIMILARITY_MIN`] for consolidation at the record's
-/// derivation instant, and writes the receipt in `txn`, settling sources in record order and each
-/// source's peers in record order. A refusal leaves the caller's transaction
+/// derivation instant, and writes the receipt in `txn`. Sources and their peers
+/// are processed in record order. Each source's AutoEdges and TemporalEdges
+/// obligations settle only while open under that source's write root. A restored
+/// source with closed obligations gets its edges without a settlement transition.
+/// A refusal leaves the caller's transaction
 /// unusable for commit: the caller drops it. Repeating a recorded batch with
 /// the same content writes nothing; with different content it is corruption.
 pub fn apply_space_link_in_txn(
     txn: &WriteTransaction,
     batch: &SpaceLinkBatch,
     lsn: Lsn,
+    retention: HistoryRetention,
 ) -> Result<SpaceLinkApplied, SpaceLinkError> {
-    apply_space_link_batch(txn, batch, lsn, lsn != CHECK_LSN)
+    apply_space_link_batch(txn, batch, lsn, Some(retention))
 }
 
 fn apply_space_link_batch(
     txn: &WriteTransaction,
     batch: &SpaceLinkBatch,
     lsn: Lsn,
-    record_progress: bool,
+    retention: Option<HistoryRetention>,
 ) -> Result<SpaceLinkApplied, SpaceLinkError> {
     if lsn.raw() == 0 {
         return Err(SpaceLinkError::MissingLsn);
@@ -913,15 +992,15 @@ fn apply_space_link_batch(
     let scope = batch.scope();
     let memories = txn.open_table(MEMORIES_TABLE)?;
     let mut queue = txn.open_table(QUEUE)?;
-    let mut edges = txn.open_table(EDGES_TABLE)?;
-    let mut reverse = txn.open_table(EDGES_REVERSE_TABLE)?;
+    let writer = ScopedEdgeWriter::new(txn, scope, batch.identity)?;
     let mut consolidation = txn.open_table(CONSOLIDATION_QUEUE)?;
     let mut consolidation_queued = 0u32;
+    let mut history = LinkHistory::default();
     let mut settlements = Vec::with_capacity(batch.sources.len());
     let (mut similar_total, mut followed_total) = (0u32, 0u32);
     for (member, planned) in (0u32..).zip(&batch.sources) {
         let queued = queue.remove(planned.source.to_be_bytes())?.is_some();
-        let root = if record_progress && queued {
+        let root = if retention.is_some() && queued {
             memory_write_root(txn, planned.source).map_err(link_settlement_error)?
         } else {
             None
@@ -934,9 +1013,9 @@ fn apply_space_link_batch(
                     planned.source,
                     root,
                     WriteKey::new(lsn.raw(), member * 4),
-                    [0, 0],
-                )
-                .map_err(link_settlement_error)?;
+                    batch.derived_at_unix_nanos,
+                    [None, None],
+                )?;
             }
             settlements.push(SourceSettlement {
                 source: planned.source,
@@ -953,21 +1032,26 @@ fn apply_space_link_batch(
             let Some(peer) = active_memory(&memories, scope, similar.peer)? else {
                 continue;
             };
-            if peer.subject() != source.subject()
-                || edge_exists(&edges, planned.source, EdgeKind::SimilarTo, similar.peer)?
-                || at_cap(
-                    &edges,
-                    planned.source,
-                    EdgeKind::SimilarTo,
-                    MAX_SIMILAR_TO_DEGREE,
-                )?
-                || at_cap(
-                    &edges,
-                    similar.peer,
-                    EdgeKind::SimilarTo,
-                    MAX_SIMILAR_TO_DEGREE,
-                )?
-            {
+            if peer.subject() != source.subject() {
+                continue;
+            }
+            let blocked = {
+                let edges = txn.open_table(EDGES_TABLE)?;
+                edge_exists(&edges, planned.source, EdgeKind::SimilarTo, similar.peer)?
+                    || at_cap(
+                        &edges,
+                        planned.source,
+                        EdgeKind::SimilarTo,
+                        MAX_SIMILAR_TO_DEGREE,
+                    )?
+                    || at_cap(
+                        &edges,
+                        similar.peer,
+                        EdgeKind::SimilarTo,
+                        MAX_SIMILAR_TO_DEGREE,
+                    )?
+            };
+            if blocked {
                 continue;
             }
             let data = EdgeData::new(
@@ -976,15 +1060,22 @@ fn apply_space_link_batch(
                 derived_by::SIMILARITY_WORKER,
                 batch.derived_at_unix_nanos,
             );
-            link(
-                &mut edges,
-                &mut reverse,
+            let kind = EdgeKindRef::Builtin(EdgeKind::SimilarTo);
+            let before = writer.link_with_before(
                 NodeRef::Memory(planned.source),
-                EdgeKindRef::Builtin(EdgeKind::SimilarTo),
+                kind,
                 NodeRef::Memory(similar.peer),
                 zero_disambiguator(),
                 &data,
             )?;
+            if retention.is_some() {
+                history.record(
+                    NodeRef::Memory(planned.source),
+                    kind,
+                    NodeRef::Memory(similar.peer),
+                    |link| HistoryChange::Linked { link, before },
+                );
+            }
             similar_written += 1;
             if similar.weight >= CONSOLIDATION_SIMILARITY_MIN {
                 for endpoint in [planned.source, similar.peer] {
@@ -1001,24 +1092,24 @@ fn apply_space_link_batch(
         let mut followed_written = 0u32;
         if let Some(followed) = planned.followed {
             let predecessor = active_memory(&memories, scope, followed.predecessor)?;
-            let eligible = match predecessor {
-                Some(predecessor) => {
-                    predecessor.subject() == source.subject()
-                        && timeline_key(&predecessor) < timeline_key(&source)
-                        && !edge_exists(
-                            &edges,
-                            followed.predecessor,
-                            EdgeKind::FollowedBy,
-                            planned.source,
-                        )?
-                        && !at_cap(
-                            &edges,
-                            followed.predecessor,
-                            EdgeKind::FollowedBy,
-                            MAX_FOLLOWED_BY_OUT,
-                        )?
-                }
-                None => false,
+            let eligible = if predecessor.is_some_and(|predecessor| {
+                predecessor.subject() == source.subject()
+                    && timeline_key(&predecessor) < timeline_key(&source)
+            }) {
+                let edges = txn.open_table(EDGES_TABLE)?;
+                !edge_exists(
+                    &edges,
+                    followed.predecessor,
+                    EdgeKind::FollowedBy,
+                    planned.source,
+                )? && !at_cap(
+                    &edges,
+                    followed.predecessor,
+                    EdgeKind::FollowedBy,
+                    MAX_FOLLOWED_BY_OUT,
+                )?
+            } else {
+                false
             };
             if eligible {
                 let data = EdgeData::new(
@@ -1027,15 +1118,22 @@ fn apply_space_link_batch(
                     derived_by::TEMPORAL_WORKER,
                     batch.derived_at_unix_nanos,
                 );
-                link(
-                    &mut edges,
-                    &mut reverse,
+                let kind = EdgeKindRef::Builtin(EdgeKind::FollowedBy);
+                let before = writer.link_with_before(
                     NodeRef::Memory(followed.predecessor),
-                    EdgeKindRef::Builtin(EdgeKind::FollowedBy),
+                    kind,
                     NodeRef::Memory(planned.source),
                     zero_disambiguator(),
                     &data,
                 )?;
+                if retention.is_some() {
+                    history.record(
+                        NodeRef::Memory(followed.predecessor),
+                        kind,
+                        NodeRef::Memory(planned.source),
+                        |link| HistoryChange::Linked { link, before },
+                    );
+                }
                 followed_written = 1;
             }
         }
@@ -1045,9 +1143,15 @@ fn apply_space_link_batch(
                 planned.source,
                 root,
                 WriteKey::new(lsn.raw(), member * 4),
-                [similar_written, followed_written],
-            )
-            .map_err(link_settlement_error)?;
+                batch.derived_at_unix_nanos,
+                [
+                    (planned.auto, similar_written),
+                    (planned.temporal, followed_written),
+                ]
+                .map(|(outcome, count)| {
+                    (outcome != LinkStageOutcome::Failed(LinkFailure::Disabled)).then_some(count)
+                }),
+            )?;
         }
         similar_total += similar_written;
         followed_total += followed_written;
@@ -1060,7 +1164,16 @@ fn apply_space_link_batch(
             stale: false,
         });
     }
-    drop((memories, queue, edges, reverse, consolidation));
+    drop((memories, queue, consolidation));
+    if let Some(retention) = retention {
+        history
+            .append(txn, batch.derived_at_unix_nanos, lsn.raw(), retention)
+            .map_err(|error| match error {
+                HistoryStoreError::Table(cause) => SpaceLinkError::Table(cause),
+                HistoryStoreError::Storage(cause) => SpaceLinkError::Storage(cause),
+                other => redb::StorageError::Corrupted(other.to_string()).into(),
+            })?;
+    }
 
     let receipt = SpaceLinkReceipt {
         identity: batch.identity,
@@ -1081,28 +1194,39 @@ fn apply_space_link_batch(
     })
 }
 
+/// Settles each edge obligation only while it is open under the source's write root.
 fn settle_edge_obligations(
     txn: &WriteTransaction,
     source: MemoryId,
     root: WriteKey,
     operation: WriteKey,
-    counts: [u32; 2],
-) -> Result<(), SettlementError> {
+    at: u64,
+    counts: [Option<u32>; 2],
+) -> Result<(), SpaceLinkError> {
     for (step, (stage, count)) in [0, 2].into_iter().zip(
         [Stage::AutoEdges, Stage::TemporalEdges]
             .into_iter()
             .zip(counts),
     ) {
         let obligation = memory_obligation(root, source, stage);
-        if !has_outstanding_obligation(txn, root, obligation)? {
+        if !obligation_is_open(txn, root, obligation).map_err(link_settlement_error)? {
             continue;
         }
         let start = WriteKey::new(operation.lsn(), operation.member() + step);
+        let Some(count) = count else {
+            apply_transition(
+                txn,
+                Transition::new(start, root, ProgressChange::Skip(obligation)).with_event_time(at),
+            )
+            .map_err(link_settlement_error)?;
+            continue;
+        };
         let complete = WriteKey::new(operation.lsn(), operation.member() + step + 1);
         apply_transition(
             txn,
-            Transition::new(start, root, ProgressChange::Start(obligation)),
-        )?;
+            Transition::new(start, root, ProgressChange::Start(obligation)).with_event_time(at),
+        )
+        .map_err(link_settlement_error)?;
         apply_transition(
             txn,
             Transition::new(
@@ -1113,8 +1237,10 @@ fn settle_edge_obligations(
                     count: u64::from(count),
                     successors: Vec::new(),
                 },
-            ),
-        )?;
+            )
+            .with_event_time(at),
+        )
+        .map_err(link_settlement_error)?;
     }
     Ok(())
 }
@@ -1123,7 +1249,7 @@ fn link_settlement_error(error: SettlementError) -> SpaceLinkError {
     match error {
         SettlementError::Table(error) => error.into(),
         SettlementError::Storage(error) => error.into(),
-        _ => SpaceLinkCorruption::ReceiptEncoding.into(),
+        other => SpaceLinkCorruption::Settlement(other).into(),
     }
 }
 
@@ -1232,11 +1358,12 @@ impl DerivedUnlink {
 /// Removes every derived memory-to-memory edge with an endpoint in
 /// `memories`, from the forward and the reverse index, and withdraws each
 /// memory from the link and consolidation queues so no later record links or
-/// consolidates it. Explicit edges and
-/// edges to entities stay. The work is the set's incident edges; a repeat
-/// removes nothing.
+/// consolidates it. Each removed forward row decrements its endpoints' link
+/// counts. Explicit edges and edges to entities stay. A repeat removes nothing.
+/// The caller must abandon the transaction if this returns an error.
 pub fn unlink_derived_memory_edges(
     txn: &WriteTransaction,
+    writer: &ScopedEdgeWriter<'_>,
     memories: &[MemoryId],
 ) -> Result<DerivedUnlink, SpaceLinkError> {
     let mut edges = txn.open_table(EDGES_TABLE)?;
@@ -1263,6 +1390,7 @@ pub fn unlink_derived_memory_edges(
     let mut removed = DerivedUnlink::default();
     for forward in doomed {
         if edges.remove(forward.encode().as_slice())?.is_some() {
+            writer.count_removed_row(forward)?;
             removed.edges += 1;
         }
         reverse.remove(reverse_index_key(forward).encode().as_slice())?;
@@ -1523,7 +1651,50 @@ mod tests {
     }
 
     fn commit(db: &crate::MetadataDb, b: &SpaceLinkBatch, lsn: u64) -> SpaceLinkApplied {
-        commit_space_link(db.write_txn().unwrap(), b, Lsn(lsn)).unwrap()
+        commit_space_link(db.write_txn().unwrap(), b, Lsn(lsn), db.history_retention()).unwrap()
+    }
+
+    #[test]
+    fn memories_history_apply_links_derived_batch() {
+        use crate::space_history::HistorySnapshot;
+        use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+
+        let retention = HistoryRetention::new(NonZeroU32::new(2).unwrap(), NonZeroU64::MAX);
+        let seeds: Vec<_> = (1..=10).map(seed).collect();
+        let (dir, db) = fixture(&seeds);
+        let db = db.with_history_retention(retention);
+        let batch = batch(1, vec![source(3, &[(1, 0.7), (2, 0.8)], Some((1, 0.6)))]);
+        let check = db.write_txn().unwrap();
+        check_space_link(&check, &batch).unwrap();
+        drop(check);
+        commit(&db, &batch, 1);
+        drop(db);
+
+        let db = open(&dir, "records.redb").with_history_retention(retention);
+        assert!(matches!(
+            commit(&db, &batch, 1).outcome(),
+            SpaceLinkOutcome::ExactRepeat(_)
+        ));
+        let read = db.read_txn().unwrap();
+        let snapshot = HistorySnapshot::open(&read, db.history_retention(), DERIVED_AT).unwrap();
+        for (slot, first, count) in [(1, 0, 2), (2, 0, 1), (3, 1, 2), (4, 0, 0)] {
+            let page = snapshot
+                .page(mem(slot), None, NonZeroUsize::new(10).unwrap())
+                .unwrap();
+            assert_eq!(page.items.len(), count);
+            assert_eq!(
+                page.truncated_before.map(|position| position.parts()),
+                (first > 0).then(|| (DERIVED_AT, 1, first - 1))
+            );
+            for (ordinal, entry) in (first..).zip(&page.items) {
+                assert_eq!(entry.position.parts(), (DERIVED_AT, 1, ordinal));
+                assert!(matches!(
+                    entry.event.change,
+                    HistoryChange::Linked { link, before: None }
+                        if [link.source, link.target].contains(&mem(slot))
+                ));
+            }
+        }
     }
 
     fn edge(db: &crate::MetadataDb, from: u64, kind: EdgeKind, to: u64) -> Option<EdgeData> {
@@ -1636,6 +1807,367 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_link_relink_after_restore() {
+        use std::num::{NonZeroU64, NonZeroUsize};
+        use std::sync::Arc;
+
+        use crate::recovery::memory::seal_encode_payloads;
+        use crate::space_settlement::{read_events, read_status, WriteEvent};
+        use crate::{
+            GenerationKeyState, GenerationRootKeys, PublishedSpaceRecords, SpacePlacements,
+            SpaceProvisionOutcome, SpacePublicationContinuation, StagedSpaceRegistration,
+        };
+        use brain_core::{RequestId, TxnId, VECTOR_DIM};
+        use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
+        use brain_storage::wal::payload::{
+            EncodePayload, ForgetMode, ForgetPayload, ForgetReason, RestorePayload,
+            SpaceEncodePayload, SpaceLinkPayload, SpaceTransactionOperation,
+            SpaceTransactionPayload,
+        };
+        use brain_storage::{NamespaceCatalog, SpaceGenerationPaths};
+
+        const CACHE: NonZeroUsize = NonZeroUsize::new(1024 * 1024).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let catalog =
+            NamespaceCatalog::reconcile(root.path(), &[(NAMESPACE.raw(), "fixture".into())])
+                .unwrap();
+        let namespace_paths = catalog.lookup(NAMESPACE).unwrap();
+        std::fs::create_dir_all(namespace_paths.root()).unwrap();
+        let control = crate::MetadataDb::open(namespace_paths.metadata_db()).unwrap();
+        let limit = NonZeroU64::MIN;
+        SpacePlacements::new(control.db(), namespace_paths.uuid(), limit)
+            .unwrap()
+            .initialize()
+            .unwrap();
+        let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+        let signer = LogSigner::generate().unwrap();
+        let mut custody = GenerationKeystore::create(
+            &root.path().join("custody"),
+            Arc::new(MemoryReplica::new()),
+            signer.verifier(),
+        )
+        .unwrap();
+        let active = {
+            let mut continuation = SpacePublicationContinuation::new(
+                &control,
+                &catalog,
+                NAMESPACE,
+                &mut custody,
+                &ring,
+                CACHE,
+                limit,
+            )
+            .unwrap();
+            let registration = StagedSpaceRegistration::new(
+                namespace_paths.uuid(),
+                SpaceId::from([8; 16]),
+                [4; 16],
+                19,
+                "fixture".into(),
+                None,
+            )
+            .unwrap();
+            let SpaceProvisionOutcome::Published(receipt) =
+                continuation.provision_first(registration).unwrap()
+            else {
+                panic!("fresh fixture did not publish its generation");
+            };
+            continuation
+                .active_after_publication(receipt)
+                .unwrap()
+                .placement()
+        };
+        let identity = active.intent().identity();
+        let paths = SpaceGenerationPaths::new(root.path(), &namespace_paths, identity).unwrap();
+
+        let GenerationKeyState::Live(snapshot) =
+            GenerationRootKeys::new(identity, &mut custody, &ring)
+                .unwrap()
+                .lookup_existing()
+                .unwrap()
+        else {
+            panic!("expected a live generation key");
+        };
+        let (db, pin) = PublishedSpaceRecords::pin(&paths, active, snapshot)
+            .unwrap()
+            .open_clean_pinned(CACHE)
+            .unwrap();
+        let db = db.with_entity_keys(Arc::new(
+            crate::tables::entity_mention::InMemoryEntityKeys::new([9; 32]),
+        ));
+        let space = identity.space();
+        let encode = |slot, text| {
+            let id = mem(slot);
+            let sealed = seal_encode_payloads(
+                db.subject_keys(),
+                RowScope::new(NAMESPACE, space),
+                id,
+                None,
+                text,
+                &[0.25; VECTOR_DIM],
+            )
+            .unwrap();
+            EncodePayload {
+                sealed_speaker: Vec::new(),
+                memory_id: id,
+                request_id: RequestId::from([slot as u8; 16]),
+                space_id: space,
+                namespace_id: NAMESPACE,
+                session_id: SessionId(3),
+                kind: MemoryKind::Episodic,
+                salience_initial: 0.3,
+                embedding_model_fp: [0; 16],
+                sealed_text: sealed.sealed_text,
+                text_len: sealed.text_len,
+                sealed_vector: sealed.sealed_vector,
+                vector_dims: sealed.vector_dims,
+                edges: Vec::new(),
+                request_hash: [6; 32],
+                response_payload: Vec::new(),
+                deduplicate: false,
+                content_hash: None,
+                occurred_at_unix_nanos: Some(193),
+                created_at_unix_nanos: AT + slot,
+                subject: None,
+                tier: 2,
+            }
+        };
+        let transaction = |tag| TxnId(uuid::Uuid::from_bytes([tag; 16]));
+        let encoded = SpaceTransactionPayload::new(
+            identity,
+            transaction(10),
+            [(1, "first peer"), (2, "source"), (3, "second peer")]
+                .into_iter()
+                .chain((4..=10).map(|slot| (slot, "unlinked memory")))
+                .map(|(slot, text)| {
+                    SpaceEncodePayload::new(
+                        identity,
+                        RequestId::from([slot as u8; 16]),
+                        encode(slot, text),
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        )
+        .unwrap();
+        pin.commit_space_transaction_with_keys(
+            &db,
+            NAMESPACE,
+            active,
+            Lsn(1),
+            &encoded,
+            db.subject_keys().unwrap(),
+        )
+        .unwrap();
+
+        let link = |tag, peer| {
+            SpaceLinkBatch::new(
+                identity,
+                NAMESPACE,
+                [tag; 16],
+                DERIVED_AT,
+                vec![source(2, &[(peer, 0.8)], None)],
+            )
+            .unwrap()
+        };
+        let tail =
+            |db: &crate::MetadataDb| read_status(&db.read_txn().unwrap()).unwrap().event_tail();
+        let before_first_link = tail(&db);
+        let encode_root = {
+            let txn = db.write_txn().unwrap();
+            memory_write_root(&txn, mem(2)).unwrap().unwrap()
+        };
+        assert_eq!(encode_root.lsn(), 1);
+        assert_eq!(
+            commit(&db, &link(20, 1), 2).outcome().receipt().similar(),
+            1
+        );
+        assert!(
+            tail(&db) > before_first_link,
+            "first link must advance settlement"
+        );
+        let (missed, events) = read_events(&db.read_txn().unwrap(), before_first_link, 16)
+            .unwrap()
+            .into_parts();
+        assert!(missed.is_none());
+        for stage in [Stage::AutoEdges, Stage::TemporalEdges] {
+            let expected = memory_obligation(encode_root, mem(2), stage);
+            assert!(events.iter().any(|item| {
+                item.write() == encode_root
+                    && matches!(item.event(), WriteEvent::Completed { obligation, .. } if obligation == expected)
+            }), "{stage:?} must complete under the source's encode root");
+        }
+        let forget = SpaceTransactionOperation::forget(
+            ForgetPayload {
+                memory_id: mem(2),
+                request_id: RequestId::from([30; 16]),
+                space_id: space,
+                namespace_id: NAMESPACE,
+                mode: ForgetMode::Soft,
+                reason: ForgetReason::ClientRequest,
+            },
+            [30; 32],
+            DERIVED_AT + 1,
+        )
+        .unwrap();
+        let restore = SpaceTransactionOperation::restore(
+            RestorePayload {
+                memory_id: mem(2),
+                request_id: RequestId::from([40; 16]),
+                space_id: space,
+                namespace_id: NAMESPACE,
+            },
+            [40; 32],
+            DERIVED_AT + 2,
+        )
+        .unwrap();
+        for (lsn, operation) in [(3, forget), (4, restore)] {
+            let record = SpaceTransactionPayload::new_group(
+                identity,
+                transaction(lsn as u8),
+                DERIVED_AT + lsn,
+                vec![operation],
+            )
+            .unwrap();
+            pin.commit_space_transaction_without_keys(&db, NAMESPACE, active, Lsn(lsn), &record)
+                .unwrap();
+        }
+        assert!(queued(&db).contains(&mem(2)));
+
+        let before = tail(&db);
+        let prefix = root.path().join("before-relink.redb");
+        std::fs::copy(db.path(), &prefix).unwrap();
+        let relink = link(21, 3);
+        let live = commit(&db, &relink, 5);
+        assert_eq!(live.outcome().receipt().similar(), 1);
+        let notices = |db: &crate::MetadataDb| {
+            let (missed, items) = read_events(&db.read_txn().unwrap(), before, 16)
+                .unwrap()
+                .into_parts();
+            assert!(missed.is_none());
+            items
+        };
+        let live_notices = notices(&db);
+        assert_eq!(live_notices.len(), 2);
+        for (offset, ((slot, at), notice)) in [(2, DERIVED_AT + 4), (3, DERIVED_AT)]
+            .into_iter()
+            .zip(&live_notices)
+            .enumerate()
+        {
+            assert_eq!(notice.position(), before + offset as u64 + 1);
+            assert_eq!(notice.write(), WriteKey::new(5, 0));
+            assert_eq!(notice.at_unix_nanos(), Some(at));
+            assert_eq!(
+                notice.event(),
+                WriteEvent::HistoryChanged {
+                    memory_id: mem(slot).to_be_bytes(),
+                    ordinal: 0,
+                }
+            );
+        }
+        assert_eq!(tail(&db), before + 2);
+        pin.read_active_creation(&db, NAMESPACE, active).unwrap();
+
+        let wal = SpaceLinkPayload::new(
+            identity,
+            NAMESPACE,
+            [21; 16],
+            DERIVED_AT,
+            relink.encode_body(),
+        )
+        .unwrap()
+        .encode();
+        let record = SpaceLinkPayload::decode(&wal).unwrap();
+        let replay = SpaceLinkBatch::decode(
+            record.identity(),
+            record.local_namespace(),
+            record.batch(),
+            record.derived_at_unix_nanos(),
+            record.body(),
+        )
+        .unwrap();
+        let recovered = crate::MetadataDb::open(prefix).unwrap();
+        assert_eq!(commit(&recovered, &replay, 5), live);
+        let live_edge = edge(&db, 2, EdgeKind::SimilarTo, 3).unwrap();
+        for (from, to) in [(2, 3), (3, 2)] {
+            assert_eq!(
+                edge(&db, from, EdgeKind::SimilarTo, to).as_ref(),
+                Some(&live_edge)
+            );
+            assert_eq!(
+                edge(&recovered, from, EdgeKind::SimilarTo, to).as_ref(),
+                Some(&live_edge)
+            );
+        }
+        assert_eq!(notices(&recovered), live_notices);
+        assert_eq!(tail(&recovered), before + 2);
+
+        let live_positions = |db: &crate::MetadataDb, slot| {
+            let read = db.read_txn().unwrap();
+            let snapshot = crate::space_history::HistorySnapshot::open(
+                &read,
+                db.history_retention(),
+                DERIVED_AT + 5,
+            )
+            .unwrap();
+            snapshot
+                .page(mem(slot), None, NonZeroUsize::new(10).unwrap())
+                .unwrap()
+                .items
+                .into_iter()
+                .filter(|entry| entry.position.parts().1 == 5)
+                .map(|entry| (entry.position.parts(), entry.event))
+                .collect::<Vec<_>>()
+        };
+        for (slot, peer, at) in [(2, 3, DERIVED_AT + 4), (3, 2, DERIVED_AT)] {
+            let expected = vec![(
+                (at, 5, 0),
+                HistoryEvent {
+                    change: HistoryChange::Linked {
+                        link: HistoryLinkKey {
+                            source: mem(2),
+                            target: mem(3),
+                            kind: EdgeKindRef::Builtin(EdgeKind::SimilarTo),
+                        },
+                        before: None,
+                    },
+                    by_memory: Some(mem(peer)),
+                    actor: None,
+                },
+            )];
+            assert_eq!(live_positions(&db, slot), expected);
+            assert_eq!(live_positions(&recovered, slot), expected);
+        }
+        let repeat = commit(&db, &replay, 5);
+        assert!(matches!(
+            repeat.outcome(),
+            SpaceLinkOutcome::ExactRepeat(receipt) if receipt.lsn() == Lsn(5)
+        ));
+        assert_eq!(
+            edge(&db, 2, EdgeKind::SimilarTo, 3).as_ref(),
+            Some(&live_edge)
+        );
+        assert_eq!(notices(&db), live_notices);
+        assert_eq!(tail(&db), before + 2);
+        pin.read_active_creation(&db, NAMESPACE, active).unwrap();
+    }
+
+    #[test]
+    fn memories_link_relink_after_restore_settlement_refusal_names_itself() {
+        let error = link_settlement_error(SettlementError::Invalid("unknown obligation token"));
+        assert!(matches!(
+            error,
+            SpaceLinkError::Corruption(SpaceLinkCorruption::Settlement(SettlementError::Invalid(
+                "unknown obligation token"
+            )))
+        ));
+        let message = error.to_string();
+        assert!(message.contains("link settlement"));
+        assert!(!message.contains("receipt encoding"));
+    }
+
     #[test]
     fn space_link_exact_repeat_writes_nothing_and_a_conflicting_repeat_is_corruption() {
         let (_dir, db) = fixture(&[seed(1), seed(2), seed(3)]);
@@ -1652,7 +2184,13 @@ mod tests {
         assert_eq!(queued(&db), vec![mem(1), mem(2), mem(3)]);
 
         let conflicting = batch(0xB1, vec![source(2, &[(3, 0.9)], None)]);
-        let err = commit_space_link(db.write_txn().unwrap(), &conflicting, Lsn(42)).unwrap_err();
+        let err = commit_space_link(
+            db.write_txn().unwrap(),
+            &conflicting,
+            Lsn(42),
+            db.history_retention(),
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             SpaceLinkError::Corruption(SpaceLinkCorruption::ConflictingRepeat)
@@ -1668,11 +2206,18 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            commit_space_link(db.write_txn().unwrap(), &foreign, Lsn(43)).unwrap_err(),
+            commit_space_link(
+                db.write_txn().unwrap(),
+                &foreign,
+                Lsn(43),
+                db.history_retention()
+            )
+            .unwrap_err(),
             SpaceLinkError::Corruption(SpaceLinkCorruption::WrongOwner)
         ));
         assert!(matches!(
-            commit_space_link(db.write_txn().unwrap(), &b, Lsn(0)).unwrap_err(),
+            commit_space_link(db.write_txn().unwrap(), &b, Lsn(0), db.history_retention())
+                .unwrap_err(),
             SpaceLinkError::MissingLsn
         ));
     }
@@ -1793,7 +2338,7 @@ mod tests {
     #[test]
     fn space_link_degree_caps_hold_on_both_endpoints_across_records() {
         const HUB: u64 = 1;
-        let seeds: Vec<Seed> = (1..=40).map(seed).collect();
+        let seeds: Vec<Seed> = (1..=25).map(seed).collect();
         let (_dir, db) = fixture(&seeds);
         // Sixteen records, one per source, each linking to the hub.
         for (i, slot) in (2..=17u64).enumerate() {
@@ -1823,14 +2368,14 @@ mod tests {
 
         // FollowedBy: at most four successors per predecessor, inside one record too.
         let sources: Vec<SourceLinks> =
-            (21..=26).map(|s| source(s, &[], Some((20, 0.6)))).collect();
+            (21..=25).map(|s| source(s, &[], Some((20, 0.6)))).collect();
         let applied = commit(&db, &batch(0x32, sources), 62);
         let written: Vec<u32> = applied
             .settlements()
             .iter()
             .map(SourceSettlement::followed_written)
             .collect();
-        assert_eq!(written, vec![1, 1, 1, 1, 0, 0]);
+        assert_eq!(written, vec![1, 1, 1, 1, 0]);
         assert_eq!(
             degree(&db, 20, EdgeKind::FollowedBy),
             MAX_FOLLOWED_BY_OUT as u64
@@ -2158,12 +2703,8 @@ mod tests {
 
     fn explicit_link(db: &crate::MetadataDb, from: u64, to: u64) {
         let txn = db.write_txn().unwrap();
-        {
-            let mut edges = txn.open_table(EDGES_TABLE).unwrap();
-            let mut reverse = txn.open_table(EDGES_REVERSE_TABLE).unwrap();
-            link(
-                &mut edges,
-                &mut reverse,
+        scoped_writer(&txn)
+            .link(
                 NodeRef::Memory(mem(from)),
                 EdgeKindRef::Builtin(EdgeKind::FollowedBy),
                 NodeRef::Memory(mem(to)),
@@ -2171,16 +2712,102 @@ mod tests {
                 &crate::tables::edge::client_edge_data(0.5, edge_origin::EXPLICIT, AT),
             )
             .unwrap();
-        }
         txn.commit().unwrap();
+    }
+
+    fn scoped_writer(txn: &WriteTransaction) -> ScopedEdgeWriter<'_> {
+        ScopedEdgeWriter::new(
+            txn,
+            RowScope::new(NAMESPACE, identity().space()),
+            identity(),
+        )
+        .unwrap()
     }
 
     fn unlink(db: &crate::MetadataDb, memories: &[u64]) -> DerivedUnlink {
         let ids: Vec<MemoryId> = memories.iter().map(|slot| mem(*slot)).collect();
         let txn = db.write_txn().unwrap();
-        let removed = unlink_derived_memory_edges(&txn, &ids).unwrap();
+        let removed = unlink_derived_memory_edges(&txn, &scoped_writer(&txn), &ids).unwrap();
         txn.commit().unwrap();
         removed
+    }
+
+    fn link_counts(db: &crate::MetadataDb, slot: u64) -> (u64, u64) {
+        let counts = crate::read_memory_counts(
+            &db.read_txn().unwrap(),
+            RowScope::new(NAMESPACE, identity().space()),
+            identity(),
+            identity(),
+            mem(slot),
+        )
+        .unwrap();
+        (counts.links_in(), counts.links_out())
+    }
+
+    #[test]
+    fn memories_count_links_derived_link_batch() {
+        let (_dir, db) = fixture(&std::array::from_fn::<_, 10, _>(|i| seed(i as u64 + 1)));
+        let record = batch(1, vec![source(2, &[(1, 0.9)], Some((1, 0.8)))]);
+        let applied = commit(&db, &record, 40);
+        assert_eq!(applied.outcome().receipt().similar(), 1);
+        assert_eq!(applied.outcome().receipt().followed(), 1);
+        assert_eq!(link_counts(&db, 1), (1, 2));
+        assert_eq!(link_counts(&db, 2), (2, 1));
+
+        assert!(matches!(
+            commit(&db, &record, 41).outcome(),
+            SpaceLinkOutcome::ExactRepeat(_)
+        ));
+        assert_eq!(link_counts(&db, 1), (1, 2));
+        assert_eq!(link_counts(&db, 2), (2, 1));
+    }
+
+    #[test]
+    fn memories_count_links_derived_unlink() {
+        let (_dir, db) = fixture(&std::array::from_fn::<_, 10, _>(|i| seed(i as u64 + 1)));
+        explicit_link(&db, 2, 3);
+        let before = link_counts(&db, 2);
+        assert_eq!(before, (0, 1));
+        commit(
+            &db,
+            &batch(1, vec![source(2, &[(1, 0.9)], Some((1, 0.8)))]),
+            40,
+        );
+        assert_eq!(link_counts(&db, 2), (2, 2));
+        assert_eq!(unlink(&db, &[1]).edges(), 3);
+        assert_eq!(link_counts(&db, 2), before);
+        assert_eq!(unlink(&db, &[1]), DerivedUnlink::default());
+        assert_eq!(link_counts(&db, 2), before);
+    }
+
+    #[test]
+    fn memories_count_links_derived_erasure_repairs() {
+        let (_dir, db) = fixture(&std::array::from_fn::<_, 10, _>(|i| seed(i as u64 + 1)));
+        let record = batch(1, vec![source(2, &[], Some((1, 0.8)))]);
+        commit(&db, &record, 40);
+        let txn = db.write_txn().unwrap();
+        crate::apply_memory_count_delta(
+            &txn,
+            record.scope(),
+            identity(),
+            mem(2),
+            crate::MemoryCountDelta::new(0, 0, 0, -1, 0),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+
+        let txn = db.write_txn().unwrap();
+        let removed = unlink_derived_memory_edges(&txn, &scoped_writer(&txn), &[mem(1)]).unwrap();
+        assert_eq!(removed.edges(), 1);
+        txn.commit().unwrap();
+        assert!(edge(&db, 1, EdgeKind::FollowedBy, 2).is_none());
+        assert_eq!(
+            crate::MemoryCounts::dirty_memories(&db.read_txn().unwrap(), record.scope(), 10)
+                .unwrap(),
+            [mem(2)]
+        );
+        assert_eq!(link_counts(&db, 1), (0, 0));
+        assert_eq!(link_counts(&db, 2), (0, 0));
     }
 
     #[test]

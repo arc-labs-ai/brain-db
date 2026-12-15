@@ -1,8 +1,37 @@
 //! Integration tests for recall against a published exact-space generation.
 
 #[allow(dead_code)]
-#[path = "support/published_space.rs"]
-mod published_space;
+mod published_space {
+    include!("support/published_space.rs");
+
+    impl PublishedSpace {
+        pub fn pin_for_fixture_write(
+            &self,
+            space: SpaceId,
+        ) -> (PublishedSpaceRecords, brain_metadata::SpacePlacement) {
+            let entry = self.entry(space);
+            let stores = &entry.ctx.executor.stores;
+            let locator = stores.catalog().lookup(self.namespace).unwrap();
+            let tenant = stores.get(self.namespace).unwrap();
+            let placement = SpacePlacements::new(tenant.db(), locator.uuid(), NonZeroU64::MIN)
+                .unwrap()
+                .lookup(space)
+                .unwrap()
+                .unwrap();
+            let mut custody = self.custody.0.write().unwrap();
+            let GenerationKeyState::Live(snapshot) =
+                GenerationRootKeys::new(entry.paths.identity(), &mut custody, &self.ring)
+                    .unwrap()
+                    .lookup_existing()
+                    .unwrap()
+            else {
+                panic!("fixture generation must have a live root key");
+            };
+            let pin = PublishedSpaceRecords::pin(&entry.paths, placement, snapshot).unwrap();
+            (pin, placement)
+        }
+    }
+}
 
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -211,7 +240,10 @@ fn recall_req(cue: &str, max_results: u32) -> RecallRequest {
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: Default::default(),
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
@@ -268,11 +300,23 @@ fn blank_recall_cue_without_anchor_or_filter_is_refused() {
 }
 
 #[test]
+fn empty_recall_cue_with_session_filter_is_served() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let mut req = recall_req("", 5);
+        req.session_filter = Some(vec![42]);
+        fix.recall(req)
+            .await
+            .expect("session-filtered recall may omit the cue");
+    });
+}
+
+#[test]
 fn empty_recall_cue_with_kind_filter_is_served() {
     run_in_glommio(|| async {
         let fix = build_fixture();
         let mut req = recall_req("", 5);
-        req.kind_filter = Some(vec![MemoryKindWire::Episodic]);
+        req.kinds = vec![MemoryKindWire::Episodic];
         fix.recall(req)
             .await
             .expect("kind-filtered recall may omit the cue");
@@ -314,7 +358,7 @@ fn recall_cue_hit_returns_member_with_fields_plumbed() {
         assert_ne!(top.memory_id, 0);
         assert_eq!(top.session_id, 42);
         assert_eq!(top.kind, MemoryKindWire::Episodic);
-        assert!((top.salience - 0.5).abs() < 1e-6);
+        assert!((top.salience_now - 0.5).abs() < 1e-6);
         // The retrieval pipeline carries two distinct scores per hit:
         // `similarity_score` is the semantic retriever's raw cosine and
         // `confidence` mirrors it — both bounded in [0, 1]. The unbounded
@@ -329,10 +373,6 @@ fn recall_cue_hit_returns_member_with_fields_plumbed() {
         assert!(
             (top.confidence - top.similarity_score).abs() < 1e-6,
             "confidence mirrors similarity_score on the retrieval path"
-        );
-        assert_eq!(
-            top.last_accessed_at_unix_nanos, top.created_at_unix_nanos,
-            "last_accessed mirrors created_at"
         );
         assert!(top.edges.is_none());
         // A plain ENCODE supplies no event time, so the echoed field is
@@ -480,6 +520,113 @@ fn recall_omits_hit_and_exchange_text_when_include_text_is_false() {
             assert_eq!(hit.exchange[0].memory_id, hit.memory_id);
             assert!(hit.exchange[0].text.is_empty());
         }
+    })
+}
+
+#[test]
+fn memories_recall_neighbour_filters() {
+    use std::num::NonZeroUsize;
+
+    use brain_core::{MemoryId, RequestId};
+    use brain_metadata::recovery::memory::{seal_encode_payloads, seal_encode_speaker};
+    use brain_metadata::{LexicalIndexing, RowScope};
+    use brain_planner::executor::ProcessLexicalAnalyzer;
+    use brain_storage::wal::{EncodePayload, Lsn, SpaceEncodePayload};
+
+    run_in_glommio(|| async {
+        let embedder = Arc::new(CountingDispatcher::default());
+        let fix = Fixture::new(embedder.clone());
+        let namespace = fix.published.namespace();
+        let scope = RowScope::new(namespace, fix.space);
+        let anchor = MemoryId::pack(namespace.raw(), 1, 1);
+        let neighbour = MemoryId::pack(namespace.raw(), 2, 1);
+        let keys = InMemoryEntityKeys::new([8; 32]);
+        let (pin, placement) = fix.published.pin_for_fixture_write(fix.space);
+        let (db, pin) = pin
+            .open_clean_pinned(NonZeroUsize::new(1024 * 1024).unwrap())
+            .unwrap();
+        let lexical = LexicalIndexing::new(&ProcessLexicalAnalyzer, &keys);
+        for slot in 1_u64..=10 {
+            let (text, speaker, session) = match slot {
+                1 => ("exchange anchor", Some("ada"), SessionId::from(42)),
+                2 => ("exchange reply", Some("grace"), SessionId::from(42)),
+                _ => ("background memory", None, SessionId::default()),
+            };
+            let id = MemoryId::pack(namespace.raw(), slot, 1);
+            let request_id = RequestId::from(u128::from(slot).to_be_bytes());
+            let vector = MockDispatcher.embed(text).await.unwrap();
+            let sealed = seal_encode_payloads(Some(&keys), scope, id, None, text, &vector).unwrap();
+            let record = SpaceEncodePayload::new(
+                pin.identity(),
+                request_id,
+                EncodePayload {
+                    sealed_speaker: seal_encode_speaker(Some(&keys), scope, id, None, speaker)
+                        .unwrap(),
+                    memory_id: id,
+                    request_id,
+                    space_id: fix.space,
+                    namespace_id: namespace,
+                    session_id: session,
+                    kind: MemoryKind::Episodic,
+                    salience_initial: 0.5,
+                    embedding_model_fp: MockDispatcher.fingerprint(),
+                    sealed_text: sealed.sealed_text,
+                    text_len: sealed.text_len,
+                    sealed_vector: sealed.sealed_vector,
+                    vector_dims: sealed.vector_dims,
+                    edges: Vec::new(),
+                    request_hash: [slot as u8; 32],
+                    response_payload: Vec::new(),
+                    deduplicate: false,
+                    content_hash: None,
+                    occurred_at_unix_nanos: None,
+                    created_at_unix_nanos: fix.created_at + slot,
+                    subject: None,
+                    tier: TrustTier::Observed as u8,
+                },
+            )
+            .unwrap();
+            pin.commit_space_encode_indexed(
+                &db,
+                namespace,
+                placement,
+                Lsn(20 + slot),
+                &record,
+                &keys,
+                Some(&lexical),
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let mut req = recall_req("exchange anchor", 10);
+        let frame = fix.recall(req.clone()).await.unwrap();
+        let hit = frame
+            .memories
+            .iter()
+            .find(|hit| hit.memory_id == anchor.raw())
+            .unwrap();
+        assert!(hit.exchange.iter().any(|member| {
+            member.memory_id == neighbour.raw() && member.speaker.as_deref() == Some("grace")
+        }));
+
+        req.speaker = Some("ada".into());
+        let frame = fix.recall(req.clone()).await.unwrap();
+        assert_eq!(frame.memories.len(), 1);
+        let hit = &frame.memories[0];
+        assert_eq!(hit.memory_id, anchor.raw());
+        assert_eq!(hit.exchange.len(), 1);
+        assert!(hit.exchange[0].matched);
+        assert_eq!(hit.exchange[0].memory_id, anchor.raw());
+
+        req.speaker = None;
+        req.entity = Some([0; 16]);
+        let before = embedder.calls.load(Ordering::Relaxed);
+        assert!(matches!(
+            fix.recall(req).await,
+            Err(OpError::InvalidField { field, .. }) if field == "entity"
+        ));
+        assert_eq!(embedder.calls.load(Ordering::Relaxed), before);
     })
 }
 
@@ -894,7 +1041,7 @@ fn statement_lane_recall(second_lane: bool) {
                         .seal_mention(None, &citation_aad(scope, entity, memory), &[])
                         .unwrap();
                     let citation = MentionCitationRow::new(&spelling, citation, seal);
-                    put_mention_and_citation(&txn, scope, &spelling, &citation).unwrap();
+                    put_mention_and_citation(&txn, scope, None, &spelling, &citation).unwrap();
                 }
                 candidates.push(RankedItem {
                     id: RankedItemId::Statement(id),
@@ -1134,7 +1281,7 @@ fn live_statement_rule_is_shared() {
                         .seal_mention(None, &citation_aad(scope, entity, memory), &[])
                         .unwrap();
                     let citation = MentionCitationRow::new(&spelling, citation, seal);
-                    put_mention_and_citation(&txn, scope, &spelling, &citation).unwrap();
+                    put_mention_and_citation(&txn, scope, None, &spelling, &citation).unwrap();
                 }
                 candidates.push(RankedItem {
                     id: RankedItemId::Statement(id),
@@ -1885,7 +2032,7 @@ fn subject_recall_preserves_scope_and_claim_addressing() {
             (
                 "kind",
                 RecallRequest {
-                    kind_filter: Some(vec![MemoryKindWire::Episodic]),
+                    kinds: vec![MemoryKindWire::Episodic],
                     ..request(QUESTION, NAME)
                 },
             ),
@@ -1945,8 +2092,13 @@ fn subject_recall_preserves_scope_and_claim_addressing() {
                     created_at_unix_nanos: created,
                     space_id: space,
                 };
-                let response =
-                    buffer.record_forget(forget, brain_planner::ForgetOutcome::Tombstoned, 0);
+                let response = buffer.record_forget(
+                    forget,
+                    brain_planner::ForgetOutcome::Tombstoned,
+                    0,
+                    None,
+                    brain_metadata::cascade::ForgetGrace::DEFAULT,
+                );
                 assert!(!response.was_already_forgotten);
                 Ok(())
             })
@@ -2010,5 +2162,358 @@ fn subject_recall_preserves_scope_and_claim_addressing() {
         assert_eq!(hinted.shape_disposition, control.shape_disposition);
         assert_eq!(hinted.claims, control.claims);
         assert_eq!(hinted.claims_next_cursor, control.claims_next_cursor);
+    });
+}
+
+#[test]
+fn memories_recall_row_snapshot_through_recall() {
+    use brain_planner::executor::{ExactRecallInputs, HitRowSource};
+    use brain_planner::query::{
+        AnnTopK, BoundQuery, Fuse, Hydrate, Limit, LogicalPlan, PhysicalPlan, QueryScope,
+        RowPredicateSummary, SpacePlanContext, TxnOverlay, EXACT_RECALL_BUDGET,
+    };
+    use brain_planner::PlannerConfig;
+    use std::cell::RefCell;
+
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let published = &corpus.fixture.published;
+        let space = corpus.fixture.space;
+        let namespace = published.namespace();
+        let model = MockDispatcher.fingerprint();
+        let cue = "planetarium telescope";
+        let mut vector = [0.0; VECTOR_DIM];
+        vector[0] = 1.0;
+        let committed = published.seed_record_with_model(
+            space,
+            MemorySeed {
+                text: cue,
+                kind: MemoryKind::Episodic,
+                session: SessionId::from(42),
+                vector: Some(&vector),
+                subject_keyed: false,
+                file_text: true,
+            },
+            model,
+        );
+        let pending = MemoryId::pack(namespace.raw(), 1000, 1);
+        let row = MemoryMetadata::new_active(
+            pending,
+            namespace,
+            space,
+            SessionId::from(42),
+            1000,
+            1,
+            None,
+            TrustTier::Observed,
+            MemoryKind::Episodic,
+            model,
+            0.5,
+            0,
+            1,
+        );
+        let resident = published.read(space);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let bound = BoundQuery::new(
+            QueryScope::from_authorized(resident.identity()),
+            Some(cue),
+            Some(VECTOR_DIM),
+            RowPredicateSummary::Unfiltered,
+            2,
+            deadline,
+        )
+        .unwrap();
+        let ann = LogicalPlan::AnnTopK(AnnTopK::new(&bound, VECTOR_DIM, 2).unwrap());
+        let fused = LogicalPlan::Fuse(Fuse::new(vec![ann]).unwrap());
+        let ranked = LogicalPlan::TxnOverlay(TxnOverlay::new(fused).unwrap());
+        let limited = LogicalPlan::Limit(Limit::new(ranked, 2).unwrap());
+        let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+        let stats = resident.stats_for(cue, |_| Ok(keys())).unwrap();
+        let config = PlannerConfig::default();
+        let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
+        let plan =
+            PhysicalPlan::lower_exact_recall_planned(&bound, &logical, None, &context).unwrap();
+
+        let calls = RefCell::new(Vec::new());
+        let project = |_: &redb::ReadTransaction, row: &MemoryMetadata, _: Option<&str>, source| {
+            calls.borrow_mut().push((row.memory_id(), source));
+            Ok(())
+        };
+        let mut inputs = ExactRecallInputs::new(cue, Some((model, &vector)), 0.0)
+            .read_at(100)
+            .with_hit_row_projector(&project);
+        inputs
+            .overlay_encode(row, cue.to_owned(), vector, Vec::new(), None)
+            .unwrap();
+        let (hits, _) = resident
+            .execute_exact_recall(
+                plan.plan(),
+                QueryDeadline::new(deadline, Arc::default()),
+                inputs,
+                |_| true,
+                |_| Ok(keys()),
+                false,
+            )
+            .unwrap()
+            .into_parts();
+
+        let ids: Vec<_> = hits
+            .into_iter()
+            .map(|hit| hit.into_parts().0.memory_id())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(
+            ids.iter().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([committed, pending])
+        );
+        let sources = [
+            (committed, HitRowSource::Committed),
+            (pending, HitRowSource::Pending),
+        ];
+        let expected: Vec<_> = ids
+            .into_iter()
+            .map(|id| {
+                sources
+                    .into_iter()
+                    .find(|(source_id, _)| *source_id == id)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(calls.into_inner(), expected);
+    });
+}
+
+#[test]
+fn memories_recall_eligibility_precedes_top_k_pipeline() {
+    use brain_index::RankedItemId;
+    use brain_planner::executor::{ExactRecallInputs, QueryExecutionError, QueryInterrupted};
+    use brain_planner::query::{
+        AnnTopK, BoundQuery, Fuse, Hydrate, LexicalTopK, Limit, LogicalPlan, PhysicalPlan,
+        QueryScope, RowPredicateSummary, SpacePlanContext, TxnOverlay, EXACT_RECALL_BUDGET,
+    };
+    use brain_planner::retrieval::router::Retriever;
+    use brain_planner::PlannerConfig;
+    use brain_storage::SpaceIdentity;
+    use std::sync::atomic::AtomicBool;
+
+    run_in_glommio(|| async {
+        for size in [10, 15] {
+            let corpus = Corpus::new();
+            let published = &corpus.fixture.published;
+            let space = corpus.fixture.space;
+            let namespace = published.namespace();
+            let model = MockDispatcher.fingerprint();
+            let cue = "planetarium telescope";
+            let mut nearest = [0.0; VECTOR_DIM];
+            nearest[0] = 1.0;
+            let mut farther = nearest;
+            farther[1] = 1.0;
+
+            let seed = |text, vector, model| {
+                published.seed_record_with_model(
+                    space,
+                    MemorySeed {
+                        text,
+                        kind: MemoryKind::Episodic,
+                        session: SessionId::from(42),
+                        vector: Some(vector),
+                        subject_keyed: false,
+                        file_text: true,
+                    },
+                    model,
+                )
+            };
+            let rejected = seed(cue, &nearest, model);
+            let committed = seed("planetarium", &farther, model);
+            let vector_only = seed("unrelated", &nearest, model);
+            seed("unrelated", &nearest, model);
+            // Four committed and four overlay rows share the query's model.
+            for _ in 8..size {
+                seed("unrelated", &nearest, [0xCD; 16]);
+            }
+
+            let db = redb::Database::open(corpus.fixture.paths.records()).unwrap();
+            let txn = StatementWriteTransaction::begin(&db, Some(&corpus.maintainers)).unwrap();
+            let scope = corpus.scope();
+            let subject = corpus.entity(&txn, scope, NAME, committed);
+            let statement = corpus.fact(
+                &txn,
+                subject,
+                Corpus::predicate(&txn, scope),
+                rejected,
+                "visiting the planetarium",
+            );
+            txn.commit().unwrap();
+            drop(db);
+
+            let index = LexicalControl(Some(statement));
+            let resident = published.read(space);
+            let generation = resident.identity();
+            let foreign = SpaceIdentity::new(
+                generation.namespace(),
+                space,
+                published
+                    .read(published.space("sibling"))
+                    .identity()
+                    .generation(),
+            )
+            .unwrap();
+            assert_ne!(generation, foreign);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let bound = BoundQuery::new(
+                QueryScope::from_authorized(generation),
+                Some(cue),
+                Some(VECTOR_DIM),
+                RowPredicateSummary::Unfiltered,
+                1,
+                deadline,
+            )
+            .unwrap();
+            let fused = LogicalPlan::Fuse(
+                Fuse::new(vec![
+                    LogicalPlan::AnnTopK(AnnTopK::new(&bound, VECTOR_DIM, 1).unwrap()),
+                    LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 1).unwrap()),
+                ])
+                .unwrap(),
+            );
+            let ranked = LogicalPlan::TxnOverlay(TxnOverlay::new(fused).unwrap());
+            let limited = LogicalPlan::Limit(Limit::new(ranked, 1).unwrap());
+            let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+            let stats = resident.stats_for(cue, |_| Ok(keys())).unwrap();
+            let config = PlannerConfig::default();
+            let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
+            let plan =
+                PhysicalPlan::lower_exact_recall_planned(&bound, &logical, None, &context).unwrap();
+
+            let overlay = MemoryId::pack(namespace.raw(), 1000, 1);
+            let inputs = || {
+                let mut inputs = ExactRecallInputs::new(cue, Some((model, &nearest)), 0.0)
+                    .read_at(100)
+                    .with_statement_search(&index, &[], None);
+                for slot in 1000..1004 {
+                    let id = MemoryId::pack(namespace.raw(), slot, 1);
+                    let row = MemoryMetadata::new_active(
+                        id,
+                        namespace,
+                        space,
+                        SessionId::from(42),
+                        slot,
+                        1,
+                        None,
+                        TrustTier::Observed,
+                        MemoryKind::Episodic,
+                        model,
+                        0.5,
+                        0,
+                        1,
+                    );
+                    let vector = if id == overlay { farther } else { nearest };
+                    inputs
+                        .overlay_encode(row, String::new(), vector, Vec::new(), None)
+                        .unwrap();
+                }
+                inputs
+            };
+            let execute = |inputs, cancelled| {
+                resident.execute_exact_recall(
+                    plan.plan(),
+                    QueryDeadline::new(deadline, Arc::new(AtomicBool::new(cancelled))),
+                    inputs,
+                    |_| true,
+                    |_| Ok(keys()),
+                    true,
+                )
+            };
+
+            let (hits, control) = execute(inputs(), false).unwrap().into_parts();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                hits.into_iter().next().unwrap().into_parts().0.memory_id(),
+                rejected
+            );
+            let control = control.unwrap();
+            let (_, statement_lane) = control.statement_lanes().next().unwrap();
+            assert_eq!(statement_lane.rows_visited(), 1);
+            assert!(!statement_lane.candidates().is_empty());
+
+            let visits = AtomicUsize::new(0);
+            let eligible = |txn: &redb::ReadTransaction, row: &MemoryMetadata| {
+                visits.fetch_add(1, Ordering::Relaxed);
+                let rows = txn.open_table(MEMORIES_TABLE).unwrap();
+                let id = row.memory_id();
+                assert_eq!(
+                    rows.get(id.to_be_bytes()).unwrap().is_some(),
+                    id.slot() < 1000
+                );
+                Ok(id == committed || id == overlay)
+            };
+            let (hits, metrics) = execute(inputs().with_eligibility(generation, &eligible), false)
+                .unwrap()
+                .into_parts();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                hits.into_iter().next().unwrap().into_parts().0.memory_id(),
+                committed
+            );
+            let metrics = metrics.unwrap();
+            assert_eq!(metrics.lanes().count(), 3);
+            for (retriever, lane) in metrics.lanes() {
+                let candidates: BTreeSet<_> = lane
+                    .candidates()
+                    .iter()
+                    .map(|item| {
+                        let RankedItemId::Memory(id) = item.id else {
+                            panic!("unexpected {retriever:?} candidate {:?}", item.id);
+                        };
+                        id
+                    })
+                    .collect();
+                match retriever {
+                    Retriever::Semantic => {
+                        assert_eq!(candidates, BTreeSet::from([committed, overlay]));
+                        assert_eq!(lane.rows_visited(), size);
+                        assert_eq!(lane.predicate_evaluations(), 8);
+                        assert_eq!(lane.predicate_rejections(), 6);
+                        assert_eq!(lane.rows_scored(), 2);
+                        assert_eq!(lane.frame_decodes(), 1);
+                    }
+                    Retriever::Lexical => {
+                        assert_eq!(candidates, BTreeSet::from([committed]));
+                        assert_eq!(lane.posting_entries(), 3);
+                        assert_eq!(lane.predicate_evaluations(), 3);
+                        assert_eq!(lane.predicate_rejections(), 2);
+                    }
+                    Retriever::Statement => {
+                        assert!(candidates.is_empty());
+                        assert_eq!(lane.rows_visited(), 1);
+                    }
+                    other => panic!("unexpected {other:?} lane"),
+                }
+            }
+
+            let before_refusals = visits.load(Ordering::Relaxed);
+            assert!(matches!(
+                execute(inputs().with_eligibility(foreign, &eligible), false),
+                Err(QueryExecutionError::ScopeMismatch)
+            ));
+            assert!(matches!(
+                execute(inputs().with_eligibility(generation, &eligible), true),
+                Err(QueryExecutionError::Interrupted(
+                    QueryInterrupted::Cancelled
+                ))
+            ));
+            assert_eq!(visits.load(Ordering::Relaxed), before_refusals);
+            let refuse = |_: &redb::ReadTransaction, row: &MemoryMetadata| {
+                let id = row.memory_id();
+                if id == vector_only {
+                    return Err(QueryExecutionError::InvalidRecallPlan);
+                }
+                Ok(id == committed || id == overlay)
+            };
+            assert!(matches!(
+                execute(inputs().with_eligibility(generation, &refuse), false),
+                Err(QueryExecutionError::InvalidRecallPlan)
+            ));
+        }
     });
 }

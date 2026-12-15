@@ -579,7 +579,7 @@ mod tests {
         let path = dir.path().join("0000000000.wal");
         let p = path.clone();
         let r1 = sample(1, WalRecordKind::Encode, vec![1; 16]);
-        let r2 = sample(2, WalRecordKind::Forget, vec![2; 8]);
+        let r2 = sample(2, WalRecordKind::Unlink, vec![2; 8]);
         let r3 = sample(3, WalRecordKind::Link, vec![3; 38]);
         let r1c = r1.clone();
         let r2c = r2.clone();

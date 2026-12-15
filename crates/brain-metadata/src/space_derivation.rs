@@ -11,7 +11,8 @@
 //!   withdraws, tombstoned as [`TombstoneReason::ExtractorRetraction`].
 
 use crate::StatementWriteTransaction;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use brain_core::truth::{Currency, Polarity, TrustTier, WriterChannel};
 use brain_core::{
@@ -19,7 +20,13 @@ use brain_core::{
     RelationId, RelationTypeId, RequestId, SessionId, SpaceId, Statement, StatementId,
     StatementKind, StatementObject, StatementValue, SubjectRef, TombstoneReason,
 };
-use brain_storage::{wal::Lsn, SpaceIdentity};
+use brain_storage::{
+    wal::{
+        payload::{QuestionPublicationFailureCode, QuestionPublicationSettlementOutcome},
+        Lsn,
+    },
+    SpaceIdentity,
+};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::entity::duplicates::{
@@ -28,12 +35,12 @@ use crate::entity::duplicates::{
 };
 use crate::entity::ops::{
     entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
-    entity_resolve_or_create, name_tag_of, normalize_name, EntityOpError, MentionWrite,
-    MERGE_REDIRECT_MAX_HOPS,
+    entity_resolve_or_create, name_tag_of, normalize_name, require_live, EntityOpError,
+    MentionWrite, MERGE_REDIRECT_MAX_HOPS,
 };
 use crate::entity::types::{entity_type_lookup, entity_type_lookup_rtxn};
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
-use crate::relation::ops::{relation_create, RelationOpError};
+use crate::relation::ops::{relation_create_with_supersession, RelationOpError};
 use crate::relation::types::{
     relation_type_intern_or_get, relation_type_system_declared, RelationTypeOpError,
 };
@@ -41,14 +48,18 @@ use crate::row_aad::push_hex;
 use crate::schema::predicate::{predicate_id_by_qname, predicate_intern_or_get, PredicateOpError};
 use crate::space_edit::{EntitySpelling, ENTITY_SPELLINGS_MAX, ENTITY_SPELLING_MAX_BYTES};
 use crate::space_entity_vectors::entity_embed_enqueue;
+use crate::space_history::{
+    append_history, HistoryChange, HistoryEvent, HistoryStatement, HistoryStoreError,
+};
+use crate::space_related::{set_related_membership, RelatedAnchor, RelatedIndexError};
 use crate::space_schema::{space_predicate_rule, SpacePredicateRule};
 use crate::space_settlement::{
     apply_transition, FailureCause, Obligation, ProgressChange, SettlementError, Stage, Transition,
     WriteKey,
 };
 use crate::statement::{
-    pack_evidence_ids, statement_create, statement_tombstone, write_statement_rows,
-    StatementOpError,
+    pack_evidence_ids, statement_create_resolved, statement_tombstone, write_statement_rows,
+    CellEnding, StatementOpError,
 };
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::edge::{
@@ -62,11 +73,14 @@ use crate::tables::entity_mention::{
 };
 use crate::tables::entity_type::ENTITY_TYPES_BY_SCOPE_TABLE;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use crate::tables::memory_artifacts::{
+    ArtifactQuestion, ArtifactQuestionAnswer, ArtifactQuestionSource,
+};
+use crate::tables::memory_payload::{open_text_in_write, put_artifact_questions, MemoryKeying};
 use crate::tables::relation::{RelationAttribution, RELATION_METADATA_TABLE};
 use crate::tables::scope::{DeclScope, RowScope, TypeScope};
 use crate::tables::statement::{
-    cell_index_key, statement_from_metadata, OpenStatementRows, StatementMetadata,
-    STATEMENTS_BY_CELL_TABLE,
+    cell_index_key, statement_from_metadata, OpenStatementRows, STATEMENTS_BY_CELL_TABLE,
 };
 
 mod batch;
@@ -76,8 +90,9 @@ pub use batch::{
     SpaceDerivationBatchCheck, MAX_DERIVATIONS_PER_RECORD,
 };
 pub use requeue::{
-    apply_space_derivation_requeue, preview_space_derivation_requeue, DerivationRequeue,
-    DerivationRequeueError, DerivationRequeueOutcome,
+    apply_space_derivation_requeue, preview_space_derivation_requeue, BackfillPairs, BackfillVisit,
+    DerivationRequeue, DerivationRequeueError, DerivationRequeueOutcome,
+    BACKFILL_DRY_RUN_WORKER_ID, BACKFILL_WORKER_ID, MAX_BACKFILL_ATTEMPTS,
 };
 
 pub const MAX_DERIVED_ENTITIES: usize = 64;
@@ -92,6 +107,12 @@ const RETRACTION_CELL_ROWS: usize = 512;
 const MAX_REQUEST_EVIDENCE: usize = 8;
 const RECEIPTS: TableDefinition<[u8; 17], &[u8]> =
     TableDefinition::new("__space_derivation_receipts");
+type QuestionPublicationKey = ([u8; 16], u64);
+const PENDING_QUESTION_PUBLICATIONS: TableDefinition<QuestionPublicationKey, ()> =
+    TableDefinition::new("__pending_question_publications");
+const QUESTION_PUBLICATION_REVISIONS: TableDefinition<[u8; 16], (u64, Option<u8>)> =
+    TableDefinition::new("__question_publication_revisions");
+const QUESTION_PUBLICATION_PAGE_MAX: usize = 64;
 type DerivationSourceKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
 const DERIVED_SOURCES: TableDefinition<DerivationSourceKey, &[u8]> =
     TableDefinition::new("__space_derivation_sources");
@@ -117,6 +138,8 @@ pub enum SpaceDerivationInvalid {
     Occurrence,
     #[error("invalid derived question")]
     Question,
+    #[error("invalid artifact question at ordinal {ordinal}")]
+    ArtifactQuestion { ordinal: u32 },
     #[error("derivation requires a user namespace")]
     SystemNamespace,
     #[error("derivation time must be nonzero")]
@@ -190,7 +213,7 @@ pub enum SpaceDerivationInvalid {
 }
 
 /// Stored derivation data is corrupt or names another owner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum SpaceDerivationCorruption {
     #[error("derivation origin was repeated with different content")]
     ConflictingRepeat,
@@ -200,8 +223,14 @@ pub enum SpaceDerivationCorruption {
     WrongOwner,
     #[error("derivation body encoding is invalid")]
     BodyEncoding,
+    #[error("occurrence assertion for statement {0:?} is unreadable")]
+    OccurrenceStatement(StatementId),
     #[error("a derived id is already in use")]
     IdTaken,
+    #[error("derived history: {0}")]
+    History(#[source] HistoryStoreError),
+    #[error("derived related evidence: {0}")]
+    Related(#[source] RelatedIndexError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -248,12 +277,7 @@ pub enum SpaceDerivationError {
 // Value types.
 // ---------------------------------------------------------------------------
 
-/// A byte range in the original UTF-8 turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SourceSpan {
-    start: u32,
-    end: u32,
-}
+pub use crate::tables::memory_artifacts::SourceSpan;
 
 impl SourceSpan {
     pub fn locate(turn: &str, quote: &str) -> Result<Self, CandidateRefusal> {
@@ -263,31 +287,21 @@ impl SourceSpan {
         let start = turn.find(quote).ok_or(CandidateRefusal::QuoteAbsent)?;
         let end = u32::try_from(start + quote.len()).map_err(|_| CandidateRefusal::InvalidQuote)?;
         let start = u32::try_from(start).map_err(|_| CandidateRefusal::InvalidQuote)?;
-        Ok(Self { start, end })
-    }
-
-    pub fn overlaps(self, other: Self) -> bool {
-        self.start < other.end && other.start < self.end
+        Self::new(start, end).map_err(|_| CandidateRefusal::InvalidQuote)
     }
 
     pub fn shift(self, offset: usize) -> Result<Self, CandidateRefusal> {
         let offset = u32::try_from(offset).map_err(|_| CandidateRefusal::InvalidQuote)?;
-        Ok(Self {
-            start: self
-                .start
-                .checked_add(offset)
-                .ok_or(CandidateRefusal::InvalidQuote)?,
-            end: self
-                .end
-                .checked_add(offset)
-                .ok_or(CandidateRefusal::InvalidQuote)?,
-        })
-    }
-
-    pub fn text(self, turn: &str) -> Option<&str> {
-        (self.start < self.end)
-            .then(|| turn.get(self.start as usize..self.end as usize))
-            .flatten()
+        let range = self.byte_range();
+        let start = range
+            .start
+            .checked_add(offset)
+            .ok_or(CandidateRefusal::InvalidQuote)?;
+        let end = range
+            .end
+            .checked_add(offset)
+            .ok_or(CandidateRefusal::InvalidQuote)?;
+        Self::new(start, end).map_err(|_| CandidateRefusal::InvalidQuote)
     }
 }
 
@@ -687,7 +701,10 @@ impl DerivedStatement {
         answer: SourceSpan,
         extractor: ExtractorId,
     ) -> Result<Self, SpaceDerivationInvalid> {
-        if question.len() <= 1 || question.len() > 256 || !question.ends_with('?') {
+        if question.len() <= 1
+            || question.len() > MAX_ARTIFACT_QUESTION_BYTES
+            || !question.ends_with('?')
+        {
             return Err(SpaceDerivationInvalid::Question);
         }
         let mut statement = Self::new(
@@ -873,6 +890,24 @@ pub struct DerivedGraph {
     relations: Vec<DerivedRelation>,
     retractions: Vec<DerivedRetraction>,
     occurrences: Vec<Vec<u8>>,
+    questions: Vec<DerivedArtifactQuestion>,
+}
+
+const MAX_ARTIFACT_QUESTIONS: usize = 64;
+/// Maximum question text length in UTF-8 bytes accepted by any stage.
+pub const MAX_ARTIFACT_QUESTION_BYTES: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DerivedQuestionSource {
+    Hyde,
+    Turn(StatementId),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DerivedArtifactQuestion {
+    ordinal: u32,
+    source: DerivedQuestionSource,
+    text: String,
 }
 
 impl DerivedGraph {
@@ -934,6 +969,7 @@ impl DerivedGraph {
             relations,
             retractions: Vec::new(),
             occurrences: Vec::new(),
+            questions: Vec::new(),
         })
     }
 
@@ -1004,12 +1040,131 @@ impl DerivedGraph {
         Ok(self)
     }
 
+    pub fn with_questions(
+        self,
+        questions: Vec<ArtifactQuestion>,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        let questions = questions
+            .into_iter()
+            .map(|question| {
+                let source = match question.source {
+                    ArtifactQuestionSource::Hyde => DerivedQuestionSource::Hyde,
+                    ArtifactQuestionSource::Turn => DerivedQuestionSource::Turn(
+                        question
+                            .answer
+                            .ok_or(SpaceDerivationInvalid::ArtifactQuestion {
+                                ordinal: question.ordinal,
+                            })?
+                            .statement_id(),
+                    ),
+                    ArtifactQuestionSource::Templated => {
+                        return Err(SpaceDerivationInvalid::ArtifactQuestion {
+                            ordinal: question.ordinal,
+                        });
+                    }
+                };
+                Ok(DerivedArtifactQuestion {
+                    ordinal: question.ordinal,
+                    source,
+                    text: question.text,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.with_derived_questions(questions)
+    }
+
+    fn with_derived_questions(
+        mut self,
+        mut questions: Vec<DerivedArtifactQuestion>,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        if questions.len() > MAX_ARTIFACT_QUESTIONS {
+            return Err(SpaceDerivationInvalid::TooMany {
+                what: "artifact questions",
+                limit: MAX_ARTIFACT_QUESTIONS,
+            });
+        }
+        questions.sort_unstable_by_key(|question| question.ordinal);
+        for (index, question) in questions.iter().enumerate() {
+            if question.text.trim().is_empty()
+                || question.text.len() > MAX_ARTIFACT_QUESTION_BYTES
+                || (index > 0 && questions[index - 1].ordinal == question.ordinal)
+            {
+                return Err(SpaceDerivationInvalid::ArtifactQuestion {
+                    ordinal: question.ordinal,
+                });
+            }
+        }
+        self.questions = questions;
+        Ok(self)
+    }
+
+    fn artifact_questions(
+        &self,
+        txn: &WriteTransaction,
+        keys: &dyn EntityKeys,
+        memory: MemoryId,
+    ) -> Result<Vec<ArtifactQuestion>, SpaceDerivationError> {
+        let text = if self
+            .questions
+            .iter()
+            .any(|question| matches!(question.source, DerivedQuestionSource::Turn(_)))
+        {
+            open_text_in_write(txn, Some(keys), memory).map_err(payload_error)?
+        } else {
+            None
+        };
+        let text = text
+            .as_deref()
+            .map(|bytes| std::str::from_utf8(bytes))
+            .transpose()
+            .map_err(|_| SpaceDerivationCorruption::BodyEncoding)?;
+        self.questions
+            .iter()
+            .map(|question| {
+                let (source, answer) = match question.source {
+                    DerivedQuestionSource::Hyde => (ArtifactQuestionSource::Hyde, None),
+                    DerivedQuestionSource::Turn(statement_id) => (
+                        ArtifactQuestionSource::Turn,
+                        Some(self.artifact_question_answer(
+                            question.ordinal,
+                            statement_id,
+                            text,
+                        )?),
+                    ),
+                };
+                Ok(ArtifactQuestion {
+                    ordinal: question.ordinal,
+                    source,
+                    text: question.text.clone(),
+                    answer,
+                })
+            })
+            .collect()
+    }
+
+    fn artifact_question_answer(
+        &self,
+        ordinal: u32,
+        statement_id: StatementId,
+        text: Option<&str>,
+    ) -> Result<ArtifactQuestionAnswer, SpaceDerivationInvalid> {
+        let span = self
+            .statements
+            .iter()
+            .find(|statement| statement.id == statement_id)
+            .and_then(|statement| statement.answer)
+            .filter(|span| text.and_then(|text| span.text(text)).is_some())
+            .ok_or(SpaceDerivationInvalid::ArtifactQuestion { ordinal })?;
+        Ok(ArtifactQuestionAnswer::new(span, statement_id))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entities.is_empty()
             && self.statements.is_empty()
             && self.relations.is_empty()
             && self.retractions.is_empty()
             && self.occurrences.is_empty()
+            && self.questions.is_empty()
     }
     pub fn entities(&self) -> &[DerivedEntity] {
         &self.entities
@@ -1039,7 +1194,7 @@ impl DerivedGraph {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DerivationSettlement {
     Graph(DerivedGraph),
-    Abandoned { reason: String },
+    Abandoned { cause: FailureCause, reason: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1144,7 +1299,7 @@ impl SpaceDerivation {
             return Err(SpaceDerivationInvalid::SubjectRequired);
         }
         match &settlement {
-            DerivationSettlement::Abandoned { reason } => {
+            DerivationSettlement::Abandoned { reason, .. } => {
                 if reason.is_empty() {
                     return Err(SpaceDerivationInvalid::EmptyReason);
                 }
@@ -1169,6 +1324,9 @@ impl SpaceDerivation {
                 }
                 if !extraction && !graph.statements.is_empty() {
                     return Err(SpaceDerivationInvalid::EvidenceCount);
+                }
+                if !extraction && !graph.questions.is_empty() {
+                    return Err(SpaceDerivationInvalid::ExtractionOnly { what: "questions" });
                 }
                 if !extraction && !graph.occurrences.is_empty() {
                     return Err(SpaceDerivationInvalid::ExtractionOnly {
@@ -1459,6 +1617,8 @@ const FAILED_MEMORY_WRITES: TableDefinition<[u8; 16], (u64, u32)> =
     TableDefinition::new("__space_settlement_failed_memory_writes");
 const MEMORY_WRITES: TableDefinition<[u8; 16], (u64, u32)> =
     TableDefinition::new("__space_settlement_memory_writes");
+const WRITE_MEMORIES: TableDefinition<(u64, u32), [u8; 16]> =
+    TableDefinition::new("__space_settlement_write_memories");
 
 #[cfg(target_os = "linux")]
 pub fn admit_memory_write(
@@ -1466,6 +1626,7 @@ pub fn admit_memory_write(
     memory_id: MemoryId,
     lsn: Lsn,
     member: u32,
+    at_unix_nanos: u64,
 ) -> Result<(), SettlementError> {
     use redb::ReadableTableMetadata;
 
@@ -1487,10 +1648,33 @@ pub fn admit_memory_write(
             ProgressChange::Accept {
                 obligations: obligations.into(),
             },
-        ),
+        )
+        .with_event_time(at_unix_nanos),
     )?;
     txn.open_table(MEMORY_WRITES)?
         .insert(memory_id.to_be_bytes(), (root.lsn(), root.member()))?;
+    txn.open_table(WRITE_MEMORIES)?
+        .insert((root.lsn(), root.member()), memory_id.to_be_bytes())?;
+    Ok(())
+}
+
+pub fn remove_memory_write_identity(
+    txn: &WriteTransaction,
+    memory_id: MemoryId,
+) -> Result<(), SettlementError> {
+    let id = memory_id.to_be_bytes();
+    let active = txn
+        .open_table(MEMORY_WRITES)?
+        .get(id)?
+        .map(|row| row.value());
+    let failed = txn
+        .open_table(FAILED_MEMORY_WRITES)?
+        .get(id)?
+        .map(|row| row.value());
+    let mut writes = txn.open_table(WRITE_MEMORIES)?;
+    for key in active.into_iter().chain(failed) {
+        writes.remove(key)?;
+    }
     Ok(())
 }
 
@@ -1498,13 +1682,65 @@ pub fn memory_write_root(
     txn: &WriteTransaction,
     memory_id: MemoryId,
 ) -> Result<Option<WriteKey>, SettlementError> {
-    Ok(txn
-        .open_table(MEMORY_WRITES)?
-        .get(memory_id.to_be_bytes())?
-        .map(|row| {
-            let (lsn, member) = row.value();
-            WriteKey::new(lsn, member)
-        }))
+    memory_write_key(&txn.open_table(MEMORY_WRITES)?, memory_id)
+}
+
+pub fn skip_memory_extraction(
+    txn: &WriteTransaction,
+    memory_id: MemoryId,
+    at_unix_nanos: u64,
+) -> Result<(), SettlementError> {
+    let root = memory_write_root(txn, memory_id)?.ok_or(SettlementError::Inconsistent)?;
+    crate::space_settlement::skip_extraction_on_admission(
+        txn,
+        root,
+        memory_obligation(root, memory_id, Stage::Extraction),
+        at_unix_nanos,
+    )
+}
+
+impl WriteKey {
+    /// Look up the memory admitted by this write in the caller's snapshot.
+    pub fn memory_id(self, txn: &ReadTransaction) -> Result<Option<MemoryId>, SettlementError> {
+        let table = match txn.open_table(WRITE_MEMORIES) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let memory_id = table
+            .get((self.lsn(), self.member()))?
+            .map(|row| MemoryId::from_be_bytes(row.value()));
+        Ok(memory_id)
+    }
+
+    /// Look up the write that admitted this memory in the caller's snapshot.
+    pub fn for_memory(
+        txn: &ReadTransaction,
+        memory_id: MemoryId,
+    ) -> Result<Option<Self>, SettlementError> {
+        for definition in [MEMORY_WRITES, FAILED_MEMORY_WRITES] {
+            match txn.open_table(definition) {
+                Ok(table) => {
+                    if let Some(root) = memory_write_key(&table, memory_id)? {
+                        return Ok(Some(root));
+                    }
+                }
+                Err(redb::TableError::TableDoesNotExist(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn memory_write_key(
+    table: &impl ReadableTable<[u8; 16], (u64, u32)>,
+    memory_id: MemoryId,
+) -> Result<Option<WriteKey>, SettlementError> {
+    Ok(table.get(memory_id.to_be_bytes())?.map(|row| {
+        let (lsn, member) = row.value();
+        WriteKey::new(lsn, member)
+    }))
 }
 
 pub fn memory_obligation(root: WriteKey, memory_id: MemoryId, stage: Stage) -> Obligation {
@@ -1527,10 +1763,8 @@ pub fn commit_space_derivation(
     keys: &dyn EntityKeys,
     lsn: Lsn,
 ) -> Result<SpaceDerivationApplied, SpaceDerivationError> {
-    let applied = apply_space_derivation_member(&txn, derivation, keys, lsn, Some(0))?;
-    advance_next_lsn(&txn, lsn)?;
-    txn.commit()?;
-    Ok(applied)
+    let mut applied = commit_space_derivations(txn, std::slice::from_ref(derivation), keys, lsn)?;
+    Ok(applied.pop().expect("one graph derivation was committed"))
 }
 
 /// Moves the generation's next LSN past `lsn`; it never moves back.
@@ -1542,9 +1776,9 @@ fn advance_next_lsn(txn: &WriteTransaction, lsn: Lsn) -> Result<(), SpaceDerivat
 }
 
 /// Writes the derived graph, the extraction queue row removal and the receipt
-/// in `txn`. A refusal leaves the caller's transaction unusable for commit:
-/// the caller drops it. Repeating a recorded origin with the same content
-/// writes nothing; with different content it is corruption.
+/// in `txn`. A speculative check writes no history or related evidence.
+/// On refusal the caller drops the transaction. Repeating a recorded origin
+/// with the same content writes nothing; different content is corruption.
 pub fn apply_space_derivation_in_txn(
     txn: &StatementWriteTransaction,
     derivation: &SpaceDerivation,
@@ -1553,7 +1787,56 @@ pub fn apply_space_derivation_in_txn(
 ) -> Result<SpaceDerivationApplied, SpaceDerivationError> {
     // The planner's speculative apply uses CHECK_LSN and aborts its transaction.
     let member = (lsn != batch::CHECK_LSN).then_some(0);
-    apply_space_derivation_member(txn, derivation, keys, lsn, member)
+    let (applied, history) = apply_space_derivation_member(txn, derivation, keys, lsn, member)?;
+    if member.is_some() {
+        history.append(txn, derivation.derived_at_unix_nanos, lsn)?;
+    }
+    Ok(applied)
+}
+
+#[derive(Default)]
+struct DerivationHistory(BTreeMap<MemoryId, Vec<HistoryEvent>>);
+
+impl DerivationHistory {
+    fn record(&mut self, memory: MemoryId, change: HistoryChange, by_memory: Option<MemoryId>) {
+        self.0.entry(memory).or_default().push(HistoryEvent {
+            change,
+            by_memory,
+            actor: None,
+        });
+    }
+
+    fn extend(&mut self, member: Self) {
+        for (memory, events) in member.0 {
+            self.0.entry(memory).or_default().extend(events);
+        }
+    }
+
+    fn append(
+        self,
+        txn: &StatementWriteTransaction,
+        at: u64,
+        lsn: Lsn,
+    ) -> Result<(), SpaceDerivationError> {
+        for (memory, events) in self.0 {
+            append_history(txn, memory, at, lsn.raw(), &events, txn.history_retention()).map_err(
+                |error| match error {
+                    HistoryStoreError::Table(error) => SpaceDerivationError::Table(error),
+                    HistoryStoreError::Storage(error) => SpaceDerivationError::Storage(error),
+                    other => SpaceDerivationCorruption::History(other).into(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn related_error(error: RelatedIndexError) -> SpaceDerivationError {
+    match error {
+        RelatedIndexError::Table(error) => error.into(),
+        RelatedIndexError::Storage(error) => error.into(),
+        other => SpaceDerivationCorruption::Related(other).into(),
+    }
 }
 
 fn apply_space_derivation_member(
@@ -1562,7 +1845,7 @@ fn apply_space_derivation_member(
     keys: &dyn EntityKeys,
     lsn: Lsn,
     member: Option<u32>,
-) -> Result<SpaceDerivationApplied, SpaceDerivationError> {
+) -> Result<(SpaceDerivationApplied, DerivationHistory), SpaceDerivationError> {
     if lsn.raw() == 0 {
         return Err(SpaceDerivationError::MissingLsn);
     }
@@ -1581,8 +1864,9 @@ fn apply_space_derivation_member(
             return Err(SpaceDerivationCorruption::WrongOwner.into());
         }
         if receipt.body_digest == digest && receipt.origin == derivation.origin {
-            return Ok(SpaceDerivationApplied::settled(
-                SpaceDerivationOutcome::ExactRepeat(receipt),
+            return Ok((
+                SpaceDerivationApplied::settled(SpaceDerivationOutcome::ExactRepeat(receipt)),
+                DerivationHistory::default(),
             ));
         }
         return Err(SpaceDerivationCorruption::ConflictingRepeat.into());
@@ -1605,7 +1889,8 @@ fn apply_space_derivation_member(
                 .map(|root| DerivationProgress {
                     root,
                     memory_id,
-                    operation: WriteKey::new(lsn.raw(), member * 8),
+                    operation: batch::graph_progress_key(lsn, member),
+                    at: derivation.derived_at_unix_nanos,
                 })
         }
         _ => None,
@@ -1616,12 +1901,21 @@ fn apply_space_derivation_member(
             let Some(row) = row else {
                 extraction_queue_remove(txn, memory_id)?;
                 if let Some(progress) = progress {
-                    progress.complete(txn, Stage::Extraction, 0, 0, Vec::new())?;
+                    progress.record(
+                        txn,
+                        0,
+                        ProgressChange::Skip(memory_obligation(
+                            progress.root,
+                            memory_id,
+                            Stage::Extraction,
+                        )),
+                    )?;
                 }
                 receipt.stale = true;
                 write_receipt(txn, key, receipt)?;
-                return Ok(SpaceDerivationApplied::settled(
-                    SpaceDerivationOutcome::Stale(receipt),
+                return Ok((
+                    SpaceDerivationApplied::settled(SpaceDerivationOutcome::Stale(receipt)),
+                    DerivationHistory::default(),
                 ));
             };
             if row.subject() != derivation.subject {
@@ -1632,11 +1926,31 @@ fn apply_space_derivation_member(
         DerivationOrigin::Request { .. } => None,
     };
 
+    let mut has_questions = false;
     let rows = match &derivation.settlement {
         DerivationSettlement::Abandoned { .. } => GraphRows::default(),
         DerivationSettlement::Graph(graph) => {
             let source = source.as_ref().map(|(id, row)| (*id, row));
-            apply_graph(txn, derivation, graph, keys, lsn, scope, source)?
+            if let Some((memory, row)) = source {
+                let keying = MemoryKeying::of_row(scope, row).map_err(payload_error)?;
+                let questions = graph.artifact_questions(txn, keys, memory)?;
+                has_questions = !questions.is_empty();
+                put_artifact_questions(txn, Some(keys), &keying, lsn, questions)
+                    .map_err(payload_error)?;
+                record_question_publication(txn, memory, lsn.raw(), has_questions)?;
+            }
+            apply_graph(
+                txn,
+                derivation,
+                graph,
+                keys,
+                lsn,
+                source,
+                match member {
+                    None => GraphApply::SpeculativeCheck,
+                    Some(_) => GraphApply::Commit,
+                },
+            )?
         }
     };
     // Every resolved entity without a vector waits for one; a merged or
@@ -1648,23 +1962,226 @@ fn apply_space_derivation_member(
         extraction_queue_remove(txn, memory_id)?;
     }
     if let Some(progress) = progress {
-        progress.apply(txn, &derivation.settlement, &rows)?;
+        progress.apply(txn, &derivation.settlement, &rows, has_questions)?;
     }
     receipt.counts = rows.counts;
     write_receipt(txn, key, receipt)?;
-    Ok(SpaceDerivationApplied {
-        outcome: SpaceDerivationOutcome::Applied(receipt),
-        entities: rows.entities,
-        relations: rows.relations,
-        retracted: rows.retracted,
-        documents: rows.documents,
-    })
+    Ok((
+        SpaceDerivationApplied {
+            outcome: SpaceDerivationOutcome::Applied(receipt),
+            entities: rows.entities,
+            relations: rows.relations,
+            retracted: rows.retracted,
+            documents: rows.documents,
+        },
+        rows.history,
+    ))
+}
+
+/// The outcome of settling a committed question publication revision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuestionPublicationOutcome {
+    Settled,
+    StaleRevision,
+    AlreadySettled,
+}
+
+fn publication_failure(outcome: QuestionPublicationSettlementOutcome) -> Option<FailureCause> {
+    use QuestionPublicationFailureCode as Code;
+    match outcome {
+        QuestionPublicationSettlementOutcome::Published => None,
+        QuestionPublicationSettlementOutcome::Failed(code) => Some(match code {
+            Code::PermanentProviderFailure => FailureCause::PermanentProviderFailure,
+            Code::RetryExhausted => FailureCause::RetryExhausted,
+            Code::PublicationFailed => FailureCause::PublicationFailed,
+            Code::InvalidData => FailureCause::InvalidData,
+        }),
+    }
+}
+
+fn failure_cause_code(cause: FailureCause) -> u8 {
+    match cause {
+        FailureCause::PermanentProviderFailure => 1,
+        FailureCause::RetryExhausted => 2,
+        FailureCause::PublicationFailed => 3,
+        FailureCause::InvalidData => 4,
+    }
+}
+
+/// Remove the publication and withdraw its exact revision's open progress.
+pub fn remove_question_publication(
+    txn: &WriteTransaction,
+    memory: MemoryId,
+) -> Result<(), SpaceDerivationError> {
+    let key = memory.to_be_bytes();
+    let mut revisions = txn.open_table(QUESTION_PUBLICATION_REVISIONS)?;
+    if let Some(previous) = revisions.remove(key)? {
+        let (revision, _) = previous.value();
+        txn.open_table(PENDING_QUESTION_PUBLICATIONS)?
+            .remove((key, revision))?;
+        if let Some(root) = memory_write_root(txn, memory).map_err(derivation_settlement_error)? {
+            crate::space_settlement::withdraw_question_vectors(
+                txn,
+                root,
+                question_vector_obligation(memory, revision),
+            )
+            .map_err(derivation_settlement_error)?;
+        }
+    }
+    Ok(())
+}
+
+fn record_question_publication(
+    txn: &WriteTransaction,
+    memory: MemoryId,
+    revision: u64,
+    has_questions: bool,
+) -> Result<(), SpaceDerivationError> {
+    remove_question_publication(txn, memory)?;
+    let key = memory.to_be_bytes();
+    txn.open_table(QUESTION_PUBLICATION_REVISIONS)?
+        .insert(key, (revision, None))?;
+    if has_questions {
+        txn.open_table(PENDING_QUESTION_PUBLICATIONS)?
+            .insert((key, revision), ())?;
+    }
+    Ok(())
+}
+
+impl crate::MetadataDb {
+    /// Page pending publications in (memory, revision) order within this space.
+    /// Pass the last returned pair as the exclusive cursor for the next page.
+    pub fn pending_question_publications(
+        txn: &ReadTransaction,
+        after: Option<(MemoryId, u64)>,
+        limit: usize,
+    ) -> Result<Vec<(MemoryId, u64)>, SpaceDerivationError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let table = match txn.open_table(PENDING_QUESTION_PUBLICATIONS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let lower = after.map_or(Unbounded, |(memory, revision)| {
+            Excluded((memory.to_be_bytes(), revision))
+        });
+        let entries = table.range((lower, Unbounded))?;
+        entries
+            .take(limit.min(QUESTION_PUBLICATION_PAGE_MAX))
+            .map(|entry| {
+                let (key, _) = entry?;
+                let (memory, revision) = key.value();
+                Ok((MemoryId::from_be_bytes(memory), revision))
+            })
+            .collect()
+    }
+
+    /// Read whether the exact committed revision still awaits publication.
+    pub fn question_publication_pending(
+        txn: &ReadTransaction,
+        memory: MemoryId,
+        revision: u64,
+    ) -> Result<bool, SpaceDerivationError> {
+        match txn.open_table(PENDING_QUESTION_PUBLICATIONS) {
+            Ok(table) => Ok(table.get((memory.to_be_bytes(), revision))?.is_some()),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Settle work only for the current revision. The caller rolls back on error.
+    pub fn settle_question_publication(
+        txn: &WriteTransaction,
+        memory: MemoryId,
+        revision: u64,
+        failure: Option<FailureCause>,
+    ) -> Result<QuestionPublicationOutcome, SpaceDerivationError> {
+        let memory = memory.to_be_bytes();
+        let mut revisions = txn.open_table(QUESTION_PUBLICATION_REVISIONS)?;
+        let current = revisions.get(memory)?.map(|entry| entry.value().0);
+        if current != Some(revision) {
+            return Ok(QuestionPublicationOutcome::StaleRevision);
+        }
+        let mut pending = txn.open_table(PENDING_QUESTION_PUBLICATIONS)?;
+        if pending.remove((memory, revision))?.is_none() {
+            return Ok(QuestionPublicationOutcome::AlreadySettled);
+        }
+        if let Some(cause) = failure {
+            revisions.insert(memory, (revision, Some(failure_cause_code(cause))))?;
+        }
+        Ok(QuestionPublicationOutcome::Settled)
+    }
+}
+
+fn settle_question_publication_with_progress(
+    txn: &WriteTransaction,
+    memory: MemoryId,
+    revision: u64,
+    failure: Option<FailureCause>,
+    operation: WriteKey,
+    at: u64,
+) -> Result<(), SpaceDerivationError> {
+    if crate::MetadataDb::settle_question_publication(txn, memory, revision, failure)?
+        != QuestionPublicationOutcome::Settled
+    {
+        return Ok(());
+    }
+    let Some(root) = memory_write_root(txn, memory).map_err(derivation_settlement_error)? else {
+        return Ok(());
+    };
+    let obligation = question_vector_obligation(memory, revision);
+    if !crate::space_settlement::obligation_is_open(txn, root, obligation)
+        .map_err(derivation_settlement_error)?
+    {
+        return Ok(());
+    }
+    let change = match failure {
+        None => ProgressChange::Complete {
+            obligation,
+            count: 1,
+            successors: vec![],
+        },
+        Some(cause) => ProgressChange::Fail { obligation, cause },
+    };
+    let start = batch::publication_start_key(operation);
+    apply_transition(
+        txn,
+        Transition::new(start, root, ProgressChange::Start(obligation)).with_event_time(at),
+    )
+    .map_err(derivation_settlement_error)?;
+    apply_transition(
+        txn,
+        Transition::new(operation, root, change).with_event_time(at),
+    )
+    .map_err(derivation_settlement_error)?;
+    if failure.is_some() {
+        record_failed_memory_write(txn, memory, root)?;
+    }
+    Ok(())
+}
+
+fn record_failed_memory_write(
+    txn: &WriteTransaction,
+    memory: MemoryId,
+    root: WriteKey,
+) -> Result<(), SpaceDerivationError> {
+    let item = memory.to_be_bytes();
+    txn.open_table(FAILED_MEMORY_WRITES)?
+        .insert(item, (root.lsn(), root.member()))?;
+    txn.open_table(MEMORY_WRITES)?.remove(item)?;
+    Ok(())
+}
+
+fn question_vector_obligation(memory: MemoryId, revision: u64) -> Obligation {
+    Obligation::new(Stage::QuestionVectors, memory.to_be_bytes(), revision)
 }
 
 struct DerivationProgress {
     root: WriteKey,
     memory_id: MemoryId,
     operation: WriteKey,
+    at: u64,
 }
 
 impl DerivationProgress {
@@ -1675,8 +2192,11 @@ impl DerivationProgress {
         change: ProgressChange,
     ) -> Result<(), SpaceDerivationError> {
         let operation = WriteKey::new(self.operation.lsn(), self.operation.member() + step);
-        apply_transition(txn, Transition::new(operation, self.root, change))
-            .map_err(derivation_settlement_error)
+        apply_transition(
+            txn,
+            Transition::new(operation, self.root, change).with_event_time(self.at),
+        )
+        .map_err(derivation_settlement_error)
     }
 
     fn complete(
@@ -1705,8 +2225,9 @@ impl DerivationProgress {
         txn: &WriteTransaction,
         settlement: &DerivationSettlement,
         rows: &GraphRows,
+        has_questions: bool,
     ) -> Result<(), SpaceDerivationError> {
-        if let DerivationSettlement::Abandoned { .. } = settlement {
+        if let DerivationSettlement::Abandoned { cause, .. } = settlement {
             let obligation = memory_obligation(self.root, self.memory_id, Stage::Extraction);
             self.record(txn, 0, ProgressChange::Start(obligation))?;
             self.record(
@@ -1714,14 +2235,10 @@ impl DerivationProgress {
                 1,
                 ProgressChange::Fail {
                     obligation,
-                    cause: FailureCause::RetryExhausted,
+                    cause: *cause,
                 },
             )?;
-            let item = self.memory_id.to_be_bytes();
-            txn.open_table(FAILED_MEMORY_WRITES)?
-                .insert(item, (self.root.lsn(), self.root.member()))?;
-            txn.open_table(MEMORY_WRITES)?.remove(item)?;
-            return Ok(());
+            return record_failed_memory_write(txn, self.memory_id, self.root);
         }
 
         let mut publications = Vec::new();
@@ -1747,17 +2264,18 @@ impl DerivationProgress {
                 publications.push(entry);
             }
         }
-        self.complete(
-            txn,
-            Stage::Extraction,
-            0,
-            1,
-            vec![memory_obligation(
-                self.root,
+        let mut successors = vec![memory_obligation(
+            self.root,
+            self.memory_id,
+            Stage::EntityResolution,
+        )];
+        if has_questions {
+            successors.push(question_vector_obligation(
                 self.memory_id,
-                Stage::EntityResolution,
-            )],
-        )?;
+                self.operation.lsn(),
+            ));
+        }
+        self.complete(txn, Stage::Extraction, 0, 1, successors)?;
         self.complete(
             txn,
             Stage::EntityResolution,
@@ -1777,7 +2295,7 @@ impl DerivationProgress {
             publications,
         )?;
         for entry in running_vectors {
-            crate::space_statement_vectors::start_associated_write(txn, self.root, entry)
+            crate::space_statement_vectors::start_associated_write(txn, self.root, entry, self.at)
                 .map_err(derivation_statement_vector_error)?;
         }
         Ok(())
@@ -1813,6 +2331,7 @@ pub fn read_space_derivation_receipt(
 
 #[derive(Default)]
 struct GraphRows {
+    history: DerivationHistory,
     statements: Vec<StatementId>,
     entities: Vec<EntityId>,
     relations: Vec<RelationId>,
@@ -1876,17 +2395,24 @@ fn write_derivation_source(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GraphApply {
+    SpeculativeCheck,
+    Commit,
+}
+
 fn apply_graph(
     txn: &StatementWriteTransaction,
     derivation: &SpaceDerivation,
     graph: &DerivedGraph,
     keys: &dyn EntityKeys,
     lsn: Lsn,
-    scope: RowScope,
     source: Option<(MemoryId, &MemoryMetadata)>,
+    mode: GraphApply,
 ) -> Result<GraphRows, SpaceDerivationError> {
+    let scope = derivation.scope();
     require_unused_ids(txn, graph)?;
-    require_existing_entities(txn, scope, graph)?;
+    require_existing_entities(txn, scope, graph, source.is_none())?;
     for relation in &graph.relations {
         for id in &relation.evidence {
             if active_memory(txn, scope, *id)?.is_none() {
@@ -1897,6 +2423,8 @@ fn apply_graph(
     let at = derivation.derived_at_unix_nanos;
     let space_bytes: [u8; 16] = derivation.identity.space().into();
     let mut counts = DerivedCounts::default();
+    let mut history = DerivationHistory::default();
+    let by_memory = source.map(|(id, _)| id);
     let source_tier = source
         .map(|(_, row)| row.tier())
         .transpose()
@@ -1915,6 +2443,22 @@ fn apply_graph(
         ids
     } else {
         Vec::new()
+    };
+
+    let untyped = if graph
+        .entities
+        .iter()
+        .any(|entity| matches!(entity.resolution, FuzzyVerdict::Attach(_)))
+    {
+        entity_type_lookup(
+            txn,
+            TypeScope::space(scope.namespace_id, scope.space_id_bytes),
+            FALLBACK_ENTITY_TYPE,
+        )
+        .map_err(|e| EntityOpError::Table(table_error(e)))?
+        .map(|definition| definition.id())
+    } else {
+        None
     };
 
     let retraction_only = retraction_only_entities(graph);
@@ -1937,28 +2481,38 @@ fn apply_graph(
             recorded_at_unix_nanos,
             payload,
         };
-        let mut held = None;
-        let mut deleted = false;
-        for &candidate_type in &scope_types {
-            let holder = tag_holder(txn, keys, scope, candidate_type, &entity.spelling)?;
-            let target = match (holder, extraction) {
-                (TagHolder::Direct(id), _) => Some(id),
-                (TagHolder::Merged { id, into }, false) => {
-                    return Err(EntityOpError::Merged { id, into }.into());
-                }
-                (TagHolder::Merged { id, into }, true) => merge_survivor(txn, scope, id, into)?,
-                (TagHolder::Deleted, true) => None,
-                (TagHolder::Vacant | TagHolder::Deleted, _) => continue,
-            };
-            if let Some(id) = target {
-                held = Some(id);
-                break;
+        let mut held = match entity.resolution {
+            FuzzyVerdict::Attach(target)
+                if Some(entity_type) != untyped
+                    && live_entity_of_type(txn, scope, entity_type, target)? =>
+            {
+                Some(target)
             }
-            deleted = true;
-        }
-        if held.is_none() && (deleted || retraction_only) {
-            entities.push(None);
-            continue;
+            _ => None,
+        };
+        if held.is_none() {
+            let mut deleted = false;
+            for &candidate_type in &scope_types {
+                let holder = tag_holder(txn, keys, scope, candidate_type, &entity.spelling)?;
+                let target = match (holder, extraction) {
+                    (TagHolder::Direct(id), _) => Some(id),
+                    (TagHolder::Merged { id, into }, false) => {
+                        return Err(EntityOpError::Merged { id, into }.into());
+                    }
+                    (TagHolder::Merged { id, into }, true) => merge_survivor(txn, scope, id, into)?,
+                    (TagHolder::Deleted, true) => None,
+                    (TagHolder::Vacant | TagHolder::Deleted, _) => continue,
+                };
+                if let Some(id) = target {
+                    held = Some(id);
+                    break;
+                }
+                deleted = true;
+            }
+            if held.is_none() && (deleted || retraction_only) {
+                entities.push(None);
+                continue;
+            }
         }
         let id = match held {
             Some(target) => {
@@ -2000,6 +2554,16 @@ fn apply_graph(
         }
         if let Some((memory_id, _)) = source {
             link_mention(txn, memory_id, id, entity.confidence, at)?;
+            if mode == GraphApply::Commit {
+                set_related_membership(
+                    txn,
+                    scope,
+                    RelatedAnchor::Entity(u128::from_be_bytes(id.to_bytes())),
+                    memory_id,
+                    Some(confidence_strength(entity.confidence)),
+                )
+                .map_err(related_error)?;
+            }
         }
         if let FuzzyVerdict::Propose(candidates) = &entity.resolution {
             counts.proposals += record_proposals(txn, scope, entity_type, id, candidates, at)?;
@@ -2019,16 +2583,10 @@ fn apply_graph(
             let projection: crate::OccurrenceProjection = serde_json::from_slice(encoded)
                 .map_err(|_| SpaceDerivationCorruption::BodyEncoding)?;
             let assertion = projection.assertion();
-            let aad = RowAad::new(
-                derivation.identity.namespace().to_string(),
-                format!(
-                    "occurrence/{}/{}/{:032x}/{}",
-                    derivation.identity.space().0,
-                    derivation.identity.generation(),
-                    u128::from(memory),
-                    assertion.local_id()
-                ),
-                "brain:occurrence",
+            let aad = crate::space_occurrence::occurrence_aad(
+                derivation.identity,
+                memory,
+                assertion.local_id(),
             );
             let seal = match derivation.subject {
                 Some(subject) => MentionSeal::Subject(
@@ -2071,7 +2629,7 @@ fn apply_graph(
                 {
                     if let Some(bytes) =
                         crate::tables::memory_payload::open_text_in_write(txn, Some(keys), target)
-                            .map_err(citation_text_error)?
+                            .map_err(payload_error)?
                     {
                         let turn = std::str::from_utf8(&bytes)
                             .map_err(|_| SpaceDerivationCorruption::BodyEncoding)?;
@@ -2085,7 +2643,7 @@ fn apply_graph(
             crate::space_occurrence::publish(
                 txn,
                 memory,
-                assertion,
+                &projection,
                 &sealed,
                 row.occurred_at_unix_nanos
                     .unwrap_or(row.created_at_unix_nanos),
@@ -2124,7 +2682,21 @@ fn apply_graph(
                     None => continue,
                 },
             };
-            for id in matching_current_claims(txn, scope, subject, predicate, &object, tier)? {
+            for claim in matching_current_claims(txn, scope, subject, predicate, &object, tier)? {
+                let id = claim.id;
+                if mode == GraphApply::Commit && claim.kind == StatementKind::Fact {
+                    let image = Arc::new(HistoryStatement::capture(txn, scope, &claim)?);
+                    let mut seen = HashSet::new();
+                    for entry in &image.evidence {
+                        if seen.insert(entry.memory_id) {
+                            history.record(
+                                entry.memory_id,
+                                HistoryChange::FactRetracted(Arc::clone(&image)),
+                                by_memory,
+                            );
+                        }
+                    }
+                }
                 statement_tombstone(txn, id, TombstoneReason::ExtractorRetraction, at)?;
                 retracted.push(id);
                 counts.retracted += 1;
@@ -2203,12 +2775,32 @@ fn apply_graph(
                 statement.valid_from_unix_nanos = Some(at);
             }
             let occurrence_document = derived.is_occurrence_document();
-            let id = if derived.answer.is_some() || occurrence_document {
+            let ending = if derived.answer.is_some() || occurrence_document {
                 write_statement_rows(txn, scope, derivation.session, &statement)?;
-                statement.id
+                CellEnding::Admitted
             } else {
-                statement_create(txn, scope, derivation.session, &statement, at)?
+                statement_create_resolved(txn, scope, derivation.session, &statement, at)?
             };
+            let id = ending.stored_id(statement.id);
+            if mode == GraphApply::Commit && derived.kind == StatementKind::Fact {
+                history.record(
+                    memory_id,
+                    HistoryChange::FactAdded(id.to_bytes()),
+                    by_memory,
+                );
+                if let CellEnding::Won { superseded, .. } = ending {
+                    for old in superseded {
+                        record_fact_change(
+                            txn,
+                            scope,
+                            old,
+                            &mut history,
+                            HistoryChange::FactSuperseded(old.to_bytes()),
+                            by_memory,
+                        )?;
+                    }
+                }
+            }
             if derived.roles.is_some() || derived.answer.is_some() || occurrence_document {
                 let kind = if derived.answer.is_some() || occurrence_document {
                     QUESTION_SOURCE
@@ -2280,7 +2872,30 @@ fn apply_graph(
             relation.valid_from_unix_nanos = derived.valid_from_unix_nanos;
             relation.valid_to_unix_nanos = derived.valid_to_unix_nanos;
             let attribution = RelationAttribution::Subject { subject, keys };
-            let id = relation_create(txn, scope, &attribution, derivation.session, &relation, at)?;
+            let (id, predecessor) = relation_create_with_supersession(
+                txn,
+                scope,
+                &attribution,
+                derivation.session,
+                &relation,
+                at,
+            )?;
+            if let (GraphApply::Commit, Some(predecessor)) = (mode, predecessor) {
+                let (before, evidence) = predecessor.into_parts();
+                let anchor = RelatedAnchor::Relation(u128::from_be_bytes(before.id));
+                let mut seen = HashSet::new();
+                for memory in evidence.into_iter().map(MemoryId::from_be_bytes) {
+                    if seen.insert(memory) {
+                        history.record(
+                            memory,
+                            HistoryChange::RelationSuperseded(before),
+                            by_memory,
+                        );
+                        set_related_membership(txn, scope, anchor, memory, None)
+                            .map_err(related_error)?;
+                    }
+                }
+            }
             let from_name = entity_name(txn, keys, from)?.unwrap_or_default();
             let to_name = entity_name(txn, keys, to)?.unwrap_or_default();
             let predicate = predicate_intern_or_get(
@@ -2294,7 +2909,31 @@ fn apply_graph(
                 "{from_name} {} {to_name}",
                 derived.relation_type.name().replace('_', " "),
             );
+            let related_strength = if mode == GraphApply::Commit {
+                let table = txn.open_table(RELATION_METADATA_TABLE)?;
+                let row = table
+                    .get(&id.to_bytes())?
+                    .ok_or(RelationOpError::NotFound(id))?;
+                Some(confidence_strength(row.value().confidence))
+            } else {
+                None
+            };
             for &memory in &relation.evidence {
+                if let Some(strength) = related_strength {
+                    history.record(
+                        memory,
+                        HistoryChange::RelationAdded(id.to_bytes()),
+                        by_memory,
+                    );
+                    set_related_membership(
+                        txn,
+                        scope,
+                        RelatedAnchor::Relation(u128::from_be_bytes(id.to_bytes())),
+                        memory,
+                        Some(strength),
+                    )
+                    .map_err(related_error)?;
+                }
                 let row = active_memory(txn, scope, memory)?
                     .ok_or(SpaceDerivationError::EvidenceNotFound(memory))?;
                 let tier = row.tier().map_err(|_| {
@@ -2359,6 +2998,7 @@ fn apply_graph(
     }
 
     Ok(GraphRows {
+        history,
         statements,
         entities: entities.into_iter().flatten().collect(),
         relations,
@@ -2366,6 +3006,35 @@ fn apply_graph(
         documents,
         counts,
     })
+}
+
+fn confidence_strength(confidence: f32) -> u32 {
+    (confidence * 1_000.0).round() as u32
+}
+
+fn record_fact_change(
+    txn: &StatementWriteTransaction,
+    scope: RowScope,
+    id: StatementId,
+    history: &mut DerivationHistory,
+    change: HistoryChange,
+    by_memory: Option<MemoryId>,
+) -> Result<(), SpaceDerivationError> {
+    let table = txn.open_statement_rows()?;
+    let row = table
+        .get(&id.to_bytes())?
+        .ok_or(StatementOpError::NotFound(id))?
+        .value();
+    let statement = statement_from_metadata(&row).ok_or(StatementOpError::DecodeFailed)?;
+    if statement.kind == StatementKind::Fact {
+        for memory in
+            crate::statement::evidence::related_evidence_strengths(txn, scope, &statement.evidence)?
+                .into_keys()
+        {
+            history.record(memory, change.clone(), by_memory);
+        }
+    }
+    Ok(())
 }
 
 /// Per derived entity, whether retractions name it and no statement or
@@ -2398,6 +3067,8 @@ enum TagHolder {
     Deleted,
 }
 
+/// Resolves `spelling`'s name tag in `candidate_type`: the entity holding it,
+/// whether that entity was merged away, or that the tag is vacant or deleted.
 fn tag_holder(
     txn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -2557,7 +3228,7 @@ fn matching_current_claims(
     predicate: brain_core::PredicateId,
     object: &StatementObject,
     tier: TrustTier,
-) -> Result<Vec<StatementId>, SpaceDerivationError> {
+) -> Result<Vec<Statement>, SpaceDerivationError> {
     let subject_bytes = subject.to_bytes();
     let lo = cell_index_key(scope, subject_bytes, predicate.raw(), 1, [0; 16]);
     let hi = cell_index_key(scope, subject_bytes, predicate.raw(), 1, [0xff; 16]);
@@ -2572,9 +3243,10 @@ fn matching_current_claims(
     let statements = txn.open_statement_rows()?;
     let mut matched = Vec::new();
     for id in ids {
-        let Some(row): Option<StatementMetadata> = statements.get(&id)?.map(|g| g.value()) else {
-            continue;
-        };
+        let row = statements
+            .get(&id)?
+            .ok_or(StatementOpError::NotFound(StatementId::from(id)))?
+            .value();
         if row.scope() != scope
             || row.subject_entity_bytes != subject_bytes
             || row.predicate_id != predicate.raw()
@@ -2585,7 +3257,7 @@ fn matching_current_claims(
         }
         let claim = statement_from_metadata(&row).ok_or(StatementOpError::DecodeFailed)?;
         if claim.tier <= tier && retraction_matches(&claim.object, object) {
-            matched.push(claim.id);
+            matched.push(claim);
         }
     }
     Ok(matched)
@@ -2651,9 +3323,7 @@ fn active_memory(
     }))
 }
 
-fn citation_text_error(
-    error: crate::tables::memory_payload::MemoryPayloadError,
-) -> SpaceDerivationError {
+fn payload_error(error: crate::tables::memory_payload::MemoryPayloadError) -> SpaceDerivationError {
     use crate::tables::memory_payload::MemoryPayloadError;
 
     match error {
@@ -2701,6 +3371,7 @@ fn require_existing_entities(
     txn: &WriteTransaction,
     scope: RowScope,
     graph: &DerivedGraph,
+    request: bool,
 ) -> Result<(), SpaceDerivationError> {
     let nodes = graph
         .statements
@@ -2709,10 +3380,15 @@ fn require_existing_entities(
         .chain(graph.relations.iter().flat_map(|r| [r.from, r.to]));
     for node in nodes {
         if let DerivedNode::Existing(id) = node {
-            let live = entity_identity_get_inside_wtxn(txn, id)?.is_some_and(|row| {
-                row.scope() == scope && !row.is_tombstoned() && row.merged_into().is_none()
-            });
-            if !live {
+            let Some(row) = entity_identity_get_inside_wtxn(txn, id)?
+                .filter(|row| row.scope() == scope && !row.is_tombstoned())
+            else {
+                return Err(SpaceDerivationError::EntityNotFound(id));
+            };
+            if row.merged_into().is_some() {
+                if request {
+                    require_live(&row)?;
+                }
                 return Err(SpaceDerivationError::EntityNotFound(id));
             }
         }
@@ -3011,8 +3687,9 @@ fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8>
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&session.raw().to_be_bytes());
     match settlement {
-        DerivationSettlement::Abandoned { reason } => {
+        DerivationSettlement::Abandoned { cause, reason } => {
             out.push(SETTLE_ABANDONED);
+            out.push(failure_cause_code(*cause));
             put_bytes(&mut out, reason.as_bytes());
         }
         DerivationSettlement::Graph(graph) => {
@@ -3068,6 +3745,18 @@ fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8>
                 put_bytes(&mut out, r.predicate.as_str().as_bytes());
                 put_object(&mut out, &r.object);
             }
+            put_len(&mut out, graph.questions.len());
+            for question in &graph.questions {
+                out.extend_from_slice(&question.ordinal.to_be_bytes());
+                match question.source {
+                    DerivedQuestionSource::Hyde => out.push(0),
+                    DerivedQuestionSource::Turn(statement_id) => {
+                        out.push(1);
+                        out.extend_from_slice(&statement_id.to_bytes());
+                    }
+                }
+                put_bytes(&mut out, question.text.as_bytes());
+            }
             if !graph.occurrences.is_empty() {
                 put_len(&mut out, graph.occurrences.len());
                 for occurrence in &graph.occurrences {
@@ -3082,8 +3771,9 @@ fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8>
 fn put_claim_sources(out: &mut Vec<u8>, statement: &DerivedStatement) {
     let put_span = |out: &mut Vec<u8>, span: Option<SourceSpan>| {
         if let Some(span) = span {
-            out.extend_from_slice(&span.start.to_be_bytes());
-            out.extend_from_slice(&span.end.to_be_bytes());
+            let range = span.byte_range();
+            out.extend_from_slice(&range.start.to_be_bytes());
+            out.extend_from_slice(&range.end.to_be_bytes());
         } else {
             out.extend_from_slice(&[0; 8]);
         }
@@ -3173,6 +3863,13 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
     let session = SessionId(r.u64().ok_or_else(corrupt)?);
     let settlement = match r.u8().ok_or_else(corrupt)? {
         SETTLE_ABANDONED => DerivationSettlement::Abandoned {
+            cause: match r.u8().ok_or_else(corrupt)? {
+                1 => FailureCause::PermanentProviderFailure,
+                2 => FailureCause::RetryExhausted,
+                3 => FailureCause::PublicationFailed,
+                4 => FailureCause::InvalidData,
+                _ => return Err(corrupt()),
+            },
             reason: r.string().ok_or_else(corrupt)?,
         },
         tag @ (SETTLE_GRAPH | SETTLE_OCCURRENCE_GRAPH) => {
@@ -3220,24 +3917,27 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
                     is_stateful,
                     event_at,
                 )?;
-                let span = |r: &mut Reader<'_>| -> Option<Option<SourceSpan>> {
-                    let start = r.u32()?;
-                    let end = r.u32()?;
-                    match (start, end) {
-                        (0, 0) => Some(None),
-                        (start, end) if start < end => Some(Some(SourceSpan { start, end })),
-                        _ => None,
-                    }
-                };
+                let span =
+                    |r: &mut Reader<'_>| -> Result<Option<SourceSpan>, SpaceDerivationError> {
+                        let start = r.u32().ok_or_else(corrupt)?;
+                        let end = r.u32().ok_or_else(corrupt)?;
+                        match (start, end) {
+                            (0, 0) => Ok(None),
+                            (start, end) if start < end => {
+                                SourceSpan::new(start, end).map(Some).map_err(|_| corrupt())
+                            }
+                            _ => Err(corrupt()),
+                        }
+                    };
                 match r.u8() {
                     Some(0) => {}
                     Some(1) => {
-                        let actor = span(&mut r).flatten().ok_or_else(corrupt)?;
-                        let predicate = span(&mut r).flatten().ok_or_else(corrupt)?;
-                        let object = span(&mut r).flatten().ok_or_else(corrupt)?;
-                        let place = span(&mut r).ok_or_else(corrupt)?;
-                        let reporter = span(&mut r).ok_or_else(corrupt)?;
-                        let time = match span(&mut r).ok_or_else(corrupt)? {
+                        let actor = span(&mut r)?.ok_or_else(corrupt)?;
+                        let predicate = span(&mut r)?.ok_or_else(corrupt)?;
+                        let object = span(&mut r)?.ok_or_else(corrupt)?;
+                        let place = span(&mut r)?;
+                        let reporter = span(&mut r)?;
+                        let time = match span(&mut r)? {
                             Some(span) => {
                                 let precision = match r.u8() {
                                     Some(0) => TimePrecision::Year,
@@ -3257,7 +3957,7 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
                     }
                     _ => return Err(corrupt()),
                 }
-                if let Some(answer) = span(&mut r).ok_or_else(corrupt)? {
+                if let Some(answer) = span(&mut r)? {
                     let DerivedObject::Text(text) = statement.object else {
                         return Err(corrupt());
                     };
@@ -3309,6 +4009,26 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
                 let object = r.object().ok_or_else(corrupt)?;
                 retractions.push(DerivedRetraction::new(subject, predicate, object)?);
             }
+            let count = r.len().ok_or_else(corrupt)?;
+            if count > MAX_ARTIFACT_QUESTIONS {
+                return Err(corrupt());
+            }
+            let mut questions = Vec::with_capacity(count);
+            for _ in 0..count {
+                let ordinal = r.u32().ok_or_else(corrupt)?;
+                let source = match r.u8().ok_or_else(corrupt)? {
+                    0 => DerivedQuestionSource::Hyde,
+                    1 => DerivedQuestionSource::Turn(StatementId::from_bytes(
+                        r.array().ok_or_else(corrupt)?,
+                    )),
+                    _ => return Err(corrupt()),
+                };
+                questions.push(DerivedArtifactQuestion {
+                    ordinal,
+                    source,
+                    text: r.string().ok_or_else(corrupt)?,
+                });
+            }
             let mut occurrences = Vec::new();
             if tag == SETTLE_OCCURRENCE_GRAPH {
                 let count = r.len().ok_or_else(corrupt)?;
@@ -3324,7 +4044,8 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
             DerivationSettlement::Graph(
                 DerivedGraph::new(entities, statements, relations)?
                     .with_retractions(retractions)?
-                    .with_occurrences(occurrences)?,
+                    .with_occurrences(occurrences)?
+                    .with_derived_questions(questions)?,
             )
         }
         _ => return Err(corrupt()),
@@ -3565,6 +4286,110 @@ mod tests {
         (dir, db, id)
     }
 
+    #[test]
+    fn memories_settlement_producer_extraction_completed_or_skipped() {
+        use crate::space_settlement::{initialize_settlement, read_pipeline, PipelineStageState};
+
+        let (_dir, db, live) = fixture();
+        let missing = memory(2);
+        let cases = [
+            (live, PipelineStageState::Completed),
+            (missing, PipelineStageState::Skipped),
+        ];
+        let txn = db.write_txn().unwrap();
+        initialize_settlement(&txn).unwrap();
+        crate::extraction_queue_enqueue(&txn, missing, AT).unwrap();
+        for (member, (id, _)) in (0u32..).zip(cases) {
+            let root = WriteKey::new(1, member);
+            apply_transition(
+                &txn,
+                Transition::new(
+                    root,
+                    root,
+                    ProgressChange::Accept {
+                        obligations: vec![memory_obligation(root, id, Stage::Extraction)],
+                    },
+                )
+                .with_event_time(AT - 1),
+            )
+            .unwrap();
+            txn.open_table(MEMORY_WRITES)
+                .unwrap()
+                .insert(id.to_be_bytes(), (root.lsn(), root.member()))
+                .unwrap();
+        }
+        txn.commit().unwrap();
+
+        for (member, (id, expected)) in (0u32..).zip(cases) {
+            let derivation = extraction(id, DerivedGraph::new(vec![], vec![], vec![]).unwrap());
+            commit(&db, &derivation, 2 + u64::from(member)).unwrap();
+            let read = db.read_txn().unwrap();
+            let pipeline = read_pipeline(&read, WriteKey::new(1, member))
+                .unwrap()
+                .unwrap();
+            let stage = pipeline.stage(Stage::Extraction).unwrap();
+            assert_eq!(stage.state(), expected);
+            assert_eq!(
+                stage.at_unix_nanos(),
+                Some(derivation.derived_at_unix_nanos())
+            );
+            assert!(pipeline.settled());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_read_row_ports() {
+        use crate::db::SPACE_RECORDS_OWNER_TABLE;
+        use crate::{PublishedSpaceRecords, SpaceRecordsError};
+
+        let (_dir, db, id) = fixture();
+        let missing = memory(2);
+        let before_write = db.read_txn().unwrap();
+        assert_eq!(WriteKey::for_memory(&before_write, id).unwrap(), None);
+
+        let pinned = identity();
+        assert!(matches!(
+            PublishedSpaceRecords::require_snapshot_owner(&before_write, pinned),
+            Err(SpaceRecordsError::MissingOwnerRecord)
+        ));
+        let next_generation = [0x28; 16];
+        let mut owner = [0; 64];
+        owner[..16].copy_from_slice(pinned.namespace().as_bytes());
+        owner[16..32].copy_from_slice(pinned.space().0.as_bytes());
+        owner[32..48].copy_from_slice(pinned.generation().as_bytes());
+
+        let txn = db.write_txn().unwrap();
+        txn.open_table(MEMORY_WRITES)
+            .unwrap()
+            .insert(id.to_be_bytes(), (51, 3))
+            .unwrap();
+        txn.open_table(SPACE_RECORDS_OWNER_TABLE)
+            .unwrap()
+            .insert("generation", owner.as_slice())
+            .unwrap();
+        let write_root = memory_write_root(&txn, id).unwrap();
+        assert_eq!(write_root, Some(WriteKey::new(51, 3)));
+        txn.commit().unwrap();
+
+        let snapshot = db.read_txn().unwrap();
+        owner[32..48].copy_from_slice(&next_generation);
+        let txn = db.write_txn().unwrap();
+        txn.open_table(SPACE_RECORDS_OWNER_TABLE)
+            .unwrap()
+            .insert("generation", owner.as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+
+        assert_eq!(WriteKey::for_memory(&snapshot, id).unwrap(), write_root);
+        assert_eq!(WriteKey::for_memory(&snapshot, missing).unwrap(), None);
+        PublishedSpaceRecords::require_snapshot_owner(&snapshot, pinned).unwrap();
+        assert!(matches!(
+            PublishedSpaceRecords::require_snapshot_owner(&db.read_txn().unwrap(), pinned),
+            Err(SpaceRecordsError::OwnerRecordMismatch)
+        ));
+    }
+
     fn qn(s: &str) -> QualifiedName {
         QualifiedName::parse(s).unwrap()
     }
@@ -3732,6 +4557,7 @@ mod tests {
         let body = encode_body(
             SessionId(1),
             &DerivationSettlement::Abandoned {
+                cause: FailureCause::PermanentProviderFailure,
                 reason: "unavailable".into(),
             },
         );
@@ -3784,6 +4610,41 @@ mod tests {
     }
 
     #[test]
+    fn space_derivation_abandoned_body_rejects_unknown_cause() {
+        let origin = DerivationOrigin::Extraction {
+            memory_id: memory(1),
+        };
+        let keys = keys();
+        let mut body = encode_body(
+            SessionId(1),
+            &DerivationSettlement::Abandoned {
+                cause: FailureCause::PermanentProviderFailure,
+                reason: "provider refused".into(),
+            },
+        );
+        body[size_of::<u64>() + 1] = u8::MAX;
+        let seal = MentionSeal::Subject(
+            keys.seal_subject_payload(SUBJECT, &body_aad(identity(), origin), &body)
+                .unwrap(),
+        );
+        let sealed = rkyv::to_bytes::<rkyv::rancor::Error>(&seal).unwrap();
+        assert!(matches!(
+            SpaceDerivation::open(
+                identity(),
+                NAMESPACE,
+                origin,
+                Some(SUBJECT),
+                AT,
+                &sealed,
+                &keys
+            ),
+            Err(SpaceDerivationError::Corruption(
+                SpaceDerivationCorruption::BodyEncoding
+            ))
+        ));
+    }
+
+    #[test]
     fn space_derivation_abandoned_body_seals_under_space_key_without_subject() {
         let derivation = SpaceDerivation::new(
             identity(),
@@ -3795,6 +4656,7 @@ mod tests {
             SessionId(1),
             AT,
             DerivationSettlement::Abandoned {
+                cause: FailureCause::PermanentProviderFailure,
                 reason: "provider refused".into(),
             },
         )
@@ -4041,6 +4903,7 @@ mod tests {
                 Some(SUBJECT),
                 AT,
                 DerivationSettlement::Abandoned {
+                    cause: FailureCause::InvalidData,
                     reason: String::new()
                 }
             ),
@@ -4167,6 +5030,14 @@ mod tests {
         assert_eq!(memory_document.predicate_name, "met");
         assert_eq!(memory_document.session_id, 4);
         assert_eq!(memory_document.space, identity().space());
+        let relation_document = documents
+            .iter()
+            .find(|document| document.predicate_name == RELATION_DOCUMENT_PREDICATE)
+            .expect("derived relation has a search document");
+        assert_eq!(
+            relation_document.object_text,
+            "Alice Johnson employed by Acme Corporation"
+        );
 
         assert_eq!(len(&db, ENTITIES_TABLE), 2);
         assert_eq!(len(&db, ENTITY_MENTIONS_TABLE), 2);
@@ -4377,6 +5248,7 @@ mod tests {
             SessionId(4),
             AT,
             DerivationSettlement::Abandoned {
+                cause: FailureCause::PermanentProviderFailure,
                 reason: "permanent provider failure".into(),
             },
         )
@@ -4486,6 +5358,1025 @@ mod tests {
             "the latest memory's sighting is the last seen"
         );
         assert_eq!(len(&db, ENTITY_MENTIONS_BY_MEMORY_TABLE), 3);
+    }
+
+    #[test]
+    fn memories_occurrence_statement_reader() {
+        use crate::{
+            memory_occurrence_assertions, OccurrenceAssertion, OccurrenceCandidate, OccurrenceKind,
+            OccurrenceModality, OccurrenceNumber, OccurrencePolarity, OccurrenceProjection,
+            OccurrenceRole, OccurrenceTime, TemporalKind, TimePrecision,
+        };
+
+        let (_dir, db, first) = fixture();
+        let keys = keys();
+        for slot in 2..=10 {
+            seed_memory(&db, memory(slot), Some(SUBJECT));
+        }
+        let other_space = SpaceIdentity::new(
+            identity().namespace(),
+            SpaceId::from([9; 16]),
+            identity().generation(),
+        )
+        .unwrap();
+        let turn = "Zoe reports Alice catalogued 2 gems in Lyon yesterday.";
+        for (memory, count, lsn) in [(first, 2u16, 2), (memory(2), 8, 3)] {
+            let mut projections = Vec::new();
+            let mut statements = Vec::new();
+            let mut expected = Vec::new();
+            for local_id in 0..count {
+                let statement = StatementId::from_bytes(
+                    (u128::from(memory) + (u128::from(local_id) << 64)).to_be_bytes(),
+                );
+                let assertion = OccurrenceAssertion::cite(
+                    OccurrenceCandidate {
+                        local_id,
+                        kind: OccurrenceKind::Occurrence,
+                        predicate: "archive:catalogued".into(),
+                        modality: OccurrenceModality::Asserted,
+                        polarity: OccurrencePolarity::Affirmed,
+                        reporter: Some("Zoe".into()),
+                        evidence: turn.into(),
+                        time: Some(OccurrenceTime {
+                            kind: TemporalKind::Point,
+                            precision: TimePrecision::Day,
+                            raw: "yesterday".into(),
+                            reference_turn: None,
+                            reference_unix_nanos: Some(AT),
+                            start_unix_nanos: Some(AT - 86_400_000_000_000),
+                            end_unix_nanos: None,
+                        }),
+                        numbers: vec![OccurrenceNumber {
+                            value: "2".into(),
+                            unit: Some("gems".into()),
+                            raw: "2 gems".into(),
+                        }],
+                        questions: vec!["Where did Alice catalogue gems?".into()],
+                        plan_status: None,
+                    },
+                    turn,
+                    vec![
+                        (
+                            OccurrenceRole::Actor,
+                            SourceSpan::locate(turn, "Alice").unwrap(),
+                        ),
+                        (
+                            OccurrenceRole::Theme,
+                            SourceSpan::locate(turn, "gems").unwrap(),
+                        ),
+                    ],
+                )
+                .unwrap();
+                statements.push(
+                    DerivedStatement::occurrence_document(
+                        statement,
+                        &assertion,
+                        turn,
+                        ExtractorId::default(),
+                    )
+                    .unwrap(),
+                );
+                projections.push(OccurrenceProjection::new(
+                    statement,
+                    assertion.clone(),
+                    turn,
+                    |_| None,
+                ));
+                expected.push((statement, assertion));
+            }
+            let graph = DerivedGraph::new(vec![], statements, vec![])
+                .unwrap()
+                .with_occurrences(projections)
+                .unwrap();
+            commit(&db, &extraction(memory, graph), lsn).unwrap();
+
+            let read = |space, limit| {
+                let txn = db.read_txn().unwrap();
+                memory_occurrence_assertions(&txn, NAMESPACE, space, memory, limit, &keys)
+            };
+            assert_eq!(read(identity(), usize::MAX).unwrap(), expected);
+            assert!(read(other_space, usize::MAX).unwrap().is_empty());
+            assert!(read(identity(), 0).unwrap().is_empty());
+
+            let txn = db.statement_write_txn().unwrap();
+            crate::space_occurrence::replace_sealed_assertion(&txn, memory, 1, b"invalid").unwrap();
+            txn.commit().unwrap();
+            assert_eq!(read(identity(), 1).unwrap(), expected[..1]);
+            assert!(matches!(
+                read(identity(), 2),
+                Err(SpaceDerivationError::Corruption(
+                    SpaceDerivationCorruption::OccurrenceStatement(id)
+                )) if id == expected[1].0
+            ));
+
+            let txn = db.statement_write_txn().unwrap();
+            crate::space_occurrence::forget(&txn, memory).unwrap();
+            txn.commit().unwrap();
+            assert!(read(identity(), usize::MAX).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn memories_space_derivation_commit_unified() {
+        use brain_storage::wal::payload::{
+            SpaceDerivationEntry, SpaceDerivationOrigin, SpaceDerivationPayload,
+        };
+
+        let (_dir, db, id) = fixture();
+        let keys = keys();
+        let derivation = extraction(
+            id,
+            DerivedGraph::new(vec![], vec![], vec![])
+                .unwrap()
+                .with_questions(vec![ArtifactQuestion {
+                    ordinal: 0,
+                    source: ArtifactQuestionSource::Hyde,
+                    text: "When did Alice return?".into(),
+                    answer: None,
+                }])
+                .unwrap(),
+        );
+        let duplicates = [derivation.clone(), derivation.clone()];
+        assert!(matches!(
+            commit_space_derivations(
+                db.statement_write_txn().unwrap(),
+                &duplicates,
+                &keys,
+                Lsn(2)
+            ),
+            Err(SpaceDerivationError::Invalid(
+                SpaceDerivationInvalid::DuplicateOrigin
+            ))
+        ));
+        assert_eq!(len(&db, RECEIPTS), 0);
+        assert_eq!(len(&db, QUESTION_PUBLICATION_REVISIONS), 0);
+
+        let record = SpaceDerivationPayload::new(
+            identity(),
+            NAMESPACE,
+            AT,
+            vec![
+                SpaceDerivationEntry::new(
+                    SpaceDerivationOrigin::Extraction { memory_id: id },
+                    Some(SUBJECT.to_bytes()),
+                    derivation.seal_body(&keys).unwrap(),
+                )
+                .unwrap(),
+                SpaceDerivationEntry::question_publication_settlement(
+                    id,
+                    2,
+                    QuestionPublicationSettlementOutcome::Failed(
+                        QuestionPublicationFailureCode::RetryExhausted,
+                    ),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let applied =
+            commit_space_derivations(db.statement_write_txn().unwrap(), &record, &keys, Lsn(2))
+                .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(len(&db, RECEIPTS), 1);
+        let snapshot = db.read_txn().unwrap();
+        assert!(!crate::MetadataDb::question_publication_pending(&snapshot, id, 2).unwrap());
+        let revisions = snapshot.open_table(QUESTION_PUBLICATION_REVISIONS).unwrap();
+        assert_eq!(
+            revisions.get(id.to_be_bytes()).unwrap().unwrap().value(),
+            (2, Some(2))
+        );
+    }
+
+    #[test]
+    fn memories_question_publication_settle_replay() {
+        use brain_storage::wal::payload::{SpaceDerivationEntry, SpaceDerivationPayload};
+
+        let (_dir, db, id) = fixture();
+        let txn = db.write_txn().unwrap();
+        record_question_publication(&txn, id, 2, true).unwrap();
+        txn.commit().unwrap();
+
+        let apply = |revision, outcome, lsn| {
+            let record = SpaceDerivationPayload::new(
+                identity(),
+                NAMESPACE,
+                AT,
+                vec![
+                    SpaceDerivationEntry::question_publication_settlement(id, revision, outcome)
+                        .unwrap(),
+                ],
+            )
+            .unwrap();
+            let record = SpaceDerivationPayload::decode(&record.encode()).unwrap();
+            commit_space_derivations(
+                db.statement_write_txn().unwrap(),
+                &record,
+                &keys(),
+                Lsn(lsn),
+            )
+            .unwrap();
+        };
+        let check = |revision, pending, cause| {
+            let txn = db.read_txn().unwrap();
+            assert_eq!(
+                crate::MetadataDb::question_publication_pending(&txn, id, revision).unwrap(),
+                pending
+            );
+            let revisions = txn.open_table(QUESTION_PUBLICATION_REVISIONS).unwrap();
+            assert_eq!(
+                revisions.get(id.to_be_bytes()).unwrap().unwrap().value(),
+                (revision, cause)
+            );
+        };
+
+        use QuestionPublicationSettlementOutcome::{Failed, Published};
+        let failure = Failed(QuestionPublicationFailureCode::RetryExhausted);
+        apply(2, failure, 3);
+        check(2, false, Some(2));
+        apply(2, failure, 3);
+        apply(2, Failed(QuestionPublicationFailureCode::InvalidData), 4);
+        check(2, false, Some(2));
+
+        let txn = db.write_txn().unwrap();
+        record_question_publication(&txn, id, 5, true).unwrap();
+        txn.commit().unwrap();
+        apply(2, failure, 3);
+        check(5, true, None);
+        apply(5, Published, 6);
+        check(5, false, None);
+    }
+
+    #[test]
+    fn memories_question_vector_progress_durable() {
+        use crate::space_settlement::{initialize_settlement, read_pipeline, PipelineStageState};
+        use crate::MetadataDb;
+        use brain_storage::wal::payload::{
+            SpaceDerivationEntry, SpaceDerivationOrigin, SpaceDerivationPayload,
+        };
+
+        let (dir, db, published) = fixture();
+        let failed = memory(2);
+        let empty = memory(3);
+        seed_memory(&db, failed, Some(SUBJECT));
+        seed_memory(&db, empty, Some(SUBJECT));
+
+        let txn = db.write_txn().unwrap();
+        initialize_settlement(&txn).unwrap();
+        for (member, id) in (0u32..).zip([published, failed, empty]) {
+            let root = WriteKey::new(1, member);
+            apply_transition(
+                &txn,
+                Transition::new(
+                    root,
+                    root,
+                    ProgressChange::Accept {
+                        obligations: vec![memory_obligation(root, id, Stage::Extraction)],
+                    },
+                )
+                .with_event_time(AT - 1),
+            )
+            .unwrap();
+            txn.open_table(MEMORY_WRITES)
+                .unwrap()
+                .insert(id.to_be_bytes(), (root.lsn(), root.member()))
+                .unwrap();
+        }
+        txn.commit().unwrap();
+
+        let with_question = |id| {
+            extraction(
+                id,
+                DerivedGraph::new(vec![], vec![], vec![])
+                    .unwrap()
+                    .with_questions(vec![ArtifactQuestion {
+                        ordinal: 0,
+                        source: ArtifactQuestionSource::Hyde,
+                        text: "When did Alice return?".into(),
+                        answer: None,
+                    }])
+                    .unwrap(),
+            )
+        };
+        commit_space_derivations(
+            db.statement_write_txn().unwrap(),
+            &[with_question(published), with_question(failed)],
+            &keys(),
+            Lsn(2),
+        )
+        .unwrap();
+
+        let read_progress = |db: &MetadataDb, id| {
+            let txn = db.read_txn().unwrap();
+            let root = WriteKey::for_memory(&txn, id).unwrap().unwrap();
+            read_pipeline(&txn, root).unwrap().unwrap()
+        };
+        let assert_pending = |db: &MetadataDb| {
+            let txn = db.read_txn().unwrap();
+            assert_eq!(
+                MetadataDb::pending_question_publications(&txn, None, 5).unwrap(),
+                vec![(published, 2), (failed, 2)]
+            );
+            for id in [published, failed] {
+                let pipeline = read_progress(db, id);
+                assert!(!pipeline.settled());
+                assert_eq!(
+                    pipeline.stage(Stage::Extraction).unwrap().state(),
+                    PipelineStageState::Queued
+                );
+            }
+        };
+        assert_pending(&db);
+        drop(db);
+        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        assert_pending(&db);
+
+        let at = AT + 10;
+        let empty_derivation =
+            extraction(empty, DerivedGraph::new(vec![], vec![], vec![]).unwrap());
+        let record = SpaceDerivationPayload::new(
+            identity(),
+            NAMESPACE,
+            at,
+            vec![
+                SpaceDerivationEntry::new(
+                    SpaceDerivationOrigin::Extraction { memory_id: empty },
+                    Some(SUBJECT.to_bytes()),
+                    empty_derivation.seal_body(&keys()).unwrap(),
+                )
+                .unwrap(),
+                SpaceDerivationEntry::question_publication_settlement(
+                    published,
+                    2,
+                    QuestionPublicationSettlementOutcome::Published,
+                )
+                .unwrap(),
+                SpaceDerivationEntry::question_publication_settlement(
+                    failed,
+                    2,
+                    QuestionPublicationSettlementOutcome::Failed(
+                        QuestionPublicationFailureCode::RetryExhausted,
+                    ),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let record = SpaceDerivationPayload::decode(&record.encode()).unwrap();
+        for _ in 0..2 {
+            commit_space_derivations(db.statement_write_txn().unwrap(), &record, &keys(), Lsn(3))
+                .unwrap();
+        }
+
+        drop(db);
+        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        let published = read_progress(&db, published);
+        assert!(published.settled());
+        let stage = published.stage(Stage::Extraction).unwrap();
+        assert_eq!(stage.state(), PipelineStageState::Completed);
+        assert_eq!(stage.at_unix_nanos(), Some(at));
+
+        let failed = read_progress(&db, failed);
+        let failure = failed.failure().unwrap();
+        assert_eq!(failure.stage(), Stage::Extraction.reported());
+        assert_eq!(failure.cause(), FailureCause::RetryExhausted);
+        let stage = failed.stage(Stage::Extraction).unwrap();
+        assert_eq!(
+            stage.state(),
+            PipelineStageState::Failed(FailureCause::RetryExhausted)
+        );
+        assert_eq!(stage.at_unix_nanos(), Some(at));
+
+        let empty = read_progress(&db, empty);
+        assert!(empty.settled());
+        assert!(empty.stage(Stage::QuestionVectors).is_none());
+        let txn = db.read_txn().unwrap();
+        assert!(MetadataDb::pending_question_publications(&txn, None, 5)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn memories_question_vector_progress_closed_on_forget() {
+        use crate::space_settlement::{
+            initialize_settlement, obligation_is_open, read_events, read_pipeline, read_status,
+            PipelineStageState, WriteEvent,
+        };
+        use crate::MetadataDb;
+        use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
+
+        let (dir, db, id) = fixture();
+        for slot in 2..=10 {
+            seed_memory(&db, memory(slot), Some(SUBJECT));
+        }
+        let root = WriteKey::new(1, 0);
+        let txn = db.write_txn().unwrap();
+        initialize_settlement(&txn).unwrap();
+        apply_transition(
+            &txn,
+            Transition::new(
+                root,
+                root,
+                ProgressChange::Accept {
+                    obligations: vec![memory_obligation(root, id, Stage::Extraction)],
+                },
+            )
+            .with_event_time(AT - 1),
+        )
+        .unwrap();
+        txn.open_table(MEMORY_WRITES)
+            .unwrap()
+            .insert(id.to_be_bytes(), (root.lsn(), root.member()))
+            .unwrap();
+        txn.commit().unwrap();
+
+        let graph = DerivedGraph::new(vec![], vec![], vec![])
+            .unwrap()
+            .with_questions(vec![ArtifactQuestion {
+                ordinal: 0,
+                source: ArtifactQuestionSource::Hyde,
+                text: "When did Alice return?".into(),
+                answer: None,
+            }])
+            .unwrap();
+        commit(&db, &extraction(id, graph), 2).unwrap();
+
+        let assert_publication = |db: &MetadataDb, pending| {
+            let txn = db.read_txn().unwrap();
+            assert_eq!(
+                MetadataDb::question_publication_pending(&txn, id, 2).unwrap(),
+                pending
+            );
+        };
+        let vectors = question_vector_obligation(id, 2);
+        let assert_progress = |db: &MetadataDb, open| {
+            let txn = db.write_txn().unwrap();
+            assert_eq!(obligation_is_open(&txn, root, vectors).unwrap(), open);
+            drop(txn);
+            let txn = db.read_txn().unwrap();
+            let status = read_status(&txn).unwrap();
+            let counts = status.counts(Stage::Extraction.reported());
+            assert_eq!((counts.queued(), counts.running()), (u64::from(open), 0));
+            assert_eq!(status.failed_writes(), 0);
+            let pipeline = read_pipeline(&txn, root).unwrap().unwrap();
+            assert_eq!(
+                pipeline.stage(Stage::QuestionVectors).unwrap().state(),
+                if open {
+                    PipelineStageState::Queued
+                } else {
+                    PipelineStageState::Skipped
+                }
+            );
+            assert!(!root.extraction_was_skipped(&txn).unwrap());
+            let (_, events) = read_events(&txn, 0, 32).unwrap().into_parts();
+            assert_eq!(
+                events
+                    .into_iter()
+                    .filter(
+                        |item| item.write() == root && item.event() == WriteEvent::Skipped(vectors)
+                    )
+                    .count(),
+                usize::from(!open)
+            );
+        };
+        assert_publication(&db, true);
+        assert_progress(&db, true);
+
+        let forget = ForgetPayload {
+            memory_id: id,
+            request_id: RequestId(uuid::Uuid::from_bytes(id.to_be_bytes())),
+            space_id: identity().space(),
+            namespace_id: NAMESPACE,
+            mode: ForgetMode::Soft,
+            reason: ForgetReason::ClientRequest,
+        };
+        let txn = db.write_txn().unwrap();
+        db.forget_memory_in_txn(&txn, 3, AT + 1, &forget).unwrap();
+        txn.commit().unwrap();
+        assert_publication(&db, false);
+        assert_progress(&db, false);
+
+        drop(db);
+        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        assert_publication(&db, false);
+        assert_progress(&db, false);
+    }
+
+    #[test]
+    fn memories_question_publication_ledger() {
+        use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
+
+        let (dir, db, first) = fixture();
+        let with_question = |id| {
+            extraction(
+                id,
+                DerivedGraph::new(vec![], vec![], vec![])
+                    .unwrap()
+                    .with_questions(vec![ArtifactQuestion {
+                        ordinal: 0,
+                        source: ArtifactQuestionSource::Hyde,
+                        text: "When did Alice return?".into(),
+                        answer: None,
+                    }])
+                    .unwrap(),
+            )
+        };
+        let first_derivation = with_question(first);
+        commit(&db, &first_derivation, 2).unwrap();
+        drop(db);
+        let db = crate::MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        let page = |after, limit| {
+            let txn = db.read_txn().unwrap();
+            crate::MetadataDb::pending_question_publications(&txn, after, limit).unwrap()
+        };
+        assert_eq!(page(None, 1), vec![(first, 2)]);
+        assert!(page(Some((first, 2)), 1).is_empty());
+        let batch: Vec<_> = (2..=10)
+            .map(|slot| {
+                let id = memory(slot);
+                seed_memory(&db, id, Some(SUBJECT));
+                with_question(id)
+            })
+            .collect();
+        commit_space_derivations(
+            db.statement_write_txn().unwrap(),
+            batch.as_slice(),
+            &keys(),
+            Lsn(3),
+        )
+        .unwrap();
+        assert_eq!(page(None, 1), vec![(first, 2)]);
+        assert_eq!(page(Some((first, 2)), 1), vec![(memory(2), 3)]);
+        assert_eq!(page(None, 64).len(), 10);
+
+        use QuestionPublicationOutcome::{AlreadySettled, Settled, StaleRevision};
+
+        let txn = db.write_txn().unwrap();
+        let settle = |id, revision, failure| {
+            crate::MetadataDb::settle_question_publication(&txn, id, revision, failure).unwrap()
+        };
+        assert_eq!(settle(first, 1, None), StaleRevision);
+        assert_eq!(settle(first, 2, None), Settled);
+        assert_eq!(settle(first, 2, None), AlreadySettled);
+        assert_eq!(settle(first, 1, None), StaleRevision);
+        for id in [memory(2), memory(4)] {
+            assert_eq!(settle(id, 3, Some(FailureCause::RetryExhausted)), Settled);
+        }
+        txn.commit().unwrap();
+
+        let replay = commit(&db, &first_derivation, 2).unwrap();
+        assert!(matches!(
+            replay.outcome(),
+            SpaceDerivationOutcome::ExactRepeat(_)
+        ));
+        let replay = commit_space_derivations(
+            db.statement_write_txn().unwrap(),
+            batch.as_slice(),
+            &keys(),
+            Lsn(3),
+        )
+        .unwrap();
+        assert!(replay
+            .iter()
+            .all(|member| matches!(member.outcome(), SpaceDerivationOutcome::ExactRepeat(_))));
+        assert_eq!(page(None, 64).len(), 7);
+        assert_eq!(page(None, 1), vec![(memory(3), 3)]);
+        let state = |id: MemoryId| {
+            let txn = db.read_txn().unwrap();
+            let revisions = txn.open_table(QUESTION_PUBLICATION_REVISIONS).unwrap();
+            revisions
+                .get(id.to_be_bytes())
+                .unwrap()
+                .map(|row| row.value())
+        };
+        assert_eq!(state(memory(2)), Some((3, Some(2))));
+
+        // Allow a new extraction commit for this fixture memory.
+        let txn = db.write_txn().unwrap();
+        txn.open_table(RECEIPTS)
+            .unwrap()
+            .remove(
+                DerivationOrigin::Extraction {
+                    memory_id: memory(2),
+                }
+                .key(),
+            )
+            .unwrap();
+        txn.commit().unwrap();
+        let applied = commit(&db, &with_question(memory(2)), 4).unwrap();
+        assert!(matches!(
+            applied.outcome(),
+            SpaceDerivationOutcome::Applied(_)
+        ));
+        assert_eq!(state(memory(2)), Some((4, None)));
+        let txn = db.write_txn().unwrap();
+        assert_eq!(
+            crate::MetadataDb::settle_question_publication(&txn, memory(2), 3, None).unwrap(),
+            StaleRevision,
+        );
+        txn.commit().unwrap();
+        assert_eq!(page(None, 1), vec![(memory(2), 4)]);
+
+        let txn = db.write_txn().unwrap();
+        for (id, mode) in [(memory(3), ForgetMode::Soft), (memory(4), ForgetMode::Hard)] {
+            let forget = ForgetPayload {
+                memory_id: id,
+                request_id: RequestId(uuid::Uuid::from_bytes(id.to_be_bytes())),
+                space_id: identity().space(),
+                namespace_id: NAMESPACE,
+                mode,
+                reason: ForgetReason::ClientRequest,
+            };
+            db.forget_memory_in_txn(&txn, 5, AT + 1, &forget).unwrap();
+        }
+        txn.commit().unwrap();
+        assert_eq!(state(memory(3)), None);
+        assert_eq!(state(memory(4)), None);
+        let txn = db.read_txn().unwrap();
+        assert!(!crate::MetadataDb::question_publication_pending(&txn, memory(3), 3).unwrap());
+        assert!(crate::MetadataDb::question_publication_pending(&txn, memory(2), 4).unwrap());
+    }
+
+    #[test]
+    fn memories_question_section() {
+        use crate::tables::memory_artifacts::{ArtifactSection, ArtifactSectionData};
+        use crate::tables::memory_payload::{put_text, ArtifactReader};
+
+        let (_dir, db, id) = fixture();
+        let keys = keys();
+        let graph = || DerivedGraph::new(vec![], vec![], vec![]).unwrap();
+        let question = |ordinal, source, text: &str| ArtifactQuestion {
+            ordinal,
+            source,
+            text: text.to_owned(),
+            answer: None,
+        };
+        let read = || {
+            let txn = db.read_txn().unwrap();
+            let reader = ArtifactReader::open(&txn, Some(&keys), scope()).unwrap();
+            let revision = reader.questions_revision(id).unwrap();
+            let page = reader.section(id, ArtifactSection::Questions, 64).unwrap();
+            let questions = page.map(|page| {
+                let ArtifactSectionData::Questions(questions) = page.data else {
+                    panic!("expected Questions section");
+                };
+                assert_eq!(page.total, questions.len());
+                serde_json::to_value(questions).unwrap()
+            });
+            (revision, questions)
+        };
+
+        let oversized = "x".repeat(MAX_ARTIFACT_QUESTION_BYTES + 1);
+        for text in ["", "   ", oversized.as_str()] {
+            assert!(matches!(
+                graph().with_questions(vec![question(9, ArtifactQuestionSource::Hyde, text)]),
+                Err(SpaceDerivationInvalid::ArtifactQuestion { ordinal: 9 })
+            ));
+        }
+        assert_eq!(read(), (None, None));
+        assert_eq!(len(&db, RECEIPTS), 0);
+        assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 1);
+
+        let prior = db.write_txn().unwrap();
+        let keying = crate::tables::memory_payload::keying_in_write(&prior, scope(), id).unwrap();
+        put_artifact_questions(
+            &prior,
+            Some(&keys),
+            &keying,
+            Lsn(1),
+            vec![question(3, ArtifactQuestionSource::Hyde, "Old question?")],
+        )
+        .unwrap();
+        let text = "She returned on Monday.";
+        put_text(&prior, Some(&keys), scope(), id, text.as_bytes()).unwrap();
+        prior.commit().unwrap();
+
+        let turn_question = "When did she return?";
+        let span = SourceSpan::locate(text, "Monday").unwrap();
+        let statement_id = StatementId::from_bytes([0x65; 16]);
+        let statement = DerivedStatement::question(
+            statement_id,
+            turn_question.into(),
+            span,
+            ExtractorId::default(),
+        )
+        .unwrap();
+        let questions = vec![
+            question(0, ArtifactQuestionSource::Hyde, "Where did Alice go?"),
+            ArtifactQuestion {
+                answer: Some(ArtifactQuestionAnswer::new(span, statement_id)),
+                ..question(1, ArtifactQuestionSource::Turn, turn_question)
+            },
+            question(2, ArtifactQuestionSource::Hyde, "Who met Alice?"),
+        ];
+        let expected = serde_json::to_value(&questions).unwrap();
+        let derivation = extraction(
+            id,
+            DerivedGraph::new(vec![], vec![statement], vec![])
+                .unwrap()
+                .with_questions(questions)
+                .unwrap(),
+        );
+        let sealed = derivation.seal_body(&keys).unwrap();
+        let decoded = SpaceDerivation::open(
+            derivation.identity(),
+            derivation.namespace(),
+            derivation.origin(),
+            derivation.subject(),
+            derivation.derived_at_unix_nanos(),
+            &sealed,
+            &keys,
+        )
+        .unwrap();
+        assert_eq!(decoded, derivation);
+        commit(&db, &decoded, 2).unwrap();
+        assert_eq!(read(), (Some(2), Some(expected.clone())));
+
+        let replay = commit(&db, &derivation, 3).unwrap();
+        assert!(matches!(
+            replay.outcome(),
+            SpaceDerivationOutcome::ExactRepeat(_)
+        ));
+        assert_eq!(read(), (Some(2), Some(expected)));
+        assert_eq!(len(&db, RECEIPTS), 1);
+        assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 0);
+    }
+
+    #[test]
+    fn memories_question_answer_range() {
+        use crate::tables::memory_artifacts::{ArtifactSection, ArtifactSectionData};
+        use crate::tables::memory_payload::{put_text, ArtifactReader};
+
+        let (_dir, db, id) = fixture();
+        let keys = keys();
+        let text = "Alice visited Zürich and Paris.";
+        let txn = db.write_txn().unwrap();
+        put_text(&txn, Some(&keys), scope(), id, text.as_bytes()).unwrap();
+        txn.commit().unwrap();
+        let span = SourceSpan::locate(text, "Zürich").unwrap();
+        let statement_id = StatementId::from_bytes([0x65; 16]);
+        let question = "Where did Alice go?";
+        let other_span = SourceSpan::locate(text, "Paris").unwrap();
+        let other_id = StatementId::from_bytes([0x66; 16]);
+        let make_derivation = |span, linked_id| {
+            let statements = [(statement_id, span), (other_id, other_span)]
+                .into_iter()
+                .map(|(id, span)| {
+                    DerivedStatement::question(id, question.into(), span, ExtractorId::default())
+                        .unwrap()
+                })
+                .collect();
+            let graph = DerivedGraph::new(vec![], statements, vec![])
+                .unwrap()
+                .with_questions(vec![
+                    ArtifactQuestion {
+                        ordinal: 0,
+                        source: ArtifactQuestionSource::Hyde,
+                        text: "Who travelled?".into(),
+                        answer: None,
+                    },
+                    ArtifactQuestion {
+                        ordinal: 1,
+                        source: ArtifactQuestionSource::Turn,
+                        text: question.into(),
+                        answer: Some(ArtifactQuestionAnswer::new(span, linked_id)),
+                    },
+                    ArtifactQuestion {
+                        ordinal: 2,
+                        source: ArtifactQuestionSource::Turn,
+                        text: question.into(),
+                        answer: Some(ArtifactQuestionAnswer::new(other_span, other_id)),
+                    },
+                ])
+                .unwrap();
+            let derivation = extraction(id, graph);
+            let sealed = derivation.seal_body(&keys).unwrap();
+            SpaceDerivation::open(
+                derivation.identity(),
+                derivation.namespace(),
+                derivation.origin(),
+                derivation.subject(),
+                derivation.derived_at_unix_nanos(),
+                &sealed,
+                &keys,
+            )
+            .unwrap()
+        };
+
+        let read = || {
+            let txn = db.read_txn().unwrap();
+            let reader = ArtifactReader::open(&txn, Some(&keys), scope()).unwrap();
+            let revision = reader.questions_revision(id).unwrap();
+            let page = reader.section(id, ArtifactSection::Questions, 64).unwrap();
+            (revision, page)
+        };
+        for invalid in [
+            make_derivation(span.shift(text.len()).unwrap(), statement_id),
+            make_derivation(span, StatementId::from_bytes([0x67; 16])),
+        ] {
+            assert!(matches!(
+                commit(&db, &invalid, 2),
+                Err(SpaceDerivationError::Invalid(
+                    SpaceDerivationInvalid::ArtifactQuestion { ordinal: 1 }
+                ))
+            ));
+            assert!(matches!(read(), (None, None)));
+            assert_eq!(len(&db, DERIVED_SOURCES), 0);
+            assert_eq!(statement_len(&db), 0);
+            assert_eq!(len(&db, RECEIPTS), 0);
+            assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 1);
+        }
+
+        let valid = make_derivation(span, statement_id);
+        let committed = commit(&db, &valid, 3).unwrap();
+        assert!(matches!(
+            committed.outcome(),
+            SpaceDerivationOutcome::Applied(_)
+        ));
+        let assert_committed = || {
+            let (revision, page) = read();
+            assert_eq!(revision, Some(3));
+            let page = page.unwrap();
+            assert_eq!(page.total, 3);
+            let ArtifactSectionData::Questions(questions) = page.data else {
+                panic!("expected Questions section");
+            };
+            assert_eq!(questions.len(), 3);
+            assert!(matches!(questions[0].source, ArtifactQuestionSource::Hyde));
+            assert_eq!(questions[0].answer, None);
+            assert_eq!(questions[1].ordinal, 1);
+            assert_eq!(questions[1].text, question);
+            assert!(matches!(questions[1].source, ArtifactQuestionSource::Turn));
+            let answer = questions[1].answer.unwrap();
+            assert_eq!(answer.span().byte_range(), 14..21);
+            assert_eq!(answer.span().text(text), Some("Zürich"));
+            assert_eq!(answer.statement_id(), statement_id);
+            assert_eq!(questions[2].ordinal, 2);
+            assert_eq!(questions[2].text, question);
+            assert!(matches!(questions[2].source, ArtifactQuestionSource::Turn));
+            let other_answer = questions[2].answer.unwrap();
+            assert_eq!(other_answer.span().text(text), Some("Paris"));
+            assert_eq!(other_answer.statement_id(), other_id);
+            let txn = db.read_txn().unwrap();
+            assert_eq!(
+                read_space_search_documents(&txn, scope(), id).unwrap(),
+                vec![statement_id, other_id]
+            );
+            assert_eq!(statement_len(&db), 2);
+            assert_eq!(len(&db, RECEIPTS), 1);
+            assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 0);
+        };
+        assert_committed();
+        let replay = commit(&db, &valid, 4).unwrap();
+        assert!(matches!(
+            replay.outcome(),
+            SpaceDerivationOutcome::ExactRepeat(_)
+        ));
+        assert_committed();
+
+        let (_, page) = read();
+        let mut stored = serde_json::to_value(page.unwrap().data).unwrap();
+        stored["Questions"][1]["answer"]["span"] = serde_json::json!({"start": 21, "end": 14});
+        let error = serde_json::from_value::<ArtifactSectionData>(stored).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("source span starts at 21 after its end at 14"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_question_settlement() {
+        use crate::tables::memory_artifacts::{ArtifactSection, ArtifactSectionData};
+        use crate::tables::memory_payload::ArtifactReader;
+        use crate::{hype_has_vectors, hype_vector_put, AidsCache, MetadataDb};
+
+        let (dir, db, first) = fixture();
+        let retry = memory(2);
+        seed_memory(&db, retry, Some(SUBJECT));
+        let txn = db.write_txn().unwrap();
+        crate::space_settlement::initialize_settlement(&txn).unwrap();
+        admit_memory_write(&txn, retry, Lsn(1), 0, AT).unwrap();
+        txn.commit().unwrap();
+
+        let keys = keys();
+        let read_questions = |db: &MetadataDb, id| {
+            let txn = db.read_txn().unwrap();
+            let reader = ArtifactReader::open(&txn, Some(&keys), scope()).unwrap();
+            let revision = reader.questions_revision(id).unwrap();
+            let questions = reader
+                .section(id, ArtifactSection::Questions, 64)
+                .unwrap()
+                .map(|page| {
+                    let ArtifactSectionData::Questions(questions) = page.data else {
+                        panic!("expected Questions section");
+                    };
+                    assert_eq!(page.total, questions.len());
+                    serde_json::to_value(questions).unwrap()
+                });
+            (revision, questions)
+        };
+        let with_question = |id, text: &str| {
+            let questions = vec![ArtifactQuestion {
+                ordinal: 0,
+                source: ArtifactQuestionSource::Hyde,
+                text: text.into(),
+                answer: None,
+            }];
+            let expected = serde_json::to_value(&questions).unwrap();
+            let graph = DerivedGraph::new(vec![], vec![], vec![])
+                .unwrap()
+                .with_questions(questions)
+                .unwrap();
+            (extraction(id, graph), expected)
+        };
+
+        let (original, original_questions) = with_question(first, "Where did Alice go?");
+        let applied = commit(&db, &original, 2).unwrap();
+        assert!(matches!(
+            applied.outcome(),
+            SpaceDerivationOutcome::Applied(_)
+        ));
+        assert_eq!(
+            read_questions(&db, first),
+            (Some(2), Some(original_questions.clone()))
+        );
+        let replay = commit(&db, &original, 3).unwrap();
+        assert_eq!(
+            replay.outcome(),
+            &SpaceDerivationOutcome::ExactRepeat(*applied.outcome().receipt())
+        );
+        assert_eq!(
+            read_questions(&db, first),
+            (Some(2), Some(original_questions))
+        );
+        assert_eq!(len(&db, RECEIPTS), 1);
+
+        let abandoned = SpaceDerivation::new(
+            identity(),
+            NAMESPACE,
+            DerivationOrigin::Extraction { memory_id: retry },
+            Some(SUBJECT),
+            SessionId(4),
+            AT,
+            DerivationSettlement::Abandoned {
+                cause: FailureCause::PermanentProviderFailure,
+                reason: "permanent provider failure".into(),
+            },
+        )
+        .unwrap();
+        let applied = commit(&db, &abandoned, 4).unwrap();
+        assert!(matches!(
+            applied.outcome(),
+            SpaceDerivationOutcome::Applied(_)
+        ));
+        assert_eq!(read_questions(&db, retry), (None, None));
+        assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 0);
+
+        let txn = db.write_txn().unwrap();
+        let queued =
+            MetadataDb::apply_positioned_reextract(&txn, scope(), retry, WriteKey::new(5, 0), AT)
+                .unwrap();
+        let DerivationRequeueOutcome::Selected(queued) = queued else {
+            panic!("expected the failed memory to be queued");
+        };
+        assert_eq!(queued.newly_queued, vec![retry]);
+        txn.commit().unwrap();
+
+        let aids_path = dir.path().join(crate::AIDS_CACHE_FILE);
+        let aids = AidsCache::open(&aids_path).unwrap();
+        let mut vector = [0.0; brain_core::VECTOR_DIM];
+        vector[0] = 1.0;
+        let txn = aids.write_txn().unwrap();
+        hype_vector_put(&txn, retry, 4, 0, &vector).unwrap();
+        txn.commit().unwrap();
+
+        let (rerun, retry_questions) = with_question(retry, "When did Alice return?");
+        let applied = commit(&db, &rerun, 6).unwrap();
+        assert!(matches!(
+            applied.outcome(),
+            SpaceDerivationOutcome::Applied(_)
+        ));
+        assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 0);
+
+        // Recovery opens the committed section before its vectors are published.
+        drop(db);
+        drop(aids);
+        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        let aids = AidsCache::open(&aids_path).unwrap();
+        let (revision, questions) = read_questions(&db, retry);
+        assert_eq!(revision, Some(6));
+        assert_eq!(questions, Some(retry_questions));
+        let revision = revision.unwrap();
+        let txn = aids.read_txn().unwrap();
+        assert!(hype_has_vectors(&txn, retry, 4).unwrap());
+        assert!(!hype_has_vectors(&txn, retry, revision).unwrap());
+        drop(txn);
+
+        let txn = aids.write_txn().unwrap();
+        hype_vector_put(&txn, retry, revision, 0, &vector).unwrap();
+        txn.commit().unwrap();
+        let txn = aids.read_txn().unwrap();
+        assert!(hype_has_vectors(&txn, retry, revision).unwrap());
+        assert!(!hype_has_vectors(&txn, retry, 4).unwrap());
     }
 
     #[test]
@@ -4721,6 +6612,286 @@ mod tests {
         assert_eq!(relation_type_of(&db, applied.relations()[0]), coined);
     }
 
+    #[cfg(not(miri))]
+    #[test]
+    fn memories_history_apply_derivation() {
+        use crate::relation::ops::relation_before_image;
+        use crate::relation::types::relation_type_intern;
+        use crate::schema::predicate::{predicate_intern, ObjectConstraint};
+        use crate::space_history::{initialize_history, HistorySnapshot};
+        use crate::space_related::{related_page, RelatedGroup};
+        use std::num::NonZeroUsize;
+
+        let (dir, db, memory_id) = fixture();
+        for slot in 2..=10 {
+            seed_memory(&db, memory(slot), Some(SUBJECT));
+        }
+        let txn = db.write_txn().unwrap();
+        initialize_history(&txn).unwrap();
+        crate::space_related::initialize_related(&txn).unwrap();
+        let declaration = DeclScope::space("acme", identity().space().into());
+        predicate_intern(
+            &txn,
+            declaration,
+            "works_at",
+            Some(StatementKind::Fact),
+            ObjectConstraint::entity(0),
+            1,
+            "",
+            true,
+            AT,
+        )
+        .unwrap();
+        relation_type_intern(
+            &txn,
+            declaration,
+            "mentors",
+            None,
+            None,
+            brain_core::Cardinality::ManyToOne,
+            false,
+            1,
+            "",
+            AT,
+        )
+        .unwrap();
+        txn.commit().unwrap();
+
+        let read = |db: &crate::MetadataDb, memory| {
+            let snapshot = db.read_txn().unwrap();
+            HistorySnapshot::open(&snapshot, db.history_retention(), AT + 3)
+                .unwrap()
+                .page(memory, None, NonZeroUsize::new(10).unwrap())
+                .unwrap()
+                .items
+        };
+        let commit = |db: &crate::MetadataDb, members: &[SpaceDerivation], lsn| {
+            commit_space_derivations(
+                db.statement_write_txn().unwrap(),
+                members,
+                &keys(),
+                Lsn(lsn),
+            )
+        };
+        let missing = memory(11);
+        let refused = [
+            extraction(memory_id, graph()),
+            request(reserved_relation(0x84, "acme:mentors", vec![missing]), 2),
+        ];
+        assert!(matches!(
+            commit(&db, &refused, 8),
+            Err(SpaceDerivationError::EvidenceNotFound(id)) if id == missing
+        ));
+        assert!(read(&db, memory_id).is_empty());
+        assert_eq!(len(&db, RECEIPTS), 0);
+        assert!(
+            crate::space_related::purge_fixture::row_counts(&db.read_txn().unwrap())
+                .iter()
+                .all(|(_, count)| *count == 0)
+        );
+
+        let batch = [
+            extraction(memory_id, graph()),
+            request(
+                reserved_relation(0x84, "acme:mentors", vec![memory_id, memory(2)]),
+                2,
+            ),
+        ];
+        let applied = commit(&db, &batch, 9).unwrap();
+        let expected = [
+            HistoryChange::FactAdded([0x51; 16]),
+            HistoryChange::RelationAdded(applied[0].relations()[0].to_bytes()),
+            HistoryChange::RelationAdded(applied[1].relations()[0].to_bytes()),
+        ];
+        let path = dir.path().join("records.redb");
+        drop(db);
+        let db = crate::MetadataDb::open(path).unwrap();
+        let entries = read(&db, memory_id);
+        assert_eq!(entries.len(), expected.len());
+        for (ordinal, (entry, change)) in entries.iter().zip(expected).enumerate() {
+            assert_eq!(entry.position.parts(), (AT, 9, ordinal as u32));
+            assert_eq!(entry.event.change, change);
+        }
+        let snapshot = db.read_txn().unwrap();
+        let related = related_page(
+            &snapshot,
+            scope(),
+            memory_id,
+            RelatedGroup::SharedRelation,
+            5,
+            None,
+        )
+        .unwrap();
+        assert_eq!(related.count, 1);
+        assert_eq!(related.items[0].memory, memory(2));
+
+        let repeat = commit(&db, &batch, 12).unwrap();
+        assert!(repeat
+            .iter()
+            .all(|member| matches!(member.outcome(), SpaceDerivationOutcome::ExactRepeat(_))));
+        assert_eq!(read(&db, memory_id), entries);
+
+        let old_relation = applied[1].relations()[0];
+        let before = relation_before_image(
+            old_relation,
+            &snapshot
+                .open_table(RELATION_METADATA_TABLE)
+                .unwrap()
+                .get(&old_relation.to_bytes())
+                .unwrap()
+                .unwrap()
+                .value(),
+        )
+        .unwrap();
+        assert_eq!(before.valid_to, None);
+        assert_eq!(before.superseded_by, None);
+        drop(snapshot);
+
+        let employee = DerivedNode::Existing(applied[0].entities()[0]);
+        let employer = DerivedNode::Existing(applied[0].entities()[1]);
+        let mentor = DerivedNode::Existing(applied[1].entities()[0]);
+        let prior_mentee = DerivedNode::Existing(applied[1].entities()[1]);
+        let relation = |id, target| {
+            DerivedRelation::new(
+                RelationId::from_bytes([id; 16]),
+                qn("acme:mentors"),
+                mentor,
+                target,
+                0.7,
+                ExtractorId::default(),
+                Vec::new(),
+                Some(AT + 1),
+                None,
+            )
+            .unwrap()
+        };
+        let new_fact = StatementId::from_bytes([0x53; 16]);
+        let new_employer = DerivedObject::Node(prior_mentee);
+        let replacement = DerivedGraph::new(
+            vec![],
+            vec![DerivedStatement::new(
+                new_fact,
+                StatementKind::Fact,
+                employee,
+                qn("acme:works_at"),
+                new_employer.clone(),
+                0.8,
+                ExtractorId::from(3),
+                true,
+                None,
+            )
+            .unwrap()],
+            vec![relation(0x87, employer)],
+        )
+        .unwrap();
+        let mut replacement = extraction(memory(3), replacement);
+        replacement.derived_at_unix_nanos = AT + 1;
+        let applied = commit(&db, &[replacement], 13).unwrap();
+        let successor = applied[0].relations()[0];
+        let expected = [
+            HistoryChange::FactSuperseded([0x51; 16]),
+            HistoryChange::RelationSuperseded(before),
+        ];
+        let history = read(&db, memory_id);
+        assert_eq!(&history[..entries.len()], entries.as_slice());
+        assert_eq!(history.len(), entries.len() + expected.len());
+        for (ordinal, (entry, change)) in history[entries.len()..].iter().zip(expected).enumerate()
+        {
+            assert_eq!(entry.position.parts(), (AT + 1, 13, ordinal as u32));
+            assert_eq!(entry.event.change, change);
+            assert_eq!(entry.event.by_memory, Some(memory(3)));
+        }
+        assert_eq!(
+            read(&db, memory(2)).last().unwrap().event.change,
+            HistoryChange::RelationSuperseded(before),
+        );
+        let snapshot = db.read_txn().unwrap();
+        for memory in [memory_id, memory(2)] {
+            assert_eq!(
+                related_page(
+                    &snapshot,
+                    scope(),
+                    memory,
+                    RelatedGroup::SharedRelation,
+                    5,
+                    None
+                )
+                .unwrap()
+                .count,
+                0,
+            );
+        }
+        drop(snapshot);
+
+        let retract = DerivedGraph::new(vec![], vec![], vec![])
+            .unwrap()
+            .with_retractions(vec![DerivedRetraction::new(
+                employee,
+                qn("acme:works_at"),
+                new_employer,
+            )
+            .unwrap()])
+            .unwrap();
+        let mut retract = extraction(memory(4), retract);
+        retract.derived_at_unix_nanos = AT + 2;
+        commit(&db, &[retract], 14).unwrap();
+        let replacement_history = read(&db, memory(3));
+        assert_eq!(replacement_history.len(), 3);
+        let retracted = &replacement_history[2];
+        assert_eq!(retracted.position.parts(), (AT + 2, 14, 0));
+        assert_eq!(retracted.event.by_memory, Some(memory(4)));
+        assert!(matches!(
+            &retracted.event.change,
+            HistoryChange::FactRetracted(image) if image.id == new_fact.to_bytes()
+        ));
+
+        let txn = db.write_txn().unwrap();
+        txn.open_table(RELATION_METADATA_TABLE)
+            .unwrap()
+            .remove(&successor.to_bytes())
+            .unwrap()
+            .expect("successor sidecar");
+        txn.commit().unwrap();
+
+        let refused = [
+            extraction(
+                memory(5),
+                DerivedGraph::new(
+                    vec![],
+                    vec![DerivedStatement::new(
+                        StatementId::from_bytes([0x54; 16]),
+                        StatementKind::Fact,
+                        employee,
+                        qn("acme:works_at"),
+                        DerivedObject::Node(employer),
+                        0.8,
+                        ExtractorId::from(3),
+                        true,
+                        None,
+                    )
+                    .unwrap()],
+                    vec![],
+                )
+                .unwrap(),
+            ),
+            extraction(
+                memory(6),
+                DerivedGraph::new(vec![], vec![], vec![relation(0x88, prior_mentee)]).unwrap(),
+            ),
+        ];
+        let receipts = len(&db, RECEIPTS);
+        let relations = len(&db, RELATION_METADATA_TABLE);
+        assert!(matches!(
+            commit(&db, &refused, 15),
+            Err(SpaceDerivationError::Relation(RelationOpError::NotFound(id))) if id == successor
+        ));
+        assert_eq!(read(&db, memory(3)), replacement_history);
+        assert!(read(&db, memory(5)).is_empty());
+        assert!(read(&db, memory(6)).is_empty());
+        assert_eq!(len(&db, RECEIPTS), receipts);
+        assert_eq!(len(&db, RELATION_METADATA_TABLE), relations);
+    }
+
     #[test]
     fn space_derivation_missing_evidence_commits_nothing() {
         let (_dir, db, _memory_id) = fixture();
@@ -4806,7 +6977,10 @@ mod tests {
             Some(SubjectId::from_bytes([0x23; 16])),
             SessionId(4),
             AT,
-            DerivationSettlement::Abandoned { reason: "x".into() },
+            DerivationSettlement::Abandoned {
+                cause: FailureCause::InvalidData,
+                reason: "x".into(),
+            },
         )
         .unwrap();
         assert!(matches!(
@@ -4817,14 +6991,18 @@ mod tests {
         ));
     }
 
-    fn dump<K, V>(rtxn: &ReadTransaction, table: TableDefinition<K, V>) -> Vec<String>
+    fn dump<K, V>(rtxn: &ReadTransaction, table: TableDefinition<K, V>) -> (String, Vec<String>)
     where
         K: redb::Key + 'static,
         V: redb::Value + 'static,
         for<'a> K::SelfType<'a>: std::fmt::Debug,
         for<'a> V::SelfType<'a>: std::fmt::Debug,
     {
-        dump_open_table(rtxn.open_table(table))
+        use redb::TableHandle as _;
+        (
+            table.name().to_owned(),
+            dump_open_table(rtxn.open_table(table)),
+        )
     }
 
     fn dump_open_table<K: redb::Key + 'static, V: redb::Value + 'static>(
@@ -4849,7 +7027,7 @@ mod tests {
             .collect()
     }
 
-    fn rows(db: &crate::MetadataDb) -> Vec<Vec<String>> {
+    fn rows(db: &crate::MetadataDb) -> Vec<(String, Vec<String>)> {
         let r = db.read_txn().unwrap();
         vec![
             dump(&r, ENTITIES_TABLE),
@@ -4862,7 +7040,10 @@ mod tests {
             dump(&r, ENTITY_MENTIONS_BY_SUBJECT_TABLE),
             dump(&r, ENTITY_MENTIONS_BY_MEMORY_TABLE),
             dump(&r, ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE),
-            dump_open_table(r.open_statement_rows()),
+            (
+                "statements".to_owned(),
+                dump_open_table(r.open_statement_rows()),
+            ),
             dump(&r, STATEMENTS_BY_SUBJECT_TABLE),
             dump(&r, STATEMENTS_BY_CELL_TABLE),
             dump(&r, STATEMENTS_BY_EVIDENCE_TABLE),
@@ -4904,12 +7085,28 @@ mod tests {
         assert_relation_document_row(&first.read_txn().unwrap(), memory(1));
         assert_relation_document_row(&second.read_txn().unwrap(), memory(1));
         let (left, right) = (rows(&first), rows(&second));
-        assert!(left[0].len() == 2 && left[10].len() == 3 && left[19].len() == 1);
+        use redb::TableHandle as _;
+        for (name, expected) in [
+            (ENTITIES_TABLE.name(), 2),
+            ("statements", 3),
+            (RELATION_METADATA_TABLE.name(), 1),
+        ] {
+            let (_, table_rows) = left
+                .iter()
+                .find(|(table_name, _)| table_name == name)
+                .unwrap_or_else(|| panic!("missing snapshot for {name}"));
+            assert_eq!(table_rows.len(), expected, "{name}");
+        }
         assert_eq!(left, right);
     }
 
     mod hardening {
         use super::*;
+
+        fn rows(db: &crate::MetadataDb) -> Vec<Vec<String>> {
+            super::rows(db).into_iter().map(|(_, rows)| rows).collect()
+        }
+
         use SpaceDerivationInvalid as I;
 
         const MAX_TEXT: usize = MAX_DERIVED_TEXT_BYTES;
@@ -5044,6 +7241,7 @@ mod tests {
                 SessionId(4),
                 AT,
                 DerivationSettlement::Abandoned {
+                    cause: FailureCause::InvalidData,
                     reason: reason.into(),
                 },
             )
@@ -5163,7 +7361,10 @@ mod tests {
                     None,
                     SessionId(1),
                     AT,
-                    DerivationSettlement::Abandoned { reason: s.into() },
+                    DerivationSettlement::Abandoned {
+                        cause: FailureCause::InvalidData,
+                        reason: s.into(),
+                    },
                 )
             };
             for s in &at_limit {

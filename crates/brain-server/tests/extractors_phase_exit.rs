@@ -16,6 +16,7 @@
 
 #![cfg(target_os = "linux")]
 
+use brain_protocol::Known;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -28,7 +29,7 @@ use brain_protocol::envelope::request::{EncodeRequest, RequestBody, SpaceCreateR
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
     EntityListRequest, EntityTypeListRequest, Frame, MemoryListDirWire, MemoryListItem,
-    MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire, StageKind,
+    MemoryListRequest, MemoryListSortWire, StageKind,
 };
 use brain_storage::wal::payload::{SpaceDerivationOrigin, SpaceDerivationPayload};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -178,6 +179,7 @@ impl Client {
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         });
         match self.call(request).await {
             (_, ResponseBody::SpaceCreate(created)) => assert!(created.created),
@@ -212,13 +214,15 @@ impl Client {
             limit: 50,
             cursor: Vec::new(),
             kinds: Vec::new(),
-            include_tombstoned: false,
-            time_axis: MemoryListTimeAxisWire::Created,
-            from_unix_nanos: 0,
-            to_unix_nanos: 0,
-            salience_min: 0.0,
-            salience_max: 1.0,
-            text_contains: String::new(),
+            q: None,
+            state: Default::default(),
+            pipeline: None,
+            speaker: None,
+            entity: None,
+            session: None,
+            ids: Vec::new(),
+            created_from: None,
+            created_to: None,
             act_as: None,
         });
         match self.call(request).await {
@@ -265,15 +269,18 @@ impl Client {
 
     /// Block until every memory's derivation attributes at least one entity to
     /// it, or the deadline passes. Returns the entity count per memory.
-    async fn wait_for_derivations(&mut self, memories: &[u128]) -> BTreeMap<u128, u32> {
+    async fn wait_for_derivations(&mut self, memories: &[u128]) -> BTreeMap<u128, u64> {
         let started = Instant::now();
         loop {
-            let counts: BTreeMap<u128, u32> = self
+            let counts: BTreeMap<u128, u64> = self
                 .memories()
                 .await
                 .into_iter()
                 .filter(|item| memories.contains(&item.memory_id))
-                .map(|item| (item.memory_id, item.entity_count))
+                .filter_map(|item| match item.counts {
+                    Known::Exact { value } => Some((item.memory_id, value.entities)),
+                    Known::Unknown { .. } => None,
+                })
                 .collect();
             if counts.len() == memories.len() && counts.values().all(|count| *count > 0) {
                 return counts;

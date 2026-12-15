@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use crate::machine::StatsScanExecutor;
 use brain_core::{MemoryId, NamespaceId, RequestId, SessionId, SpaceId, TrustTier};
+use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::tables::memory::MemorySubject;
 use brain_metadata::{
     apply_transition, Obligation, PlacementState, ProgressChange, SpacePlacement, SpacePlacements,
@@ -64,6 +65,7 @@ mod edit;
 mod encode;
 mod erasure;
 mod errors;
+mod history_expiry;
 mod payload_keys;
 mod reads;
 mod reasoning;
@@ -83,7 +85,7 @@ mod writes;
 pub use tests::published_encode_fixture;
 
 pub use adapters::SpaceDerivationAdapter;
-pub use admin::{SpaceRequeueOutcome, SpaceRequeueReport};
+pub use admin::{BackfillWrite, SpaceRequeueOutcome, SpaceRequeueReport};
 pub use backlog::SpaceDerivationBacklog;
 pub use consolidation::{ConsolidatedSummary, ConsolidationCommit};
 pub use custody::{CustodyCache, CustodyError, CustodyOpenError, NamespaceCustody};
@@ -113,6 +115,7 @@ pub use statement_vectors::{
 #[cfg(test)]
 use transaction::transaction_authority;
 pub use usage::usage_batch_of_record;
+pub use writes::QuestionLifecycle;
 use writes::{Effect, LaneCtx, LaneReply, PendingWrite, SlotJob, SlotWrite, Staged, WriteEnv};
 
 /// Query admits a reader for a query and counts one read.
@@ -123,6 +126,16 @@ pub enum TransactionReaderPurpose {
     Authority,
 }
 
+/// The maximum number of timeline candidates visited by one list page.
+#[derive(Clone, Copy, Debug)]
+pub struct ListVisitBudget(NonZeroUsize);
+
+impl ListVisitBudget {
+    pub fn new(visits: NonZeroUsize) -> Self {
+        Self(visits)
+    }
+}
+
 /// The shard's space registry and the services its lanes write through.
 pub struct SpaceOperations {
     stores: NamespaceStores,
@@ -131,11 +144,14 @@ pub struct SpaceOperations {
     wal: Arc<ChannelWalSink>,
     watermark: RedbCommittedWatermark,
     lexical: LexicalUpdates,
+    questions: Option<QuestionLifecycle>,
     events: Arc<brain_ops::EventBus>,
     hints: SpaceWorkHints,
     statement_vectors: Option<Arc<StatementVectorShard>>,
     derivation_backlog: SpaceDerivationBacklog,
     recall_accesses: usage::RecallAccesses,
+    forget_grace: ForgetGrace,
+    list_visit_budget: ListVisitBudget,
     #[cfg(feature = "wal-crash-test-hooks")]
     wal_sync_marker: Option<PathBuf>,
 }
@@ -174,6 +190,11 @@ impl SpaceOperations {
 
     pub fn statement_vector_input(&self) -> flume::Receiver<()> {
         self.hints.statement_vector_input()
+    }
+
+    pub fn with_question_lifecycle(mut self, questions: QuestionLifecycle) -> Self {
+        self.questions = Some(questions);
+        self
     }
 
     pub fn with_statement_vectors(mut self, shard: Option<Arc<StatementVectorShard>>) -> Self {
@@ -294,11 +315,16 @@ impl SpaceOperations {
             wal,
             watermark,
             lexical: LexicalUpdates::default(),
+            questions: None,
             events: Arc::new(brain_ops::EventBus::default()),
             hints: SpaceWorkHints::new(),
             statement_vectors: None,
             derivation_backlog: SpaceDerivationBacklog::default(),
             recall_accesses: usage::RecallAccesses::default(),
+            forget_grace: ForgetGrace::DEFAULT,
+            list_visit_budget: ListVisitBudget::new(
+                crate::config::MemoryConfig::default().list_visit_budget(),
+            ),
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
         })
@@ -307,6 +333,18 @@ impl SpaceOperations {
     #[cfg(feature = "wal-crash-test-hooks")]
     pub fn with_wal_sync_marker(mut self, marker: Option<PathBuf>) -> Self {
         self.wal_sync_marker = marker;
+        self
+    }
+
+    pub fn with_list_visit_budget(mut self, budget: ListVisitBudget) -> Self {
+        self.list_visit_budget = budget;
+        self
+    }
+
+    /// Admin restore admits a soft-forgotten memory until its tombstone time
+    /// plus this grace. The shard sets it from `[memory] forget_grace`.
+    pub fn with_forget_grace(mut self, forget_grace: ForgetGrace) -> Self {
+        self.forget_grace = forget_grace;
         self
     }
 
@@ -839,6 +877,11 @@ impl SpaceOperations {
         let Some((held, record, pending, notifications)) = staged else {
             return;
         };
+        let question_change = self.questions.as_ref().and_then(|owner| {
+            pending
+                .question_change(&record)
+                .map(|change| (owner, change))
+        });
         let is_encode = matches!(&pending, PendingWrite::Encode(..));
         let derivation_record = matches!(&pending, PendingWrite::Derivations(..))
             .then(|| SpaceDerivationPayload::decode(&record.payload));
@@ -850,7 +893,7 @@ impl SpaceOperations {
         self.hold_after_sync(&outcome).await;
         let operations = Arc::clone(&self);
         let span = tracing::Span::current();
-        let (held, effect, answer) = glommio::executor()
+        let (held, effect, mut answer) = glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| match pending {
                     PendingWrite::Derivations(pending, reply) => {
@@ -878,6 +921,25 @@ impl SpaceOperations {
                 slot.advance(|current| current.advanced(lsn));
                 self.stats.changed(identity);
                 notifications.publish(&self.hints);
+                if let (Some((owner, change)), AppliedReply::Ordinary(answer)) =
+                    (question_change, &mut answer)
+                {
+                    if change.applies_to(answer) {
+                        if let Err(error) = owner
+                            .apply(change, &lexical, &self.stores, &published)
+                            .await
+                        {
+                            tracing::warn!(
+                                namespace = key.namespace().raw(),
+                                space = %key.space().0,
+                                wal_lsn = lsn.raw(),
+                                %error,
+                                "committed memory change could not update question points",
+                            );
+                            answer.question_update_failed(error);
+                        }
+                    }
+                }
                 self.lexical.publish_all(lexical, None).await;
                 if let AppliedReply::Derivations(_, Ok(Ok(outcomes))) = &answer {
                     let publication = derivation_record
@@ -926,6 +988,7 @@ impl SpaceOperations {
                 if let Some(stages) = stages {
                     answer.record_encode_stages(stages);
                 }
+                answer.publish_replacement(&self.events);
                 answer.send();
             }
             AppliedReply::Derivations(reply, result) => reply.send(result),
@@ -948,6 +1011,7 @@ impl SpaceOperations {
             .await
             .map_err(|error| error.to_string())?;
 
+        let at = now_unix_nanos().map_err(|error| error.to_string())?;
         let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
@@ -961,7 +1025,7 @@ impl SpaceOperations {
                         |error| error.to_string(),
                         |_, txn| {
                             for member in publication.members {
-                                member.complete(&txn, lsn)?;
+                                member.complete(&txn, lsn, at)?;
                             }
                             txn.commit().map_err(|error| error.to_string())
                         },
@@ -1146,7 +1210,7 @@ struct LexicalMember {
 }
 
 impl LexicalMember {
-    fn complete(self, txn: &redb::WriteTransaction, lsn: Lsn) -> Result<(), String> {
+    fn complete(self, txn: &redb::WriteTransaction, lsn: Lsn, at: u64) -> Result<(), String> {
         const MEMORY_WRITES: redb::TableDefinition<[u8; 16], (u64, u32)> =
             redb::TableDefinition::new("__space_settlement_memory_writes");
 
@@ -1172,7 +1236,8 @@ impl LexicalMember {
                 WriteKey::new(lsn.raw(), step),
                 root,
                 ProgressChange::Start(obligation),
-            ),
+            )
+            .with_event_time(at),
         )
         .map_err(|error| error.to_string())?;
         apply_transition(
@@ -1185,10 +1250,66 @@ impl LexicalMember {
                     count: self.count,
                     successors: Vec::new(),
                 },
-            ),
+            )
+            .with_event_time(at),
         )
         .map_err(|error| error.to_string())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn memories_settlement_producer_lexical_publication_records_operation_time() {
+    use brain_metadata::{initialize_settlement, read_pipeline, PipelineStageState};
+    use redb::ReadableDatabase;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = redb::Database::create(dir.path().join("records.redb")).unwrap();
+    let txn = db.begin_write().unwrap();
+    initialize_settlement(&txn).unwrap();
+    let memory_id = MemoryId::from(1u128);
+    let root = WriteKey::new(1, 0);
+    let lsn = Lsn(2);
+    let at = 123;
+    let obligation = Obligation::new(
+        Stage::LexicalPublication,
+        memory_id.to_be_bytes(),
+        lsn.raw(),
+    );
+    apply_transition(
+        &txn,
+        Transition::new(
+            root,
+            root,
+            ProgressChange::Accept {
+                obligations: vec![obligation],
+            },
+        )
+        .with_event_time(at - 1),
+    )
+    .unwrap();
+    txn.open_table(redb::TableDefinition::<[u8; 16], (u64, u32)>::new(
+        "__space_settlement_memory_writes",
+    ))
+    .unwrap()
+    .insert(memory_id.to_be_bytes(), (root.lsn(), root.member()))
+    .unwrap();
+    LexicalMember {
+        memory_id,
+        member: 0,
+        count: 1,
+    }
+    .complete(&txn, lsn, at)
+    .unwrap();
+    txn.commit().unwrap();
+
+    let pipeline = read_pipeline(&db.begin_read().unwrap(), root)
+        .unwrap()
+        .unwrap();
+    let stage = pipeline.stage(Stage::LexicalPublication).unwrap();
+    assert_eq!(stage.state(), PipelineStageState::Completed);
+    assert_eq!(stage.at_unix_nanos(), Some(at));
+    assert!(pipeline.settled());
 }
 
 /// What a lane holds while one write runs: the generation's single writer, a
@@ -1247,4 +1368,262 @@ fn now_unix_nanos() -> Result<u64, OpError> {
         .as_nanos();
     u64::try_from(nanos)
         .map_err(|_| OpError::PermanentFault("transaction clock exceeds u64".into()))
+}
+
+#[cfg(test)]
+mod question_lifecycle_tests {
+    use super::*;
+    use brain_core::{MemoryKind, Salience, VECTOR_DIM};
+    use brain_index::hype_hnsw::{hype_default_params, HypeHnswIndex, HypeQuestionId};
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    use brain_metadata::tables::memory_artifacts::{ArtifactQuestion, ArtifactQuestionSource};
+    use brain_metadata::tables::memory_payload::{put_artifact_questions, MemoryKeying};
+    use brain_metadata::{MetadataDb, RowScope};
+    use brain_ops::handlers::HypeCleanup;
+    use brain_ops::write::{Write, WriteId};
+    use brain_ops::writer::{channel_wal_sink, WalAppendMessage};
+    use brain_ops::{AdminRestoreOutcome, NativeSingleOperation};
+    use brain_protocol::{ForgetRequest, RequestBody};
+    use brain_storage::ShardPaths;
+    use parking_lot::RwLock;
+    use std::time::Duration;
+
+    use super::super::WalReplyDisposition;
+
+    #[test]
+    fn memories_hype_index_forget_retire() {
+        let (root, keys, mut caller) = published_encode_fixture();
+        caller = RequestCaller::from_scope(
+            caller.space_id,
+            caller.org_id,
+            caller.user_id,
+            caller.namespace,
+            brain_metadata::api_keys::bits::FULL,
+        );
+        glommio::LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                glommio::timer::timeout(Duration::from_secs(15), async move {
+                    let shard_root = root.path().join("0");
+                    let paths = ShardPaths::at(&shard_root);
+                    let metadata = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
+                    let stores = NamespaceStores::try_new(metadata, &shard_root).unwrap();
+                    let (wal, drain) = channel_wal_sink();
+                    let cleanup = Arc::new(HypeCleanup::new());
+                    let index = Arc::new(RwLock::new(
+                        HypeHnswIndex::new(hype_default_params()).unwrap(),
+                    ));
+                    let owner = Arc::new(
+                        SpaceOperations::new(
+                            stores.clone(),
+                            Some(keys),
+                            wal,
+                            RedbCommittedWatermark::new(),
+                        )
+                        .unwrap()
+                        .with_question_lifecycle(QuestionLifecycle::new(
+                            cleanup.clone(),
+                            index.clone(),
+                        )),
+                    );
+                    let ack = |message: WalAppendMessage, lsn| {
+                        WalReplyDisposition::for_records(&message.records).complete(
+                            &owner.watermark,
+                            message.reply,
+                            Ok(vec![Lsn(lsn)]),
+                        );
+                    };
+                    let key = owner.slot_key(&caller).await.unwrap();
+                    let published = owner.published(key, None).await.unwrap();
+                    let mut cue = [0.0; VECTOR_DIM];
+                    cue[0] = 1.0;
+                    let memory = MemoryId::pack(key.namespace().raw(), 1, 1);
+                    for slot in 1..=10 {
+                        let id = MemoryId::pack(key.namespace().raw(), slot, 1);
+                        let request = RequestId(uuid::Uuid::now_v7());
+                        let write = Write::single(
+                            WriteId::from_request(request, key.space()),
+                            key.space(),
+                            Phase::UpsertMemory {
+                                speaker: None,
+                                id,
+                                text: format!("Memory {slot}"),
+                                vector: Box::new(cue),
+                                kind: MemoryKind::Episodic,
+                                salience: Salience::default(),
+                                session_id: SessionId::DEFAULT,
+                                subject: MemorySubject::for_scope(
+                                    key.namespace(),
+                                    key.space(),
+                                    caller.mention_subject(),
+                                )
+                                .unwrap(),
+                                tier: caller.trust_tier(),
+                                created_at_unix_nanos: 100,
+                                occurred_at_unix_nanos: None,
+                                arena_slot: slot,
+                                embedding_model_fp: [1; 16],
+                                content_hash: None,
+                                deduplicate: false,
+                            },
+                        )
+                        .with_namespace(key.namespace())
+                        .with_request_hash([slot as u8; 32]);
+                        let intent = SpaceEncodeIntent::new(
+                            published.identity(),
+                            stores.catalog(),
+                            request,
+                            write,
+                        )
+                        .unwrap();
+                        let encode = glommio::spawn_local(
+                            owner.clone().persist_encode(caller.clone(), intent),
+                        );
+                        ack(drain.recv_async().await.unwrap(), slot);
+                        encode.await.unwrap();
+                    }
+
+                    let revision = 10;
+                    {
+                        let writer = published.records().try_write(published.identity()).unwrap();
+                        writer
+                            .resident()
+                            .commit_with_records(published.placement(), unavailable, |_, txn| {
+                                let scope = RowScope::new(key.namespace(), key.space());
+                                let row = txn
+                                    .open_table(MEMORIES_TABLE)
+                                    .unwrap()
+                                    .get(memory.to_be_bytes())
+                                    .unwrap()
+                                    .unwrap()
+                                    .value();
+                                let keying = MemoryKeying::of_row(scope, &row).unwrap();
+                                put_artifact_questions(
+                                    &txn,
+                                    Some(published.keys().as_ref()),
+                                    &keying,
+                                    Lsn(revision),
+                                    vec![ArtifactQuestion {
+                                        ordinal: 0,
+                                        text: "Which memory matches?".into(),
+                                        source: ArtifactQuestionSource::Templated,
+                                        answer: None,
+                                    }],
+                                )
+                                .unwrap();
+                                txn.commit().map_err(unavailable)
+                            })
+                            .unwrap();
+                    }
+                    let store = stores.get(key.namespace()).unwrap();
+                    let durable = store.clone();
+                    assert!(cleanup
+                        .publish_questions(
+                            move || Ok(durable),
+                            || Ok(true),
+                            index.clone(),
+                            memory,
+                            revision,
+                            vec![(0, cue)],
+                        )
+                        .await
+                        .unwrap());
+                    let hits = || {
+                        index
+                            .read()
+                            .search(&cue, 10, |id| (id == memory).then_some(revision))
+                            .unwrap()
+                            .into_iter()
+                            .map(|(id, _)| id)
+                            .collect::<Vec<_>>()
+                    };
+                    let expected = [HypeQuestionId::new(memory, revision, 0)];
+                    assert_eq!(hits(), expected);
+
+                    let (checked, checking) = flume::bounded(1);
+                    let (release, released) = flume::bounded(1);
+                    let publication_owner = cleanup.clone();
+                    let publication_index = index.clone();
+                    let active_read = published.clone();
+                    let publishing = glommio::spawn_local(async move {
+                        let checks = std::cell::Cell::new(0);
+                        publication_owner
+                            .publish_questions(
+                                move || Ok(store),
+                                move || {
+                                    let is_active = memory_is_active(&active_read, memory);
+                                    checks.set(checks.get() + 1);
+                                    if checks.get() == 2 {
+                                        checked.send(()).unwrap();
+                                        released.recv_timeout(Duration::from_secs(10)).unwrap();
+                                    }
+                                    Ok(is_active)
+                                },
+                                publication_index,
+                                memory,
+                                revision,
+                                vec![(0, cue)],
+                            )
+                            .await
+                    });
+                    checking.recv_async().await.unwrap();
+
+                    let forget_caller = caller.clone().with_operation_key([11; 16]);
+                    let forget = NativeSingleOperation::prepare(
+                        &forget_caller,
+                        RequestBody::Forget(ForgetRequest {
+                            memory_id: memory.raw(),
+                            mode: brain_protocol::envelope::request::ForgetMode::Soft,
+                            txn_id: None,
+                            act_as: None,
+                        }),
+                    )
+                    .unwrap();
+                    let mut forgetting =
+                        glommio::spawn_local(owner.clone().single_operation(forget_caller, forget));
+                    ack(drain.recv_async().await.unwrap(), 11);
+                    while memory_is_active(&published, memory) {
+                        glommio::timer::sleep(Duration::from_millis(1)).await;
+                    }
+                    assert!(
+                        glommio::timer::timeout(Duration::from_millis(50), async {
+                            Ok((&mut forgetting).await)
+                        })
+                        .await
+                        .is_err(),
+                        "forget answered while the publisher still held admission"
+                    );
+                    release.send_async(()).await.unwrap();
+
+                    assert!(publishing.await.unwrap());
+                    assert!(matches!(forgetting.await.unwrap(), ResponseBody::Forget(_)));
+                    assert!(hits().is_empty());
+
+                    let restoring = glommio::spawn_local(owner.clone().restore_memory(
+                        caller.namespace,
+                        caller.space_id,
+                        memory,
+                    ));
+                    ack(drain.recv_async().await.unwrap(), 12);
+                    assert_eq!(restoring.await.unwrap(), AdminRestoreOutcome::Restored);
+                    assert_eq!(hits(), expected);
+                    Ok(())
+                })
+                .await
+                .expect("HyPE lifecycle fixture timed out");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn memory_is_active(published: &PublishedRead, memory: MemoryId) -> bool {
+        let read = published.read().unwrap();
+        read.records()
+            .with_scoped_snapshot(unavailable, |txn, _| {
+                let table = txn.open_table(MEMORIES_TABLE).unwrap();
+                let row = table.get(memory.to_be_bytes()).unwrap().unwrap().value();
+                Ok(row.is_active())
+            })
+            .unwrap()
+    }
 }

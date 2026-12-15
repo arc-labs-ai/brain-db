@@ -155,6 +155,7 @@ async fn create_space(client: &mut TcpStream) {
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         }),
     )
     .await;
@@ -265,7 +266,10 @@ async fn recall(client: &mut TcpStream, stream_id: u32, cue: &str) -> Vec<u128> 
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
@@ -290,6 +294,9 @@ async fn inspect_found(client: &mut TcpStream, stream_id: u32, memory_id: u128) 
         stream_id,
         RequestBody::MemoryInspect(MemoryInspectRequest {
             memory_id,
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
             act_as: None,
         }),
     )

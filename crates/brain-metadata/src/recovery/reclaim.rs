@@ -2,7 +2,10 @@
 //! Sealed frame bytes remain until compaction. Erasure relies on key destruction.
 
 use crate::StatementWriteTransaction;
-use brain_core::{EdgeKindRef, MemoryId, NodeRef};
+use brain_core::{
+    EdgeKindRef, EvidenceRef, ExtractorId, MemoryId, NodeRef, Polarity, PredicateId, Statement,
+    StatementId, StatementKind, StatementObject, SubjectRef, TrustTier, WriterChannel,
+};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::ReclaimPayload;
 use redb::ReadableTable;
@@ -14,19 +17,25 @@ use crate::evidence_reclaim::{
 };
 use crate::reclaim_counts::{drop_session_memory, drop_space_memory};
 use crate::space_stats::{record_transition, StatsBudget, StatsImage};
-use crate::tables::edge::{EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
+use crate::tables::edge::{self, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::forget_undo::{
     forget_undo_key, forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE,
 };
 use crate::tables::memory::{memory_scope_index_remove, MEMORIES_TABLE};
 use crate::tables::memory_payload;
+use crate::tables::memory_source::purge_memory_source;
 use crate::tables::scope::RowScope;
 use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
-use crate::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
+use crate::tables::statement::{
+    metadata_from_statement, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
+};
 use crate::tables::text::TEXTS_TABLE;
 use crate::tables::vector_pointer::memory_vector_pointer_remove;
 
-use super::transient;
+use super::{
+    edge::{records_edge_writer, scoped_edge_replay_error},
+    transient,
+};
 
 impl MetadataDb {
     /// Apply a WAL-durable reclamation decision, shared by live maintenance and replay.
@@ -89,8 +98,17 @@ impl MetadataDb {
                 )?;
             }
             // By-id cleanup is safe even if a prior apply already removed the row.
+            crate::space_derivation::remove_question_publication(&wtxn, p.memory_id)
+                .map_err(transient)?;
+            crate::space_derivation::remove_memory_write_identity(&wtxn, p.memory_id)
+                .map_err(transient)?;
             memory_payload::remove_artifacts(&wtxn, p.memory_id).map_err(transient)?;
-            purge_adjacent_edges(&wtxn, p.memory_id)?;
+            purge_memory_source(&wtxn, p.memory_id).map_err(transient)?;
+            purge_adjacent_edges(
+                &wtxn,
+                NodeRef::Memory(p.memory_id),
+                scope.map(|(namespace, space, ..)| RowScope::from_bytes(namespace, space)),
+            )?;
             {
                 let mut texts = wtxn.open_table(TEXTS_TABLE).map_err(transient)?;
                 texts.remove(&key).map_err(transient)?;
@@ -122,29 +140,58 @@ impl MetadataDb {
     }
 }
 
-/// A soft FORGET deliberately keeps its edges; reclamation is the only
-/// path that removes those retained edges. The forward mirror anchored at
-/// the other memory is deliberately left for the edge-scrub worker.
+/// In a records store, reclamation removes all forward rows and reverse-index
+/// entries for an adjacent builtin memory-to-memory edge and decrements its counts.
+/// Other edges, and all edges in a shared store, lose only the rows anchored at
+/// the reclaimed memory. The edge-scrub worker handles surviving forward rows
+/// (crates/brain-workers/src/workers/edge_scrub.rs:87).
 fn purge_adjacent_edges(
     wtxn: &redb::WriteTransaction,
-    id: MemoryId,
+    node: NodeRef,
+    scope: Option<RowScope>,
 ) -> Result<(), MetadataSinkError> {
-    let prefix = EdgeKey::from_prefix(NodeRef::Memory(id));
-    let mut hi = prefix.to_vec();
-    hi.extend_from_slice(&[0xFF; EdgeKindRef::MAX_BYTES + 17 + 16]);
-    for definition in [EDGES_TABLE, EDGES_REVERSE_TABLE] {
-        let mut edges = wtxn.open_table(definition).map_err(transient)?;
-        let victims: Vec<Vec<u8>> = edges
-            .range(prefix.as_slice()..=hi.as_slice())
+    let writer = match scope {
+        Some(scope) => records_edge_writer(wtxn, scope)?,
+        None => None,
+    };
+    let (low, high) = edge::range_bounds(node, None);
+    let mut forward = wtxn.open_table(EDGES_TABLE).map_err(transient)?;
+    let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE).map_err(transient)?;
+    let mut victims = Vec::new();
+    for (incoming, table) in [(false, &forward), (true, &reverse)] {
+        for entry in table
+            .range(low.as_slice()..=high.as_slice())
             .map_err(transient)?
-            .map(|entry| {
-                entry
-                    .map(|(key, _)| key.value().to_vec())
-                    .map_err(transient)
-            })
-            .collect::<Result<_, _>>()?;
-        for key in victims {
-            edges.remove(key.as_slice()).map_err(transient)?;
+        {
+            let (key, _) = entry.map_err(transient)?;
+            let key = EdgeKey::decode(key.value()).map_err(transient)?;
+            victims.push((incoming, key));
+        }
+    }
+    for (incoming, key) in victims {
+        if let (Some(writer), NodeRef::Memory(_), EdgeKindRef::Builtin(_), NodeRef::Memory(_)) =
+            (&writer, key.from, key.kind, key.to)
+        {
+            let key = if incoming {
+                edge::reverse_index_key(key)
+            } else {
+                key
+            };
+            let removed = forward
+                .remove(key.encode().as_slice())
+                .map_err(transient)?
+                .is_some();
+            reverse
+                .remove(edge::reverse_index_key(key).encode().as_slice())
+                .map_err(transient)?;
+            if removed {
+                writer
+                    .count_removed_row(key)
+                    .map_err(scoped_edge_replay_error)?;
+            }
+        } else {
+            let table = if incoming { &mut reverse } else { &mut forward };
+            table.remove(key.encode().as_slice()).map_err(transient)?;
         }
     }
     Ok(())
@@ -177,7 +224,7 @@ fn strip_evidence_rows(
         rows?
     };
     let mut evidence_effects = Vec::new();
-    let mut evidence_to_remove = Vec::new();
+    let scope = RowScope::from_bytes(namespace_id, space_id_bytes);
     {
         let mut statements = wtxn.open_statement_rows_mut().map_err(transient)?;
         for statement_id in &victims {
@@ -186,7 +233,7 @@ fn strip_evidence_rows(
                 .map_err(transient)?
                 .map(|row| row.value());
             if let Some(mut row) = row {
-                if row.scope() != RowScope::from_bytes(namespace_id, space_id_bytes) {
+                if row.scope() != scope {
                     tracing::warn!(
                         target: "brain_metadata::recovery",
                         lsn,
@@ -201,6 +248,8 @@ fn strip_evidence_rows(
                     );
                     continue;
                 }
+                wtxn.set_statement_evidence(&row, key, false)
+                    .map_err(transient)?;
                 if remove_evidence_memory(wtxn, &mut row, id).map_err(transient)? {
                     let surviving =
                         read_statement_evidence_entries_w(wtxn, &row).map_err(transient)?;
@@ -214,22 +263,41 @@ fn strip_evidence_rows(
                         .put_graph_row(statement_id, &row)
                         .map_err(transient)?;
                 }
+            } else {
+                let orphan = orphan_posting_row(scope, id, *statement_id);
+                wtxn.set_statement_evidence(&orphan, key, false)
+                    .map_err(transient)?;
             }
-            evidence_to_remove.push(*statement_id);
         }
     }
     for effects in evidence_effects {
         let _ = effects.finish(wtxn).map_err(transient)?;
     }
-    let mut evidence = wtxn
-        .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
-        .map_err(transient)?;
-    for statement in evidence_to_remove {
-        evidence
-            .remove(&(namespace_id, space_id_bytes, key, statement))
-            .map_err(transient)?;
-    }
     Ok(())
+}
+
+/// An orphan posting carries only the scoped key of an absent statement.
+fn orphan_posting_row(scope: RowScope, memory: MemoryId, id: [u8; 16]) -> StatementMetadata {
+    let mut row = metadata_from_statement(
+        &Statement::new_root(
+            StatementId::from_bytes(id),
+            StatementKind::Fact,
+            SubjectRef::Memory(memory),
+            PredicateId(0),
+            StatementObject::Memory(memory),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(0),
+            0.0,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            0,
+            0,
+        ),
+        scope,
+    );
+    row.tombstoned = 1;
+    row
 }
 
 /// Reclamation is the only reaping site for the undo journal: past grace,
@@ -259,11 +327,12 @@ fn strip_undo_rows(
 mod tests {
     use super::*;
     use crate::schema::predicate::predicate_intern_or_get;
+    use crate::space_history::{HistoryChange, HistoryPosition, HistorySnapshot};
     use crate::statement::{pack_evidence_entries, read_evidence_ids, statement_create};
     use crate::tables::edge::{derived_by, origin, EdgeData};
     use crate::tables::forget_undo::{outcome, record_kind, ForgetUndoRecord};
     use crate::tables::memory::MEMORIES_BY_SCOPE_TABLE;
-    use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
+    use crate::tables::memory_artifacts::ARTIFACT_SECTIONS_TABLE;
     use crate::tables::statement::OpenStatementRows;
     use crate::tables::statement::{
         confidence_bucket, evidence_overflow_key, statement_from_metadata, EvidenceEntryRow,
@@ -285,6 +354,7 @@ mod tests {
     };
     use redb::{ReadableTableMetadata, TableHandle};
     use std::collections::{BTreeMap, BTreeSet};
+    use std::num::NonZeroUsize;
     use std::sync::Arc;
 
     const TS: u64 = 1_700_000_000_000_000_000;
@@ -364,20 +434,35 @@ mod tests {
         wtxn.commit().unwrap();
     }
 
-    fn soft_forget(db: &MetadataDb, lsn: u64, ts: u64, id: MemoryId, byte: u8) {
-        db.apply(
+    #[cfg(target_os = "linux")]
+    fn soft_forget(
+        db: &MetadataDb,
+        pin: &crate::PublishedSpaceRecords,
+        active: crate::SpacePlacement,
+        lsn: u64,
+        ts: u64,
+        id: MemoryId,
+    ) {
+        use super::super::tests::lifecycle_group;
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+
+        let namespace = NamespaceId::from(1u32);
+        let payload = ForgetPayload {
+            memory_id: id,
+            request_id: rid(200),
+            space_id: pin.identity().space(),
+            namespace_id: namespace,
+            mode: ForgetMode::Soft,
+            reason: ForgetReason::ClientRequest,
+        };
+        let group = lifecycle_group(
+            pin,
             lsn,
             ts,
-            &WalPayload::Forget(ForgetPayload {
-                memory_id: id,
-                request_id: rid(200),
-                space_id: aid(byte),
-                namespace_id: NamespaceId::from(u32::from(byte)),
-                mode: ForgetMode::Soft,
-                reason: ForgetReason::ClientRequest,
-            }),
-        )
-        .unwrap();
+            SpaceTransactionOperation::forget(payload, [200; 32], ts).unwrap(),
+        );
+        pin.commit_space_transaction_without_keys(db, namespace, active, Lsn(lsn), &group)
+            .unwrap();
     }
 
     fn reclaim(db: &MetadataDb, lsn: u64, id: MemoryId) {
@@ -597,6 +682,33 @@ mod tests {
     }
 
     #[test]
+    fn memories_count_statements_reclaim() {
+        use crate::cascade::statement_cascade_overflow_tests::{
+            assert_statement_counts, count_fixture, statement_row,
+        };
+        use crate::tables::MemoryCounts;
+
+        let (_dir, db, identity, memories, id) = count_fixture(1);
+        let scope = statement_row(&db, id).scope();
+        assert_statement_counts(&db, identity, &memories, |i| u64::from(i == 0));
+        assert!(
+            MemoryCounts::dirty_memories(&db.read_txn().unwrap(), scope, 1)
+                .unwrap()
+                .is_empty()
+        );
+        for lsn in [1, 2] {
+            reclaim(&db, lsn, memories[0]);
+            assert!(!statement_row(&db, id).is_readable());
+            assert_statement_counts(&db, identity, &memories, |_| 0);
+            assert!(
+                MemoryCounts::dirty_memories(&db.read_txn().unwrap(), scope, 1)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn reclaim_rescores_inline_evidence_and_tombstones_exhausted_claims() {
         for count in [1, 3] {
             assert_reclaimed_evidence(count);
@@ -636,17 +748,12 @@ mod tests {
                         .unwrap()
                         .put_graph_row(&row.statement_id_bytes, &row)
                         .unwrap();
-                    wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)
-                        .unwrap()
-                        .insert(
-                            &(
-                                1,
-                                aid(1).into(),
-                                victim.to_be_bytes(),
-                                row.statement_id_bytes,
-                            ),
-                            &(),
-                        )
+                    let posting = orphan_posting_row(
+                        RowScope::from_bytes(1, aid(1).into()),
+                        victim,
+                        row.statement_id_bytes,
+                    );
+                    wtxn.set_statement_evidence(&posting, victim.to_be_bytes(), true)
                         .unwrap();
                     wtxn.commit().unwrap();
                     row
@@ -827,20 +934,21 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn reclaim_decrements_space_and_session_counts_once() {
         let dir = tempfile::tempdir().unwrap();
-        let db = open_db(&dir);
+        let (db, pin, active) = super::super::tests::open_lifecycle_records(dir.path());
         let enc = sample_encode(1, 1);
         let victim = enc.memory_id;
         let mut other = sample_encode(2, 1);
         other.request_id = rid(2);
         let mut keeper = sample_encode(3, 1);
         keeper.request_id = rid(3);
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
-        db.apply(2, TS + 1, &WalPayload::Encode(other)).unwrap();
-        db.apply(3, TS + 2, &WalPayload::Encode(keeper)).unwrap();
-        soft_forget(&db, 4, TS + 3, victim, 1);
+        super::super::tests::lifecycle_encode(&db, &pin, active, 1, TS, enc);
+        super::super::tests::lifecycle_encode(&db, &pin, active, 2, TS + 1, other);
+        super::super::tests::lifecycle_encode(&db, &pin, active, 3, TS + 2, keeper);
+        soft_forget(&db, &pin, active, 4, TS + 3, victim);
         let counts = || {
             let rtxn = db.read_txn().unwrap();
             let space = crate::registry::space_get(&rtxn, 1, aid(1).into())
@@ -910,7 +1018,7 @@ mod tests {
         space_id_bytes: [u8; 16],
         include_mirror: bool,
     ) {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let anchored = edge_key(victim, other);
         let data = EdgeData::new(1.0, origin::EXPLICIT, derived_by::CLIENT, TS);
         for definition in [EDGES_TABLE, EDGES_REVERSE_TABLE] {
@@ -925,17 +1033,12 @@ mod tests {
                 .insert(edge_key(other, victim).as_slice(), &data)
                 .unwrap();
         }
-        wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)
-            .unwrap()
-            .insert(
-                &(
-                    namespace_id,
-                    space_id_bytes,
-                    victim.to_be_bytes(),
-                    STATEMENT,
-                ),
-                &(),
-            )
+        let posting = orphan_posting_row(
+            RowScope::from_bytes(namespace_id, space_id_bytes),
+            victim,
+            STATEMENT,
+        );
+        wtxn.set_statement_evidence(&posting, victim.to_be_bytes(), true)
             .unwrap();
         let undo = ForgetUndoRecord {
             record_kind: record_kind::STATEMENT,
@@ -1065,14 +1168,17 @@ mod tests {
             .get(&key)
             .unwrap()
             .is_none());
-        for definition in [TEXTS_TABLE, MEMORY_ARTIFACTS_TABLE] {
-            assert!(rtxn
-                .open_table(definition)
-                .unwrap()
-                .get(&key)
-                .unwrap()
-                .is_none());
-        }
+        assert!(rtxn
+            .open_table(TEXTS_TABLE)
+            .unwrap()
+            .get(&key)
+            .unwrap()
+            .is_none());
+        assert!(!memory_payload::artifact_sections_present(
+            &rtxn.open_table(ARTIFACT_SECTIONS_TABLE).unwrap(),
+            id
+        )
+        .unwrap());
         // The pair matters: a payload row whose scope-index entry is gone
         // is an orphan nothing can enumerate and nothing collects.
         assert!(rtxn
@@ -1139,11 +1245,14 @@ mod tests {
             .is_some());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn reclaim_returns_the_store_to_the_counts_it_held_before_the_memory() {
+    fn reclaim_removes_payload_rows_and_preserves_retained_history() {
         let dir = tempfile::tempdir().unwrap();
-        let db = open_db(&dir);
-        let keeper_enc = sample_encode(1, 1);
+        let (db, pin, active) = super::super::tests::open_lifecycle_records(dir.path());
+        let mut keeper_enc = sample_encode(1, 1);
+        keeper_enc.sealed_vector.clear();
+        keeper_enc.vector_dims = 0;
         let keeper = keeper_enc.memory_id;
         db.apply(1, TS, &WalPayload::Encode(keeper_enc)).unwrap();
         let before = table_counts(&db);
@@ -1153,22 +1262,96 @@ mod tests {
         let victim = enc.memory_id;
         let namespace_id = enc.namespace_id.raw();
         let space_id_bytes = enc.space_id.into();
+        enc.sealed_vector.clear();
+        enc.vector_dims = 0;
         db.apply(2, TS + 1, &WalPayload::Encode(enc)).unwrap();
-        seed_artifact(&db, victim);
-        soft_forget(&db, 3, TS + 2, victim, 1);
-        // NOTE: The other memory's forward mirror is omitted here because it
-        // survives reclamation by contract; the preceding test pins that residue.
+        let txn = db.write_txn().unwrap();
+        let keying = crate::tables::memory_payload::keying_of_row_in_write(&txn, victim).unwrap();
+        crate::tables::memory_payload::put_artifacts_keyed(
+            &txn,
+            db.subject_keys(),
+            &keying,
+            victim,
+            b"{}",
+        )
+        .unwrap();
+        let frames = pin.generation().frame_paths().unwrap();
+        crate::memory_frames::append_memory_frame_at(
+            &txn,
+            &frames,
+            crate::RowScope::from_bytes(namespace_id, space_id_bytes),
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            victim,
+            &[0.25; brain_core::VECTOR_DIM],
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        soft_forget(&db, &pin, active, 3, TS + 2, victim);
+        // In a shared store the other memory's forward mirror survives
+        // reclamation. This fixture omits that mirror.
         seed_residuals(&db, victim, keeper, namespace_id, space_id_bytes, false);
+        // The residual forward row carries the anatomy counts its link wrote.
+        let txn = db.write_txn().unwrap();
+        for (memory, delta) in [
+            (victim, crate::tables::MemoryCountDelta::new(0, 0, 0, 0, 1)),
+            (keeper, crate::tables::MemoryCountDelta::new(0, 0, 0, 1, 0)),
+        ] {
+            crate::tables::apply_memory_count_delta(
+                &txn,
+                crate::RowScope::from_bytes(namespace_id, space_id_bytes),
+                pin.identity(),
+                memory,
+                delta,
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
         reclaim(&db, 4, victim);
+        let rtxn = db.read_txn().unwrap();
+        let history = HistorySnapshot::open(&rtxn, db.history_retention(), TS + 4).unwrap();
+        for (memory, time, lsn) in [(keeper, TS, 1), (victim, TS + 1, 2)] {
+            let page = history
+                .page(memory, None, NonZeroUsize::new(3).unwrap())
+                .unwrap();
+            let expected_entries = if memory == victim { 2 } else { 1 };
+            assert_eq!(
+                page.items.len(),
+                expected_entries,
+                "history entries for {memory:?}"
+            );
+            if memory == victim {
+                assert_eq!(page.items[1].position, HistoryPosition::new(TS + 2, 3, 0));
+                assert!(matches!(
+                    page.items[1].event.change,
+                    HistoryChange::Forgotten(_)
+                ));
+            }
+            assert_eq!(page.items[0].position, HistoryPosition::new(time, lsn, 0));
+            assert_eq!(page.items[0].event.change, HistoryChange::Stored);
+        }
         let after = table_counts(&db);
 
         let expected_growth: &[(&str, u64)] = &[
+            // Stored and Forgotten each have age and timeline entries.
+            // Forgotten also has its link-endpoint lifecycle posting.
+            // The memory retains one retention state.
+            ("__memory_history", 2),
+            ("__memory_history_by_age", 2),
+            ("__memory_history_by_section", 1),
+            ("__memory_history_timeline", 2),
+            ("__memory_history_retention", 1),
+            ("__settlement_journal", 2),
+            ("__space_txn_receipts", 1),
+            ("__space_txn_receipts_by_lsn", 1),
             // Encode and FORGET each retain a response; reclaim has no request id.
             ("idempotency", 2),
             // The retirement row keeps the next occupant above the reclaimed version.
             ("slot_versions", 1),
             // The recovery watermark occupies one row, rewritten in place.
             ("next_lsn", 0),
+            // The generation's count revision row, first written by the residual
+            // link's counts and advanced in place by reclamation.
+            ("memory_counts_records_revisions", 1),
             // The extraction trigger is the extractor worker's row: it is
             // reaped when that memory's extraction commits, and neither
             // reclamation path takes it. A memory reclaimed before its
@@ -1188,8 +1371,7 @@ mod tests {
                 after_count,
                 before_count + delta,
                 "table {name}: before={before_count}, after={after_count}, \
-                 expected delta={delta}; \
-                 unexpected growth identifies a missing reclaim teardown step",
+                 expected delta={delta}",
             );
         }
     }

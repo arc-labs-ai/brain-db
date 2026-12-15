@@ -51,8 +51,7 @@ const SUMMARY: &str = "K. Lane reports that the Acme invoice is overdue.";
 
 /// The marker of the consolidation prompt's system block.
 const CONSOLIDATION_PROMPT: &str = "memory consolidation system";
-const EMPTY_EXTRACTION: &str =
-    r#"{"version":1,"records":[],"entities":[],"statements":[],"relations":[],"questions":[]}"#;
+const EMPTY_EXTRACTION: &str = r#"{"version":1,"records":[],"entities":[],"statements":[],"relations":[],"questions":[],"hyde_questions":[]}"#;
 
 /// An OpenAI-dialect chat endpoint on the loopback that records the requests it serves.
 struct FixtureProvider {
@@ -158,7 +157,10 @@ async fn recall(
         session_filter: None,
         age_bound_unix_nanos: age_bound,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
@@ -392,6 +394,7 @@ async fn recall_returns_a_memory_through_its_extracted_statement() {
             }],
             "relations": [],
             "questions": [],
+            "hyde_questions": [],
         })
         .to_string()
     })

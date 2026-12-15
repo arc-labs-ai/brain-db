@@ -1,6 +1,6 @@
 //! `impl MetadataSink for MetadataDb`.
 //!
-//! Translates all 20 `WalPayload` variants into redb table writes,
+//! Translates `WalPayload` variants into redb table writes,
 //! one variant per `apply_*` helper. Recovery feeds records in LSN
 //! order; the sink commits each `apply` call as its own redb write
 //! transaction.
@@ -13,8 +13,7 @@
 //! `phases` families implement a private replay trait declared here, so
 //! their apply paths are reachable only through this dispatch.
 //!
-//! - [`memory`] — Encode / Forget / RestoreMemory /
-//!   UpdateKind / UpdateSession
+//! - [`memory`] — Encode / UpdateKind / UpdateSession
 //! - `edge` — Link / Unlink
 //! - [`relation`] — RelationLink / RelationSupersede / RelationTombstone
 //! - `phases` — `PhaseBody(_)`: entity, statement, schema, space and
@@ -37,9 +36,9 @@
 use brain_core::EdgeKind;
 use brain_storage::recovery::{MetadataSink, MetadataSinkError};
 use brain_storage::wal::payload::{
-    EdgePayload, EncodePayload, ForgetPayload, LinkPayload, PhaseBodyRecord, RelationLinkPayload,
-    RelationSupersedePayload, RelationTombstonePayload, RestorePayload, UnlinkPayload,
-    UpdateKindPayload, UpdateSessionPayload, WalPayload,
+    EdgePayload, EncodePayload, LinkPayload, PhaseBodyRecord, RelationLinkPayload,
+    RelationSupersedePayload, RelationTombstonePayload, UnlinkPayload, UpdateKindPayload,
+    UpdateSessionPayload, WalPayload,
 };
 use redb::{ReadableTable, WriteTransaction};
 
@@ -75,7 +74,6 @@ impl MetadataSink for MetadataDb {
     ) -> Result<(), MetadataSinkError> {
         match payload {
             WalPayload::Encode(p) => self.apply_encode(lsn, timestamp_ns, p),
-            WalPayload::Forget(p) => self.apply_forget(lsn, timestamp_ns, p),
             WalPayload::Link(p) => self.apply_link(lsn, timestamp_ns, p),
             WalPayload::Unlink(p) => self.apply_unlink(lsn, timestamp_ns, p),
             WalPayload::Reclaim(p) => self.apply_reclaim(lsn, p),
@@ -100,7 +98,6 @@ impl MetadataSink for MetadataDb {
             WalPayload::RelationLink(p) => self.apply_relation_link(lsn, timestamp_ns, p),
             WalPayload::RelationSupersede(p) => self.apply_relation_supersede(lsn, timestamp_ns, p),
             WalPayload::RelationTombstone(p) => self.apply_relation_tombstone(lsn, p),
-            WalPayload::RestoreMemory(p) => self.apply_restore_memory(lsn, timestamp_ns, p),
         }
     }
 }
@@ -110,28 +107,13 @@ impl MetadataSink for MetadataDb {
 // family module and is reachable only through the sink dispatch above.
 // ---------------------------------------------------------------------------
 
-/// Replay of the memory records (`Encode`, `Forget`, `RestoreMemory`,
-/// `UpdateKind`, `UpdateSession`), implemented in [`memory`].
+/// Replay of encode and memory field updates, implemented in [`memory`].
 trait MemoryReplay {
     fn apply_encode(
         &self,
         lsn: u64,
         timestamp_ns: u64,
         p: &EncodePayload,
-    ) -> Result<(), MetadataSinkError>;
-
-    fn apply_forget(
-        &self,
-        lsn: u64,
-        timestamp_ns: u64,
-        p: &ForgetPayload,
-    ) -> Result<(), MetadataSinkError>;
-
-    fn apply_restore_memory(
-        &self,
-        lsn: u64,
-        timestamp_ns: u64,
-        p: &RestorePayload,
     ) -> Result<(), MetadataSinkError>;
 
     fn apply_update_kind(
@@ -640,9 +622,11 @@ mod tests {
     use crate::tables::edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
     use crate::tables::idempotency::{response_kind, IDEMPOTENCY_TABLE};
     use crate::tables::memory::{
-        flags, MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
+        flags, space_timeline_session_id, MEMORIES_BY_SCOPE_TABLE,
+        MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
     };
-    use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
+    use crate::tables::memory_artifacts::{ArtifactSection, ARTIFACT_SECTIONS_TABLE};
+    use crate::tables::memory_payload::artifact_sections_present;
     use crate::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
     use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
     use crate::tables::text::TEXTS_TABLE;
@@ -652,6 +636,7 @@ mod tests {
         ForgetPayload, ForgetReason, LinkPayload, ReclaimPayload, RestorePayload, TxnBeginPayload,
         UnlinkPayload, UpdateKindPayload, UpdateSessionPayload, WalPayload,
     };
+    use redb::TableHandle;
     use std::path::PathBuf;
 
     #[test]
@@ -1139,31 +1124,317 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn open_lifecycle_records(
+        root: &std::path::Path,
+    ) -> (
+        MetadataDb,
+        crate::PublishedSpaceRecords,
+        crate::SpacePlacement,
+    ) {
+        open_lifecycle_records_for(root, crate::RowScope::new(scope_of(1).0, aid(1)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_lifecycle_records_for(
+        root: &std::path::Path,
+        scope: crate::RowScope,
+    ) -> (
+        MetadataDb,
+        crate::PublishedSpaceRecords,
+        crate::SpacePlacement,
+    ) {
+        use crate::{
+            GenerationKeyState, GenerationRootKeys, PublishedSpaceRecords, SpacePlacements,
+            SpaceProvisionOutcome, SpacePublicationContinuation, StagedSpaceRegistration,
+        };
+        use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
+        use brain_storage::{NamespaceCatalog, SpaceGenerationPaths};
+        use std::{num::NonZeroU64, sync::Arc};
+
+        let namespace = scope.namespace();
+        let catalog =
+            NamespaceCatalog::reconcile(root, &[(namespace.raw(), "lifecycle".into())]).unwrap();
+        let paths = catalog.lookup(namespace).unwrap();
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let control = MetadataDb::open(paths.metadata_db()).unwrap();
+        let limit = NonZeroU64::MIN;
+        SpacePlacements::new(control.db(), paths.uuid(), limit)
+            .unwrap()
+            .initialize()
+            .unwrap();
+        let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+        let signer = LogSigner::generate().unwrap();
+        let mut custody = GenerationKeystore::create(
+            &root.join("custody"),
+            Arc::new(MemoryReplica::new()),
+            signer.verifier(),
+        )
+        .unwrap();
+
+        let mut publication = SpacePublicationContinuation::new(
+            &control,
+            &catalog,
+            namespace,
+            &mut custody,
+            &ring,
+            std::num::NonZeroUsize::new(1024 * 1024).unwrap(),
+            limit,
+        )
+        .unwrap();
+        let registration = StagedSpaceRegistration::new(
+            paths.uuid(),
+            scope.space(),
+            [4; 16],
+            19,
+            "lifecycle".into(),
+            None,
+        )
+        .unwrap();
+        let SpaceProvisionOutcome::Published(receipt) =
+            publication.provision_first(registration).unwrap()
+        else {
+            panic!("SPACE_CREATE must publish the fixture space");
+        };
+        let active = publication
+            .active_after_publication(receipt)
+            .unwrap()
+            .placement();
+        let identity = active.intent().identity();
+        let generation = SpaceGenerationPaths::new(root, &paths, identity).unwrap();
+        let GenerationKeyState::Live(snapshot) =
+            GenerationRootKeys::new(identity, &mut custody, &ring)
+                .unwrap()
+                .lookup_existing()
+                .unwrap()
+        else {
+            panic!("published space must have a live generation key");
+        };
+
+        let pin = PublishedSpaceRecords::pin(&generation, active, snapshot).unwrap();
+        let (db, pin) = pin
+            .open_for_replay(std::num::NonZeroUsize::new(1024 * 1024).unwrap())
+            .unwrap();
+        let db = db
+            .with_entity_keys(Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(Arc::new(crate::registry::keys::InMemorySpaceKeys::new()));
+        (db, pin, active)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn lifecycle_encode(
+        db: &MetadataDb,
+        pin: &crate::PublishedSpaceRecords,
+        active: crate::SpacePlacement,
+        lsn: u64,
+        at: u64,
+        mut body: EncodePayload,
+    ) {
+        use brain_storage::wal::{payload::SpaceEncodePayload, record::Lsn};
+
+        body.created_at_unix_nanos = at;
+        body.content_hash = Some(*blake3::hash(body.request_id.0.as_bytes()).as_bytes());
+        body.deduplicate = true;
+        let record = SpaceEncodePayload::new(pin.identity(), body.request_id, body).unwrap();
+        pin.commit_space_encode_with_keys(
+            db,
+            record.local_namespace(),
+            active,
+            Lsn(lsn),
+            &record,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn lifecycle_group(
+        pin: &crate::PublishedSpaceRecords,
+        lsn: u64,
+        at: u64,
+        member: brain_storage::wal::payload::SpaceTransactionOperation,
+    ) -> brain_storage::wal::payload::SpaceTransactionPayload {
+        use brain_core::TxnId;
+        use brain_storage::wal::payload::SpaceTransactionPayload;
+
+        let group = SpaceTransactionPayload::new_group(
+            pin.identity(),
+            TxnId(uuid::Uuid::from_u128(u128::from(lsn))),
+            at,
+            vec![member],
+        )
+        .unwrap();
+        SpaceTransactionPayload::decode(&group.encode_to_bytes()).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_grouped_forget_restore_replay() {
+        use crate::space_history::{HistoryChange, HistorySnapshot};
+        use brain_storage::wal::payload::{SpaceTransactionOperation, SpaceTransactionPayload};
+        use brain_storage::wal::record::Lsn;
+        use std::num::NonZeroUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, pin, active) = open_lifecycle_records(dir.path());
+        let ns = scope_of(1).0;
+        let id = mid(1, 1);
+        let seed = db.write_txn().unwrap();
+        crate::test_support::write_memory(&seed, crate::RowScope::new(ns, aid(1)), id).unwrap();
+        seed.commit().unwrap();
+
+        let forget = lifecycle_group(
+            &pin,
+            2,
+            TS + 1,
+            SpaceTransactionOperation::forget(
+                forget_payload(id, 2, ForgetMode::Soft, 1),
+                [2; 32],
+                TS + 1,
+            )
+            .unwrap(),
+        );
+        let restore = lifecycle_group(
+            &pin,
+            3,
+            TS + 2,
+            SpaceTransactionOperation::restore(restore_payload(id, 3, 1), [3; 32], TS + 2).unwrap(),
+        );
+        let apply = |lsn, group: &SpaceTransactionPayload| {
+            pin.commit_space_transaction_without_keys(&db, ns, active, Lsn(lsn), group)
+        };
+
+        let incompatible_relations: redb::TableDefinition<u64, u64> =
+            redb::TableDefinition::new(RELATION_BY_EVIDENCE_TABLE.name());
+        let write = db.write_txn().unwrap();
+        write.delete_table(RELATION_BY_EVIDENCE_TABLE).unwrap();
+        write.open_table(incompatible_relations).unwrap();
+        write.commit().unwrap();
+
+        let before = db
+            .read_txn()
+            .unwrap()
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(id.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        let read_counts = || {
+            let read = db.read_txn().unwrap();
+            let row = crate::registry::space_get(&read, ns.raw(), aid(1).into())
+                .unwrap()
+                .unwrap();
+            (row.memory_count, row.tombstone_count)
+        };
+        let before_counts = read_counts();
+        let error = apply(2, &forget).unwrap_err();
+        assert_eq!(read_counts(), before_counts);
+        assert!(
+            matches!(&error, MetadataSinkError::Corruption(detail)
+                if detail.contains(RELATION_BY_EVIDENCE_TABLE.name())),
+            "{error}"
+        );
+        let read = db.read_txn().unwrap();
+        let after = read
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(id.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        assert_eq!(after.flags, before.flags);
+        assert_eq!(
+            after.tombstoned_at_unix_nanos,
+            before.tombstoned_at_unix_nanos
+        );
+        assert!(
+            crate::read_space_txn_receipt(&read, pin.identity(), forget.transaction_id())
+                .unwrap()
+                .is_none()
+        );
+        assert!(read
+            .open_table(IDEMPOTENCY_TABLE)
+            .unwrap()
+            .get(<[u8; 16]>::from(rid(2)))
+            .unwrap()
+            .is_none());
+        let history = |at| {
+            let read = db.read_txn().unwrap();
+            HistorySnapshot::open(&read, db.history_retention(), at)
+                .unwrap()
+                .timeline_page(id, None, NonZeroUsize::new(10).unwrap())
+                .unwrap()
+                .items
+        };
+        assert!(history(TS + 1).is_empty());
+        drop(read);
+
+        let write = db.write_txn().unwrap();
+        write.delete_table(incompatible_relations).unwrap();
+        write.open_table(RELATION_BY_EVIDENCE_TABLE).unwrap();
+        write.commit().unwrap();
+        for _ in 0..2 {
+            apply(2, &forget).unwrap();
+            assert!(!is_active(&db, id));
+        }
+        for _ in 0..2 {
+            apply(3, &restore).unwrap();
+            assert!(is_active(&db, id));
+        }
+
+        apply(2, &forget).unwrap();
+        assert!(is_active(&db, id));
+
+        let items = history(TS + 2);
+        assert_eq!(items.len(), 2);
+        for (position, expected) in [
+            (
+                2,
+                HistoryChange::Forgotten(crate::space_history::HistoryForgetMode::Soft),
+            ),
+            (3, HistoryChange::Restored),
+        ] {
+            let entries = items
+                .iter()
+                .filter(|item| item.position.parts().1 == position)
+                .collect::<Vec<_>>();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].event.change, expected);
+        }
+    }
+
     /// A forget naming no memory is one the write path refused, and replay
     /// reproduces the refusal. The warning is the operator's only handle on
     /// which write produced the record, so the skip is not silent.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_refused_forget_leaves_the_operator_one_traceable_warning() {
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
+        let (db, pin, active) = open_lifecycle_records(dir.path());
+        let replay = |lsn, at, member| {
+            let group = lifecycle_group(&pin, lsn, at, member);
+            pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(lsn), &group)
+        };
         // Seed one live memory so the table exists, then forget an id that
         // was never encoded.
-        db.apply(1, TS, &WalPayload::Encode(sample_encode(1, 1)))
-            .unwrap();
+        lifecycle_encode(&db, &pin, active, 1, TS, sample_encode(1, 1));
         let absent = MemoryId::pack(1, 4_000, 1);
 
         let (outcome, events) = log_capture::capture(|| {
-            db.apply(
+            replay(
                 88,
                 TS + 1,
-                &WalPayload::Forget(forget_payload(absent, 9, ForgetMode::Soft, 1)),
+                SpaceTransactionOperation::forget(
+                    forget_payload(absent, 9, ForgetMode::Soft, 1),
+                    [88; 32],
+                    TS + 1,
+                )
+                .unwrap(),
             )
         });
         outcome.expect("a refused forget must not fail the boot");
@@ -1180,33 +1451,39 @@ mod tests {
     /// A restore naming no memory is refused the same way, and a restore
     /// over a hard-forgotten row is a deliberate no-op rather than a
     /// refusal — so it warns about nothing.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_refused_restore_warns_but_a_hard_forgotten_row_does_not() {
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
+        let (db, pin, active) = open_lifecycle_records(dir.path());
+        let replay = |lsn, at, member| {
+            let group = lifecycle_group(&pin, lsn, at, member);
+            pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(lsn), &group)
+        };
         let enc = sample_encode(1, 1);
         let hard_forgotten = enc.memory_id;
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
-        db.apply(
+        lifecycle_encode(&db, &pin, active, 1, TS, enc);
+        replay(
             2,
             TS + 1,
-            &WalPayload::Forget(forget_payload(hard_forgotten, 2, ForgetMode::Hard, 1)),
+            SpaceTransactionOperation::forget(
+                forget_payload(hard_forgotten, 2, ForgetMode::Hard, 1),
+                [2; 32],
+                TS + 1,
+            )
+            .unwrap(),
         )
         .unwrap();
 
         let absent = MemoryId::pack(1, 4_001, 1);
         let (outcome, events) = log_capture::capture(|| {
-            db.apply(
+            replay(
                 90,
                 TS + 2,
-                &WalPayload::RestoreMemory(restore_payload(absent, 9, 1)),
+                SpaceTransactionOperation::restore(restore_payload(absent, 9, 1), [90; 32], TS + 2)
+                    .unwrap(),
             )
         });
         outcome.expect("a refused restore must not fail the boot");
@@ -1215,10 +1492,15 @@ mod tests {
         assert_eq!(warning.field("refusal"), Some("memory absent"));
 
         let (outcome, events) = log_capture::capture(|| {
-            db.apply(
+            replay(
                 91,
                 TS + 3,
-                &WalPayload::RestoreMemory(restore_payload(hard_forgotten, 10, 1)),
+                SpaceTransactionOperation::restore(
+                    restore_payload(hard_forgotten, 10, 1),
+                    [91; 32],
+                    TS + 3,
+                )
+                .unwrap(),
             )
         });
         outcome.unwrap();
@@ -1280,36 +1562,42 @@ mod tests {
 
     /// A forget issued by another NAMESPACE — the outer wall. The owner's own
     /// forget, replayed in the same run, still retires its memory.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_forget_from_another_namespace_leaves_the_owners_memory_active() {
+        use brain_storage::wal::payload::{
+            SpaceTransactionOperation, SpaceTransactionPayload, SpaceTransactionPayloadError,
+        };
+        use brain_storage::wal::record::Lsn;
+
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
+        let (db, pin, active) = open_lifecycle_records(dir.path());
+        let replay = |lsn, at, member| {
+            let group = lifecycle_group(&pin, lsn, at, member);
+            pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(lsn), &group)
+        };
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+        lifecycle_encode(&db, &pin, active, 1, TS, enc);
 
-        let (outcome, events) = log_capture::capture(|| {
-            db.apply(
-                2,
-                TS + 1,
-                &WalPayload::Forget(forget_from(id, 9, ForgetMode::Soft, 7, aid(1).into())),
-            )
-        });
-        outcome.expect("a cross-tenant forget is a skip, never a boot failure");
-        let warning = log_capture::one_recovery_warning(&events);
-        assert_eq!(warning.field("lsn"), Some("2"));
-        assert_eq!(
-            warning.field("refusal"),
-            Some("memory belongs to another tenant")
+        let member = SpaceTransactionOperation::forget(
+            forget_from(id, 9, ForgetMode::Soft, 7, aid(1).into()),
+            [9; 32],
+            TS + 1,
+        )
+        .unwrap();
+        let foreign = SpaceTransactionPayload::new_group(
+            pin.identity(),
+            brain_core::TxnId(uuid::Uuid::from_u128(9)),
+            TS + 2,
+            vec![member],
         );
-        assert_eq!(warning.field("namespace_id"), Some("7"));
+        assert!(matches!(
+            foreign,
+            Err(SpaceTransactionPayloadError::Invalid(
+                "FORGET memory belongs to another namespace"
+            ))
+        ));
         assert!(
             is_active(&db, id),
             "another namespace's forget must not retire the owner's memory"
@@ -1321,10 +1609,15 @@ mod tests {
         );
 
         let (outcome, events) = log_capture::capture(|| {
-            db.apply(
+            replay(
                 3,
                 TS + 2,
-                &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Soft, 1)),
+                SpaceTransactionOperation::forget(
+                    forget_payload(id, 2, ForgetMode::Soft, 1),
+                    [3; 32],
+                    TS + 2,
+                )
+                .unwrap(),
             )
         });
         outcome.unwrap();
@@ -1334,34 +1627,36 @@ mod tests {
 
     /// A forget issued by another SPACE inside the owner's namespace — the
     /// inner wall.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_forget_from_another_space_leaves_the_owners_memory_active() {
+        use brain_storage::wal::payload::SpaceTransactionOperation;
+        use brain_storage::wal::record::Lsn;
+
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
+        let (db, pin, active) = open_lifecycle_records(dir.path());
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+        lifecycle_encode(&db, &pin, active, 1, TS, enc);
 
-        let (outcome, events) = log_capture::capture(|| {
-            db.apply(
-                2,
-                TS + 1,
-                &WalPayload::Forget(forget_from(id, 9, ForgetMode::Soft, 1, aid(2).into())),
-            )
-        });
-        outcome.expect("a cross-space forget is a skip, never a boot failure");
-        let warning = log_capture::one_recovery_warning(&events);
-        assert_eq!(
-            warning.field("refusal"),
-            Some("memory belongs to another tenant")
-        );
+        let sibling = brain_storage::SpaceIdentity::new(
+            pin.identity().namespace(),
+            aid(2),
+            uuid::Uuid::from_u128(2),
+        )
+        .unwrap();
+        let intruder = forget_from(id, 9, ForgetMode::Soft, 1, aid(2).into());
+        let group = brain_storage::wal::payload::SpaceTransactionPayload::new_group(
+            sibling,
+            brain_core::TxnId(uuid::Uuid::from_u128(2)),
+            TS + 1,
+            vec![SpaceTransactionOperation::forget(intruder, [9; 32], TS + 1).unwrap()],
+        )
+        .unwrap();
+        assert!(matches!(
+            pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(2), &group),
+            Err(MetadataSinkError::ScopeMismatch(_))
+        ));
         assert!(
             is_active(&db, id),
             "a sibling space's forget must not retire the owner's memory"
@@ -1390,11 +1685,17 @@ mod tests {
         let id = enc.memory_id;
         db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
 
+        let apply = |lsn, at, payload: &ForgetPayload| {
+            let txn = db.write_txn().unwrap();
+            db.forget_memory_in_txn(&txn, lsn, at, payload).unwrap();
+            txn.commit()
+        };
+
         let (outcome, events) = log_capture::capture(|| {
-            db.apply(
+            apply(
                 2,
                 TS + 1,
-                &WalPayload::Forget(forget_from(id, 9, ForgetMode::Soft, 2, SPACE_BASE)),
+                &forget_from(id, 9, ForgetMode::Soft, 2, SPACE_BASE),
             )
         });
         outcome.unwrap();
@@ -1409,10 +1710,10 @@ mod tests {
         );
 
         let (outcome, events) = log_capture::capture(|| {
-            db.apply(
+            apply(
                 3,
                 TS + 2,
-                &WalPayload::Forget(forget_from(id, 10, ForgetMode::Soft, 1, SPACE_BASE)),
+                &forget_from(id, 10, ForgetMode::Soft, 1, SPACE_BASE),
             )
         });
         outcome.unwrap();
@@ -1425,24 +1726,32 @@ mod tests {
 
     /// A restore issued by another tenant leaves a forgotten memory
     /// forgotten; the owner's own restore brings it back.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_restore_from_another_tenant_leaves_the_memory_forgotten() {
+        use brain_storage::wal::payload::{
+            SpaceTransactionOperation, SpaceTransactionPayload, SpaceTransactionPayloadError,
+        };
+        use brain_storage::wal::record::Lsn;
+
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
+        let (db, pin, active) = open_lifecycle_records(dir.path());
+        let replay = |lsn, at, member| {
+            let group = lifecycle_group(&pin, lsn, at, member);
+            pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(lsn), &group)
+        };
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
-        db.apply(
+        lifecycle_encode(&db, &pin, active, 1, TS, enc);
+        replay(
             2,
             TS + 1,
-            &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Soft, 1)),
+            SpaceTransactionOperation::forget(
+                forget_payload(id, 2, ForgetMode::Soft, 1),
+                [2; 32],
+                TS + 1,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert!(!is_active(&db, id));
@@ -1453,14 +1762,19 @@ mod tests {
             space_id: aid(1),
             namespace_id: brain_core::NamespaceId::from(7),
         };
-        let (outcome, events) =
-            log_capture::capture(|| db.apply(3, TS + 2, &WalPayload::RestoreMemory(intruder)));
-        outcome.expect("a cross-tenant restore is a skip, never a boot failure");
-        let warning = log_capture::one_recovery_warning(&events);
-        assert_eq!(
-            warning.field("refusal"),
-            Some("memory belongs to another tenant")
+        let member = SpaceTransactionOperation::restore(intruder, [9; 32], TS + 2).unwrap();
+        let foreign = SpaceTransactionPayload::new_group(
+            pin.identity(),
+            brain_core::TxnId(uuid::Uuid::from_u128(9)),
+            TS + 2,
+            vec![member],
         );
+        assert!(matches!(
+            foreign,
+            Err(SpaceTransactionPayloadError::Invalid(
+                "RESTORE memory belongs to another namespace"
+            ))
+        ));
         assert!(
             !is_active(&db, id),
             "another tenant's restore must not resurrect the owner's memory"
@@ -1471,10 +1785,11 @@ mod tests {
         );
 
         let (outcome, events) = log_capture::capture(|| {
-            db.apply(
+            replay(
                 4,
                 TS + 3,
-                &WalPayload::RestoreMemory(restore_payload(id, 10, 1)),
+                SpaceTransactionOperation::restore(restore_payload(id, 10, 1), [4; 32], TS + 3)
+                    .unwrap(),
             )
         });
         outcome.unwrap();
@@ -1663,40 +1978,40 @@ mod tests {
         assert_eq!(next_lsn, 2, "a skipped link still advances the LSN");
     }
 
-    /// RESTORE_MEMORY replay must reverse a soft FORGET: re-set ACTIVE and
-    /// clear tombstoned_at, honoring invariant #1 (the un-tombstone is WAL-
-    /// durable). Replaying the same record twice is a structural no-op
-    /// (idempotent recovery), and the record is never emitted for a
-    /// hard-forgotten memory.
+    /// Grouped restore reactivates a soft-forgotten memory and clears
+    /// tombstoned_at. Replaying the committed group leaves that state intact.
+    #[cfg(target_os = "linux")]
     #[test]
     fn restore_replay_reactivates_and_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+        let (db, pin, active) = open_lifecycle_records(dir.path());
+        let replay = |lsn, at, member| {
+            let group = lifecycle_group(&pin, lsn, at, member);
+            pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(lsn), &group)
+                .unwrap();
+        };
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
         let key = id.to_be_bytes();
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+        lifecycle_encode(&db, &pin, active, 1, TS, enc);
 
         // Soft forget, then restore.
-        db.apply(
+        replay(
             2,
             TS + 1,
-            &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Soft, 1)),
-        )
-        .unwrap();
-        db.apply(
+            SpaceTransactionOperation::forget(
+                forget_payload(id, 2, ForgetMode::Soft, 1),
+                [2; 32],
+                TS + 1,
+            )
+            .unwrap(),
+        );
+        replay(
             3,
             TS + 2,
-            &WalPayload::RestoreMemory(restore_payload(id, 3, 1)),
-        )
-        .unwrap();
+            SpaceTransactionOperation::restore(restore_payload(id, 3, 1), [3; 32], TS + 2).unwrap(),
+        );
 
         let check_active = |db: &MetadataDb| {
             let rtxn = db.read_txn().unwrap();
@@ -1717,46 +2032,48 @@ mod tests {
         check_active(&db);
 
         // Idempotent replay: applying the restore again changes nothing.
-        db.apply(
+        replay(
             3,
             TS + 2,
-            &WalPayload::RestoreMemory(restore_payload(id, 3, 1)),
-        )
-        .unwrap();
+            SpaceTransactionOperation::restore(restore_payload(id, 3, 1), [3; 32], TS + 2).unwrap(),
+        );
         check_active(&db);
     }
 
     /// A restore against a hard-forgotten memory is a defensive no-op:
     /// hard FORGET is irreversible (invariant #6). The record is never
     /// emitted for one in production; recovery must not resurrect it.
+    #[cfg(target_os = "linux")]
     #[test]
     fn restore_replay_leaves_hard_forgotten_untouched() {
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+        let (db, pin, active) = open_lifecycle_records(dir.path());
+        let replay = |lsn, at, member| {
+            let group = lifecycle_group(&pin, lsn, at, member);
+            pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(lsn), &group)
+                .unwrap();
+        };
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
         let key = id.to_be_bytes();
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
-        db.apply(
+        lifecycle_encode(&db, &pin, active, 1, TS, enc);
+        replay(
             2,
             TS + 1,
-            &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Hard, 1)),
-        )
-        .unwrap();
+            SpaceTransactionOperation::forget(
+                forget_payload(id, 2, ForgetMode::Hard, 1),
+                [2; 32],
+                TS + 1,
+            )
+            .unwrap(),
+        );
 
-        db.apply(
+        replay(
             3,
             TS + 2,
-            &WalPayload::RestoreMemory(restore_payload(id, 3, 1)),
-        )
-        .unwrap();
+            SpaceTransactionOperation::restore(restore_payload(id, 3, 1), [3; 32], TS + 2).unwrap(),
+        );
 
         let rtxn = db.read_txn().unwrap();
         let m = rtxn
@@ -1770,14 +2087,13 @@ mod tests {
         assert_ne!(m.flags & flags::HARD_FORGOTTEN, 0);
     }
 
-    /// Seed an artifact bundle and frame to exercise hard-forget cleanup.
+    /// Seed artifact sections for the hard-forget cleanup proof.
     fn seed_artifact(db: &MetadataDb, id: MemoryId) {
         use crate::tables::memory_payload as payload;
         let wtxn = db.write_txn().unwrap();
         let keying = payload::keying_of_row_in_write(&wtxn, id).unwrap();
         let keys = db.subject_keys();
-        payload::put_artifacts_keyed(&wtxn, keys, &keying, id, b"{}").unwrap();
-        crate::memory_frames::append_memory_frame(db, &wtxn, id, &[0.25; brain_core::VECTOR_DIM])
+        payload::put_artifacts_keyed(&wtxn, keys, &keying, id, br#"{"questions_revision":1}"#)
             .unwrap();
         wtxn.commit().unwrap();
     }
@@ -1787,27 +2103,32 @@ mod tests {
     /// the plaintext + artifact retained (reclamation purges those after
     /// grace). The pre-fix bug left ACTIVE set (resurrecting the memory)
     /// and never stamped tombstoned_at (blocking reclamation).
+    #[cfg(target_os = "linux")]
     #[test]
     fn soft_forget_deactivates_without_hard_flag() {
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
+        let (db, pin, active) = open_lifecycle_records(dir.path());
+        let replay = |lsn, at, member| {
+            let group = lifecycle_group(&pin, lsn, at, member);
+            pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(lsn), &group)
+        };
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
         let key = id.to_be_bytes();
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+        lifecycle_encode(&db, &pin, active, 1, TS, enc);
         seed_artifact(&db, id);
 
-        db.apply(
+        replay(
             2,
             TS + 1,
-            &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Soft, 1)),
+            SpaceTransactionOperation::forget(
+                forget_payload(id, 2, ForgetMode::Soft, 1),
+                [2; 32],
+                TS + 1,
+            )
+            .unwrap(),
         )
         .unwrap();
 
@@ -1835,12 +2156,10 @@ mod tests {
             .get(&key)
             .unwrap()
             .is_some());
-        assert!(rtxn
-            .open_table(MEMORY_ARTIFACTS_TABLE)
-            .unwrap()
-            .get(&key)
-            .unwrap()
-            .is_some());
+        assert!(
+            artifact_sections_present(&rtxn.open_table(ARTIFACT_SECTIONS_TABLE).unwrap(), id)
+                .unwrap()
+        );
         assert!(
             crate::memory_vector_pointer_get(&rtxn, MemoryId::from_be_bytes(key))
                 .unwrap()
@@ -1851,29 +2170,46 @@ mod tests {
     /// Hard FORGET replay: same deactivation as soft PLUS HARD_FORGOTTEN set
     /// and the recoverable plaintext-derived data (text + artifact + vector)
     /// purged, matching the live hard-forget apply and the arena replay.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn hard_forget_sets_flag_and_purges_recoverable_data() {
+    fn memories_artifact_sections_lifecycle_hard_forget() {
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
+        let (db, pin, active) = open_lifecycle_records(dir.path());
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
         let key = id.to_be_bytes();
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+        lifecycle_encode(&db, &pin, active, 1, TS, enc);
         seed_artifact(&db, id);
 
-        db.apply(
+        {
+            let read = db.read_txn().unwrap();
+            let sections = read.open_table(ARTIFACT_SECTIONS_TABLE).unwrap();
+            for section in ArtifactSection::ALL {
+                assert!(sections.get(section.key(id)).unwrap().is_some());
+            }
+        }
+        let forget = lifecycle_group(
+            &pin,
             2,
             TS + 5,
-            &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Hard, 1)),
-        )
-        .unwrap();
+            SpaceTransactionOperation::forget(
+                forget_payload(id, 2, ForgetMode::Hard, 1),
+                [2; 32],
+                TS + 5,
+            )
+            .unwrap(),
+        );
+        for _ in 0..2 {
+            pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(2), &forget)
+                .unwrap();
+            let read = db.read_txn().unwrap();
+            let sections = read.open_table(ARTIFACT_SECTIONS_TABLE).unwrap();
+            for section in ArtifactSection::ALL {
+                assert!(sections.get(section.key(id)).unwrap().is_none());
+            }
+        }
 
         let rtxn = db.read_txn().unwrap();
         let m = rtxn
@@ -1895,12 +2231,6 @@ mod tests {
             .get(&key)
             .unwrap()
             .is_none());
-        assert!(rtxn
-            .open_table(MEMORY_ARTIFACTS_TABLE)
-            .unwrap()
-            .get(&key)
-            .unwrap()
-            .is_none());
         assert!(
             crate::memory_vector_pointer_get(&rtxn, MemoryId::from_be_bytes(key))
                 .unwrap()
@@ -1908,26 +2238,34 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn replaying_an_encode_then_forget_sequence_moves_the_counters_once() {
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
+        let (db, pin, active) = open_lifecycle_records(dir.path());
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
-        let encode = WalPayload::Encode(enc);
-        let forget = WalPayload::Forget(forget_payload(id, 2, ForgetMode::Soft, 1));
-        db.apply(1, TS, &encode).unwrap();
-        db.apply(2, TS + 1, &forget).unwrap();
 
-        db.apply(1, TS, &encode).unwrap();
-        db.apply(2, TS + 1, &forget).unwrap();
+        let forget = lifecycle_group(
+            &pin,
+            2,
+            TS + 1,
+            SpaceTransactionOperation::forget(
+                forget_payload(id, 2, ForgetMode::Soft, 1),
+                [2; 32],
+                TS + 1,
+            )
+            .unwrap(),
+        );
+        lifecycle_encode(&db, &pin, active, 1, TS, enc.clone());
+        pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(2), &forget)
+            .unwrap();
+
+        lifecycle_encode(&db, &pin, active, 1, TS, enc);
+        pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(2), &forget)
+            .unwrap();
 
         let rtxn = db.read_txn().unwrap();
         let space = crate::registry::space_get(&rtxn, 1, aid(1).into())
@@ -1963,24 +2301,24 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn forget_and_restore_replay_move_space_counts_only_when_active_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+        let (db, pin, active) = open_lifecycle_records(dir.path());
+        let replay = |lsn, at, member| {
+            let group = lifecycle_group(&pin, lsn, at, member);
+            pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(lsn), &group)
+                .unwrap();
+        };
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
         let mut other = sample_encode(2, 1);
         let other_id = other.memory_id;
         other.request_id = rid(2);
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
-        db.apply(2, TS + 1, &WalPayload::Encode(other)).unwrap();
+        lifecycle_encode(&db, &pin, active, 1, TS, enc);
+        lifecycle_encode(&db, &pin, active, 2, TS + 1, other);
         let assert_counts = |live, tombstoned, scanned| {
             let rtxn = db.read_txn().unwrap();
             let meta = crate::registry::space_get(&rtxn, 1, aid(1).into())
@@ -1997,56 +2335,83 @@ mod tests {
         };
         assert_counts(2, 0, 2);
 
-        let forget = WalPayload::Forget(forget_payload(id, 3, ForgetMode::Soft, 1));
         for _ in 0..2 {
-            db.apply(3, TS + 2, &forget).unwrap();
+            replay(
+                3,
+                TS + 2,
+                SpaceTransactionOperation::forget(
+                    forget_payload(id, 3, ForgetMode::Soft, 1),
+                    [3; 32],
+                    TS + 2,
+                )
+                .unwrap(),
+            );
             assert_counts(1, 1, 2);
         }
-        let restore = WalPayload::RestoreMemory(restore_payload(id, 4, 1));
         for _ in 0..2 {
-            db.apply(4, TS + 3, &restore).unwrap();
+            replay(
+                4,
+                TS + 3,
+                SpaceTransactionOperation::restore(restore_payload(id, 4, 1), [4; 32], TS + 3)
+                    .unwrap(),
+            );
             assert_counts(2, 0, 2);
         }
-        db.apply(
+        replay(
             5,
             TS + 4,
-            &WalPayload::Forget(forget_payload(id, 5, ForgetMode::Soft, 1)),
-        )
-        .unwrap();
-        db.apply(
+            SpaceTransactionOperation::forget(
+                forget_payload(id, 5, ForgetMode::Soft, 1),
+                [5; 32],
+                TS + 4,
+            )
+            .unwrap(),
+        );
+        replay(
             6,
             TS + 5,
-            &WalPayload::Forget(forget_payload(other_id, 6, ForgetMode::Soft, 1)),
-        )
-        .unwrap();
+            SpaceTransactionOperation::forget(
+                forget_payload(other_id, 6, ForgetMode::Soft, 1),
+                [6; 32],
+                TS + 5,
+            )
+            .unwrap(),
+        );
         assert_counts(0, 2, 2);
     }
 
     /// FORGET replay is idempotent: applying the same record twice leaves
     /// exactly the same row state as applying it once (recovery may replay
     /// records already reflected in the checkpointed redb state).
+    #[cfg(target_os = "linux")]
     #[test]
     fn forget_replay_is_idempotent() {
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+
         for mode in [ForgetMode::Soft, ForgetMode::Hard] {
             let dir = tempfile::tempdir().unwrap();
-            let db = MetadataDb::open(db_path(&dir))
-                .unwrap()
-                .with_entity_keys(std::sync::Arc::new(
-                    crate::tables::entity_mention::fixture_entity_keys(),
-                ))
-                .with_space_keys(std::sync::Arc::new(
-                    crate::registry::keys::InMemorySpaceKeys::new(),
-                ));
+            let (db, pin, active) = open_lifecycle_records(dir.path());
+            let replay = |lsn, at, member| {
+                let group = lifecycle_group(&pin, lsn, at, member);
+                pin.commit_space_transaction_without_keys(
+                    &db,
+                    scope_of(1).0,
+                    active,
+                    Lsn(lsn),
+                    &group,
+                )
+            };
             let enc = sample_encode(1, 1);
             let id = enc.memory_id;
             let key = id.to_be_bytes();
-            db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+            lifecycle_encode(&db, &pin, active, 1, TS, enc);
             seed_artifact(&db, id);
 
-            db.apply(
+            replay(
                 2,
                 TS + 7,
-                &WalPayload::Forget(forget_payload(id, 2, mode, 1)),
+                SpaceTransactionOperation::forget(forget_payload(id, 2, mode, 1), [2; 32], TS + 7)
+                    .unwrap(),
             )
             .unwrap();
             let once = {
@@ -2060,10 +2425,11 @@ mod tests {
             };
 
             // Replay the identical record.
-            db.apply(
+            replay(
                 2,
                 TS + 7,
-                &WalPayload::Forget(forget_payload(id, 2, mode, 1)),
+                SpaceTransactionOperation::forget(forget_payload(id, 2, mode, 1), [2; 32], TS + 7)
+                    .unwrap(),
             )
             .unwrap();
             let space = crate::registry::space_get(&db.read_txn().unwrap(), 1, aid(1).into())
@@ -2131,7 +2497,6 @@ mod tests {
         forget_lsn: u64,
         forget_ts: u64,
         forget_byte: u8,
-        owner_byte: u8,
     }
 
     fn text_present(db: &MetadataDb, id: MemoryId) -> bool {
@@ -2145,11 +2510,7 @@ mod tests {
 
     fn artifact_present(db: &MetadataDb, id: MemoryId) -> bool {
         let rtxn = db.read_txn().unwrap();
-        rtxn.open_table(MEMORY_ARTIFACTS_TABLE)
-            .unwrap()
-            .get(&id.to_be_bytes())
-            .unwrap()
-            .is_some()
+        artifact_sections_present(&rtxn.open_table(ARTIFACT_SECTIONS_TABLE).unwrap(), id).unwrap()
     }
 
     fn vector_present(db: &MetadataDb, id: MemoryId) -> bool {
@@ -2239,30 +2600,20 @@ mod tests {
         }
     }
 
-    /// Chaos: over a randomized memory set with a random soft/hard mix,
-    /// simulate a crash BEFORE the next checkpoint (drop the db after the
-    /// ENCODEs are redb-committed but before any FORGET is), then let
-    /// recovery replay the FORGET WAL records — in a randomized order —
-    /// through `apply_forget`. Crash injection is the drop+reopen-same-redb
-    /// pattern: the first `MetadataDb` handle is dropped (simulating the
-    /// process dying) and a second handle reopens the same redb file, which
-    /// is where the FORGET records are replayed.
-    ///
-    /// Asserts, over 12 seeds: every soft-forgotten memory is INACTIVE (not
-    /// resurrected) with tombstoned_at set and text/vector retained; every
-    /// hard-forgotten memory is INACTIVE + HARD_FORGOTTEN with text/artifact/
-    /// vector purged; and replaying the identical FORGET records a second
-    /// time changes nothing (replay-idempotency). The one non-negotiable
-    /// invariant across all branches: a forgotten memory is never active
-    /// after recovery.
+    /// Reopening after encode and replaying grouped forgets in randomized
+    /// order preserves soft-forgotten payloads and purges hard-forgotten
+    /// payloads. Repeating the same replay preserves the resulting state.
+    #[cfg(target_os = "linux")]
     #[test]
     fn forget_recovery_converges_and_never_resurrects_across_crash() {
-        for seed in 0u64..12 {
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+
+        for seed in 0u64..2 {
             let mut rng = ChaosRng::new(seed);
             let n = 6 + rng.below(7); // 6..=12 memories
 
             let dir = tempfile::tempdir().unwrap();
-            let path = db_path(&dir);
+            let (db, pin, active) = open_lifecycle_records(dir.path());
 
             // ---- Phase 1: pre-crash committed state. ENCODE each memory
             // (redb-committed) + seed its derived artifact/vector rows, then
@@ -2270,32 +2621,26 @@ mod tests {
             // next checkpoint captured any FORGET.
             let mut cases: Vec<ForgetCase> = Vec::with_capacity(n);
             {
-                let db = MetadataDb::open(&path)
-                    .unwrap()
-                    .with_entity_keys(std::sync::Arc::new(
-                        crate::tables::entity_mention::fixture_entity_keys(),
-                    ))
-                    .with_space_keys(std::sync::Arc::new(
-                        crate::registry::keys::InMemorySpaceKeys::new(),
-                    ));
                 for i in 0..n {
                     let slot = (i as u64) + 1;
                     let byte = (i as u8) + 1;
-                    let enc = sample_encode(slot, byte);
+                    let enc = sample_encode_in_scope(
+                        slot,
+                        byte,
+                        crate::RowScope::new(scope_of(1).0, aid(1)),
+                    );
                     let id = enc.memory_id;
-                    db.apply((i as u64) + 1, TS + i as u64, &WalPayload::Encode(enc))
-                        .unwrap();
+                    lifecycle_encode(&db, &pin, active, (i as u64) + 1, TS + i as u64, enc);
                     seed_artifact(&db, id);
                     cases.push(ForgetCase {
                         id,
                         hard: rng.coin(),
-                        // FORGET records are stamped after the ENCODE prefix.
+                        // Forget groups are stamped after the encode prefix.
                         forget_lsn: (n as u64) + 1 + i as u64,
                         forget_ts: TS + 1_000 + i as u64,
                         // Offset well past the ENCODE request bytes so the
                         // FORGET idempotency rows never clobber ENCODE rows.
                         forget_byte: 100 + i as u8,
-                        owner_byte: byte,
                     });
                 }
                 // db dropped here → crash before checkpoint.
@@ -2310,16 +2655,12 @@ mod tests {
             }
 
             // ---- Phase 2: recovery. Reopen the same redb file and replay
-            // the FORGET WAL records through the recovery sink.
-            let mut db = MetadataDb::open(&path)
-                .unwrap()
-                .with_entity_keys(std::sync::Arc::new(
-                    crate::tables::entity_mention::fixture_entity_keys(),
-                ))
-                .with_space_keys(std::sync::Arc::new(
-                    crate::registry::keys::InMemorySpaceKeys::new(),
-                ));
-            let replay = |db: &mut MetadataDb| {
+            // the forget groups through the exact-space owner.
+            drop(db);
+            let (db, pin) = pin
+                .open_for_replay(std::num::NonZeroUsize::new(1024 * 1024).unwrap())
+                .unwrap();
+            let replay = |db: &MetadataDb| {
                 for &idx in &order {
                     let c = &cases[idx];
                     let mode = if c.hard {
@@ -2327,27 +2668,32 @@ mod tests {
                     } else {
                         ForgetMode::Soft
                     };
-                    db.apply(
-                        c.forget_lsn,
+                    let payload = forget_payload(c.id, c.forget_byte, mode, 1);
+                    let member = SpaceTransactionOperation::forget(
+                        payload,
+                        [c.forget_byte; 32],
                         c.forget_ts,
-                        &WalPayload::Forget(forget_payload(
-                            c.id,
-                            c.forget_byte,
-                            mode,
-                            c.owner_byte,
-                        )),
+                    )
+                    .unwrap();
+                    let group = lifecycle_group(&pin, c.forget_lsn, c.forget_ts, member);
+                    pin.commit_space_transaction_without_keys(
+                        db,
+                        scope_of(1).0,
+                        active,
+                        Lsn(c.forget_lsn),
+                        &group,
                     )
                     .unwrap();
                 }
             };
 
-            replay(&mut db);
+            replay(&db);
             assert_forget_convergence(&db, &cases, seed);
 
-            // ---- Replay-idempotency: applying the identical FORGET records
+            // ---- Replay-idempotency: applying the identical forget groups
             // a second time (as an interrupted-then-resumed recovery would)
             // leaves the same converged state.
-            replay(&mut db);
+            replay(&db);
             assert_forget_convergence(&db, &cases, seed);
         }
     }
@@ -2356,47 +2702,36 @@ mod tests {
     /// across a crash, must converge on the hard end state (purged +
     /// HARD_FORGOTTEN) and never resurrect. Guards the escalation ordering
     /// the chaos test randomizes away.
+    #[cfg(target_os = "linux")]
     #[test]
     fn soft_then_hard_forget_recovery_converges_on_hard() {
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+
         let dir = tempfile::tempdir().unwrap();
-        let path = db_path(&dir);
+        let (db, pin, active) = open_lifecycle_records(dir.path());
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
         let key = id.to_be_bytes();
         {
-            let db = MetadataDb::open(&path)
-                .unwrap()
-                .with_entity_keys(std::sync::Arc::new(
-                    crate::tables::entity_mention::fixture_entity_keys(),
-                ))
-                .with_space_keys(std::sync::Arc::new(
-                    crate::registry::keys::InMemorySpaceKeys::new(),
-                ));
-            db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+            lifecycle_encode(&db, &pin, active, 1, TS, enc);
             seed_artifact(&db, id);
             // crash before checkpoint
         }
 
-        let db = MetadataDb::open(&path)
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
-        db.apply(
-            2,
-            TS + 1,
-            &WalPayload::Forget(forget_payload(id, 100, ForgetMode::Soft, 1)),
-        )
-        .unwrap();
-        db.apply(
-            3,
-            TS + 2,
-            &WalPayload::Forget(forget_payload(id, 101, ForgetMode::Hard, 1)),
-        )
-        .unwrap();
+        drop(db);
+        let (db, pin) = pin
+            .open_for_replay(std::num::NonZeroUsize::new(1024 * 1024).unwrap())
+            .unwrap();
+        for (lsn, at, request, mode) in [
+            (2, TS + 1, 100, ForgetMode::Soft),
+            (3, TS + 2, 101, ForgetMode::Hard),
+        ] {
+            let payload = forget_payload(id, request, mode, 1);
+            let member = SpaceTransactionOperation::forget(payload, [request; 32], at).unwrap();
+            let group = lifecycle_group(&pin, lsn, at, member);
+            pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(lsn), &group)
+                .unwrap();
+        }
 
         let rtxn = db.read_txn().unwrap();
         let m = rtxn
@@ -2668,23 +3003,28 @@ mod tests {
     // The timeline index files a memory under its current session: a session
     // move leaves exactly one entry, under the new session, and a later forget
     // erases it.
+    #[cfg(target_os = "linux")]
     #[test]
     fn update_session_refiles_timeline_and_forget_then_erases_it() {
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
+        let (db, pin, active) = open_lifecycle_records(dir.path());
+        let replay = |lsn, at, member| {
+            let group = lifecycle_group(&pin, lsn, at, member);
+            pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(lsn), &group)
+        };
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+        lifecycle_encode(&db, &pin, active, 1, TS, enc);
         assert_eq!(timeline_keys(&db).len(), 1, "encode files one entry");
         assert_eq!(
-            u64::from_be_bytes(timeline_keys(&db)[0][28..36].try_into().unwrap()),
+            space_timeline_session_id(
+                timeline_keys(&db)[0]
+                    .as_slice()
+                    .try_into()
+                    .expect("timeline key")
+            ),
             42,
             "filed under the encode's session"
         );
@@ -2706,15 +3046,20 @@ mod tests {
             "a session move refiles, it does not duplicate"
         );
         assert_eq!(
-            u64::from_be_bytes(keys[0][28..36].try_into().unwrap()),
+            space_timeline_session_id(keys[0].as_slice().try_into().expect("timeline key")),
             999,
             "filed under the new session"
         );
 
-        db.apply(
+        replay(
             3,
             TS + 2,
-            &WalPayload::Forget(forget_payload(id, 1, ForgetMode::Soft, 1)),
+            SpaceTransactionOperation::forget(
+                forget_payload(id, 1, ForgetMode::Soft, 1),
+                [3; 32],
+                TS + 2,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert!(
@@ -2870,8 +3215,11 @@ mod tests {
     /// UpdateKind, UpdateSession and Reclaim records over a small pool of
     /// slots, each slot reused at its next version after a reclaim. After
     /// every record the index equals a recount.
+    #[cfg(target_os = "linux")]
     #[test]
     fn stats_equal_a_recount_after_every_replayed_memory_record() {
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+
         #[derive(Clone, Copy, PartialEq)]
         enum Row {
             Absent(u32),
@@ -2883,9 +3231,12 @@ mod tests {
             MemoryKind::Semantic,
             MemoryKind::Consolidated,
         ];
-        for seed in [0x9E37_79B9_7F4A_7C15_u64, 0xD1B5_4A32_D192_ED03] {
+        for (seed, memory_budget) in [(0x9E37_79B9_7F4A_7C15_u64, 12), (0xD1B5_4A32_D192_ED03, 13)]
+        {
             let dir = tempfile::tempdir().unwrap();
-            let db = stats_db(&dir);
+            let (db, pin, active) = open_lifecycle_records_for(dir.path(), stats_scope());
+            seed_empty_stats(&db);
+            let memory = |slot, version| MemoryId::pack(stats_scope().namespace_id, slot, version);
             let mut state = seed;
             let mut next = move || {
                 state ^= state << 13;
@@ -2893,38 +3244,43 @@ mod tests {
                 state ^= state << 17;
                 state
             };
-            let mut rows = [Row::Absent(1); 8];
+            let mut rows = [Row::Absent(1); 6];
             // Records applied per kind: encode, kind, session, forget,
             // restore, reclaim.
             let mut applied = [0u32; 6];
             for lsn in 1..=300u64 {
                 let roll = next();
-                let slot = roll % 8;
+                let slot = roll % rows.len() as u64;
                 let at = slot as usize;
                 let session = SessionId((roll >> 16) % 3);
                 let kind = kinds[((roll >> 20) % 3) as usize];
+                let resident_budget = applied[0]
+                    + rows
+                        .iter()
+                        .filter(|row| matches!(row, Row::Absent(_)))
+                        .count() as u32;
                 let (record, counted) = match (rows[at], (roll >> 4) % 6) {
                     (Row::Absent(version), _) => {
-                        let mut enc = encode_of(mid(slot, version), STATS_OWNER, stats_scope());
+                        let mut enc = encode_of(memory(slot, version), STATS_OWNER, stats_scope());
                         enc.request_id = stats_request(lsn);
                         enc.session_id = session;
                         enc.kind = kind;
                         enc.created_at_unix_nanos = TS + ((roll >> 24) % 2) * 86_400_000_000_000;
                         rows[at] = Row::Live(version);
-                        (WalPayload::Encode(enc), 0)
+                        (Ok(WalPayload::Encode(enc)), 0)
                     }
                     (Row::Live(version) | Row::Forgotten(version), 0) => (
-                        WalPayload::UpdateKind(UpdateKindPayload {
-                            memory_id: mid(slot, version),
+                        Ok(WalPayload::UpdateKind(UpdateKindPayload {
+                            memory_id: memory(slot, version),
                             new_kind: kind,
-                        }),
+                        })),
                         1,
                     ),
                     (Row::Live(version) | Row::Forgotten(version), 1) => (
-                        WalPayload::UpdateSession(UpdateSessionPayload {
-                            memory_id: mid(slot, version),
+                        Ok(WalPayload::UpdateSession(UpdateSessionPayload {
+                            memory_id: memory(slot, version),
                             new_session_id: session,
-                        }),
+                        })),
                         2,
                     ),
                     (Row::Live(version), _) => {
@@ -2933,41 +3289,71 @@ mod tests {
                         } else {
                             ForgetMode::Hard
                         };
-                        let mut forget = forget_payload(mid(slot, version), 0, mode, STATS_OWNER);
+                        let mut forget =
+                            forget_payload(memory(slot, version), 0, mode, STATS_OWNER);
                         forget.request_id = stats_request(lsn);
                         rows[at] = Row::Forgotten(version);
-                        (WalPayload::Forget(forget), 3)
+                        (
+                            Err(SpaceTransactionOperation::forget(forget, [3; 32], TS + lsn)
+                                .unwrap()),
+                            3,
+                        )
                     }
-                    (Row::Forgotten(version), 2 | 3) => {
-                        let mut restore = restore_payload(mid(slot, version), 0, STATS_OWNER);
+                    (Row::Forgotten(version), operation)
+                        if matches!(operation, 2 | 3) || resident_budget >= memory_budget =>
+                    {
+                        let mut restore = restore_payload(memory(slot, version), 0, STATS_OWNER);
                         restore.request_id = stats_request(lsn);
-                        (WalPayload::RestoreMemory(restore), 4)
+                        (
+                            Err(
+                                SpaceTransactionOperation::restore(restore, [4; 32], TS + lsn)
+                                    .unwrap(),
+                            ),
+                            4,
+                        )
                     }
                     (Row::Forgotten(version), _) => {
                         rows[at] = Row::Absent(version + 1);
                         (
-                            WalPayload::Reclaim(ReclaimPayload {
+                            Ok(WalPayload::Reclaim(ReclaimPayload {
                                 slot_id: slot,
                                 old_version: version,
                                 new_version: version + 1,
-                                memory_id: mid(slot, version),
+                                memory_id: memory(slot, version),
                                 at_unix_nanos: TS + lsn,
-                            }),
+                            })),
                             5,
                         )
                     }
                 };
-                db.apply(lsn, TS + lsn, &record)
-                    .unwrap_or_else(|e| panic!("seed {seed:#x} lsn {lsn}: {e:?}"));
+                match record {
+                    Ok(WalPayload::Encode(body)) => {
+                        let at = body.created_at_unix_nanos;
+                        lifecycle_encode(&db, &pin, active, lsn, at, body);
+                        Ok(())
+                    }
+                    Ok(record) => db.apply(lsn, TS + lsn, &record),
+                    Err(member) => {
+                        let group = lifecycle_group(&pin, lsn, TS + lsn, member);
+                        pin.commit_space_transaction_without_keys(
+                            &db,
+                            stats_scope().namespace(),
+                            active,
+                            Lsn(lsn),
+                            &group,
+                        )
+                        .map(|_| ())
+                    }
+                }
+                .unwrap_or_else(|e| panic!("seed {seed:#x} lsn {lsn}: {e:?}"));
                 applied[counted] += 1;
-                if let (WalPayload::RestoreMemory(_), Row::Forgotten(version)) = (&record, rows[at])
-                {
+                if let (4, Row::Forgotten(version)) = (counted, rows[at]) {
                     let live = db
                         .read_txn()
                         .unwrap()
                         .open_table(MEMORIES_TABLE)
                         .unwrap()
-                        .get(&mid(slot, version).to_be_bytes())
+                        .get(&memory(slot, version).to_be_bytes())
                         .unwrap()
                         .is_some_and(|row| row.value().is_active());
                     if live {

@@ -25,13 +25,9 @@ use crate::write::{
     Phase, PhaseAck, SupersedeReplacement, SupersedeTarget, TombstoneTarget, Write,
 };
 
-/// Tenant wall for a relation mutation. Loads the sidecar row inside the
-/// wtxn and confirms it belongs to the caller's `(namespace, space)`
-/// scope; a row owned by another tenant (or a missing one) reads as
-/// NotFound — no existence leak. Mirrors the memory-layer wall in
-/// `apply_tombstone_memory`: `relation::ops` mutators look the sidecar up
-/// by global id alone, so the apply layer is the atomic last line of
-/// defense against a cross-tenant `RelationId`.
+/// Loads the relation row in the write transaction and checks the caller's
+/// exact `(namespace, space)` scope. Missing and out-of-scope rows both
+/// return `NotFound`.
 fn relation_scope_guard(
     wtxn: &WriteTransaction,
     id: RelationId,

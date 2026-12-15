@@ -19,8 +19,8 @@ use std::sync::Arc;
 use brain_core::bounds::SlotStoreBounds;
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
-    select_active_space, PlacementState, PublishedSpaceRecords, SpacePlacement, SpaceRecordsError,
-    SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget,
+    select_active_space, HistoryRetention, PlacementState, PublishedSpaceRecords, SpacePlacement,
+    SpaceRecordsError, SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget,
 };
 use brain_ops::{OpError, RedbCommittedWatermark};
 use brain_planner::executor::context::NamespaceStores;
@@ -138,6 +138,7 @@ pub fn open_slot(
     key: SlotKey,
     bounds: &RegistryBounds,
     read_capacity: SpaceReadCapacity,
+    history_retention: HistoryRetention,
     admit: impl FnOnce(SpaceIdentity) -> Result<(), OpenFailure>,
 ) -> Result<OpenedSlot, OpenFailure> {
     custody
@@ -176,7 +177,15 @@ pub fn open_slot(
     let (placement, binding) = (selected.placement, selected.binding);
     admit(identity)?;
     let store = bounds.slot_store();
-    let records = open_records(source, &custody, key, selected, read_capacity, store)?;
+    let records = open_records(
+        source,
+        &custody,
+        key,
+        selected,
+        read_capacity,
+        store,
+        history_retention,
+    )?;
     recover_settlement_claims(&records, placement)?;
     drop(control);
     let keys = custody
@@ -255,12 +264,19 @@ fn open_records(
     selected: Selected,
     readers: SpaceReadCapacity,
     store: SlotStoreBounds,
+    history_retention: HistoryRetention,
 ) -> Result<ResidentSpaceRecords, OpenFailure> {
     let namespace = key.namespace();
     let catalog = source.stores.catalog();
     let Selected { placement, pin, .. } = selected;
     let maintainers = source.stores.shared().statement_maintainers();
-    let pin = pin.with_statement_maintainers(maintainers);
+    let forget_grace = source.stores.shared().forget_grace();
+    let configure = |pin: PublishedSpaceRecords| {
+        pin.with_statement_maintainers(maintainers)
+            .with_forget_grace(forget_grace)
+            .with_history_retention(history_retention)
+    };
+    let pin = configure(pin);
     let Some(proof) = &source.reconciled else {
         return ResidentSpaceRecords::open_with_readers(pin, namespace, catalog, store, readers)
             .map_err(|error| unavailable(error).into());
@@ -289,7 +305,7 @@ fn open_records(
                     return Err(repair_fault("space placement changed before repair"));
                 }
                 ResidentSpaceRecords::open_after_wal_reconciliation_with_readers(
-                    reselected.pin.with_statement_maintainers(maintainers),
+                    configure(reselected.pin),
                     namespace,
                     catalog,
                     store,
@@ -438,5 +454,50 @@ pub mod fixtures {
         };
         let generation = uuid::Uuid::from_slice(&bytes).map_err(unavailable)?;
         SpaceIdentity::new(selected.namespace(), selected.space(), generation).map_err(unavailable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shard::space_recovery::check_configured_space_grace;
+
+    #[test]
+    fn memories_space_store_carries_configured_grace() {
+        check_configured_space_grace(
+            |stores, custody, key, proof, expected_grace, expected_retention| {
+                let stage = if proof.is_some() {
+                    "repair reopen"
+                } else {
+                    "normal open"
+                };
+                let mut source = SlotSource::new(stores.clone(), RedbCommittedWatermark::new());
+                if let Some(proof) = proof {
+                    source = source.with_reconciled_wal(proof);
+                }
+                let bounds = RegistryBounds::for_shard(brain_core::bounds::active(), 1);
+                let (ready, published) = open_slot(
+                    &source,
+                    &custody,
+                    key,
+                    &bounds,
+                    SpaceReadCapacity::new(1).unwrap(),
+                    expected_retention,
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .into_parts();
+                let writer = ready.records().try_write(published.identity()).unwrap();
+                let grace = writer
+                    .resident()
+                    .commit_with_records(
+                        published.placement(),
+                        std::convert::identity,
+                        |db, _txn| Ok(db.forget_grace()),
+                    )
+                    .unwrap();
+                assert_eq!(grace, expected_grace, "{stage}");
+            },
+        );
     }
 }

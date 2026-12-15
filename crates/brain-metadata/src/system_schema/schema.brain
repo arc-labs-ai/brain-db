@@ -305,7 +305,8 @@ Rules:
 - Quote place, time, and reporter separately when present. Use null for absent roles. For time give its precision as year, month, day, instant, or relative. Use null precision only when there is no time quote.
 - Emit explicit graph edges in relations with relation_type (a brain: qualified predicate), from, to, and confidence. Use the named actor as the source of a narrated relation.
 - Give up to three short questions this turn answers. Each question has an answer field quoting a contiguous span of the input turn that supplies the answer. Use the surrounding context to phrase a question about an elliptical reply only when the reply itself supplies the answer.
-- If the text names nothing and asserts nothing, return `{ "version": 1, "entities": [], "statements": [], "relations": [], "questions": [], "records": [] }`. A memory can legitimately yield entities and no statements — name the things even when nothing durable is claimed about them.
+- In hyde_questions, give up to eight short, standalone search questions someone might use to find this memory. Emit strings only. Use an empty array when the turn supplies no useful search questions.
+- If the text names nothing and asserts nothing, return `{ "version": 1, "entities": [], "statements": [], "relations": [], "questions": [], "hyde_questions": [], "records": [] }`. A memory can legitimately yield entities and no statements — name the things even when nothing durable is claimed about them.
 {PRIOR_ENTITIES}
 Input text:
 ```
@@ -314,7 +315,7 @@ Input text:
     schema: {
         "type": "object",
         "additionalProperties": false,
-        "required": ["version", "entities", "statements", "relations", "questions", "records"],
+        "required": ["version", "entities", "statements", "relations", "questions", "hyde_questions", "records"],
         "properties": {
             "version": {
                 "type": "integer",
@@ -604,6 +605,11 @@ Input text:
                         "confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1}
                     }
                 }
+            },
+            "hyde_questions": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {"type": "string"}
             },
             "questions": {
                 "type": "array",

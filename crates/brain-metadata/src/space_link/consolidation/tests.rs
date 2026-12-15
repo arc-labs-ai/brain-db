@@ -1,10 +1,19 @@
+use std::sync::Arc;
+
 use brain_core::{MemoryKind, SessionId, SpaceId, TrustTier};
+use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
 use brain_storage::wal::payload::EncodePayload;
 use brain_storage::NamespaceUuid;
 
 use super::*;
 use crate::space_link::{consolidation_queue, CONSOLIDATION_QUEUE};
+use crate::space_subject_erasure::{
+    space_subject_sweep, GenerationSubjectErased, SubjectSweep, SubjectSweepLimit,
+};
 use crate::tables::memory::{flags, MemorySubject};
+use crate::GenerationRootKeys;
+
+use crate::{read_memory_counts, recount_memory_counts, MemoryCounts};
 
 const NAMESPACE: NamespaceId = NamespaceId(7);
 const ALICE: SubjectId = SubjectId::from_bytes([0x22; 16]);
@@ -177,7 +186,98 @@ fn commit(
     lsn: u64,
     calls: &std::cell::Cell<usize>,
 ) -> ConsolidationCommitted {
-    commit_space_consolidation(db.write_txn().unwrap(), step, Lsn(lsn), write_row(calls)).unwrap()
+    commit_space_consolidation(
+        db.statement_write_txn().unwrap(),
+        step,
+        Lsn(lsn),
+        write_row(calls),
+    )
+    .unwrap()
+}
+
+#[test]
+fn memories_count_links_derived_consolidation_erasure() {
+    let (dir, db) = open();
+    let identity = identity();
+    let scope = RowScope::new(NAMESPACE, identity.space());
+    let sources = [1, 2];
+    let summary = mem(30);
+    seed(&db, &sources);
+    let txn = db.write_txn().unwrap();
+    for slot in 1..=9 {
+        crate::test_support::write_memory(&txn, scope, mem(slot)).unwrap();
+    }
+    txn.commit().unwrap();
+
+    let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+    let signer = LogSigner::generate().unwrap();
+    let mut custody = GenerationKeystore::create(
+        &dir.path().join("custody"),
+        Arc::new(MemoryReplica::new()),
+        signer.verifier(),
+    )
+    .unwrap();
+    let mut root = GenerationRootKeys::new(identity, &mut custody, &ring).unwrap();
+    let binding = root.mint_root().unwrap().binding();
+    root.admit_payload_key(binding, Some(ALICE)).unwrap();
+
+    let step = consolidate(7, &sources, &[], Some(summary.slot()));
+    let calls = std::cell::Cell::new(0);
+    assert_eq!(
+        commit(&db, &step, 40, &calls),
+        ConsolidationCommitted::Applied {
+            outcome: SpaceConsolidationOutcome::Consolidated(summary),
+            dequeued: sources.len(),
+        }
+    );
+    let checked_counts = |txn: &ReadTransaction, memory| {
+        let stored = read_memory_counts(txn, scope, identity, identity, memory).unwrap();
+        assert_eq!(stored, recount_memory_counts(txn, scope, memory).unwrap());
+        stored
+    };
+    let before = {
+        let txn = db.read_txn().unwrap();
+        let summary_counts = checked_counts(&txn, summary);
+        assert_eq!(summary_counts.links_out(), sources.len() as u64);
+        for slot in sources {
+            assert_eq!(checked_counts(&txn, mem(slot)).links_in(), 1);
+        }
+        summary_counts
+    };
+
+    let destroyed = root
+        .destroy_subject_payload(&signer, binding, ALICE, 1_700_000_100_000)
+        .unwrap();
+    let erased = GenerationSubjectErased::new(identity, ALICE, destroyed.data_key()).unwrap();
+    let txn = db.statement_write_txn().unwrap();
+    // Consolidation requires a shared subject. A one-memory sweep isolates
+    // the first source's edge removal.
+    let sweep = space_subject_sweep(
+        &db,
+        &txn,
+        &root,
+        binding,
+        &erased,
+        NAMESPACE,
+        SubjectSweepLimit::new(1).unwrap(),
+        (Lsn(41), 0),
+    )
+    .expect("subject sweep must succeed");
+    assert!(matches!(sweep, SubjectSweep::More(_)));
+    assert_eq!(sweep.step().memories(), &[mem(sources[0])]);
+    assert_eq!(sweep.step().edges_unlinked(), 1);
+    txn.commit().unwrap();
+
+    let txn = db.read_txn().unwrap();
+    assert_eq!(
+        checked_counts(&txn, summary).links_out(),
+        before.links_out() - 1
+    );
+    assert_eq!(checked_counts(&txn, mem(sources[0])).links_in(), 0);
+    assert_eq!(checked_counts(&txn, mem(sources[1])).links_in(), 1);
+    assert!(MemoryCounts::dirty_memories(&txn, scope, 25)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -280,8 +380,12 @@ fn consolidation_rejects_a_wal_time_that_differs_from_the_sources() {
     );
     let step = consolidate(7, &[1, 2], &[], Some(30));
     let calls = std::cell::Cell::new(0);
-    let result =
-        commit_space_consolidation(db.write_txn().unwrap(), &step, Lsn(40), write_row(&calls));
+    let result = commit_space_consolidation(
+        db.statement_write_txn().unwrap(),
+        &step,
+        Lsn(40),
+        write_row(&calls),
+    );
     assert!(matches!(
         result,
         Err(SpaceConsolidationError::SourceTimeMismatch)
@@ -312,7 +416,7 @@ fn dated_consolidation_requires_the_summary_row_before_linking() {
         Some(payload),
     )
     .unwrap();
-    let txn = db.write_txn().unwrap();
+    let txn = db.statement_write_txn().unwrap();
     let result = commit_space_consolidation(txn, &step, Lsn(40), |_, _| Ok(MemoryWrite::Written));
     assert!(matches!(
         result,
@@ -475,10 +579,11 @@ fn consolidation_settle_only_and_left_out_memory_leave_the_queue() {
     );
     assert_eq!(queued(&db), [mem(1), mem(2), mem(3)]);
     let step = consolidate(12, &[1, 2], &[3], Some(30));
-    let left_out = commit_space_consolidation(db.write_txn().unwrap(), &step, Lsn(41), |_, _| {
-        Ok(MemoryWrite::LeftOut)
-    })
-    .unwrap();
+    let left_out =
+        commit_space_consolidation(db.statement_write_txn().unwrap(), &step, Lsn(41), |_, _| {
+            Ok(MemoryWrite::LeftOut)
+        })
+        .unwrap();
     assert_eq!(
         left_out,
         ConsolidationCommitted::Applied {
@@ -525,7 +630,61 @@ fn consolidation_replay_at_or_below_the_applied_lsn_writes_nothing() {
     );
     assert_eq!(calls.get(), 1);
     assert!(matches!(
-        commit_space_consolidation(db.write_txn().unwrap(), &step, Lsn(0), write_row(&calls)),
+        commit_space_consolidation(
+            db.statement_write_txn().unwrap(),
+            &step,
+            Lsn(0),
+            write_row(&calls)
+        ),
         Err(SpaceConsolidationError::MissingLsn)
     ));
+}
+
+#[test]
+fn memories_history_apply_encode_consolidation() {
+    use crate::space_history::{HistoryChange, HistorySnapshot};
+    use std::num::NonZeroUsize;
+
+    let (dir, db) = open();
+    seed(&db, &[1, 2, 3, 4, 5, 6, 7]);
+    let step = consolidate(7, &[1, 2], &[], Some(30));
+    let calls = std::cell::Cell::new(0);
+    assert!(matches!(
+        commit(&db, &step, 40, &calls),
+        ConsolidationCommitted::Applied { .. }
+    ));
+    assert!(matches!(
+        commit(&db, &step, 40, &calls),
+        ConsolidationCommitted::AlreadyApplied
+    ));
+    assert_eq!(calls.get(), 1);
+
+    drop(db);
+    let db = crate::MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let txn = db.read_txn().unwrap();
+    let history = HistorySnapshot::open(&txn, db.history_retention(), AT + 100).unwrap();
+    let changes = |id| {
+        history
+            .page(id, None, NonZeroUsize::new(10).unwrap())
+            .unwrap()
+            .items
+    };
+    let summary = changes(mem(30));
+    assert_eq!(summary.len(), 3);
+    assert_eq!(summary[0].event.change, HistoryChange::Stored);
+    for (ordinal, slot) in [1, 2].into_iter().enumerate() {
+        let source = changes(mem(slot));
+        assert_eq!(source.len(), 1);
+        let change = &source[0].event.change;
+        assert!(
+            matches!(change, HistoryChange::Linked { link, before: None }
+            if link.source == mem(30) && link.target == mem(slot))
+        );
+        assert_eq!(summary[ordinal + 1].event.change, *change);
+        assert_eq!(
+            summary[ordinal + 1].position.parts(),
+            (AT + 50, 40, ordinal as u32 + 1)
+        );
+        assert_eq!(source[0].position.parts(), (AT + 50, 40, 0));
+    }
 }

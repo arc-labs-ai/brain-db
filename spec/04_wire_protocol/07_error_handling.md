@@ -120,6 +120,23 @@ Field-level validation is **one** code. `InvalidArgument` names the offending in
 | `CardinalityViolation` (0x0065) | RELATION_CREATE would violate the declared cardinality (`one_to_one` / `many_to_one` / `one_to_many`). The existing edge must be explicitly `RELATION_SUPERSEDE`d first. |
 | `LlmCredentialMissing` (0x0066) | The write's namespace is **known** to have no usable LLM provider credential, so the write is refused up front rather than acked. See the note below. |
 
+##### Named memory lifecycle conflicts
+
+An `ERROR` for a `MemoryLifecycleReason` carries the native code
+`TransactionConflict` (`0x0061`) and the snake_case reason in
+`details.lifecycle_reason`. Edge consumers use that string for the named
+failure mapping. The numeric code belongs to the native wire.
+
+| `MemoryLifecycleReason` | `details.lifecycle_reason` | Native code | When returned |
+|---|---|---|---|
+| `AlreadySuperseded` | `already_superseded` | `TransactionConflict` | `MEMORY_SUPERSEDE` targets a memory that already has a replacement, including a competing request after the replacement commits. |
+| `Forgotten` | `forgotten` | `TransactionConflict` | `MEMORY_SUPERSEDE` or `REEXTRACT` targets a forgotten memory. |
+| `HardForgotten` | `hard_forgotten` | `TransactionConflict` | `RESTORE` targets a permanently forgotten memory. |
+| `RestoreWindowClosed` | `restore_window_closed` | `TransactionConflict` | `RESTORE` reaches or exceeds the soft-forget deadline, or the tombstone lacks a deadline. |
+
+A missing or foreign memory returns `MemoryNotFound`. Lifecycle conflicts carry
+no retry hint.
+
 #### 3.7 Resource exhausted (Category: `ResourceExhausted`)
 
 | Code | Meaning |
@@ -224,6 +241,7 @@ struct ErrorDetails {
     field: Option<String>,                   // which field was invalid
     expected: Option<String>,                // what was expected
     actual: Option<String>,                  // what was received
+    lifecycle_reason: Option<MemoryLifecycleReason>,
 }
 ```
 
@@ -232,6 +250,9 @@ Used primarily for `Validation` category errors to indicate exactly which field 
 For `IdempotencyConflict`, `field` may be the parameter that differs; `expected` is the original value, `actual` is the new (conflicting) value.
 
 For `Conflict` errors, `details` may indicate which entity caused the conflict.
+
+`lifecycle_reason` is set only on a memory lifecycle conflict. See
+[§3.6 Named memory lifecycle conflicts](#named-memory-lifecycle-conflicts).
 
 #### 4.1 Conventions for typed-graph errors
 
@@ -486,7 +507,7 @@ These are checked in order — dimension first (cheapest), then finiteness, then
 - `confidence_threshold` MUST be in [0.0, 1.0]. NaN/Inf rejected.
 - `salience_floor` MUST be in [0.0, 1.0]. NaN/Inf rejected.
 - `age_bound_unix_nanos`, if present, is a floor on record time; any value decodes.
-- `kind_filter`, if present, MUST contain only valid `MemoryKind` values.
+- `kinds` MUST contain only valid `MemoryKind` values. `state: forgotten` returns `InvalidField(state)`. A zero `entity` ID returns `InvalidField(entity)`.
 
 `session_filter` is not checked against the session registry. A session id is a client-chosen opaque `u64` out of no bounded table, so "unknown" is not a state the server can distinguish from "no memories written under it yet"; an id matching nothing simply filters everything out.
 

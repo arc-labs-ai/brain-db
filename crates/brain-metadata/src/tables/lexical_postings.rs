@@ -36,6 +36,107 @@ use crate::row_aad::{push_hex, SPACE_KEYED};
 type PostingValue = ([u8; 16], u32);
 type ForwardValue = ([u8; 32], u32);
 
+#[cfg(target_os = "linux")]
+pub use crate::space_memory_search::{
+    MemoryCandidateQuery, MemoryCandidateQueryError, MemoryCandidateReadError,
+    MemoryCandidateReader,
+};
+
+#[cfg(target_os = "linux")]
+struct LexicalMembership {
+    table: redb::ReadOnlyMultimapTable<[u8; 16], ForwardValue>,
+    body: Vec<TermDigest>,
+    literal_speaker: Option<TermDigest>,
+    literal: bool,
+    speaker: Option<TermDigest>,
+}
+
+#[cfg(target_os = "linux")]
+impl LexicalMembership {
+    fn matches(&self, memory: MemoryId) -> Result<bool, LexicalPostingsError> {
+        let mut terms_found = 0;
+        let mut literal_speaker = false;
+        let mut speaker = self.speaker.is_none();
+        for row in self.table.get(memory.to_be_bytes()).map_err(storage)? {
+            let (digest, frequency) = row.map_err(storage)?.value();
+            let digest = TermDigest(digest);
+            if frequency == 0 {
+                literal_speaker |= self.literal_speaker == Some(digest);
+                speaker |= self.speaker == Some(digest);
+            } else if self.body.binary_search(&digest).is_ok() {
+                terms_found += 1;
+            }
+            let body = !self.body.is_empty() && terms_found == self.body.len();
+            if speaker && (!self.literal || literal_speaker || body) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum LexicalFilterState {
+    All,
+    Empty,
+    Indexed(Box<LexicalMembership>),
+}
+
+/// Prepared term and speaker constraints for a pinned lexical snapshot.
+#[cfg(target_os = "linux")]
+pub struct LexicalCandidateFilter(LexicalFilterState);
+
+#[cfg(target_os = "linux")]
+impl LexicalCandidateFilter {
+    pub fn open(
+        txn: &redb::ReadTransaction,
+        scope: crate::RowScope,
+        keys: Option<&dyn SubjectDataKeys>,
+        literal: Option<&(Vec<String>, String)>,
+        speaker: Option<&str>,
+    ) -> Result<Self, LexicalPostingsError> {
+        if literal.is_none() && speaker.is_none() {
+            return Ok(Self(LexicalFilterState::All));
+        }
+        let table = txn
+            .open_multimap_table(LEXICAL_FORWARD_TABLE)
+            .map_err(storage)?;
+        let key = match lexical_key(txn, keys, scope.namespace_id, scope.space()) {
+            Err(LexicalPostingsError::KeyAbsent) if table.is_empty().map_err(storage)? => {
+                return Ok(Self(LexicalFilterState::Empty));
+            }
+            result => result?,
+        };
+        let mut body = Vec::new();
+        let mut literal_speaker = None;
+        if let Some((terms, name)) = literal {
+            body.extend(terms.iter().map(|term| key.digest(term)));
+            body.sort_unstable();
+            body.dedup();
+            if !name.is_empty() {
+                literal_speaker = Some(key.speaker_digest(name));
+            }
+        }
+        Ok(Self(LexicalFilterState::Indexed(Box::new(
+            LexicalMembership {
+                table,
+                body,
+                literal_speaker,
+                literal: literal.is_some(),
+                speaker: speaker.map(|name| key.speaker_digest(name)),
+            },
+        ))))
+    }
+
+    pub fn matches(&self, memory: MemoryId) -> Result<bool, LexicalPostingsError> {
+        match &self.0 {
+            LexicalFilterState::All => Ok(true),
+            LexicalFilterState::Empty => Ok(false),
+            LexicalFilterState::Indexed(index) => index.matches(memory),
+        }
+    }
+}
+
 /// Term digest to each memory and its term frequency.
 pub const LEXICAL_POSTINGS_TABLE: MultimapTableDefinition<'static, [u8; 32], PostingValue> =
     MultimapTableDefinition::new("lexical_postings");

@@ -105,8 +105,15 @@ impl Fixture {
         };
         let operation =
             NativeSingleOperation::prepare(&self.caller().with_operation_key(key), body)?;
+        let forget_grace = self
+            .published
+            .context_for(self.space)
+            .executor
+            .stores
+            .shared()
+            .forget_grace();
         let (response, _) = operation
-            .preview(self.published.read(self.space), 1)?
+            .preview(self.published.read(self.space), 1, forget_grace)?
             .into_parts();
         Ok(response)
     }

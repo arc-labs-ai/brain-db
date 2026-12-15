@@ -804,6 +804,7 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         }),
     )
     .await;
@@ -845,6 +846,9 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         11,
         RequestBody::MemoryInspect(MemoryInspectRequest {
             memory_id: Default::default(),
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
             act_as: None,
         }),
     )
@@ -886,6 +890,9 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         7,
         RequestBody::MemoryInspect(MemoryInspectRequest {
             memory_id: write.memory_id,
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
             act_as: None,
         }),
     )
@@ -976,7 +983,10 @@ async fn send_gated_recall(client: &mut TcpStream, stream_id: u32) {
             session_filter: None,
             age_bound_unix_nanos: None,
             as_of_record_time_unix_nanos: None,
-            kind_filter: None,
+            kinds: Vec::new(),
+            speaker: None,
+            entity: None,
+            state: brain_protocol::ops::memory::MemoryListStateWire::Current,
             salience_floor: 0.0,
             include_edges: false,
             include_graph: false,

@@ -1,0 +1,162 @@
+{
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 43,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "memory": {
+      "memory_id": 113427455640312821154458202477256070485,
+      "space_id": [
+        34,
+        34,
+        34,
+        34,
+        34,
+        34,
+        34,
+        34,
+        34,
+        34,
+        34,
+        34,
+        34,
+        34,
+        34,
+        34
+      ],
+      "session_id": 1,
+      "session_ordinal": null,
+      "speaker": null,
+      "text": "clouds scatter sunlight",
+      "kind": 0,
+      "lifecycle": {
+        "state": "current"
+      },
+      "created_at_unix_nanos": 1700000000000000000,
+      "occurred_at_unix_nanos": 0,
+      "salience_now": 0.5,
+      "salience_initial": 0.5,
+      "counts": {
+        "state": "exact",
+        "value": {
+          "statements": 0,
+          "entities": 2,
+          "people": 1,
+          "relations": 0,
+          "links_in": 0,
+          "links_out": 0
+        }
+      },
+      "pipeline": {
+        "state": "unknown",
+        "reason": "unavailable"
+      },
+      "source": {
+        "client_request_id": "encode-clouds",
+        "key_id": [
+          51,
+          51,
+          51,
+          51,
+          51,
+          51,
+          51,
+          51,
+          51,
+          51,
+          51,
+          51,
+          51,
+          51,
+          51,
+          51
+        ]
+      }
+    },
+    "text_len": 23,
+    "lsn": 42,
+    "stored_at": 1767225600000000000,
+    "pipeline": {
+      "state": "exact",
+      "value": {
+        "settled": false,
+        "stages": [
+          {
+            "stage": "extraction",
+            "state": "failed",
+            "cause": "retry_exhausted",
+            "attempt": 2,
+            "at": 1767225600000000000
+          },
+          {
+            "stage": "entity_resolution",
+            "state": "skipped",
+            "attempt": 1,
+            "at": 1767225600000000000
+          }
+        ]
+      }
+    }
+  }
+}

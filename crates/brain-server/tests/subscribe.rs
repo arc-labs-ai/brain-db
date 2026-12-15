@@ -260,6 +260,7 @@ async fn create_space(client: &mut TcpStream, stream_id: u32) {
             RequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: None,
                 act_as: None,
+                extraction: brain_protocol::ExtractionMode::Enabled,
             })
             .encode(),
         ),
@@ -982,9 +983,9 @@ async fn subscribe_spaces_filter_isolates_per_space() {
                 Opcode::SubscribeEvent,
                 support_harness::operation_frame_body(&frame),
             ) {
-                if ev.memory_id == a_mem {
+                if ev.memory_id == Some(a_mem) {
                     saw_a = true;
-                } else if ev.memory_id == b_mem {
+                } else if ev.memory_id == Some(b_mem) {
                     saw_b = true;
                 }
             }
@@ -1624,7 +1625,8 @@ async fn subscribe_similar_to_delivers_near_duplicate_not_unrelated() {
     .expect("decode sub event");
     match body {
         ResponseBody::SubscribeEvent(ev) => assert_eq!(
-            ev.memory_id, near_id,
+            ev.memory_id,
+            Some(near_id),
             "delivered event must be the near-duplicate encode"
         ),
         other => panic!("expected SubscribeEvent, got {other:?}"),
@@ -1737,7 +1739,7 @@ async fn subscribe_similar_to_uses_vector_direct_anchor() {
     let ResponseBody::SubscribeEvent(event) = body else {
         panic!("expected SubscribeEvent, got {body:?}");
     };
-    assert_eq!(event.memory_id, matched);
+    assert_eq!(event.memory_id, Some(matched));
     assert!(
         tokio::time::timeout(Duration::from_millis(800), read_one_frame(&mut subscriber))
             .await

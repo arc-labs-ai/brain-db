@@ -14,10 +14,11 @@ use std::sync::Arc;
 
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_index::semantic_retriever::{SemanticRetrieval, SemanticRetriever};
 use brain_index::{
     HnswIndex, IndexParams, RankedItem, RankedItemId, SemanticError, SemanticFilters,
-    SemanticFiltersConfigSlot, SemanticQuery, SemanticRetriever, SemanticRetrieverConfig,
-    SemanticScope, SharedHnsw, SpaceVectorSource, SEMANTIC_EF_SEARCH_MAX,
+    SemanticFiltersConfigSlot, SemanticQuery, SemanticRetrieverConfig, SemanticScope, SharedHnsw,
+    SpaceVectorSource, SEMANTIC_EF_SEARCH_MAX,
 };
 use brain_metadata::registry::ScopeBound;
 use brain_metadata::tables::memory::{
@@ -584,6 +585,7 @@ fn retrieve_space(
             Some(&EmptyArena),
         )
         .expect("retrieve")
+        .into_items()
 }
 
 /// One warm call, through the `SemanticRetriever` trait object the background
@@ -710,7 +712,8 @@ fn statement_scope_without_handle_returns_empty() {
             &SemanticRetrieverConfig::default(),
             None,
         )
-        .expect("retrieve");
+        .expect("retrieve")
+        .into_items();
     assert!(result.is_empty());
 }
 
@@ -770,7 +773,8 @@ fn empty_memory_corpus_returns_no_hits() {
             &SemanticRetrieverConfig::default(),
             None,
         )
-        .expect("retrieve");
+        .expect("retrieve")
+        .into_items();
     assert!(result.is_empty());
 }
 
@@ -805,7 +809,8 @@ fn memory_scope_returns_ranked_hits() {
             &SemanticRetrieverConfig::default(),
             None,
         )
-        .expect("retrieve");
+        .expect("retrieve")
+        .into_items();
 
     assert!(!result.is_empty(), "must return at least one hit");
     // The first-slot one-hot must be the top hit.
@@ -854,7 +859,8 @@ fn space_id_filter_narrows() {
             &cfg,
             None,
         )
-        .expect("retrieve");
+        .expect("retrieve")
+        .into_items();
 
     assert_eq!(result.len(), 1, "space filter must select exactly id1");
     if let RankedItemId::Memory(id) = result[0].id {
@@ -932,7 +938,8 @@ fn namespace_filter_excludes_foreign_namespace() {
             &cfg,
             None,
         )
-        .expect("retrieve");
+        .expect("retrieve")
+        .into_items();
 
     let found = ids(&result);
     assert!(
@@ -990,7 +997,8 @@ fn created_at_range_filter_narrows() {
             &cfg,
             None,
         )
-        .expect("retrieve");
+        .expect("retrieve")
+        .into_items();
 
     assert_eq!(result.len(), 1, "only the middle doc should match");
 }
@@ -1021,7 +1029,8 @@ fn text_query_path_routes_through_embedder() {
             &SemanticRetrieverConfig::default(),
             None,
         )
-        .expect("retrieve");
+        .expect("retrieve")
+        .into_items();
 
     assert!(!result.is_empty(), "embedder path must reach HNSW");
 }
@@ -1059,7 +1068,8 @@ fn similarity_threshold_drops_low_scores() {
             &cfg,
             None,
         )
-        .expect("retrieve");
+        .expect("retrieve")
+        .into_items();
 
     assert_eq!(result.len(), 1);
     assert!(result[0].score >= 0.95);
@@ -1260,8 +1270,8 @@ fn exact_scan_reports_vector_relocation_limit_without_partial_hits() {
         .brute_force_memory(&query, &config, &config.filters.0)
         .unwrap()
         .unwrap();
-    assert_eq!(ids(&baseline), vec![stable]);
-    assert_eq!(baseline[0].score, 1.0);
+    assert_eq!(ids(baseline.items()), vec![stable]);
+    assert_eq!(baseline.items()[0].score, 1.0);
 
     let readable = memory_vector_pointer_get(&metadata.read_txn().unwrap(), stable)
         .unwrap()
@@ -1688,7 +1698,7 @@ fn a_destroyed_frame_key_drops_only_its_rows_and_counts_the_refusal() {
             .brute_force_memory(&one_hot(0), &config, &config.filters.0)
             .unwrap()
     });
-    assert!(result.unwrap().is_empty());
+    assert!(result.unwrap().items().is_empty());
     assert_eq!(events[0]["frames_refused"], "1");
     assert_eq!(events[0]["resolved"], "2");
 
@@ -1708,7 +1718,7 @@ fn a_destroyed_frame_key_drops_only_its_rows_and_counts_the_refusal() {
             .brute_force_memory(&one_hot(0), &config, &config.filters.0)
             .unwrap()
     });
-    assert!(result.unwrap().is_empty());
+    assert!(result.unwrap().items().is_empty());
     assert_eq!(events[0]["rows_refused"], "2");
     assert_eq!(events[0]["resolved"], "2");
 }
@@ -2348,7 +2358,8 @@ fn hnsw_lane_excludes_tombstoned_and_preserves_live_recall() {
             &cfg,
             None,
         )
-        .expect("retrieve");
+        .expect("retrieve")
+        .into_items();
     let found = ids(&result);
     assert_eq!(
         found.len(),
@@ -2379,7 +2390,8 @@ fn hnsw_lane_excludes_tombstoned_and_preserves_live_recall() {
             &cfg2,
             None,
         )
-        .expect("retrieve");
+        .expect("retrieve")
+        .into_items();
     let found2 = ids(&result2);
     for id in dead_ids.iter().chain(live_ids.iter()) {
         assert!(
@@ -2667,8 +2679,13 @@ fn a_write_after_the_graph_completed_is_folded_in() {
 #[test]
 fn a_space_graph_unions_hype_hits() {
     use brain_index::entity_hnsw::EntityHnswParams;
-    use brain_index::hype_hnsw::HypeHnswIndex;
+    use brain_index::hype_hnsw::{HypeHnswIndex, HypeQuestionId};
+    use brain_metadata::tables::memory_artifacts::{ArtifactQuestion, ArtifactQuestionSource};
+    use brain_metadata::tables::memory_payload::put_artifact_questions;
+    use brain_metadata::{MemoryKeying, RowScope};
+    use brain_storage::wal::Lsn;
 
+    const REV: u64 = 2;
     let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
     // Its own vector is orthogonal to the cue, so at a 0.3 threshold the
@@ -2685,10 +2702,39 @@ fn a_space_graph_unions_hype_hits() {
         "the direct lane must not reach an orthogonal memory on its own"
     );
 
+    let wtxn = metadata.write_txn().unwrap();
+    let keying = {
+        let memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        let row = memories.get(bridged.to_be_bytes()).unwrap().unwrap();
+        let scope = RowScope::from_bytes(ns(), space.into());
+        MemoryKeying::of_row(scope, &row.value()).unwrap()
+    };
+    put_artifact_questions(
+        &wtxn,
+        metadata.subject_keys(),
+        &keying,
+        Lsn(REV),
+        vec![ArtifactQuestion {
+            ordinal: 0,
+            text: "What bridges this memory?".into(),
+            source: ArtifactQuestionSource::Hyde,
+            answer: None,
+        }],
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
     let mut hype = HypeHnswIndex::new(EntityHnswParams::default()).unwrap();
-    hype.insert(bridged, &graded(0));
-    let retriever = build_retriever_for_query(stores, graded(0))
-        .with_hype_index(Arc::new(parking_lot::RwLock::new(hype)));
+    hype.insert(HypeQuestionId::new(bridged, REV - 1, 0), &graded(0));
+    let hype = Arc::new(parking_lot::RwLock::new(hype));
+    let retriever = build_retriever_for_query(stores, graded(0)).with_hype_index(hype.clone());
+
+    assert!(
+        !ids(&retrieve_space(&retriever, &config, graded(0))).contains(&bridged),
+        "a question vector from a stale revision must not bridge the memory"
+    );
+    hype.write()
+        .insert(HypeQuestionId::new(bridged, REV, 0), &graded(0));
 
     let found = ids(&retrieve_space(&retriever, &config, graded(0)));
 
@@ -2700,6 +2746,98 @@ fn a_space_graph_unions_hype_hits() {
         found.contains(&MemoryId::pack(0, 2, 1)),
         "the direct hit must survive the union: {found:?}"
     );
+}
+
+#[test]
+fn memories_semantic_candidate_provenance() {
+    use brain_index::entity_hnsw::EntityHnswParams;
+    use brain_index::hype_hnsw::{HypeHnswIndex, HypeQuestionId};
+    use brain_metadata::tables::memory_artifacts::{ArtifactQuestion, ArtifactQuestionSource};
+    use brain_metadata::tables::memory_payload::put_artifact_questions;
+    use brain_metadata::{MemoryKeying, RowScope};
+    use brain_storage::wal::Lsn;
+
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let bridged = plant_space_memory(&metadata, 1, space, 1, one_hot(7), false);
+    let direct = plant_space_memory(&metadata, 2, space, 2, graded(40), false);
+    for id in 3..=10 {
+        plant_space_memory(&metadata, id, space, id, one_hot(7), false);
+    }
+    register_space(&metadata, space, 10);
+    let wtxn = metadata.write_txn().unwrap();
+    let keying = {
+        let memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        let row = memories.get(bridged.to_be_bytes()).unwrap().unwrap();
+        MemoryKeying::of_row(RowScope::from_bytes(ns(), space.into()), &row.value()).unwrap()
+    };
+    let revision = 2;
+    put_artifact_questions(
+        &wtxn,
+        metadata.subject_keys(),
+        &keying,
+        Lsn(revision),
+        vec![
+            ArtifactQuestion {
+                ordinal: 0,
+                text: "What else might this memory answer?".into(),
+                source: ArtifactQuestionSource::Hyde,
+                answer: None,
+            },
+            ArtifactQuestion {
+                ordinal: 1,
+                text: "What bridges this memory?".into(),
+                source: ArtifactQuestionSource::Hyde,
+                answer: None,
+            },
+        ],
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let winner = HypeQuestionId::new(bridged, revision, 1);
+    let mut hype = HypeHnswIndex::new(EntityHnswParams::default()).unwrap();
+    hype.insert(HypeQuestionId::new(bridged, revision, 0), &graded(40));
+    hype.insert(winner, &graded(0));
+
+    let mut config = space_config(space);
+    config.similarity_threshold = 0.3;
+    config.top_k = 2;
+    let query = SemanticQuery::Vector(Box::new(graded(0)));
+    let retriever = build_retriever_for_query(stores, graded(0));
+    let disabled = retriever
+        .retrieve(&query, SemanticScope::Memory, &config, Some(&EmptyArena))
+        .unwrap();
+    assert_eq!(ids(disabled.items()), vec![direct]);
+    assert_eq!(disabled.matched_question(direct), None);
+    assert_eq!(disabled.into_parts().1.capacity(), 0);
+
+    let retriever = retriever.with_hype_index(Arc::new(parking_lot::RwLock::new(hype)));
+    for memory_count in [10, 20] {
+        if memory_count == 20 {
+            for id in 11..=20 {
+                plant_space_memory(&metadata, id, space, id, one_hot(7), false);
+            }
+            register_space(&metadata, space, memory_count);
+        }
+
+        config.top_k = 2;
+        let found = retriever
+            .retrieve(&query, SemanticScope::Memory, &config, Some(&EmptyArena))
+            .unwrap();
+        assert_eq!(ids(found.items()), vec![direct, bridged]);
+        assert_eq!(found.matched_question(bridged), Some(winner));
+        assert_eq!(found.matched_question(direct), None);
+        assert_eq!(found.into_parts().1.len(), 1);
+
+        config.top_k = 1;
+        let cut = retriever
+            .retrieve(&query, SemanticScope::Memory, &config, Some(&EmptyArena))
+            .unwrap();
+        assert_eq!(ids(cut.items()), vec![direct]);
+        assert_eq!(cut.matched_question(bridged), None);
+        assert!(cut.into_parts().1.is_empty());
+    }
 }
 
 #[test]
@@ -3253,6 +3391,7 @@ fn statement_hits(
             None,
         )
         .expect("retrieve")
+        .into_items()
         .into_iter()
         .map(|r| match r.id {
             RankedItemId::Statement(id) => id,
@@ -3407,6 +3546,7 @@ fn statement_hits_in_sessions(
             None,
         )
         .expect("retrieve")
+        .into_items()
         .into_iter()
         .map(|r| match r.id {
             RankedItemId::Statement(id) => id,
@@ -3621,7 +3761,8 @@ fn the_namespace_wide_lane_reads_the_namespaces_own_store_not_the_shard_store() 
             &cfg,
             None,
         )
-        .expect("retrieve"));
+        .expect("retrieve")
+        .into_items());
     assert_eq!(
         hits,
         vec![mine],
@@ -3809,6 +3950,14 @@ fn space_lane_hit(slot: u64, score: f32) -> RankedItem {
     }
 }
 
+fn merge_space_lanes(lanes: Vec<Vec<RankedItem>>, top_k: usize) -> Vec<RankedItem> {
+    let lanes = lanes
+        .into_iter()
+        .map(|items| SemanticRetrieval::new(items, Default::default()))
+        .collect();
+    super::merge_space_lanes(lanes, top_k).into_items()
+}
+
 #[test]
 fn stronger_later_lane_hits_survive_a_full_first_lane() {
     let own = vec![
@@ -3823,7 +3972,7 @@ fn stronger_later_lane_hits_survive_a_full_first_lane() {
         space_lane_hit(12, 0.80),
     ];
 
-    let merged = super::merge_space_lanes(vec![own, knowledge], 3);
+    let merged = merge_space_lanes(vec![own, knowledge], 3);
 
     assert_eq!(
         merged.iter().map(|item| item.id).collect::<Vec<_>>(),
@@ -3846,7 +3995,7 @@ fn each_space_lane_keeps_its_floor_against_stronger_later_hits() {
     ];
     let knowledge = (10..17).map(|slot| space_lane_hit(slot, 0.90)).collect();
 
-    let merged = super::merge_space_lanes(vec![own, knowledge], 6);
+    let merged = merge_space_lanes(vec![own, knowledge], 6);
 
     assert_eq!(
         merged.iter().map(|item| item.id).collect::<Vec<_>>(),
@@ -3873,7 +4022,7 @@ fn underfilled_space_lane_returns_its_unused_share_to_the_score_pool() {
         space_lane_hit(22, 0.20),
     ];
 
-    let merged = super::merge_space_lanes(vec![sparse, second, third], 7);
+    let merged = merge_space_lanes(vec![sparse, second, third], 7);
 
     assert_eq!(merged.len(), 7);
     assert_eq!(
@@ -3900,7 +4049,7 @@ fn space_lane_deduplication_keeps_the_best_score_and_first_lane_reservation() {
         space_lane_hit(12, 0.70),
     ];
 
-    let merged = super::merge_space_lanes(vec![own, knowledge], 4);
+    let merged = merge_space_lanes(vec![own, knowledge], 4);
 
     assert_eq!(
         merged.iter().map(|item| item.id).collect::<Vec<_>>(),
@@ -3932,7 +4081,7 @@ fn a_single_space_lane_preserves_its_order_ranks_and_payloads_when_truncated() {
     bridge.rank = 9;
     bridge.snippet = Some("question bridge".to_owned());
 
-    let merged = super::merge_space_lanes(vec![vec![direct, bridge, space_lane_hit(3, 1.00)]], 2);
+    let merged = merge_space_lanes(vec![vec![direct, bridge, space_lane_hit(3, 1.00)]], 2);
 
     assert_eq!(
         merged.iter().map(|item| item.id).collect::<Vec<_>>(),
@@ -3957,13 +4106,13 @@ fn a_zero_space_lane_budget_returns_no_hits() {
         vec![vec![space_lane_hit(1, 0.20)]],
         vec![vec![space_lane_hit(1, 0.20)], vec![space_lane_hit(2, 0.90)]],
     ] {
-        assert!(super::merge_space_lanes(lanes, 0).is_empty());
+        assert!(merge_space_lanes(lanes, 0).is_empty());
     }
 }
 
 #[test]
 fn more_space_lanes_than_slots_spend_the_budget_by_score() {
-    let merged = super::merge_space_lanes(
+    let merged = merge_space_lanes(
         vec![
             vec![space_lane_hit(1, 0.10)],
             vec![space_lane_hit(2, 0.80)],
@@ -3980,7 +4129,7 @@ fn more_space_lanes_than_slots_spend_the_budget_by_score() {
 
 #[test]
 fn empty_space_lanes_return_their_reservations_to_nonempty_lanes() {
-    let merged = super::merge_space_lanes(
+    let merged = merge_space_lanes(
         vec![
             Vec::new(),
             vec![space_lane_hit(1, 0.20), space_lane_hit(2, 0.10)],
@@ -3997,14 +4146,14 @@ fn empty_space_lanes_return_their_reservations_to_nonempty_lanes() {
             .map(|slot| space_lane_hit(slot, 0.0).id)
             .to_vec(),
     );
-    assert!(super::merge_space_lanes(vec![Vec::new(), Vec::new()], 4).is_empty());
-    assert!(super::merge_space_lanes(Vec::new(), 4).is_empty());
+    assert!(merge_space_lanes(vec![Vec::new(), Vec::new()], 4).is_empty());
+    assert!(merge_space_lanes(Vec::new(), 4).is_empty());
 }
 
 #[test]
 fn equal_space_lane_scores_keep_first_seen_lane_and_hit_order() {
     for top_k in [1, 3] {
-        let merged = super::merge_space_lanes(
+        let merged = merge_space_lanes(
             vec![
                 vec![space_lane_hit(3, 0.50), space_lane_hit(1, 0.50)],
                 vec![space_lane_hit(4, 0.50), space_lane_hit(2, 0.50)],
@@ -4032,7 +4181,7 @@ fn deduplicated_space_lane_score_ties_keep_first_seen_order() {
         space_lane_hit(2, 0.50),
     ];
 
-    let merged = super::merge_space_lanes(vec![own, knowledge], 3);
+    let merged = merge_space_lanes(vec![own, knowledge], 3);
 
     assert_eq!(
         merged.iter().map(|item| item.id).collect::<Vec<_>>(),
@@ -4058,7 +4207,7 @@ fn a_stronger_knowledge_lane_cannot_push_the_own_space_answer_out_of_the_cut() {
         .map(|i| hit(10 + i, 0.90 - 0.01 * i as f32))
         .collect();
 
-    let merged = super::merge_space_lanes(vec![vec![own], knowledge], 3);
+    let merged = merge_space_lanes(vec![vec![own], knowledge], 3);
 
     assert_eq!(merged.len(), 3);
     assert!(

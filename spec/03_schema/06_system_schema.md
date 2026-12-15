@@ -94,6 +94,10 @@ a 0.5 acceptance floor and `trigger: on encode`. `brain:llm_predicate` is an
 `llm` tier with a structured-output JSON schema and a 0.7 confidence threshold,
 whose prompt is templated with the declared entity types, the candidate
 predicates and the declared kinds, so it too follows the live schema.
+The output includes a required `hyde_questions` array of up to eight
+standalone search-question strings alongside up to three grounded turn
+questions in `questions`.
+([Extraction schema](../../crates/brain-metadata/src/system_schema/schema.brain#L307).)
 
 All three declare `target: entity_or_statement`, because each tier emits across
 the full entity-type label space plus statements; the runtime kind-routing in

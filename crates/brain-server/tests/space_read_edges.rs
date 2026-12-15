@@ -6,6 +6,7 @@
 
 #![cfg(target_os = "linux")]
 
+use brain_protocol::MemoryLifecycleWire;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,8 +25,8 @@ use brain_protocol::shared::enums::{ErrorCategoryWire, ErrorCodeWire};
 use brain_protocol::{
     ActAs, EntityCreateRequest, EvidenceRefWire, Frame, MemoryKindWire, MemoryListDirWire,
     MemoryListItem, MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire,
-    MemoryListTimeAxisWire, StatementCreateRequest, StatementGetRequest, StatementHistoryRequest,
-    StatementKindWire, StatementListRequest, StatementObjectWire, StatementValueWire,
+    StatementCreateRequest, StatementGetRequest, StatementHistoryRequest, StatementKindWire,
+    StatementListRequest, StatementObjectWire, StatementValueWire,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -208,6 +209,7 @@ impl Conn {
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: act_as(space),
+            extraction: brain_protocol::ExtractionMode::Enabled,
         });
         match self.call(request).await {
             (opcode, ResponseBody::SpaceCreate(response))
@@ -242,8 +244,6 @@ impl Conn {
             (opcode, ResponseBody::MemoryList(page))
                 if opcode == Opcode::MemoryListResp.as_u16() =>
             {
-                assert!(page.is_final);
-                assert_eq!(page.cumulative_count as usize, page.items.len());
                 page
             }
             (opcode, body) => panic!("MEMORY_LIST failed: opcode={opcode} body={body:?}"),
@@ -357,13 +357,15 @@ fn list_request(space: &str, dir: MemoryListDirWire, limit: u32) -> MemoryListRe
         limit,
         cursor: Vec::new(),
         kinds: Vec::new(),
-        include_tombstoned: false,
-        time_axis: MemoryListTimeAxisWire::Created,
-        from_unix_nanos: 0,
-        to_unix_nanos: 0,
-        salience_min: 0.0,
-        salience_max: 1.0,
-        text_contains: String::new(),
+        q: None,
+        state: Default::default(),
+        pipeline: None,
+        speaker: None,
+        entity: None,
+        session: None,
+        ids: Vec::new(),
+        created_from: None,
+        created_to: None,
         act_as: act_as_subject(space, DEFAULT_CONTRIBUTOR),
     }
 }
@@ -538,18 +540,12 @@ async fn memory_list_refuses_garbage_and_mismatched_cursors() {
     let mut asc = base.clone();
     asc.dir = MemoryListDirWire::Asc;
     changed.push(asc);
-    let mut tombstoned = base.clone();
-    tombstoned.include_tombstoned = true;
-    changed.push(tombstoned);
     let mut kinds = base.clone();
     kinds.kinds = vec![MemoryKindWire::Episodic];
     changed.push(kinds);
     let mut ranged = base.clone();
-    ranged.from_unix_nanos = 1;
+    ranged.created_from = Some(1);
     changed.push(ranged);
-    let mut band = base.clone();
-    band.salience_max = 0.99;
-    changed.push(band);
     for request in changed {
         let refused = svc
             .refused(RequestBody::MemoryList(resumed(request, &cursor)))
@@ -783,33 +779,43 @@ async fn memory_list_filters() {
     let other = svc.list(other).await;
     assert!(other.items.is_empty() && other.next_cursor.is_empty());
 
-    // Created-time range: both bounds are inclusive; 0 means unbounded.
-    let ranged = |from: u64, to: u64| {
+    // Created-time range: both bounds are inclusive.
+    let ranged = |from: Option<u64>, to: Option<u64>| {
         let mut request = list_request(SPACE_A, MemoryListDirWire::Asc, 50);
-        request.from_unix_nanos = from;
-        request.to_unix_nanos = to;
+        request.created_from = from;
+        request.created_to = to;
         request
     };
     assert_eq!(
-        ids(&svc.list(ranged(created[1], created[2])).await.items),
+        ids(&svc
+            .list(ranged(Some(created[1]), Some(created[2])))
+            .await
+            .items),
         written[1..3]
     );
     assert_eq!(
-        ids(&svc.list(ranged(created[1], created[1])).await.items),
+        ids(&svc
+            .list(ranged(Some(created[1]), Some(created[1])))
+            .await
+            .items),
         [written[1]]
     );
     assert_eq!(
-        ids(&svc.list(ranged(created[2], 0)).await.items),
+        ids(&svc.list(ranged(Some(created[2]), None)).await.items),
         written[2..]
     );
     assert_eq!(
-        ids(&svc.list(ranged(0, created[1])).await.items),
+        ids(&svc.list(ranged(None, Some(created[1]))).await.items),
         written[..2]
     );
-    assert!(svc.list(ranged(created[3] + 1, 0)).await.items.is_empty());
+    assert!(svc
+        .list(ranged(Some(created[3] + 1), None))
+        .await
+        .items
+        .is_empty());
 
     // A range page resumes inside the range.
-    let mut first = ranged(created[0], created[2]);
+    let mut first = ranged(Some(created[0]), Some(created[2]));
     first.limit = 2;
     let page = svc.list(first.clone()).await;
     assert_eq!(ids(&page.items), written[..2]);
@@ -817,31 +823,7 @@ async fn memory_list_filters() {
     assert_eq!(ids(&tail.items), [written[2]]);
     assert!(tail.next_cursor.is_empty());
 
-    // The full salience band admits every memory.
-    let mut band = list_request(SPACE_A, MemoryListDirWire::Asc, 50);
-    band.salience_min = 0.0;
-    band.salience_max = 1.0;
-    assert_eq!(ids(&svc.list(band).await.items), written);
-
-    // Every filter the listing cannot serve from its index is refused.
-    let mut refusals: Vec<(MemoryListRequest, &str)> = Vec::new();
-    let mut by_salience = list_request(SPACE_A, MemoryListDirWire::Asc, 10);
-    by_salience.sort = MemoryListSortWire::Salience;
-    refusals.push((by_salience, "sort"));
-    let mut by_occurred = list_request(SPACE_A, MemoryListDirWire::Asc, 10);
-    by_occurred.time_axis = MemoryListTimeAxisWire::Occurred;
-    refusals.push((by_occurred, "occurred_at"));
-    let mut by_text = list_request(SPACE_A, MemoryListDirWire::Asc, 10);
-    by_text.text_contains = "memory".into();
-    refusals.push((by_text, "text filter"));
-    let mut inverted_band = list_request(SPACE_A, MemoryListDirWire::Asc, 10);
-    inverted_band.salience_min = 0.9;
-    inverted_band.salience_max = 0.1;
-    refusals.push((inverted_band, "salience_min"));
-    let mut nan_band = list_request(SPACE_A, MemoryListDirWire::Asc, 10);
-    nan_band.salience_max = f32::NAN;
-    refusals.push((nan_band, "salience_max"));
-    refusals.push((ranged(created[2], created[1]), "from_unix_nanos"));
+    let mut refusals = vec![(ranged(Some(created[2]), Some(created[1])), "created_from")];
     let mut many_kinds = list_request(SPACE_A, MemoryListDirWire::Asc, 10);
     many_kinds.kinds = vec![MemoryKindWire::Episodic; 65];
     refusals.push((many_kinds, "kinds"));
@@ -855,7 +837,7 @@ async fn memory_list_filters() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn memory_list_include_tombstoned() {
+async fn memory_list_excludes_forgotten_by_default() {
     let (_dir, server) = started().await;
     let mut svc = Conn::service(&server).await;
     svc.create_space(SPACE_A).await;
@@ -873,18 +855,15 @@ async fn memory_list_include_tombstoned() {
         .await;
     assert_eq!(ids(&live.items), [written[0], written[2]]);
 
-    // The timeline drops a memory when it is forgotten, so listing with
-    // tombstones still enumerates only the active memories.
-    let mut with_tombstoned = list_request(SPACE_A, MemoryListDirWire::Asc, 50);
-    with_tombstoned.include_tombstoned = true;
-    let listed = svc.list(with_tombstoned.clone()).await;
-    assert_eq!(ids(&listed.items), [written[0], written[2]]);
-    assert!(listed.items.iter().all(|item| item.state == 0));
+    assert!(live
+        .items
+        .iter()
+        .all(|item| item.lifecycle == MemoryLifecycleWire::Current));
 
-    with_tombstoned.limit = 1;
-    let first = svc.list(with_tombstoned.clone()).await;
+    let current = list_request(SPACE_A, MemoryListDirWire::Asc, 1);
+    let first = svc.list(current.clone()).await;
     assert_eq!(ids(&first.items), [written[0]]);
-    let second = svc.list(resumed(with_tombstoned, &first.next_cursor)).await;
+    let second = svc.list(resumed(current, &first.next_cursor)).await;
     assert_eq!(ids(&second.items), [written[2]]);
     assert!(second.next_cursor.is_empty());
 
@@ -1259,7 +1238,7 @@ fn assert_consistent_page(
     for item in &page.items {
         assert!(seen.insert(item.memory_id), "a page repeats no memory");
         assert_eq!(item.space_id, space_id(space));
-        assert_eq!(item.state, 0);
+        assert_eq!(item.lifecycle, MemoryLifecycleWire::Current);
         assert!(
             item.text.starts_with(space) && item.text.contains(" writer "),
             "a listed text is one a writer of {space} wrote: {item:?}"

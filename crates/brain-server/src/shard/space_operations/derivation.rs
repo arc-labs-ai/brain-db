@@ -13,8 +13,8 @@ use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
 use brain_metadata::{
     extraction_entity_verdicts, read_space_derivation_receipt, DerivationOrigin,
     DerivationSettlement, DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys,
-    QualifiedName, SpaceDerivation, SpaceDerivationApplied, SpaceWork, MAX_DERIVATIONS_PER_RECORD,
-    MAX_DERIVED_ENTITIES,
+    MetadataDb, QualifiedName, SpaceDerivation, SpaceDerivationApplied, SpaceWork,
+    MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_ENTITIES,
 };
 use brain_metadata::{GenerationRootKeys, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
@@ -30,9 +30,9 @@ use brain_protocol::{
 };
 use brain_storage::wal::{
     payload::{
-        ClaimWriter, SpaceClaim as WalClaim, SpaceClaimPayload, SpaceClaimPayloadError,
-        SpaceDerivationEntry, SpaceDerivationOrigin, SpaceDerivationPayload,
-        SpaceDerivationPayloadError, MAX_DERIVATION_RECORD_BYTES,
+        ClaimWriter, QuestionPublicationSettlementOutcome, SpaceClaim as WalClaim,
+        SpaceClaimPayload, SpaceClaimPayloadError, SpaceDerivationEntry, SpaceDerivationOrigin,
+        SpaceDerivationPayload, SpaceDerivationPayloadError, MAX_DERIVATION_RECORD_BYTES,
     },
     Lsn, WalRecord,
 };
@@ -98,6 +98,19 @@ pub type BatchAnswer = Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortE
 pub struct PendingDerivations {
     record: PendingRecord,
     answers: Vec<MemberAnswer>,
+}
+
+/// A terminal outcome for one question publication.
+pub struct QuestionPublicationWrite {
+    memory: MemoryId,
+    revision: u64,
+    entry: SpaceDerivationEntry,
+}
+
+/// One publication outcome awaiting its WAL disposition.
+pub struct PendingQuestionPublication {
+    request_id: RequestId,
+    payload: SpaceDerivationPayload,
 }
 
 /// Clears the space's hint of one kind of work when that work's queue is
@@ -299,8 +312,8 @@ impl SpaceOperations {
     }
 
     /// At most `limit` queued memories of the target's generation, with their
-    /// plaintext. An empty answer means the queue is drained; the space's
-    /// pending hint is then cleared unless a write queued a memory since.
+    /// plaintext. The hint clears once both extraction and question
+    /// publication queues are drained.
     pub async fn derivation_inputs(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
@@ -844,6 +857,7 @@ impl DerivationBatch {
                         None,
                         SessionId::DEFAULT,
                         DerivationSettlement::Abandoned {
+                            cause: brain_metadata::FailureCause::InvalidData,
                             reason: "memory is no longer active".into(),
                         },
                     )
@@ -976,12 +990,112 @@ impl PendingDerivations {
     }
 }
 
+impl QuestionPublicationWrite {
+    pub fn new(
+        memory: MemoryId,
+        revision: u64,
+        outcome: QuestionPublicationSettlementOutcome,
+    ) -> Result<Self, OpError> {
+        let entry =
+            SpaceDerivationEntry::question_publication_settlement(memory, revision, outcome)
+                .map_err(|error| OpError::InvalidRequest(error.to_string()))?;
+        Ok(Self {
+            memory,
+            revision,
+            entry,
+        })
+    }
+
+    pub fn stage(self, ctx: &LaneCtx<'_>) -> Stage<(), PendingQuestionPublication> {
+        self.try_stage(ctx).into()
+    }
+
+    fn try_stage(
+        self,
+        ctx: &LaneCtx<'_>,
+    ) -> Result<Stage<(), PendingQuestionPublication>, StageError> {
+        let pending = ctx.records().with_scoped_snapshot(unavailable, |txn, _| {
+            MetadataDb::question_publication_pending(txn, self.memory, self.revision)
+                .map_err(unavailable)
+        })?;
+        if !pending {
+            return Err(OpError::InvalidRequest(
+                "the question revision is no longer pending".into(),
+            )
+            .into());
+        }
+
+        let payload = SpaceDerivationPayload::new(
+            ctx.identity(),
+            ctx.namespace(),
+            now_unix_nanos()?,
+            vec![self.entry],
+        )
+        .map_err(unavailable)?;
+        let request_id = derivation_request_id(DerivationOrigin::Extraction {
+            memory_id: self.memory,
+        });
+        Ok(Stage::Append {
+            record: payload.wal_record(),
+            pending: PendingQuestionPublication {
+                request_id,
+                payload,
+            },
+        })
+    }
+}
+
+impl PendingQuestionPublication {
+    pub fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Effect, Result<(), OpError>) {
+        let lsn = match outcome {
+            Ok(lsn) => lsn,
+            Err(error) => {
+                return unresolved("question publication settlement", self.request_id, error)
+            }
+        };
+        let committed = ctx.records().commit_with_records(
+            ctx.placement(),
+            |error| error.to_string(),
+            |_, txn| {
+                brain_metadata::commit_space_derivations(txn, &self.payload, ctx.keys(), lsn)
+                    .map_err(|error| error.to_string())
+            },
+        );
+        if let Err(error) = committed {
+            tracing::error!(
+                namespace_id = ctx.namespace().raw(),
+                space_id = %ctx.identity().space().0,
+                wal_lsn = lsn.raw(),
+                %error,
+                "synced question publication settlement needs replay reconciliation"
+            );
+            return apply_failed(self.request_id, lsn);
+        }
+        let cleared = HintClear::of(SpaceWork::Derivation).clear_if_empty(ctx);
+        (
+            Effect::Applied {
+                lsn,
+                lexical: Vec::new(),
+            },
+            cleared.map(|_| ()),
+        )
+    }
+}
+
 impl HintClear {
     /// Observe the hint, then re-read its queue under the space's writer and
     /// clear the hint only when the queue is still empty and no mark came
     /// since the observation. A cleared derivation hint also clears the
     /// space's derivation backlog.
-    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<bool, std::convert::Infallible> {
+    pub fn stage(self, ctx: &LaneCtx<'_>) -> Stage<bool, std::convert::Infallible> {
+        Stage::Answer(self.clear_if_empty(ctx))
+    }
+
+    fn clear_if_empty(self, ctx: &LaneCtx<'_>) -> Result<bool, OpError> {
         let observation = ctx.observe_hint(self.kind);
         let cleared = match queue_empty(ctx.records(), self.kind) {
             Ok(true) => ctx.clear_hint(observation),
@@ -991,17 +1105,23 @@ impl HintClear {
         if self.kind == SpaceWork::Derivation && matches!(cleared, Ok(true)) {
             ctx.clear_backlog();
         }
-        Stage::Answer(cleared)
+        cleared
     }
 }
 
 /// Whether the generation holds no queued work of `kind`.
 fn queue_empty(records: &ResidentSpaceUse, kind: SpaceWork) -> Result<bool, OpError> {
     match kind {
-        SpaceWork::Derivation => records
-            .derivation_queue(1)
-            .map(|queued| queued.is_empty())
-            .map_err(unavailable),
+        SpaceWork::Derivation => {
+            if !records.derivation_queue(1).map_err(unavailable)?.is_empty() {
+                return Ok(false);
+            }
+            records.with_scoped_snapshot(unavailable, |txn, _| {
+                MetadataDb::pending_question_publications(txn, None, 1)
+                    .map(|pending| pending.is_empty())
+                    .map_err(unavailable)
+            })
+        }
         SpaceWork::Links => records.with_scoped_snapshot(unavailable, |txn, _| {
             brain_metadata::link_queue(txn, 1)
                 .map(|queued| queued.is_empty())

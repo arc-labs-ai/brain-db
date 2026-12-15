@@ -26,7 +26,6 @@ pub mod auto_edge;
 pub mod causal_edge;
 pub mod confidence_sweep;
 pub mod extractor;
-pub mod forget_cascade;
 pub mod histograms;
 pub mod llm_cache;
 pub mod query;
@@ -44,7 +43,6 @@ pub use extractor::{
     ExtractorItemKind, ExtractorMetrics, ExtractorMetricsSnapshot, ResolverOutcome, TierKind,
     TierStatus,
 };
-pub use forget_cascade::{ForgetCascadeMetrics, ForgetCascadeMetricsSnapshot};
 pub use histograms::{
     WorkerBucketSnapshot, WorkerHistogram, WorkerHistogramSnapshot, DEFAULT_CYCLE_BUCKETS_SECONDS,
     DEFAULT_NEIGHBOURS_BUCKETS, ITEM_KIND_LABELS, RESOLVER_OUTCOME_LABELS, TIER_LABELS,

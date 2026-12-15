@@ -80,7 +80,7 @@ pub fn payload(entities: &[(&str, &str)], records: Vec<Value>) -> Value {
         "entities": entities.iter().map(|(name, kind)| {
             json!({"name": name, "type": kind, "confidence": 0.99})
         }).collect::<Vec<_>>(),
-        "records": records, "statements": [], "relations": [], "questions": []
+        "records": records, "statements": [], "relations": [], "questions": [], "hyde_questions": []
     })
 }
 

@@ -43,8 +43,10 @@ pub enum TransactionSettlement {
     },
     /// A single operation answers what its preview decided.
     Single(ResponseBody),
-    /// An operator restore or requeue answers what its staging decided.
+    /// An operator write answers what its staging decided.
     Admin,
+    /// A restore applies with the lane's generation read keys.
+    Restore,
 }
 
 pub enum SettledTransaction {
@@ -319,6 +321,7 @@ impl SingleWrite {
         let identity = ctx.identity();
         let operation = ctx.records();
         let reader = ctx.reader();
+        let forget_grace = ctx.stores().shared().forget_grace();
         let one_member = |at_unix_nanos: u64, member: SingleOperationMember| {
             let mut lexical = Vec::new();
             let member = space_transaction_member(
@@ -362,13 +365,15 @@ impl SingleWrite {
                     OpError::Conflict("request_id was used with different inputs".into()).into(),
                 );
             };
-            return Ok(Stage::Answer(
-                Ok(single.replay_response(committed_at, noop)),
-            ));
+            return Ok(Stage::Answer(Ok(single.replay_response(
+                committed_at,
+                noop,
+                forget_grace,
+            ))));
         }
         let committed_at_unix_nanos = now_unix_nanos()?;
         let (response, member) = single
-            .preview(reader, committed_at_unix_nanos)?
+            .preview(reader, committed_at_unix_nanos, forget_grace)?
             .into_parts();
         let Some(member) = member else {
             return Ok(Stage::Answer(Ok(response)));
@@ -392,6 +397,14 @@ impl PendingTransaction {
     /// An operator write's one-member transaction, answered by its staging.
     pub fn admin(payload: SpaceTransactionPayload) -> Self {
         Self::admin_with_lexical(payload, Vec::new())
+    }
+
+    /// A one-member restore transaction reads the existing payload on apply.
+    pub fn restore(payload: SpaceTransactionPayload) -> Self {
+        Self {
+            settlement: TransactionSettlement::Restore,
+            ..Self::admin(payload)
+        }
     }
 
     /// An operator transaction with the lexical changes it publishes on apply.
@@ -436,13 +449,15 @@ impl PendingTransaction {
             Ok(lsn) => lsn,
             Err(error) => return unresolved("space transaction", request_id, error),
         };
-        let apply = ctx.records().commit_transaction(
-            ctx.placement(),
-            lsn,
-            &payload,
-            keys.as_ref()
+        let apply_keys: Option<&dyn brain_metadata::SubjectDataKeys> = match &settlement {
+            TransactionSettlement::Restore => Some(ctx.keys()),
+            _ => keys
+                .as_ref()
                 .map(|key| key as &dyn brain_metadata::SubjectDataKeys),
-        );
+        };
+        let apply = ctx
+            .records()
+            .commit_transaction(ctx.placement(), lsn, &payload, apply_keys);
         if let Err(error) = apply {
             tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space transaction needs replay reconciliation");
             return apply_failed(request_id, lsn);
@@ -485,10 +500,30 @@ impl PendingTransaction {
             TransactionSettlement::Single(response) => {
                 SettledTransaction::Single(Box::new(response))
             }
-            TransactionSettlement::Admin => SettledTransaction::Admin,
+            TransactionSettlement::Admin | TransactionSettlement::Restore => {
+                SettledTransaction::Admin
+            }
         };
         (Effect::Applied { lsn, lexical }, Ok(settled))
     }
+}
+
+/// Build the atomic replacement from the exact-space ENCODE payload.
+pub fn replacement_transaction(
+    encode: brain_storage::wal::payload::SpaceEncodePayload,
+    predecessor: MemoryId,
+) -> Result<SpaceTransactionPayload, OpError> {
+    let identity = encode.identity();
+    let transaction_id = brain_core::TxnId(uuid::Uuid::now_v7());
+    let member = SpaceTransactionOperation::encode_replacing(encode, Some(predecessor))
+        .map_err(unavailable)?;
+    SpaceTransactionPayload::new_group(
+        identity,
+        transaction_id,
+        member.created_at_unix_nanos(),
+        vec![member],
+    )
+    .map_err(unavailable)
 }
 
 pub fn buffered_encode_ack(
@@ -681,6 +716,10 @@ fn space_transaction_member(
             lexical.extend(LexicalChange::of_write(&write));
             let intent = SpaceEncodeIntent::new(identity, catalog, request_id, write)
                 .map_err(unavailable)?;
+            let intent = match &encode.source {
+                Some(source) => intent.with_source(source.clone()),
+                None => intent,
+            };
             let keys = keys.ok_or_else(|| {
                 OpError::InvalidRequest(
                     "transaction ENCODE is missing its generation payload key".into(),
@@ -695,27 +734,14 @@ fn space_transaction_member(
                     "transaction FORGET belongs to another space".into(),
                 ));
             }
-            let (mode, tombstone) = match forget.mode {
-                brain_protocol::envelope::request::ForgetMode::Soft => (
-                    brain_storage::wal::payload::ForgetMode::Soft,
-                    brain_ops::write::phase::TombstoneMode::Soft,
-                ),
-                brain_protocol::envelope::request::ForgetMode::Hard => (
-                    brain_storage::wal::payload::ForgetMode::Hard,
-                    brain_ops::write::phase::TombstoneMode::Hard,
-                ),
+            let (mode, hard) = match forget.mode {
+                ForgetMode::Soft => (brain_storage::wal::payload::ForgetMode::Soft, false),
+                ForgetMode::Hard => (brain_storage::wal::payload::ForgetMode::Hard, true),
             };
-            lexical.extend(LexicalChange::from_phase(
-                namespace,
+            lexical.push(LexicalChange::memory_forgotten(
+                forget.memory_id,
                 identity.space(),
-                &Phase::Tombstone {
-                    target: brain_ops::write::TombstoneTarget::Memory {
-                        id: forget.memory_id,
-                        mode: tombstone,
-                    },
-                    reason: 1,
-                    at_unix_nanos: forget.created_at_unix_nanos,
-                },
+                hard,
             ));
             SpaceTransactionOperation::forget(
                 ForgetPayload {

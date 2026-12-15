@@ -420,9 +420,6 @@ pub fn dispatch(
         Phase::Link { .. } => edge::apply_link(wtxn, phase, write),
         Phase::Unlink { .. } => edge::apply_unlink(wtxn, phase, write),
         Phase::Tombstone { target, .. } => match target {
-            crate::write::TombstoneTarget::Memory { .. } => {
-                memory::apply_tombstone_memory(wtxn, phase, write)
-            }
             crate::write::TombstoneTarget::Entity(_) => {
                 entity::apply_tombstone_entity(wtxn, required(store, phase)?, phase, write)
             }

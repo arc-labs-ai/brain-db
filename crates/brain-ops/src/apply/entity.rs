@@ -128,13 +128,9 @@ fn entity_merge_op_err(ctx: &'static str, e: EntityMergeOpError) -> ApplyError {
     }
 }
 
-/// Tenant wall for an entity mutation. Loads the primary row inside the
-/// wtxn and confirms it belongs to the caller's `(namespace, space)`
-/// scope; a row owned by another tenant (or a missing one) reads as
-/// NotFound — no existence leak. Mirrors the memory-layer wall in
-/// `apply_tombstone_memory`: the `entity::ops` mutators look rows up by
-/// global id alone, so the apply layer is the atomic last line of
-/// defense against a cross-tenant `EntityId`.
+/// Loads the entity row in the write transaction and checks the caller's
+/// exact `(namespace, space)` scope. Missing and out-of-scope rows both
+/// return `NotFound`.
 fn entity_scope_guard(
     wtxn: &WriteTransaction,
     id: EntityId,

@@ -161,6 +161,7 @@ fn space_create(namespace: &str) -> RequestBody {
     RequestBody::SpaceCreate(SpaceCreateRequest {
         metadata: None,
         act_as: Some(act_as(namespace)),
+        extraction: brain_protocol::ExtractionMode::Enabled,
     })
 }
 
@@ -191,7 +192,10 @@ fn recall(namespace: &str, cue: &str) -> RequestBody {
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,

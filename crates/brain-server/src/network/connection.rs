@@ -1153,6 +1153,21 @@ pub struct SubscriptionOwnerLease {
     opening_tail: u64,
 }
 
+pub struct SubscriptionJournalPage {
+    missed: Option<brain_metadata::MissedEvents>,
+    events: Vec<(brain_metadata::JournalItem, Option<brain_core::MemoryId>)>,
+}
+
+impl SubscriptionJournalPage {
+    pub fn missed(&self) -> Option<brain_metadata::MissedEvents> {
+        self.missed
+    }
+
+    pub fn events(&self) -> &[(brain_metadata::JournalItem, Option<brain_core::MemoryId>)] {
+        &self.events
+    }
+}
+
 impl SubscriptionOwnerLease {
     pub fn identity(&self) -> brain_storage::SpaceIdentity {
         self.identity
@@ -1166,7 +1181,7 @@ impl SubscriptionOwnerLease {
         &self,
         after: u64,
         limit: usize,
-    ) -> Result<brain_metadata::EventPage, brain_ops::OpError> {
+    ) -> Result<SubscriptionJournalPage, brain_ops::OpError> {
         let identity = self.identity;
         self.shard
             .subscription_read(self.caller.clone(), move |read| {
@@ -1178,7 +1193,37 @@ impl SubscriptionOwnerLease {
                 read.records()
                     .with_scoped_snapshot(subscription_storage_error, |txn, _| {
                         match brain_metadata::read_events(txn, after, limit) {
-                            Ok(page) => Ok(page),
+                            Ok(page) => {
+                                let (missed, items) = page.into_parts();
+                                let mut events = Vec::with_capacity(items.len());
+                                for item in items {
+                                    use brain_metadata::WriteEvent;
+
+                                    let memory_id = match item.event() {
+                                        WriteEvent::Superseded { memory_id, .. }
+                                        | WriteEvent::Forgotten { memory_id, .. }
+                                        | WriteEvent::Restored { memory_id, .. }
+                                        | WriteEvent::HistoryChanged { memory_id, .. } => {
+                                            Some(brain_core::MemoryId::from_be_bytes(memory_id))
+                                        }
+                                        WriteEvent::Accepted
+                                        | WriteEvent::RepairStarted
+                                        | WriteEvent::Queued(_)
+                                        | WriteEvent::Started(_)
+                                        | WriteEvent::Retrying(_)
+                                        | WriteEvent::Completed { .. }
+                                        | WriteEvent::Skipped(_)
+                                        | WriteEvent::Replaced { .. }
+                                        | WriteEvent::Failed(_)
+                                        | WriteEvent::Settled => item
+                                            .write()
+                                            .memory_id(txn)
+                                            .map_err(subscription_storage_error)?,
+                                    };
+                                    events.push((item, memory_id));
+                                }
+                                Ok(SubscriptionJournalPage { missed, events })
+                            }
                             Err(brain_metadata::SettlementError::CursorAhead) => {
                                 Err(brain_ops::OpError::InvalidRequest(
                                     "subscribe: cursor is ahead of the journal".into(),

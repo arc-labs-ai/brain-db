@@ -5,6 +5,62 @@ The read-side cognitive primitives: RECALL (the primary read), PLAN (graph paths
 Every latency number in this file is a **design target**. No read percentile has
 been measured; do not publish one as though it had been.
 
+## MEMORY_INSPECT record time
+
+MEMORY_INSPECT reads the available anatomy of one memory in the effective
+(namespace, space). `section_limit` accepts 1–200 and defaults to 50, with
+the cap applied per section and per link direction. Engine maxima are 200
+for statements, entities and relations, 256 per link direction, 64 for
+questions, 512 for keyword terms, 5 for indexing rows and 3 for exchange
+members. Each returned section reports `total` when
+available and whether it is `truncated`. A write still extracting can return
+available sections and `pending` section names. Vector data requires
+`include: ["vector"]`.
+
+Pass `as_of` as a record-time Unix nanosecond timestamp to inspect statements,
+relations and links at that time. Brain resolves statements by record time
+and rewinds relation and link changes from the same read snapshot. Other
+sections report the available anatomy. A time before memory creation, after
+request time or before the retained history coverage returns
+`InvalidArgument` on `as_of`.
+
+See the [inspect snapshot](../../crates/brain-ops/src/handlers/memory_inspect.rs#L247),
+[anatomy fixture](../../crates/brain-protocol/tests/conformance/corpus/resp_memory_inspect.json),
+and [native section and record-time case](../../crates/brain-server/tests/memories_reads.rs#L241).
+
+## MEMORY_HISTORY and related reads
+
+MEMORY_HISTORY returns the durable change log oldest first. The continuation
+cursor resumes after the last returned entry, including when multiple entries
+share one record timestamp. The retention settings
+`memory.max_entries_per_memory` and `memory.max_age` (seconds) bound
+retained history by count and age. A continuation behind the trim point
+resumes at the beginning of the retained log. When coverage has been trimmed, the page
+carries `truncated_before`, the retained coverage watermark in Unix
+nanoseconds. A request for inspect history earlier than that watermark
+returns the `as_of` validation error.
+
+MEMORY_RELATED returns the six groups `shared_entity`, `shared_relation`,
+`contradicts`, `supersedes`, `superseded_by` and `same_exchange`, or only
+the requested group. Each group returns its exact pair count and a page of
+memory rows in descending strength order. Rows are paired with the evidence
+ID in `via` when applicable. A memory sharing two entities contributes two
+pairs to `shared_entity`. Continue a group using both its name and its
+`next_cursor`. The native memory row includes lifecycle state and can carry
+`forgotten_at` and `restore_until` for a forgotten memory.
+
+Both reads use server-issued opaque cursors bound to the effective scope,
+memory and operation. Related cursors also bind the group. An invalid
+continuation returns `InvalidArgument` with `details.field = "cursor"`. The
+[wire layouts](../04_wire_protocol/05_frame_layouts.md#native-memory-lifecycle-frames)
+define the page defaults and limits.
+
+See [history retention and paging](../../crates/brain-metadata/src/space_history.rs#L735),
+[history and related projections](../../crates/brain-ops/src/handlers/memory_inspect.rs#L941),
+and the [history](../../crates/brain-protocol/tests/conformance/corpus/resp_memory_history.json)
+and [related](../../crates/brain-protocol/tests/conformance/corpus/resp_memory_related.json)
+fixtures.
+
 ## RECALL
 
 The RECALL primitive is Brain's **sole primary read verb**: ask the memory a
@@ -191,19 +247,35 @@ request timeout defaults to 30 seconds (`BRAIN_EDGE_REQUEST_TIMEOUT_SECS`)
 and can return HTTP 408 first
 (`../brain-edge/src/config/mod.rs:122`, `../brain-edge/src/lib.rs:135–138`).
 
-### MEMORY_LIST — enumeration, not search
+### MEMORY_LIST
 
-`MEMORY_LIST` (`0x0027`) is a distinct read *kind*: a non-ranked, paginated
-enumeration of the caller's `(namespace, space)` memories in a stable order. It
-does **not** run the retrieval pipeline — no cue, no embedding, no RRF, no
-rerank, no relevance suppression. Where RECALL answers *"what is relevant to this
-query"*, MEMORY_LIST answers *"what is stored here"*: it walks the tenant-scoped
-`created_at` timeline index and returns a page plus an opaque, signed keyset
-cursor (seek pagination, never offset — page N costs the same as page 1 and pages
-are stable under concurrent writes). Filters (kind, tombstone state, created-time
-range, salience range) are applied during the scan; changing any filter or the
-sort invalidates an in-flight cursor (`stale_cursor`). It never crosses the
-`(namespace, space)` boundary and never aggregates or counts the whole pool.
+`MEMORY_LIST` (`0x0027`) enumerates the effective space in creation order,
+breaking ties by memory ID. A literal `q` uses lexical postings. Superseded
+and forgotten pages use the lifecycle timeline unless explicit IDs select
+the candidates. With unpublished derived state, row counts and pipeline
+report `unknown/rebuilding` and a `pipeline` filter returns
+`InvalidField(pipeline)`. The positive `[memory] list_visit_budget` defaults to 4096 and limits
+candidate visits per page, including rejected candidates. Hitting the budget
+can return a short or empty page with `next_cursor` and `scanned_through`.
+Resume even on an empty page when the cursor is present. Changing order or
+filters returns `InvalidField(cursor)` with a reason beginning `stale_cursor`.
+([Page execution](../../crates/brain-ops/src/handlers/memory_list.rs#L159),
+[configuration](../../crates/brain-server/src/config/mod.rs#L208).)
+
+### MEMORY_SIMILAR
+
+The engine scores peers in the effective space by cosine against the seed's
+stored vector. It excludes the seed, inactive and superseded rows, erased
+subjects, different model fingerprints and peers without a readable vector.
+`same_speaker` compares normalized speaker keys, including absent-to-absent.
+`limit` defaults to 10 and accepts 1–100. `min_score` defaults to 0 and
+accepts 0–1. The exact scan visits at most 4096 rows. The response contains
+the ranked prefix that fits in the response frame. At the first ranked peer
+that exceeds the remaining frame budget, the response ends the prefix.
+`incomplete` is true when the row budget leaves rows unvisited or the frame
+budget omits ranked peers.
+([Peer eligibility](../../crates/brain-ops/src/handlers/memory_similar.rs#L98),
+[exact vector scan](../../crates/brain-planner/src/executor/resident_exact_recall.rs#L3313).)
 
 ### GRAPH_FETCH — typed-graph export, not search
 
@@ -233,24 +305,13 @@ the retrieval pipeline; it is a keyed lookup, not a query. Where RECALL answers
 *"what is relevant"* and MEMORY_LIST answers *"what is stored"*, MEMORY_INSPECT
 answers *"how was this one memory built"*.
 
-The response carries `found`, the `memory_id`, the `text`, and an
-`EncodeStageArtifact` bundle with the same shape the live ENCODE trace uses for
-its per-stage `artifact`: the embedding `vector`, the stored `record` (kind,
-salience, times, dims, text length), the analyzed `keyword_fields` (the exact
-terms the `memory_text` index matches on), and the typed `graph` (nodes + edges). The bundle is persisted in the
-`memory_artifacts` table (§10.9a) — except the vector, which is read from
-`memory_vectors`, its one durable home — and populated incrementally: the sync
-fields (record, keywords) are present the instant the write acks; the graph
-fills in as the async workers settle. A memory whose async stages
-have not yet run therefore returns `found = true` with those fields still empty
-— the same "how far along is this write" signal the ENCODE trace's drain window
-exposes, but readable for any memory at any later time.
-
-Scope is enforced by the memory's own `(namespace, space)` owner: a
-`memory_id` owned by another tenant reads as `found = false`, indistinguishable
-from a missing one — an id never leaks cross-tenant. Requires the `RECALL`
-capability bit. A hard-forgotten or reclaimed memory returns `found = false`;
-its bundle is purged with the memory (§10.9a).
+The response assembles the available anatomy from the scoped snapshot.
+Durable artifacts use the Record, Keywords, Graph and Questions sections
+([table layout](../10_metadata/02_table_layout.md#9a-the-memory-artifact-sections)).
+Inspection re-tokenizes stored text to render its keyword terms. The vector
+is fetched separately only when requested. Missing, foreign and forgotten
+memories return `MemoryNotFound`.
+([Inspect reader](../../crates/brain-ops/src/handlers/memory_inspect.rs#L346).)
 
 #### In-transaction read-your-writes overlay
 
@@ -295,7 +356,10 @@ never has to tell an absent filter from an empty one:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `kind_filter: Option<Vec<MemoryKind>>` | `None` | restrict to specific kinds |
+| `kinds: Vec<MemoryKind>` | empty | restrict to specific kinds |
+| `speaker: Option<String>` | `None` | restrict to the indexed speaker |
+| `entity: Option<WireUuid>` | `None` | restrict to the indexed entity |
+| `state: MemoryListStateWire` | `current` | select current, superseded or restorable forgotten memories |
 | `session_filter: Option<Vec<SessionId>>` | `None` | restrict to specific sessions; `None` spans the space |
 | `salience_floor: f32` | `0.0` | minimum salience |
 | `age_bound_unix_nanos: Option<u64>` | `None` | event-time lower bound |
@@ -397,18 +461,21 @@ enum AnswerKind {
 struct MemoryResult {
     memory_id: MemoryId,
     text: String,                     // empty unless include_text
+    matched_question: Option<MatchedQuestion>,
     exchange: Vec<ExchangeMember>,    // ordered source turns with one matched member
     similarity_score: f32,            // raw cosine (provenance)
     confidence: f32,                  // calibrated, [0, 1]
-    salience: f32,
+    salience_now: f32,
     salience_initial: f32,            // what it was written with — decay is the difference
     kind: MemoryKind,
     space_id: SpaceId,
     session_id: SessionId,
+    session_ordinal: Option<u64>,
+    lifecycle: MemoryLifecycleWire,
+    counts: Known<MemoryRowCounts>,
+    pipeline: MemoryPipelineWire,
     created_at_unix_nanos: u64,
     occurred_at_unix_nanos: Option<u64>,
-    last_accessed_at_unix_nanos: u64,
-    access_count: u32,                // RECALL hits + explicit gets
     lsn: u64,                         // "subscribe from when this was written"
     flags: u32,                       // ACTIVE 0x1, HARD_FORGOTTEN 0x2, CONSOLIDATED 0x4, DEDUP_BACKREF 0x8
     consolidated_at_unix_nanos: Option<u64>,  // Some only for a worker-produced summary
@@ -421,6 +488,10 @@ struct MemoryResult {
     graph: Option<GraphEnrichment>,   // typed-graph enrichment; exact-space RECALL leaves it None
 }
 ```
+
+For writes in an extraction-disabled space, the `pipeline` projection reports
+`skipped` for extraction and stages that depend solely on its output. Stages
+that can run without extraction follow their normal pipeline states.
 
 The response is a **frame**, not a single struct: the shape is shared with
 PLAN's and REASON's streamed replies, and a RECALL's answer arrives in one frame
@@ -539,16 +610,37 @@ After request normalization, filters are AND-combined:
 
 ```
 result matches filter ⇔
-  (kind_filter is None     or result.kind    ∈ kind_filter)
+  (kinds is empty          or result.kind    ∈ kinds)
+  AND result matches speaker, entity and state
   AND (session_filter is None or result.session ∈ session_filter)
   AND result.salience ≥ salience_floor
   AND result.confidence ≥ confidence_threshold
   AND (age_bound_unix_nanos is None or result.occurred_at ≥ age_bound)
 ```
 
-Each list dimension is already an OR within itself — `kind_filter: [Episodic,
-Semantic]` admits either — so "Episodic or Semantic" is one request, not two
-merged client-side. What is not expressible is an OR *across* dimensions.
+Values within a list are OR-combined. Exact-space memory eligibility applies
+`kinds`, `speaker`, `entity` and `state` before ranking. `current` selects
+live memories that have no replacement, and `superseded` selects live
+memories that have a replacement. `forgotten` selects soft-tombstoned
+memories whose restore deadline under the configured forget grace is strictly
+after the snapshot read time. The exact-space semantic lane scores them
+using their stored vectors. Hard-forgotten and erased memories are ineligible.
+([Recall handler](../../crates/brain-ops/src/handlers/recall.rs#L699).)
+
+### Matched question
+
+After ranking, the semantic lane uses its query vector to score each returned
+memory's committed question vectors by cosine. It reads the latest committed
+Questions revision through the namespace aid cache attached to resident
+records. Pending and statement-only hits are excluded. Of the eligible
+`hyde` and `turn` questions, the highest finite score wins, with ties going
+to the lowest ordinal. `matched_question` is null when there is no eligible
+committed vector or the semantic lane or aid cache is absent. This projection
+preserves membership, order and scores. With tracing enabled (`trace: true` on the native request), hits carry
+the same `matched_question` and the trace carries no matched-question score.
+([Projection](../../crates/brain-planner/src/executor/resident_exact_recall.rs#L2618),
+[revision lookup](../../crates/brain-planner/src/executor/resident_space_records.rs#L1849),
+[selection](../../crates/brain-planner/src/executor/resident_exact_recall.rs#L3404).)
 
 ### 8. Embedding-fingerprint scoping
 

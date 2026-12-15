@@ -41,7 +41,12 @@ fn read(db: &MetadataDb, scope: RowScope, body: RequestBody) -> Result<ResponseB
     let txn = db.read_txn().unwrap();
     NativeSpaceRead::prepare(&acme_caller(), body)
         .unwrap()
-        .read(&txn, scope, &fixture_entity_keys())
+        .read(
+            &txn,
+            scope,
+            super::generation(scope, 1),
+            &fixture_entity_keys(),
+        )
 }
 
 fn get(db: &MetadataDb, scope: RowScope, body: RequestBody) -> SchemaGetResponse {

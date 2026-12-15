@@ -1,10 +1,13 @@
 use std::convert::identity;
 
-use brain_core::{EdgeOrigin, MemoryKind, SessionId, SpaceId, TrustTier};
+use brain_core::{EdgeOrigin, MemoryKind, SessionId, SpaceId, TrustTier, TxnId};
+use brain_metadata::recovery::memory::cascade_space_forget;
 use brain_storage::recovery::MetadataSink;
 use brain_storage::wal::payload::{
-    ForgetMode, ForgetPayload, ForgetReason, LinkPayload, UnlinkPayload, WalPayload,
+    ForgetMode, ForgetPayload, ForgetReason, LinkPayload, SpaceTransactionOperation,
+    SpaceTransactionOperationPayload, SpaceTransactionPayload, UnlinkPayload, WalPayload,
 };
+use brain_storage::NamespaceUuid;
 
 use super::*;
 
@@ -12,6 +15,61 @@ const NAMESPACE: NamespaceId = NamespaceId(7);
 
 fn space() -> SpaceId {
     SpaceId::from([8; 16])
+}
+
+pub fn commit_grouped_forget(db: &MetadataDb, memory_id: MemoryId, lsn: u64) {
+    let identity = SpaceIdentity::new(
+        NamespaceUuid::from_bytes([1; 16]),
+        space(),
+        uuid::Uuid::from_bytes([2; 16]),
+    )
+    .unwrap();
+    let member = SpaceTransactionOperation::forget(
+        ForgetPayload {
+            memory_id,
+            request_id: RequestId::from([3; 16]),
+            space_id: identity.space(),
+            namespace_id: NAMESPACE,
+            mode: ForgetMode::Soft,
+            reason: ForgetReason::ClientRequest,
+        },
+        [3; 32],
+        lsn,
+    )
+    .unwrap();
+    let group = SpaceTransactionPayload::new_group(
+        identity,
+        TxnId(uuid::Uuid::from_bytes([4; 16])),
+        lsn,
+        vec![member],
+    )
+    .unwrap();
+    let group = SpaceTransactionPayload::decode(&group.encode_to_bytes()).unwrap();
+    let member = &group.members()[0];
+    let SpaceTransactionOperationPayload::Forget(payload) = member.payload() else {
+        panic!("expected one grouped forget member");
+    };
+
+    let txn = db.statement_write_txn().unwrap();
+    let at = member.created_at_unix_nanos();
+    let prior = db.forget_memory_in_txn(&txn, lsn, at, payload).unwrap();
+    let history = cascade_space_forget(&txn, payload, prior, at, db.forget_grace()).unwrap();
+    for (memory, events) in history {
+        brain_metadata::append_history(
+            &txn,
+            memory,
+            group.committed_at_unix_nanos(),
+            lsn,
+            &events,
+            txn.history_retention(),
+        )
+        .unwrap();
+    }
+    txn.open_table(NEXT_LSN_TABLE)
+        .unwrap()
+        .insert((), lsn + 1)
+        .unwrap();
+    txn.commit().unwrap();
 }
 
 fn add_memories(db: &MetadataDb, slots: &[SlotIndex]) {
@@ -97,23 +155,13 @@ fn frontier_next_lsn_advances_for_row_count_preserving_writes() {
             space_id: space(),
             namespace_id: NAMESPACE,
         }),
-        WalPayload::Forget(ForgetPayload {
-            memory_id: first,
-            request_id: RequestId::from([3; 16]),
-            space_id: space(),
-            namespace_id: NAMESPACE,
-            mode: ForgetMode::Soft,
-            reason: ForgetReason::ClientRequest,
-        }),
     ];
 
     let mut previous = frontier(&db);
     assert_eq!(previous.memory_rows(), 2);
-    for (write, expected_edges) in writes.iter().zip([1, 0, 0]) {
-        let lsn = previous.next_lsn();
-        db.apply(lsn, lsn, write).unwrap();
+    let assert_committed = |previous: RecordsFrontier, expected_edges, active| {
         let current = frontier(&db);
-        assert_eq!(current.next_lsn(), lsn + 1);
+        assert_eq!(current.next_lsn(), previous.next_lsn() + 1);
         assert_eq!(current.memory_rows(), previous.memory_rows());
         let txn = db.read_txn().unwrap();
         assert_eq!(
@@ -122,9 +170,16 @@ fn frontier_next_lsn_advances_for_row_count_preserving_writes() {
         );
         let memories = txn.open_table(MEMORIES_TABLE).unwrap();
         let row = memories.get(first.to_be_bytes()).unwrap().unwrap().value();
-        assert_eq!(row.is_active(), !matches!(write, WalPayload::Forget(_)));
-        previous = current;
+        assert_eq!(row.is_active(), active);
+        current
+    };
+    for (write, expected_edges) in writes.iter().zip([1, 0]) {
+        let lsn = previous.next_lsn();
+        db.apply(lsn, lsn, write).unwrap();
+        previous = assert_committed(previous, expected_edges, true);
     }
+    commit_grouped_forget(&db, first, previous.next_lsn());
+    assert_committed(previous, 0, false);
 }
 
 #[test]
@@ -757,3 +812,382 @@ mod frame_handles {
 
 #[path = "resident_space_records_corrections_tests.rs"]
 mod corrections;
+
+#[test]
+fn memories_anatomy_evidence_caps_and_as_of() {
+    use brain_core::{
+        EntityId, EvidenceEntry, EvidenceRef, ExtractorId, Polarity, PredicateId, Relation,
+        RelationId, RelationTypeId, Statement, StatementId, StatementKind, StatementObject,
+        SubjectRef, WriterChannel,
+    };
+    use brain_metadata::tables::{
+        apply_memory_count_delta,
+        edge::{zero_disambiguator, EdgeData, ScopedEdgeWriter},
+        memory_artifacts::ArtifactQuestionSource,
+        memory_payload::{put_artifact_sections, MemoryKeying},
+        relation::{
+            metadata_from_relation, RelationAttribution, CURRENT_RELATIONS_BY_MEMORY,
+            RELATION_METADATA_TABLE,
+        },
+        space::{space_key, SPACES_TABLE},
+        statement::{
+            memory_statement_ids_as_of_with, metadata_from_statement,
+            set_statement_evidence_interval, statement_evidence_key, StatementEvidenceInterval,
+        },
+        MemoryCountDelta,
+    };
+    use brain_metadata::{
+        DerivationOrigin, DerivationSettlement, DerivedGraph, InMemoryEntityKeys,
+        OccurrenceAssertion, OccurrenceCandidate, OccurrenceKind, OccurrenceModality,
+        OccurrencePolarity, OccurrenceProjection,
+    };
+    use brain_protocol::envelope::response::{EncodeStageGraph, EncodeStageKeywordField};
+
+    fn assert_derived_sections(
+        occurrences: AnatomySection<MemoryOccurrenceRow>,
+        graph: AnatomySection<AnatomyArtifactGraphRow>,
+        keywords: AnatomySection<(Arc<str>, String)>,
+        questions: AnatomySection<ArtifactQuestion>,
+        expected_total: Option<u64>,
+    ) {
+        fn rows<T>(section: AnatomySection<T>, expected_total: Option<u64>) -> Vec<T> {
+            let (rows, total, truncated) = section.into_parts();
+            assert_eq!((rows.len(), total, truncated), (2, expected_total, true));
+            rows
+        }
+
+        let occurrences = rows(
+            occurrences,
+            expected_total.map(|total| total.min(brain_metadata::MAX_OCCURRENCE_RECORDS as u64)),
+        );
+        assert_eq!(
+            occurrences
+                .iter()
+                .map(|row| row.local_id)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert!(occurrences
+            .iter()
+            .all(|row| row.kind == OccurrenceKind::Occurrence));
+        assert!(rows(graph, expected_total).iter().all(|row| {
+            matches!(row, AnatomyArtifactGraphRow::Node(node) if node.kind == "memory")
+        }));
+        let keywords = rows(keywords, expected_total);
+        assert_eq!(keywords[1].0.as_ref(), "memory_text");
+        assert_eq!(keywords[1].1, "term1");
+        let questions = rows(questions, expected_total);
+        assert_eq!(questions[1].ordinal, 1);
+        assert_eq!(questions[1].text, "What happened at turn 1?");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let scope = RowScope::new(NAMESPACE, space());
+    let identity = SpaceIdentity::new(
+        brain_storage::NamespaceUuid::from_bytes([1; 16]),
+        space(),
+        uuid::Uuid::from_bytes([2; 16]),
+    )
+    .unwrap();
+    let slots: Vec<_> = (1..=20).collect();
+    add_memories(&db, &slots);
+    let memory = |slot| MemoryId::pack(NAMESPACE.raw(), slot, 1);
+    let keys = InMemoryEntityKeys::new([9; 32]);
+    let write = db.write_txn().unwrap();
+    write
+        .open_table(SPACES_TABLE)
+        .unwrap()
+        .insert(
+            space_key(scope.namespace_id, scope.space_id_bytes),
+            &SpaceMetadata::new(1, "anatomy".into(), None),
+        )
+        .unwrap();
+    write.commit().unwrap();
+
+    for (fanout, anchor) in [(4u32, memory(1)), (16, memory(20))] {
+        let turn = "It rained.";
+        let occurrences = (0..(fanout as u16).min(brain_metadata::MAX_OCCURRENCE_RECORDS as u16))
+            .map(|local_id| {
+                let assertion = OccurrenceAssertion::cite(
+                    OccurrenceCandidate {
+                        local_id,
+                        kind: OccurrenceKind::Occurrence,
+                        predicate: "weather:rain".into(),
+                        modality: OccurrenceModality::Asserted,
+                        polarity: OccurrencePolarity::Affirmed,
+                        reporter: None,
+                        evidence: turn.into(),
+                        time: None,
+                        numbers: Vec::new(),
+                        questions: Vec::new(),
+                        plan_status: None,
+                    },
+                    turn,
+                    Vec::new(),
+                )
+                .unwrap();
+                OccurrenceProjection::new(StatementId::new(), assertion, turn, |_| None)
+            })
+            .collect();
+        let graph = DerivedGraph::new(Vec::new(), Vec::new(), Vec::new())
+            .unwrap()
+            .with_occurrences(occurrences)
+            .unwrap();
+        let write = db.write_txn().unwrap();
+        brain_metadata::extraction_queue_enqueue(&write, anchor, 25).unwrap();
+        write.commit().unwrap();
+        let derivation = SpaceDerivation::new(
+            identity,
+            NAMESPACE,
+            DerivationOrigin::Extraction { memory_id: anchor },
+            None,
+            SessionId(1),
+            25,
+            DerivationSettlement::Graph(graph),
+        )
+        .unwrap();
+        brain_metadata::commit_space_derivation(
+            db.statement_write_txn().unwrap(),
+            &derivation,
+            &keys,
+            brain_storage::wal::Lsn(u64::from(fanout)),
+        )
+        .unwrap();
+        let write = db.statement_write_txn().unwrap();
+        {
+            let mut rows = write.open_statement_rows_mut().unwrap();
+            for n in 0..fanout {
+                for (start, end, revision) in [(10, Some(20), 1), (20, None, 2)] {
+                    let id =
+                        StatementId::from_bytes([n as u8 + revision * 32 + fanout as u8 * 8; 16]);
+                    let writer = WriterChannel::first_party(1);
+                    let mut statement = Statement::new_root(
+                        id,
+                        StatementKind::Fact,
+                        SubjectRef::Memory(anchor),
+                        PredicateId::from(1),
+                        StatementObject::Memory(memory((n + 2).into())),
+                        Polarity::Affirmed,
+                        TrustTier::Observed,
+                        writer,
+                        0.8,
+                        EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+                            anchor,
+                            writer.source_group(),
+                            0.8,
+                            start,
+                            ExtractorId::default(),
+                        )]),
+                        ExtractorId::default(),
+                        start,
+                        1,
+                    );
+                    statement.record_invalidated_at_unix_nanos = end;
+                    let row = metadata_from_statement(&statement, scope);
+                    rows.put_graph_row(&id.to_bytes(), &row).unwrap();
+                    set_statement_evidence_interval(
+                        &write,
+                        statement_evidence_key(&row, anchor.to_be_bytes()),
+                        Some(StatementEvidenceInterval::for_row(&row).unwrap()),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        write.commit().unwrap();
+
+        let write = db.write_txn().unwrap();
+        {
+            let mut members = write.open_table(CURRENT_RELATIONS_BY_MEMORY).unwrap();
+            let mut rows = write.open_table(RELATION_METADATA_TABLE).unwrap();
+            let edges = ScopedEdgeWriter::new(&write, scope, identity).unwrap();
+            for n in 0..fanout {
+                let id = RelationId::from([n as u8 + fanout as u8 + 1; 16]);
+                let row = metadata_from_relation(
+                    &Relation::new_root(
+                        id,
+                        RelationTypeId::from(1),
+                        EntityId::from_bytes([1; 16]),
+                        EntityId::from_bytes([n as u8 + 2; 16]),
+                        0.8,
+                        vec![anchor],
+                        ExtractorId::default(),
+                        25,
+                        false,
+                    ),
+                    scope,
+                    &RelationAttribution::Unattributed,
+                )
+                .unwrap();
+                rows.insert(id.to_bytes(), &row).unwrap();
+                members
+                    .insert(
+                        (
+                            scope.namespace_id,
+                            scope.space_id_bytes,
+                            anchor.to_be_bytes(),
+                            id.to_bytes(),
+                        ),
+                        (),
+                    )
+                    .unwrap();
+                for (source, target) in [
+                    (anchor, memory((n + 2).into())),
+                    (memory((n + 2).into()), anchor),
+                ] {
+                    edges
+                        .link(
+                            NodeRef::Memory(source),
+                            EdgeKindRef::Builtin(EdgeKind::Caused),
+                            NodeRef::Memory(target),
+                            zero_disambiguator(),
+                            &EdgeData::new(0.5, 0, 0, 25),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        let table = write.open_table(MEMORIES_TABLE).unwrap();
+        let row = table.get(anchor.to_be_bytes()).unwrap().unwrap().value();
+        drop(table);
+        let keying = MemoryKeying::of_row(scope, &row).unwrap();
+        put_artifact_sections(
+            &write,
+            Some(&keys),
+            &keying,
+            [
+                ArtifactSectionData::Record(Some(EncodeStageRecord {
+                    memory_id: u128::from(anchor),
+                    kind: MemoryKind::Episodic as u8,
+                    salience: 0.5,
+                    created_at_unix_nanos: 1,
+                    occurred_at_unix_nanos: 0,
+                    vector_dim: 0,
+                    text_len: 0,
+                    lsn: 1,
+                })),
+                ArtifactSectionData::Graph(Some(EncodeStageGraph {
+                    nodes: (0..fanout)
+                        .map(|n| EncodeGraphNode {
+                            id: memory((n + 2).into()).to_be_bytes(),
+                            name: None,
+                            kind: "memory".into(),
+                            type_qname: String::new(),
+                        })
+                        .collect(),
+                    edges: Vec::new(),
+                })),
+                ArtifactSectionData::Keywords(vec![EncodeStageKeywordField {
+                    field: "memory_text".into(),
+                    terms: (0..fanout).map(|n| format!("term{n}")).collect(),
+                }]),
+                ArtifactSectionData::Questions(
+                    (0..fanout)
+                        .map(|ordinal| ArtifactQuestion {
+                            ordinal,
+                            text: format!("What happened at turn {ordinal}?"),
+                            source: ArtifactQuestionSource::Templated,
+                            answer: None,
+                        })
+                        .collect(),
+                ),
+            ],
+        )
+        .unwrap();
+        apply_memory_count_delta(
+            &write,
+            scope,
+            identity,
+            anchor,
+            MemoryCountDelta::new(0, 0, i64::from(fanout), 0, 0),
+        )
+        .unwrap();
+        write.commit().unwrap();
+
+        let txn = db.read_txn().unwrap();
+        let limit = NonZeroUsize::new(2).unwrap();
+        for as_of in [19, 20] {
+            let evidence =
+                read_anatomy_evidence(&txn, scope, identity, anchor, as_of, limit, &keys).unwrap();
+            let (statements, total, truncated) = evidence.statements.into_parts();
+            assert_eq!(
+                (statements.len(), total, truncated),
+                (2, Some(u64::from(fanout)), true)
+            );
+            let expected_start = if as_of == 19 { 10 } else { 20 };
+            assert!(statements
+                .iter()
+                .all(|row| row.extracted_at_unix_nanos == expected_start));
+            let (relations, total, truncated) = evidence.relations.into_parts();
+            assert_eq!(
+                (relations.len(), total, truncated),
+                (2, Some(u64::from(fanout)), true)
+            );
+            for direction in [evidence.outgoing, evidence.incoming] {
+                let (rows, total, truncated) = direction.into_parts();
+                assert_eq!(
+                    (rows.len(), total, truncated),
+                    (2, Some(u64::from(fanout)), true)
+                );
+            }
+            assert_derived_sections(
+                evidence.occurrences,
+                evidence.artifact_graph,
+                evidence.artifact_keywords,
+                evidence.questions,
+                Some(u64::from(fanout)),
+            );
+            let (record, total, truncated) = evidence.record.into_parts();
+            assert_eq!((record.len(), total, truncated), (1, Some(1), false));
+            assert_eq!(record[0].memory_id, u128::from(anchor));
+            let mut visited = 0;
+            let ids =
+                memory_statement_ids_as_of_with(&txn, scope, anchor, as_of, limit.get(), || {
+                    visited += 1
+                })
+                .unwrap();
+            assert_eq!(ids, statements.iter().map(|row| row.id).collect::<Vec<_>>());
+            assert_eq!(visited, 2);
+        }
+    }
+
+    let anchor = memory(20);
+    let clean = db.read_txn().unwrap();
+    let repair = db.write_txn().unwrap();
+    apply_memory_count_delta(
+        &repair,
+        scope,
+        identity,
+        anchor,
+        MemoryCountDelta::new(0, 0, -17, 0, 0),
+    )
+    .unwrap();
+    repair.commit().unwrap();
+    let dirty = db.read_txn().unwrap();
+    let limit = NonZeroUsize::new(2).unwrap();
+    for (snapshot, expected_total) in [(&clean, Some(16)), (&dirty, None)] {
+        let evidence =
+            read_anatomy_evidence(snapshot, scope, identity, anchor, 20, limit, &keys).unwrap();
+        let (relations, total, truncated) = evidence.relations.into_parts();
+        assert_eq!(
+            (relations.len(), total, truncated),
+            (2, expected_total, true)
+        );
+        let (links, total, truncated) = evidence.outgoing.into_parts();
+        assert_eq!((links.len(), total, truncated), (2, expected_total, true));
+        let (links, total, truncated) = evidence.incoming.into_parts();
+        assert_eq!((links.len(), total, truncated), (2, expected_total, true));
+        assert_derived_sections(
+            evidence.occurrences,
+            evidence.artifact_graph,
+            evidence.artifact_keywords,
+            evidence.questions,
+            expected_total,
+        );
+        let (record, total, truncated) = evidence.record.into_parts();
+        assert_eq!((record.len(), total, truncated), (1, Some(1), false));
+        assert_eq!(record[0].memory_id, u128::from(anchor));
+        assert_eq!(evidence.statements.into_parts().1, Some(16));
+    }
+}

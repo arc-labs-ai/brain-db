@@ -45,6 +45,119 @@ fn recall_cancellation_signals_worker_on_drop() {
     });
 }
 
+#[test]
+fn memories_similar_deadline_bounds_admission() {
+    use brain_protocol::ops::query::{QueryRequest, RetrieverSelectionWire};
+    use brain_protocol::{MemorySimilarRequest, QueryExplainRequest};
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (writer, drain) = fixture.owner();
+        let caller = fixture.caller(fixture.first, None);
+        for slot in 1..=10 {
+            let request = RequestId::from([slot as u8; 16]);
+            let intent = fixture.intent(fixture.first, &caller, slot, request, 11);
+            let write = glommio::spawn_local(writer.clone().persist_encode(caller.clone(), intent));
+            deliver(drain.recv_async().await.unwrap(), &writer, Lsn(slot));
+            write.await.unwrap();
+        }
+        let watermark = writer.watermark.clone();
+        writer.close().await;
+
+        let machine = brain_core::bounds::MachineBounds {
+            space_records_cache_share_bytes: 0,
+            ..*brain_core::bounds::active()
+        };
+        let bounds = RegistryBounds::for_shard(&machine, machine.requests_per_shard);
+        assert_eq!(bounds.max_resident().get(), 2);
+        let (wal, _drain) = channel_wal_sink();
+        let owner = Arc::new(
+            SpaceOperations::build(
+                fixture.stores.clone(),
+                Some(Arc::clone(&fixture.keys)),
+                wal,
+                watermark,
+                bounds,
+                None,
+                Default::default(),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let sibling = owner
+            .subscription_read(&fixture.caller(fixture.sibling, None))
+            .await
+            .unwrap();
+        let knowledge = owner
+            .subscription_read(&fixture.caller(fixture.knowledge, None))
+            .await
+            .unwrap();
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        assert!(owner.registry.resident(key).is_none());
+
+        let request = MemorySimilarRequest {
+            memory_id: fixture.memory(1).raw(),
+            limit: Some(5),
+            min_score: None,
+            same_speaker: false,
+            act_as: None,
+        };
+        let explain = QueryExplainRequest {
+            query: QueryRequest {
+                text: TEXT.into(),
+                entity_anchor: None,
+                kind_filter: vec![],
+                predicate_filter: vec![],
+                session_filter: None,
+                time_filter: None,
+                as_of_record_time_unix_nanos: None,
+                confidence_min: None,
+                include_tombstoned: false,
+                include_superseded: false,
+                limit: 5,
+                retrievers: RetrieverSelectionWire::Auto,
+                fusion_config: None,
+            },
+            act_as: None,
+        };
+        let within = Duration::from_millis(150);
+        let explain_error = owner
+            .clone()
+            .explain(caller.clone(), explain, Instant::now() + within)
+            .await
+            .unwrap_err();
+        let similar_error = glommio::timer::timeout(Duration::from_secs(1), async {
+            Ok(owner
+                .clone()
+                .memory_similar(caller.clone(), request.clone(), Instant::now() + within)
+                .await)
+        })
+        .await
+        .expect("similarity must return before the registry wait limit")
+        .unwrap_err();
+        for error in [explain_error, similar_error] {
+            assert!(
+                matches!(
+                    error,
+                    OpError::RecallInterrupted(brain_planner::executor::QueryInterrupted::Deadline)
+                ),
+                "{error:?}"
+            );
+        }
+        drop((sibling, knowledge));
+
+        let response = owner
+            .clone()
+            .memory_similar(caller, request, Instant::now() + Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(response.items.len(), 5);
+        assert!(!response.incomplete);
+        owner.close().await;
+    });
+}
+
 const CACHE: NonZeroUsize = NonZeroUsize::new(4 * 1024 * 1024).unwrap();
 const LIMIT: NonZeroU64 = NonZeroU64::new(2).unwrap();
 const NAMESPACE: &str = "resident_fixture";
@@ -325,6 +438,7 @@ async fn native_space_create_dispatch_publishes_distinct_sibling_generations() {
                     RequestBody::SpaceCreate(SpaceCreateRequest {
                         metadata: None,
                         act_as: None,
+                        extraction: brain_protocol::ExtractionMode::Enabled,
                     }),
                     caller
                         .with_space_string(label.into())
@@ -352,6 +466,7 @@ async fn native_space_create_dispatch_publishes_distinct_sibling_generations() {
                 RequestBody::SpaceCreate(SpaceCreateRequest {
                     metadata: None,
                     act_as: None,
+                    extraction: brain_protocol::ExtractionMode::Enabled,
                 }),
                 denied_caller,
                 tracing::Span::none(),
@@ -474,6 +589,7 @@ async fn native_space_create_refuses_missing_or_damaged_custody() {
                     RequestBody::SpaceCreate(SpaceCreateRequest {
                         metadata: None,
                         act_as: None,
+                        extraction: brain_protocol::ExtractionMode::Enabled,
                     }),
                     caller,
                     tracing::Span::none(),
@@ -594,6 +710,7 @@ async fn native_space_create_refuses_missing_or_damaged_custody() {
             RequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: None,
                 act_as: None,
+                extraction: brain_protocol::ExtractionMode::Enabled,
             }),
             caller,
             tracing::Span::none(),
@@ -682,6 +799,7 @@ async fn native_space_create_initializes_custody_for_the_first_space() {
             RequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: None,
                 act_as: None,
+                extraction: brain_protocol::ExtractionMode::Enabled,
             }),
             caller,
             tracing::Span::none(),
@@ -1036,6 +1154,9 @@ fn read_refused_at_permit_counts_nothing() {
                     caller.clone(),
                     MemoryInspectRequest {
                         memory_id: fixture.memory(1).raw(),
+                        section_limit: None,
+                        as_of: None,
+                        include: Vec::new(),
                         act_as: None,
                     },
                 )
@@ -1284,6 +1405,7 @@ fn native_txn_encode_admission() {
             100,
         );
         let buffered = BufferedEncode {
+            source: None,
             speaker: None,
             memory_id,
             metadata,
@@ -1461,6 +1583,7 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
         let make_encode = |slot, request_id, request_hash, created_at_unix_nanos| {
             let memory_id = fixture.memory(slot);
             BufferedEncode {
+                source: None,
                 speaker: None,
                 memory_id,
                 metadata: MemoryMetadata::new_active(
@@ -1595,6 +1718,9 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
                 caller.clone(),
                 MemoryInspectRequest {
                     memory_id: second_memory.raw(),
+                    section_limit: None,
+                    as_of: None,
+                    include: Vec::new(),
                     act_as: None,
                 },
             )
@@ -2050,6 +2176,9 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
         .dispatch_op(
             RequestBody::MemoryInspect(MemoryInspectRequest {
                 memory_id: inserted.memory_id,
+                section_limit: None,
+                as_of: None,
+                include: Vec::new(),
                 act_as: None,
             }),
             caller,
@@ -3110,6 +3239,9 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
 
     let inspect = RequestBody::MemoryInspect(MemoryInspectRequest {
         memory_id: inserted.memory_id,
+        section_limit: None,
+        as_of: None,
+        include: Vec::new(),
         act_as: None,
     });
     let DispatchOutcome::Single(ResponseBody::MemoryInspect(visible)) = handle
@@ -3234,6 +3366,9 @@ fn effective_memory_subject_commits_knowledge_writes_with_only_a_space_key() {
                     caller,
                     MemoryInspectRequest {
                         memory_id: fixture.memory(slot).raw(),
+                        section_limit: None,
+                        as_of: None,
+                        include: vec![brain_protocol::ops::memory::MemoryInspectInclude::Vector],
                         act_as: None,
                     },
                 )
@@ -3274,6 +3409,9 @@ fn never_created_space_is_refused_as_an_invalid_argument_not_as_retryable_storag
                     never_created.clone(),
                     MemoryInspectRequest {
                         memory_id: fixture.memory(1).raw(),
+                        section_limit: None,
+                        as_of: None,
+                        include: Vec::new(),
                         act_as: None,
                     },
                 )
@@ -3324,6 +3462,219 @@ fn only_a_missing_placement_is_refused_as_a_space_that_was_never_created() {
             OpError::NamespaceStorageUnavailable { detail } if detail == expected
         ));
     }
+}
+
+#[test]
+fn memories_reextract_owner() {
+    use brain_metadata::{HistoryChange, HistoryRetention, HistorySnapshot};
+    use brain_protocol::error::MemoryLifecycleReason;
+    use brain_protocol::ReextractOutcome;
+    use brain_workers::workers::DerivationMemberOutcome;
+    use tracing::Instrument;
+
+    run_on_shard(|| async {
+        let mut harness = TxnForgetHarness::new();
+        let seeds = (1..=10)
+            .map(|slot| harness.encode(slot, slot as u8))
+            .collect();
+        harness.commit_applied(1, seeds, vec![]).await;
+        let forgotten = harness.forget(2, 11);
+        harness.commit_applied(2, vec![], vec![forgotten]).await;
+
+        let fixture = &harness.fixture;
+        let owner = &harness.owner;
+        let caller = &harness.caller;
+        let keyed = |key: u8| caller.clone().with_operation_key([key; 16]);
+        let target = derivation::target(fixture, fixture.first);
+        let memory_id = fixture.memory(1);
+        let failed = glommio::spawn_local(
+            owner
+                .clone()
+                .commit_derivations(
+                    target,
+                    vec![(
+                        memory_id,
+                        DerivationSettlement::Abandoned {
+                            cause: brain_metadata::FailureCause::RetryExhausted,
+                            reason: "retry exhausted".into(),
+                        },
+                    )],
+                )
+                .in_current_span(),
+        );
+        deliver(harness.drain.recv_async().await.unwrap(), owner, Lsn(3));
+        assert!(matches!(
+            failed.await.unwrap().as_slice(),
+            [DerivationMemberOutcome::Committed(_)]
+        ));
+
+        let retry = owner.clone().reextract_for_caller(keyed(0x31), memory_id);
+        tokio::pin!(retry);
+        let message = tokio::select! {
+            answer = &mut retry => panic!("retry answered before WAL: {answer:?}"),
+            message = harness.drain.recv_async() => message.unwrap(),
+        };
+        let [record] = message.records.as_slice() else {
+            panic!("re-extract writes one WAL record");
+        };
+        assert_eq!(record.kind, WalRecordKind::SpaceTransaction);
+        std::future::poll_fn(|cx| {
+            assert!(retry.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        deliver(message, owner, Lsn(4));
+        let queued = retry.await.unwrap();
+        assert_eq!(queued.memory_id, u128::from(memory_id));
+        assert_eq!(queued.outcome, ReextractOutcome::Queued);
+        assert_eq!(queued.write_lsn, 4);
+        assert_eq!(
+            owner
+                .clone()
+                .reextract_for_caller(keyed(0x31), memory_id)
+                .await
+                .unwrap(),
+            queued
+        );
+        assert!(matches!(
+            harness.drain.try_recv(),
+            Err(flume::TryRecvError::Empty)
+        ));
+        let inputs = owner
+            .clone()
+            .derivation_inputs(target, NonZeroUsize::new(10).unwrap())
+            .await
+            .unwrap();
+        assert!(inputs.iter().any(|input| input.memory_id() == memory_id));
+
+        let graph = DerivedGraph::new(vec![], vec![], vec![]).unwrap();
+        let settle = glommio::spawn_local(
+            owner
+                .clone()
+                .commit_derivations(
+                    target,
+                    vec![(memory_id, DerivationSettlement::Graph(graph))],
+                )
+                .in_current_span(),
+        );
+        deliver(harness.drain.recv_async().await.unwrap(), owner, Lsn(5));
+        assert!(matches!(
+            settle.await.unwrap().as_slice(),
+            [DerivationMemberOutcome::Committed(_)]
+        ));
+
+        let extract = owner.clone().reextract_for_caller(keyed(0x32), memory_id);
+        tokio::pin!(extract);
+        let message = tokio::select! {
+            answer = &mut extract => panic!("keyed no-op answered before WAL: {answer:?}"),
+            message = harness.drain.recv_async() => message.unwrap(),
+        };
+        let [record] = message.records.as_slice() else {
+            panic!("an already-extracted re-extract writes only its receipt");
+        };
+        assert_eq!(record.kind, WalRecordKind::SpaceTransaction);
+        deliver(message, owner, Lsn(6));
+        let extracted = extract.await.unwrap();
+        assert_eq!(extracted.memory_id, u128::from(memory_id));
+        assert_eq!(extracted.outcome, ReextractOutcome::AlreadyExtracted);
+        assert_eq!(extracted.write_lsn, 5);
+        let inputs = owner
+            .clone()
+            .derivation_inputs(target, NonZeroUsize::new(10).unwrap())
+            .await
+            .unwrap();
+        assert!(inputs.iter().all(|input| input.memory_id() != memory_id));
+        assert_eq!(
+            owner
+                .clone()
+                .reextract_for_caller(keyed(0x32), memory_id)
+                .await
+                .unwrap(),
+            extracted
+        );
+        assert!(matches!(
+            harness.drain.try_recv(),
+            Err(flume::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            owner
+                .clone()
+                .reextract_for_caller(keyed(0x33), fixture.memory(2))
+                .await,
+            Err(OpError::MemoryLifecycle(MemoryLifecycleReason::Forgotten))
+        ));
+        let sibling = fixture
+            .first_party_caller(fixture.sibling)
+            .with_operation_key([0x35; 16]);
+        for (caller, id) in [
+            (keyed(0x34), fixture.memory(11)),
+            (sibling, memory_id),
+            (
+                keyed(0x36).delegated(Some(SubjectId::from_bytes([99; 16]))),
+                memory_id,
+            ),
+        ] {
+            assert!(matches!(
+                owner.clone().reextract_for_caller(caller, id).await,
+                Err(OpError::NotFound { what: "memory", .. })
+            ));
+        }
+        let mut denied = caller.clone();
+        denied.permissions &= !brain_metadata::api_keys::bits::ENCODE;
+        assert!(matches!(
+            owner.clone().reextract_for_caller(denied, memory_id).await,
+            Err(OpError::Unauthorized(_))
+        ));
+        let mut unscoped = caller.clone();
+        unscoped.space_id = SpaceId::NIL;
+        assert!(matches!(
+            owner
+                .clone()
+                .reextract_for_caller(unscoped, memory_id)
+                .await,
+            Err(OpError::SpaceRequired)
+        ));
+        assert!(matches!(
+            owner.clone().reextract_for_caller(caller.clone().delegated(None), memory_id).await,
+            Err(OpError::InvalidField { field, .. }) if field == "subject"
+        ));
+        assert!(matches!(
+            harness.drain.try_recv(),
+            Err(flume::TryRecvError::Empty)
+        ));
+        assert_eq!(owner.watermark.load(), 6);
+
+        owner.clone().close().await;
+        fixture.stored(fixture.first, |operation, _, _| {
+            operation
+                .with_scoped_snapshot(
+                    |error| error.to_string(),
+                    |txn, _| {
+                        let history = HistorySnapshot::open(
+                            txn,
+                            HistoryRetention::new(10.try_into().unwrap(), NonZeroU64::MAX),
+                            now_unix_nanos().unwrap(),
+                        )
+                        .unwrap();
+                        let page = history
+                            .page(memory_id, None, NonZeroUsize::new(10).unwrap())
+                            .unwrap();
+                        let retries: Vec<_> = page
+                            .items
+                            .iter()
+                            .filter(|entry| entry.event.change == HistoryChange::Reextracted)
+                            .collect();
+                        let [retry] = retries.as_slice() else {
+                            panic!("one committed retry must produce one history entry");
+                        };
+                        let (_, lsn, member) = retry.position.parts();
+                        assert_eq!((lsn, member), (4, 0));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        });
+    });
 }
 
 /// An operator restore of an absent memory and a requeue of an empty space
@@ -3549,6 +3900,9 @@ fn shared_resident_admission_commits_both_payload_keys_and_reopens_receipts() {
                     caller.clone(),
                     MemoryInspectRequest {
                         memory_id: fixture.memory(slot).raw(),
+                        section_limit: None,
+                        as_of: None,
+                        include: vec![brain_protocol::ops::memory::MemoryInspectInclude::Vector],
                         act_as: None,
                     },
                 )
@@ -3771,6 +4125,9 @@ async fn assert_space_faulted(fixture: &Fixture, owner: &Arc<SpaceOperations>, r
                 caller,
                 MemoryInspectRequest {
                     memory_id: fixture.memory(1).raw(),
+                    section_limit: None,
+                    as_of: None,
+                    include: Vec::new(),
                     act_as: None,
                 },
             )
@@ -4223,6 +4580,137 @@ mod derivation {
         });
     }
 
+    #[test]
+    fn memories_question_publication_adapter() {
+        use brain_metadata::tables::memory_artifacts::{ArtifactQuestion, ArtifactQuestionSource};
+        use brain_storage::wal::payload::{
+            QuestionPublicationSettlementOutcome, SpaceDerivationOrigin, SpaceDerivationPayload,
+        };
+
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            encode(&fixture, &owner, &drain, 1, 1).await;
+            let first = target(&fixture, fixture.first);
+            let memory = fixture.memory(1);
+            let revision = 2;
+            let limit = NonZeroUsize::MIN;
+            let graph = DerivedGraph::new(Vec::new(), Vec::new(), Vec::new())
+                .unwrap()
+                .with_questions(vec![ArtifactQuestion {
+                    ordinal: 0,
+                    source: ArtifactQuestionSource::Hyde,
+                    text: "What did this memory retain?".into(),
+                    answer: None,
+                }])
+                .unwrap();
+            let adapter = SpaceDerivationAdapter::new(owner.clone());
+            let extract = owner
+                .clone()
+                .commit_derivations(first, vec![(memory, DerivationSettlement::Graph(graph))]);
+            tokio::pin!(extract);
+            let message = tokio::select! {
+                answer = &mut extract => panic!("extraction answered before WAL: {answer:?}"),
+                message = drain.recv_async() => message.unwrap(),
+            };
+            deliver(message, &owner, Lsn(revision));
+            assert!(matches!(
+                extract.await.unwrap().as_slice(),
+                [DerivationMemberOutcome::Committed(_)]
+            ));
+
+            assert_eq!(
+                adapter
+                    .pending_question_publications(first, None, limit)
+                    .await
+                    .unwrap(),
+                [(memory, revision)]
+            );
+            assert!(owner
+                .clone()
+                .derivation_inputs(first, limit)
+                .await
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                owner
+                    .clone()
+                    .derivation_targets(limit, &mut None)
+                    .await
+                    .unwrap(),
+                [first],
+                "an empty extraction queue keeps the hint while publication is pending"
+            );
+
+            let outcome = QuestionPublicationSettlementOutcome::Published;
+            let refuse = async |requested_revision| {
+                let before = owner.watermark.load();
+                let settle =
+                    adapter.settle_question_publication(first, memory, requested_revision, outcome);
+                let answer = tokio::select! {
+                    answer = settle => answer,
+                    message = drain.recv_async() => {
+                        panic!("refused revision {requested_revision} reached the WAL: {}", message.unwrap().records.len());
+                    }
+                };
+                assert!(
+                    matches!(
+                        answer,
+                        Err(SpaceDerivationPortError::Refused(ref reason))
+                            if reason.contains("the question revision is no longer pending")
+                    ),
+                    "{answer:?}"
+                );
+                assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+                assert_eq!(owner.watermark.load(), before);
+            };
+            refuse(revision - 1).await;
+
+            let settle = adapter.settle_question_publication(first, memory, revision, outcome);
+            tokio::pin!(settle);
+            let message = tokio::select! {
+                answer = &mut settle => panic!("settlement answered before WAL: {answer:?}"),
+                message = drain.recv_async() => message.unwrap(),
+            };
+            let [record] = message.records.as_slice() else {
+                panic!("a publication settlement issues one WAL record");
+            };
+            assert_eq!(record.kind, WalRecordKind::SpaceDerivation);
+            let payload = SpaceDerivationPayload::decode(&record.payload).unwrap();
+            assert_eq!(payload.identity(), fixture.first);
+            let [entry] = payload.entries() else {
+                panic!("a publication settlement issues one WAL entry");
+            };
+            assert!(matches!(
+                entry.origin(),
+                SpaceDerivationOrigin::QuestionPublicationSettlement {
+                    memory_id,
+                    revision: settled_revision,
+                    outcome: QuestionPublicationSettlementOutcome::Published,
+                } if memory_id == memory && settled_revision == revision
+            ));
+            assert!(entry.sealed_body().is_empty());
+            let settled_lsn = revision + 1;
+            deliver(message, &owner, Lsn(settled_lsn));
+            settle.await.unwrap();
+            assert_eq!(owner.watermark.load(), settled_lsn);
+            assert!(adapter
+                .pending_question_publications(first, None, limit)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(owner
+                .clone()
+                .derivation_targets(limit, &mut None)
+                .await
+                .unwrap()
+                .is_empty());
+
+            refuse(revision).await;
+            owner.close().await;
+        });
+    }
+
     /// A clear decided after the queue refilled keeps the hint: the lane
     /// re-reads the queue under the space's writer. A clear of a space whose
     /// queue is empty removes it.
@@ -4321,6 +4809,7 @@ mod derivation {
                         vec![(
                             input.memory_id(),
                             DerivationSettlement::Abandoned {
+                                cause: brain_metadata::FailureCause::InvalidData,
                                 reason: "test drain".into(),
                             },
                         )],
@@ -5199,6 +5688,7 @@ impl TxnForgetHarness {
         .unwrap();
         let memory_id = self.fixture.memory(slot);
         brain_ops::handlers::txn::BufferedEncode {
+            source: None,
             speaker: None,
             memory_id,
             metadata: MemoryMetadata::new_active(
@@ -5276,6 +5766,87 @@ impl TxnForgetHarness {
         self.next_lsn += 1;
         committing.await.unwrap()
     }
+}
+
+#[test]
+fn memories_source_buffered_attribution() {
+    use brain_metadata::api_keys::KeyId;
+    use brain_metadata::tables::memory_source::get_memory_source;
+    use brain_ops::handlers::encode::ValidatedNativeEncode;
+    use brain_protocol::ops::memory::ClientRequestId;
+
+    run_on_shard(move || async move {
+        let mut harness = TxnForgetHarness::new();
+        let identity = harness.fixture.first;
+        let namespace = harness.fixture.namespace;
+        let transaction_tag = 0xC1;
+        let key_id = KeyId::derive(&[0xC2; 32]);
+        harness.caller = harness
+            .caller
+            .clone()
+            .with_key_id(key_id)
+            .with_operation_key([0xC3; 16])
+            .with_client_request_id(Some(
+                ClientRequestId::try_from("commit-request".to_owned()).unwrap(),
+            ));
+        let embedder = Arc::new(NativeFixtureEmbedder::default());
+        let context = brain_planner::PlannerContext::default();
+        let mut encodes = Vec::new();
+        let mut expected = Vec::new();
+
+        for (slot, tag, client_id) in [(81, 0xC4, "first-encode"), (82, 0xC5, "second-encode")] {
+            let client_id = ClientRequestId::try_from(client_id.to_owned()).unwrap();
+            let caller = harness
+                .caller
+                .clone()
+                .with_operation_key([tag; 16])
+                .with_client_request_id(Some(client_id.clone()));
+            let request = EncodeRequest {
+                speaker: None,
+                text: format!("Buffered memory {slot}"),
+                session_id: 73,
+                txn_id: Some([transaction_tag; 16]),
+                occurred_at_unix_nanos: None,
+                act_as: None,
+                wait: WaitMode::Ack,
+                allow_duplicates: true,
+            };
+            let memory = harness.fixture.memory(slot);
+            let encode = ValidatedNativeEncode::new(request, &caller, &context)
+                .unwrap()
+                .prepare(namespace, identity, embedder.clone())
+                .unwrap()
+                .into_buffered_encode(memory, VECTOR, 100)
+                .unwrap();
+            expected.push((
+                memory,
+                encode.subject.map(MemorySubject::subject),
+                client_id,
+            ));
+            encodes.push(encode);
+        }
+
+        let committed = harness
+            .commit_applied(transaction_tag, encodes, Vec::new())
+            .await;
+        assert_eq!(committed.operations_applied, 2);
+        harness.owner.close().await;
+        harness.fixture.stored(identity, |records, keys, binding| {
+            records
+                .with_scoped_snapshot(unavailable, |txn, scope| {
+                    for (memory, subject, client_id) in expected {
+                        let key = keys.replay_payload_key(binding, subject).unwrap();
+                        let source = get_memory_source(txn, Some(&key), scope, memory)
+                            .unwrap()
+                            .expect("committed ENCODE source");
+                        assert_eq!(source.client_request_id.as_ref(), Some(&client_id));
+                        assert!(source.key_id.as_ref() == Some(key_id.as_bytes()));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        });
+    });
 }
 
 #[test]

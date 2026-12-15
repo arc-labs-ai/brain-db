@@ -1052,7 +1052,7 @@ For each shard:
 
 #### Conservative defaults
 
-- `DEFAULT_ENTITY_GC_GRACE_SECONDS` is 30 days — well beyond a memory's 7-day forget grace. Entities are cheap to keep; recovering identity after hard delete is expensive. The worker exposes a builder for it that the server does not call, so 30 days is the only value a deployment can have.
+- `DEFAULT_ENTITY_GC_GRACE_SECONDS` is 30 days. Memory restore is governed separately by `[memory] forget_grace` (default seven days). Restore is refused at or after the forget time plus that grace, even if reclamation has yet to run. Entities are cheap to keep; recovering identity after hard delete is expensive. The worker exposes a builder for it that the server does not call, so 30 days is the only value a deployment can have.
 - The sweep is **off by default**. Most deployments don't enable it — entity churn is low and the savings small.
 - High-churn deployments (test data, ephemeral mentions, scratch workloads) flip it on with `POST /v1/workers/entity_gc/start`.
 - **The worker only tombstones.** It never removes a row, so the reclamation of the table below is the eligibility and audit contract this worker feeds, not a deletion it performs.

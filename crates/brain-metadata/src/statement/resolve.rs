@@ -48,7 +48,7 @@ use crate::tables::merge::{CellResettle, CurrencyReroute, EvidenceFold};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     cell_index_bounds, statement_from_metadata, subject_kind_byte, EvidenceEntryRow,
-    OpenStatementRows, StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
+    OpenStatementRows, StatementMetadata, STATEMENTS_BY_CELL_TABLE,
 };
 
 use super::cell::{
@@ -516,17 +516,11 @@ fn unfold_evidence(
         super::row_write::recompute_confidence_from_evidence(wtxn, scope, &mut restored, pack_at)?;
     }
     store_confidence(wtxn, &mut m, restored.confidence)?;
-    let mut t = wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
     for a in &added {
         if entries.iter().any(|e| e.memory_id == a.memory_id) {
             continue;
         }
-        t.remove(&(
-            scope.namespace_id,
-            scope.space_id_bytes,
-            a.memory_id.to_be_bytes(),
-            m.statement_id_bytes,
-        ))?;
+        wtxn.set_statement_evidence(&m, a.memory_id.to_be_bytes(), false)?;
     }
     Ok(())
 }
@@ -1206,6 +1200,7 @@ mod tests {
     use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::schema::predicate::predicate_intern;
     use crate::statement::crud::{statement_create, statement_get};
+    use crate::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
     use crate::test_support as resident_memory;
     use brain_core::{
         Entity, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, Polarity, PredicateId,
@@ -1820,6 +1815,60 @@ mod tests {
     }
 
     // ── a merged cell holding one object twice ───────────────────────────
+
+    #[test]
+    fn memories_count_statements_unfold() {
+        use crate::cascade::statement_cascade_overflow_tests::{
+            assert_statement_counts, count_fixture, statement_row,
+        };
+        use crate::tables::MemoryCounts;
+
+        let (_dir, db, identity, memories, id) = count_fixture(1);
+        let row = statement_row(&db, id);
+        let scope = row.scope();
+        let mut later = statement_from_metadata(&row).unwrap();
+        let SubjectRef::Entity(subject) = later.subject else {
+            panic!("expected an entity subject");
+        };
+        later.id = StatementId::new();
+        later.chain_root = later.id;
+        later.extracted_at_unix_nanos += 1;
+        later.evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+            memories[1],
+            later.writer.source_group(),
+            0.8,
+            T0 + 1,
+            ExtractorId::from(0),
+        )]);
+        let txn = db.statement_write_txn().unwrap();
+        insert_current(&txn, scope, SessionId::DEFAULT, &later, T0 + 1).unwrap();
+        txn.commit().unwrap();
+        let check = |expected: fn(usize) -> u64| {
+            assert_statement_counts(&db, identity, &memories, expected);
+            assert!(
+                MemoryCounts::dirty_memories(&db.read_txn().unwrap(), scope, 1)
+                    .unwrap()
+                    .is_empty()
+            );
+        };
+        check(|i| u64::from(i < 2));
+
+        let txn = db.statement_write_txn().unwrap();
+        let resettle = cell_resettle(&txn, scope, subject, later.predicate, &[id], T0 + 2)
+            .unwrap()
+            .expect("the two claims fold");
+        txn.commit().unwrap();
+        check(|i| match i {
+            0 => 1,
+            1 => 2,
+            _ => 0,
+        });
+
+        let txn = db.statement_write_txn().unwrap();
+        cell_resettle_revert(&txn, scope, subject, &resettle).unwrap();
+        txn.commit().unwrap();
+        check(|i| u64::from(i < 2));
+    }
 
     /// Two current rows naming one object at one tier, as an entity merge
     /// leaves them, fold: the later-recorded row is superseded by the earlier

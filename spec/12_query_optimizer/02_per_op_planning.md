@@ -19,7 +19,7 @@ change the plan are:
 | `scope` | `Space` → one shard; `Namespace` → fan out across every shard |
 | `txn_id` | selects the txn path (read-your-writes over the pending buffer) instead of the retrieval path |
 | `max_results` | caps the member count; also sizes the candidate pool and therefore the beam |
-| `kind_filter` / `session_filter` / `salience_floor` / `age_bound` / `confidence_threshold` | the filter chain; selectivity feeds the beam choice |
+| `kinds` / `speaker` / `entity` / `state` / `session_filter` / `salience_floor` / `age_bound` / `confidence_threshold` | the filter chain; selectivity feeds the beam choice |
 | `as_of_record_time_unix_nanos` | the bi-temporal resolution point, and the recency reference |
 | `include_text` / `include_edges` / `include_graph` | post-ranking fetch steps; no effect on retrieval |
 | `trace` | retains the per-stage data the pipeline computes anyway |

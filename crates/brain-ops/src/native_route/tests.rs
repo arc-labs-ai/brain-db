@@ -332,8 +332,27 @@ fn corpus_requests() -> Vec<RequestBody> {
         )])
         .chain([
             RequestBody::SpaceState(Default::default()),
+            RequestBody::SpaceStatus(Default::default()),
             RequestBody::ReceiptLookup(ReceiptLookupRequest {
                 by: ReceiptLookupBy::IdempotencyKey([1; 16]),
+                act_as: None,
+            }),
+        ])
+        .chain(lifecycle_requests().map(|(body, _, _)| body))
+        .chain([
+            RequestBody::MemoryGet(brain_protocol::MemoryGetRequest {
+                memory_id: 1,
+                act_as: None,
+            }),
+            RequestBody::MemorySimilar(brain_protocol::MemorySimilarRequest {
+                memory_id: 1,
+                limit: None,
+                min_score: None,
+                same_speaker: false,
+                act_as: None,
+            }),
+            RequestBody::SessionGet(brain_protocol::SessionGetRequest {
+                session_id: 1,
                 act_as: None,
             }),
         ])
@@ -347,8 +366,17 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("Encode+txn", "owner:Encode", "space-required"),
     ("Recall", "owner:Recall", "space-required"),
     ("SpaceState", "owner:SpaceState", "space-required"),
+    ("SpaceStatus", "owner:SpaceStatus", "space-required"),
     ("ReceiptLookup", "owner:ReceiptLookup", "space-required"),
     ("MemoryInspect", "owner:MemoryInspect", "space-required"),
+    ("MemoryHistory", "owner:MemoryHistory", "space-required"),
+    ("MemoryRelated", "owner:MemoryRelated", "space-required"),
+    ("MemorySupersede", "owner:MemorySupersede", "space-required"),
+    ("Restore", "owner:Restore", "space-required"),
+    ("Reextract", "owner:Reextract", "space-required"),
+    ("MemoryGet", "owner:MemoryGet", "space-required"),
+    ("MemorySimilar", "owner:MemorySimilar", "space-required"),
+    ("SessionGet", "owner:SessionGet", "space-required"),
     ("MemoryFeedback", "owner:MemoryFeedback", "space-required"),
     ("QueryExplain", "owner:QueryExplain", "space-required"),
     ("SpaceCreate", "owner:SpaceCreate", "owner:SpaceCreate"),
@@ -548,4 +576,125 @@ fn session_create_routes_to_space_owner() {
         NativeRoute::of(RequestBody::SessionCreate(request), SpaceId::NIL),
         NativeRoute::SpaceRequired
     ));
+}
+
+fn lifecycle_requests() -> [(RequestBody, u32, &'static str); 5] {
+    use brain_metadata::api_keys::bits;
+    let memory_id = 1;
+    [
+        (
+            RequestBody::MemoryHistory(MemoryHistoryRequest {
+                memory_id,
+                limit: 10,
+                cursor: Vec::new(),
+                act_as: None,
+            }),
+            bits::RECALL,
+            "MEMORY_HISTORY",
+        ),
+        (
+            RequestBody::MemoryRelated(MemoryRelatedRequest {
+                memory_id,
+                limit: 10,
+                group: None,
+                cursor: Vec::new(),
+                act_as: None,
+            }),
+            bits::RECALL,
+            "MEMORY_RELATED",
+        ),
+        (
+            RequestBody::MemorySupersede(MemorySupersedeRequest {
+                memory_id,
+                text: "replacement".into(),
+                speaker: None,
+                session_id: 0,
+                occurred_at_unix_nanos: None,
+                act_as: None,
+            }),
+            bits::ENCODE | bits::FORGET,
+            "MEMORY_SUPERSEDE",
+        ),
+        (
+            RequestBody::Restore(RestoreRequest {
+                memory_id,
+                act_as: None,
+            }),
+            bits::FORGET,
+            "RESTORE",
+        ),
+        (
+            RequestBody::Reextract(ReextractRequest {
+                memory_id,
+                act_as: None,
+            }),
+            bits::ENCODE,
+            "REEXTRACT",
+        ),
+    ]
+}
+
+#[test]
+fn memories_lifecycle_scope() {
+    use brain_metadata::api_keys::bits;
+
+    for (request, required, operation) in lifecycle_requests() {
+        let caller = |space, grants| {
+            RequestCaller::from_scope(space, [1; 16], [2; 16], "acme".into(), grants)
+        };
+
+        for grant in [bits::RECALL, bits::FORGET, bits::ENCODE] {
+            if required & grant != 0 {
+                let denied = caller(EXACT, bits::FULL & !grant);
+                assert!(
+                    matches!(
+                        NativeRoute::for_caller(request.clone(), &denied),
+                        Err(OpError::Unauthorized(message))
+                            if message == format!("API key lacks permission: {operation}")
+                    ),
+                    "{operation} accepted a caller without grant {grant:#x}"
+                );
+            }
+        }
+
+        let unscoped = caller(SpaceId::NIL, required);
+        for unscoped in [unscoped.clone(), unscoped.delegated(None)] {
+            assert_eq!(
+                NativeRoute::for_caller(request.clone(), &unscoped).unwrap(),
+                NativeRoute::SpaceRequired,
+                "{operation}"
+            );
+        }
+        let allowed = caller(EXACT, required);
+        let missing_subject = allowed.clone().delegated(None);
+        let route = NativeRoute::for_caller(request.clone(), &allowed).unwrap();
+        let expected = match request.clone() {
+            RequestBody::MemoryHistory(payload) => OwnerRequest::MemoryHistory(payload),
+            RequestBody::MemoryRelated(payload) => OwnerRequest::MemoryRelated(payload),
+            RequestBody::MemorySupersede(payload) => OwnerRequest::MemorySupersede(payload),
+            RequestBody::Restore(payload) => OwnerRequest::Restore(payload),
+            RequestBody::Reextract(payload) => OwnerRequest::Reextract(payload),
+            _ => unreachable!(),
+        };
+        assert_eq!(route, NativeRoute::Owner(expected), "{operation}");
+        let delegated = allowed.clone().delegated(allowed.mention_subject());
+        assert_eq!(
+            NativeRoute::for_caller(request.clone(), &delegated).unwrap(),
+            route,
+            "{operation} with a delegated subject"
+        );
+
+        let delegated = NativeRoute::for_caller(request, &missing_subject);
+        if required == bits::RECALL {
+            assert_eq!(delegated.unwrap(), route, "{operation}");
+        } else {
+            assert!(
+                matches!(
+                    delegated,
+                    Err(OpError::InvalidField { field, .. }) if field == "subject"
+                ),
+                "{operation} without a delegated subject"
+            );
+        }
+    }
 }

@@ -24,6 +24,7 @@ pub fn extraction(malformed: bool, organized: bool) -> Value {
         "relations": if organized { json!([
             {"relation_type": "brain:related_to", "from": "Alice", "to": "family", "confidence": 0.99}
         ]) } else { json!([]) },
-        "questions": if organized { json!([{"question": QUESTION, "answer": "catalogued cobalt"}]) } else { json!([]) }
+        "questions": if organized { json!([{"question": QUESTION, "answer": "catalogued cobalt"}]) } else { json!([]) },
+        "hyde_questions": []
     })
 }

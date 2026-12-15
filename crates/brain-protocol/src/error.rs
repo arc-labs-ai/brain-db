@@ -354,6 +354,16 @@ impl ErrorCode {
     }
 }
 
+/// Machine-readable reason for a memory lifecycle conflict in the request's scope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryLifecycleReason {
+    AlreadySuperseded,
+    Forgotten,
+    HardForgotten,
+    RestoreWindowClosed,
+}
+
 // ---------------------------------------------------------------------------
 // ProtocolError — codec-level failures.
 // ---------------------------------------------------------------------------

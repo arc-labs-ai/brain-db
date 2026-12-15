@@ -25,7 +25,8 @@ mod relation;
 mod tests;
 
 use crate::StatementWriteTransaction;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use brain_core::truth::{Currency, Polarity, TrustTier, WriterChannel};
 use brain_core::{
@@ -41,15 +42,24 @@ use redb::{ReadableTable, WriteTransaction};
 use crate::entity::duplicates::MergeProposalError;
 use crate::entity::merge::EntityMergeOpError;
 use crate::entity::ops::EntityOpError;
-use crate::recovery::currency::{retier_statement, void_statement, RetierOutcome, VoidOutcome};
+use crate::recovery::currency::{
+    retier_statement, void_statement, RetierOutcome, VoidOutcome, RETROACTIVELY_VOIDED,
+};
 use crate::relation::ops::RelationOpError;
+use crate::space_history::{
+    append_history, HistoryChange, HistoryEvent, HistoryStatement, HistoryStoreError,
+};
 use crate::statement::{
     contest_claims, contest_resolve, currency_from_byte, statement_retract,
     statement_schema_version, statement_supersede, statement_tombstone, StatementOpError,
 };
 use crate::tables::entity_mention::EntityKeys;
+use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::RowScope;
-use crate::tables::statement::{statement_from_metadata, OpenStatementRows, StatementMetadata};
+use crate::tables::statement::{
+    evidence_overflow_key, statement_from_metadata, OpenStatementRows, StatementMetadata,
+    EVIDENCE_OVERFLOW_TABLE,
+};
 
 pub use answer::SpaceEditAnswer;
 pub use entity::{
@@ -580,7 +590,7 @@ pub fn check_space_edit(
     if let Some(receipt) = receipt::repeat_of(txn, edit)? {
         return Ok(receipt.answer());
     }
-    apply_op(txn, edit, keys)
+    apply_op(txn, edit, keys, &mut EditHistory::new(edit))
 }
 
 /// Applies `edit` and its receipt, advances the generation's next LSN past
@@ -601,7 +611,9 @@ pub fn commit_space_edit(
             at_unix_nanos: receipt.at_unix_nanos(),
         },
         None => {
-            let answer = apply_op(&txn, edit, keys)?;
+            let mut history = EditHistory::new(edit);
+            let answer = apply_op(&txn, edit, keys, &mut history)?;
+            history.append(&txn, lsn)?;
             receipt::write(&txn, edit, lsn, &answer)?;
             SpaceEditOutcome::Applied(answer)
         }
@@ -615,12 +627,123 @@ pub fn commit_space_edit(
     Ok(outcome)
 }
 
+struct EditHistory {
+    scope: RowScope,
+    record_time: u64,
+    actor: Option<[u8; 16]>,
+    events: HashMap<MemoryId, Vec<HistoryEvent>>,
+}
+
+impl EditHistory {
+    fn new(edit: &SpaceEdit) -> Self {
+        Self {
+            scope: edit.scope(),
+            record_time: edit.origin.at_unix_nanos,
+            actor: edit.origin.subject.map(SubjectId::to_bytes),
+            events: HashMap::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        txn: &WriteTransaction,
+        memories: impl IntoIterator<Item = [u8; 16]>,
+        change: HistoryChange,
+    ) -> Result<(), SpaceEditError> {
+        let rows = txn.open_table(MEMORIES_TABLE)?;
+        let event = HistoryEvent {
+            change,
+            by_memory: None,
+            actor: self.actor,
+        };
+        let mut seen = HashSet::new();
+        for key in memories {
+            if !seen.insert(key) {
+                continue;
+            }
+            if rows.get(key)?.is_some_and(|row| {
+                let row = row.value();
+                RowScope::from_bytes(row.namespace_id, row.space_id_bytes) == self.scope
+            }) {
+                self.events
+                    .entry(MemoryId::from_be_bytes(key))
+                    .or_default()
+                    .push(event.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn fact(
+        &mut self,
+        txn: &WriteTransaction,
+        row: &StatementMetadata,
+        change: HistoryChange,
+    ) -> Result<(), SpaceEditError> {
+        let overflow = match row.evidence_overflow_id_bytes {
+            Some(id) => {
+                txn.open_table(EVIDENCE_OVERFLOW_TABLE)?
+                    .get(evidence_overflow_key(self.scope, id))?
+                    .ok_or(StatementOpError::DecodeFailed)?
+                    .value()
+                    .memory_ids
+            }
+            None => Vec::new(),
+        };
+        self.record(
+            txn,
+            row.evidence_inline
+                .iter()
+                .map(|entry| entry.memory_id_bytes)
+                .chain(overflow),
+            change,
+        )
+    }
+
+    fn fact_retracted(
+        &mut self,
+        txn: &WriteTransaction,
+        row: &StatementMetadata,
+    ) -> Result<(), SpaceEditError> {
+        let statement = statement_from_metadata(row).ok_or(StatementOpError::DecodeFailed)?;
+        let image = Arc::new(HistoryStatement::capture(txn, self.scope, &statement)?);
+        self.record(
+            txn,
+            image
+                .evidence
+                .iter()
+                .map(|entry| entry.memory_id.to_be_bytes()),
+            HistoryChange::FactRetracted(Arc::clone(&image)),
+        )
+    }
+
+    fn append(self, txn: &StatementWriteTransaction, lsn: Lsn) -> Result<(), SpaceEditError> {
+        for (memory, events) in self.events {
+            append_history(
+                txn,
+                memory,
+                self.record_time,
+                lsn.raw(),
+                &events,
+                txn.history_retention(),
+            )
+            .map_err(|error| match error {
+                HistoryStoreError::Table(error) => SpaceEditError::Table(error),
+                HistoryStoreError::Storage(error) => SpaceEditError::Storage(error),
+                other => SpaceEditError::Storage(redb::StorageError::Corrupted(other.to_string())),
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Entity keys seal and open entity spellings; no claim or relation
 /// operation reads them.
 fn apply_op(
     txn: &StatementWriteTransaction,
     edit: &SpaceEdit,
     keys: &dyn EntityKeys,
+    history: &mut EditHistory,
 ) -> Result<SpaceEditAnswer, SpaceEditError> {
     let scope = edit.scope();
     let at = edit.origin.at_unix_nanos;
@@ -631,12 +754,13 @@ fn apply_op(
         at_unix_nanos: at,
     };
     match &edit.op {
-        SpaceEditOp::Supersede { old, new } => supersede(txn, edit, scope, *old, new),
+        SpaceEditOp::Supersede { old, new } => supersede(txn, edit, scope, *old, new, history),
         SpaceEditOp::Tombstone { id, reason } => {
             let row = row_in_scope(txn, scope, *id)?;
             if let Some(answer) = already_withdrawn(&row, *id)? {
                 return Ok(answer);
             }
+            history.fact_retracted(txn, &row)?;
             statement_tombstone(txn, *id, *reason, at)?;
             Ok(SpaceEditAnswer::Tombstoned {
                 id: *id,
@@ -648,6 +772,7 @@ fn apply_op(
             if let Some(answer) = already_withdrawn(&row, *id)? {
                 return Ok(answer);
             }
+            history.fact_retracted(txn, &row)?;
             statement_retract(txn, *id, TombstoneReason::Retract, at)?;
             Ok(SpaceEditAnswer::Retracted { id: *id })
         }
@@ -657,6 +782,10 @@ fn apply_op(
             displaced,
         } => {
             let displaced: Vec<[u8; 16]> = displaced.iter().map(|id| id.to_bytes()).collect();
+            let before = row_in_scope(txn, scope, *id)?;
+            if before.flags & RETROACTIVELY_VOIDED == 0 {
+                history.fact_retracted(txn, &before)?;
+            }
             Ok(
                 match void_statement(txn, scope, *id, *caused_end_unix_nanos, &displaced, at)? {
                     VoidOutcome::Voided {
@@ -679,6 +808,16 @@ fn apply_op(
                 return Err(SpaceEditRefusal::NoOpenContest.into());
             }
             let superseded_count = u32::try_from(claims.len() - 1).unwrap_or(u32::MAX);
+            for claim in &claims {
+                if claim.id != *survivor {
+                    let row = row_in_scope(txn, scope, claim.id)?;
+                    history.fact(
+                        txn,
+                        &row,
+                        HistoryChange::FactSuperseded(claim.id.to_bytes()),
+                    )?;
+                }
+            }
             contest_resolve(txn, scope, *subject, *predicate, *survivor, at)?;
             Ok(SpaceEditAnswer::ConflictResolved {
                 survivor: *survivor,
@@ -715,9 +854,9 @@ fn apply_op(
         SpaceEditOp::EntityUnmerge { merged } => entity::unmerge(txn, &entities, *merged),
         SpaceEditOp::EntityTombstone { id } => entity::tombstone(txn, &entities, *id),
         SpaceEditOp::RelationSupersede { old, new } => {
-            relation::supersede(txn, scope, edit.origin.subject, at, *old, new)
+            relation::supersede(txn, scope, edit.origin.subject, at, *old, new, history)
         }
-        SpaceEditOp::RelationTombstone { id } => relation::tombstone(txn, scope, at, *id),
+        SpaceEditOp::RelationTombstone { id } => relation::tombstone(txn, scope, at, *id, history),
     }
 }
 
@@ -729,6 +868,7 @@ fn supersede(
     scope: RowScope,
     old_id: StatementId,
     new: &Replacement,
+    history: &mut EditHistory,
 ) -> Result<SpaceEditAnswer, SpaceEditError> {
     let old = row_in_scope(txn, scope, old_id)?;
     if currency_from_byte(old.currency) == Some(Currency::Contested) {
@@ -776,8 +916,10 @@ fn supersede(
     statement.asserted_by = claim_writer.asserted_by().map(SubjectId::from_bytes);
     statement.valid_from_unix_nanos = fields.valid_from_unix_nanos;
     statement.valid_to_unix_nanos = fields.valid_to_unix_nanos;
+    history.fact(txn, &old, HistoryChange::FactSuperseded(old_id.to_bytes()))?;
     let new_id = statement_supersede(txn, scope, fields.session_id, old_id, &statement, at)?;
     let stored = row_in_scope(txn, scope, new_id)?;
+    history.fact(txn, &stored, HistoryChange::FactAdded(new_id.to_bytes()))?;
     Ok(SpaceEditAnswer::Superseded {
         old: old_id,
         new: new_id,
@@ -809,4 +951,136 @@ fn already_withdrawn(
     let reason =
         TombstoneReason::from_u8(row.tombstone_reason).ok_or(StatementOpError::DecodeFailed)?;
     Ok(Some(SpaceEditAnswer::AlreadyWithdrawn { id, reason }))
+}
+
+#[cfg(test)]
+#[test]
+fn memories_history_fact_retract_image() {
+    use crate::schema::predicate::predicate_intern_or_get;
+    use crate::space_history::HistorySnapshot;
+    use crate::statement::{evidence::pack_evidence_entries, statement_create};
+    use crate::tables::entity_mention::fixture_entity_keys;
+    use crate::tables::scope::DeclScope;
+    use brain_core::{SourceGroup, SpaceId, StatementValue};
+    use brain_storage::NamespaceUuid;
+    use std::num::NonZeroUsize;
+
+    const AT: u64 = 1_700_000_000_000_000_000;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+    let namespace = NamespaceId::from(7);
+    let space = SpaceId::new();
+    let scope = RowScope::new(namespace, space);
+    let identity =
+        SpaceIdentity::new(NamespaceUuid::allocate(), space, uuid::Uuid::now_v7()).unwrap();
+    let txn = db.statement_write_txn().unwrap();
+    let predicate = predicate_intern_or_get(
+        &txn,
+        DeclScope::space("facts", scope.space_id_bytes),
+        "lives_in",
+        1,
+        AT,
+    )
+    .unwrap();
+    let evidence: Vec<_> = (1..=10)
+        .map(|slot| {
+            let memory = MemoryId::pack(namespace.raw(), slot, 1);
+            crate::test_support::write_memory(&txn, scope, memory).unwrap();
+            EvidenceEntry::from_parts(
+                memory,
+                SourceGroup::from_group_id(slot),
+                0.9,
+                AT,
+                ExtractorId::default(),
+            )
+        })
+        .collect();
+    let reference = pack_evidence_entries(&txn, scope, evidence.clone(), AT).unwrap();
+    let id = StatementId::new();
+    let object = StatementObject::Value(StatementValue::Text("retracted-fact-object-probe".into()));
+    let claim = Statement::new_root(
+        id,
+        StatementKind::Fact,
+        SubjectRef::Memory(evidence[0].memory_id),
+        predicate,
+        object,
+        Polarity::Affirmed,
+        TrustTier::Observed,
+        WriterChannel::first_party(1),
+        0.9,
+        reference,
+        ExtractorId::default(),
+        AT,
+        1,
+    );
+    statement_create(&txn, scope, SessionId::DEFAULT, &claim, AT).unwrap();
+    txn.commit().unwrap();
+    // Creation stores the noisy-OR of the evidence confidences, not the claim's own.
+    let stored = db
+        .read_txn()
+        .unwrap()
+        .open_statement_rows()
+        .unwrap()
+        .get(&id.to_bytes())
+        .unwrap()
+        .unwrap()
+        .value()
+        .confidence;
+    assert!(stored > claim.confidence);
+
+    let retract = |id, lsn| {
+        let edit = SpaceEdit::new(
+            SpaceEditOrigin {
+                identity,
+                namespace,
+                request_id: RequestId::new(),
+                request_digest: [1; 32],
+                at_unix_nanos: AT + lsn,
+                writer: ClaimWriter::new(2, 7, 9, None, Some([0x44; 16])).unwrap(),
+                subject: None,
+            },
+            SpaceEditOp::Retract { id },
+        )
+        .unwrap();
+        commit_space_edit(
+            db.statement_write_txn().unwrap(),
+            &edit,
+            &fixture_entity_keys(),
+            Lsn(lsn),
+        )
+    };
+    assert!(matches!(
+        retract(id, 1).unwrap(),
+        SpaceEditOutcome::Applied(_)
+    ));
+    let missing = StatementId::new();
+    assert!(matches!(
+        retract(missing, 2),
+        Err(SpaceEditError::Statement(StatementOpError::NotFound(id))) if id == missing
+    ));
+
+    let read = db.read_txn().unwrap();
+    let snapshot = HistorySnapshot::open(&read, db.history_retention(), AT + 2).unwrap();
+    let table = read.open_statement_rows().unwrap();
+    assert!(table
+        .get(&id.to_bytes())
+        .unwrap()
+        .unwrap()
+        .value()
+        .is_tombstoned());
+    for entry in &evidence {
+        let page = snapshot
+            .page(entry.memory_id, None, NonZeroUsize::new(2).unwrap())
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        let HistoryChange::FactRetracted(image) = &page.items[0].event.change else {
+            panic!("expected a fact retraction");
+        };
+        assert_eq!(image.id, id.to_bytes());
+        assert_eq!(image.confidence, stored);
+        assert_eq!(image.valid_from, claim.valid_from_unix_nanos);
+        assert_eq!(image.evidence, evidence);
+        assert_eq!(image.tombstoned_at, None);
+    }
 }

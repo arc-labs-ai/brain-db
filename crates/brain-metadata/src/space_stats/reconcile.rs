@@ -2,12 +2,21 @@
 
 use std::fs::File;
 use std::num::NonZeroU64;
+#[cfg(target_os = "linux")]
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 
 use brain_core::{CacheGrant, NamespaceId};
 use brain_storage::recovery::MetadataSinkError;
+#[cfg(target_os = "linux")]
+use brain_storage::SpaceIdentity;
+
+#[cfg(target_os = "linux")]
+use super::store::{publish_derived_readiness, read_derived_readiness, DerivedReadiness};
+#[cfg(target_os = "linux")]
+use crate::{read_events, MemoryCounts, SpaceSettlement};
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
     WriteTransaction,
@@ -78,6 +87,14 @@ pub enum StatsRebuildError {
     InvalidGrant,
     #[error("memory membership does not match its scoped row")]
     InvalidMembership,
+    #[error(transparent)]
+    Readiness(#[from] super::store::DerivedReadinessError),
+    #[error(transparent)]
+    Counts(#[from] crate::MemoryCountError),
+    #[error(transparent)]
+    Settlement(#[from] crate::SettlementError),
+    #[error("settlement rebuild requires journal history that is no longer available")]
+    HistoricalSourceUnavailable,
 }
 
 #[derive(Clone, Copy)]
@@ -185,11 +202,68 @@ enum WriterStage {
     Stopped,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct DerivedBanks {
+    identity: SpaceIdentity,
+    count_cursor: Option<brain_core::MemoryId>,
+    counts_complete: bool,
+    settlement_cursor: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl DerivedBanks {
+    const PAGE: NonZeroUsize = NonZeroUsize::new(BATCH_ROWS).unwrap();
+
+    fn advance(
+        &mut self,
+        db: &MetadataDb,
+        write: &WriteTransaction,
+        scope: RowScope,
+    ) -> Result<bool, StatsRebuildError> {
+        let source = db.read_txn().map_err(SpaceStatsError::from)?;
+        if !self.counts_complete {
+            (self.count_cursor, self.counts_complete) = MemoryCounts::rebuild_step(
+                &source,
+                write,
+                scope,
+                self.identity,
+                self.count_cursor,
+                Self::PAGE,
+            )?;
+        }
+        if self.settlement_cursor.is_none() && read_events(&source, 0, 1)?.into_parts().0.is_some()
+        {
+            return Err(StatsRebuildError::HistoricalSourceUnavailable);
+        }
+        let (tail, caught_up) = SpaceSettlement::rebuild_pipeline_step(
+            &source,
+            write,
+            self.identity,
+            self.settlement_cursor,
+        )?;
+        self.settlement_cursor = Some(tail);
+
+        let drained = MemoryCounts::drain_dirty(write, scope, self.identity, Self::PAGE)?;
+        Ok(self.counts_complete && caught_up && drained < Self::PAGE.get())
+    }
+
+    fn publish(self, write: &WriteTransaction, scope: RowScope) -> Result<(), StatsRebuildError> {
+        let tail = self.settlement_cursor.ok_or(StatsRebuildError::Stage)?;
+        MemoryCounts::publish_rebuilt(write, scope, self.identity, self.count_cursor)?;
+        SpaceSettlement::publish_rebuilt_pipelines(write, tail)?;
+        publish_derived_readiness(write, scope, self.identity, tail)?;
+        Ok(())
+    }
+}
+
 /// The writer's exclusive handle to one rebuild attempt.
 pub struct StatsRebuildWriter {
     attempt: Attempt,
     budget: StatsBudget,
     stage: WriterStage,
+    #[cfg(target_os = "linux")]
+    derived: Option<DerivedBanks>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -245,6 +319,8 @@ impl StatsRebuildWriter {
             },
             budget: StatsBudget::PER_SPACE,
             stage: WriterStage::Clearing,
+            #[cfg(target_os = "linux")]
+            derived: None,
             cancelled: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -346,6 +422,14 @@ impl StatsRebuildWriter {
         if next > frontier {
             return Err(SpaceStatsError::CorruptJournal.into());
         }
+        #[cfg(target_os = "linux")]
+        let derived_complete = match &mut self.derived {
+            Some(banks) => banks.advance(db, &write, self.attempt.scope)?,
+            None => true,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let derived_complete = true;
+
         let end = frontier.min(next + BATCH_ROWS as u32);
         let header = replay_journal(
             &mut table,
@@ -355,7 +439,13 @@ impl StatsRebuildWriter {
             self.attempt.id.get(),
             next..end,
         )?;
-        if end == frontier {
+        let complete = end == frontier && derived_complete;
+        if complete {
+            #[cfg(target_os = "linux")]
+            if let Some(banks) = self.derived {
+                banks.publish(&write, self.attempt.scope)?;
+            }
+
             use super::ResidentCardinality;
             use crate::tables::{
                 session::SESSIONS_TABLE, vector_pointer::MEMORY_VECTOR_POINTERS_TABLE,
@@ -389,7 +479,7 @@ impl StatsRebuildWriter {
         }
         drop(table);
         write.commit().map_err(SpaceStatsError::from)?;
-        if end == frontier {
+        if complete {
             Ok(StatsRebuildProgress::Published)
         } else {
             self.stage = WriterStage::CatchingUp { header, next: end };
@@ -596,12 +686,25 @@ impl PublishedSpaceRecords {
             return Err(StatsRebuildError::Stale);
         }
         let identity = self.identity();
-        StatsRebuildWriter::begin(
-            db,
-            RowScope::new(namespace, identity.space()),
-            identity.generation(),
-            attempt,
-        )
+        let scope = RowScope::new(namespace, identity.space());
+        #[cfg(target_os = "linux")]
+        {
+            let source = db.read_txn().map_err(SpaceStatsError::from)?;
+            let readiness = read_derived_readiness(&source, scope, identity.generation())?;
+            drop(source);
+            let mut writer = StatsRebuildWriter::begin(db, scope, identity.generation(), attempt)?;
+            if readiness == DerivedReadiness::Unpublished {
+                writer.derived = Some(DerivedBanks {
+                    identity,
+                    count_cursor: None,
+                    counts_complete: false,
+                    settlement_cursor: None,
+                });
+            }
+            Ok(writer)
+        }
+        #[cfg(not(target_os = "linux"))]
+        StatsRebuildWriter::begin(db, scope, identity.generation(), attempt)
     }
 }
 

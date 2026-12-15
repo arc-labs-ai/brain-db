@@ -1661,9 +1661,10 @@ mod session_scope_tests {
         .is_none());
     }
 
+    use brain_index::semantic_retriever::SemanticRetrieval;
     use brain_index::{
-        RankedItem, SemanticError, SemanticQuery, SemanticRetriever, SemanticRetrieverConfig,
-        SemanticScope, SpaceVectorSource,
+        SemanticError, SemanticQuery, SemanticRetriever, SemanticRetrieverConfig, SemanticScope,
+        SpaceVectorSource,
     };
     use std::sync::Arc;
 
@@ -1690,8 +1691,8 @@ mod session_scope_tests {
             _: SemanticScope,
             _: &SemanticRetrieverConfig,
             _: Option<&dyn SpaceVectorSource>,
-        ) -> Result<Vec<RankedItem>, SemanticError> {
-            Ok(Vec::new())
+        ) -> Result<SemanticRetrieval, SemanticError> {
+            Ok(SemanticRetrieval::default())
         }
 
         fn vector_for(&self, id: MemoryId) -> Result<Option<[f32; VECTOR_DIM]>, SemanticError> {

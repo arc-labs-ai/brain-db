@@ -7,7 +7,8 @@
 
 use brain_core::{MemoryId, VECTOR_DIM};
 use brain_metadata::tables::memory::{
-    space_timeline_key, space_timeline_prefix_space, MemoryMetadata,
+    space_timeline_created_at, space_timeline_key, space_timeline_memory_id,
+    space_timeline_prefix_space, space_timeline_session_id, MemoryMetadata,
     MEMORIES_BY_SPACE_TIMELINE_TABLE, SPACE_TIMELINE_KEY_LEN,
 };
 use brain_metadata::{
@@ -72,7 +73,8 @@ struct Source {
 /// snapshot's generation, as batch `batch` derived at `derived_at`.
 ///
 /// A source absent or inactive in the snapshot settles `Empty` for both
-/// stages. A disabled stage settles `Empty`. Similarity needs the warm memory
+/// stages. For active sources, a disabled stage settles `Disabled`.
+/// Similarity needs the warm memory
 /// index: while it warms, one warming step runs and the plan is
 /// [`SpaceLinkPlan::Warming`]; a generation too large for it fails
 /// similarity with [`LinkFailure::SpaceTooLarge`]. Every source is inserted
@@ -162,7 +164,7 @@ fn plan_at_revision(
 
     for (at, source) in &live {
         let (auto, similar) = match policy.auto() {
-            None => (LinkStageOutcome::Empty, Vec::new()),
+            None => (LinkStageOutcome::Failed(LinkFailure::Disabled), Vec::new()),
             Some(_) if over_capacity => (
                 LinkStageOutcome::Failed(LinkFailure::SpaceTooLarge),
                 Vec::new(),
@@ -170,7 +172,7 @@ fn plan_at_revision(
             Some(auto) => similar_links(snapshot, vectors, revision, auto, source)?,
         };
         let (temporal, followed) = match policy.temporal() {
-            None => (LinkStageOutcome::Empty, None),
+            None => (LinkStageOutcome::Failed(LinkFailure::Disabled), None),
             Some(temporal) => match predecessor(snapshot, temporal, source)? {
                 Some(link) => (LinkStageOutcome::Linked, Some(link)),
                 None => (LinkStageOutcome::Empty, None),
@@ -320,20 +322,19 @@ fn predecessor(
             .take(TEMPORAL_PROBE_ROWS)
         {
             let (key, _) = entry?;
-            let key = key.value();
-            if key.len() != SPACE_TIMELINE_KEY_LEN {
+            let Ok(key) = <&[u8; SPACE_TIMELINE_KEY_LEN]>::try_from(key.value()) else {
                 continue;
-            }
-            let at = u64::from_be_bytes(key[20..28].try_into().unwrap_or_default());
+            };
+            let at = space_timeline_created_at(key);
             let gap = created_at.saturating_sub(at);
             if gap > policy.window_nanos() {
                 break;
             }
-            let session = u64::from_be_bytes(key[28..36].try_into().unwrap_or_default());
+            let session = space_timeline_session_id(key);
             if !policy.cross_session() && session != source.row.session_id {
                 continue;
             }
-            let id = MemoryId::from_be_bytes(key[36..52].try_into().unwrap_or_default());
+            let id = MemoryId::from_be_bytes(space_timeline_memory_id(key));
             candidates.push((id, gap));
         }
     }
@@ -357,6 +358,35 @@ fn predecessor(
         });
     }
     Ok(None)
+}
+
+/// Read both directional sections with the identity pinned for the snapshot.
+pub fn read_anatomy_links(
+    txn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    identity: brain_storage::SpaceIdentity,
+    id: MemoryId,
+    limit: std::num::NonZeroUsize,
+) -> Result<
+    (
+        super::resident_space_records::AnatomyLinks,
+        super::resident_space_records::AnatomyLinks,
+    ),
+    brain_metadata::tables::edge::MemoryLinkPageError,
+> {
+    use super::resident_space_records::AnatomySection;
+    use brain_metadata::tables::edge::{page_memory_links, MemoryLinkDirection};
+
+    let limit = limit.min(std::num::NonZeroUsize::new(256).expect("nonzero link cap"));
+    let read = |direction| -> Result<_, brain_metadata::tables::edge::MemoryLinkPageError> {
+        let (rows, total, next) =
+            page_memory_links(txn, scope, identity, id, direction, None, limit)?.into_parts();
+        Ok(AnatomySection::new(rows, total, next.is_some()))
+    };
+    Ok((
+        read(MemoryLinkDirection::Outgoing)?,
+        read(MemoryLinkDirection::Incoming)?,
+    ))
 }
 
 #[cfg(test)]
@@ -485,7 +515,10 @@ mod tests {
         let policy = SpaceLinkPolicy::new(Some(auto(8, 0.8)), None);
         let batch = plan(&g, &v, &policy, &[id(1)]);
         assert_eq!(peers(source(&batch, 1)), [id(2), id(3)]);
-        assert_eq!(source(&batch, 1).temporal(), LinkStageOutcome::Empty);
+        assert_eq!(
+            source(&batch, 1).temporal(),
+            LinkStageOutcome::Failed(LinkFailure::Disabled)
+        );
     }
 
     #[test]
@@ -528,13 +561,24 @@ mod tests {
     }
 
     #[test]
-    fn resident_space_links_disabled_stages_settle_empty_without_warming() {
+    fn memories_settlement_link_disabled_outcome() {
         let g = Generation::new(1);
-        g.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0))]);
+        g.add(&[Memory::new(1, axis(0))]);
         let v = vectors(&g);
-        let batch = plan(&g, &v, &SpaceLinkPolicy::new(None, None), &[id(2)]);
-        assert_eq!(source(&batch, 2), &SourceLinks::empty(id(2)).unwrap());
+        let batch = plan(&g, &v, &SpaceLinkPolicy::new(None, None), &[id(1)]);
+        let links = source(&batch, 1);
+        assert_eq!(
+            links.auto(),
+            LinkStageOutcome::Failed(LinkFailure::Disabled)
+        );
+        assert_eq!(
+            links.temporal(),
+            LinkStageOutcome::Failed(LinkFailure::Disabled)
+        );
         assert_eq!(v.memory_state(), WarmState::Cold);
+
+        let batch = plan(&g, &v, &both(), &[id(1)]);
+        assert_eq!(source(&batch, 1), &SourceLinks::empty(id(1)).unwrap());
     }
 
     #[test]

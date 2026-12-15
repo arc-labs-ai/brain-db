@@ -1,11 +1,19 @@
 //! Slot reclaim and namespace purge remove persisted HyPE question vectors.
-//! HyPE cleanup admission serializes these jobs with restore.
+//! HyPE admission serializes these jobs with question publication and restore.
 
 #[cfg(panic = "unwind")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
+use brain_core::{MemoryId, VECTOR_DIM};
+use brain_index::hype_hnsw::HypeHnswIndex;
+use brain_metadata::MetadataDb;
+use parking_lot::RwLock;
+
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+
+/// A committed revision and its question vectors in ordinal order.
+type CommittedQuestionVectors = (u64, Vec<(u8, [f32; VECTOR_DIM])>);
 
 /// One worker thread and one admission permit per shard.
 pub struct HypeCleanup {
@@ -28,6 +36,10 @@ pub struct RestoreFence {
 pub enum HypeWorkerError {
     #[error("HyPE cleanup worker unavailable: {0}")]
     Unavailable(String),
+    #[error("HyPE question storage unavailable: {0}")]
+    Storage(String),
+    #[error("committed HyPE questions await index refresh: {0}")]
+    RefreshPending(String),
     #[cfg(panic = "unwind")]
     #[error("HyPE cleanup worker panicked")]
     Panicked,
@@ -87,6 +99,93 @@ impl HypeCleanup {
         })
     }
 
+    /// Publish only the current active revision. Return false for stale work.
+    pub async fn publish_questions(
+        &self,
+        open_store: impl FnOnce() -> Result<Arc<MetadataDb>, HypeWorkerError> + Send + 'static,
+        is_current: impl Fn() -> Result<bool, HypeWorkerError> + Send + 'static,
+        index: Arc<RwLock<HypeHnswIndex>>,
+        memory: MemoryId,
+        revision: u64,
+        vectors: Vec<(u8, [f32; VECTOR_DIM])>,
+    ) -> Result<bool, HypeWorkerError> {
+        self.admit()
+            .await?
+            .run(move || {
+                let store = open_store()?;
+                if !is_current()? {
+                    return Ok(false);
+                }
+                Self::commit_question_vectors(&store, memory, revision, &vectors)?;
+                if !is_current()
+                    .map_err(|error| HypeWorkerError::RefreshPending(error.to_string()))?
+                {
+                    return Ok(false);
+                }
+                let Some(mut index) = index.try_write() else {
+                    return Err(HypeWorkerError::RefreshPending("index is busy".into()));
+                };
+                index.refresh_memory(memory, revision, &vectors);
+                Ok(true)
+            })
+            .await
+            .map_err(|error| HypeWorkerError::RefreshPending(error.to_string()))?
+    }
+
+    /// Retire live points after the owning memory write commits.
+    pub async fn retire_question_points(
+        &self,
+        index: Arc<RwLock<HypeHnswIndex>>,
+        memories: Vec<MemoryId>,
+    ) -> Result<(), HypeWorkerError> {
+        self.run(move || {
+            let mut index = index.write();
+            for memory in memories {
+                index.mark_memory_tombstoned(memory);
+            }
+        })
+        .await
+    }
+
+    /// Reinsert the committed question revision after a soft restore.
+    pub async fn restore_question_points(
+        &self,
+        index: Arc<RwLock<HypeHnswIndex>>,
+        memory: MemoryId,
+        load: impl FnOnce() -> Result<Option<CommittedQuestionVectors>, HypeWorkerError>
+            + Send
+            + 'static,
+    ) -> Result<(), HypeWorkerError> {
+        self.run(move || {
+            if let Some((revision, vectors)) = load()? {
+                index.write().refresh_memory(memory, revision, &vectors);
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Commit the exact revision's vectors to the namespace aid cache.
+    pub fn commit_question_vectors(
+        store: &MetadataDb,
+        memory: MemoryId,
+        revision: u64,
+        vectors: &[(u8, [f32; VECTOR_DIM])],
+    ) -> Result<(), HypeWorkerError> {
+        let aids = store
+            .aids()
+            .ok_or_else(|| HypeWorkerError::Storage("question aid cache is unavailable".into()))?;
+        let txn = aids.write_txn().map_err(storage_error)?;
+        if vectors.is_empty() {
+            brain_metadata::hype_vectors_delete_memory(&txn, memory).map_err(storage_error)?;
+        }
+        for (ordinal, vector) in vectors {
+            brain_metadata::hype_vector_put(&txn, memory, revision, *ordinal, vector)
+                .map_err(storage_error)?;
+        }
+        txn.commit().map_err(storage_error)
+    }
+
     /// Acquires admission and runs the job on the worker.
     pub async fn run<T, F>(&self, job: F) -> Result<T, HypeWorkerError>
     where
@@ -95,6 +194,10 @@ impl HypeCleanup {
     {
         self.admit().await?.run(job).await
     }
+}
+
+fn storage_error(error: impl std::fmt::Display) -> HypeWorkerError {
+    HypeWorkerError::Storage(error.to_string())
 }
 
 impl HypeAdmission {
@@ -127,16 +230,19 @@ impl HypeAdmission {
 mod tests {
     use super::*;
     use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId, TrustTier};
-    use brain_metadata::aids::tables::HYPE_QUESTION_VECTORS_TABLE;
+    use brain_metadata::aids::tables::{
+        HYPE_QUESTION_KEY_BYTES, HYPE_QUESTION_VECTORS_TABLE, HYPE_VECTOR_BYTES,
+    };
     use brain_metadata::hype_vector_put;
     use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
     use brain_metadata::{AidsCache, AidsCacheError, HypeOpError, MetadataDb};
     use brain_planner::SharedMetadataDb;
     use redb::ReadableTable;
 
-    use crate::apply::memory::apply_tombstone_memory;
-    use crate::write::phase::TombstoneMode;
-    use crate::write::{Phase, TombstoneTarget, Write, WriteId};
+    use brain_core::RequestId;
+    use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
+
+    const FIXTURE_REVISION: u64 = 1;
 
     #[derive(Debug, thiserror::Error)]
     enum DeleteError {
@@ -223,18 +329,19 @@ mod tests {
 
     fn seed_forgotten(metadata: &MetadataDb, id: MemoryId) {
         write_memory(metadata, &active_row(id));
-        let phase = Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id,
-                mode: TombstoneMode::Soft,
-            },
-            reason: 1,
-            at_unix_nanos: 10,
+        let payload = ForgetPayload {
+            memory_id: id,
+            request_id: RequestId::new(),
+            namespace_id: id.namespace(),
+            space_id: SpaceId::NIL,
+            mode: ForgetMode::Soft,
+            reason: ForgetReason::ClientRequest,
         };
-        let write = Write::single(WriteId::new(), SpaceId::NIL, phase.clone())
-            .with_namespace(id.namespace());
         let txn = metadata.write_txn().unwrap();
-        apply_tombstone_memory(&txn, &phase, &write).unwrap();
+        let prior = metadata
+            .forget_memory_in_txn(&txn, 0, 10, &payload)
+            .unwrap();
+        assert_eq!(prior, brain_metadata::SpaceMemoryState::Active);
         txn.commit().unwrap();
     }
 
@@ -247,7 +354,7 @@ mod tests {
         let wtxn = aids.write_txn().expect("write txn");
         for i in 0..count {
             let v = [f32::from(i) + 1.0; brain_core::VECTOR_DIM];
-            hype_vector_put(&wtxn, memory_id, i, &v).expect("put");
+            hype_vector_put(&wtxn, memory_id, FIXTURE_REVISION, i, &v).expect("put");
         }
         wtxn.commit().expect("commit");
     }
@@ -408,8 +515,22 @@ mod tests {
                 .aids()
                 .expect("the namespace store opens its aid cache");
             let wtxn = aids.write_txn().expect("write txn");
-            hype_vector_put(&wtxn, mem(1), 0, &[1.0; brain_core::VECTOR_DIM]).expect("put");
-            hype_vector_put(&wtxn, mem(1), u8::MAX, &[2.0; brain_core::VECTOR_DIM]).expect("put");
+            hype_vector_put(
+                &wtxn,
+                mem(1),
+                FIXTURE_REVISION,
+                0,
+                &[1.0; brain_core::VECTOR_DIM],
+            )
+            .expect("put");
+            hype_vector_put(
+                &wtxn,
+                mem(1),
+                FIXTURE_REVISION,
+                u8::MAX,
+                &[2.0; brain_core::VECTOR_DIM],
+            )
+            .expect("put");
             wtxn.commit().expect("commit");
         }
         assert_eq!(rows_for(&metadata, mem(1)), 2);
@@ -417,6 +538,43 @@ mod tests {
         delete_rows(&metadata, metadata.aids().unwrap(), mem(1)).unwrap();
 
         assert_eq!(rows_for(&metadata, mem(1)), 0);
+    }
+
+    #[test]
+    fn the_delete_removes_every_revision() {
+        let (_dir, metadata) = build_store();
+        let target = mem(1);
+        let neighbor = mem(2);
+        seed_forgotten(&metadata, target);
+        seed(&metadata, neighbor, 1);
+        let aids = metadata.aids().unwrap();
+        {
+            let wtxn = aids.write_txn().expect("write txn");
+            hype_vector_put(
+                &wtxn,
+                target,
+                FIXTURE_REVISION + 1,
+                0,
+                &[1.0; brain_core::VECTOR_DIM],
+            )
+            .expect("put newer revision");
+
+            let mut key = [0; HYPE_QUESTION_KEY_BYTES];
+            key[..16].copy_from_slice(&target.to_be_bytes());
+            key[16..24].copy_from_slice(&FIXTURE_REVISION.to_be_bytes());
+            wtxn.inner()
+                .open_table(HYPE_QUESTION_VECTORS_TABLE)
+                .expect("open question vectors")
+                .insert(key.as_slice(), &[0; HYPE_VECTOR_BYTES])
+                .expect("insert older revision");
+            wtxn.commit().expect("commit");
+        }
+        assert_eq!(rows_for(&metadata, target), 2);
+
+        delete_rows(&metadata, aids, target).unwrap();
+
+        assert_eq!(rows_for(&metadata, target), 0);
+        assert_eq!(rows_for(&metadata, neighbor), 1);
     }
 
     #[test]

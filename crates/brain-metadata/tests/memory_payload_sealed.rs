@@ -65,7 +65,7 @@ const SECRET_TEXT: &str = "alice banked at northgate credit union until march";
 /// the text above and an entity node whose display name IS the entity name §9a counts as sealed.
 const SECRET_BUNDLE: &str = concat!(
     r#"{"keyword_fields":[{"field":"text","terms":["alice","bank","northgate","credit","union"]}],"#,
-    r#""graph":{"nodes":[{"id":"00","name":"Northgate Credit Union","kind":"entity","#,
+    r#""graph":{"nodes":[{"id":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"name":"Northgate Credit Union","kind":"entity","#,
     r#""type_qname":"acme:Organization"}],"edges":[]}}"#,
 );
 
@@ -514,6 +514,7 @@ fn multibyte_utf8_survives_both_payload_classes_byte_for_byte() {
     let keys = dep.keyed(SPACE, &[alice()]);
     let (_dir, db) = store(&keys);
 
+    let bundle = format!(r#"{{"keyword_fields":[{{"field":"text","terms":["{MULTIBYTE}"]}}]}}"#);
     for (id, subject, expected_class) in [
         (MemoryId::from_raw(12), Some(alice()), "sealed"),
         (MemoryId::from_raw(13), None, "unattributed"),
@@ -528,7 +529,7 @@ fn multibyte_utf8_survives_both_payload_classes_byte_for_byte() {
         let keying = keying_of_row_in_write(&wtxn, id).unwrap();
         memory_payload::put_text_keyed(&wtxn, subject_keys, &keying, id, MULTIBYTE.as_bytes())
             .unwrap();
-        memory_payload::put_artifacts_keyed(&wtxn, subject_keys, &keying, id, MULTIBYTE.as_bytes())
+        memory_payload::put_artifacts_keyed(&wtxn, subject_keys, &keying, id, bundle.as_bytes())
             .unwrap();
         wtxn.commit().unwrap();
 
@@ -539,7 +540,7 @@ fn multibyte_utf8_survives_both_payload_classes_byte_for_byte() {
         );
         assert_eq!(
             read_bundle(&db, id).unwrap().as_deref(),
-            Some(MULTIBYTE),
+            Some(bundle.as_str()),
             "{expected_class} artifact bundle must come back byte-for-byte"
         );
     }

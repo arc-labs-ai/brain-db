@@ -28,6 +28,10 @@ pub enum ExtractedItem {
         answer: brain_metadata::SourceSpan,
         extractor_id: u32,
     },
+    HypotheticalQuestion {
+        text: String,
+        extractor_id: u32,
+    },
 }
 
 impl ExtractedItem {
@@ -38,7 +42,9 @@ impl ExtractedItem {
             Self::StatementMention(m) => m.confidence,
             Self::RelationMention(m) => m.confidence,
             Self::RoleClaim(claim) => claim.0.confidence,
-            Self::Occurrence { .. } | Self::AnsweredQuestion { .. } => 1.0,
+            Self::Occurrence { .. }
+            | Self::AnsweredQuestion { .. }
+            | Self::HypotheticalQuestion { .. } => 1.0,
         }
     }
 
@@ -49,9 +55,9 @@ impl ExtractedItem {
             Self::StatementMention(m) => m.extractor_id,
             Self::RelationMention(m) => m.extractor_id,
             Self::RoleClaim(claim) => claim.0.extractor_id,
-            Self::Occurrence { extractor_id, .. } | Self::AnsweredQuestion { extractor_id, .. } => {
-                *extractor_id
-            }
+            Self::Occurrence { extractor_id, .. }
+            | Self::AnsweredQuestion { extractor_id, .. }
+            | Self::HypotheticalQuestion { extractor_id, .. } => *extractor_id,
         }
     }
 }

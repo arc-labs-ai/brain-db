@@ -26,10 +26,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 use brain_core::bounds::MAX_STATEMENT_VECTORS_PER_RECORD;
 #[cfg(target_os = "linux")]
 use brain_core::bounds::{MachineBounds, StatementVectorBounds};
+use brain_core::{DEFAULT_HISTORY_MAX_AGE_NANOS, DEFAULT_HISTORY_MAX_ENTRIES_PER_MEMORY};
+#[cfg(target_os = "linux")]
+use brain_metadata::{cascade::ForgetGrace, HistoryRetention};
 #[cfg(target_os = "linux")]
 use brain_planner::executor::StatementVectorWidth;
-#[cfg(target_os = "linux")]
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 // The built-in cadence table and the worker kinds it is keyed on. Linux-only
 // for the same reason as `worker_defaults` below: the worker crate runs on
@@ -156,6 +158,8 @@ pub struct Config {
     pub extraction: ExtractionConfig,
     #[serde(default)]
     pub workers: WorkersConfig,
+    #[serde(default)]
+    pub memory: MemoryConfig,
     /// Index-pipeline tuning (tantivy commit cadence). Section may be
     /// omitted; every field defaults.
     #[serde(default)]
@@ -195,6 +199,152 @@ pub struct Config {
     /// it — a deletion guarantee that cannot be honoured must not be offered.
     #[serde(default)]
     pub keystore: KeystoreConfig,
+}
+
+/// Startup settings for memory lifecycle and listing.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct MemoryConfig {
+    /// Maximum listing candidates visited per page.
+    #[serde(deserialize_with = "deserialize_list_visit_budget")]
+    list_visit_budget: NonZeroUsize,
+    /// Soft-forget retention in whole seconds.
+    #[serde(
+        deserialize_with = "deserialize_forget_grace",
+        serialize_with = "serialize_forget_grace"
+    )]
+    forget_grace: ConfigForgetGrace,
+    #[serde(deserialize_with = "deserialize_history_max_entries")]
+    max_entries_per_memory: NonZeroU32,
+    /// Maximum history age in whole seconds on the configuration surface.
+    #[serde(
+        rename = "max_age",
+        deserialize_with = "deserialize_history_max_age",
+        serialize_with = "serialize_history_max_age"
+    )]
+    max_age_nanos: NonZeroU64,
+}
+
+#[cfg(target_os = "linux")]
+type ConfigForgetGrace = ForgetGrace;
+#[cfg(not(target_os = "linux"))]
+type ConfigForgetGrace = std::time::Duration;
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        #[cfg(target_os = "linux")]
+        let forget_grace = ForgetGrace::DEFAULT;
+        #[cfg(not(target_os = "linux"))]
+        let forget_grace = std::time::Duration::from_secs(7 * 24 * 3600);
+        Self {
+            list_visit_budget: NonZeroUsize::new(4_096).unwrap(),
+            forget_grace,
+            max_entries_per_memory: DEFAULT_HISTORY_MAX_ENTRIES_PER_MEMORY,
+            max_age_nanos: DEFAULT_HISTORY_MAX_AGE_NANOS,
+        }
+    }
+}
+
+impl MemoryConfig {
+    #[must_use]
+    pub const fn list_visit_budget(&self) -> NonZeroUsize {
+        self.list_visit_budget
+    }
+
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub const fn forget_grace(&self) -> ForgetGrace {
+        self.forget_grace
+    }
+
+    #[cfg(target_os = "linux")]
+    pub const fn history_retention(&self) -> HistoryRetention {
+        HistoryRetention::new(self.max_entries_per_memory, self.max_age_nanos)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn log_boot(&self) {
+        tracing::info!(
+            max_entries_per_memory = self.max_entries_per_memory.get(),
+            max_age_secs = history_age_seconds(self.max_age_nanos),
+            forget_grace_secs = self.forget_grace.duration().as_secs(),
+            list_visit_budget = self.list_visit_budget().get(),
+            "memory lifecycle configured"
+        );
+    }
+}
+
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+fn deserialize_list_visit_budget<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NonZeroUsize, D::Error> {
+    NonZeroUsize::deserialize(deserializer).map_err(|_| {
+        serde::de::Error::custom("memory.list_visit_budget must be a positive integer")
+    })
+}
+
+fn deserialize_history_max_entries<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NonZeroU32, D::Error> {
+    NonZeroU32::deserialize(deserializer).map_err(|_| {
+        serde::de::Error::custom(
+            "memory.max_entries_per_memory must be an integer in 1..=4294967295",
+        )
+    })
+}
+
+fn deserialize_history_max_age<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NonZeroU64, D::Error> {
+    let seconds = NonZeroU64::deserialize(deserializer).map_err(|_| {
+        serde::de::Error::custom("memory.max_age must be a positive integer in seconds")
+    })?;
+    seconds
+        .checked_mul(NonZeroU64::new(NANOS_PER_SECOND).unwrap())
+        .ok_or_else(|| {
+            serde::de::Error::custom("memory.max_age exceeds the Unix timestamp nanosecond range")
+        })
+}
+
+const fn history_age_seconds(age: NonZeroU64) -> u64 {
+    age.get() / NANOS_PER_SECOND
+}
+
+fn serialize_history_max_age<S: serde::Serializer>(
+    age: &NonZeroU64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(history_age_seconds(*age))
+}
+
+fn deserialize_forget_grace<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ConfigForgetGrace, D::Error> {
+    let seconds = u64::deserialize(deserializer).map_err(|_| {
+        <D::Error as serde::de::Error>::custom(
+            "memory.forget_grace must be a nonnegative integer in seconds",
+        )
+    })?;
+    let duration = std::time::Duration::from_secs(seconds);
+    #[cfg(target_os = "linux")]
+    let resolved = ForgetGrace::new(duration);
+    #[cfg(not(target_os = "linux"))]
+    let resolved = u64::try_from(duration.as_nanos()).map(|_| duration);
+    resolved.map_err(|_| {
+        serde::de::Error::custom("memory.forget_grace exceeds the Unix timestamp nanosecond range")
+    })
+}
+
+fn serialize_forget_grace<S: serde::Serializer>(
+    grace: &ConfigForgetGrace,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[cfg(target_os = "linux")]
+    let duration = grace.duration();
+    #[cfg(not(target_os = "linux"))]
+    let duration = grace;
+    serializer.serialize_u64(duration.as_secs())
 }
 
 /// `[keystore]` TOML section — where the key tree below the deployment KEK
@@ -2561,6 +2711,7 @@ impl Config {
             extractors: ExtractorsConfig::default(),
             extraction: ExtractionConfig::default(),
             workers: WorkersConfig::default(),
+            memory: MemoryConfig::default(),
             index: IndexConfig::default(),
             retrieval: RetrievalConfig::default(),
             statement_vectors: StatementVectorsConfig::default(),
@@ -2836,6 +2987,69 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_history_policy_reported_in_config_summary() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn captured(emit: impl FnOnce()) -> Vec<serde_json::Value> {
+            let log = LogBuffer::default();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::INFO)
+                .with_writer({
+                    let log = log.clone();
+                    move || log.clone()
+                })
+                .finish();
+            tracing::subscriber::with_default(subscriber, emit);
+            let bytes = log.0.lock().unwrap();
+            serde_json::Deserializer::from_slice(&bytes)
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        }
+
+        let memory: MemoryConfig =
+            toml::from_str("max_entries_per_memory = 7\nmax_age = 11\n").unwrap();
+        let events = captured(|| memory.log_boot());
+        let fields = events
+            .iter()
+            .map(|event| &event["fields"])
+            .find(|fields| fields["message"] == "memory lifecycle configured")
+            .expect("memory lifecycle summary");
+        assert_eq!(fields["max_entries_per_memory"], serde_json::json!(7));
+        assert_eq!(fields["max_age_secs"], serde_json::json!(11));
+    }
+
+    #[test]
+    fn memories_forget_grace_rejects_overflow() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/docker.toml");
+        for (value, detail) in [
+            ("18446744074", "exceeds the Unix timestamp nanosecond range"),
+            ("unparseable", "must be a nonnegative integer in seconds"),
+        ] {
+            let env = env_of(&[("BRAIN__MEMORY__FORGET_GRACE", value)]);
+            let error = Config::load_with_env(&path, &env).unwrap_err().to_string();
+            assert!(error.contains("memory.forget_grace"), "{error}");
+            assert!(error.contains(detail), "{error}");
+        }
+    }
 
     fn parse_statement_vectors(section: &str) -> Result<Config, toml::de::Error> {
         let base = r#"

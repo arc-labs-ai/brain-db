@@ -402,6 +402,7 @@ async fn namespace_txn_quota_refusals_release_connection_routes() {
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         }),
     )
     .await;
@@ -483,6 +484,7 @@ async fn act_as_namespace_rejects_invalid_name_under_wildcard_before_space_creat
                 subject: String::new(),
                 grant: 0,
             }),
+            extraction: brain_protocol::ExtractionMode::Enabled,
         });
         let stream_id = 2 * index as u32 + 1;
         send_frame(
@@ -823,7 +825,10 @@ async fn recall_returns_single_frame_with_eos() {
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,

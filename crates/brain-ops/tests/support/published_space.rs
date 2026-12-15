@@ -16,9 +16,10 @@ use brain_crypto::{
     KeyRing, KeystoreError, LogSigner, MemoryReplica, NameTagMacKey,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_index::semantic_retriever::SemanticRetrieval;
 use brain_index::{
-    IndexParams, RankedItem, SemanticError, SemanticQuery, SemanticRetriever,
-    SemanticRetrieverConfig, SemanticScope, SharedHnsw, SpaceVectorSource,
+    IndexParams, SemanticError, SemanticQuery, SemanticRetriever, SemanticRetrieverConfig,
+    SemanticScope, SharedHnsw, SpaceVectorSource,
 };
 use brain_metadata::{
     memory_frames::{append_memory_frame, append_memory_frame_at},
@@ -524,7 +525,7 @@ impl SemanticRetriever for GenerationRetriever {
         _: SemanticScope,
         config: &SemanticRetrieverConfig,
         _: Option<&dyn SpaceVectorSource>,
-    ) -> Result<Vec<RankedItem>, SemanticError> {
+    ) -> Result<SemanticRetrieval, SemanticError> {
         let identity = self.read.identity();
         if config.filters.0.namespace_id != self.namespace.raw()
             || config.filters.0.space_ids != [identity.space()]
@@ -534,7 +535,7 @@ impl SemanticRetriever for GenerationRetriever {
             ));
         }
         self.searches.fetch_add(1, Ordering::Relaxed);
-        Ok(Vec::new())
+        Ok(SemanticRetrieval::default())
     }
 
     fn vector_for(&self, id: MemoryId) -> Result<Option<[f32; VECTOR_DIM]>, SemanticError> {

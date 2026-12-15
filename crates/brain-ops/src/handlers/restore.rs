@@ -27,3 +27,39 @@ pub enum AdminRestoreOutcome {
     /// tombstone time to measure it from — irreversible. Maps to `409`.
     PastGrace,
 }
+
+impl AdminRestoreOutcome {
+    /// Map the write lane's decision to the native RESTORE contract.
+    pub fn into_native(
+        self,
+        memory_id: brain_core::MemoryId,
+    ) -> Result<brain_protocol::RestoreResponse, crate::OpError> {
+        use brain_protocol::error::MemoryLifecycleReason;
+        use brain_protocol::{RestoreOutcome, RestoreResponse};
+
+        let outcome = match self {
+            Self::Restored => RestoreOutcome::Restored,
+            Self::AlreadyActive => RestoreOutcome::AlreadyActive,
+            Self::NotFound => {
+                return Err(crate::OpError::NotFound {
+                    what: "memory",
+                    detail: "memory not found".into(),
+                });
+            }
+            Self::HardForgotten => {
+                return Err(crate::OpError::MemoryLifecycle(
+                    MemoryLifecycleReason::HardForgotten,
+                ));
+            }
+            Self::PastGrace => {
+                return Err(crate::OpError::MemoryLifecycle(
+                    MemoryLifecycleReason::RestoreWindowClosed,
+                ));
+            }
+        };
+        Ok(RestoreResponse {
+            memory_id: memory_id.into(),
+            outcome,
+        })
+    }
+}

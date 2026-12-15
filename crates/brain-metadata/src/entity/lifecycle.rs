@@ -53,7 +53,13 @@ use super::ops::{
     entity_mentions_inside_wtxn, rendered_name_from, subject_mention_key_page,
     teardown_resolver_indexes, EntityOpError, MentionResidency,
 };
-use super::wtxn_rows::{mark_orphaned, memory_mention_keys, remove_mention, set_mention_archived};
+use super::wtxn_rows::{
+    mark_orphaned, memory_mention_keys, mention_records_identity, remove_mention,
+    set_mention_archived,
+};
+use crate::cascade::{record_cascade_change, CascadeHistory};
+use crate::relation::ops::relation_before_image;
+use crate::space_history::HistoryChange;
 use crate::tables::entity::{
     merged_from_bounds, EntityMetadata, ENTITIES_TABLE, ENTITY_BY_TYPE_TABLE,
     ENTITY_MERGED_FROM_TABLE,
@@ -147,19 +153,43 @@ fn relations_evidenced_by(
 /// the grace window lasts.
 fn set_relation_archived(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     relation_id: RelationId,
     archived: bool,
+    memory_id: MemoryId,
+    history: &mut CascadeHistory,
 ) -> Result<bool, EntityOpError> {
     let mut t = wtxn.open_table(RELATION_METADATA_TABLE)?;
     let Some(mut m) = t.get(&relation_id.to_bytes())?.map(|g| g.value()) else {
         return Ok(false);
     };
+    if m.namespace_id != scope.namespace_id
+        || m.space_id_bytes != scope.space_id_bytes
+        || (m.flags & relation_flags::ARCHIVED != 0) == archived
+    {
+        return Ok(false);
+    }
+    let before =
+        relation_before_image(relation_id, &m).map_err(|_| EntityOpError::MentionIndexCorrupt)?;
     if archived {
         m.flags |= relation_flags::ARCHIVED;
     } else {
         m.flags &= !relation_flags::ARCHIVED;
     }
     t.put_graph_row(wtxn, &relation_id.to_bytes(), &m)?;
+    record_cascade_change(
+        history,
+        memory_id,
+        m.evidence_inline
+            .iter()
+            .copied()
+            .map(MemoryId::from_be_bytes),
+        if archived {
+            HistoryChange::RelationArchived(before)
+        } else {
+            HistoryChange::RelationRestored(before)
+        },
+    );
     Ok(true)
 }
 
@@ -183,27 +213,30 @@ fn remove_relation(
         return Ok(false);
     };
 
+    // Typed entity edges have no memory link count contribution.
     if let Some((from, to)) = m.entity_endpoints() {
         let mut edges = wtxn.open_table(EDGES_TABLE)?;
         let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE)?;
         let kind = EdgeKindRef::Typed(RelationTypeId::from(m.relation_type_id));
-        let _ = edge::unlink(
+        edge::unlink(
             &mut edges,
             &mut reverse,
             NodeRef::Entity(from),
             kind,
             NodeRef::Entity(to),
             relation_id.to_bytes(),
-        );
+        )
+        .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?;
         if m.is_symmetric() && from != to {
-            let _ = edge::unlink(
+            edge::unlink(
                 &mut edges,
                 &mut reverse,
                 NodeRef::Entity(to),
                 kind,
                 NodeRef::Entity(from),
                 relation_id.to_bytes(),
-            );
+            )
+            .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?;
         }
     }
     {
@@ -282,8 +315,9 @@ fn forget_subject_attribution(
 // ---------------------------------------------------------------------------
 
 /// What a `FORGET` did to the entity graph.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ForgetReport {
+    pub history_events: CascadeHistory,
     /// Memory citations moved to the archive segment.
     pub archived_mentions: usize,
     /// Relation rows moved with them.
@@ -365,7 +399,14 @@ fn archive_memory_citations(
         }
     }
     for relation in relations_evidenced_by(wtxn, scope, memory_id)? {
-        if set_relation_archived(wtxn, relation, true)? {
+        if set_relation_archived(
+            wtxn,
+            scope,
+            relation,
+            true,
+            memory_id,
+            &mut report.history_events,
+        )? {
             report.archived_relations += 1;
         }
     }
@@ -402,7 +443,14 @@ pub fn entity_forget_revert(
         }
     }
     for relation in relations_evidenced_by(wtxn, scope, memory_id)? {
-        if set_relation_archived(wtxn, relation, false)? {
+        if set_relation_archived(
+            wtxn,
+            scope,
+            relation,
+            false,
+            memory_id,
+            &mut report.history_events,
+        )? {
             report.archived_relations += 1;
         }
     }
@@ -435,6 +483,7 @@ pub fn entity_forget_grace_expire(
     scope: RowScope,
     memory_id: MemoryId,
 ) -> Result<CollectionReport, EntityOpError> {
+    let identity = mention_records_identity(wtxn, scope)?;
     let mut report = CollectionReport::default();
     let mut touched: Vec<EntityId> = Vec::new();
 
@@ -449,7 +498,7 @@ pub fn entity_forget_grace_expire(
             // forget. Nothing expires that is still live.
             continue;
         }
-        if remove_mention(wtxn, scope, key)? {
+        if remove_mention(wtxn, scope, identity, key)? {
             report.deleted_mentions += 1;
         }
         if !touched.contains(&entity) {
@@ -639,6 +688,7 @@ pub fn entity_erase_subject_step(
         }
     }
     let limit = limit.get();
+    let identity = mention_records_identity(wtxn, scope)?;
     let mut step = SubjectGraphStep::default();
 
     for relation in relations_asserted_first_n(wtxn, scope, subject, limit)? {
@@ -665,7 +715,7 @@ pub fn entity_erase_subject_step(
             if step.changed == limit {
                 break;
             }
-            if remove_mention(wtxn, scope, key)? {
+            if remove_mention(wtxn, scope, identity, key)? {
                 step.report.mentions_removed += 1;
             }
             step.changed += 1;
@@ -857,6 +907,7 @@ fn collect(
     row: &EntityMetadata,
 ) -> Result<(), EntityOpError> {
     let scope = row.scope();
+    let identity = mention_records_identity(wtxn, scope)?;
     teardown_resolver_indexes(wtxn, keys, row)?;
     for m in entity_mentions_inside_wtxn(wtxn, row.entity_id())? {
         let mut batch = Vec::with_capacity(64);
@@ -874,7 +925,7 @@ fn collect(
                 break;
             }
             for key in batch.drain(..) {
-                remove_mention(wtxn, scope, key)?;
+                remove_mention(wtxn, scope, identity, key)?;
             }
         }
     }

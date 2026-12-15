@@ -142,6 +142,8 @@ pub enum EventType {
     EdgeSuperseded = 33,
     Lifecycle = 34,
     Lagged = 35,
+    Superseded = 36,
+    Restored = 37,
 }
 
 #[derive(

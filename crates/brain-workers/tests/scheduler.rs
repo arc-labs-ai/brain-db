@@ -517,8 +517,8 @@ fn panic_in_run_cycle_is_isolated_and_shutdown_stays_clean() {
         sched
             .register(
                 Rc::new(TestWorker::new(
-                    "forget_cascade",
-                    WorkerKind::ForgetCascade,
+                    "backfill",
+                    WorkerKind::Backfill,
                     fast_config(),
                     panic_body,
                 )),
@@ -540,7 +540,7 @@ fn panic_in_run_cycle_is_isolated_and_shutdown_stays_clean() {
             )
             .unwrap();
 
-        let panic_metrics = sched.metrics("forget_cascade").unwrap();
+        let panic_metrics = sched.metrics("backfill").unwrap();
         let healthy_metrics = sched.metrics("decay").unwrap();
 
         // The panicking worker must survive its own panic and tick again:

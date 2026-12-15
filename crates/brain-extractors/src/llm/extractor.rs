@@ -133,6 +133,8 @@ pub struct LlmExtractorInner {
 pub const DEFAULT_LLM_MAX_TOKENS: u32 = 4096;
 
 impl LlmExtractor {
+    pub const MAX_HYDE_QUESTIONS: usize = 8;
+
     /// Fully-wired extractor.
     pub fn new(
         id: ExtractorId,
@@ -413,10 +415,26 @@ impl LlmExtractor {
         offset: usize,
         id_base: u16,
     ) -> Vec<ExtractedItem> {
-        use brain_metadata::{CandidateRefusal, SourceSpan, MAX_DERIVED_QUESTIONS};
+        use brain_metadata::{
+            CandidateRefusal, SourceSpan, MAX_ARTIFACT_QUESTION_BYTES, MAX_DERIVED_QUESTIONS,
+        };
 
         let mut items = self.project_value(parsed);
         project_occurrences(parsed, mem, turn, self.id.raw(), &mut items);
+        if let Some(questions) = parsed.get("hyde_questions").and_then(Value::as_array) {
+            items.extend(
+                questions
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty() && text.len() <= MAX_ARTIFACT_QUESTION_BYTES)
+                    .take(Self::MAX_HYDE_QUESTIONS)
+                    .map(|text| ExtractedItem::HypotheticalQuestion {
+                        text: text.to_owned(),
+                        extractor_id: self.id.raw(),
+                    }),
+            );
+        }
         if parsed.get("questions").is_none() {
             return items;
         }
@@ -440,7 +458,11 @@ impl LlmExtractor {
                     .get("question")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|text| text.len() > 1 && text.len() <= 256 && text.ends_with('?'))
+                    .filter(|text| {
+                        text.len() > 1
+                            && text.len() <= MAX_ARTIFACT_QUESTION_BYTES
+                            && text.ends_with('?')
+                    })
                     .ok_or(CandidateRefusal::InvalidQuestion)?;
                 let quote = candidate
                     .get("answer")

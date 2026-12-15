@@ -306,7 +306,7 @@ mod tests {
                 .collect(),
         )
         .unwrap();
-        apply_space_link_in_txn(&wtxn, &batch, Lsn(1)).unwrap()
+        apply_space_link_in_txn(&wtxn, &batch, Lsn(1), db.history_retention()).unwrap()
     }
 
     #[test]

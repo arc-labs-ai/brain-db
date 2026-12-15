@@ -37,7 +37,7 @@ For high-throughput clients, recycling stream IDs is necessary; otherwise the 32
 
 The server limits concurrent active streams per connection to 1024. The number is fixed in the build, not operator-tunable; `WELCOME.server_features.max_concurrent_streams` **advertises** it so a client's budget matches what the server enforces.
 
-The cap is enforced as two independent budgets, each capped at that same number: in-flight op dispatches and active subscriptions. Over either budget the server answers `StreamLimitExceeded`.
+The cap is enforced as two independent budgets, each capped at that same number: in-flight op dispatches and pending or active subscriptions. Over either budget the server answers `StreamLimitExceeded`. The subscription budget applies per connection.
 
 ## 3. End-of-stream (EOS)
 
@@ -69,6 +69,46 @@ For `SUBSCRIBE`:
 - The request frame has EOS.
 - Server-pushed events do not have EOS — the subscription is open-ended.
 - The final EOS comes when the client sends `UNSUBSCRIBE_REQ` (on a different stream) and the server emits a final EOS-bearing frame on the original subscription stream.
+
+#### Journal events and resume
+
+`SUBSCRIBE` requires `RECALL` and its space filter must name the caller’s
+effective space. Journal notices use
+`SUBSCRIBE_EVENT` with a `journal` map containing a snake_case `type` tag and
+a `data` map.
+
+| Native `event_type` | Journal `type` | Fields in `data` |
+|---|---|---|
+| `Lifecycle` (34) | `lifecycle` | `cursor`, optional `memory_id`, `write_lsn`, `member`, `attempt`, and tagged `state` |
+| `Lagged` (35) | `lagged` | `cursor`, `first_missed`, `last_missed` |
+| `Superseded` (36) | `superseded` | `cursor`, predecessor `memory_id`, and replacement `superseded_by` |
+| `Forgotten` (1) | `forgotten` | `cursor`, forgotten `memory_id`, and `mode` (`0` soft, `1` hard) |
+| `Restored` (37) | `restored` | `cursor` and restored `memory_id` |
+
+The outer `SubscriptionEvent.memory_id` is optional, as is the inner
+`LifecycleEvent.memory_id`. CBOR omits each key when absent. A `lagged`
+notice has no `memory_id`. A `lifecycle` notice carries it in both maps when
+the journal entry resolves to a memory. `superseded`, `forgotten` and
+`restored` always carry it in both maps. Each committed FORGET that changes a
+memory's state (active to soft or hard, soft to hard) appends one `forgotten`
+notice; a repeated FORGET and WAL replay append none.
+
+- A cursor is `{generation, position}`, with a 16-byte generation and an
+  unsigned 64-bit journal position. `from_cursor` resumes strictly after
+  that position. The cursor must match the current exact-space generation
+  and be at or below the opening journal tail. With no explicit cursor,
+  `include_history: true` starts at position 0 and `false` starts at the
+  opening tail.
+- The journal retains 1,024 events per space. When the start position falls
+  behind retention, a `lagged` notice gives the inclusive missed range and
+  a cursor at `last_missed`. Refetch the affected space data after a gap.
+  An oversized journal event is skipped with a WARN and advances the cursor.
+- The unsubscribe response can include `final_cursor`, the last position
+  reached by the subscription. This can include filtered or skipped journal
+  entries.
+- Live business events, including `encoded` and `forgotten`, have their own
+  feed and carry no journal resume cursor. The native `from_cursor` applies
+  to journal delivery.
 
 ### 3.4 EOS as a contract
 
@@ -146,11 +186,8 @@ For `RECALL` and similar streaming operations, this means:
 - The server's emit-results loop yields to the runtime when the write blocks.
 - Other streams on the connection are unaffected (each is in its own runtime task).
 
-For `SUBSCRIBE`, additional rate control exists via `max_inflight`:
-
-- The subscription's `max_inflight` parameter limits how many unacked events the server has out at once.
-- The client implicitly acks events by reading them (TCP-level reading).
-- If the client lags, the server stops sending events; queued events build up server-side until either the client catches up or the queue exceeds an internal limit (and events get dropped — see [05. Operations](../05_operations/00_purpose.md) §SUBSCRIBE for the lossy-vs-lossless modes).
+For `SUBSCRIBE`, `max_inflight` is a positive request bound on the journal
+read page size. The server also clamps each page to its internal page limit.
 
 ## 7. Stream lifecycle
 

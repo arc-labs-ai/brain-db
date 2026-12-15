@@ -402,7 +402,7 @@ fn scoped_search(c: &mut Criterion) {
                     let hits = retriever
                         .retrieve(&query, SemanticScope::Memory, &config, Some(&FrameReadPath))
                         .unwrap();
-                    hits.len()
+                    hits.items().len()
                 };
                 let reason = || {
                     infer(plan.clone(), &ctx, false)

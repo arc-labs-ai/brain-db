@@ -17,6 +17,7 @@ use std::{
 
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NodeRef, SessionId, TrustTier};
 use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_index::semantic_retriever::SemanticRetrieval;
 use brain_index::{
     RankedItem, RankedItemId, SemanticError, SemanticQuery, SemanticRetriever,
     SemanticRetrieverConfig, SemanticScope, SpaceVectorSource,
@@ -573,7 +574,7 @@ impl SemanticRetriever for CityRetriever {
         scope: SemanticScope,
         config: &SemanticRetrieverConfig,
         vectors: Option<&dyn SpaceVectorSource>,
-    ) -> Result<Vec<RankedItem>, SemanticError> {
+    ) -> Result<SemanticRetrieval, SemanticError> {
         self.generation.retrieve(query, scope, config, vectors)?;
         let SemanticQuery::Vector(query) = query else {
             panic!("PLAN searches by its prepared vector");
@@ -593,7 +594,7 @@ impl SemanticRetriever for CityRetriever {
         for (index, hit) in hits.iter_mut().enumerate() {
             hit.rank = u32::try_from(index + 1).unwrap();
         }
-        Ok(hits)
+        Ok(SemanticRetrieval::new(hits, Default::default()))
     }
 
     fn vector_for(&self, id: MemoryId) -> Result<Option<[f32; VECTOR_DIM]>, SemanticError> {
@@ -890,7 +891,7 @@ impl brain_index::SemanticRetriever for SlowVectors {
         _: brain_index::SemanticScope,
         _: &brain_index::SemanticRetrieverConfig,
         _: Option<&dyn SpaceVectorSource>,
-    ) -> Result<Vec<brain_index::RankedItem>, brain_index::SemanticError> {
+    ) -> Result<SemanticRetrieval, brain_index::SemanticError> {
         let brain_index::SemanticQuery::Vector(vector) = query else {
             panic!("PLAN searches by its prepared vector");
         };
@@ -899,12 +900,15 @@ impl brain_index::SemanticRetriever for SlowVectors {
         } else {
             self.goal
         };
-        Ok(vec![brain_index::RankedItem {
-            id: brain_index::RankedItemId::Memory(id),
-            rank: 1,
-            score: 1.0,
-            snippet: None,
-        }])
+        Ok(SemanticRetrieval::new(
+            vec![brain_index::RankedItem {
+                id: brain_index::RankedItemId::Memory(id),
+                rank: 1,
+                score: 1.0,
+                snippet: None,
+            }],
+            Default::default(),
+        ))
     }
 
     fn vector_for(

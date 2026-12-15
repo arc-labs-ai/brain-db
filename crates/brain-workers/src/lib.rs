@@ -89,13 +89,14 @@ pub use workers::extractor::{
     DEFAULT_EXTRACTOR_SKIP_AUDITED,
 };
 pub use workers::frame_reclaim::FrameReclaimWorker;
+pub use workers::history_expiry::{HistoryExpiryOwner, HistoryExpiryWorker};
 pub use workers::hnsw_maint::{
     decide_action, rebuild_memory_index, Action, DisabledRebuildSource, HnswMaintenanceWorker,
     IndexStats, RebuildError, RebuildOutcome, RebuildSource, RebuildSourceError, RebuildThresholds,
 };
 pub use workers::idempotency_cleanup::{IdempotencyCleanupWorker, DEFAULT_IDEMPOTENCY_TTL};
 pub use workers::llm_cache_sweeper::LlmCacheSweeper;
-pub use workers::slot_reclaim::{SlotReclamationWorker, DEFAULT_FORGET_GRACE};
+pub use workers::slot_reclaim::SlotReclamationWorker;
 pub use workers::snapshot::{
     decide_retention, DisabledSnapshotSource, RetentionPolicy, SnapshotDesc, SnapshotId,
     SnapshotSource, SnapshotSourceError, SnapshotWorker,

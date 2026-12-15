@@ -7,8 +7,7 @@
 //! text-indexer). Only the vector's *embedding* and the graph/edge *rows*
 //! survive in their native tables; the analyzed terms are otherwise discarded
 //! once indexed. This module keeps a friendly, denormalized copy of that set
-//! in one redb table (`MEMORY_ARTIFACTS`, value = JSON of
-//! [`EncodeStageArtifact`]) so `MEMORY_INSPECT` can show any memory's full
+//! as individually sealed artifact sections so `MEMORY_INSPECT` can show any memory's full
 //! write story later, not just the one just written via the live ENCODE trace.
 //!
 //! ## The embedding is not in the bundle
@@ -37,6 +36,7 @@
 //! where no bundle can exist yet (see [`put_sync_artifact`]).
 
 use brain_core::MemoryId;
+use brain_metadata::tables::memory_artifacts::ArtifactSectionData;
 use brain_metadata::tables::memory_payload::{self, MemoryKeying};
 use brain_metadata::{MetadataDb, SubjectDataKeys};
 use brain_protocol::envelope::response::{
@@ -81,12 +81,6 @@ pub enum ArtifactError {
         #[source]
         source: redb::CommitError,
     },
-    #[error("{context}: {source}")]
-    Serialize {
-        context: &'static str,
-        #[source]
-        source: serde_json::Error,
-    },
     #[error("graph enrichment: {0}")]
     Enrichment(String),
     /// The bundle could not be sealed or opened. Coarse by design (**I5**): a
@@ -103,10 +97,6 @@ impl RedbFault for ArtifactError {
             Self::Storage { source, .. } => source.storage_fault(),
             Self::Transaction { source, .. } => source.storage_fault(),
             Self::Commit { source, .. } => source.storage_fault(),
-            // This bundle is owned by the engine; a value that cannot be
-            // serialized fails identically on every attempt and indicates a
-            // deterministic implementation defect.
-            Self::Serialize { .. } => StorageFault::Misuse,
             // The enrichment reader's taxonomy is not visible here, so an
             // unclassified failure remains retryable rather than abandoning
             // durable work on a potentially transient cause.
@@ -146,28 +136,19 @@ where
     F: FnOnce(&mut EncodeStageArtifact),
 {
     let id = MemoryId::from_be_bytes(memory_id);
-    // The whole bundle is opened and re-sealed, because a ciphertext has no
-    // field to rewrite in place. A bundle that exists and does not open
-    // refuses the merge rather than being replaced by one built from a
-    // default — a destroyed subject key must not look like a memory that had
-    // produced no artifacts.
-    let opened = memory_payload::open_artifacts_in_write(wtxn, keys, id)
+    let keying = memory_payload::keying_of_row_in_write(wtxn, id)
         .map_err(|e| ArtifactError::Payload(e.to_string()))?;
-    let mut bundle: EncodeStageArtifact = opened
-        .and_then(|b| serde_json::from_slice::<EncodeStageArtifact>(&b).ok())
-        .unwrap_or_default();
+    let mut bundle = memory_payload::artifact_outputs_in_write(wtxn, keys, &keying)
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?;
     f(&mut bundle);
-    // Structural, not documented-and-hoped-for: whatever `f` did, the stored
-    // bundle carries no embedding. A vector set here would be silently
-    // unreadable, which is a far worse failure than refusing to keep it.
-    bundle.vector.clear();
     prune_dangling_edges(&mut bundle);
-    let json = serde_json::to_string(&bundle).map_err(|source| ArtifactError::Serialize {
-        context: "artifact serialize",
-        source,
-    })?;
-    memory_payload::put_artifacts_self_scoped(wtxn, keys, id, json.as_bytes())
-        .map_err(|e| ArtifactError::Payload(e.to_string()))?;
+    memory_payload::put_artifact_sections(
+        wtxn,
+        keys,
+        &keying,
+        memory_payload::artifact_output_sections(bundle),
+    )
+    .map_err(|e| ArtifactError::Payload(e.to_string()))?;
     Ok(())
 }
 
@@ -203,21 +184,19 @@ pub fn put_sync_artifact(
     // phase reserves a fresh memory id first, so at apply time this id has no
     // bundle and no async producer has run against it — a read-modify-write
     // here would read `None` and merge nothing, on every single write.
-    let bundle = EncodeStageArtifact {
-        record: Some(record),
-        keyword_fields,
-        ..Default::default()
-    };
-    let json = serde_json::to_string(&bundle).map_err(|source| ArtifactError::Serialize {
-        context: "artifact serialize",
-        source,
-    })?;
-    memory_payload::put_artifacts_keyed(
+    if keying.memory_id() != MemoryId::from_be_bytes(memory_id) {
+        return Err(ArtifactError::Payload(
+            memory_payload::MemoryPayloadError::NoRow.to_string(),
+        ));
+    }
+    memory_payload::put_artifact_sections(
         wtxn,
         keys,
         keying,
-        MemoryId::from_be_bytes(memory_id),
-        json.as_bytes(),
+        [
+            ArtifactSectionData::Record(Some(record)),
+            ArtifactSectionData::Keywords(keyword_fields),
+        ],
     )
     .map_err(|e| ArtifactError::Payload(e.to_string()))?;
     Ok(())
@@ -508,10 +487,9 @@ pub fn read_memory_artifact(
         })?;
     let artifacts = brain_metadata::ArtifactReader::open(&rtxn, metadata.subject_keys(), scope)
         .map_err(|e| ArtifactError::Payload(e.to_string()))?;
-    Ok(artifacts
-        .get(memory_id)
-        .map_err(|e| ArtifactError::Payload(e.to_string()))?
-        .and_then(|b| serde_json::from_slice::<EncodeStageArtifact>(&b).ok()))
+    artifacts
+        .outputs(memory_id)
+        .map_err(|e| ArtifactError::Payload(e.to_string()))
 }
 
 /// Whether this memory's bundle still holds extractor-owned graph edges
@@ -533,23 +511,26 @@ pub fn artifact_holds_extractor_graph(metadata: &MetadataDb, memory_id: MemoryId
     // Self-scoped, like `merge_graph_from_committed`: the gate runs
     // post-commit inside the extractor, which holds no caller scope, and the
     // memory row is the authority on the scope its bundle is sealed under.
-    let scope = match metadata.read_txn() {
-        Ok(rtxn) => match memory_scope(&rtxn, memory_id) {
-            Ok(Some(s)) => s,
-            _ => return false,
-        },
-        Err(_) => return false,
+    let Ok(rtxn) = metadata.read_txn() else {
+        return false;
     };
-    match read_memory_artifact(metadata, scope, memory_id) {
-        Ok(Some(bundle)) => bundle.graph.is_some_and(|g| {
-            g.edges
-                .iter()
-                .any(|e| EXTRACTOR_EDGE_KINDS.contains(&e.kind.as_str()))
-        }),
-        // Absent bundle → nothing to clear. A read error is reported as
-        // "nothing there": the merge is best-effort and the caller logs, so
-        // guessing `true` would only add a doomed write txn.
-        _ => false,
+    let Ok(Some(scope)) = memory_scope(&rtxn, memory_id) else {
+        return false;
+    };
+    let Ok(reader) = brain_metadata::ArtifactReader::open(&rtxn, metadata.subject_keys(), scope)
+    else {
+        return false;
+    };
+    match reader.graph(memory_id) {
+        Ok(Some(graph)) => graph
+            .edges
+            .iter()
+            .any(|edge| EXTRACTOR_EDGE_KINDS.contains(&edge.kind.as_str())),
+        Ok(None) => false,
+        Err(error) => {
+            tracing::warn!(%error, "could not read artifact graph");
+            false
+        }
     }
 }
 
@@ -780,7 +761,7 @@ pub fn sync_record(
 mod tests {
     use super::*;
     use brain_metadata::db::MetadataReopenCause;
-    use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
+    use brain_metadata::tables::memory_artifacts::{ArtifactSection, ARTIFACT_SECTIONS_TABLE};
     use brain_protocol::envelope::response::{
         EncodeStageArtifact, EnrichedEntity, EnrichedRelation, EnrichedStatement, GraphEnrichment,
     };
@@ -854,21 +835,11 @@ mod tests {
             brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0u8; 16]),
         )
         .unwrap()
-        .get(MemoryId::from_be_bytes(id))
+        .outputs(MemoryId::from_be_bytes(id))
         .unwrap()
-        .and_then(|b| serde_json::from_slice::<EncodeStageArtifact>(&b).ok())
     }
 
-    /// The fail-open audit, artifact merge.
-    ///
-    /// `merge_memory_artifact` read the stored bundle with
-    /// `.and_then(|g| serde_json::from_str(..).ok()).unwrap_or_default()`.
-    /// With the bundle sealed, a destroyed subject key would have produced an
-    /// `Err` the `.ok()` swallowed, the merge would have started from
-    /// `EncodeStageArtifact::default()`, and the next write would have
-    /// REPLACED an erased subject's ciphertext with a fresh bundle under a
-    /// key that no longer exists — losing the only record that the row was
-    /// ever sealed.
+    /// A destroyed subject key refuses an artifact merge and retains its seal.
     #[test]
     fn a_bundle_that_does_not_open_refuses_the_merge_instead_of_starting_from_default() {
         let (_dir, mut db) = open_db();
@@ -921,9 +892,9 @@ mod tests {
         let rtxn = db.read_txn().unwrap();
         assert!(
             matches!(
-                rtxn.open_table(MEMORY_ARTIFACTS_TABLE)
+                rtxn.open_table(ARTIFACT_SECTIONS_TABLE)
                     .unwrap()
-                    .get(&id)
+                    .get(ArtifactSection::Record.key(MemoryId::from_be_bytes(id)))
                     .unwrap()
                     .expect("the row survives")
                     .value(),
@@ -1627,7 +1598,7 @@ mod tests {
         // for). Both mean "nothing was written," which is the contract here.
         let rtxn = db.read_txn().unwrap();
         assert!(
-            rtxn.open_table(MEMORY_ARTIFACTS_TABLE).is_err(),
+            rtxn.open_table(ARTIFACT_SECTIONS_TABLE).is_err(),
             "empty link set must not create the artifacts table"
         );
     }
@@ -1700,15 +1671,11 @@ mod tests {
         let a = [3u8; 16];
         let nil = [0u8; 16];
 
-        // Simulate the old writer: put a dangling edge in directly. The row
-        // names no subject, so the bundle's legal variant is the unattributed
-        // one — which is what makes writing it straight into the table a
-        // faithful stand-in for a producer that predates the seal.
+        // Seed an unattributed artifact with an unresolved graph endpoint.
         let wtxn = db.write_txn().unwrap();
         seed_row(&wtxn, id, None);
         let keying = keying_for(&wtxn, id);
         {
-            let mut table = wtxn.open_table(MEMORY_ARTIFACTS_TABLE).unwrap();
             let bundle = EncodeStageArtifact {
                 graph: Some(EncodeStageGraph {
                     nodes: vec![EncodeGraphNode {
@@ -1728,22 +1695,13 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            let json = serde_json::to_string(&bundle).unwrap();
-            // The row names no subject, so the bundle seals under the
-            // space-level payload key. Written through `seal` rather than as
-            // a plaintext value, because there is no plaintext variant.
-            table
-                .insert(
-                    &id,
-                    brain_metadata::tables::memory_payload::seal(
-                        Some(&fixture_keys()),
-                        &keying,
-                        brain_metadata::MemoryPayloadClass::Artifacts,
-                        json.as_bytes(),
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
+            memory_payload::put_artifact_sections(
+                &wtxn,
+                Some(&fixture_keys()),
+                &keying,
+                memory_payload::artifact_output_sections(bundle),
+            )
+            .unwrap();
         }
         wtxn.commit().unwrap();
         assert_eq!(read_bundle(&db, id).unwrap().graph.unwrap().edges.len(), 1);
@@ -1968,13 +1926,6 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(error.storage_fault(), expected);
         }
-
-        let serialize = ArtifactError::Serialize {
-            context: "artifact serialize",
-            source: serde_json::from_str::<String>("{").unwrap_err(),
-        };
-        assert_eq!(serialize.storage_fault(), StorageFault::Misuse);
-        assert!(serialize.to_string().contains("artifact serialize"));
 
         let enrichment = ArtifactError::Enrichment("reader failed".into());
         assert_eq!(enrichment.storage_fault(), StorageFault::Transient);

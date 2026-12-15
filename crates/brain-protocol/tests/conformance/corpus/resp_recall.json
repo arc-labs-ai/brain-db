@@ -82,6 +82,11 @@
             "event_at_unix_nanos": 7
           }
         ],
+        "matched_question": {
+          "ordinal": 2,
+          "source": "turn",
+          "text": "What does Ana like?"
+        },
         "exchange": [
           {
             "memory_id": 33059591799037110662229,
@@ -102,7 +107,7 @@
         ],
         "similarity_score": 0.0,
         "confidence": 0.0,
-        "salience": 0.0,
+        "salience_now": 0.0,
         "kind": 0,
         "space_id": [
           34,
@@ -123,8 +128,19 @@
           34
         ],
         "session_id": 1,
+        "session_ordinal": null,
+        "lifecycle": {
+          "state": "current"
+        },
+        "counts": {
+          "state": "unknown",
+          "reason": "unavailable"
+        },
+        "pipeline": {
+          "state": "unknown",
+          "reason": "unavailable"
+        },
         "created_at_unix_nanos": 0,
-        "last_accessed_at_unix_nanos": 0,
         "edges": null,
         "contributing_retrievers": [
           3
@@ -132,7 +148,6 @@
         "fused_score": 0.0,
         "rerank_score": null,
         "salience_initial": 0.0,
-        "access_count": 0,
         "lsn": 0,
         "flags": 1,
         "consolidated_at_unix_nanos": null,

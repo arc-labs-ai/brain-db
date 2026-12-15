@@ -26,8 +26,8 @@ The selector field is named `space`, not `space_id`. `space_id` is the derived 1
 
 | Family | Requests carrying `act_as` |
 |---|---|
-| Cognitive | `ENCODE`, `ENCODE_VECTOR_DIRECT`, `RECALL`, `PLAN`, `REASON`, `FORGET`, `LINK`, `UNLINK`, `MEMORY_LIST`, `MEMORY_INSPECT`, `MEMORY_FEEDBACK` |
-| Registry | `SPACE_CREATE`, `SPACE_LIST`, `SPACE_DELETE`, `SPACE_STATUS`, `SPACE_STATE`, `RECEIPT_LOOKUP`, `SESSION_CREATE`, `SESSION_LIST`, `SESSION_DELETE` |
+| Cognitive | `ENCODE`, `ENCODE_VECTOR_DIRECT`, `RECALL`, `PLAN`, `REASON`, `FORGET`, `LINK`, `UNLINK`, `MEMORY_LIST`, `MEMORY_INSPECT`, `MEMORY_FEEDBACK`, `MEMORY_GET`, `MEMORY_SIMILAR` |
+| Registry | `SPACE_CREATE`, `SPACE_LIST`, `SPACE_DELETE`, `SPACE_STATUS`, `SPACE_STATE`, `RECEIPT_LOOKUP`, `SESSION_CREATE`, `SESSION_LIST`, `SESSION_GET`, `SESSION_DELETE` |
 | LLM credential | `LLM_CREDENTIAL_PUT`, `LLM_CREDENTIAL_GET`, `LLM_CREDENTIAL_DELETE`, `LLM_CREDENTIAL_VERIFY` |
 | Schema | `SCHEMA_UPLOAD`, `SCHEMA_GET`, `SCHEMA_LIST`, `SCHEMA_VALIDATE`, `SCHEMA_REPLACE`, `SCHEMA_DROP` |
 | Entity | `ENTITY_CREATE`, `ENTITY_GET`, `ENTITY_UPDATE`, `ENTITY_RENAME`, `ENTITY_MERGE`, `ENTITY_UNMERGE`, `ENTITY_RESOLVE`, `ENTITY_LIST`, `ENTITY_TOMBSTONE` |
@@ -126,7 +126,10 @@ struct RecallRequest {
     session_filter: Option<Vec<SessionId>>,  // None = no filter
     age_bound_unix_nanos: Option<u64>,       // results must be newer than this (event time)
     as_of_record_time_unix_nanos: Option<u64>, // bi-temporal time-travel anchor; also the recency reference
-    kind_filter: Option<Vec<MemoryKind>>,    // None = all kinds
+    kinds: Vec<MemoryKind>,                  // empty = all kinds
+    speaker: Option<String>,
+    entity: Option<WireUuid>,
+    state: MemoryListStateWire,              // current by default
     salience_floor: f32,                     // [0, 1]; default 0
     include_edges: bool,                     // include each result's memory edges
     include_graph: bool,                     // opt in to bounded memory-to-memory edge expansion
@@ -152,7 +155,7 @@ Fields:
 - `session_filter` — restrict to specific sessions. `None` means every session in the caller's space.
 - `age_bound_unix_nanos` — only return memories whose event time is after this.
 - `as_of_record_time_unix_nanos` — bi-temporal **time-travel** anchor. When set, statement/relation results are resolved against the state the substrate believed at record-time `t` (`extracted_at <= t AND (record_invalidated_at IS NULL OR record_invalidated_at > t)`), and `t` also becomes the reference point for the recency-ranking decay. `None` is the current-state default. Distinct from `age_bound_unix_nanos` (an event-time lower bound).
-- `kind_filter` — restrict to specific kinds. None means all kinds.
+- `kinds`, `speaker`, `entity` and `state` restrict memory eligibility before ranking. State accepts `current`, `superseded` and `forgotten`. `forgotten` selects soft-forgotten memories before their restore deadline.
 - `salience_floor` — minimum salience for inclusion. Default 0.0.
 - `include_edges` — if true, each result carries its memory edges. Default false.
 - `include_graph` defaults to true. It enables bounded one-hop graph scoring from the top fused candidates.
@@ -246,7 +249,7 @@ struct ForgetRequest {
 }
 
 enum ForgetMode {
-    Soft,                                    // tombstone; recoverable until reclaim
+    Soft,                                    // tombstone; recoverable before restore_until
     Hard,                                    // overwrite; unrecoverable
 }
 ```
@@ -286,8 +289,9 @@ bytes) and `position` (uint64), or null. The default live start is the
 current journal tail. An explicit cursor takes precedence over
 `include_history`. The space filter must contain only the effective space ID as a 16-byte CBOR
 byte string and have at least one entry. Session, kind, similarity
-and memory filters govern ordinary change events. Lifecycle and lag records
-cover the entire authorized space. See [SUBSCRIBE](../05_operations/05_subscribe.md).
+and memory filters govern ordinary change events. The memory-ID filter also
+applies to lifecycle, superseded and restored journal entries. Lag records
+cover the authorized space. See [SUBSCRIBE](../05_operations/05_subscribe.md).
 
 ### 8. UNSUBSCRIBE_REQ (0x31)
 
@@ -414,46 +418,124 @@ Keyset-paginated enumeration of the caller's memories. Unlike `RECALL` this is n
 
 ```rust
 struct MemoryListRequest {
-    sort: MemoryListSort,                    // Created = 0 | Salience = 1 | Occurred = 2 | LastAccessed = 3
+    sort: MemoryListSort,                    // Created = 0
     dir: MemoryListDir,                      // Asc = 0 | Desc = 1
-    limit: u32,
-    cursor: Vec<u8>,                         // opaque keyset cursor; empty for the first page
+    limit: u32,                              // 1–100
+    cursor: Vec<u8>,                         // empty on the first page
     kinds: Vec<MemoryKind>,                  // empty = all kinds
-    include_tombstoned: bool,                // default false
-    time_axis: MemoryListTimeAxis,           // Created = 0 | Occurred = 1 — which clock the range applies to
-    from_unix_nanos: u64,
-    to_unix_nanos: u64,
-    salience_min: f32,
-    salience_max: f32,
-    text_contains: String,                   // empty = no substring filter
+    q: Option<String>,                       // literal lexical query
+    state: MemoryListStateWire,              // current (default), superseded, forgotten
+    pipeline: Option<MemoryListPipelineWire>, // settled, processing, failed
+    speaker: Option<String>,
+    entity: Option<WireUuid>,
+    session: Option<SessionId>,
+    ids: Vec<MemoryId>,                       // empty = all IDs; at most 100
+    created_from: Option<u64>,               // inclusive Unix nanoseconds
+    created_to: Option<u64>,                 // inclusive Unix nanoseconds
     act_as: Option<ActAs>,
 }
 ```
 
-`time_axis` is what makes the time range unambiguous: a range over `Created` filters on the server's write time, a range over `Occurred` filters on the client-supplied event time. The two are genuinely different questions and the request says which one it is asking.
+Resume with the opaque keyset token issued for the same effective scope,
+order and filters. A changed order or filter is `InvalidField(cursor)` with a
+reason beginning `stale_cursor`.
 
-The cursor is opaque and keyset-based (not an offset), so a page is stable under concurrent writes. Clients MUST treat it as bytes and MUST NOT construct one. For MEMORY_LIST, graph
-and claims pagination, resume with a token issued for the same scoped request.
-Start at the first page after a coordinated reset.
+### MEMORY_GET (0x002B / 0x00AB)
+
+The request has `memory_id` and optional `act_as`. The response contains
+`memory` (a list row), `text_len`, `lsn`, `stored_at`, optional
+`occurred_at`, `supersedes` and `superseded_by`, and a `pipeline` wrapped
+in `Known`. Pipeline detail contains `settled` and `stages`. Each stage
+record includes `stage`, `state`, `attempt` and nullable `at`. A failed
+stage includes `cause`.
+
+### SESSION_GET (0x002C / 0x00AC)
+
+The request has `session_id` and optional `act_as`. The response is one
+`SessionView` with `session_id`, `created_at_unix_nanos`,
+`last_active_unix_nanos`, optional `title` and exact `memory_count`.
+
+### MEMORY_SIMILAR (0x002D / 0x00AD)
+
+The request has `memory_id`, optional `limit` and `min_score`,
+`same_speaker` (default false) and optional `act_as`. The response contains
+`items` (each a `memory` list row and cosine `score`) and `incomplete`.
+Items form a ranked prefix that fits in the response frame. `incomplete` is
+true when the scan leaves rows unvisited or the frame budget cuts the prefix.
 
 ### 28. MEMORY_INSPECT_REQ (0x28)
 
 ```rust
 struct MemoryInspectRequest {
     memory_id: MemoryId,
+    section_limit: Option<u32>,
+    as_of: Option<u64>,
+    include: Vec<MemoryInspectInclude>,       // optional entries: vector
     act_as: Option<ActAs>,
 }
 ```
 
-Returns the durable write-artifact bundle for one memory, so **any** memory can be inspected in the per-stage view — not only the one just written via `ENCODE(wait: derived)`. Read-only.
+`section_limit` defaults to 50 and accepts 1–200. Engine maxima are 200
+each for statements, entities and relations, 256 per link direction, 64
+questions, 512 keyword terms, 5 indexing rows and 3 exchange members.
+The read returns the available anatomy of one memory. Missing, foreign or
+forgotten memories return `MemoryNotFound`. See the
+[record-time and section limits](../05_operations/03_read_pipeline.md#memory-inspect-record-time).
 
-Three outcomes, deliberately kept apart:
+### Native memory lifecycle frames
 
-- **The memory exists and its bundle is populated** — success, with the artifact filled in.
-- **The memory exists but no bundle has been written yet** — success, with an *empty* artifact. The bundle is populated incrementally by the write path and the async workers, so a freshly-acked write legitimately has nothing in it yet.
-- **The memory does not exist, belongs to another `(namespace, space)`, or has been forgotten** — `MemoryNotFound`. A tombstoned memory is gone for this verb exactly as it is for `RECALL` and for `MEMORY_LIST`; answering a forgotten memory with an empty-artifact success would collide with the second case above, which is the one condition this response shape exists to express.
+All five requests carry `memory_id` and may carry `act_as`. The effective
+caller acts in one existing (namespace, space). A missing or foreign memory
+returns `MemoryNotFound`. The normal request and response envelopes apply.
 
-A foreign-tenant id is deliberately indistinguishable from a missing one.
+| Operation | Request / response | Effective grant | Additional request fields | Response fields |
+|---|---|---|---|---|
+| MEMORY_HISTORY | 0x0035 / 0x00B5 | RECALL | `limit` (default 50), `cursor?` | `items`, `next_cursor?`, `truncated_before?` |
+| MEMORY_RELATED | 0x0036 / 0x00B6 | RECALL | `limit` (default 5), `group?`, `cursor?` | `groups` |
+| MEMORY_SUPERSEDE | 0x0037 / 0x00B7 | ENCODE and FORGET | `text`, `session_id`, `speaker?`, `occurred_at_unix_nanos?` | `memory_id` (replacement), `superseded_id`, `lsn`, `pending_stages` |
+| RESTORE | 0x0038 / 0x00B8 | FORGET | — | `memory_id`, `outcome` (`restored` or `already_active`) |
+| REEXTRACT | 0x0039 / 0x00B9 | ENCODE | — | `memory_id`, `outcome` (`queued` or `already_extracted`), `write_lsn` |
+
+Both page limits are integers from 1 through 100. Cursors are opaque. Omit
+the request cursor for the first page. The response omits an exhausted
+`next_cursor`. A related continuation requires its original `group`.
+
+History entries carry `at` (Unix nanoseconds), `change`, and optional
+`object_id`, `by_memory` and `actor`. The change tags are `stored`,
+`fact_added`, `fact_superseded`, `fact_retracted`, `relation_added`,
+`relation_superseded`, `linked`, `unlinked`, `superseded`, `forgotten`,
+`restored` and `reextracted`. The trim watermark `truncated_before` is
+expressed in Unix nanoseconds. Each related group carries `group`, `count`,
+`items` and optional `next_cursor`. An item carries a `memory` list row
+and optional `via` evidence ID. See the
+[history and related read guarantees](../05_operations/03_read_pipeline.md#memory-history-and-related-reads).
+
+ENCODE and MEMORY_SUPERSEDE accept optional `client_request_id` on the
+request envelope. It is opaque UTF-8 text of 1–128 bytes. Write replay uses
+the envelope's `idempotency_key`. Lifecycle conflicts use the
+[typed error detail](07_error_handling.md#named-memory-lifecycle-conflicts).
+
+RESTORE and REEXTRACT take their request identity from the operation key:
+the envelope's `idempotency_key`, or the server request ID when the key is
+absent. The request is the memory ID and the effective subject in the
+exact (namespace, space). A retry with the same key and the same request
+returns the recorded response, including `already_active`,
+`already_extracted` and an already queued `queued`, with `replayed=true` in
+the receipt. The same key with a different request, or with a recorded
+response no longer held, is refused with `IdempotencyConflict`. A recorded
+response expires with the transaction receipt that recorded it. Bulk
+re-extract selectors and an operator restore without a caller record no
+response. See the [replay check](../../crates/brain-server/src/shard/space_operations/admin.rs#L128)
+and [response store](../../crates/brain-metadata/src/space_txn_receipt.rs#L111).
+
+See the [payload definitions](../../crates/brain-protocol/src/ops/memory.rs#L613),
+[request envelope](../../crates/brain-protocol/src/envelope/meta.rs#L75),
+[grant mapping](../../crates/brain-ops/src/dispatch.rs#L749), and canonical
+corpus examples for [history](../../crates/brain-protocol/tests/conformance/corpus/resp_memory_history.json),
+[related](../../crates/brain-protocol/tests/conformance/corpus/resp_memory_related.json),
+[supersede](../../crates/brain-protocol/tests/conformance/corpus/req_memory_supersede.json),
+[restore](../../crates/brain-protocol/tests/conformance/corpus/resp_memory_restore.json),
+and [re-extract](../../crates/brain-protocol/tests/conformance/corpus/resp_memory_reextract.json).
 
 ### 28a. MEMORY_FEEDBACK_REQ (0x29)
 
@@ -529,6 +611,7 @@ The space registry. **Non-admin**, scoped to the caller's `(namespace, space)`. 
 struct SpaceCreateRequest {
     metadata: Option<Vec<u8>>,               // opaque caller blob (quota hints, labels)
     act_as: Option<ActAs>,
+    extraction: ExtractionMode,
 }
 
 struct SpaceListRequest {
@@ -542,6 +625,10 @@ struct SpaceDeleteRequest {
 ```
 
 `SPACE_CREATE` is idempotent: a create for an existing space returns the existing row with `created = false`, and a retry with the envelope idempotency key that created the space returns the original answer, `created = true`. A space must be created with `SPACE_CREATE` before any memory read or write in it; a read or write in a space never created is refused with `InvalidArgument` (code 64, `0x0040`) and the message "space not found". No write creates a space.
+
+`extraction` accepts `enabled` or `disabled` and defaults to `enabled` when
+omitted. The mode is fixed for the lifetime of the space. A replay with a
+different mode fails with `InvalidField(extraction)`.
 
 `SPACE_DELETE` is GDPR erasure of the caller's effective space: every row under `(namespace, space)` is removed, hard and immediately. There is no soft mode.
 
@@ -570,13 +657,18 @@ struct SessionDeleteRequest {
 
 `SESSION_CREATE` is idempotent. `SESSION_LIST` returns one space's sessions newest-first by `last_active`. The default session (`session_id = 0`) is **non-deletable**.
 
-These are the tenant-facing registry ops, and they are the only session surface that works: `SESSION_CREATE` carries the optional `title` and is `act_as`-aware. Sessions cannot be renamed through either interface.
+The tenant-facing session registry includes `SESSION_GET`. `SESSION_CREATE` carries the optional `title` and is `act_as`-aware.
 
 ### SPACE_STATE (0x007D / 0x00FD)
 
 The request selects the effective space using optional `act_as`. The
 response reports counts and logical live bytes in the four store classes,
-with the current stats epoch. Records measure encoded memory values,
+with the current stats epoch. Census facets are `counts` (`memories`,
+`entities`, `relations`, `sessions`, `statements`, `forgotten`) and
+`by_kind` (`episodic`, `semantic`, `consolidated`). Each facet value
+is `exact` with a count or `unindexed`. The forgotten count covers
+soft-forgotten memories whose restore deadline is still in the future.
+Records measure encoded memory values,
 vectors measure stored embedding bytes, lexical measures indexed UTF-8 text,
 and graph measures encoded entity and relation rows. Rebuilding statistics
 report `unknown/rebuilding`. Missing or corrupt statistics report
@@ -888,21 +980,24 @@ struct MemoryResult {
     memory_id: MemoryId,
     text: String,                            // empty unless include_text = true
     matched_statements: Vec<MatchedStatement>,
+    matched_question: Option<MatchedQuestion>,
     exchange: Vec<ExchangeMember>,
     similarity_score: f32,                   // raw cosine similarity
     confidence: f32,                         // calibrated confidence in [0, 1]
-    salience: f32,                           // current salience
+    salience_now: f32,                       // current salience
     kind: MemoryKind,
     space_id: SpaceId,
     session_id: SessionId,
+    session_ordinal: Option<u64>,
+    lifecycle: MemoryLifecycleWire,
+    counts: Known<MemoryRowCounts>,
+    pipeline: MemoryPipelineWire,
     created_at_unix_nanos: u64,              // server write time
-    last_accessed_at_unix_nanos: u64,
     edges: Option<Vec<EdgeView>>,            // None unless include_edges = true
     contributing_retrievers: Vec<RetrieverName>,  // which lanes surfaced this item
     fused_score: f32,                        // the post-fusion score it was ranked on
     rerank_score: Option<f32>,               // None when rerank is disabled
     salience_initial: f32,
-    access_count: u32,
     lsn: u64,
     flags: u32,
     consolidated_at_unix_nanos: Option<u64>,
@@ -941,7 +1036,12 @@ encoded map. The array is empty when there is no statement evidence. The
 exact-space path projects at most four distinct matched statements per memory
 and can return fewer when its text allowance runs out.
 
-`exchange` is required. It follows `matched_statements` in the encoded map.
+`matched_question` follows `matched_statements` in the encoded map. Its value
+is CBOR null or a map with `ordinal` (uint32), `source` (`hyde` or `turn`)
+and `text`. Traced hits carry the same value. See
+[post-ranking question selection](../05_operations/03_read_pipeline.md#matched-question).
+
+`exchange` is required and follows `matched_question`.
 Its one to three members appear in session apply order. Exactly one has
 `matched: true` and the same memory ID as the hit. Unknown event times and
 speaker names are CBOR null. Total nested text is capped at 2,048 UTF-8 bytes
@@ -1174,6 +1274,7 @@ struct ForgetResponse {
     memory_id: MemoryId,
     was_already_forgotten: bool,             // idempotent retry case
     edges_removed: u32,                      // outgoing edges that were cleaned up
+    restore_until: Option<u64>,              // Unix nanoseconds, null for hard forget
 }
 ```
 
@@ -1186,7 +1287,7 @@ encoded as the body below.
 ```rust
 struct SubscriptionEvent {
     event_type: EventType,
-    memory_id: MemoryId,
+    memory_id: Option<MemoryId>,             // omitted when the event has no known memory
     session_id: SessionId,
     text: String,                            // present for Encoded events
     kind: MemoryKind,
@@ -1198,7 +1299,7 @@ struct SubscriptionEvent {
     stage_kind: Option<StageKind>,            // populated only for StageCompleted
     stage_outcome: Option<StageOutcome>,      // populated only for StageCompleted
     stage_payload: Option<StagePayload>,      // populated only for StageCompleted
-    journal: Option<SubscriptionJournalEvent>, // present for Lifecycle and Lagged
+    journal: Option<SubscriptionJournalEvent>, // present for Lifecycle, Lagged, Superseded and Restored
 }
 
 #[repr(u8)]
@@ -1234,6 +1335,8 @@ enum EventType {
     EdgeSuperseded = 33,
     Lifecycle = 34,
     Lagged = 35,
+    Superseded = 36,
+    Restored = 37,
 }
 ```
 
@@ -1264,7 +1367,7 @@ S → C  0x00B0  stream=7  EOS clear
 
 S → C  0x00B0  stream=7  EOS clear
        {
-         "event_type": 35, "memory_id": 0, "session_id": 0, "text": "",
+         "event_type": 35, "session_id": 0, "text": "",
          "kind": 0, "salience": 0.0, "timestamp_unix_nanos": 0, "lsn": 0,
          "graph_payload": null, "edge_payload": null, "stage_kind": null,
          "stage_outcome": null, "stage_payload": null,
@@ -1275,15 +1378,63 @@ S → C  0x00B0  stream=7  EOS clear
        }
 ```
 
-A lifecycle event uses the same outer defaults, with `event_type: 34`
-and this example `journal` value for the next retained record:
+A lifecycle event uses the same outer defaults, with `event_type: 34`,
+the memory ID at the top level, and this `journal` value for the next retained record.
 
 ```text
 {"type": "lifecycle", "data": {
   "cursor": {"generation": h'11111111111111111111111111111111', "position": 19},
+  "memory_id": 554597137599862185103829565440,
   "write_lsn": 450, "member": 0, "attempt": 0, "state": {"state": "accepted"}
 }}
 ```
+
+For a lifecycle entry with no known memory, omit `memory_id` from both the
+outer map and `journal.data`. A lagged event also omits `memory_id`.
+
+A superseded notice (`event_type: 36`) and a restored notice (`event_type: 37`)
+both repeat the affected memory ID at the top level. Their `journal` values
+have the following shape.
+
+```text
+{"type": "superseded", "data": {
+  "cursor": {"generation": h'11111111111111111111111111111111', "position": 20},
+  "memory_id": 554597137599862185103829565440,
+  "superseded_by": 554597137599862466578806276096
+}}
+{"type": "restored", "data": {
+  "cursor": {"generation": h'11111111111111111111111111111111', "position": 21},
+  "memory_id": 554597137599862185103829565440
+}}
+```
+
+The `SubscriptionJournalEvent` map uses a snake_case `type` tag and a
+`data` map. The payload layouts are defined in
+[`ops/subscribe.rs`](../../crates/brain-protocol/src/ops/subscribe.rs#L139).
+
+| `type` | `data` layout | Meaning |
+| --- | --- | --- |
+| `lifecycle` | `LifecycleEvent { cursor: SubscriptionCursor, memory_id: Option<MemoryId>, write_lsn: u64, member: u32, attempt: u64, state: LifecycleState }` | Records a write pipeline transition or a durable history change. |
+| `lagged` | `LaggedEvent { cursor: SubscriptionCursor, first_missed: u64, last_missed: u64 }` | Reports an inclusive range of missed journal positions. |
+| `superseded` | `SupersededEvent { cursor: SubscriptionCursor, memory_id: MemoryId, superseded_by: MemoryId }` | Identifies the memory replaced and the memory that replaces it. |
+| `restored` | `RestoredEvent { cursor: SubscriptionCursor, memory_id: MemoryId }` | Identifies a forgotten memory that became active again. |
+
+`LifecycleState` is itself a map with a snake_case `state` tag. Its fields sit
+alongside that tag.
+
+| `state` | Additional fields | Meaning |
+| --- | --- | --- |
+| `accepted` | — | The pipeline accepted the write. |
+| `repair_started` | — | A new attempt began for the same write. |
+| `queued` | `obligation: LifecycleObligation` | The obligation is waiting to run. |
+| `started` | `obligation: LifecycleObligation` | The obligation started running. |
+| `retrying` | `obligation: LifecycleObligation` | The obligation returned to the queue. |
+| `completed` | `obligation: LifecycleObligation, count: u64` | The obligation completed and reported its result count. |
+| `skipped` | `obligation: LifecycleObligation` | The obligation reached a terminal state without running. |
+| `replaced` | `obligation: LifecycleObligation, replacement: LifecycleObligation` | A replacement took over the obligation. |
+| `failed` | `stage: LifecycleStage, cause: LifecycleFailureCause` | The attempt ended with an unrepaired stage failure. |
+| `settled` | — | The attempt ended with all required work complete. |
+| `history_changed` | `ordinal: u16` | Records a durable change at the given memory history ordinal. |
 
 If the request instead names another generation, the server replies on
 stream 7 with `ERROR` (0x00FF), EOS, and `InvalidArgument` (code 64).
@@ -1295,7 +1446,7 @@ EOS set and an empty payload. See [lifecycle states and payloads](../05_operatio
 
 For cognitive events (`Encoded`, `Forgotten`, `Reclaimed`, `KindChanged`), `graph_payload` is `None`. The standard fields (`memory_id`, `session_id`, `kind`, `salience`, `text`) carry the event-specific data.
 
-For typed-graph events, the standard fields are zero-filled where they don't apply (e.g. `memory_id = MemoryId::zero()` for `EntityCreated`), and the typed `GraphEventPayload` carries the event-specific data:
+For typed-graph events, omit `memory_id` when the event has no known memory. The typed `GraphEventPayload` carries the event-specific data:
 
 ```rust
 enum GraphEventPayload {
@@ -1385,13 +1536,13 @@ struct EdgeEventPayload {
 ```rust
 struct UnsubscribeResponse {
     target_stream_id: u32,                   // the stream that was unsubscribed
-    final_cursor: Option<SubscriptionCursor>, // last journal position queued for delivery
+    final_cursor: Option<SubscriptionCursor>, // last journal position queued or consumed
 }
 ```
 
 The response envelope precedes the body, which carries a nullable
-`final_cursor`. Null means no
-journal frame was queued for delivery. The targeted subscription's stream
+`final_cursor`. Null means no journal position was queued for delivery or
+consumed without a frame. The targeted subscription's stream
 gets a separate empty EOS frame.
 
 ### 45. TXN_BEGIN_RESP (0xC0)
@@ -1479,36 +1630,31 @@ struct UnlinkResponse {
 
 ### 62. MEMORY_LIST_RESP (0xA7)
 
-One frame per request, keyset-paginated: the frame carries one page plus `next_cursor`, and the next page is a fresh request. Not a stream.
+Each request returns one page and an opaque `next_cursor`, empty at
+exhaustion. `total` is tagged by `exactness` (`exact`, `estimate` or
+`unknown`). Exact and estimated totals carry `value` (uint64).
+`scanned_through` is present when the visit budget stops the scan and
+reports the last visited creation time in Unix nanoseconds.
 
 ```rust
-struct MemoryListResponseFrame {
-    items: Vec<MemoryListItem>,
-    next_cursor: Vec<u8>,                    // empty when the listing is exhausted
-    cumulative_count: u32,
-    is_final: bool,
-}
-
 struct MemoryListItem {
     memory_id: MemoryId,
     space_id: SpaceId,
     session_id: SessionId,
+    session_ordinal: Option<u64>,
+    speaker: Option<String>,
     text: String,
     kind: u8,
-    state: u8,                               // live / tombstoned
+    lifecycle: MemoryLifecycleWire,
     created_at_unix_nanos: u64,
     occurred_at_unix_nanos: u64,
-    last_accessed_at_unix_nanos: u64,
-    salience: f32,
-    access_count: u32,
-    source_request_id: [u8; 16],             // the ENCODE request that produced the row
-    statement_count: u32,
-    entity_count: u32,
-    relation_count: u32,
+    salience_now: f32,
+    salience_initial: f32,
+    counts: Known<MemoryRowCounts>,
+    pipeline: MemoryPipelineWire,
+    source: Option<MemorySourceWire>,
 }
 ```
-
-The three derivation counts let a listing show at a glance which memories were actually grounded into the typed graph and which landed as bare text.
 
 ### 63. MEMORY_INSPECT_RESP (0xA8)
 
@@ -1516,31 +1662,29 @@ The three derivation counts let a listing show at a glance which memories were a
 struct MemoryInspectResponse {
     memory_id: MemoryId,
     text: String,
-    artifact: EncodeStageArtifact,           // the same bundle shape as EncodeTrace's per-stage artifact (§37.1)
-    edges: Vec<MemoryEdgeWire>,
-    edge_total_count: Option<u32>,           // edges anchored at this memory, both directions, counted before the cap; absent when the server does not report a total
-    edges_truncated: bool,                   // set when `edges` carries only part of that set
+    artifact: EncodeStageArtifact,
+    links: MemoryInspectSection<MemoryEdgeWire>,
+    statements: Option<MemoryInspectSection<InspectStatementWire>>,
+    entities: Option<MemoryInspectSection<InspectEntityWire>>,
+    relations: Option<MemoryInspectSection<InspectRelationWire>>,
+    questions: Option<MemoryInspectSection<InspectQuestionWire>>,
+    keywords: Option<MemoryInspectSection<InspectKeywordWire>>,
+    indexing: Option<MemoryInspectSection<InspectIndexWire>>,
+    exchange: Option<MemoryInspectSection<ExchangeMember>>,
+    pending: Vec<MemoryInspectSectionName>,
 }
 
-struct MemoryEdgeWire {
-    kind: EdgeKind,
-    direction: EdgeDirection,                // Outgoing = 0 | Incoming = 1
-    peer: MemoryId,
-    weight: f32,
-    created_at_unix_nanos: u64,
-    annotation: Option<String>,
+struct MemoryInspectSection<T> {
+    rows: Vec<T>,
+    total: Option<u64>,
+    truncated: bool,
 }
 ```
 
-`edges` carries **both directions**, each tagged. An inspect that returned only outgoing edges would not answer "what points at this memory?", which is most of what the edge view is for.
-
-`edges` is capped at **256 per direction**, so a memory with a large edge set stays inspectable rather than growing a response past the frame ceiling on a verb with no client knob. `edge_total_count` is the count before the cap and `edges_truncated` says whether the view is partial, so a caller can tell "this memory has two edges" from "two of this memory's edges are shown". Both fields carry a serde default because a client built after these fields exist must still be able to read a response from a server built before them — a missing key costs the caller the entire response, not just the field. The count is an `Option` so "the server did not report a total" stays distinct from "this memory has no edges", while `edges_truncated` defaults to `false` because silence about truncation does mean the view is whole. The complete enumeration is `GRAPH_FETCH`, which paginates.
-
-The budget is spent per direction rather than across the pair. A single combined cap consumed in walk order would answer a heavily-linked memory with an all-outgoing list and let a reader conclude it has no incoming edges at all.
-
-`annotation` is a per-edge label the wire type permits and no write path sets on a memory↔memory edge. The annotated edges the extractor writes are `Mentions` edges anchored on entities, which this view does not carry. The field is present because the edge record carries it, not because this verb populates it.
-
-There is no `found: bool` on this response. An absent, foreign or forgotten memory is `MemoryNotFound`; an empty `artifact` means the bundle has not been written yet.
+Link rows carry `kind`, `direction`, `peer`, `weight`,
+`created_at_unix_nanos` and optional `annotation`. The links section
+combines incoming and outgoing rows. For the complete map definitions see
+[the native inspect payloads](../../crates/brain-protocol/src/ops/memory.rs#L1155).
 
 ### 63a. MEMORY_FEEDBACK_RESP (0xA9)
 
@@ -1726,6 +1870,7 @@ struct ErrorDetails {
     field: Option<String>,                   // which field was invalid (for validation errors)
     expected: Option<String>,                // expected value (for validation)
     actual: Option<String>,                  // actual value
+    lifecycle_reason: Option<MemoryLifecycleReason>, // omitted outside lifecycle conflicts
 }
 ```
 

@@ -1,7 +1,7 @@
 //! A space derivation record belongs to one physical generation. It carries
-//! 1..=[`MAX_DERIVATIONS_PER_RECORD`] derivations of that generation, each one
-//! memory's extracted graph or one requested graph write, as a body sealed
-//! under its entry subject's key; this layer never interprets a body. Every
+//! 1..=[`MAX_DERIVATIONS_PER_RECORD`] entries for that generation. Graph writes
+//! carry opaque bodies sealed under their entry subject's key. Question
+//! publication settlements carry a memory, committed revision and outcome. Every
 //! entry shares the record's derivation time and LSN. Replay applies the
 //! entries only through that generation's owner, all of them or none.
 
@@ -17,6 +17,46 @@ const MARKER: &[u8] = b"space-native-derivation\0";
 const SCHEMA: u8 = 2;
 const ORIGIN_EXTRACTION: u8 = 0;
 const ORIGIN_REQUEST: u8 = 1;
+const ORIGIN_QUESTION_PUBLICATION_SETTLEMENT: u8 = 2;
+
+/// Durable outcome of publishing the questions for one committed revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionPublicationSettlementOutcome {
+    Published,
+    Failed(QuestionPublicationFailureCode),
+}
+
+/// Failure codes stored with question publication settlements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum QuestionPublicationFailureCode {
+    PermanentProviderFailure = 1,
+    RetryExhausted = 2,
+    PublicationFailed = 3,
+    InvalidData = 4,
+}
+
+impl QuestionPublicationSettlementOutcome {
+    fn code(self) -> u8 {
+        match self {
+            Self::Published => 0,
+            Self::Failed(cause) => cause as u8,
+        }
+    }
+
+    fn decode(code: u8) -> Result<Self, SpaceDerivationPayloadError> {
+        use QuestionPublicationFailureCode as Cause;
+        let cause = match code {
+            0 => return Ok(Self::Published),
+            1 => Cause::PermanentProviderFailure,
+            2 => Cause::RetryExhausted,
+            3 => Cause::PublicationFailed,
+            4 => Cause::InvalidData,
+            n => return Err(SpaceDerivationPayloadError::UnknownSettlementOutcome(n)),
+        };
+        Ok(Self::Failed(cause))
+    }
+}
 
 /// The most derivations one record carries.
 pub const MAX_DERIVATIONS_PER_RECORD: usize = 16;
@@ -31,7 +71,7 @@ const HEADER_LEN: usize = MARKER.len() + 1 + 48 + 4 + 8 + 2;
 
 const _: () = assert!(MAX_DERIVATION_RECORD_BYTES <= MAX_PAYLOAD as usize);
 
-/// What produced a derivation: the background extraction of one memory, or one caller request.
+/// What produced a derivation entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpaceDerivationOrigin {
     Extraction {
@@ -41,6 +81,11 @@ pub enum SpaceDerivationOrigin {
         request_id: RequestId,
         request_hash: [u8; 32],
     },
+    QuestionPublicationSettlement {
+        memory_id: MemoryId,
+        revision: u64,
+        outcome: QuestionPublicationSettlementOutcome,
+    },
 }
 
 impl SpaceDerivationOrigin {
@@ -48,21 +93,26 @@ impl SpaceDerivationOrigin {
         1 + match self {
             Self::Extraction { .. } => 16,
             Self::Request { .. } => 16 + 32,
+            Self::QuestionPublicationSettlement { .. } => 16 + 8 + 1,
         }
     }
 
-    /// The identity a generation records the origin under: the memory, or the
-    /// request id whatever its digest.
+    /// The batch identity is the origin tag and its memory or request id.
     fn key(self) -> (u8, [u8; 16]) {
         match self {
             Self::Extraction { memory_id } => (ORIGIN_EXTRACTION, memory_id.to_be_bytes()),
             Self::Request { request_id, .. } => (ORIGIN_REQUEST, *request_id.0.as_bytes()),
+            Self::QuestionPublicationSettlement { memory_id, .. } => (
+                ORIGIN_QUESTION_PUBLICATION_SETTLEMENT,
+                memory_id.to_be_bytes(),
+            ),
         }
     }
 }
 
-/// One derivation of a record. An entry guarantees a non-nil origin, a
-/// subject that is never the knowledge base, and a non-empty sealed body.
+/// One derivation of a record with a non-nil origin. Graph writes have a
+/// non-empty sealed body and cannot name the knowledge base as their subject.
+/// Settlements name a nonzero revision and carry only their outcome.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpaceDerivationEntry {
     origin: SpaceDerivationOrigin,
@@ -86,6 +136,9 @@ impl SpaceDerivationEntry {
             SpaceDerivationOrigin::Request { request_hash, .. } if request_hash == [0; 32] => {
                 return Err(SpaceDerivationPayloadError::ZeroDigest);
             }
+            SpaceDerivationOrigin::QuestionPublicationSettlement { .. } => {
+                return Err(SpaceDerivationPayloadError::SettlementHasNoBody);
+            }
             _ => {}
         }
         if subject == Some([0; 16]) {
@@ -100,17 +153,47 @@ impl SpaceDerivationEntry {
             sealed_body,
         })
     }
+
+    pub fn question_publication_settlement(
+        memory_id: MemoryId,
+        revision: u64,
+        outcome: QuestionPublicationSettlementOutcome,
+    ) -> Result<Self, SpaceDerivationPayloadError> {
+        if memory_id.is_null() {
+            return Err(SpaceDerivationPayloadError::NilMemory);
+        }
+        if revision == 0 {
+            return Err(SpaceDerivationPayloadError::ZeroSettlementRevision);
+        }
+        Ok(Self {
+            origin: SpaceDerivationOrigin::QuestionPublicationSettlement {
+                memory_id,
+                revision,
+                outcome,
+            },
+            subject: None,
+            sealed_body: Vec::new(),
+        })
+    }
     pub fn origin(&self) -> SpaceDerivationOrigin {
         self.origin
     }
-    /// The subject whose key seals the body. `None` seals it under the space payload key.
+    /// The subject whose key seals a graph body. A graph body with no subject
+    /// uses the space payload key.
     pub fn subject(&self) -> Option<[u8; 16]> {
         self.subject
     }
+    /// The sealed graph body. Settlement entries have an empty slice.
     pub fn sealed_body(&self) -> &[u8] {
         &self.sealed_body
     }
     fn encoded_len(&self) -> usize {
+        if matches!(
+            self.origin,
+            SpaceDerivationOrigin::QuestionPublicationSettlement { .. }
+        ) {
+            return self.origin.encoded_len();
+        }
         self.origin.encoded_len()
             + 1
             + if self.subject.is_some() { 16 } else { 0 }
@@ -131,6 +214,17 @@ impl SpaceDerivationEntry {
                 out.extend_from_slice(request_id.0.as_bytes());
                 out.extend_from_slice(&request_hash);
             }
+            SpaceDerivationOrigin::QuestionPublicationSettlement {
+                memory_id,
+                revision,
+                outcome,
+            } => {
+                out.push(ORIGIN_QUESTION_PUBLICATION_SETTLEMENT);
+                out.extend_from_slice(&memory_id.to_be_bytes());
+                out.extend_from_slice(&revision.to_le_bytes());
+                out.push(outcome.code());
+                return;
+            }
         }
         out.push(u8::from(self.subject.is_some()));
         if let Some(subject) = self.subject {
@@ -148,6 +242,12 @@ impl SpaceDerivationEntry {
                 request_id: RequestId(Uuid::from_bytes(r.a16()?)),
                 request_hash: r.a32()?,
             },
+            ORIGIN_QUESTION_PUBLICATION_SETTLEMENT => {
+                let memory_id = MemoryId::from_be_bytes(r.a16()?);
+                let revision = r.u64()?;
+                let outcome = QuestionPublicationSettlementOutcome::decode(r.u8()?)?;
+                return Self::question_publication_settlement(memory_id, revision, outcome);
+            }
             n => return Err(SpaceDerivationPayloadError::UnknownOrigin(n)),
         };
         let subject = match r.u8()? {
@@ -357,6 +457,12 @@ pub enum SpaceDerivationPayloadError {
     Schema(u8),
     #[error("unknown space derivation origin tag {0}")]
     UnknownOrigin(u8),
+    #[error("unknown question publication settlement outcome {0}")]
+    UnknownSettlementOutcome(u8),
+    #[error("question publication settlement revision is zero")]
+    ZeroSettlementRevision,
+    #[error("question publication settlements cannot carry a sealed body")]
+    SettlementHasNoBody,
     #[error("space derivation in the system namespace")]
     SystemNamespace,
     #[error("space derivation time is zero")]
@@ -523,6 +629,85 @@ mod tests {
             WalRecord::decode_one(&frame),
             Err(WalRecordError::CrcMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn memories_question_publication_settle_entry() {
+        use QuestionPublicationFailureCode as Cause;
+        use QuestionPublicationSettlementOutcome as Outcome;
+        use SpaceDerivationPayloadError as Error;
+
+        const REVISION_AT: usize = ENTRY_AT + 1 + 16;
+        const OUTCOME_AT: usize = REVISION_AT + 8;
+        let memory_id = MemoryId::pack(7, 9, 1);
+        let revision = 0x0102_0304_0506_0708;
+        for (code, outcome) in [
+            (0, Outcome::Published),
+            (1, Outcome::Failed(Cause::PermanentProviderFailure)),
+            (2, Outcome::Failed(Cause::RetryExhausted)),
+            (3, Outcome::Failed(Cause::PublicationFailed)),
+            (4, Outcome::Failed(Cause::InvalidData)),
+        ] {
+            let settlement =
+                SpaceDerivationEntry::question_publication_settlement(memory_id, revision, outcome)
+                    .unwrap();
+            let payload = record(vec![settlement, entry(extraction(9), None)]);
+            let mut wal = payload.wal_record();
+            wal.lsn = Lsn(12);
+            let mut frame = wal.encode();
+            let DecodeOutcome::Record {
+                record: decoded, ..
+            } = WalRecord::decode_one(&frame).unwrap()
+            else {
+                panic!("a whole frame decodes to one record");
+            };
+            assert_eq!(decoded.kind, WalRecordKind::SpaceDerivation);
+            assert_eq!(decoded.payload[ENTRY_AT], 2);
+            assert_eq!(
+                &decoded.payload[ENTRY_AT + 1..REVISION_AT],
+                &memory_id.to_be_bytes()
+            );
+            assert_eq!(
+                &decoded.payload[REVISION_AT..OUTCOME_AT],
+                &revision.to_le_bytes()
+            );
+            assert_eq!(decoded.payload[OUTCOME_AT], code);
+            assert_eq!(
+                SpaceDerivationPayload::decode(&decoded.payload).unwrap(),
+                payload
+            );
+
+            frame[FRAME_HEADER + OUTCOME_AT] ^= 1;
+            assert!(matches!(
+                WalRecord::decode_one(&frame),
+                Err(WalRecordError::CrcMismatch { .. })
+            ));
+
+            let mut bad = decoded.payload;
+            for len in ENTRY_AT..=OUTCOME_AT {
+                assert!(matches!(
+                    SpaceDerivationPayload::decode(&bad[..len]),
+                    Err(Error::Truncated)
+                ));
+            }
+            bad[OUTCOME_AT] = 5;
+            assert!(matches!(
+                SpaceDerivationPayload::decode(&bad),
+                Err(Error::UnknownSettlementOutcome(5))
+            ));
+            bad[OUTCOME_AT] = code;
+            bad[REVISION_AT..OUTCOME_AT].fill(0);
+            assert!(matches!(
+                SpaceDerivationPayload::decode(&bad),
+                Err(Error::ZeroSettlementRevision)
+            ));
+            bad[REVISION_AT..OUTCOME_AT].copy_from_slice(&revision.to_le_bytes());
+            bad[ENTRY_AT + 1..REVISION_AT].fill(0);
+            assert!(matches!(
+                SpaceDerivationPayload::decode(&bad),
+                Err(Error::NilMemory)
+            ));
+        }
     }
 
     #[test]

@@ -1335,6 +1335,7 @@ mod linux_main {
         let statement_vectors =
             crate::config::StatementVectorDeployment::resolve(&cfg.statement_vectors, machine);
         statement_vectors.log_boot();
+        cfg.memory.log_boot();
         let base_transactional = vec![
             Arc::new(brain_metadata::statement::SubjectPostingsMaintainer)
                 as Arc<dyn brain_metadata::StatementIndexMaintainer>,

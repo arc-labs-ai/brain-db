@@ -22,7 +22,7 @@ use brain_core::{
     StatementKind, StatementObject, SubjectRef, TrustTier, WriterChannel,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::IndexParams;
+use brain_index::{IndexParams, SemanticRetrieval};
 use brain_metadata::entity::ops::{entity_put, MentionWrite};
 use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::statement_create;
@@ -221,8 +221,8 @@ impl brain_index::SemanticRetriever for StoredVectors {
         _scope: brain_index::SemanticScope,
         _config: &brain_index::SemanticRetrieverConfig,
         _arena: Option<&dyn brain_index::SpaceVectorSource>,
-    ) -> Result<Vec<brain_index::RankedItem>, brain_index::SemanticError> {
-        Ok(Vec::new())
+    ) -> Result<SemanticRetrieval, brain_index::SemanticError> {
+        Ok(SemanticRetrieval::new(Vec::new(), Default::default()))
     }
 
     fn vector_for(

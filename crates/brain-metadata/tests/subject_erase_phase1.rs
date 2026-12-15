@@ -60,6 +60,7 @@ const SPACE: &str = "prod";
 const NOW: u64 = 1_700_000_000_000_000_000;
 const SEC: u64 = 1_000_000_000;
 const AT_MS: u64 = 1_700_000_000_000;
+const FIXTURE_REVISION: u64 = 1;
 const PROPERTIES: &[u8] = b"since=2024-03-01;weight=0.80";
 
 type Keys = KeystoreEntityKeys<Arc<MemoryReplica>>;
@@ -294,6 +295,7 @@ fn phase_1_drops_an_erased_subjects_retrieval_aids() {
             brain_metadata::hype_vector_put(
                 &wtxn,
                 MemoryId::from_raw(memory),
+                FIXTURE_REVISION,
                 0,
                 &[0.5; brain_core::VECTOR_DIM],
             )
@@ -321,8 +323,9 @@ fn phase_1_drops_an_erased_subjects_retrieval_aids() {
         "the vector and the gate of the memory this subject alone named",
     );
     let rtxn = aids.read_txn().unwrap();
+    let rows = brain_metadata::hype_iter_all_vectors(&rtxn).unwrap();
     assert!(
-        !brain_metadata::hype_has_vectors(&rtxn, MemoryId::from_raw(1)).unwrap(),
+        !rows.iter().any(|(id, ..)| *id == MemoryId::from_raw(1)),
         "the erased subject's aid vector is gone",
     );
     assert_eq!(
@@ -331,7 +334,7 @@ fn phase_1_drops_an_erased_subjects_retrieval_aids() {
         "and its generation gate with it, or the cache would never refill",
     );
     assert!(
-        brain_metadata::hype_has_vectors(&rtxn, MemoryId::from_raw(2)).unwrap(),
+        brain_metadata::hype_has_vectors(&rtxn, MemoryId::from_raw(2), FIXTURE_REVISION).unwrap(),
         "another subject's memory keeps its aids: the drop is scoped, and a \
          whole-file clear would have taken this one too",
     );
@@ -384,7 +387,14 @@ fn phase_1_drops_aids_for_subject_named_memories_with_or_without_mentions_once()
         let wtxn = aids.write_txn().unwrap();
         for memory in [1u128, 2, 3] {
             let id = MemoryId::from_raw(memory);
-            brain_metadata::hype_vector_put(&wtxn, id, 0, &[0.5; brain_core::VECTOR_DIM]).unwrap();
+            brain_metadata::hype_vector_put(
+                &wtxn,
+                id,
+                FIXTURE_REVISION,
+                0,
+                &[0.5; brain_core::VECTOR_DIM],
+            )
+            .unwrap();
             brain_metadata::hype_generation_put(
                 &wtxn,
                 id,
@@ -407,16 +417,17 @@ fn phase_1_drops_aids_for_subject_named_memories_with_or_without_mentions_once()
     assert_eq!(aids.len().unwrap(), 2, "only Bob's two aid rows survive");
     {
         let rtxn = aids.read_txn().unwrap();
+        let rows = brain_metadata::hype_iter_all_vectors(&rtxn).unwrap();
         for memory in [1u128, 2] {
             let id = MemoryId::from_raw(memory);
-            assert!(!brain_metadata::hype_has_vectors(&rtxn, id).unwrap());
+            assert!(!rows.iter().any(|(memory_id, ..)| *memory_id == id));
             assert_eq!(
                 brain_metadata::hype_generation_get(&rtxn, id).unwrap(),
                 None
             );
         }
         let id = MemoryId::from_raw(3);
-        assert!(brain_metadata::hype_has_vectors(&rtxn, id).unwrap());
+        assert!(brain_metadata::hype_has_vectors(&rtxn, id, FIXTURE_REVISION).unwrap());
         assert_eq!(
             brain_metadata::hype_generation_get(&rtxn, id).unwrap(),
             Some(brain_metadata::HypeGeneration::current([3; 32])),

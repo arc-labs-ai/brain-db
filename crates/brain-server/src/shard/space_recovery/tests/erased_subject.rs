@@ -467,6 +467,7 @@ fn mixed_derivation(fixture: &Fixture) -> SpaceRecord {
             SessionId(2),
             DERIVED_AT,
             DerivationSettlement::Abandoned {
+                cause: brain_metadata::FailureCause::InvalidData,
                 reason: "withdrawn".into(),
             },
         )
@@ -540,6 +541,7 @@ fn derivation_entry_of_a_never_admitted_subject_still_refuses() {
             SessionId(2),
             DERIVED_AT,
             DerivationSettlement::Abandoned {
+                cause: brain_metadata::FailureCause::InvalidData,
                 reason: "withdrawn".into(),
             },
         )

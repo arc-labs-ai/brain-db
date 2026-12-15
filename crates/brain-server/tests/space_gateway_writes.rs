@@ -239,6 +239,7 @@ async fn create_space(client: &mut Client, space: &str) {
     let request = RequestBody::SpaceCreate(SpaceCreateRequest {
         metadata: None,
         act_as: act_as(space),
+        extraction: brain_protocol::ExtractionMode::Enabled,
     });
     match client.call(request).await {
         (opcode, ResponseBody::SpaceCreate(response))

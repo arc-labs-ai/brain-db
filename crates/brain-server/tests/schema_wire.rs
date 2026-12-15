@@ -151,6 +151,7 @@ async fn acme_space_client(server: &Server) -> TcpStream {
     let create = RequestBody::SpaceCreate(brain_protocol::envelope::request::SpaceCreateRequest {
         metadata: None,
         act_as: None,
+        extraction: brain_protocol::ExtractionMode::Enabled,
     });
     match round_trip(&mut client, 101, create).await {
         (_, ResponseBody::SpaceCreate(response)) => assert!(response.created),

@@ -149,6 +149,7 @@ async fn a_space_schema_refuses_an_llm_extractor() {
     let create = RequestBody::SpaceCreate(SpaceCreateRequest {
         metadata: None,
         act_as: None,
+        extraction: brain_protocol::ExtractionMode::Enabled,
     });
     let (opcode, body) = round_trip(&mut client, 1, create).await;
     assert_eq!(opcode, Opcode::SpaceCreateResp.as_u16(), "{body:?}");

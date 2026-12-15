@@ -74,7 +74,6 @@ For each valid record, recovery applies its effect:
 | Record type | Recovery action |
 |---|---|
 | ENCODE | Grow the arena if the record's slot index is beyond capacity, write slot metadata at that index, insert the memory row, and restore the idempotency and (if opted in) dedup rows |
-| FORGET | Mark the slot tombstoned and hard-forgotten when applicable, update metadata, set forgot_at |
 | LINK | Insert edge into metadata's edge table |
 | UNLINK | Delete edge from metadata |
 | UPDATE_SALIENCE | Update memory's salience in metadata |
@@ -82,12 +81,15 @@ For each valid record, recovery applies its effect:
 | CONSOLIDATE | Materialize metadata for the recorded slot, copy sealed payloads to redb, add DERIVED_FROM edges |
 | UPDATE_KIND | Update kind field in metadata |
 | UPDATE_SESSION | Update session_id in metadata |
-| RESTORE_MEMORY | Re-activate a soft-tombstoned row, clear `tombstoned_at`, re-insert the timeline entry, restore the dedup fingerprint — idempotently. A hard-forgotten row is a defensive no-op |
+| SPACE_TRANSACTION | Apply the ordered members atomically in the exact records generation. FORGET applies the tombstone and cascade. RESTORE reactivates a soft-forgotten memory and reverses the applicable cascade effects. A matching committed receipt skips reapplication. |
 | TXN_BEGIN | Note the txn_id; queue subsequent records |
 | TXN_COMMIT | Apply queued records atomically |
 | TXN_ABORT | Discard queued records |
 | CHECKPOINT_BEGIN | Note the checkpoint started |
 | CHECKPOINT_END | Update durable_lsn marker |
+
+The raw record decoder refuses the reserved standalone lifecycle tags `0x02`
+and `0x64`. See [grouped memory lifecycle members](02_wal.md#6-grouped-memory-lifecycle-members).
 
 Subscribe-replay change-feed events are the exception: they ride the WAL under the same record kinds as the durable write records, distinguished only by a flag, and they are skipped. They are not state mutations — the durable record carries the data recovery needs — and decoding their body as a typed-graph row would fail outright. A flagged event outside a transaction is a clean tail boundary; one buffered inside an open transaction is not, so the good-tail marker only advances across a flagged event when no transaction is open. The same flag is what keeps these records from ever being reserved against the durable watermark.
 

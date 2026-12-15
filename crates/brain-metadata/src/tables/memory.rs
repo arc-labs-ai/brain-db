@@ -17,7 +17,8 @@
 //! page. We defer that until profiling identifies a hot read path;
 //! owned reads are simpler to reason about and test.
 
-use std::ops::Bound;
+use std::num::NonZeroUsize;
+use std::ops::{Bound, ControlFlow};
 
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
@@ -25,6 +26,11 @@ use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use crate::memory_kind_byte::{memory_kind_from_u8, memory_kind_to_u8};
 use crate::tables::entity_mention::SubjectId;
 use crate::tables::scope::RowScope;
+
+/// The first Unix nanosecond at which the tombstone is no longer restorable.
+pub const fn restore_deadline(tombstoned_at_unix_nanos: u64, grace_nanos: u64) -> u64 {
+    tombstoned_at_unix_nanos.saturating_add(grace_nanos)
+}
 
 // ---------------------------------------------------------------------------
 // Table definition.
@@ -36,7 +42,7 @@ pub const MEMORIES_TABLE: TableDefinition<'static, [u8; 16], MemoryMetadata> =
     TableDefinition::new("memories");
 
 /// Secondary timeline index keyed `(namespace_id BE bytes, space_id_bytes,
-/// created_at_unix_nanos BE bytes, session_id BE bytes, memory_id BE
+/// created_at_unix_nanos BE bytes, memory_id BE bytes, session_id BE
 /// bytes)` → `()`.
 ///
 /// The TemporalEdgeWorker (`FollowedBy` auto-derivation) needs
@@ -45,13 +51,9 @@ pub const MEMORIES_TABLE: TableDefinition<'static, [u8; 16], MemoryMetadata> =
 /// either full-scan `MEMORIES_TABLE` per encode or maintain an
 /// in-memory shadow that can't survive recovery.
 ///
-/// Key layout ([`SPACE_TIMELINE_KEY_LEN`] = 52 bytes) is chosen so a
-/// backward range scan
-/// from `(space, t_now, ctx, *)` yields rows in descending-time order;
-/// the worker stops at the first hit that satisfies its window. The
-/// trailing `memory_id` is purely a disambiguator so two memories
-/// committed at exactly the same nanos can both index without
-/// collision.
+/// Range scans order rows by creation time, then by memory ID within each
+/// timestamp. The trailing session ID identifies the context for temporal
+/// predecessor filtering.
 ///
 /// On encode commit the writer inserts a row here; on forget /
 /// tombstone the writer must delete it so a tombstoned memory never
@@ -60,11 +62,11 @@ pub const MEMORIES_BY_SPACE_TIMELINE_TABLE: TableDefinition<'static, &[u8], ()> 
     TableDefinition::new("memories_by_space_timeline");
 
 /// Encoded length:
-/// `namespace(4) + space(16) + created_at(8) + context(8) + memory_id(16)`.
+/// `namespace(4) + space(16) + created_at(8) + memory_id(16) + session(8)`.
 /// The leading `namespace_id` makes each tenant's timeline a contiguous
 /// keyspace, so a scan for one `(namespace, space)` never traverses
 /// another tenant's rows.
-pub const SPACE_TIMELINE_KEY_LEN: usize = 4 + 16 + 8 + 8 + 16;
+pub const SPACE_TIMELINE_KEY_LEN: usize = 4 + 16 + 8 + 16 + 8;
 
 /// Pack the discriminators into the canonical key bytes.
 /// `created_at_unix_nanos` is encoded big-endian so a redb range
@@ -81,9 +83,27 @@ pub fn space_timeline_key(
     k[0..4].copy_from_slice(&namespace_id.to_be_bytes());
     k[4..20].copy_from_slice(&space_id_bytes);
     k[20..28].copy_from_slice(&created_at_unix_nanos.to_be_bytes());
-    k[28..36].copy_from_slice(&session_id.to_be_bytes());
-    k[36..52].copy_from_slice(&memory_id_bytes);
+    k[28..44].copy_from_slice(&memory_id_bytes);
+    k[44..52].copy_from_slice(&session_id.to_be_bytes());
     k
+}
+
+/// Decode the creation timestamp in Unix nanoseconds.
+#[must_use]
+pub fn space_timeline_created_at(key: &[u8; SPACE_TIMELINE_KEY_LEN]) -> u64 {
+    u64::from_be_bytes(key[20..28].try_into().expect("eight timestamp bytes"))
+}
+
+/// Decode the session identifier.
+#[must_use]
+pub fn space_timeline_session_id(key: &[u8; SPACE_TIMELINE_KEY_LEN]) -> u64 {
+    u64::from_be_bytes(key[44..52].try_into().expect("eight session bytes"))
+}
+
+/// Decode the memory identifier bytes.
+#[must_use]
+pub fn space_timeline_memory_id(key: &[u8; SPACE_TIMELINE_KEY_LEN]) -> [u8; 16] {
+    key[28..44].try_into().expect("sixteen memory ID bytes")
 }
 
 /// Prefix matching every row for a `(namespace, space)` — useful for
@@ -184,6 +204,10 @@ pub enum MemoryListError {
     Table(#[from] redb::TableError),
     #[error("redb storage: {0}")]
     Storage(#[from] redb::StorageError),
+    #[error("timeline cursor is outside the requested space")]
+    CursorOutsideScope,
+    #[error("invalid timeline index key length")]
+    InvalidTimelineKey,
 }
 
 /// Row-level predicates applied during a [`memory_timeline_page`] scan.
@@ -266,9 +290,8 @@ fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
 /// stable under concurrent writes.
 ///
 /// Returns up to `limit` rows in scan order and a `has_more` flag (the
-/// scan peeks one row past the limit to set it). The trailing
-/// `memory_id` in the timeline key disambiguates rows written at the
-/// same nanosecond, so pagination is exact even under created-time ties.
+/// scan peeks one row past the limit to set it). Equal creation times
+/// are ordered by memory ID in the scan direction.
 pub fn memory_timeline_page(
     rtxn: &ReadTransaction,
     scope: RowScope,
@@ -277,95 +300,158 @@ pub fn memory_timeline_page(
     limit: usize,
     filter: &MemoryTimelineFilter,
 ) -> Result<MemoryTimelinePage, MemoryListError> {
-    let timeline_t = rtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
-    let memories_t = rtxn.open_table(MEMORIES_TABLE)?;
-
-    let prefix = space_timeline_prefix_space(scope.namespace_id, scope.space_id_bytes).to_vec();
-    let upper = prefix_successor(&prefix);
-
-    // Build the range bounds. The scan is always confined to the tenant's
-    // 20-byte `(namespace, space)` prefix; `after_key` narrows one end so
-    // the resume is strictly exclusive of the previous page's last key.
-    let (lower_bound, upper_bound): (Bound<&[u8]>, Bound<&[u8]>) = if descending {
-        // Newest-first: keys below `after_key` (exclusive) down to the
-        // tenant prefix.
-        let lo = Bound::Included(prefix.as_slice());
-        let hi = match after_key {
-            Some(k) => Bound::Excluded(k),
-            None => match &upper {
-                Some(u) => Bound::Excluded(u.as_slice()),
-                None => Bound::Unbounded,
-            },
-        };
-        (lo, hi)
-    } else {
-        // Oldest-first: keys above `after_key` (exclusive) up to the
-        // tenant prefix successor.
-        let lo = match after_key {
-            Some(k) => Bound::Excluded(k),
-            None => Bound::Included(prefix.as_slice()),
-        };
-        let hi = match &upper {
-            Some(u) => Bound::Excluded(u.as_slice()),
-            None => Bound::Unbounded,
-        };
-        (lo, hi)
-    };
-
-    let range = timeline_t.range((lower_bound, upper_bound))?;
-
-    // Peek one past `limit` so `has_more` reflects a genuine next page,
-    // not merely a full page.
     let mut rows = Vec::with_capacity(limit.min(128));
-    let mut has_more = false;
-
-    // A closure over one timeline entry: load the row, tenant-check,
-    // filter, and either push or signal has_more. Returns true to stop.
-    let mut consume = |key: &[u8]| -> Result<bool, MemoryListError> {
-        if key.len() != SPACE_TIMELINE_KEY_LEN {
-            return Ok(false);
-        }
-        let mut id_bytes = [0u8; 16];
-        id_bytes.copy_from_slice(&key[36..52]);
-        let Some(row) = memories_t.get(&id_bytes)?.map(|g| g.value()) else {
-            return Ok(false);
-        };
-        // Tenant wall (defense-in-depth): the range prefix already
-        // isolates the scope, but re-check the row's own owner so a
-        // corrupt index key can never leak a foreign row.
-        if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes {
-            return Ok(false);
-        }
-        if !filter.admits(&row) {
-            return Ok(false);
-        }
-        if rows.len() == limit {
-            has_more = true;
-            return Ok(true);
-        }
-        let mut kb = [0u8; SPACE_TIMELINE_KEY_LEN];
-        kb.copy_from_slice(key);
-        rows.push((kb, row));
-        Ok(false)
-    };
-
-    if descending {
-        for entry in range.rev() {
-            let (k, _) = entry?;
-            if consume(k.value())? {
-                break;
+    let progress = walk_timeline(rtxn, scope, descending, after_key, None, |key, row| {
+        if filter.admits(&row) {
+            if rows.len() == limit {
+                return Ok(ControlFlow::Break(()));
             }
+            rows.push((key, row));
         }
-    } else {
-        for entry in range {
-            let (k, _) = entry?;
-            if consume(k.value())? {
-                break;
-            }
-        }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(MemoryTimelinePage {
+        rows,
+        has_more: progress.end == MemoryTimelineEnd::VisitorStopped,
+    })
+}
+
+/// Why a timeline walk ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryTimelineEnd {
+    Exhausted,
+    VisitBudget,
+    VisitorStopped,
+}
+
+/// Progress in the timeline index, including rejected candidates.
+#[derive(Debug)]
+pub struct MemoryTimelineWalk {
+    visited: usize,
+    last_visited_key: Option<[u8; SPACE_TIMELINE_KEY_LEN]>,
+    last_processed_key: Option<[u8; SPACE_TIMELINE_KEY_LEN]>,
+    end: MemoryTimelineEnd,
+}
+
+impl MemoryTimelineWalk {
+    pub fn visited(&self) -> usize {
+        self.visited
     }
 
-    Ok(MemoryTimelinePage { rows, has_more })
+    /// Last index entry visited, including a row that stopped the visitor.
+    pub fn last_visited_key(&self) -> Option<&[u8; SPACE_TIMELINE_KEY_LEN]> {
+        self.last_visited_key.as_ref()
+    }
+
+    /// Exclusive resume key. A row that stopped the visitor remains eligible
+    /// for the next walk.
+    pub fn last_processed_key(&self) -> Option<&[u8; SPACE_TIMELINE_KEY_LEN]> {
+        self.last_processed_key.as_ref()
+    }
+
+    /// Creation time encoded in the last fully processed index key.
+    pub fn scanned_through(&self) -> Option<u64> {
+        self.last_processed_key
+            .as_ref()
+            .map(space_timeline_created_at)
+    }
+
+    pub fn end(&self) -> MemoryTimelineEnd {
+        self.end
+    }
+}
+
+/// Walk one exact space in the supplied read transaction's generation.
+/// Each index entry spends a visit, including rejected or absent rows.
+/// A visitor break leaves the current key unprocessed. The budget stops the
+/// walk without reading ahead to check for exhaustion.
+pub fn walk_memory_timeline(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    descending: bool,
+    after_key: Option<&[u8; SPACE_TIMELINE_KEY_LEN]>,
+    budget: NonZeroUsize,
+    visit: impl FnMut(
+        [u8; SPACE_TIMELINE_KEY_LEN],
+        MemoryMetadata,
+    ) -> Result<ControlFlow<()>, MemoryListError>,
+) -> Result<MemoryTimelineWalk, MemoryListError> {
+    let prefix = space_timeline_prefix_space(scope.namespace_id, scope.space_id_bytes);
+    if after_key.is_some_and(|key| !key.starts_with(&prefix)) {
+        return Err(MemoryListError::CursorOutsideScope);
+    }
+    walk_timeline(
+        rtxn,
+        scope,
+        descending,
+        after_key.map(|key| key.as_slice()),
+        Some(budget),
+        visit,
+    )
+}
+
+fn walk_timeline(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    descending: bool,
+    after_key: Option<&[u8]>,
+    budget: Option<NonZeroUsize>,
+    mut visit: impl FnMut(
+        [u8; SPACE_TIMELINE_KEY_LEN],
+        MemoryMetadata,
+    ) -> Result<ControlFlow<()>, MemoryListError>,
+) -> Result<MemoryTimelineWalk, MemoryListError> {
+    let timeline_t = rtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
+    let memories_t = rtxn.open_table(MEMORIES_TABLE)?;
+    let prefix = space_timeline_prefix_space(scope.namespace_id, scope.space_id_bytes);
+    let upper = prefix_successor(&prefix);
+    let lower = Bound::Included(prefix.as_slice());
+    let upper = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+    let bounds = match (descending, after_key) {
+        (true, Some(key)) => (lower, Bound::Excluded(key)),
+        (false, Some(key)) => (Bound::Excluded(key), upper),
+        (_, None) => (lower, upper),
+    };
+    let mut range = timeline_t.range(bounds)?;
+    let mut progress = MemoryTimelineWalk {
+        visited: 0,
+        last_visited_key: None,
+        last_processed_key: None,
+        end: MemoryTimelineEnd::Exhausted,
+    };
+    loop {
+        if budget.is_some_and(|budget| progress.visited == budget.get()) {
+            progress.end = MemoryTimelineEnd::VisitBudget;
+            break;
+        }
+        let entry = if descending {
+            range.next_back()
+        } else {
+            range.next()
+        };
+        let Some(entry) = entry else { break };
+        let (key, _) = entry?;
+        progress.visited += 1;
+        let Ok(key) = <[u8; SPACE_TIMELINE_KEY_LEN]>::try_from(key.value()) else {
+            if budget.is_some() {
+                return Err(MemoryListError::InvalidTimelineKey);
+            }
+            continue;
+        };
+        progress.last_visited_key = Some(key);
+        let id = space_timeline_memory_id(&key);
+        if let Some(row) = memories_t.get(&id)?.map(|guard| guard.value()) {
+            if row.namespace_id == scope.namespace_id
+                && row.space_id_bytes == scope.space_id_bytes
+                && visit(key, row)?.is_break()
+            {
+                progress.end = MemoryTimelineEnd::VisitorStopped;
+                break;
+            }
+        }
+        progress.last_processed_key = Some(key);
+    }
+    Ok(progress)
 }
 
 // ---------------------------------------------------------------------------
@@ -656,6 +742,8 @@ pub struct MemoryMetadata {
     ///
     /// Surfaced on recall results as `MemoryResult.lsn`.
     pub encoded_at_lsn: u64,
+    supersedes: Option<[u8; 16]>,
+    superseded_by: Option<[u8; 16]>,
 }
 
 /// Inclusive span of the known occurrence times of a summary's sources.
@@ -806,6 +894,8 @@ impl MemoryMetadata {
             // 0 = "unknown LSN". Only WAL recovery replay stamps a real
             // value, via `with_encoded_at_lsn`.
             encoded_at_lsn: 0,
+            supersedes: None,
+            superseded_by: None,
         }
     }
 
@@ -882,6 +972,36 @@ impl MemoryMetadata {
     }
 
     // ---- Flag helpers ----
+
+    /// Immediate predecessor in this memory's replacement chain.
+    pub fn supersedes(&self) -> Option<MemoryId> {
+        self.supersedes.map(MemoryId::from_be_bytes)
+    }
+
+    /// Immediate replacement in this memory's replacement chain.
+    pub fn superseded_by(&self) -> Option<MemoryId> {
+        self.superseded_by.map(MemoryId::from_be_bytes)
+    }
+
+    /// Link two current rows in the same space before persisting both in one transaction.
+    pub fn link_replacement(&mut self, replacement: &mut Self) -> bool {
+        if self.namespace() != replacement.namespace()
+            || self.space_id() != replacement.space_id()
+            || self.memory_id() == replacement.memory_id()
+            || !self.is_active()
+            || !replacement.is_active()
+            || self.is_hard_forgotten()
+            || replacement.is_hard_forgotten()
+            || self.superseded_by.is_some()
+            || replacement.supersedes.is_some()
+            || replacement.superseded_by.is_some()
+        {
+            return false;
+        }
+        self.superseded_by = Some(replacement.memory_id_bytes);
+        replacement.supersedes = Some(self.memory_id_bytes);
+        true
+    }
 
     #[must_use]
     pub fn is_active(&self) -> bool {
@@ -984,6 +1104,31 @@ mod tests {
     use super::*;
     use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
     use redb::{Database, ReadableDatabase};
+
+    #[test]
+    fn memories_timeline_key_fields() {
+        let created_at = 0x0102_0304_0506_0708;
+        let session_id = 0x1112_1314_1516_1718;
+        let memory_id = 0x2122_2324_2526_2728_292a_2b2c_2d2e_2f30u128;
+        for (created_at, session_id, memory_id) in [
+            (created_at + 1, session_id, memory_id),
+            (created_at, session_id + 1, memory_id),
+            (created_at, session_id, memory_id + 1),
+        ] {
+            let memory_id = memory_id.to_be_bytes();
+            let key = space_timeline_key(1, [2; 16], created_at, session_id, memory_id);
+            assert_eq!(space_timeline_created_at(&key), created_at);
+            assert_eq!(space_timeline_session_id(&key), session_id);
+            assert_eq!(space_timeline_memory_id(&key), memory_id);
+        }
+    }
+
+    #[test]
+    fn memories_restore_deadline_boundary() {
+        assert_eq!(restore_deadline(10, 20), 30);
+        assert_eq!(restore_deadline(10, 0), 10);
+        assert_eq!(restore_deadline(u64::MAX - 1, 2), u64::MAX);
+    }
 
     #[test]
     fn memories_table_refuses_a_foreign_value_type() {
@@ -1207,6 +1352,198 @@ mod tests {
                 "descending={descending}: {} duplicate rows",
                 ids.len() - unique.len()
             );
+        }
+    }
+
+    #[test]
+    fn memories_timeline_id_tiebreak() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let scope = RowScope::new(NamespaceId::SYSTEM, aid(0x55));
+        let mut expected = Vec::new();
+
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            let mut timeline = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
+            for (slot, session) in [3, 1, 2, 3, 1, 2].into_iter().enumerate() {
+                let mut row = sample(slot as u64 + 1);
+                row.space_id_bytes = scope.space_id_bytes;
+                row.session_id = session;
+                let key = space_timeline_key(
+                    scope.namespace_id,
+                    scope.space_id_bytes,
+                    row.created_at_unix_nanos,
+                    row.session_id,
+                    row.memory_id_bytes,
+                );
+                memories.insert(&row.memory_id_bytes, &row).unwrap();
+                timeline.insert(key.as_slice(), &()).unwrap();
+                expected.push(row.memory_id_bytes);
+            }
+        }
+        wtxn.commit().unwrap();
+
+        expected.sort_unstable();
+        let rtxn = db.begin_read().unwrap();
+        let budget = NonZeroUsize::new(3).unwrap();
+        for descending in [false, true] {
+            if descending {
+                expected.reverse();
+            }
+            let mut cursor = None;
+            for ids in expected.chunks(budget.get()) {
+                let mut seen = Vec::new();
+                let progress = walk_memory_timeline(
+                    &rtxn,
+                    scope,
+                    descending,
+                    cursor.as_ref(),
+                    budget,
+                    |_, row| {
+                        seen.push(row.memory_id_bytes);
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )
+                .unwrap();
+                assert_eq!(seen, ids);
+                cursor = progress.last_processed_key().copied();
+            }
+            let end =
+                walk_memory_timeline(&rtxn, scope, descending, cursor.as_ref(), budget, |_, _| {
+                    panic!("resuming after the last memory must exhaust the timeline")
+                })
+                .unwrap();
+            assert_eq!(end.end(), MemoryTimelineEnd::Exhausted);
+        }
+    }
+
+    #[test]
+    fn memories_timeline_budget_and_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let scope = RowScope::new(NamespaceId::SYSTEM, aid(0x55));
+        let budget = NonZeroUsize::new(4).unwrap();
+        let mut keys = Vec::new();
+
+        for size in [12, 25] {
+            let wtxn = db.begin_write().unwrap();
+            {
+                let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+                let mut timeline = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
+                for i in keys.len()..size {
+                    let mut row = sample(i as u64);
+                    row.space_id_bytes = scope.space_id_bytes;
+                    let key = space_timeline_key(
+                        scope.namespace_id,
+                        scope.space_id_bytes,
+                        i as u64,
+                        row.session_id,
+                        row.memory_id_bytes,
+                    );
+                    memories.insert(&row.memory_id_bytes, &row).unwrap();
+                    timeline.insert(key.as_slice(), &()).unwrap();
+                    keys.push(key);
+                }
+            }
+            wtxn.commit().unwrap();
+
+            let rtxn = db.begin_read().unwrap();
+            for descending in [false, true] {
+                let mut order = keys.clone();
+                if descending {
+                    order.reverse();
+                }
+                for matches in [&[][..], &[order[1], order[3], order[4]][..]] {
+                    let mut after = None;
+                    let mut emitted = Vec::new();
+                    for chunk in order.chunks(budget.get()) {
+                        let mut seen = Vec::new();
+                        let page = walk_memory_timeline(
+                            &rtxn,
+                            scope,
+                            descending,
+                            after.as_ref(),
+                            budget,
+                            |key, _| {
+                                seen.push(key);
+                                if matches.contains(&key) {
+                                    emitted.push(key);
+                                }
+                                Ok(ControlFlow::Continue(()))
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(page.visited(), chunk.len());
+                        assert_eq!(seen, chunk);
+                        assert_eq!(page.last_visited_key(), chunk.last());
+                        assert_eq!(page.last_processed_key(), chunk.last());
+                        let index = keys
+                            .iter()
+                            .position(|key| Some(key) == chunk.last())
+                            .unwrap();
+                        assert_eq!(page.scanned_through(), Some(index as u64));
+                        assert_eq!(
+                            page.end(),
+                            if chunk.len() == budget.get() {
+                                MemoryTimelineEnd::VisitBudget
+                            } else {
+                                MemoryTimelineEnd::Exhausted
+                            }
+                        );
+                        after = page.last_processed_key().copied();
+                    }
+                    assert_eq!(emitted, matches);
+                    let end = walk_memory_timeline(
+                        &rtxn,
+                        scope,
+                        descending,
+                        after.as_ref(),
+                        budget,
+                        |_, _| panic!("the final key is exclusive"),
+                    )
+                    .unwrap();
+                    assert_eq!(end.end(), MemoryTimelineEnd::Exhausted);
+                    assert_eq!(end.visited(), 0);
+                    assert_eq!(end.last_processed_key(), None);
+                    assert_eq!(end.scanned_through(), None);
+                }
+
+                let mut remaining_bytes = 42u32;
+                let mut emitted = Vec::new();
+                let byte_stop =
+                    walk_memory_timeline(&rtxn, scope, descending, None, budget, |key, row| {
+                        if key == order[1] || key == order[3] {
+                            let Some(remaining) = remaining_bytes.checked_sub(row.text_size) else {
+                                return Ok(ControlFlow::Break(()));
+                            };
+                            remaining_bytes = remaining;
+                            emitted.push(key);
+                        }
+                        Ok(ControlFlow::Continue(()))
+                    })
+                    .unwrap();
+                assert_eq!(byte_stop.end(), MemoryTimelineEnd::VisitorStopped);
+                assert_eq!(byte_stop.visited(), budget.get());
+                assert_eq!(byte_stop.last_visited_key(), Some(&order[3]));
+                assert_eq!(byte_stop.last_processed_key(), Some(&order[2]));
+                assert_eq!(emitted, [order[1]]);
+
+                let resumed = walk_memory_timeline(
+                    &rtxn,
+                    scope,
+                    descending,
+                    byte_stop.last_processed_key(),
+                    NonZeroUsize::MIN,
+                    |key, _| {
+                        emitted.push(key);
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )
+                .unwrap();
+                assert_eq!(resumed.visited(), 1);
+                assert_eq!(emitted, [order[1], order[3]]);
+            }
         }
     }
 

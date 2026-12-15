@@ -14,7 +14,7 @@ use brain_ops::writer::WalSinkError;
 use brain_ops::BackpressureCause;
 use brain_protocol::{
     EdgeKindWire, LinkRequest, MemoryListDirWire, MemoryListItem, MemoryListRequest,
-    MemoryListSortWire, MemoryListTimeAxisWire, RecallRequest, RecallResponseFrame, RequestBody,
+    MemoryListSortWire, RecallRequest, RecallResponseFrame, RequestBody,
 };
 use brain_storage::wal::payload::{SpaceTransactionOperationPayload, SpaceTransactionPayload};
 
@@ -139,13 +139,15 @@ async fn list(
         limit: 100,
         cursor: Vec::new(),
         kinds: Vec::new(),
-        include_tombstoned: false,
-        time_axis: MemoryListTimeAxisWire::Created,
-        from_unix_nanos: 0,
-        to_unix_nanos: 0,
-        salience_min: 0.0,
-        salience_max: 1.0,
-        text_contains: String::new(),
+        q: None,
+        state: Default::default(),
+        pipeline: None,
+        speaker: None,
+        entity: None,
+        session: None,
+        ids: Vec::new(),
+        created_from: None,
+        created_to: None,
         act_as: None,
     });
     let read = brain_ops::NativeSpaceRead::prepare(&caller, body).unwrap();
@@ -186,7 +188,10 @@ pub fn recall_request(txn_id: Option<[u8; 16]>) -> RecallRequest {
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
@@ -652,6 +657,9 @@ fn plain_reads_count_one_acquisition_each_inspect() {
                 full_caller(fixture.first),
                 MemoryInspectRequest {
                     memory_id: fixture.memory(1).raw(),
+                    section_limit: None,
+                    as_of: None,
+                    include: Vec::new(),
                     act_as: None,
                 },
             )

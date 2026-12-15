@@ -205,7 +205,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "session_filter",
             "age_bound_unix_nanos",
             "as_of_record_time_unix_nanos",
-            "kind_filter",
             "salience_floor",
             "include_edges",
             "include_text",

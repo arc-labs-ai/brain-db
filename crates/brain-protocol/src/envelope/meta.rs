@@ -5,6 +5,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::cbor::{from_cbor_prefix, write_cbor};
+use crate::ops::memory::ClientRequestId;
 use crate::receipt::Receipt;
 use crate::{Opcode, ProtocolError};
 
@@ -77,6 +78,8 @@ pub struct RequestEnvelope {
         with = "crate::cbor::opt_strict_byte_array16"
     )]
     pub idempotency_key: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_request_id: Option<ClientRequestId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -235,5 +238,48 @@ impl ResponseEnvelope {
     pub fn decode_prefix(payload: &[u8]) -> Result<(Self, &[u8]), ProtocolError> {
         let (envelope, consumed) = from_cbor_prefix(payload)?;
         Ok((envelope, &payload[consumed..]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn memories_envelope_client_request_id() {
+        let boundary = "é".repeat(64);
+        let body = [0xa0];
+        for client_request_id in [
+            None,
+            Some(ClientRequestId::try_from(boundary.clone()).unwrap()),
+        ] {
+            let envelope = RequestEnvelope {
+                client_request_id,
+                ..RequestEnvelope::default()
+            };
+            let mut payload = Vec::new();
+            envelope.encode_into(&mut payload).unwrap();
+            if envelope.client_request_id.is_none() {
+                assert_eq!(payload, [0xa0]);
+            }
+            payload.extend_from_slice(&body);
+            let (decoded, tail) = RequestEnvelope::decode_prefix(&payload).unwrap();
+            assert_eq!(decoded, envelope);
+            assert_eq!(tail, body);
+        }
+
+        for invalid in [String::new(), format!("{boundary}x")] {
+            let mut payload = Vec::new();
+            write_cbor(
+                &BTreeMap::from([("client_request_id", &invalid)]),
+                &mut payload,
+            );
+            assert!(matches!(
+                RequestEnvelope::decode_prefix(&payload),
+                Err(ProtocolError::MalformedPayload(_))
+            ));
+        }
     }
 }

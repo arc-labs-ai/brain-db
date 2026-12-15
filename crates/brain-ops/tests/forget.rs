@@ -102,12 +102,19 @@ impl Fixture {
     }
 
     fn preview(&self, request: ([u8; 16], ForgetRequest)) -> (ForgetResponse, bool) {
+        let forget_grace = self
+            .published
+            .context_for(self.space)
+            .executor
+            .stores
+            .shared()
+            .forget_grace();
         let (body, member) = NativeSingleOperation::prepare(
             &self.caller().with_operation_key(request.0),
             RequestBody::Forget(request.1),
         )
         .unwrap()
-        .preview(self.published.read(self.space), 3)
+        .preview(self.published.read(self.space), 3, forget_grace)
         .unwrap()
         .into_parts();
         (forget_response(body), member.is_some())

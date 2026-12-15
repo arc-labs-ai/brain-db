@@ -26,12 +26,12 @@ use brain_protocol::{
     ActAs, EntityGetRequest, EntityListRequest, EntityResolveRequest, EntityTypeListRequest,
     EntityView, ErrorCategoryWire, ErrorCodeWire, ErrorResponse, EvidenceRefWire,
     GraphFetchRequest, GraphFetchResponseFrame, MemoryInspectRequest, MemoryListDirWire,
-    MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire, RecallRequest,
-    RelationCreateRequest, RelationGetRequest, RelationListFromRequest, RelationListToRequest,
-    RelationTraverseRequest, RelationView, SessionDeleteRequest, SessionDeleteResponse,
-    SpaceCreateResponse, SpaceDeleteRequest, SpaceDeleteResponse, StatementCreateRequest,
-    StatementGetRequest, StatementGetResponse, StatementKindWire, StatementListRequest,
-    StatementObjectWire, StatementValueWire,
+    MemoryListRequest, MemoryListSortWire, RecallRequest, RelationCreateRequest,
+    RelationGetRequest, RelationListFromRequest, RelationListToRequest, RelationTraverseRequest,
+    RelationView, SessionDeleteRequest, SessionDeleteResponse, SpaceCreateResponse,
+    SpaceDeleteRequest, SpaceDeleteResponse, StatementCreateRequest, StatementGetRequest,
+    StatementGetResponse, StatementKindWire, StatementListRequest, StatementObjectWire,
+    StatementValueWire,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -148,13 +148,15 @@ fn memory_list_request(space: Space) -> RequestBody {
         limit: 100,
         cursor: Vec::new(),
         kinds: Vec::new(),
-        include_tombstoned: false,
-        time_axis: MemoryListTimeAxisWire::Created,
-        from_unix_nanos: 0,
-        to_unix_nanos: 0,
-        salience_min: 0.0,
-        salience_max: 1.0,
-        text_contains: String::new(),
+        q: None,
+        state: Default::default(),
+        pipeline: None,
+        speaker: None,
+        entity: None,
+        session: None,
+        ids: Vec::new(),
+        created_from: None,
+        created_to: None,
         act_as: space.act_as("reader"),
     })
 }
@@ -231,7 +233,10 @@ fn reads(space: Space, seeded: &Seeded) -> Vec<(&'static str, RequestBody)> {
                 session_filter: None,
                 age_bound_unix_nanos: None,
                 as_of_record_time_unix_nanos: None,
-                kind_filter: None,
+                kinds: Vec::new(),
+                speaker: None,
+                entity: None,
+                state: brain_protocol::ops::memory::MemoryListStateWire::Current,
                 salience_floor: 0.0,
                 include_edges: false,
                 include_graph: false,
@@ -248,6 +253,9 @@ fn reads(space: Space, seeded: &Seeded) -> Vec<(&'static str, RequestBody)> {
             "MEMORY_INSPECT",
             RequestBody::MemoryInspect(MemoryInspectRequest {
                 memory_id: seeded.memories[0],
+                section_limit: None,
+                as_of: None,
+                include: Vec::new(),
                 act_as: reader(),
             }),
         ),
@@ -437,7 +445,7 @@ async fn seed(client: &mut Client, space: Space) -> Seeded {
 async fn memories(client: &mut Client, space: Space) -> Vec<(u128, u64, String)> {
     match client.call(memory_list_request(space)).await {
         (_, ResponseBody::MemoryList(page)) => {
-            assert!(page.is_final && page.next_cursor.is_empty(), "{page:?}");
+            assert!(page.next_cursor.is_empty(), "{page:?}");
             page.items
                 .into_iter()
                 .map(|item| (item.memory_id, item.session_id, item.text))
@@ -684,6 +692,7 @@ async fn a_deleted_space_is_gone_whole_and_its_sibling_is_complete() {
         .call(RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: TARGET.act_as(SUBJECT),
+            extraction: brain_protocol::ExtractionMode::Enabled,
         }))
         .await
     {
@@ -719,6 +728,9 @@ async fn a_deleted_space_is_gone_whole_and_its_sibling_is_complete() {
         client
             .call(RequestBody::MemoryInspect(MemoryInspectRequest {
                 memory_id: target.memories[0],
+                section_limit: None,
+                as_of: None,
+                include: Vec::new(),
                 act_as: TARGET.act_as("reader"),
             }))
             .await,

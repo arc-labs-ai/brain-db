@@ -153,6 +153,7 @@ async fn eight_concurrent_creates_in_distinct_namespaces() {
                     RequestBody::SpaceCreate(SpaceCreateRequest {
                         metadata: None,
                         act_as: None,
+                        extraction: brain_protocol::ExtractionMode::Enabled,
                     }),
                 )
                 .await

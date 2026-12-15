@@ -2,9 +2,11 @@
 //! operations buffered in an exact-space transaction.
 
 use brain_core::SpaceId;
-use brain_metadata::api_keys::bits as perm_bits;
+use brain_metadata::api_keys::{bits as perm_bits, KeyId};
 use brain_protocol::envelope::request::{RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::ops::memory::ClientRequestId;
+use brain_protocol::ExtractionMode;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
@@ -19,6 +21,8 @@ use crate::error::OpError;
 #[derive(Debug, Clone)]
 pub struct RequestCaller {
     operation_key: Option<[u8; 16]>,
+    client_request_id: Option<ClientRequestId>,
+    key_id: Option<KeyId>,
     /// Authenticated space, resolved from the API key.
     pub space_id: SpaceId,
     /// Tenant identity (reserved audit tag; currently zeroed).
@@ -94,6 +98,8 @@ impl RequestCaller {
             delegated: false,
             delegated_subject: None,
             operation_key: None,
+            client_request_id: None,
+            key_id: None,
         }
     }
 
@@ -108,6 +114,32 @@ impl RequestCaller {
     pub fn operation_key(&self) -> Result<[u8; 16], OpError> {
         self.operation_key
             .ok_or_else(|| OpError::Internal("operation identity is unavailable".into()))
+    }
+
+    /// Attach the optional client request ID from the request envelope.
+    #[must_use]
+    pub fn with_client_request_id(mut self, client_request_id: Option<ClientRequestId>) -> Self {
+        self.client_request_id = client_request_id;
+        self
+    }
+
+    /// The client-supplied identifier for this request, if present.
+    #[must_use]
+    pub fn client_request_id(&self) -> Option<&ClientRequestId> {
+        self.client_request_id.as_ref()
+    }
+
+    /// Attach the key identifier of the authenticated connection principal.
+    #[must_use]
+    pub fn with_key_id(mut self, key_id: KeyId) -> Self {
+        self.key_id = Some(key_id);
+        self
+    }
+
+    /// The connection principal's key identifier, including for delegated requests.
+    #[must_use]
+    pub fn key_id(&self) -> Option<KeyId> {
+        self.key_id
     }
 
     /// Mark this request as having arrived over a connection that protects
@@ -147,6 +179,8 @@ impl RequestCaller {
             delegated: false,
             delegated_subject: None,
             operation_key: None,
+            client_request_id: None,
+            key_id: None,
         }
     }
 
@@ -341,6 +375,7 @@ pub struct PreparedNativeSpaceCreate {
     effective_label: String,
     request_id: [u8; 16],
     metadata: Option<Vec<u8>>,
+    extraction: ExtractionMode,
 }
 
 impl PreparedNativeSpaceCreate {
@@ -354,6 +389,7 @@ impl PreparedNativeSpaceCreate {
             SpaceCreateRequest {
                 metadata: self.metadata,
                 act_as: None,
+                extraction: self.extraction,
             },
         )
     }
@@ -381,7 +417,12 @@ pub fn prepare_native_space_create(
         ));
     }
 
-    let RequestBody::SpaceCreate(SpaceCreateRequest { metadata, .. }) = body else {
+    let RequestBody::SpaceCreate(SpaceCreateRequest {
+        metadata,
+        extraction,
+        ..
+    }) = body
+    else {
         unreachable!("wrapped a SpaceCreate body above")
     };
     let request_id = caller.operation_key()?;
@@ -391,6 +432,7 @@ pub fn prepare_native_space_create(
         effective_label: caller.space_string,
         request_id,
         metadata,
+        extraction,
     })
 }
 
@@ -398,7 +440,25 @@ pub fn prepare_native_space_create(
 /// authenticated, effective caller, as [`dispatch`] does before any work.
 pub fn authorize_native_request(caller: &RequestCaller, req: &RequestBody) -> Result<(), OpError> {
     enforce_permission(caller, req)?;
-    enforce_namespace(caller, req)
+    enforce_namespace(caller, req)?;
+    // The exact-space route reports missing space before checking write identity.
+    if caller.space_id != SpaceId::NIL {
+        let reason = match req {
+            RequestBody::MemorySupersede(_) => "supersede requires a subject",
+            RequestBody::Restore(_) => "restore requires a subject",
+            RequestBody::Reextract(_) => "re-extract requires a subject",
+            _ => return Ok(()),
+        };
+        if caller.mention_subject().is_none() {
+            return Err(OpError::InvalidField {
+                field: "subject".into(),
+                expected: None,
+                actual: None,
+                reason: reason.into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Result of dispatching a single wire request.
@@ -463,7 +523,7 @@ pub async fn dispatch(
         }
         crate::NativeRoute::SpaceRequired => return Err(OpError::SpaceRequired),
         crate::NativeRoute::Refused(refusal) => {
-            return Err(OpError::ExactSpaceUnsupported(refusal))
+            return Err(OpError::ExactSpaceUnsupported(refusal));
         }
         crate::NativeRoute::Owner(_) | crate::NativeRoute::Ingress => {
             return Err(OpError::InvalidRequest(
@@ -691,7 +751,17 @@ fn required_permission(req: &RequestBody) -> Option<(u32, &'static str)> {
         RequestBody::MemoryList(_) => (perm_bits::RECALL, "MEMORY_LIST"),
         // Per-memory inspection — same read capability.
         RequestBody::MemoryInspect(_) => (perm_bits::RECALL, "MEMORY_INSPECT"),
+        RequestBody::MemoryGet(_) => (perm_bits::RECALL, "MEMORY_GET"),
+        RequestBody::MemorySimilar(_) => (perm_bits::RECALL, "MEMORY_SIMILAR"),
+        RequestBody::SessionGet(_) => (perm_bits::RECALL, "SESSION_GET"),
         RequestBody::MemoryFeedback(_) => (perm_bits::ENCODE, "MEMORY_FEEDBACK"),
+        RequestBody::MemoryHistory(_) => (perm_bits::RECALL, "MEMORY_HISTORY"),
+        RequestBody::MemoryRelated(_) => (perm_bits::RECALL, "MEMORY_RELATED"),
+        RequestBody::MemorySupersede(_) => {
+            (perm_bits::ENCODE | perm_bits::FORGET, "MEMORY_SUPERSEDE")
+        }
+        RequestBody::Restore(_) => (perm_bits::FORGET, "RESTORE"),
+        RequestBody::Reextract(_) => (perm_bits::ENCODE, "REEXTRACT"),
 
         // Streaming reads.
         RequestBody::Subscribe(_) => (perm_bits::RECALL, "SUBSCRIBE"),
@@ -857,6 +927,24 @@ mod tests {
     use super::*;
     use brain_protocol::EncodeRequest;
     use brain_protocol::{EntityResolveRequest, SchemaGetRequest, SchemaListRequest};
+
+    #[test]
+    fn memories_caller_client_request_id() {
+        use brain_protocol::RequestEnvelope;
+
+        let client_request_id =
+            ClientRequestId::try_from(String::from("caller-request-42")).unwrap();
+        let envelope = RequestEnvelope {
+            client_request_id: Some(client_request_id.clone()),
+            ..RequestEnvelope::default()
+        };
+        let caller = RequestCaller::for_tests().with_client_request_id(envelope.client_request_id);
+        assert_eq!(caller.client_request_id(), Some(&client_request_id));
+
+        let envelope = RequestEnvelope::default();
+        let caller = caller.with_client_request_id(envelope.client_request_id);
+        assert_eq!(caller.client_request_id(), None);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1152,6 +1240,7 @@ mod tests {
             SpaceCreateRequest {
                 metadata: Some(metadata),
                 act_as: None,
+                extraction: ExtractionMode::Enabled,
             },
         )
         .unwrap();
@@ -1164,6 +1253,22 @@ mod tests {
         let metadata = request.metadata.unwrap();
         assert_eq!(metadata, [0, 1, 2, 255]);
         assert_eq!(metadata.as_ptr(), allocation);
+    }
+
+    #[test]
+    fn prepared_space_create_carries_extraction() {
+        let caller = strict(perm_bits::ENCODE, "acme", space(1)).with_operation_key([7; 16]);
+        let prepared = prepare_native_space_create(
+            caller,
+            SpaceCreateRequest {
+                metadata: None,
+                act_as: None,
+                extraction: ExtractionMode::Disabled,
+            },
+        )
+        .unwrap();
+        let (_, _, _, _, request) = prepared.into_parts();
+        assert_eq!(request.extraction, ExtractionMode::Disabled);
     }
 
     #[test]
@@ -1180,6 +1285,7 @@ mod tests {
             SpaceCreateRequest {
                 metadata: Some(Vec::new()),
                 act_as: Some(supplied_create_selector()),
+                extraction: ExtractionMode::Enabled,
             },
         )
         .unwrap();
@@ -1193,6 +1299,7 @@ mod tests {
                 SpaceCreateRequest {
                     metadata: Some(Vec::new()),
                     act_as: None,
+                    extraction: ExtractionMode::Enabled,
                 },
             )
         );
@@ -1206,6 +1313,7 @@ mod tests {
             SpaceCreateRequest {
                 metadata: None,
                 act_as: Some(supplied_create_selector()),
+                extraction: ExtractionMode::Enabled,
             },
         );
         assert!(matches!(result, Err(OpError::Unauthorized(message))
@@ -1229,6 +1337,7 @@ mod tests {
                 SpaceCreateRequest {
                     metadata: None,
                     act_as: Some(supplied_create_selector()),
+                    extraction: ExtractionMode::Enabled,
                 },
             );
             assert!(matches!(result, Err(OpError::Unauthorized(_))));

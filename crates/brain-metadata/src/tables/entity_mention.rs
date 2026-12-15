@@ -72,13 +72,17 @@
 
 use std::collections::BTreeMap;
 
-use brain_core::{EntityId, EntityTypeId, MemoryId};
+use brain_core::{EntityId, EntityType, EntityTypeId, MemoryId};
 use brain_crypto::{generate_kek, Binding, CryptoError, KeyRing, SealedSecret};
+use brain_storage::SpaceIdentity;
 use redb::{ReadableTable, TableDefinition, WriteTransaction};
 use zeroize::Zeroizing;
 
 use crate::impl_redb_rkyv_value;
 use crate::row_aad::{push_hex, RowBinding, SPACE_KEYED};
+use crate::tables::entity::ENTITIES_TABLE;
+use crate::tables::memory::MEMORIES_TABLE;
+use crate::tables::memory_counts::{apply_memory_count_delta, MemoryCountDelta, MemoryCountError};
 use crate::tables::scope::RowScope;
 
 // ---------------------------------------------------------------------------
@@ -1222,6 +1226,7 @@ pub fn citation_key_of_by_session(k: MentionBySessionKey) -> MentionCitationKey 
 pub fn put_mention_and_citation(
     wtxn: &WriteTransaction,
     scope: RowScope,
+    identity: Option<SpaceIdentity>,
     spelling: &EntityMentionRow,
     citation: &MentionCitationRow,
 ) -> Result<(), MentionStorageError> {
@@ -1258,7 +1263,8 @@ pub fn put_mention_and_citation(
 
     let citation_key = citation.key();
     let mut citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
-    if let Some(previous) = citations.get(&citation_key)?.map(|guard| guard.value()) {
+    let previous = citations.get(&citation_key)?.map(|guard| guard.value());
+    if let Some(previous) = &previous {
         if stable_was_new {
             return Err(MentionStorageError::OrphanCitation);
         }
@@ -1290,6 +1296,9 @@ pub fn put_mention_and_citation(
     }
     citations.insert(&citation_key, citation)?;
     drop(citations);
+    if let (Some(identity), None) = (identity, previous) {
+        count_citation_transition(wtxn, scope, identity, citation, 1)?;
+    }
     wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?
         .insert(&citation.by_memory_key(), &())?;
     wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
@@ -1335,6 +1344,7 @@ pub fn set_citation_archived(
 pub fn remove_citation(
     wtxn: &WriteTransaction,
     scope: RowScope,
+    identity: Option<SpaceIdentity>,
     key: MentionCitationKey,
 ) -> Result<MentionRemoval, MentionStorageError> {
     if key.0 != scope.namespace_id || key.1 != scope.space_id_bytes {
@@ -1381,6 +1391,9 @@ pub fn remove_citation(
     wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
         .remove(&citation.by_session_key())?;
 
+    if let Some(identity) = identity {
+        count_citation_transition(wtxn, scope, identity, &citation, -1)?;
+    }
     let citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
     let (lo, hi) = citations_for_mention_bounds(citation.stable_key());
     let has_more = match citations.range(lo..=hi)?.next() {
@@ -1411,6 +1424,77 @@ pub fn remove_citation(
         citation_removed: true,
         spelling_removed,
     })
+}
+
+// The memory index excludes the transitioning citation in both directions.
+fn count_citation_transition(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    identity: SpaceIdentity,
+    citation: &MentionCitationRow,
+    delta: i64,
+) -> Result<(), MentionStorageError> {
+    let memory = citation.memory_id();
+    // A citation contributes to the count only if its memory has a row in this scope.
+    if !wtxn
+        .open_table(MEMORIES_TABLE)?
+        .get(memory.to_be_bytes())?
+        .is_some_and(|row| {
+            let row = row.value();
+            scope.owns(row.namespace_id, row.space_id_bytes)
+        })
+    {
+        return Ok(());
+    }
+
+    let survivor = citation_survivor(wtxn, citation.entity_id())?;
+    let mentions = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+    let cites = |entity: EntityId| -> Result<bool, MentionStorageError> {
+        let (mut low, mut high) = mentions_of_memory_bounds(scope, memory);
+        low.3 = entity.to_bytes();
+        high.3 = low.3;
+        Ok(mentions.range(low..=high)?.next().transpose()?.is_some())
+    };
+    if cites(survivor)? {
+        return Ok(());
+    }
+    let merged = crate::entity::ops::entity_merged_from_inside_wtxn(wtxn, scope, survivor)
+        .map_err(|error| MentionStorageError::MergeIndex(Box::new(error)))?;
+    for entity in merged.entities {
+        if cites(entity)? {
+            return Ok(());
+        }
+    }
+    let is_person = wtxn
+        .open_table(ENTITIES_TABLE)?
+        .get(survivor.to_bytes())?
+        .is_some_and(|row| row.value().entity_type() == EntityType::PERSON_ID);
+    apply_memory_count_delta(
+        wtxn,
+        scope,
+        identity,
+        memory,
+        MemoryCountDelta::entity_change(delta, i64::from(is_person) * delta),
+    )?;
+    Ok(())
+}
+
+fn citation_survivor(
+    wtxn: &WriteTransaction,
+    entity: EntityId,
+) -> Result<EntityId, MemoryCountError> {
+    let entities = wtxn.open_table(ENTITIES_TABLE)?;
+    let mut current = entity;
+    for _ in 0..=crate::MERGE_REDIRECT_MAX_HOPS {
+        let Some(next) = entities
+            .get(current.to_bytes())?
+            .and_then(|row| row.value().merged_into())
+        else {
+            return Ok(current);
+        };
+        current = next;
+    }
+    Err(MemoryCountError::MergeRedirectCycle(entity))
 }
 
 /// Outcome of removing one citation from the graph.
@@ -1479,6 +1563,12 @@ fn validate_stable_subject_index(
 /// Storage primitive errors; callers abort the enclosing transaction on error.
 #[derive(Debug, thiserror::Error)]
 pub enum MentionStorageError {
+    #[error("space records owner record is missing or malformed")]
+    InvalidRecordsOwner,
+    #[error(transparent)]
+    MemoryCount(#[from] MemoryCountError),
+    #[error("cannot read the merged entities for a citation")]
+    MergeIndex(#[source] Box<crate::entity::ops::EntityOpError>),
     #[error("citation identity does not match the stable spelling row")]
     CitationIdentityMismatch,
     #[error("row scope does not match the requested namespace and space")]
@@ -2156,6 +2246,18 @@ pub fn mentions_of_entity_bounds(scope: RowScope, entity_id: EntityId) -> (Menti
             u64::MAX,
             [0xFF; 16],
         ),
+    )
+}
+
+/// Inclusive key bounds over the citations of one entity in an exact space.
+pub fn citations_of_entity_bounds(
+    scope: RowScope,
+    entity: EntityId,
+) -> (MentionCitationKey, MentionCitationKey) {
+    let (low, high) = mentions_of_entity_bounds(scope, entity);
+    (
+        (low.0, low.1, low.2, low.3, low.4, [0; 16]),
+        (high.0, high.1, high.2, high.3, high.4, [0xff; 16]),
     )
 }
 

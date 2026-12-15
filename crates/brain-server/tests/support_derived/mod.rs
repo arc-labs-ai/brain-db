@@ -207,6 +207,7 @@ impl Client {
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: space.act_as(subject),
+            extraction: brain_protocol::ExtractionMode::Enabled,
         });
         match self.call(request).await {
             (_, ResponseBody::SpaceCreate(response)) => {
@@ -505,6 +506,9 @@ impl Subscription {
                 Some(SubscriptionJournalEvent::Lagged(event)) => {
                     panic!("lifecycle subscription lagged: {event:?}");
                 }
+                Some(SubscriptionJournalEvent::Superseded(_)) => {}
+                Some(SubscriptionJournalEvent::Forgotten(_)) => {}
+                Some(SubscriptionJournalEvent::Restored(_)) => {}
                 None => {}
             }
         }

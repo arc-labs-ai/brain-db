@@ -18,8 +18,12 @@ with session zero are exempt from the ordinary session filter. A similarity
 filter requires a finite threshold in [-1, 1] and a live reference memory with
 a vector in the effective space. Ordinary events without vectors do not
 match a similarity filter. Each filter list is limited to 1,024 entries.
-Lifecycle and lag events cover the whole authorized space regardless of
-these filters. See the
+The journal applies the memory-ID filter to lifecycle, superseded and
+restored entries. It skips entries with an unknown or nonmatching memory
+ID under that filter and advances the cursor. Session, kind and similarity
+filters apply only to ordinary events. Lag notices still cover the authorized
+space. A superseded notice without a replacement ID is skipped and the
+cursor advances. See the
 [request layout](../04_wire_protocol/05_frame_layouts.md#7-subscribe_req-0x30).
 
 ## 2. Starting, resuming and closing
@@ -46,22 +50,36 @@ The successful opening on the request stream carries only a response envelope
 with its receipt. Subsequent `SUBSCRIBE_EVENT` frames carry bare CBOR event
 maps. For an orderly unsubscribe, send `UNSUBSCRIBE` on a separate stream on
 the same connection and name the original stream ID. Its receipt precedes the
-response body. The returned `final_cursor` is the last journal cursor queued
-for delivery, or null if no journal frame was queued. The original stream
-ends with an empty EOS frame. Unsubscribe, cancellation and disconnect release
+response body. The returned `final_cursor` records the last position queued
+for delivery or consumed without emitting a frame. It is null if no journal
+entry was queued or consumed. The original stream ends with an empty EOS frame. Unsubscribe, cancellation and disconnect release
 the subscription. To resume after disconnect, use the last cursor the client
 processed. See the
 [opening and lag frame examples](../04_wire_protocol/05_frame_layouts.md#43-subscribe_event-0xb0).
 
 ## 3. Lifecycle events
 
-The event map has `event_type: 34` for lifecycle and `event_type: 35` for
-lag. Its `journal` sidecar is a map with text `type` (`lifecycle` or
-`lagged`) and a `data` map. Lifecycle data has `cursor`, `write_lsn`
-(uint64), `member` (uint32), `attempt` (uint64), and `state` (a map).
-The accepted WAL LSN and zero-based member ordinal identify the write.
-Multiple writes in one WAL record share an LSN. The cursor orders the journal
-and is independent of the write LSN. The initial attempt is zero.
+The event map carries a `journal` sidecar with a text `type` tag and a
+`data` map.
+
+| `event_type` | `journal.type` | `journal.data` |
+|---|---|---|
+| 34 | `lifecycle` | `cursor`, optional `memory_id`, `write_lsn` (uint64), `member` (uint32), `attempt` (uint64), `state` |
+| 35 | `lagged` | `cursor`, `first_missed`, `last_missed` |
+| 36 | `superseded` | `cursor`, `memory_id`, `superseded_by` |
+| 37 | `restored` | `cursor`, `memory_id` |
+
+The event envelope and lifecycle data omit `memory_id` when the memory
+is unknown. Lag notices also omit the envelope memory ID. Refetch the
+affected state after a lag notice. The accepted WAL LSN and zero-based
+member ordinal identify the write. Multiple writes in one WAL record share
+an LSN. The cursor orders the journal independently of the write LSN.
+The initial attempt is zero.
+
+See the [journal delivery filter](../../crates/brain-server/src/network/subscribe.rs#L578),
+[notice projection](../../crates/brain-server/src/network/subscribe.rs#L721),
+[lifecycle fixture](../../crates/brain-protocol/tests/conformance/corpus/resp_memory_lifecycle_event.json),
+and [native resume and lag cases](../../crates/brain-server/tests/memories_events.rs#L192).
 
 The state map has a text `state` tag and the fields below. An obligation is
 a map with `stage` (uint8), `item` (16-byte CBOR byte string), and
@@ -75,9 +93,11 @@ a map with `stage` (uint8), `item` (16-byte CBOR byte string), and
 | `started` | `obligation` | Work was claimed |
 | `retrying` | `obligation` | Work returned to the queue |
 | `completed` | `obligation`, `count` (uint64) | Work reached its completion boundary |
+| `skipped` | `obligation` | Work reached a terminal state without running. The frame has no count field |
 | `replaced` | `obligation`, `replacement` | Pending work transferred to a successor obligation |
 | `failed` | `stage`, `cause` (both uint8) | The attempt ended with an unrepaired failure |
 | `settled` | — | The attempt ended with all required work complete |
+| `history_changed` | `ordinal` | The durable memory history changed |
 
 Stage codes are 0 extraction, 1 entity resolution, 2 statement indexing,
 3 lexical publication, 4 statement vectors, 5 auto edges and 6 temporal
@@ -90,6 +110,16 @@ work that produced zero results reports a zero count. Lexical publication
 completes at search visibility. Statement-vector work remains in flight until
 the committed vector is available to retrieval or the work is durably
 withdrawn.
+
+Question-vector publication reports as stage 0 (extraction). Its `queued`
+transition emits no frame. Its `started`, `retrying`, `completed` and
+`failed` transitions use the extraction stage. For each extraction revision,
+`completed` arrives once, after its question vectors publish. A revision
+with no questions emits `completed` when extraction finishes. If publication
+fails, the extraction stage emits `failed` with the publication failure
+cause. Use `settled` to recognize a successful write attempt with all
+required work complete.
+([Lifecycle projection](../../crates/brain-server/src/network/subscribe.rs#L718).)
 
 ## 4. Settlement and repair
 

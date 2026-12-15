@@ -41,5 +41,12 @@ pub mod txn;
 mod currency;
 pub use currency::{contest_in, require_currency_move_as, require_tier_over, Contest};
 mod events;
+mod memory_detail;
+pub use memory_detail::{
+    memory_detail_in, visible_memory_in, MemoryDetail, MemoryDetailError, VisibleMemory,
+};
 mod hype_vectors;
 pub use hype_vectors::{HypeCleanup, HypeWorkerError};
+
+mod memory_similar;
+pub use memory_similar::{MemorySimilar, SimilarMemory};

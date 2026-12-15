@@ -1,0 +1,12 @@
+{
+  "envelope": {
+    "client_request_id": "supersede-sky"
+  },
+  "body": {
+    "memory_id": 554597137599862185103829565440,
+    "text": "the sky scatters sunlight",
+    "speaker": "alice",
+    "session_id": 1,
+    "occurred_at_unix_nanos": 1767225600000000000
+  }
+}

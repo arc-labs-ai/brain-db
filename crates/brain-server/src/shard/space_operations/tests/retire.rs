@@ -76,6 +76,9 @@ async fn inspect(
             fixture.caller(identity, None),
             MemoryInspectRequest {
                 memory_id: fixture.memory(slot).raw(),
+                section_limit: None,
+                as_of: None,
+                include: Vec::new(),
                 act_as: None,
             },
         )
@@ -435,6 +438,7 @@ fn a_delete_or_create_meeting_a_delete_under_way_is_refused_as_retryable() {
         let create = SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         };
         assert!(is_retryable_refusal(
             owner.clone().create(caller.clone(), create).await
@@ -461,6 +465,7 @@ fn a_create_whose_space_is_deleted_after_publication_is_refused_as_retryable() {
         let create = SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         };
         let (key, active) = owner.publish(caller.clone(), create).await.unwrap();
         assert_eq!(active.placement().intent().identity(), fixture.first);
@@ -499,6 +504,7 @@ fn recreating_a_deleted_space_publishes_a_new_generation() {
                 SpaceCreateRequest {
                     metadata: None,
                     act_as: None,
+                    extraction: brain_protocol::ExtractionMode::Enabled,
                 },
             )
             .await

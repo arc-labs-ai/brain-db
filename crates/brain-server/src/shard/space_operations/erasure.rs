@@ -8,9 +8,9 @@
 //! records first, then the subject's memories are hard-forgotten and its
 //! mentions, attributions and derived edges removed in steps of at most
 //! [`MAX_SPACE_SUBJECT_ERASE_LIMIT`] memories, each step its own transaction.
-//! The step that finds no more of the subject's memories advances the
-//! generation past the record; replay of the record repeats every part of it
-//! to the same end state. Last, the generation's published read keys drop the
+//! Each transaction checkpoints the next step for replay. The last step
+//! clears the checkpoint and advances the generation past the record.
+//! Last, the generation's published read keys drop the
 //! subject's cached ring, so no reader opens the subject's payloads again.
 //!
 //! No other subject, space or generation is touched, and the knowledge-base
@@ -25,8 +25,8 @@ use brain_metadata::erasure_receipt::ErasureCounts;
 use brain_metadata::legal_hold::legal_holds_covering_in_write;
 use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
 use brain_metadata::{
-    space_subject_sweep, GenerationRootKeys, GenerationSubjectErased, LiveStoreReport, MetadataDb,
-    RowScope, SpaceSubjectErasureError, SubjectSweep, SubjectSweepLimit,
+    GenerationRootKeys, GenerationSubjectErased, LiveStoreReport, MetadataDb, RowScope,
+    SpaceSubjectErasureError, SubjectSweep, SubjectSweepLimit,
 };
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
@@ -474,7 +474,7 @@ impl<'a> SubjectErasure<'a> {
         loop {
             let swept = self.sweep_step(generation, &licence, limit)?;
             let step = swept.step();
-            erasure.steps = erasure.steps.saturating_add(1);
+            erasure.steps += 1;
             erasure.memories += step.memories().len() as u64;
             erasure.edges_unlinked += step.edges_unlinked() as u64;
             erased.extend_from_slice(step.memories());
@@ -514,10 +514,9 @@ impl<'a> SubjectErasure<'a> {
             .write(|keystore, ring| {
                 let root = GenerationRootKeys::new(identity, keystore, ring)?;
                 Ok(generation.commit_step(|records, txn| {
-                    let swept = space_subject_sweep(
-                        records, &txn, &root, binding, licence, namespace, limit,
-                    )
-                    .map_err(SubjectEraseError::Rows)?;
+                    let swept = licence
+                        .sweep_record_step(records, &txn, &root, binding, namespace, limit, lsn)
+                        .map_err(SubjectEraseError::Rows)?;
                     if matches!(swept, SubjectSweep::Done(_)) {
                         advance_next_lsn(&txn, lsn)?;
                     }

@@ -31,7 +31,8 @@ use brain_core::{EntityId, MemoryId};
 use brain_index::{
     GraphError, GraphQuery, GraphRetriever, GraphRetrieverConfig, LexicalError, LexicalQuery,
     LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItem, RankedItemId,
-    SemanticError, SemanticQuery, SemanticRetriever, SemanticRetrieverConfig, SemanticScope,
+    SemanticError, SemanticQuery, SemanticRetrieval, SemanticRetriever, SemanticRetrieverConfig,
+    SemanticScope,
 };
 use brain_metadata::MetadataDb;
 use brain_planner::retrieval::executor::{execute, RetrievalExecutorContext};
@@ -57,8 +58,11 @@ impl SemanticRetriever for CannedSemanticRetriever {
         _scope: SemanticScope,
         _config: &SemanticRetrieverConfig,
         _arena: Option<&dyn brain_index::SpaceVectorSource>,
-    ) -> Result<Vec<RankedItem>, SemanticError> {
-        Ok(self.items.clone())
+    ) -> Result<SemanticRetrieval, SemanticError> {
+        Ok(SemanticRetrieval::new(
+            self.items.clone(),
+            Default::default(),
+        ))
     }
 }
 

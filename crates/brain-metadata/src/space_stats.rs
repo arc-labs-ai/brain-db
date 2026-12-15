@@ -1,5 +1,5 @@
 //! Per-space statistics: a bitmap index of a space's memories by kind,
-//! session, creation day and tombstone state.
+//! session, creation day and tombstone state, with a separate lifecycle timeline.
 //!
 //! Every change to a memory row moves its slot between bitmaps in the same
 //! redb write transaction as the row, so the index commits, replays and
@@ -18,6 +18,7 @@
 mod graph_rows;
 mod header;
 mod image;
+mod lifecycle;
 mod provider;
 mod reconcile;
 mod state;
@@ -32,6 +33,12 @@ pub use header::{ControlState, SpaceStatsError, SpaceStatsHeader, StatsBudget, H
 pub use image::{
     Entries, GraphCensus, IdentityChanged, StatsDelta, StatsDimension, StatsFacet, StatsImage,
 };
+#[cfg(test)]
+pub use lifecycle::purge_fixture as lifecycle_purge_fixture;
+pub use lifecycle::{
+    purge_lifecycle, read_lifecycle_count, walk_lifecycle_timeline, LifecycleTimelineError,
+    LifecycleTimelinePosition, LifecycleTimelineWalk, MemoryLifecycleState,
+};
 pub use provider::{RedbSpaceStats, SpaceCounts, StatsAnswer, StatsProvider};
 pub use reconcile::{
     reconcile_space_stats, StatsRebuildError, StatsRebuildProgress, StatsRebuildScan,
@@ -39,8 +46,9 @@ pub use reconcile::{
 };
 pub use state::read_space_state;
 pub use store::{
-    materialize, purge_space_stats, record_graph_transition, record_resident_cardinality,
-    record_transition, ResidentCardinality, StatsWork, SPACE_STATS_TABLE,
+    initialize_empty_derived_stats, materialize, publish_derived_readiness, purge_space_stats,
+    record_graph_transition, record_resident_cardinality, record_transition, DerivedReadiness,
+    DerivedReadinessError, ResidentCardinality, StatsWork, SPACE_STATS_TABLE,
 };
 
 #[cfg(test)]

@@ -14,6 +14,8 @@
 //! The generation records the last LSN at which a step applied; a step at or
 //! below it is already applied and writes nothing.
 
+use std::collections::HashMap;
+
 use brain_core::{
     EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NamespaceId, NodeRef, RequestId, SubjectId,
     TrustTier,
@@ -27,12 +29,16 @@ use brain_storage::{wal::Lsn, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use super::{active_memory, advance_next_lsn, consolidation_queue_remove, SpaceLinkError};
+use crate::recovery::memory::{collect_link_history, history_replay_error};
+use crate::space_history::{append_history, HistoryChange, HistoryEvent};
 use crate::tables::edge::{
-    derived_by, link, origin as edge_origin, range_bounds, zero_disambiguator, EdgeData, EdgeKey,
-    EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
+    derived_by, origin as edge_origin, range_bounds, zero_disambiguator, EdgeData, EdgeKey,
+    EdgeOpError, ScopedEdgeError, ScopedEdgeWriter, EDGES_REVERSE_TABLE,
 };
 use crate::tables::memory::{MemoryMetadata, SourceTimeSpan, MEMORIES_TABLE};
 use crate::tables::scope::RowScope;
+use crate::MemoryCountError;
+use crate::StatementWriteTransaction;
 
 /// The fewest sources a consolidated memory derives from.
 pub const MIN_CONSOLIDATION_SOURCES: usize = 2;
@@ -114,6 +120,8 @@ pub enum SpaceConsolidationError {
     Queue(#[from] SpaceLinkError),
     #[error("edge operation: {0}")]
     Edge(#[from] EdgeOpError),
+    #[error("scoped edge operation: {0}")]
+    ScopedEdge(#[from] ScopedEdgeError),
     #[error("redb table: {0}")]
     Table(#[from] redb::TableError),
     #[error("redb storage: {0}")]
@@ -129,6 +137,10 @@ impl From<SpaceConsolidationError> for MetadataSinkError {
             SpaceConsolidationError::Table(_)
             | SpaceConsolidationError::Storage(_)
             | SpaceConsolidationError::Commit(_)
+            | SpaceConsolidationError::ScopedEdge(
+                ScopedEdgeError::Edge(EdgeOpError::Table(_) | EdgeOpError::Storage(_))
+                | ScopedEdgeError::Counts(MemoryCountError::Table(_) | MemoryCountError::Storage(_)),
+            )
             | SpaceConsolidationError::Queue(
                 SpaceLinkError::Table(_) | SpaceLinkError::Storage(_) | SpaceLinkError::Commit(_),
             ) => Self::Transient(error.to_string()),
@@ -397,28 +409,24 @@ impl SpaceConsolidation {
 /// consolidation worker's at the step's time.
 fn link_sources(
     txn: &WriteTransaction,
+    step: &SpaceConsolidation,
     memory: MemoryId,
     sources: &[MemoryId],
-    at_unix_nanos: u64,
+    history: &mut HashMap<MemoryId, Vec<HistoryEvent>>,
 ) -> Result<(), SpaceConsolidationError> {
-    let mut edges = txn.open_table(EDGES_TABLE)?;
-    let mut reverse = txn.open_table(EDGES_REVERSE_TABLE)?;
+    let writer = ScopedEdgeWriter::new(txn, step.scope(), step.identity())?;
     let data = EdgeData::new(
         1.0,
         edge_origin::AUTO_DERIVED,
         derived_by::CONSOLIDATION_WORKER,
-        at_unix_nanos,
+        step.at_unix_nanos(),
     );
     for source in sources {
-        link(
-            &mut edges,
-            &mut reverse,
-            NodeRef::Memory(memory),
-            EdgeKindRef::Builtin(EdgeKind::DerivedFrom),
-            NodeRef::Memory(*source),
-            zero_disambiguator(),
-            &data,
-        )?;
+        let from = NodeRef::Memory(memory);
+        let to = NodeRef::Memory(*source);
+        let kind = EdgeKindRef::Builtin(EdgeKind::DerivedFrom);
+        collect_link_history(txn, from, to, kind, false, history)?;
+        writer.link(from, kind, to, zero_disambiguator(), &data)?;
     }
     Ok(())
 }
@@ -653,7 +661,7 @@ pub enum ConsolidationCommitted {
 /// settled memories from the queue, and records `lsn` as the last applied
 /// step. A step at or below the last applied LSN commits nothing.
 pub fn commit_space_consolidation(
-    txn: WriteTransaction,
+    txn: StatementWriteTransaction,
     step: &SpaceConsolidation,
     lsn: Lsn,
     write_memory: impl FnOnce(
@@ -703,7 +711,26 @@ pub fn commit_space_consolidation(
                                     .value();
                                 rows.insert(&key, row.with_source_time_span(span))?;
                             }
-                            link_sources(&txn, body.memory_id, sources, step.at_unix_nanos())?;
+                            let mut history = HashMap::from([(
+                                body.memory_id,
+                                vec![HistoryEvent {
+                                    change: HistoryChange::Stored,
+                                    by_memory: None,
+                                    actor: None,
+                                }],
+                            )]);
+                            link_sources(&txn, step, body.memory_id, sources, &mut history)?;
+                            for (memory, events) in history {
+                                append_history(
+                                    &txn,
+                                    memory,
+                                    step.at_unix_nanos(),
+                                    lsn.raw(),
+                                    &events,
+                                    txn.history_retention(),
+                                )
+                                .map_err(history_replay_error)?;
+                            }
                             SpaceConsolidationOutcome::Consolidated(body.memory_id)
                         }
                         MemoryWrite::LeftOut => SpaceConsolidationOutcome::Stale,
@@ -768,7 +795,7 @@ impl crate::PublishedSpaceRecords {
             ));
         }
         let txn = db
-            .write_txn()
+            .statement_write_txn()
             .map_err(|error| MetadataSinkError::Transient(error.to_string()))?;
         self.require_encode_owner(db, &txn, namespace, active)?;
         let committed = commit_space_consolidation(txn, step, lsn, |txn, memory| match keys {

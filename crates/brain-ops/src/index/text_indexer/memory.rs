@@ -183,6 +183,37 @@ pub fn memory_document(
         .map(MemoryDocument::into_op))
 }
 
+/// Normalize the literal and exact speaker filters with the persisted index's
+/// analyzers. An omitted literal leaves semantic recall's query unchanged.
+pub fn memory_candidate_query(
+    literal: Option<&str>,
+    speaker: Option<&str>,
+    entity: Option<brain_core::EntityId>,
+) -> Result<
+    brain_metadata::tables::lexical_postings::MemoryCandidateQuery,
+    brain_metadata::tables::lexical_postings::MemoryCandidateQueryError,
+> {
+    use brain_index::tantivy_shard::{
+        normalize_speaker_name, tokenizer::lexical_query_terms, MAX_SPEAKER_BYTES,
+    };
+    use brain_metadata::tables::lexical_postings::{
+        MemoryCandidateQuery, MemoryCandidateQueryError,
+    };
+
+    if literal.is_some_and(|text| text.len() > brain_planner::MAX_TEXT_BYTES) {
+        return Err(MemoryCandidateQueryError::LiteralTooLong);
+    }
+    let speaker = speaker.map(normalize_speaker_name);
+    if speaker
+        .as_ref()
+        .is_some_and(|name| name.len() > MAX_SPEAKER_BYTES)
+    {
+        return Err(MemoryCandidateQueryError::InvalidSpeaker);
+    }
+    let literal = literal.map(|text| (lexical_query_terms(text), normalize_speaker_name(text)));
+    MemoryCandidateQuery::new(literal, speaker, entity)
+}
+
 /// One memory's lexical document, read from its namespace's records.
 struct MemoryDocument {
     id: MemoryId,

@@ -1,0 +1,83 @@
+{
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 96,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "accepted_write_lsn": 42,
+    "settled_through_lsn": 40,
+    "settled": false,
+    "extraction_pending": 1,
+    "entity_resolution_pending": 0,
+    "statement_indexing_pending": 0,
+    "lexical_publication_pending": 0,
+    "statement_vectors_queued": 0,
+    "statement_vectors_in_flight": 1,
+    "auto_edges_pending": 0,
+    "temporal_edges_pending": 0,
+    "failed_writes": 0,
+    "first_failure": null,
+    "latest_failure": null
+  }
+}

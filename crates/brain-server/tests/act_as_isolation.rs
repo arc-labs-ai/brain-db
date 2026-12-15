@@ -205,7 +205,10 @@ async fn recall_ids_as(
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
@@ -257,6 +260,7 @@ async fn create_space_as(client: &mut TcpStream, stream_id: u32, namespace: &str
     let request = RequestBody::SpaceCreate(brain_protocol::envelope::request::SpaceCreateRequest {
         metadata: None,
         act_as: Some(act_as(namespace, space)),
+        extraction: brain_protocol::ExtractionMode::Enabled,
     });
     let (opcode, body) = round_trip(client, stream_id, request).await;
     assert!(
@@ -673,6 +677,7 @@ async fn malformed_act_as_space_refuses_write_and_subscribe() {
             RequestBody::SpaceCreate(brain_protocol::envelope::request::SpaceCreateRequest {
                 metadata: None,
                 act_as: Some(act_as(namespace, live_space)),
+                extraction: brain_protocol::ExtractionMode::Enabled,
             });
         let (opcode, body) = round_trip(&mut svc, stream_id + 4, create).await;
         assert!(
@@ -789,7 +794,7 @@ async fn subscribe_act_as_receives_target_spaces_events() {
             let body = ResponseBody::decode(Opcode::SubscribeEvent, &frame.payload)
                 .expect("decode subscribe event");
             if let ResponseBody::SubscribeEvent(ev) = body {
-                if ev.event_type == EventType::Encoded && ev.memory_id == memory_id {
+                if ev.event_type == EventType::Encoded && ev.memory_id == Some(memory_id) {
                     got_event = true;
                     break;
                 }

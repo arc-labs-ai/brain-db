@@ -39,7 +39,7 @@ pub use resident_space_links::{
 pub use resident_space_records::statement_lanes;
 pub use resident_space_records::{
     ClaimOutcome, ClosedSpaceRecords, DrainingSpaceRecords, ExactRecallInputs, ExactRecallMetrics,
-    ExactRecallOutput, ProcessLexicalAnalyzer, RecallLaneMetrics, RecordsFrontier,
+    ExactRecallOutput, HitRowSource, ProcessLexicalAnalyzer, RecallLaneMetrics, RecordsFrontier,
     RecordsPhaseSnapshot, ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentSpaceRead,
     ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse, ResidentSpaceWrite,
 };

@@ -42,7 +42,10 @@ Tests:
 - The top-1 result is the closest in cosine similarity (modulo HNSW's approximation).
 - Filters (agent, session, kind, salience, age) are honored.
 - The result count ≤ K (the requested limit).
-- Tombstoned memories don't appear unless `include_tombstoned=true`.
+- By default (`state=current`), RECALL excludes forgotten memories. With
+  `state=forgotten`, RECALL can return soft-forgotten memories before their
+  restore deadline. They are absent at and after the deadline.
+  [State filter](../../crates/brain-ops/src/handlers/recall.rs#L208).
 
 Tests:
 - Encode 10K memories with known similarity structure; RECALL with a controlled cue. Verify top-K matches expectations within HNSW's recall bound.
@@ -77,10 +80,10 @@ Tests:
 - Hard FORGET: the memory's text row is dropped and its arena slot's floats are zeroed; not recoverable.
 - The slot is retired after the grace window.
 
-There is **no `UNFORGET` wire verb.** Un-tombstoning lives on the admin HTTP plane as `POST /v1/memories/{id}/restore?namespace=<name>`; opcode `0x0062` is retired and returns `BadOpcode` ([03 Opcodes](../04_wire_protocol/03_opcodes.md) §3). The route refuses a hard-forgotten or past-grace memory with `409 Conflict` (`crates/brain-server/src/admin/handlers/memory/restore.rs:1-29`).
+Native `RESTORE` (opcode `0x0038`, [03 Opcodes](../04_wire_protocol/03_opcodes.md)) undoes a soft FORGET within the grace window set by `[memory] forget_grace`. Once the memory's `restore_until` deadline passes, RESTORE is refused with `StateConflict` and lifecycle reason `restore_window_closed`; a hard-forgotten memory is refused with `hard_forgotten` (`crates/brain-ops/src/handlers/restore.rs:48-58`, `crates/brain-server/src/shard/space_operations/admin.rs:574-588`). The admin route `POST /v1/memories/{id}/restore?namespace=<name>&space=<hex>` applies the same deadline and answers `409 Conflict` with `past_grace` (`crates/brain-server/src/admin/handlers/memory/restore.rs:1-29`).
 
 Tests:
-- Soft-FORGET, then RECALL: memory not returned. Restore via the admin route. RECALL: returned again.
+- Soft-FORGET, then RECALL: memory not returned. RESTORE it. RECALL: returned again. RESTORE after the deadline: refused with `restore_window_closed`.
 - Hard-FORGET; verify the arena slot's floats are zero. This holds only for a memory whose slot the arena actually holds — the arena is populated by WAL recovery at startup, so a memory encoded in the current run has no slot to inspect and the guarantee is carried by the text-row drop plus the recovery replay's re-zero (`crates/brain-storage/src/arena/file.rs:504-515`).
 
 ## 7. LINK / UNLINK correctness

@@ -1,4 +1,4 @@
-//! SESSION_CREATE / SESSION_LIST / SESSION_DELETE — session registry ops.
+//! SESSION_CREATE / SESSION_LIST / SESSION_GET / SESSION_DELETE — session registry ops.
 //!
 //! Non-admin, scoped to the caller's `(namespace, space)`. A session is a
 //! conversation/run grouping within a space — soft grouping, never an
@@ -64,6 +64,15 @@ pub struct SessionListResponse {
     #[serde(with = "serde_bytes")]
     pub space_id: WireUuid,
     pub sessions: Vec<SessionView>,
+}
+
+/// `SESSION_GET_REQ`. Reads one session in the effective space.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionGetRequest {
+    pub session_id: WireSessionId,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 // ============================================================

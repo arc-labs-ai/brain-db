@@ -8,21 +8,23 @@ use std::path::PathBuf;
 use brain_core::{MemoryId, NamespaceId, SpaceId};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::{
-    GenerationFileIdentity, GenerationIoError, NewSpaceRecords, PinnedSpaceGeneration,
-    SpaceGenerationPaths, SpaceIdentity,
+    GenerationFileIdentity, GenerationIoError, NamespaceUuid, NewSpaceRecords,
+    PinnedSpaceGeneration, SpaceGenerationPaths, SpaceIdentity, SpaceLayoutError,
 };
 use redb::{
-    Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
+    Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, TableHandle,
+    WriteTransaction,
 };
 
 use super::{load_durable_lsn, MetadataDb, MetadataDbError};
+use crate::cascade::ForgetGrace;
 use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::lexical_postings::{
     ensure_lexical_key, insert_speaker, insert_terms, LexicalPostingsError, TermDigest,
 };
 use crate::tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE};
 use crate::{
-    GenerationKeySnapshot, PlacementState, SpaceCreateReceipt, SpacePlacement,
+    GenerationKeySnapshot, HistoryRetention, PlacementState, SpaceCreateReceipt, SpacePlacement,
     SpaceRegistrationError,
 };
 
@@ -40,6 +42,8 @@ pub enum SpaceRecordsOwnerRecordError {
     Length(usize),
     #[error("space records owner record disagrees with authenticated scope or binding")]
     Mismatch,
+    #[error(transparent)]
+    Identity(#[from] SpaceLayoutError),
 }
 
 /// Records ownership bound to an authenticated generation key snapshot.
@@ -114,6 +118,10 @@ pub enum SpaceRecordsError {
     Database(#[source] redb::DatabaseError),
     #[error(transparent)]
     Metadata(#[from] MetadataDbError),
+    #[error(transparent)]
+    History(#[from] crate::HistoryStoreError),
+    #[error("space history expiry commit: {0}")]
+    HistoryCommit(#[source] redb::CommitError),
 }
 
 /// The text analyzer lexical postings are built with: the port brain-metadata
@@ -205,9 +213,68 @@ pub struct PublishedSpaceRecords {
     diagnostic_path: PathBuf,
     owner: SpaceRecordsOwnerRecord,
     statement_maintainers: Option<std::sync::Arc<crate::StatementMaintainers>>,
+    forget_grace: ForgetGrace,
+    history_retention: HistoryRetention,
 }
 
 impl PublishedSpaceRecords {
+    /// Commit one age-index page in the generation owner's write transaction.
+    /// The owner must retain its active placement and exclusive write permit
+    /// through this call. An error drops the entire page transaction.
+    pub fn expire_history(
+        txn: crate::StatementWriteTransaction,
+        now: u64,
+        budget: NonZeroUsize,
+    ) -> Result<usize, SpaceRecordsError> {
+        Self::read_records_owner(&txn)?.ok_or(SpaceRecordsError::MissingOwnerRecord)?;
+        let removed = crate::prune_history(&txn, txn.history_retention(), now, budget)?;
+        if removed != 0 {
+            txn.commit().map_err(SpaceRecordsError::HistoryCommit)?;
+        }
+        Ok(removed)
+    }
+
+    /// Read the generation identity within the caller's write transaction.
+    /// Shared metadata stores have no owner table.
+    pub fn read_records_owner(
+        txn: &WriteTransaction,
+    ) -> Result<Option<SpaceIdentity>, SpaceRecordsError> {
+        if !txn
+            .list_tables()
+            .map_err(MetadataDbError::from)?
+            .any(|table| table.name() == OWNER_TABLE.name())
+        {
+            return Ok(None);
+        }
+        let owners = txn.open_table(OWNER_TABLE).map_err(MetadataDbError::from)?;
+        owner_identity(&owners).map(Some)
+    }
+
+    /// Read the owner from the same snapshot as the rows.
+    /// Shared metadata stores have no generation owner and return `None`.
+    pub fn read_snapshot_owner(
+        txn: &ReadTransaction,
+    ) -> Result<Option<SpaceIdentity>, SpaceRecordsError> {
+        let owners = match txn.open_table(OWNER_TABLE) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(MetadataDbError::from(error).into()),
+        };
+        owner_identity(&owners).map(Some)
+    }
+
+    /// List rows and keys must belong to the admitted generation.
+    pub fn require_snapshot_owner(
+        txn: &ReadTransaction,
+        pinned: SpaceIdentity,
+    ) -> Result<(), SpaceRecordsError> {
+        match Self::read_snapshot_owner(txn)? {
+            Some(owner) if owner == pinned => Ok(()),
+            Some(_) => Err(SpaceRecordsError::OwnerRecordMismatch),
+            None => Err(SpaceRecordsError::MissingOwnerRecord),
+        }
+    }
+
     pub fn with_statement_maintainers(
         mut self,
         maintainers: Option<&std::sync::Arc<crate::StatementMaintainers>>,
@@ -216,7 +283,22 @@ impl PublishedSpaceRecords {
         self
     }
 
-    fn attach_maintainers(&self, db: MetadataDb) -> MetadataDb {
+    pub fn with_forget_grace(mut self, forget_grace: ForgetGrace) -> Self {
+        self.forget_grace = forget_grace;
+        self
+    }
+
+    /// Set the history retention for stores opened by this pin.
+    #[must_use]
+    pub fn with_history_retention(mut self, history_retention: HistoryRetention) -> Self {
+        self.history_retention = history_retention;
+        self
+    }
+
+    fn configure_store(&self, db: MetadataDb) -> MetadataDb {
+        let db = db
+            .with_forget_grace(self.forget_grace)
+            .with_history_retention(self.history_retention);
         match &self.statement_maintainers {
             Some(maintainers) => db.with_statement_maintainers(maintainers.clone()),
             None => db,
@@ -361,6 +443,8 @@ impl PublishedSpaceRecords {
             diagnostic_path: paths.records(),
             owner: SpaceRecordsOwnerRecord::from_snapshot(snapshot),
             statement_maintainers: None,
+            forget_grace: ForgetGrace::DEFAULT,
+            history_retention: HistoryRetention::default(),
         })
     }
 
@@ -389,7 +473,7 @@ impl PublishedSpaceRecords {
             .map_err(engine_error)?;
         validate_space_owner(&db, &self.owner)?;
         let db = MetadataDb::from_opened(db, descriptor_path, durable_lsn);
-        Ok((self.attach_maintainers(db), self))
+        Ok((self.configure_store(db), self))
     }
 
     /// Check the attested records without opening a writable engine.
@@ -429,7 +513,7 @@ impl PublishedSpaceRecords {
         validate_space_owner(&db, &self.owner)?;
         let durable_lsn = load_durable_lsn(&db)?;
         let db = MetadataDb::from_opened(db, descriptor_path, durable_lsn);
-        Ok((self.attach_maintainers(db), self, repaired.get()))
+        Ok((self.configure_store(db), self, repaired.get()))
     }
 }
 
@@ -460,6 +544,7 @@ fn initialize_space_schema(
         .insert(OWNER_KEY, owner.to_bytes().as_slice())
         .map_err(MetadataDbError::from)?;
     crate::tables::materialize_all_tables(&txn).map_err(MetadataDbError::from)?;
+    crate::space_history::initialize_history(&txn).map_err(MetadataDbError::from)?;
     crate::system_schema::seed_system_schema_in(&txn, SPACE_SYSTEM_SCHEMA_SEEDED_AT_UNIX_NANOS)
         .map_err(MetadataDbError::from)?;
     txn.commit().map_err(MetadataDbError::from)?;
@@ -643,10 +728,119 @@ impl AttestedStageRepair {
     }
 }
 
+fn owner_identity(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<SpaceIdentity, SpaceRecordsError> {
+    let owner = table
+        .get(OWNER_KEY)
+        .map_err(MetadataDbError::from)?
+        .ok_or(SpaceRecordsError::MissingOwnerRecord)?;
+    let bytes = owner.value();
+    let ([namespace, space, generation, _binding], []) = bytes.as_chunks::<16>() else {
+        return Err(SpaceRecordsError::OwnerRecordFormat(
+            SpaceRecordsOwnerRecordError::Length(bytes.len()),
+        ));
+    };
+    SpaceIdentity::new(
+        NamespaceUuid::from_bytes(*namespace),
+        SpaceId::from(*space),
+        uuid::Uuid::from_bytes(*generation),
+    )
+    .map_err(SpaceRecordsOwnerRecordError::from)
+    .map_err(SpaceRecordsError::OwnerRecordFormat)
+}
+
+#[cfg(test)]
+mod records_owner_tests {
+    use super::*;
+
+    #[test]
+    fn memories_read_row_ports_snapshot_owner_format() {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(OWNER_TABLE)
+            .unwrap()
+            .insert(OWNER_KEY, &[1; 63][..])
+            .unwrap();
+        txn.commit().unwrap();
+
+        assert!(matches!(
+            PublishedSpaceRecords::read_snapshot_owner(&db.begin_read().unwrap()),
+            Err(SpaceRecordsError::OwnerRecordFormat(
+                SpaceRecordsOwnerRecordError::Length(63)
+            ))
+        ));
+    }
+
+    #[test]
+    fn memories_records_owner_parse() {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        let read_owner = || PublishedSpaceRecords::read_records_owner(&txn);
+
+        assert_eq!(read_owner().unwrap(), None);
+        drop(txn.open_table(OWNER_TABLE).unwrap());
+        assert!(matches!(
+            read_owner(),
+            Err(SpaceRecordsError::MissingOwnerRecord)
+        ));
+
+        let namespace = [1; 16];
+        let space = [2; 16];
+        let generation = [3; 16];
+        let binding = [4; 16];
+        let bytes = [namespace, space, generation, binding].concat();
+        let insert_owner = |bytes: &[u8]| {
+            txn.open_table(OWNER_TABLE)
+                .unwrap()
+                .insert(OWNER_KEY, bytes)
+                .unwrap();
+        };
+        insert_owner(&bytes);
+        let expected = SpaceIdentity::new(
+            NamespaceUuid::from_bytes(namespace),
+            SpaceId::from(space),
+            uuid::Uuid::from_bytes(generation),
+        )
+        .unwrap();
+        assert_eq!(read_owner().unwrap(), Some(expected));
+
+        insert_owner(&bytes[..63]);
+        assert!(matches!(
+            read_owner(),
+            Err(SpaceRecordsError::OwnerRecordFormat(
+                SpaceRecordsOwnerRecordError::Length(63)
+            ))
+        ));
+
+        let mut long_row = bytes;
+        long_row.push(0);
+        insert_owner(&long_row);
+        assert!(matches!(
+            read_owner(),
+            Err(SpaceRecordsError::OwnerRecordFormat(
+                SpaceRecordsOwnerRecordError::Length(65)
+            ))
+        ));
+
+        insert_owner(&[namespace, space, [0; 16], binding].concat());
+        assert!(matches!(
+            read_owner(),
+            Err(SpaceRecordsError::OwnerRecordFormat(
+                SpaceRecordsOwnerRecordError::Identity(SpaceLayoutError::NilIdentity("generation"))
+            ))
+        ));
+    }
+}
+
 #[cfg(test)]
 mod space_encode_commit {
     use std::fs;
-    use std::num::NonZeroU64;
+    use std::num::{NonZeroU32, NonZeroU64};
     use std::sync::Arc;
 
     use brain_core::{
@@ -677,6 +871,187 @@ mod space_encode_commit {
     const LSN: Lsn = Lsn(41);
     const CREATED: u64 = 217;
     const CACHE: NonZeroUsize = NonZeroUsize::new(1024 * 1024).unwrap();
+
+    #[test]
+    fn memories_history_retention_reaches_writers() {
+        fn assert_retention(db: &MetadataDb, expected: HistoryRetention) {
+            assert_eq!(db.history_retention(), expected);
+            let txn = db.statement_write_txn().unwrap();
+            assert_eq!(txn.history_retention(), expected);
+            txn.abort().unwrap();
+        }
+
+        let Fixture { db, pin, _root, .. } = Fixture::new();
+        let boot_default = HistoryRetention::new(
+            NonZeroU32::new(5_000).unwrap(),
+            NonZeroU64::new(30 * 24 * 60 * 60 * 1_000_000_000).unwrap(),
+        );
+        assert_retention(&db, boot_default);
+        drop(db);
+
+        let retention = HistoryRetention::new(
+            NonZeroU32::new(7).unwrap(),
+            NonZeroU64::new(1_000_000_000).unwrap(),
+        );
+        let (db, pin) = pin
+            .with_history_retention(retention)
+            .open_clean_pinned(CACHE)
+            .unwrap();
+        assert_retention(&db, retention);
+        drop(db);
+
+        let (db, pin) = pin.open_for_replay(CACHE).unwrap();
+        assert_retention(&db, retention);
+        drop(db);
+
+        let (db, pin, _) = pin.open_for_replay_with_repair(CACHE).unwrap();
+        assert_retention(&db, retention);
+        drop(db);
+
+        let db = pin.open_clean(CACHE).unwrap();
+        assert_retention(&db, retention);
+    }
+
+    #[test]
+    fn memories_history_store_owner_expiry() {
+        use crate::{
+            append_history, HistoryChange, HistoryEvent, HistoryPosition, HistorySnapshot,
+        };
+        use redb::ReadableTableMetadata;
+
+        const ENTRIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("__memory_history");
+        type AgeKey = ((u64, u64, u16, u16), u128);
+        const AGE: TableDefinition<AgeKey, ()> = TableDefinition::new("__memory_history_by_age");
+        let retention =
+            HistoryRetention::new(NonZeroU32::new(100).unwrap(), NonZeroU64::new(10).unwrap());
+        let budget = NonZeroUsize::new(2).unwrap();
+        let restored = HistoryEvent {
+            change: HistoryChange::Restored,
+            by_memory: None,
+            actor: None,
+        };
+
+        for rows in [10, 25] {
+            let fixture = Fixture::new();
+            let body = fixture.body();
+            let memory = body.memory_id;
+            let stored_at = fixture.commit(body).unwrap().operation_time_unix_nanos();
+            let Fixture {
+                db,
+                pin,
+                active,
+                _root,
+                ..
+            } = fixture;
+            let txn = db.write_txn().unwrap();
+            for index in 1..rows {
+                let at = stored_at + if index <= 2 { index } else { 20 };
+                append_history(
+                    &txn,
+                    memory,
+                    at,
+                    LSN.raw() + index,
+                    std::slice::from_ref(&restored),
+                    db.history_retention(),
+                )
+                .unwrap();
+            }
+            txn.commit().unwrap();
+            drop(db);
+            let (db, pin) = pin
+                .with_history_retention(retention)
+                .open_clean_pinned(CACHE)
+                .unwrap();
+            assert!(pin.read_active_creation(&db, NAMESPACE, active).is_ok());
+            let now = stored_at + 20;
+            let page = || {
+                let read = db.read_txn().unwrap();
+                HistorySnapshot::open(&read, retention, 0)
+                    .unwrap()
+                    .page(memory, None, NonZeroUsize::new(25).unwrap())
+                    .unwrap()
+            };
+            let physical_counts = || {
+                let read = db.read_txn().unwrap();
+                (
+                    read.open_table(ENTRIES).unwrap().len().unwrap(),
+                    read.open_table(AGE).unwrap().len().unwrap(),
+                )
+            };
+            let txn = db.write_txn().unwrap();
+            let (second_key, second_value) = {
+                let mut table = txn.open_table(ENTRIES).unwrap();
+                let key = table
+                    .iter()
+                    .unwrap()
+                    .nth(1)
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .value()
+                    .to_vec();
+                let value = table
+                    .remove(key.as_slice())
+                    .unwrap()
+                    .unwrap()
+                    .value()
+                    .to_vec();
+                (key, value)
+            };
+            txn.commit().unwrap();
+
+            // The second expired age key has no entry. Refusal must undo the
+            // first deletion and its watermark update.
+            assert!(matches!(
+                PublishedSpaceRecords::expire_history(
+                    db.statement_write_txn().unwrap(),
+                    now,
+                    budget
+                ),
+                Err(SpaceRecordsError::History(
+                    crate::HistoryStoreError::InconsistentIndex
+                ))
+            ));
+            assert_eq!(physical_counts(), (rows - 1, rows));
+            let txn = db.write_txn().unwrap();
+            txn.open_table(ENTRIES)
+                .unwrap()
+                .insert(second_key.as_slice(), second_value.as_slice())
+                .unwrap();
+            txn.commit().unwrap();
+            assert!(page().truncated_before.is_none());
+
+            let expire = || {
+                PublishedSpaceRecords::expire_history(
+                    db.statement_write_txn().unwrap(),
+                    now,
+                    budget,
+                )
+                .unwrap()
+            };
+            assert_eq!(expire(), 2);
+            assert_eq!(physical_counts(), (rows - 2, rows - 2));
+            assert_eq!(
+                page().truncated_before,
+                Some(HistoryPosition::new(stored_at + 1, LSN.raw() + 1, 0))
+            );
+            assert_eq!(expire(), 1);
+            assert_eq!(physical_counts(), (rows - 3, rows - 3));
+            let retained = page();
+            assert_eq!(
+                retained.truncated_before,
+                Some(HistoryPosition::new(stored_at + 2, LSN.raw() + 2, 0))
+            );
+            assert_eq!(retained.items.len() as u64, rows - 3);
+            assert_eq!(
+                retained.items[0].position,
+                HistoryPosition::new(now, LSN.raw() + 3, 0)
+            );
+            assert_eq!(expire(), 0);
+            drop(db);
+            drop(pin);
+        }
+    }
 
     struct Fixture {
         db: MetadataDb,
@@ -2014,19 +2389,19 @@ mod space_encode_commit {
         let second_memory = second.memory_id;
         {
             let write = fixture.db.write_txn().unwrap();
-            let mut edges = write.open_table(crate::tables::edge::EDGES_TABLE).unwrap();
-            let mut reverse = write
-                .open_table(crate::tables::edge::EDGES_REVERSE_TABLE)
-                .unwrap();
             let data = crate::tables::edge::EdgeData::new(
                 0.2,
                 EdgeOrigin::Explicit as u8,
                 crate::tables::edge::derived_by::CLIENT,
                 1,
             );
-            crate::tables::edge::link(
-                &mut edges,
-                &mut reverse,
+            crate::tables::edge::ScopedEdgeWriter::new(
+                &write,
+                RowScope::new(NAMESPACE, identity.space()),
+                identity,
+            )
+            .unwrap()
+            .link(
                 NodeRef::Memory(second_memory),
                 EdgeKindRef::Builtin(EdgeKind::Supports),
                 NodeRef::Memory(first_memory),
@@ -2034,8 +2409,6 @@ mod space_encode_commit {
                 &data,
             )
             .unwrap();
-            drop(edges);
-            drop(reverse);
             write.commit().unwrap();
         }
         let members = vec![

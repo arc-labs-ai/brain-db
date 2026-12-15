@@ -12,6 +12,7 @@
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
 
 use brain_core::{
     Currency, EntityId, EntityType, EntityTypeId, EvidenceEntry, EvidenceRef, ExtractorId,
@@ -21,6 +22,7 @@ use brain_core::{
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
+use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::tables::entity::flags as entity_flags;
 use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
@@ -733,7 +735,7 @@ fn the_worker_runs_both_passes_on_one_window_and_one_deadline() {
     // Not a second scheduling mechanism: the grace window is slot
     // reclamation's, and both passes ride one WorkerConfig.
     let w = EntityCollectWorker::new()
-        .with_grace_seconds(60)
+        .with_forget_grace(ForgetGrace::new(Duration::from_secs(60)).unwrap())
         .with_phase2_deadline_seconds(120);
     assert_eq!(w.grace_period().as_secs(), 60);
     assert_eq!(w.phase2_deadline().as_secs(), 120);
@@ -851,7 +853,8 @@ fn the_worker_expires_a_closed_window_and_collects_on_a_store_with_a_key_source(
         assert!(row_exists(&ns, id));
 
         // Grace zero: the window on memory 7 has closed.
-        let worker = EntityCollectWorker::new().with_grace_seconds(0);
+        let worker =
+            EntityCollectWorker::new().with_forget_grace(ForgetGrace::new(Duration::ZERO).unwrap());
         let ctx = worker_ctx(executor);
         let units = worker
             .run_cycle(&ctx)
@@ -995,7 +998,7 @@ fn the_worker_fails_the_cycle_and_names_the_scope_when_a_keyless_store_misses_th
         // Deadline zero: the first cycle is the scope's first sighting, so
         // the window opens now and nothing is late yet.
         let worker = EntityCollectWorker::new()
-            .with_grace_seconds(0)
+            .with_forget_grace(ForgetGrace::new(Duration::ZERO).unwrap())
             .with_phase2_deadline_seconds(0);
         worker
             .run_cycle(&ctx)

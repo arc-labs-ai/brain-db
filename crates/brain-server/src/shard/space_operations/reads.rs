@@ -6,26 +6,29 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
-use brain_core::{MemoryId, SubjectId};
+use brain_core::SubjectId;
 use brain_crypto::SealedSecret;
 use brain_metadata::{
-    Failure, FailureCause, GenerationPayloadKey, MentionKeyError, RowAad, Stage, SubjectDataKeys,
+    Failure, FailureCause, GenerationPayloadKey, MentionKeyError, ReportedStage, RowAad,
+    SubjectDataKeys,
 };
 use brain_ops::dispatch::blocking_storage;
 use brain_ops::handlers::capabilities::space_schema_namespaces;
 use brain_ops::{OpError, OpsContext, RequestCaller};
-use brain_planner::executor::StatementVectorAdmission;
-use brain_protocol::ops::memory::{RecallRequest, RecallResponseFrame};
+use brain_planner::executor::{QueryDeadline, QueryInterrupted, StatementVectorAdmission};
+use brain_protocol::ops::memory::{MemoryGetRequest, RecallRequest, RecallResponseFrame};
 use brain_protocol::ops::space_state::{SpaceStatusFailure, SpaceStatusResponse};
 use brain_protocol::shared::enums::{LifecycleFailureCause, LifecycleStage};
 use brain_protocol::{
-    MemoryInspectRequest, MemoryInspectResponse, QueryExplainRequest, QueryExplainResponse,
+    MemoryInspectRequest, MemoryInspectResponse, MemorySimilarItem, MemorySimilarRequest,
+    MemorySimilarResponse, QueryExplainRequest, QueryExplainResponse,
 };
 use zeroize::Zeroizing;
 
 use super::errors::unavailable;
-use super::{require_scope, SpaceOperations};
+use super::{require_scope, SlotRead, SpaceOperations};
 
 pub struct RecallCancellation {
     token: Arc<AtomicBool>,
@@ -101,13 +104,13 @@ impl SubjectDataKeys for ReadPayloadKey {
 fn status_failure(failure: Failure) -> SpaceStatusFailure {
     let write = failure.write();
     let stage = match failure.stage() {
-        Stage::Extraction => LifecycleStage::Extraction,
-        Stage::EntityResolution => LifecycleStage::EntityResolution,
-        Stage::StatementIndexing => LifecycleStage::StatementIndexing,
-        Stage::LexicalPublication => LifecycleStage::LexicalPublication,
-        Stage::StatementVectors => LifecycleStage::StatementVectors,
-        Stage::AutoEdges => LifecycleStage::AutoEdges,
-        Stage::TemporalEdges => LifecycleStage::TemporalEdges,
+        ReportedStage::Extraction => LifecycleStage::Extraction,
+        ReportedStage::EntityResolution => LifecycleStage::EntityResolution,
+        ReportedStage::StatementIndexing => LifecycleStage::StatementIndexing,
+        ReportedStage::LexicalPublication => LifecycleStage::LexicalPublication,
+        ReportedStage::StatementVectors => LifecycleStage::StatementVectors,
+        ReportedStage::AutoEdges => LifecycleStage::AutoEdges,
+        ReportedStage::TemporalEdges => LifecycleStage::TemporalEdges,
     };
     let cause = match failure.cause() {
         FailureCause::PermanentProviderFailure => LifecycleFailureCause::PermanentProviderFailure,
@@ -130,23 +133,79 @@ impl SpaceOperations {
         request: MemoryInspectRequest,
     ) -> Result<MemoryInspectResponse, OpError> {
         caller.require(brain_metadata::api_keys::bits::RECALL, "MEMORY_INSPECT")?;
+        let now = super::now_unix_nanos()?;
         let key = self.slot_key(&caller).await?;
         let (_, read) = self
             .registry
             .acquire_read(key, self.wait_until(None), None)
             .await?;
-        let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    brain_ops::handlers::memory_inspect::inspect_resident(
-                        MemoryId::from_raw(request.memory_id),
-                        read.records(),
-                        |subject| read.keys().payload_key(subject).map(ReadPayloadKey),
-                    )
-                })
-            })
+        let grace = self.forget_grace;
+        let retention = self.registry.history_retention();
+        blocking_storage(move || {
+            brain_ops::handlers::memory_inspect::inspect_resident(
+                request,
+                read.records(),
+                read.keys(),
+                now,
+                grace,
+                retention,
+            )
+        })
+        .await
+    }
+
+    pub async fn memory_history(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: brain_protocol::ops::memory::MemoryHistoryRequest,
+    ) -> Result<brain_protocol::ops::memory::MemoryHistoryResponse, OpError> {
+        caller.require(brain_metadata::api_keys::bits::RECALL, "MEMORY_HISTORY")?;
+        let retention = self.registry.history_retention();
+        self.read_memory_lifecycle(caller, move |snapshot| snapshot.history(request, retention))
             .await
+    }
+
+    pub async fn memory_related(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: brain_protocol::ops::memory::MemoryRelatedRequest,
+    ) -> Result<brain_protocol::ops::memory::MemoryRelatedResponse, OpError> {
+        caller.require(brain_metadata::api_keys::bits::RECALL, "MEMORY_RELATED")?;
+        self.read_memory_lifecycle(caller, move |snapshot| snapshot.related(request))
+            .await
+    }
+
+    async fn read_memory_lifecycle<T: Send + 'static>(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        read_snapshot: impl FnOnce(
+                brain_ops::handlers::memory_inspect::MemoryLifecycleRead<'_>,
+            ) -> Result<T, OpError>
+            + Send
+            + 'static,
+    ) -> Result<T, OpError> {
+        let key = self.slot_key(&caller).await?;
+        let (_, read) = self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await?;
+        blocking_storage(move || {
+            let now = super::now_unix_nanos()?;
+            let records = read.records();
+            records.with_scoped_snapshot(unavailable, |txn, scope| {
+                read_snapshot(
+                    brain_ops::handlers::memory_inspect::MemoryLifecycleRead::new(
+                        txn,
+                        scope,
+                        records.identity(),
+                        read.keys(),
+                        now,
+                        self.forget_grace,
+                    ),
+                )
+            })
+        })
+        .await
     }
 
     /// The namespaces the caller's space schema declares names under: none
@@ -196,19 +255,23 @@ impl SpaceOperations {
         self: Arc<Self>,
         caller: RequestCaller,
     ) -> Result<brain_protocol::ops::space_state::SpaceStateResponse, OpError> {
+        let now = super::now_unix_nanos()?;
         let key = self.slot_key(&caller).await?;
         let (_, read) = self
             .registry
             .acquire_read(key, self.wait_until(None), None)
             .await?;
+        let grace = self.forget_grace;
         let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     read.records()
                         .with_scoped_snapshot(unavailable, |txn, scope| {
-                            brain_metadata::space_stats::read_space_state(txn, scope)
-                                .map_err(unavailable)
+                            brain_metadata::space_stats::read_space_state(txn, scope, now, grace)
+                                .map_err(|error| {
+                                    unavailable(format_args!("space {}: {error}", scope.space().0))
+                                })
                         })
                 })
             })
@@ -228,19 +291,25 @@ impl SpaceOperations {
         blocking_storage(move || {
             read.records().with_scoped_snapshot(unavailable, |txn, _| {
                 let status = brain_metadata::read_status(txn).map_err(unavailable)?;
-                let vectors = status.counts(Stage::StatementVectors);
+                let vectors = status.counts(ReportedStage::StatementVectors);
                 Ok(SpaceStatusResponse {
                     accepted_write_lsn: status.accepted_write_lsn(),
                     settled_through_lsn: status.settled_through_lsn(),
                     settled: status.settled(),
-                    extraction_pending: status.counts(Stage::Extraction).pending(),
-                    entity_resolution_pending: status.counts(Stage::EntityResolution).pending(),
-                    statement_indexing_pending: status.counts(Stage::StatementIndexing).pending(),
-                    lexical_publication_pending: status.counts(Stage::LexicalPublication).pending(),
+                    extraction_pending: status.counts(ReportedStage::Extraction).pending(),
+                    entity_resolution_pending: status
+                        .counts(ReportedStage::EntityResolution)
+                        .pending(),
+                    statement_indexing_pending: status
+                        .counts(ReportedStage::StatementIndexing)
+                        .pending(),
+                    lexical_publication_pending: status
+                        .counts(ReportedStage::LexicalPublication)
+                        .pending(),
                     statement_vectors_queued: vectors.queued(),
                     statement_vectors_in_flight: vectors.running(),
-                    auto_edges_pending: status.counts(Stage::AutoEdges).pending(),
-                    temporal_edges_pending: status.counts(Stage::TemporalEdges).pending(),
+                    auto_edges_pending: status.counts(ReportedStage::AutoEdges).pending(),
+                    temporal_edges_pending: status.counts(ReportedStage::TemporalEdges).pending(),
                     failed_writes: status.failed_writes(),
                     first_failure: status.first_failure().map(status_failure),
                     latest_failure: status.latest_failure().map(status_failure),
@@ -262,31 +331,141 @@ impl SpaceOperations {
             .registry
             .acquire_read(key, self.wait_until(None), None)
             .await?;
+        let request = request.with_memory_list_settings(
+            brain_ops::handlers::memory_list::MemoryListSettings::new(
+                self.list_visit_budget.0,
+                self.forget_grace,
+            ),
+        );
         let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
-                    read.records()
-                        .with_scoped_snapshot(unavailable, |txn, scope| {
-                            request.read_with_namespace_schema(
-                                txn,
-                                scope,
-                                read.keys(),
-                                |namespace, version| {
-                                    let store =
-                                        self.stores.get(key.namespace()).map_err(unavailable)?;
-                                    let namespace_txn = store.read_txn().map_err(unavailable)?;
-                                    brain_ops::handlers::schema::namespace_schema_get(
-                                        &namespace_txn,
-                                        namespace,
-                                        version,
-                                    )
-                                },
-                            )
-                        })
+                    let records = read.records();
+                    records.with_scoped_snapshot(unavailable, |txn, scope| {
+                        request.read_with_namespace_schema(
+                            txn,
+                            scope,
+                            records.identity(),
+                            read.keys(),
+                            |namespace, version| {
+                                let store =
+                                    self.stores.get(key.namespace()).map_err(unavailable)?;
+                                let namespace_txn = store.read_txn().map_err(unavailable)?;
+                                brain_ops::handlers::schema::namespace_schema_get(
+                                    &namespace_txn,
+                                    namespace,
+                                    version,
+                                )
+                            },
+                        )
+                    })
                 })
             })
             .await
+    }
+
+    /// Serve MEMORY_GET at the clock of the caller's scoped snapshot.
+    pub async fn memory_get(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: MemoryGetRequest,
+    ) -> Result<brain_protocol::envelope::response::ResponseBody, OpError> {
+        let request = brain_ops::NativeSpaceRead::memory_get(&caller, request)?;
+        let key = self.slot_key(&caller).await?;
+        let (_, read) = self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await?;
+        let grace = self.forget_grace;
+        blocking_storage(move || {
+            let records = read.records();
+            records.with_scoped_snapshot(unavailable, |txn, scope| {
+                request.read(
+                    txn,
+                    scope,
+                    records.identity(),
+                    read.keys(),
+                    (super::now_unix_nanos()?, grace).into(),
+                )
+            })
+        })
+        .await
+    }
+
+    async fn admit_query_read(
+        self: &Arc<Self>,
+        caller: &RequestCaller,
+        deadline: &QueryDeadline,
+    ) -> Result<SlotRead, OpError> {
+        deadline.check().map_err(OpError::RecallInterrupted)?;
+        let deadline_at = deadline.expires_at();
+        let result = futures_lite::future::or(
+            async {
+                let key = self.slot_key(caller).await?;
+                self.registry
+                    .acquire_read(key, self.wait_until(Some(deadline_at)), Some(deadline))
+                    .await
+                    .map(|(_, read)| read)
+            },
+            async {
+                glommio::timer::sleep(deadline_at.saturating_duration_since(Instant::now())).await;
+                Err(OpError::RecallInterrupted(QueryInterrupted::Deadline))
+            },
+        )
+        .await;
+        deadline.check().map_err(OpError::RecallInterrupted)?;
+        result
+    }
+
+    pub async fn memory_similar(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: MemorySimilarRequest,
+        deadline_at: Instant,
+    ) -> Result<MemorySimilarResponse, OpError> {
+        let query = brain_ops::handlers::MemorySimilar::new(
+            request.memory_id.into(),
+            request.limit,
+            request.min_score,
+            request.same_speaker,
+        )?;
+        let query = brain_ops::NativeSpaceRead::memory_similar(&caller, query)?;
+        let cancellation = RecallCancellation::new();
+        let deadline = QueryDeadline::new(deadline_at, cancellation.token());
+        let read = self.admit_query_read(&caller, &deadline).await?;
+        let grace = self.forget_grace;
+        let scan_rows = self.list_visit_budget.0.get() as u64;
+        blocking_storage(move || {
+            deadline.check().map_err(OpError::RecallInterrupted)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|error| OpError::Internal(format!("memory similarity clock: {error}")))?;
+            let now = u64::try_from(now.as_nanos())
+                .map_err(|error| OpError::Internal(format!("memory similarity clock: {error}")))?;
+            let result = query.into_query().read(
+                read.records(),
+                read.keys(),
+                now,
+                grace,
+                &deadline,
+                scan_rows,
+            );
+            deadline.check().map_err(OpError::RecallInterrupted)?;
+            let result = result?;
+            Ok(MemorySimilarResponse {
+                items: result
+                    .items
+                    .into_iter()
+                    .map(|item| MemorySimilarItem {
+                        memory: item.memory,
+                        score: item.score,
+                    })
+                    .collect(),
+                incomplete: result.incomplete,
+            })
+        })
+        .await
     }
 
     pub async fn explain(
@@ -298,14 +477,8 @@ impl SpaceOperations {
         caller.require(brain_metadata::api_keys::bits::RECALL, "QUERY_EXPLAIN")?;
         require_scope(&caller)?;
         let cancellation = RecallCancellation::new();
-        let deadline =
-            brain_planner::executor::QueryDeadline::new(deadline_at, cancellation.token());
-        deadline.check().map_err(OpError::RecallInterrupted)?;
-        let key = self.slot_key(&caller).await?;
-        let (_, read) = self
-            .registry
-            .acquire_read(key, self.wait_until(Some(deadline_at)), Some(&deadline))
-            .await?;
+        let deadline = QueryDeadline::new(deadline_at, cancellation.token());
+        let read = self.admit_query_read(&caller, &deadline).await?;
         let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
@@ -428,11 +601,22 @@ impl SpaceOperations {
             } else {
                 (query, reader, deadline, false)
             };
+        let stores = self.stores.clone();
+        let namespace = key.namespace();
         let (result, stages) = glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     let mut stages = brain_ops::handlers::recall::ResidentRecallStages::default();
                     let keys = published.keys();
+                    // Retrieval aids are never authoritative: without the
+                    // namespace store the recall answers with no matched questions.
+                    let query = match stores.get(namespace) {
+                        Ok(store) => query.with_namespace_store(store),
+                        Err(error) => {
+                            tracing::debug!(%error, "recall without matched questions: namespace store unavailable");
+                            query
+                        }
+                    };
                     let query = if subject_registered {
                         Ok(query)
                     } else {
@@ -479,5 +663,190 @@ impl SpaceOperations {
         self.recall_accesses
             .record(key, identity, &response.memories);
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    use brain_core::{MemoryId, MemoryKind, SessionId, TrustTier};
+    use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+    use brain_metadata::{
+        append_history, set_related_membership, HistoryChange, HistoryEvent, HistoryRetention,
+        InMemoryEntityKeys, RelatedAnchor, RowScope,
+    };
+    use brain_ops::handlers::memory_inspect::MemoryLifecycleRead;
+    use brain_protocol::ops::memory::{
+        MemoryHistoryKind, MemoryHistoryRequest, MemoryRelatedGroupKind, MemoryRelatedRequest,
+    };
+    use brain_storage::{NamespaceUuid, SpaceIdentity};
+    use redb::{Database, ReadableDatabase};
+
+    use super::*;
+
+    #[test]
+    fn memories_history_reads() {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let scope = RowScope::from_bytes(7, [8; 16]);
+        let generation = SpaceIdentity::new(
+            NamespaceUuid::from_bytes([1; 16]),
+            scope.space(),
+            uuid::Uuid::from_bytes([2; 16]),
+        )
+        .unwrap();
+        let retention =
+            HistoryRetention::new(NonZeroU32::new(3).unwrap(), NonZeroU64::new(100).unwrap());
+        let ids = (1..=10).map(|slot| MemoryId::pack(7, slot, 1));
+        let owner = MemoryId::pack(7, 1, 1);
+        let peer = MemoryId::pack(7, 2, 1);
+        let keys = InMemoryEntityKeys::new([8; 32]);
+        let txn = db.begin_write().unwrap();
+        brain_metadata::tables::materialize_all_tables(&txn).unwrap();
+        brain_metadata::initialize_settlement(&txn).unwrap();
+        let mut owner_record = [0; 64];
+        owner_record[..16].copy_from_slice(generation.namespace().as_bytes());
+        owner_record[16..32].copy_from_slice(generation.space().0.as_bytes());
+        owner_record[32..48].copy_from_slice(generation.generation().as_bytes());
+        txn.open_table(brain_metadata::db::SPACE_RECORDS_OWNER_TABLE)
+            .unwrap()
+            .insert("generation", owner_record.as_slice())
+            .unwrap();
+        let third = MemoryId::pack(7, 3, 1);
+        for (id, strength) in [(owner, 40), (peer, 30), (third, 20)] {
+            set_related_membership(&txn, scope, RelatedAnchor::Entity(42), id, Some(strength))
+                .unwrap();
+        }
+
+        {
+            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+            for id in ids {
+                let row = MemoryMetadata::new_active(
+                    id,
+                    scope.namespace(),
+                    scope.space(),
+                    SessionId(1),
+                    1,
+                    1,
+                    None,
+                    TrustTier::Observed,
+                    MemoryKind::Episodic,
+                    [0; 16],
+                    0.5,
+                    0,
+                    10,
+                );
+                memories.insert(id.to_be_bytes(), &row).unwrap();
+            }
+        }
+        let append = |txn: &redb::WriteTransaction, at, change| {
+            append_history(
+                txn,
+                owner,
+                at,
+                at,
+                &[HistoryEvent {
+                    change,
+                    by_memory: None,
+                    actor: None,
+                }],
+                retention,
+            )
+            .unwrap();
+        };
+        append(&txn, 10, HistoryChange::Stored);
+        append(&txn, 20, HistoryChange::FactAdded([1; 16]));
+        append(&txn, 30, HistoryChange::FactSuperseded([1; 16]));
+        txn.commit().unwrap();
+
+        let request = |memory: MemoryId, cursor| MemoryHistoryRequest {
+            memory_id: memory.raw(),
+            limit: 1,
+            cursor,
+            act_as: None,
+        };
+        let grace = brain_metadata::cascade::ForgetGrace::DEFAULT;
+        let before = db.begin_read().unwrap();
+        let view = MemoryLifecycleRead::new(&before, scope, generation, &keys, 30, grace);
+        let related_request = |group, cursor| MemoryRelatedRequest {
+            memory_id: owner.raw(),
+            limit: 1,
+            group: Some(group),
+            cursor,
+            act_as: None,
+        };
+        let group = MemoryRelatedGroupKind::SharedEntity;
+        let related = view.related(related_request(group, Vec::new())).unwrap();
+        let first_group = &related.groups[0];
+        assert_eq!(first_group.count, 2);
+        assert_eq!(first_group.items[0].memory.memory_id, peer.raw());
+        assert_eq!(first_group.items[0].via, Some(42_u128.to_be_bytes()));
+        let next_group = view
+            .related(related_request(group, first_group.next_cursor.clone()))
+            .unwrap();
+        assert_eq!(next_group.groups[0].count, 2);
+        assert_eq!(next_group.groups[0].items[0].memory.memory_id, third.raw());
+        assert!(next_group.groups[0].next_cursor.is_empty());
+        assert!(matches!(
+            view.related(related_request(MemoryRelatedGroupKind::SharedRelation, first_group.next_cursor.clone())),
+            Err(OpError::InvalidField { ref field, .. }) if field == "cursor"
+        ));
+        assert!(matches!(
+            view.history(request(owner, first_group.next_cursor.clone()), retention),
+            Err(OpError::InvalidField { ref field, .. }) if field == "cursor"
+        ));
+
+        let first = view.history(request(owner, Vec::new()), retention).unwrap();
+        assert_eq!(first.items[0].change, MemoryHistoryKind::Stored);
+        assert_eq!(first.truncated_before, None);
+        let next = view
+            .history(request(owner, first.next_cursor.clone()), retention)
+            .unwrap();
+        assert_eq!(next.items[0].object_id, Some([1; 16]));
+        assert_eq!(next.items[0].at, 20);
+        let mut tampered = first.next_cursor.clone();
+        tampered[0] ^= 1;
+        for bad in [
+            request(owner, tampered),
+            request(peer, first.next_cursor.clone()),
+        ] {
+            assert!(matches!(
+                view.history(bad, retention), Err(OpError::InvalidField { ref field, .. })
+                    if field == "cursor"
+            ));
+        }
+        for missing in [MemoryId::pack(7, 11, 1), MemoryId::pack(8, 1, 1)] {
+            assert!(matches!(
+                view.history(request(missing, Vec::new()), retention),
+                Err(OpError::NotFound { what: "memory", .. })
+            ));
+        }
+
+        let txn = db.begin_write().unwrap();
+        append(
+            &txn,
+            40,
+            HistoryChange::Forgotten(brain_metadata::HistoryForgetMode::Soft),
+        );
+        append(&txn, 50, HistoryChange::Restored);
+        txn.commit().unwrap();
+        let after = db.begin_read().unwrap();
+        let view = MemoryLifecycleRead::new(&after, scope, generation, &keys, 50, grace);
+        let page = view
+            .history(request(owner, first.next_cursor), retention)
+            .unwrap();
+        assert_eq!(page.truncated_before, Some(20));
+        assert_eq!(page.items[0].change, MemoryHistoryKind::FactSuperseded);
+        assert_eq!(page.items[0].at, 30);
+        let history = brain_metadata::HistorySnapshot::open(&after, retention, 50).unwrap();
+        assert!(matches!(
+            history.section_changes_since(owner, brain_metadata::HistorySection::Relations, 19),
+            Err(brain_metadata::HistoryStoreError::Trimmed(_))
+        ));
+        assert!(history
+            .section_changes_since(owner, brain_metadata::HistorySection::Relations, 20,)
+            .is_ok());
     }
 }

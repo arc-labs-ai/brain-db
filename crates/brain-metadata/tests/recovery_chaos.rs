@@ -16,7 +16,6 @@ use brain_core::{
 };
 use brain_metadata::tables::edge::EDGES_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
 use brain_metadata::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
 use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::{MemoryPayload, MemoryPayloadError, MetadataDb, RowScope};
@@ -677,13 +676,11 @@ fn a_boot_with_no_payload_key_copies_the_ciphertext_in_and_the_read_refuses() {
         "replay cannot create a frame under a destroyed key"
     );
     assert!(
-        rtxn.open_table(MEMORY_ARTIFACTS_TABLE)
+        !brain_metadata::ArtifactReader::open(&rtxn, meta.subject_keys(), record_scope(byte))
             .unwrap()
-            .get(&id.to_be_bytes())
-            .unwrap()
-            .is_none(),
-        "the write-artifact bundle is the one class replay PRODUCES rather \
-         than copies, so it is the one class a missing key leaves out",
+            .present(id)
+            .unwrap(),
+        "replay cannot seal the artifact record under a destroyed key",
     );
 }
 /// The stores a replay in this file routes through: ONE store, standing in for

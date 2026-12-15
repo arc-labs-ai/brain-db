@@ -27,7 +27,7 @@ use brain_storage::SpaceIdentity;
 use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::txn::BufferedEncode;
-use crate::write::{Phase, Write, WriteId};
+use crate::write::{EncodeSource, Phase, Write, WriteId};
 use crate::RequestCaller;
 
 /// Router-owned memory kind for an ENCODE. A real classifier is future
@@ -88,6 +88,7 @@ pub struct ValidatedNativeEncode {
     space: SpaceId,
     candidate_subject: Option<SubjectId>,
     tier: TrustTier,
+    source: Option<EncodeSource>,
 }
 
 impl ValidatedNativeEncode {
@@ -124,6 +125,9 @@ impl ValidatedNativeEncode {
             space: caller.space_id,
             candidate_subject,
             tier: caller.trust_tier(),
+            source: caller
+                .key_id()
+                .map(|key_id| EncodeSource::new(caller.client_request_id().cloned(), key_id)),
         })
     }
 
@@ -199,6 +203,7 @@ impl ValidatedNativeEncode {
             namespace,
             subject,
             tier: self.tier,
+            source: self.source,
             dispatcher,
             embedding_model_fp,
             request_digest,
@@ -215,6 +220,7 @@ pub struct PreparedNativeEncode {
     namespace: NamespaceId,
     subject: Option<MemorySubject>,
     tier: TrustTier,
+    source: Option<EncodeSource>,
     dispatcher: Arc<dyn Dispatcher>,
     embedding_model_fp: [u8; 16],
     request_digest: [u8; 32],
@@ -374,6 +380,7 @@ impl PreparedNativeEncode {
         .with_occurred_at(self.request.occurred_at_unix_nanos);
 
         Ok(BufferedEncode {
+            source: self.source,
             speaker: self.request.speaker,
             memory_id,
             metadata,

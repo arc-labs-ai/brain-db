@@ -71,7 +71,7 @@ Brain's safeguards here are thin and should not be over-read: there is no confir
 
 ## 6. Scenario 5: Soft-FORGET grace period elapses
 
-A soft FORGET is reversible during the grace window — 7 days at the shipped default (`DEFAULT_FORGET_GRACE`, `crates/brain-workers/src/workers/slot_reclaim.rs:64-66`) — through the admin route `POST /v1/memories/{id}/restore?namespace=<name>`. There is no `UNFORGET` wire verb.
+A soft FORGET is reversible during the grace window — `[memory] forget_grace`, 7 days by default (`ForgetGrace::DEFAULT`, `crates/brain-metadata/src/cascade.rs:86`) — through native `RESTORE` or the admin route `POST /v1/memories/{id}/restore?namespace=<name>&space=<hex>`. Once the memory's `restore_until` deadline passes, RESTORE is refused with `restore_window_closed` (the admin route answers `409` with `past_grace`) whether or not the slot has been reclaimed yet (`crates/brain-server/src/shard/space_operations/admin.rs:574-588`).
 
 After the window, the slot-reclamation worker logs a Reclaim decision before deleting the memory's redb rows: the `MEMORIES` row, its adjacent edges, the plaintext in `TEXTS`, and the write-artifact bundle holding the embedding and derived graph, one write transaction per memory.
 

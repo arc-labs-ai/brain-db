@@ -55,7 +55,8 @@ use brain_storage::recovery::{
 };
 use brain_storage::wal::kinds::WalRecordKind;
 use brain_storage::wal::payload::{
-    ForgetMode, ForgetPayload, ForgetReason, PhaseBodyRecord, RestorePayload, WalPayload,
+    ForgetMode, ForgetPayload, ForgetReason, PhaseBodyRecord, RestorePayload,
+    SpaceTransactionOperation, SpaceTransactionPayload, WalPayload,
 };
 use brain_storage::wal::record::{Lsn, WalRecord};
 use brain_storage::wal::wal::Wal;
@@ -216,7 +217,20 @@ fn entity_get_returns_updated_attributes_and_the_original_name() {
 
 struct EntityReplayStore {
     db: Arc<MetadataDb>,
-    keys: Arc<InMemoryEntityKeys>,
+    owner: Option<(
+        Arc<brain_metadata::PublishedSpaceRecords>,
+        brain_metadata::SpacePlacement,
+    )>,
+}
+
+impl EntityReplayStore {
+    fn namespace(&self) -> NamespaceId {
+        if self.owner.is_some() {
+            history_scope().namespace()
+        } else {
+            NamespaceId::SYSTEM
+        }
+    }
 }
 
 impl MetadataSink for EntityReplayStore {
@@ -230,27 +244,29 @@ impl MetadataSink for EntityReplayStore {
         timestamp_ns: u64,
         payload: &WalPayload,
     ) -> Result<(), MetadataSinkError> {
-        self.db.apply(lsn, timestamp_ns, payload)?;
-        // Memory WAL replay applies the tombstone or restore. Run the entity
-        // cascade at this boundary so the next sighting sees its effects.
-        match payload {
-            WalPayload::Forget(p) => {
-                let txn = self.db.write_txn().unwrap();
-                entity_forget_memory(&txn, self.keys.as_ref(), scope(), p.memory_id).unwrap();
-                txn.commit().unwrap();
-            }
-            WalPayload::RestoreMemory(p) => {
-                let txn = self.db.write_txn().unwrap();
-                entity_forget_revert(&txn, scope(), p.memory_id).unwrap();
-                txn.commit().unwrap();
-            }
-            _ => {}
-        }
-        Ok(())
+        self.db.apply(lsn, timestamp_ns, payload)
     }
 }
 
 impl RecoverySinks for EntityReplayStore {
+    fn apply_space_transaction(
+        &self,
+        lsn: Lsn,
+        group: &SpaceTransactionPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let (pin, active) = self.owner.as_ref().ok_or_else(|| {
+            MetadataSinkError::ScopeMismatch("fixture has no exact records owner".into())
+        })?;
+        pin.commit_space_transaction_without_keys(
+            &self.db,
+            history_scope().namespace(),
+            *active,
+            lsn,
+            group,
+        )?;
+        Ok(())
+    }
+
     fn durable_lsn(&self) -> u64 {
         MetadataSink::durable_lsn(self)
     }
@@ -259,19 +275,19 @@ impl RecoverySinks for EntityReplayStore {
         &self,
         namespace: NamespaceId,
     ) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
-        assert_eq!(namespace, NamespaceId::SYSTEM);
+        assert_eq!(namespace, self.namespace());
         Ok(self.shard_sink())
     }
 
     fn shard_sink(&self) -> Arc<dyn MetadataSink> {
         Arc::new(Self {
             db: self.db.clone(),
-            keys: self.keys.clone(),
+            owner: self.owner.clone(),
         })
     }
 
     fn phase_body_namespace(&self, _: &PhaseBodyRecord) -> Result<NamespaceId, SinkRouteError> {
-        Ok(NamespaceId::SYSTEM)
+        Ok(self.namespace())
     }
 }
 
@@ -398,17 +414,38 @@ fn replay_entity_phases(
     keys: Arc<InMemoryEntityKeys>,
     phases: Vec<WalPayload>,
 ) -> Arc<MetadataDb> {
+    let store = EntityReplayStore {
+        db: Arc::new(
+            MetadataDb::open(dir.join("recovered.redb"))
+                .unwrap()
+                .with_entity_keys(keys),
+        ),
+        owner: None,
+    };
+    let records = phases
+        .into_iter()
+        .enumerate()
+        .map(|(offset, payload)| {
+            WalRecord::from_typed(Lsn(0), 0, NOW + offset as u64 * SEC, 0, &payload)
+        })
+        .collect();
+    replay_entity_records(dir, store, records)
+}
+
+fn replay_entity_records(
+    dir: &std::path::Path,
+    recovered: EntityReplayStore,
+    records: Vec<WalRecord>,
+) -> Arc<MetadataDb> {
     const SHARD_UUID: [u8; 16] = [0xAB; 16];
-    let expected = phases.len() as u64;
+    let expected = records.len() as u64;
     let wal_dir = dir.join("wal");
     let writer_dir = wal_dir.clone();
     glommio::LocalExecutorBuilder::default()
         .name("entity-lifecycle-test-wal")
         .spawn(move || async move {
             let wal = Wal::create(&writer_dir, SHARD_UUID).await.unwrap();
-            for (offset, payload) in phases.into_iter().enumerate() {
-                let record =
-                    WalRecord::from_typed(Lsn(0), 0, NOW + offset as u64 * SEC, 0, &payload);
+            for record in records {
                 wal.append(record).await.unwrap();
             }
             wal.shutdown().await.unwrap();
@@ -417,14 +454,6 @@ fn replay_entity_phases(
         .join()
         .unwrap();
 
-    let recovered = EntityReplayStore {
-        db: Arc::new(
-            MetadataDb::open(dir.join("recovered.redb"))
-                .unwrap()
-                .with_entity_keys(keys.clone()),
-        ),
-        keys,
-    };
     let mut arena = ArenaFile::open(dir.join("arena.bin"), SHARD_UUID, 64).unwrap();
     let (report, _) = recover(&mut arena, &wal_dir, SHARD_UUID, &recovered).unwrap();
     assert_eq!(report.records_replayed, expected);
@@ -603,23 +632,175 @@ fn late_attribute_write_keeps_newer_mention_provenance() {
     }));
 }
 
+const RECORDS_CACHE: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024 * 1024).unwrap();
+
+fn open_grouped_records(
+    root: &std::path::Path,
+    namespace: brain_core::NamespaceId,
+    space: SpaceId,
+    keys: Arc<InMemoryEntityKeys>,
+) -> (
+    MetadataDb,
+    brain_metadata::PublishedSpaceRecords,
+    brain_metadata::SpacePlacement,
+) {
+    use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
+    use brain_metadata::{
+        GenerationKeyState, GenerationRootKeys, PublishedSpaceRecords, SpacePlacements,
+        SpaceProvisionOutcome, SpacePublicationContinuation, StagedSpaceRegistration,
+    };
+    use brain_storage::{NamespaceCatalog, SpaceGenerationPaths};
+    use std::{num::NonZeroU64, sync::Arc};
+
+    let catalog =
+        NamespaceCatalog::reconcile(root, &[(namespace.raw(), "recovery".into())]).unwrap();
+    let paths = catalog.lookup(namespace).unwrap();
+    std::fs::create_dir_all(paths.root()).unwrap();
+    let control = MetadataDb::open(paths.metadata_db()).unwrap();
+    let limit = NonZeroU64::MIN;
+    SpacePlacements::new(control.db(), paths.uuid(), limit)
+        .unwrap()
+        .initialize()
+        .unwrap();
+    let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+    let signer = LogSigner::generate().unwrap();
+    let mut custody = GenerationKeystore::create(
+        &root.join("custody"),
+        Arc::new(MemoryReplica::new()),
+        signer.verifier(),
+    )
+    .unwrap();
+
+    let mut publication = SpacePublicationContinuation::new(
+        &control,
+        &catalog,
+        namespace,
+        &mut custody,
+        &ring,
+        RECORDS_CACHE,
+        limit,
+    )
+    .unwrap();
+    let registration =
+        StagedSpaceRegistration::new(paths.uuid(), space, [4; 16], 19, "recovery".into(), None)
+            .unwrap();
+    let SpaceProvisionOutcome::Published(receipt) =
+        publication.provision_first(registration).unwrap()
+    else {
+        panic!("SPACE_CREATE must publish the fixture space");
+    };
+    let active = publication
+        .active_after_publication(receipt)
+        .unwrap()
+        .placement();
+    let identity = active.intent().identity();
+    let generation = SpaceGenerationPaths::new(root, &paths, identity).unwrap();
+    let GenerationKeyState::Live(snapshot) = GenerationRootKeys::new(identity, &mut custody, &ring)
+        .unwrap()
+        .lookup_existing()
+        .unwrap()
+    else {
+        panic!("published space must have a live generation key");
+    };
+
+    let pin = PublishedSpaceRecords::pin(&generation, active, snapshot).unwrap();
+    let (db, pin) = pin.open_for_replay(RECORDS_CACHE).unwrap();
+    (db.with_entity_keys(keys), pin, active)
+}
+
+fn history_scope() -> RowScope {
+    RowScope::new(NamespaceId::from(1u32), scope().space())
+}
+
+fn history_memory(slot: u128) -> MemoryId {
+    MemoryId::pack(
+        history_scope().namespace_id,
+        u64::try_from(slot).unwrap(),
+        1,
+    )
+}
+
+#[derive(Clone)]
+enum MentionRecord {
+    Entity(Box<WalPayload>),
+    Forget(ForgetPayload, u64),
+    Restore(RestorePayload, u64),
+}
+
+impl MentionRecord {
+    fn group(
+        &self,
+        pin: &brain_metadata::PublishedSpaceRecords,
+        position: u64,
+    ) -> SpaceTransactionPayload {
+        let (member, at) = match self {
+            Self::Forget(payload, at) => (
+                SpaceTransactionOperation::forget(*payload, [1; 32], *at).unwrap(),
+                *at,
+            ),
+            Self::Restore(payload, at) => (
+                SpaceTransactionOperation::restore(*payload, [2; 32], *at).unwrap(),
+                *at,
+            ),
+            Self::Entity(_) => unreachable!("only lifecycle members have a grouped WAL record"),
+        };
+        SpaceTransactionPayload::new_group(
+            pin.identity(),
+            brain_core::TxnId(uuid::Uuid::from_u128(u128::from(position))),
+            at,
+            vec![member],
+        )
+        .unwrap()
+    }
+
+    fn into_record(self, pin: &brain_metadata::PublishedSpaceRecords, position: u64) -> WalRecord {
+        if let Self::Entity(payload) = self {
+            return WalRecord::from_typed(Lsn(0), 0, NOW + position * SEC, 0, &payload);
+        }
+        let group = self.group(pin, position);
+        WalRecord {
+            lsn: Lsn(0),
+            kind: WalRecordKind::SpaceTransaction,
+            flags: 0,
+            timestamp_ns: group.committed_at_unix_nanos(),
+            space_id_lo64: group.identity().space().0.as_u128() as u64,
+            payload: group.encode_to_bytes(),
+        }
+    }
+}
+
 struct MentionHistory {
     dir: tempfile::TempDir,
     db: MetadataDb,
     keys: Arc<InMemoryEntityKeys>,
     id: EntityId,
-    records: Vec<WalPayload>,
+    records: Vec<MentionRecord>,
+    pin: brain_metadata::PublishedSpaceRecords,
+    active: brain_metadata::SpacePlacement,
+    memories: BTreeSet<MemoryId>,
 }
 
 impl MentionHistory {
     fn new() -> Self {
-        let (dir, db, keys) = store(&[alice()]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut keys = InMemoryEntityKeys::new(TAG_KEY);
+        keys.admit_subject(alice(), test_dk(alice()));
+        let keys = Arc::new(keys);
+        let (db, pin, active) = open_grouped_records(
+            dir.path(),
+            history_scope().namespace(),
+            history_scope().space(),
+            keys.clone(),
+        );
         Self {
             dir,
             db,
             keys,
             id: EntityId::new(),
             records: Vec::new(),
+            pin,
+            active,
+            memories: BTreeSet::new(),
         }
     }
 
@@ -628,13 +809,17 @@ impl MentionHistory {
     }
 
     fn sightings(&mut self, sightings: &[(u128, u64, &str, &[u8])]) {
-        seed_memories(&self.db, sightings.iter().map(|sighting| sighting.0));
         let txn = self.db.write_txn().unwrap();
+        for &(slot, ..) in sightings {
+            let id = history_memory(slot);
+            brain_metadata::test_support::write_memory(&txn, history_scope(), id).unwrap();
+            self.memories.insert(id);
+        }
         for &(memory, offset, spelling, attributes) in sightings {
             let mention = MentionBody {
                 subject: alice().to_bytes(),
                 session_id: SessionId::DEFAULT.raw(),
-                memory_id: MemoryId::from_raw(memory).to_be_bytes(),
+                memory_id: history_memory(memory).to_be_bytes(),
                 recorded_at_unix_nanos: NOW + offset,
                 spelling: spelling.to_owned(),
                 attributes_blob: attributes.to_vec(),
@@ -644,7 +829,7 @@ impl MentionHistory {
                 entity_put(
                     &txn,
                     self.keys.as_ref(),
-                    scope(),
+                    history_scope(),
                     self.id,
                     person(),
                     &mention.to_mention(AttributeIntent::Unchanged),
@@ -653,7 +838,7 @@ impl MentionHistory {
                 entity_phase(
                     WalRecordKind::EntityCreate,
                     encode_entity_create(&EntityCreateBody {
-                        row: EntityMetadata::new_identity(self.id, scope(), person(), tag),
+                        row: EntityMetadata::new_identity(self.id, history_scope(), person(), tag),
                         mention,
                     }),
                 )
@@ -669,45 +854,74 @@ impl MentionHistory {
                     WalRecordKind::EntityUpdate,
                     encode_entity_update(&EntityUpdateBody {
                         id: self.id.to_bytes(),
-                        namespace_id: scope().namespace_id,
-                        space_id: scope().space_id_bytes,
+                        namespace_id: history_scope().namespace_id,
+                        space_id: history_scope().space_id_bytes,
                         mention,
                     }),
                 )
             };
-            self.records.push(record);
+            self.records.push(MentionRecord::Entity(Box::new(record)));
         }
         txn.commit().unwrap();
     }
 
+    fn archive_count(&self, memory: MemoryId) -> usize {
+        let txn = self.db.read_txn().unwrap();
+        citation_rows(&txn, self.id)
+            .iter()
+            .filter(|row| row.memory_id() == memory && row.is_archived())
+            .count()
+    }
+
+    fn commit_lifecycle(&mut self, member: MentionRecord) {
+        let position = self.records.len() as u64 + 1;
+        let group = member.group(&self.pin, position);
+        self.pin
+            .commit_space_transaction_without_keys(
+                &self.db,
+                history_scope().namespace(),
+                self.active,
+                Lsn(position),
+                &group,
+            )
+            .unwrap();
+        self.records.push(member);
+    }
+
     fn forget(&mut self, memory: u128, archived: usize) {
-        let memory_id = MemoryId::from_raw(memory);
-        let txn = self.db.write_txn().unwrap();
-        let report = entity_forget_memory(&txn, self.keys.as_ref(), scope(), memory_id).unwrap();
-        assert_eq!(report.archived_mentions, archived);
-        txn.commit().unwrap();
-        self.records.push(WalPayload::Forget(ForgetPayload {
-            memory_id,
-            request_id: RequestId::new(),
-            space_id: SpaceId::from(scope().space_id_bytes),
-            namespace_id: NamespaceId::SYSTEM,
-            mode: ForgetMode::Soft,
-            reason: ForgetReason::ClientRequest,
-        }));
+        let memory_id = history_memory(memory);
+        let before = self.archive_count(memory_id);
+        let at = NOW + (self.records.len() as u64 + 1) * SEC;
+        let member = MentionRecord::Forget(
+            ForgetPayload {
+                memory_id,
+                request_id: RequestId::new(),
+                space_id: history_scope().space(),
+                namespace_id: history_scope().namespace(),
+                mode: ForgetMode::Soft,
+                reason: ForgetReason::ClientRequest,
+            },
+            at,
+        );
+        self.commit_lifecycle(member);
+        assert_eq!(self.archive_count(memory_id), before + archived);
     }
 
     fn restore(&mut self, memory: u128, restored: usize) {
-        let memory_id = MemoryId::from_raw(memory);
-        let txn = self.db.write_txn().unwrap();
-        let report = entity_forget_revert(&txn, scope(), memory_id).unwrap();
-        assert_eq!(report.archived_mentions, restored);
-        txn.commit().unwrap();
-        self.records.push(WalPayload::RestoreMemory(RestorePayload {
-            memory_id,
-            request_id: RequestId::new(),
-            space_id: SpaceId::from(scope().space_id_bytes),
-            namespace_id: NamespaceId::SYSTEM,
-        }));
+        let memory_id = history_memory(memory);
+        let before = self.archive_count(memory_id);
+        let at = NOW + (self.records.len() as u64 + 1) * SEC;
+        let member = MentionRecord::Restore(
+            RestorePayload {
+                memory_id,
+                request_id: RequestId::new(),
+                space_id: history_scope().space(),
+                namespace_id: history_scope().namespace(),
+            },
+            at,
+        );
+        self.commit_lifecycle(member);
+        assert_eq!(self.archive_count(memory_id) + restored, before);
     }
 
     fn assert_live_and_replayed(
@@ -717,9 +931,29 @@ impl MentionHistory {
     ) {
         self.assert_state(&self.db, &expected, rows);
         let replay_dir = tempfile::tempdir_in(self.dir.path()).unwrap();
-        let replayed =
-            replay_entity_phases(replay_dir.path(), self.keys.clone(), self.records.clone());
-        seed_memories(&replayed, rows.iter().map(|row| row.2));
+        let (db, pin, active) = open_grouped_records(
+            replay_dir.path(),
+            history_scope().namespace(),
+            history_scope().space(),
+            self.keys.clone(),
+        );
+        let txn = db.write_txn().unwrap();
+        for &id in &self.memories {
+            brain_metadata::test_support::write_memory(&txn, history_scope(), id).unwrap();
+        }
+        txn.commit().unwrap();
+        let records = self
+            .records
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, record)| record.into_record(&pin, index as u64 + 1))
+            .collect();
+        let store = EntityReplayStore {
+            db: Arc::new(db),
+            owner: Some((Arc::new(pin), active)),
+        };
+        let replayed = replay_entity_records(replay_dir.path(), store, records);
         self.assert_state(&replayed, &expected, rows);
     }
 
@@ -764,7 +998,7 @@ impl MentionHistory {
                 (
                     spelling.first_seen_at() - NOW,
                     u128::from_be_bytes(spelling.sequence().to_key_bytes()),
-                    u128::from_be_bytes(row.memory_id().to_be_bytes()),
+                    u128::from(row.memory_id().slot()),
                     row.is_archived(),
                 )
             })

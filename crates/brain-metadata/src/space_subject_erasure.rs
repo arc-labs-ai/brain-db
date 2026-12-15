@@ -36,9 +36,11 @@ use brain_core::{EntityId, MemoryId, NamespaceId, RequestId};
 use brain_crypto::{Destroyed, GenerationBindingId, WriteOnceReplica};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
+use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
-use redb::{ReadableTable, WriteTransaction};
+use redb::{ReadableTable, TableDefinition, WriteTransaction};
 
+use crate::cascade::CascadeHistory;
 use crate::db::MetadataDb;
 use crate::entity::erasure::{
     subject_erase_live_store_step, LiveStoreReport, LiveStoreSweep, Phase1Error,
@@ -46,11 +48,16 @@ use crate::entity::erasure::{
 use crate::generation_keys::{GenerationKeyError, GenerationKeyScope, GenerationRootKeys};
 use crate::recovery::memory::cascade_space_forget;
 use crate::space_entity_vectors::{drop_erased_subject_entity_vectors, SpaceEntityVectorsError};
+use crate::space_history::{append_history_at, HistoryStoreError};
 use crate::space_link::{unlink_derived_memory_edges, SpaceLinkError};
+use crate::tables::edge::ScopedEdgeWriter;
 use crate::tables::entity_mention::{SubjectDataKeys, SubjectId, SubjectKeyState};
 use crate::tables::memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
 use crate::tables::scope::RowScope;
 use crate::tables::vector_pointer::{mark_reclaim_identity_changed, VectorPointerOpError};
+
+const NEXT_ERASURE_STEP: TableDefinition<u64, u32> =
+    TableDefinition::new("__space_subject_erasure_next_step");
 
 /// The most memories one step withdraws.
 pub const MAX_SUBJECT_SWEEP_MEMORIES: usize = 1024;
@@ -75,8 +82,17 @@ pub enum SpaceSubjectErasureError {
     Link(#[from] SpaceLinkError),
     #[error("hard forget: {0}")]
     Forget(#[from] MetadataSinkError),
+    #[error("history for memory {id:032x}: {source}", id = .memory.raw())]
+    History {
+        memory: MemoryId,
+        source: HistoryStoreError,
+    },
     #[error("live store: {0}")]
     LiveStore(#[from] Phase1Error),
+    #[error("subject erasure record {lsn} needs more than 65536 sweep steps")]
+    Steps { lsn: Lsn },
+    #[error("subject erasure progress: {0}")]
+    Progress(#[source] redb::Error),
     #[error("memory rows: {0}")]
     Store(#[from] redb::Error),
     #[error("vector reclaim watch: {0}")]
@@ -148,6 +164,53 @@ impl GenerationSubjectErased {
         self.subject
     }
 
+    /// Sweeps the next step of this WAL record and checkpoints its progress
+    /// in the same transaction as its rows and history. The final step
+    /// clears the checkpoint; its caller advances the WAL cursor before commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sweep_record_step<R: WriteOnceReplica>(
+        &self,
+        records: &MetadataDb,
+        txn: &StatementWriteTransaction,
+        root: &GenerationRootKeys<'_, R>,
+        binding: GenerationBindingId,
+        namespace: NamespaceId,
+        limit: SubjectSweepLimit,
+        lsn: Lsn,
+    ) -> Result<SubjectSweep, SpaceSubjectErasureError> {
+        let mut progress = txn
+            .open_table(NEXT_ERASURE_STEP)
+            .map_err(|error| SpaceSubjectErasureError::Progress(error.into()))?;
+        let next = progress
+            .get(lsn.raw())
+            .map_err(|error| SpaceSubjectErasureError::Progress(error.into()))?
+            .map_or(0, |value| value.value());
+        let ordinal = u16::try_from(next).map_err(|_| SpaceSubjectErasureError::Steps { lsn })?;
+        let swept = space_subject_sweep(
+            records,
+            txn,
+            root,
+            binding,
+            self,
+            namespace,
+            limit,
+            (lsn, ordinal),
+        )?;
+        match &swept {
+            SubjectSweep::More(_) => {
+                progress
+                    .insert(lsn.raw(), next + 1)
+                    .map_err(|error| SpaceSubjectErasureError::Progress(error.into()))?;
+            }
+            SubjectSweep::Done(_) => {
+                progress
+                    .remove(lsn.raw())
+                    .map_err(|error| SpaceSubjectErasureError::Progress(error.into()))?;
+            }
+        }
+        Ok(swept)
+    }
+
     /// When the destruction was recorded: the forget time of every memory
     /// the sweep removes.
     #[must_use]
@@ -217,7 +280,9 @@ impl SubjectSweep {
 /// `records`, the generation's records. `root` and `binding` must name the
 /// erased generation's live root, and the subject's payload key must no
 /// longer open under it. The caller commits `txn`; a refusal leaves it for
-/// the caller to drop.
+/// the caller to drop. History uses the erasure record's LSN and the step's
+/// zero-based ordinal.
+#[allow(clippy::too_many_arguments)]
 pub fn space_subject_sweep<R: WriteOnceReplica>(
     records: &MetadataDb,
     txn: &StatementWriteTransaction,
@@ -226,6 +291,7 @@ pub fn space_subject_sweep<R: WriteOnceReplica>(
     erased: &GenerationSubjectErased,
     namespace: NamespaceId,
     limit: SubjectSweepLimit,
+    position: (Lsn, u16),
 ) -> Result<SubjectSweep, SpaceSubjectErasureError> {
     if root.scope().identity() != erased.identity {
         return Err(SpaceSubjectErasureError::ForeignGeneration);
@@ -241,8 +307,10 @@ pub fn space_subject_sweep<R: WriteOnceReplica>(
     let more = named.len() > limit.get();
     named.truncate(limit.get());
 
-    let unlinked = unlink_derived_memory_edges(txn, &named)?;
-    hard_forget(records, txn, erased, namespace, &named)?;
+    let writer =
+        ScopedEdgeWriter::new(txn, scope, erased.identity).map_err(SpaceLinkError::from)?;
+    let unlinked = unlink_derived_memory_edges(txn, &writer, &named)?;
+    hard_forget(records, txn, erased, namespace, &named, position)?;
     unname(txn, scope, &named)?;
     let left = NonZeroUsize::new(limit.get() - named.len());
     let mut step = SubjectSweepStep {
@@ -316,7 +384,9 @@ fn hard_forget(
     erased: &GenerationSubjectErased,
     namespace: NamespaceId,
     memories: &[MemoryId],
-) -> Result<(), MetadataSinkError> {
+    (lsn, step): (Lsn, u16),
+) -> Result<(), SpaceSubjectErasureError> {
+    let mut history = CascadeHistory::new();
     for memory in memories {
         let forget = ForgetPayload {
             memory_id: *memory,
@@ -326,10 +396,35 @@ fn hard_forget(
             mode: ForgetMode::Hard,
             reason: ForgetReason::ClientRequest,
         };
-        // Every memory here is a row of the forget's own scope: the forget
-        // refuses none, and the LSN it reports only with a refusal is unread.
-        let prior = records.forget_memory_in_txn(txn, 0, erased.erased_at_unix_nanos, &forget)?;
-        cascade_space_forget(txn, &forget, prior, erased.erased_at_unix_nanos)?;
+        let prior =
+            records.forget_memory_in_txn(txn, lsn.raw(), erased.erased_at_unix_nanos, &forget)?;
+        let cascade = cascade_space_forget(
+            txn,
+            &forget,
+            prior,
+            erased.erased_at_unix_nanos,
+            records.forget_grace(),
+        )?;
+        for (affected, events) in cascade {
+            let pending = history.entry(affected).or_default();
+            let previous_len = pending.len();
+            pending.extend(events);
+            if affected == *memory && pending.len() > previous_len {
+                // The cascade puts the memory's lifecycle event first.
+                pending[..=previous_len].rotate_right(1);
+            }
+        }
+    }
+    for (memory, events) in history {
+        append_history_at(
+            txn,
+            memory,
+            erased.erased_at_unix_nanos,
+            (lsn.raw(), u32::from(step)),
+            &events,
+            txn.history_retention(),
+        )
+        .map_err(|source| SpaceSubjectErasureError::History { memory, source })?;
     }
     Ok(())
 }
@@ -373,8 +468,8 @@ mod tests {
 
     use crate::space_session_index::refile_session_memory;
     use crate::tables::edge::{
-        derived_by, link, list_memory_edges_from, list_memory_edges_to, origin, zero_disambiguator,
-        EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE,
+        derived_by, list_memory_edges_from, list_memory_edges_to, origin, zero_disambiguator,
+        EdgeData,
     };
     use crate::tables::fingerprint::{fingerprint_key, FingerprintEntry, FINGERPRINTS_TABLE};
     use crate::tables::forget_undo::{
@@ -477,6 +572,7 @@ mod tests {
             &mut self,
             erased: &GenerationSubjectErased,
             limit: usize,
+            position: (Lsn, u16),
         ) -> Result<SubjectSweep, SpaceSubjectErasureError> {
             let root = GenerationRootKeys::new(identity(), &mut self.custody, &self.ring).unwrap();
             let txn = self.db.statement_write_txn().unwrap();
@@ -488,11 +584,14 @@ mod tests {
                 erased,
                 NAMESPACE,
                 SubjectSweepLimit::new(limit).unwrap(),
+                position,
             )?;
             txn.commit().unwrap();
             Ok(out)
         }
     }
+
+    use crate::space_history::append_history;
 
     fn timeline_key(row: &MemoryMetadata) -> Vec<u8> {
         space_timeline_key(
@@ -539,18 +638,16 @@ mod tests {
     }
 
     fn derived(txn: &WriteTransaction, from: u64, kind: EdgeKind, to: u64) {
-        let mut edges = txn.open_table(EDGES_TABLE).unwrap();
-        let mut reverse = txn.open_table(EDGES_REVERSE_TABLE).unwrap();
-        link(
-            &mut edges,
-            &mut reverse,
-            NodeRef::Memory(mem(from)),
-            EdgeKindRef::Builtin(kind),
-            NodeRef::Memory(mem(to)),
-            zero_disambiguator(),
-            &EdgeData::new(0.9, origin::AUTO_DERIVED, derived_by::SIMILARITY_WORKER, AT),
-        )
-        .unwrap();
+        ScopedEdgeWriter::new(txn, scope(), identity())
+            .unwrap()
+            .link(
+                NodeRef::Memory(mem(from)),
+                EdgeKindRef::Builtin(kind),
+                NodeRef::Memory(mem(to)),
+                zero_disambiguator(),
+                &EdgeData::new(0.9, origin::AUTO_DERIVED, derived_by::SIMILARITY_WORKER, AT),
+            )
+            .unwrap();
     }
 
     fn name(txn: &WriteTransaction, keys: &dyn EntityKeys, mention: &MentionWrite) -> EntityId {
@@ -620,7 +717,21 @@ mod tests {
             reason: ForgetReason::ClientRequest,
         };
         let prior = g.db.forget_memory_in_txn(&txn, 1, AT, &forget).unwrap();
-        cascade_space_forget(&txn, &forget, prior, AT).unwrap();
+        let history = cascade_space_forget(
+            &txn,
+            &forget,
+            prior,
+            AT,
+            crate::cascade::ForgetGrace::DEFAULT,
+        )
+        .unwrap();
+        for (id, events) in history {
+            append_history(&txn, id, AT, 1, &events, txn.history_retention()).unwrap();
+        }
+        txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+            .unwrap()
+            .insert(&(), &2)
+            .unwrap();
         txn.open_table(FORGET_UNDO_LOG_TABLE)
             .unwrap()
             .insert(
@@ -789,6 +900,99 @@ mod tests {
         assert!(state.queue.contains(&mem(slot)), "{slot}");
     }
 
+    fn count_fixture(with_derived: bool) -> (Generation, EntityId) {
+        let g = Generation::new();
+        let txn = g.db.write_txn().unwrap();
+        memory(&txn, 1, Some(ALICE), 1);
+        for slot in 2..=10 {
+            memory(&txn, slot, Some(BOB), 1);
+        }
+        let writer = ScopedEdgeWriter::new(&txn, scope(), identity()).unwrap();
+        let entity = EntityId::new();
+        for (kind, to, origin) in [
+            (
+                EdgeKind::FollowedBy,
+                NodeRef::Memory(mem(2)),
+                origin::EXPLICIT,
+            ),
+            (
+                EdgeKind::References,
+                NodeRef::Entity(entity),
+                origin::AUTO_DERIVED,
+            ),
+        ] {
+            writer
+                .link(
+                    NodeRef::Memory(mem(1)),
+                    EdgeKindRef::Builtin(kind),
+                    to,
+                    zero_disambiguator(),
+                    &EdgeData::new(0.8, origin, derived_by::SIMILARITY_WORKER, AT),
+                )
+                .unwrap();
+        }
+        if with_derived {
+            derived(&txn, 1, EdgeKind::SimilarTo, 2);
+            derived(&txn, 2, EdgeKind::FollowedBy, 1);
+        }
+        txn.commit().unwrap();
+        (g, entity)
+    }
+
+    fn counts(db: &MetadataDb, slot: u64) -> crate::MemoryCounts {
+        crate::read_memory_counts(
+            &db.read_txn().unwrap(),
+            scope(),
+            identity(),
+            identity(),
+            mem(slot),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn memories_count_links_derived_subject_erasure() {
+        let (mut g, entity) = count_fixture(true);
+        let before = counts(&g.db, 2);
+        assert_eq!((before.links_in(), before.links_out()), (2, 2));
+
+        let erased = GenerationSubjectErased::new(identity(), ALICE, &g.destroy(ALICE)).unwrap();
+        let result = g.sweep(&erased, 25, (Lsn(2), 0)).unwrap();
+        assert!(matches!(result, SubjectSweep::Done(_)));
+        assert_eq!(result.step().memories(), &[mem(1)]);
+        assert_eq!(result.step().edges_unlinked(), 3);
+        let after = counts(&g.db, 2);
+        assert_eq!((after.links_in(), after.links_out()), (1, 0));
+        let txn = g.db.read_txn().unwrap();
+        let retained =
+            crate::tables::edge::walk_outgoing(&txn, NodeRef::Memory(mem(1)), None).unwrap();
+        assert_eq!(retained.len(), 2);
+        assert!(retained.iter().any(|(kind, node, _, data)| *kind
+            == EdgeKindRef::Builtin(EdgeKind::FollowedBy)
+            && *node == NodeRef::Memory(mem(2))
+            && data.origin == origin::EXPLICIT));
+        assert!(retained.iter().any(|(kind, node, _, _)| *kind
+            == EdgeKindRef::Builtin(EdgeKind::References)
+            && *node == NodeRef::Entity(entity)));
+    }
+
+    #[test]
+    fn memories_count_links_derived_no_derived_edges() {
+        let (mut g, _) = count_fixture(false);
+        let before: Vec<_> = (1..=10).map(|slot| counts(&g.db, slot)).collect();
+        assert_eq!(before[1].links_in(), 1);
+
+        let erased = GenerationSubjectErased::new(identity(), ALICE, &g.destroy(ALICE)).unwrap();
+        let result = g.sweep(&erased, 25, (Lsn(2), 0)).unwrap();
+        assert!(matches!(result, SubjectSweep::Done(_)));
+        assert_eq!(result.step().memories(), &[mem(1)]);
+        assert_eq!(result.step().edges_unlinked(), 0);
+        assert_eq!(
+            (1..=10).map(|slot| counts(&g.db, slot)).collect::<Vec<_>>(),
+            before
+        );
+    }
+
     #[test]
     fn space_subject_erasure_sweeps_in_bounded_steps_and_leaves_bob_and_the_tenant() {
         let mut g = Generation::new();
@@ -804,7 +1008,7 @@ mod tests {
         let erased = GenerationSubjectErased::new(identity(), ALICE, &destroyed).unwrap();
         assert_eq!(erased.erased_at_unix_nanos(), DESTROYED_AT_MS * 1_000_000);
 
-        let first = g.sweep(&erased, 2).unwrap();
+        let first = g.sweep(&erased, 2, (Lsn(2), 0)).unwrap();
         let SubjectSweep::More(step) = &first else {
             panic!("expected More, got {first:?}");
         };
@@ -819,11 +1023,11 @@ mod tests {
         }
         assert!(row(&g.db, 3).is_active());
 
-        let second = g.sweep(&erased, 2).unwrap();
+        let second = g.sweep(&erased, 2, (Lsn(2), 1)).unwrap();
         assert!(matches!(&second, SubjectSweep::More(s) if s.memories() == [mem(3), mem(4)]));
         assert_eq!(second.step().edges_unlinked(), 0);
 
-        let last = g.sweep(&erased, 2).unwrap();
+        let last = g.sweep(&erased, 2, (Lsn(2), 2)).unwrap();
         let SubjectSweep::Done(step) = &last else {
             panic!("expected Done, got {last:?}");
         };
@@ -869,7 +1073,7 @@ mod tests {
         drop(keys);
         drop(root);
 
-        let repeat = g.sweep(&erased, 2).unwrap();
+        let repeat = g.sweep(&erased, 2, (Lsn(2), 2)).unwrap();
         let SubjectSweep::Done(step) = &repeat else {
             panic!("expected Done, got {repeat:?}");
         };
@@ -890,7 +1094,7 @@ mod tests {
         let destroyed = g.destroy(ALICE);
         let erased = GenerationSubjectErased::new(identity(), ALICE, &destroyed).unwrap();
         // Three memories and Alice's one mention.
-        let out = g.sweep(&erased, 4).unwrap();
+        let out = g.sweep(&erased, 4, (Lsn(2), 0)).unwrap();
         assert!(matches!(&out, SubjectSweep::Done(s) if s.memories() == [mem(1), mem(2), mem(3)]));
 
         let state = records(&g.db);
@@ -899,6 +1103,273 @@ mod tests {
             assert_erased(&g, &state, ALICE, slot);
         }
         assert_session_index_exact(&g.db);
+    }
+
+    fn seed_erasure_fact(db: &MetadataDb, memory_id: MemoryId, evidence_ids: Vec<MemoryId>) {
+        use crate::schema::predicate::predicate_intern;
+        use crate::statement::{evidence::pack_evidence_ids, statement_create};
+        use crate::tables::scope::DeclScope;
+        use brain_core::{
+            ExtractorId, Polarity, SourceGroup, Statement, StatementId, StatementKind,
+            StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+        };
+
+        let scope = scope();
+        let txn = db.statement_write_txn().unwrap();
+        let predicate = predicate_intern(
+            &txn,
+            DeclScope::space("fixture", scope.space_id_bytes),
+            "color",
+            Some(StatementKind::Fact),
+            2,
+            0,
+            "",
+            false,
+            AT,
+        )
+        .unwrap();
+        let evidence = pack_evidence_ids(
+            &txn,
+            scope,
+            evidence_ids,
+            SourceGroup::from_group_id(1),
+            0.9,
+            AT,
+            ExtractorId::from(0),
+        )
+        .unwrap();
+        let statement = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Memory(memory_id),
+            predicate,
+            StatementObject::Value(StatementValue::Text("blue".into())),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
+            0.9,
+            evidence,
+            ExtractorId::from(0),
+            AT,
+            1,
+        );
+        statement_create(&txn, scope, SessionId(2), &statement, AT).unwrap();
+        txn.commit().unwrap();
+    }
+
+    #[test]
+    fn memories_history_forget_replay() {
+        assert_erasure_history(8);
+    }
+
+    #[test]
+    fn memories_history_erasure_position() {
+        assert_erasure_history(2);
+    }
+
+    #[test]
+    fn memories_history_erasure_step_resume() {
+        use crate::space_history::{HistoryChange, HistorySnapshot};
+
+        let mut g = Generation::new();
+        seed(&mut g, 7);
+        for slot in [1, 3, 5] {
+            seed_erasure_fact(&g.db, mem(slot), vec![mem(slot), mem(7)]);
+        }
+        let erased = GenerationSubjectErased::new(identity(), ALICE, &g.destroy(ALICE)).unwrap();
+        let lsn = Lsn(2);
+        let sweep = |g: &mut Generation| {
+            let root = GenerationRootKeys::new(identity(), &mut g.custody, &g.ring).unwrap();
+            let txn = g.db.statement_write_txn().unwrap();
+            let result = erased
+                .sweep_record_step(
+                    &g.db,
+                    &txn,
+                    &root,
+                    g.binding,
+                    NAMESPACE,
+                    SubjectSweepLimit::new(2).unwrap(),
+                    lsn,
+                )
+                .unwrap();
+            txn.commit().unwrap();
+            result
+        };
+
+        assert!(matches!(sweep(&mut g), SubjectSweep::More(_)));
+        assert!(matches!(sweep(&mut g), SubjectSweep::More(_)));
+        drop(g.db);
+        g.db = MetadataDb::open(g._dir.path().join("records.redb")).unwrap();
+
+        assert!(matches!(
+            sweep(&mut g),
+            SubjectSweep::More(step) if step.memories() == [mem(5), mem(6)]
+        ));
+        assert!(matches!(sweep(&mut g), SubjectSweep::Done(_)));
+
+        let read = g.db.read_txn().unwrap();
+        let progress = read.open_table(NEXT_ERASURE_STEP).unwrap();
+        assert!(progress.get(lsn.raw()).unwrap().is_none());
+        let erased_at = erased.erased_at_unix_nanos();
+        let snapshot =
+            HistorySnapshot::open(&read, g.db.history_retention(), erased_at + 1).unwrap();
+        let evidence_drops = snapshot
+            .page(mem(7), None, NonZeroUsize::new(16).unwrap())
+            .unwrap()
+            .items
+            .into_iter()
+            .filter(|entry| matches!(entry.event.change, HistoryChange::EvidenceDropped(_)))
+            .map(|entry| {
+                let (at, lsn, ordinal) = entry.position.parts();
+                (entry.event.by_memory, at, lsn, ordinal >> 16)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            evidence_drops,
+            [
+                (Some(mem(1)), erased_at, lsn.raw(), 0),
+                (Some(mem(3)), erased_at, lsn.raw(), 1),
+                (Some(mem(5)), erased_at, lsn.raw(), 2),
+            ]
+        );
+    }
+
+    fn assert_erasure_history(limit: usize) {
+        use crate::space_history::{HistoryChange, HistoryEvent, HistorySnapshot};
+        use crate::tables::next_lsn::NEXT_LSN_TABLE;
+
+        let mut g = Generation::new();
+        seed(&mut g, 7);
+        seed_erasure_fact(&g.db, mem(1), vec![mem(1), mem(7)]);
+        seed_erasure_fact(&g.db, mem(3), vec![mem(3), mem(7)]);
+        soft_forget_with_undo(&g, 2);
+        let txn = g.db.write_txn().unwrap();
+        txn.open_table(NEXT_LSN_TABLE)
+            .unwrap()
+            .insert(&(), &3)
+            .unwrap();
+        txn.commit().unwrap();
+
+        let erased = GenerationSubjectErased::new(identity(), ALICE, &g.destroy(ALICE)).unwrap();
+        let erased_at = erased.erased_at_unix_nanos();
+        let read_history = |db: &MetadataDb| {
+            let read = db.read_txn().unwrap();
+            let snapshot =
+                HistorySnapshot::open(&read, db.history_retention(), erased_at + 1).unwrap();
+            (1..=7)
+                .map(|slot| {
+                    snapshot
+                        .page(mem(slot), None, NonZeroUsize::new(10).unwrap())
+                        .unwrap()
+                        .items
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = g.sweep(&erased, limit, (Lsn(2), 0)).unwrap();
+        let mut swept = first.step().memories().to_vec();
+        if matches!(first, SubjectSweep::More(_)) {
+            let before = read_history(&g.db);
+            let before_rows = records(&g.db);
+            let result = {
+                const STATE: redb::TableDefinition<u128, &[u8]> =
+                    redb::TableDefinition::new("__memory_history_retention");
+                let root = GenerationRootKeys::new(identity(), &mut g.custody, &g.ring).unwrap();
+                let txn = g.db.statement_write_txn().unwrap();
+                txn.open_table(STATE)
+                    .unwrap()
+                    .insert(mem(4).raw(), &[0u8][..])
+                    .unwrap();
+                space_subject_sweep(
+                    &g.db,
+                    &txn,
+                    &root,
+                    g.binding,
+                    &erased,
+                    NAMESPACE,
+                    SubjectSweepLimit::new(limit).unwrap(),
+                    (Lsn(2), 1),
+                )
+            };
+            assert!(matches!(
+                result,
+                Err(SpaceSubjectErasureError::History {
+                    memory,
+                    source: HistoryStoreError::Storage(redb::StorageError::Corrupted(_)),
+                }) if memory == mem(4)
+            ));
+            assert_eq!(read_history(&g.db), before);
+            assert_eq!(records(&g.db), before_rows);
+
+            for ordinal in 1.. {
+                let step = g.sweep(&erased, limit, (Lsn(2), ordinal)).unwrap();
+                swept.extend_from_slice(step.step().memories());
+                if matches!(step, SubjectSweep::Done(_)) {
+                    break;
+                }
+            }
+        }
+        assert_eq!(swept, (1..=7).map(mem).collect::<Vec<_>>());
+        let history = read_history(&g.db);
+        for (index, entries) in history.iter().enumerate() {
+            let step = u32::try_from(index / limit).unwrap();
+            let first = entries
+                .iter()
+                .find(|entry| entry.position.parts() == (erased_at, 2, step << 16))
+                .unwrap();
+            assert!(matches!(first.event.change, HistoryChange::Forgotten(_)));
+        }
+        let shared = &history[6];
+        let evidence_drops = shared
+            .iter()
+            .filter(|entry| matches!(entry.event.change, HistoryChange::EvidenceDropped(_)))
+            .map(|entry| {
+                let (_, lsn, ordinal) = entry.position.parts();
+                (entry.event.by_memory, lsn, ordinal >> 16)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            evidence_drops,
+            [
+                (Some(mem(1)), 2, 0),
+                (Some(mem(3)), 2, u32::try_from(2 / limit).unwrap())
+            ]
+        );
+        assert_eq!(
+            shared
+                .iter()
+                .filter(|entry| matches!(entry.event.change, HistoryChange::FactRetracted(_)))
+                .count(),
+            2
+        );
+
+        for ordinal in 0..7u16.div_ceil(u16::try_from(limit).unwrap()) {
+            let replayed = g.sweep(&erased, limit, (Lsn(2), ordinal)).unwrap();
+            assert!(replayed.step().memories().is_empty());
+        }
+        assert_eq!(read_history(&g.db), history);
+
+        let txn = g.db.statement_write_txn().unwrap();
+        append_history(
+            &txn,
+            mem(7),
+            erased_at + 1,
+            3,
+            &[HistoryEvent {
+                change: HistoryChange::Stored,
+                by_memory: None,
+                actor: None,
+            }],
+            txn.history_retention(),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        let after = read_history(&g.db);
+        assert_eq!(after[6].len(), shared.len() + 1);
+        assert_eq!(&after[6][..shared.len()], shared);
+        assert_eq!(
+            after[6].last().unwrap().position.parts(),
+            (erased_at + 1, 3, 0)
+        );
     }
 
     #[test]
@@ -912,9 +1383,9 @@ mod tests {
         let replay_erased =
             GenerationSubjectErased::new(identity(), ALICE, &replay.destroy(ALICE)).unwrap();
         assert_eq!(records(&live.db), records(&replay.db));
-        loop {
-            let a = live.sweep(&live_erased, 3).unwrap();
-            let b = replay.sweep(&replay_erased, 3).unwrap();
+        for ordinal in 0.. {
+            let a = live.sweep(&live_erased, 3, (Lsn(2), ordinal)).unwrap();
+            let b = replay.sweep(&replay_erased, 3, (Lsn(2), ordinal)).unwrap();
             assert_eq!(a.step().memories(), b.step().memories());
             assert_eq!(records(&live.db), records(&replay.db));
             if matches!(a, SubjectSweep::Done(_)) {
@@ -924,7 +1395,7 @@ mod tests {
         }
         let settled = records(&live.db);
         assert!(live
-            .sweep(&live_erased, 3)
+            .sweep(&live_erased, 3, (Lsn(2), 0))
             .unwrap()
             .step()
             .memories()
@@ -934,14 +1405,16 @@ mod tests {
 
     #[test]
     fn space_subject_erasure_steps_never_exceed_their_limit() {
-        for alice_memories in [7u64, 40] {
+        for alice_memories in [7u64, 11] {
             let mut g = Generation::new();
             seed(&mut g, alice_memories);
             let destroyed = g.destroy(ALICE);
             let erased = GenerationSubjectErased::new(identity(), ALICE, &destroyed).unwrap();
             let mut sizes = Vec::new();
             loop {
-                let out = g.sweep(&erased, 3).unwrap();
+                let out = g
+                    .sweep(&erased, 3, (Lsn(2), u16::try_from(sizes.len()).unwrap()))
+                    .unwrap();
                 sizes.push(out.step().memories().len());
                 assert_session_index_exact(&g.db);
                 if matches!(out, SubjectSweep::Done(_)) {
@@ -964,7 +1437,7 @@ mod tests {
         let foreign = elsewhere.destroy(ALICE);
         let erased = GenerationSubjectErased::new(identity(), ALICE, &foreign).unwrap();
         assert!(matches!(
-            live.sweep(&erased, 2),
+            live.sweep(&erased, 2, (Lsn(2), 0)),
             Err(SpaceSubjectErasureError::KeyStillLive)
         ));
         assert_eq!(row(&live.db, 1).subject(), Some(ALICE));
@@ -998,6 +1471,7 @@ mod tests {
                 &erased_bob,
                 NAMESPACE,
                 SubjectSweepLimit::new(1).unwrap(),
+                (Lsn(2), 0),
             ),
             Err(SpaceSubjectErasureError::ForeignGeneration)
         ));

@@ -189,7 +189,7 @@ pub async fn fetch_extractor_context(
         .map_err(|e| ExtractorContextError::Metadata(format!("open texts: {e}")))?;
 
     let mut neighbors: Vec<NeighborMemory> = Vec::with_capacity(config.top_m);
-    for hit in hits {
+    for hit in hits.into_items() {
         if neighbors.len() >= config.top_m {
             break;
         }
@@ -267,6 +267,7 @@ mod tests {
 
     use brain_core::{MemoryId, MemoryKind, Salience, SessionId};
     use brain_embed::{Dispatcher, VECTOR_DIM};
+    use brain_index::semantic_retriever::SemanticRetrieval;
     use brain_index::{IndexParams, RankedItem, SemanticError, SemanticRetriever, SharedHnsw};
     use brain_metadata::tables::memory::MemoryMetadata;
     use brain_planner::{ExecutorContext, WriterError as PlannerWriterError, WriterHandle};
@@ -316,9 +317,12 @@ mod tests {
             _scope: SemanticScope,
             config: &SemanticRetrieverConfig,
             _arena: Option<&dyn brain_index::SpaceVectorSource>,
-        ) -> Result<Vec<RankedItem>, SemanticError> {
+        ) -> Result<SemanticRetrieval, SemanticError> {
             assert_eq!(config.filters.0.namespace_id, self.namespace_id);
-            Ok(self.hits.clone())
+            Ok(SemanticRetrieval::new(
+                self.hits.clone(),
+                Default::default(),
+            ))
         }
     }
 

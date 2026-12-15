@@ -300,8 +300,7 @@ pub enum Phase {
     },
 
     /// Supersede a versioned row by another. Statements and relations
-    /// support this; memories don't (memories use Tombstone + a new
-    /// UpsertMemory to "replace").
+    /// support this.
     Supersede {
         target: SupersedeTarget,
         replacement: SupersedeReplacement,
@@ -474,24 +473,9 @@ pub enum Phase {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TombstoneTarget {
-    Memory { id: MemoryId, mode: TombstoneMode },
     Entity(EntityId),
     Statement(StatementId),
     Relation(RelationId),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TombstoneMode {
-    /// Soft tombstone — the row stays for the grace period and the
-    /// slot-reclamation worker deletes it once grace expires. Revertible
-    /// until then.
-    Soft,
-    /// Hard tombstone — the privacy escape hatch, irreversible and
-    /// without grace. Apply purges the plaintext, the artifact bundle
-    /// and vector pointer in the tombstone's own transaction. Sealed frame
-    /// bytes remain until compaction; removing the pointer does not overwrite them.
-    /// The arena slot is zeroed at the shard/storage boundary.
-    Hard,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -933,10 +917,7 @@ mod tests {
             (
                 "tombstone",
                 Phase::Tombstone {
-                    target: TombstoneTarget::Memory {
-                        id: MemoryId::pack(0, 1, 0),
-                        mode: TombstoneMode::Soft,
-                    },
+                    target: TombstoneTarget::Entity(EntityId::new()),
                     reason: 0,
                     at_unix_nanos: 0,
                 },
@@ -976,10 +957,6 @@ mod tests {
     #[test]
     fn tombstone_target_polymorphic() {
         // Every target variant compiles in.
-        let _m = TombstoneTarget::Memory {
-            id: MemoryId::pack(0, 1, 0),
-            mode: TombstoneMode::Soft,
-        };
         let _e = TombstoneTarget::Entity(EntityId::new());
         let _s = TombstoneTarget::Statement(StatementId::new());
         let _r = TombstoneTarget::Relation(RelationId::new());

@@ -23,8 +23,6 @@
 //!
 //! Substrate phases with direct typed-payload counterparts:
 //! - UpsertMemory → WalPayload::Encode
-//! - Tombstone(Memory) → WalPayload::Forget
-//! - RestoreMemory → WalPayload::RestoreMemory
 //! - Link / Unlink → WalPayload::Link / Unlink
 //! - UpdateKind / UpdateSession → matching payloads
 //! - UpsertRelation / Supersede(Relation) / Tombstone(Relation) → the
@@ -57,13 +55,15 @@ use brain_metadata::recovery::phase_bodies::{
 };
 use brain_metadata::tables::entity::EntityMetadata;
 use brain_metadata::tables::entity_mention::AttributeIntent;
+use brain_metadata::tables::memory_source::{seal_encode_source, MemorySourceError};
 use brain_metadata::tables::statement::{metadata_from_statement, EvidenceEntryRow};
 use brain_metadata::{MemoryPayloadError, RowScope, SubjectDataKeys};
+use brain_protocol::ops::memory::MemorySourceWire;
 use brain_storage::wal::kinds::WalRecordKind;
 use brain_storage::wal::payload::{
-    EncodePayload, ForgetPayload, ForgetReason, LinkPayload, PhaseBodyRecord, RelationLinkPayload,
-    RelationSupersedePayload, RelationTombstonePayload, SpaceEncodePayload,
-    SpaceEncodePayloadError, UnlinkPayload, UpdateKindPayload, UpdateSessionPayload, WalPayload,
+    EncodePayload, LinkPayload, PhaseBodyRecord, RelationLinkPayload, RelationSupersedePayload,
+    RelationTombstonePayload, SpaceEncodePayload, SpaceEncodePayloadError, UnlinkPayload,
+    UpdateKindPayload, UpdateSessionPayload, WalPayload,
 };
 
 use crate::upsert_phase::{
@@ -350,6 +350,8 @@ pub enum SpaceEncodeWalError {
     #[error(transparent)]
     Seal(#[from] MemoryPayloadError),
     #[error(transparent)]
+    Source(#[from] MemorySourceError),
+    #[error(transparent)]
     Payload(#[from] SpaceEncodePayloadError),
 }
 
@@ -362,6 +364,7 @@ pub fn space_encode_to_wal_payload(
     let [phase @ Phase::UpsertMemory {
         deduplicate,
         content_hash,
+        subject,
         ..
     }] = write.phases.as_slice()
     else {
@@ -370,14 +373,29 @@ pub fn space_encode_to_wal_payload(
     if *deduplicate && content_hash.is_none() {
         return Err(SpaceEncodeWalError::MissingContentDigest);
     }
+    let sealed_source = intent
+        .source()
+        .map(|source| {
+            seal_encode_source(
+                Some(keys),
+                RowScope::new(write.namespace, write.space_id),
+                intent.memory_id(),
+                *subject,
+                &MemorySourceWire {
+                    client_request_id: source.client_request_id().cloned(),
+                    key_id: Some(*source.key_id().as_bytes()),
+                },
+            )
+        })
+        .transpose()?;
     let body = encode_memory_body(phase, write, Some(keys), *intent.request_hash())
         .ok_or(SpaceEncodeWalError::ExpectedMemoryUpsert)??;
     let request = intent.request_key();
-    Ok(SpaceEncodePayload::new(
-        request.identity(),
-        request.request_id(),
-        body,
-    )?)
+    let payload = SpaceEncodePayload::new(request.identity(), request.request_id(), body)?;
+    match sealed_source {
+        Some(source) => Ok(payload.with_sealed_source(source)?),
+        None => Ok(payload),
+    }
 }
 
 fn encode_memory_body(
@@ -534,29 +552,6 @@ fn non_relation_phase_to_wal_payload(
             reason,
             at_unix_nanos,
         } => match target {
-            TombstoneTarget::Memory { id, mode } => Some(WalPayload::Forget(ForgetPayload {
-                memory_id: *id,
-                // ForgetPayload.request_id carries the WriteId for
-                // idempotency replay (both share the UUIDv7 16-byte
-                // layout).
-                request_id: brain_core::RequestId(write.write_id.as_uuid()),
-                space_id: write.space_id,
-                namespace_id: write.namespace,
-                mode: match mode {
-                    crate::write::phase::TombstoneMode::Soft => {
-                        brain_storage::wal::payload::ForgetMode::Soft
-                    }
-                    crate::write::phase::TombstoneMode::Hard => {
-                        brain_storage::wal::payload::ForgetMode::Hard
-                    }
-                },
-                // Phase::Tombstone has a generic reason byte; only the
-                // memory-tombstone path uses the wire ForgetReason enum.
-                // Treat all Phase-driven tombstones as ClientRequest —
-                // eviction-driven tombstones go through the worker path
-                // with their own WAL record.
-                reason: ForgetReason::ClientRequest,
-            })),
             // Entity tombstone rides the PhaseBody envelope: recovery
             // replays it through `entity_tombstone`, the same helper the
             // live apply path calls.
@@ -986,6 +981,16 @@ mod tests {
             generation,
         )
         .unwrap();
+        test(space_encode_intent(identity, &catalog, content_hash));
+    }
+
+    fn space_encode_intent(
+        identity: brain_storage::SpaceIdentity,
+        catalog: &brain_storage::NamespaceCatalog,
+        content_hash: Option<[u8; 32]>,
+    ) -> SpaceEncodeIntent {
+        let namespace = brain_core::NamespaceId::from(TENANT_NAMESPACE);
+        let space = identity.space();
         let request = brain_core::RequestId::from([5; 16]);
         let phase = Phase::UpsertMemory {
             speaker: None,
@@ -1007,7 +1012,7 @@ mod tests {
         let write = Write::single(WriteId::from_request(request, space), space, phase)
             .with_namespace(namespace)
             .with_request_hash([8; 32]);
-        test(SpaceEncodeIntent::new(identity, &catalog, request, write).unwrap());
+        SpaceEncodeIntent::new(identity, catalog, request, write).unwrap()
     }
 
     #[test]
@@ -1016,6 +1021,7 @@ mod tests {
             let payload = space_encode_to_wal_payload(&intent, &test_keys()).unwrap();
             let decoded = SpaceEncodePayload::decode(&payload.encode_to_bytes()).unwrap();
             let request = intent.request_key();
+            assert!(decoded.sealed_source().is_empty());
             assert_eq!(decoded.identity(), request.identity());
             assert_eq!(decoded.native_request_id(), request.request_id());
             let body = decoded
@@ -1036,6 +1042,126 @@ mod tests {
             assert!(!body.sealed_text.is_empty());
             assert!(!body.sealed_vector.is_empty());
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_source_write_attaches() {
+        use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
+        use brain_metadata::api_keys::KeyId;
+        use brain_metadata::tables::memory_source::{get_memory_source, MEMORY_SOURCE_TABLE};
+        use brain_metadata::{
+            GenerationKeyState, GenerationRootKeys, MetadataDb, PublishedSpaceRecords,
+            SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation,
+            StagedSpaceRegistration,
+        };
+        use brain_storage::{wal::Lsn, NamespaceCatalog, SpaceGenerationPaths};
+        use redb::ReadableTableMetadata;
+        use std::num::{NonZeroU64, NonZeroUsize};
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().unwrap();
+        let namespace = brain_core::NamespaceId::from(TENANT_NAMESPACE);
+        let space = SpaceId::from(TENANT_SPACE);
+        let catalog = NamespaceCatalog::reconcile(
+            root.path(),
+            &[(0, "brain".into()), (TENANT_NAMESPACE, "tenant".into())],
+        )
+        .unwrap();
+        let paths = catalog.lookup(namespace).unwrap();
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let control = MetadataDb::open(paths.metadata_db()).unwrap();
+        let limit = NonZeroU64::MIN;
+        let cache = NonZeroUsize::new(1024 * 1024).unwrap();
+        SpacePlacements::new(control.db(), paths.uuid(), limit)
+            .unwrap()
+            .initialize()
+            .unwrap();
+        let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+        let signer = LogSigner::generate().unwrap();
+        let mut custody = GenerationKeystore::create(
+            &root.path().join("custody"),
+            Arc::new(MemoryReplica::new()),
+            signer.verifier(),
+        )
+        .unwrap();
+        let active = {
+            let mut publication = SpacePublicationContinuation::new(
+                &control,
+                &catalog,
+                namespace,
+                &mut custody,
+                &ring,
+                cache,
+                limit,
+            )
+            .unwrap();
+            let registration = StagedSpaceRegistration::new(
+                paths.uuid(),
+                space,
+                [4; 16],
+                19,
+                "tenant".into(),
+                None,
+            )
+            .unwrap();
+            let SpaceProvisionOutcome::Published(receipt) =
+                publication.provision_first(registration).unwrap()
+            else {
+                panic!("fixture must publish its generation");
+            };
+            publication
+                .active_after_publication(receipt)
+                .unwrap()
+                .placement()
+        };
+        let identity = active.intent().identity();
+        let generation = SpaceGenerationPaths::new(root.path(), &paths, identity).unwrap();
+        let GenerationKeyState::Live(snapshot) =
+            GenerationRootKeys::new(identity, &mut custody, &ring)
+                .unwrap()
+                .lookup_existing()
+                .unwrap()
+        else {
+            panic!("published fixture must have a live root");
+        };
+        let (db, pin) = PublishedSpaceRecords::pin(&generation, active, snapshot)
+            .unwrap()
+            .open_for_replay(cache)
+            .unwrap();
+
+        let client_request_id = "caller-id".to_owned().try_into().unwrap();
+        let key_id = KeyId::derive(&[0x47; 32]);
+        let intent = space_encode_intent(identity, &catalog, Some([3; 32])).with_source(
+            crate::write::EncodeSource::new(Some(client_request_id), key_id),
+        );
+        let mut unavailable_keys = test_keys();
+        unavailable_keys.destroy_space();
+        assert!(matches!(
+            space_encode_to_wal_payload(&intent, &unavailable_keys),
+            Err(SpaceEncodeWalError::Source(MemorySourceError::Payload(
+                MemoryPayloadError::NoSpaceKey
+            )))
+        ));
+
+        let keys = test_keys();
+        let payload = space_encode_to_wal_payload(&intent, &keys).unwrap();
+        let record = SpaceEncodePayload::decode(&payload.encode_to_bytes()).unwrap();
+        pin.commit_space_encode_with_keys(&db, namespace, active, Lsn(42), &record, &keys)
+            .unwrap();
+        let read = db.read_txn().unwrap();
+        let scope = RowScope::new(namespace, space);
+        assert_eq!(
+            get_memory_source(&read, Some(&keys), scope, intent.memory_id()).unwrap(),
+            Some(MemorySourceWire {
+                client_request_id: Some("caller-id".to_owned().try_into().unwrap()),
+                key_id: Some(*key_id.as_bytes()),
+            })
+        );
+        assert_eq!(
+            read.open_table(MEMORY_SOURCE_TABLE).unwrap().len().unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -1069,23 +1195,6 @@ mod tests {
             brain_core::NamespaceId::from(TENANT_NAMESPACE),
             SpaceId::from(TENANT_SPACE),
         );
-
-        let forget = Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id,
-                mode: crate::write::phase::TombstoneMode::Hard,
-            },
-            reason: 0,
-            at_unix_nanos: 1,
-        };
-        let w = write_as_tenant(forget.clone());
-        let WalPayload::Forget(p) = phase_to_wal_payload(&forget, &w, Some(&test_keys()))
-            .unwrap()
-            .unwrap()
-        else {
-            panic!("expected Forget payload")
-        };
-        assert_eq!((p.namespace_id, p.space_id), expected, "forget scope");
 
         let link = Phase::Link {
             from: brain_core::NodeRef::Memory(id),
@@ -1792,31 +1901,6 @@ mod tests {
         };
         assert_eq!(up.source, NodeRef::Memory(MemoryId::pack(0, 1, 0)));
         assert_eq!(up.target, NodeRef::Memory(MemoryId::pack(0, 2, 0)));
-    }
-
-    #[test]
-    fn tombstone_memory_maps_to_forget_with_write_id() {
-        let id = MemoryId::pack(0, 1, 0);
-        let phase = Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id,
-                mode: crate::write::phase::TombstoneMode::Soft,
-            },
-            reason: 1,
-            at_unix_nanos: 1_700_000_000_000,
-        };
-        let write_id = WriteId::new();
-        let w = Write::single(write_id, SpaceId::default(), phase.clone());
-        let WalPayload::Forget(fp) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
-            .unwrap()
-            .unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(fp.memory_id, id);
-        // The WAL's request_id field carries the WriteId.
-        assert_eq!(fp.request_id.0, write_id.as_uuid());
-        assert_eq!(fp.mode, brain_storage::wal::payload::ForgetMode::Soft);
     }
 
     #[test]

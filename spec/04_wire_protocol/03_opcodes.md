@@ -46,6 +46,24 @@ The opcode is a big-endian `u16` in the frame header (bytes 4–5). The high byt
 | 0x00A9 | `MEMORY_FEEDBACK_RESP` | S → C | Recorded count, unknown memory ids, and the current claims evidenced by memories marked wrong |
 | 0x002A | `ENCODE_VECTOR_DIRECT_REQ` | C → S | Power-user encode with pre-supplied vector |
 | 0x00AA | `ENCODE_VECTOR_DIRECT_RESP` | S → C | (Same response shape as ENCODE_RESP) |
+| 0x002B | `MEMORY_GET_REQ` | C → S | Read one scoped memory and its pipeline |
+| 0x00AB | `MEMORY_GET_RESP` | S → C | Memory detail and pipeline |
+| 0x002C | `SESSION_GET_REQ` | C → S | Read one scoped session |
+| 0x00AC | `SESSION_GET_RESP` | S → C | Session view |
+| 0x002D | `MEMORY_SIMILAR_REQ` | C → S | Find peers using a stored memory vector |
+| 0x00AD | `MEMORY_SIMILAR_RESP` | S → C | Scored memory rows and search completeness |
+| 0x0035 | `MEMORY_HISTORY_REQ` | C → S | Page one memory’s retained change log |
+| 0x00B5 | `MEMORY_HISTORY_RESP` | S → C | History page and trim watermark |
+| 0x0036 | `MEMORY_RELATED_REQ` | C → S | Page related memories by evidence group |
+| 0x00B6 | `MEMORY_RELATED_RESP` | S → C | Related groups with exact pair counts |
+| 0x0037 | `MEMORY_SUPERSEDE_REQ` | C → S | Atomically replace a memory |
+| 0x00B7 | `MEMORY_SUPERSEDE_RESP` | S → C | Replacement acknowledgement |
+| 0x0038 | `RESTORE_REQ` | C → S | Undo a soft forget within its restore window |
+| 0x00B8 | `RESTORE_RESP` | S → C | Per-memory restore outcome |
+| 0x0039 | `REEXTRACT_REQ` | C → S | Retry extraction for one memory |
+| 0x00B9 | `REEXTRACT_RESP` | S → C | Per-memory extraction admission outcome |
+
+Assignments are defined in [the opcode registry](../../crates/brain-protocol/src/codec/opcode.rs#L91). See the [lifecycle layouts](05_frame_layouts.md#native-memory-lifecycle-frames) for grants and payloads.
 
 ### 1.3 Subscription
 

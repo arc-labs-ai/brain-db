@@ -20,7 +20,7 @@ use crate::tables::merge::EvidenceFold;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     cell_index_bounds, metadata_from_statement, statement_from_metadata, EvidenceEntryRow,
-    OpenStatementRows, StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
+    OpenStatementRows, StatementMetadata, STATEMENTS_BY_CELL_TABLE,
 };
 
 use super::resolve::{contest_audit_id, contest_record, currency_to_byte, CellEnding};
@@ -558,19 +558,8 @@ pub fn fold_evidence_into(
     let mut folded = restore_evidence(wtxn, &mut m, existing, &prior_reference, now_unix_nanos)?;
     super::row_write::recompute_confidence_from_evidence(wtxn, scope, &mut folded, now_unix_nanos)?;
     store_confidence(wtxn, &mut m, folded.confidence)?;
-    {
-        let mut t = wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
-        for e in &appended {
-            t.insert(
-                &(
-                    scope.namespace_id,
-                    scope.space_id_bytes,
-                    e.memory_id.to_be_bytes(),
-                    m.statement_id_bytes,
-                ),
-                &(),
-            )?;
-        }
+    for entry in &appended {
+        wtxn.set_statement_evidence(&m, entry.memory_id.to_be_bytes(), true)?;
     }
     Ok(Some(EvidenceFold {
         into_bytes: m.statement_id_bytes,

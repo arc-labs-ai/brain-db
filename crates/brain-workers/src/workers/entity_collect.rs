@@ -39,9 +39,8 @@
 //!
 //! **FORGET grace expiry**, on the `grace window`. A `FORGET` moves a
 //! memory's mentions and relation rows to the archive. They stay
-//! restorable for the window — the same window
-//! [`crate::workers::slot_reclaim`] reclaims the memory row on, and the
-//! same constant, so the entity side and the row side expire together.
+//! restorable for the window — the same window used by
+//! [`crate::workers::slot_reclaim`] for the memory row.
 //! At expiry the archived rows are range-deleted and every entity left
 //! with neither a recoverable mention nor a readable citation is
 //! collected.
@@ -99,6 +98,7 @@ use std::pin::Pin;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brain_core::{EntityId, MemoryId};
+use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::entity_mention::{
     citation_key_of_by_memory, citations_for_mention_bounds, mentions_of_entity_bounds,
@@ -106,7 +106,7 @@ use brain_metadata::tables::entity_mention::{
     ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
     RELATIONS_BY_SUBJECT_TABLE,
 };
-use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::memory::{restore_deadline, MEMORIES_TABLE};
 use brain_metadata::tables::worker_checkpoints::{self, CheckpointSubject};
 use brain_metadata::{
     entity_collect_orphaned, entity_forget_grace_expire, subject_erase_phase1_live_store,
@@ -528,7 +528,7 @@ fn grace_has_closed(
         None => Ok(true),
         Some(meta) => match meta.tombstoned_at_unix_nanos {
             None => Ok(false),
-            Some(at) => Ok(now_unix_nanos.saturating_sub(at) >= grace_nanos),
+            Some(at) => Ok(now_unix_nanos >= restore_deadline(at, grace_nanos)),
         },
     }
 }
@@ -904,7 +904,7 @@ pub struct EntityCollectWorker {
     config: WorkerConfig,
     /// §15's `grace window`. Defaults to the one slot reclamation uses,
     /// so a memory's row and its entity rows expire on one window.
-    grace_period: Duration,
+    grace_period: ForgetGrace,
     /// §15's `erasure phase 2 deadline`.
     phase2_deadline: Duration,
     last: Mutex<LastPasses>,
@@ -915,7 +915,7 @@ impl EntityCollectWorker {
     pub fn new() -> Self {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::EntityCollect),
-            grace_period: crate::workers::slot_reclaim::DEFAULT_FORGET_GRACE,
+            grace_period: ForgetGrace::DEFAULT,
             phase2_deadline: DEFAULT_ERASURE_PHASE2_DEADLINE,
             last: Mutex::new(LastPasses::default()),
         }
@@ -927,13 +927,11 @@ impl EntityCollectWorker {
         self
     }
 
-    /// Override the FORGET grace window. The shard wires
-    /// `[workers.entity_collect] grace_seconds`, and it must match the
-    /// window slot reclamation runs on: a shorter window here deletes an
-    /// archived mention while the memory is still restorable.
+    /// Use the slot reclamation window so archived mentions remain
+    /// recoverable while their memory can still be restored.
     #[must_use]
-    pub fn with_grace_seconds(mut self, seconds: u64) -> Self {
-        self.grace_period = Duration::from_secs(seconds);
+    pub fn with_forget_grace(mut self, grace: ForgetGrace) -> Self {
+        self.grace_period = grace;
         self
     }
 
@@ -948,7 +946,7 @@ impl EntityCollectWorker {
 
     #[must_use]
     pub fn grace_period(&self) -> Duration {
-        self.grace_period
+        self.grace_period.duration()
     }
 
     #[must_use]
@@ -977,7 +975,7 @@ impl EntityCollectWorker {
             return Ok(0);
         }
         let now = now_unix_nanos();
-        let grace_nanos = u64::try_from(self.grace_period.as_nanos()).unwrap_or(u64::MAX);
+        let grace_nanos = self.grace_period.as_nanos();
         let deadline_nanos = u64::try_from(self.phase2_deadline.as_nanos()).unwrap_or(u64::MAX);
         let started = Instant::now();
 
@@ -1171,15 +1169,19 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
-    use brain_core::{EntityType, NamespaceId, SessionId};
+    use brain_core::{EntityType, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
     use brain_embed::Dispatcher;
     use brain_metadata::aids::tables::HYPE_QUESTION_VECTORS_TABLE;
+    use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
+    use brain_metadata::tables::memory::MemoryMetadata;
     use brain_metadata::{
-        entity_identity_get, entity_put, hype_has_vectors, hype_vector_put, InMemoryEntityKeys,
-        MentionWrite,
+        entity_forget_memory, entity_identity_get, entity_put, hype_has_vectors, hype_vector_put,
+        InMemoryEntityKeys, MentionWrite,
     };
     use brain_planner::executor::context::{NamespaceKeyError, NamespaceKeySources, NamespaceKeys};
     use futures_lite::FutureExt;
+
+    const FIXTURE_REVISION: u64 = 1;
 
     #[test]
     fn the_grace_window_is_the_one_slot_reclamation_uses() {
@@ -1188,7 +1190,7 @@ mod tests {
         // after the row is gone.
         assert_eq!(
             EntityCollectWorker::new().grace_period(),
-            crate::workers::slot_reclaim::DEFAULT_FORGET_GRACE,
+            crate::SlotReclamationWorker::new().grace_period(),
         );
     }
 
@@ -1265,6 +1267,7 @@ mod tests {
         ) -> Result<NamespaceKeys, NamespaceKeyError> {
             let mut keys = InMemoryEntityKeys::new([0x5a; 32]);
             keys.destroy_subject(self.0);
+            keys.admit_subject(FIXTURE_SUBJECT, [0x42; 32]);
             Ok(NamespaceKeys {
                 entity: Arc::new(keys),
                 space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
@@ -1323,8 +1326,8 @@ mod tests {
             let write = metadata.aids().unwrap().write_txn().unwrap();
             let mut vector = [0.0; brain_embed::VECTOR_DIM];
             vector[0] = 1.0;
-            hype_vector_put(&write, erased_memory, 0, &vector).unwrap();
-            hype_vector_put(&write, sentinel_memory, 0, &vector).unwrap();
+            hype_vector_put(&write, erased_memory, FIXTURE_REVISION, 0, &vector).unwrap();
+            hype_vector_put(&write, sentinel_memory, FIXTURE_REVISION, 0, &vector).unwrap();
             write.commit().unwrap();
         }
         let crate::test_support::ShardParts {
@@ -1371,6 +1374,7 @@ mod tests {
         hype_has_vectors(
             &fixture.metadata.aids().unwrap().read_txn().unwrap(),
             memory,
+            FIXTURE_REVISION,
         )
         .unwrap()
     }
@@ -1383,6 +1387,77 @@ mod tests {
             .flags
             & brain_metadata::tables::entity::flags::ORPHANED
             != 0
+    }
+
+    #[test]
+    fn memories_forget_grace_reaches_workers_entity_collect() {
+        brain_ops::test_support::run_in_glommio(|| async {
+            let fixture = phase1_resume_fixture();
+            let metadata = &fixture.metadata;
+            let space = SpaceId::from([0xab; 16]);
+            let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xab; 16]);
+            let memory = fixture.sentinel_memory;
+            let keys = metadata.entity_keys().unwrap();
+            let now = now_unix_nanos();
+            let mut row = MemoryMetadata::new_active(
+                memory,
+                NamespaceId::SYSTEM,
+                space,
+                SessionId::DEFAULT,
+                188,
+                0,
+                None,
+                TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                1.0,
+                16,
+                now,
+            );
+            {
+                let write = metadata.write_txn().unwrap();
+                entity_put(
+                    &write,
+                    keys,
+                    scope,
+                    EntityId::new(),
+                    EntityType::PERSON_ID,
+                    &MentionWrite::named(
+                        FIXTURE_SUBJECT,
+                        SessionId::DEFAULT,
+                        memory,
+                        now,
+                        "archived subject",
+                    ),
+                )
+                .unwrap();
+                entity_forget_memory(&write, keys, scope, memory).unwrap();
+                write.commit().unwrap();
+            }
+
+            let grace = ForgetGrace::new(Duration::from_secs(2)).unwrap();
+            let worker = EntityCollectWorker::new().with_forget_grace(grace);
+            // Leave room for scheduler delays on both sides of the deadline.
+            for (tombstoned_at, deferred, deleted) in [
+                (now + Duration::from_secs(60).as_nanos() as u64, 1, 0),
+                (now - Duration::from_secs(60).as_nanos() as u64, 0, 1),
+            ] {
+                row.forgot_at_unix_nanos = Some(tombstoned_at);
+                row.tombstoned_at_unix_nanos = Some(tombstoned_at);
+                let write = metadata.write_txn().unwrap();
+                write
+                    .open_table(MEMORIES_TABLE)
+                    .unwrap()
+                    .insert(&memory.to_be_bytes(), &row)
+                    .unwrap();
+                write.commit().unwrap();
+
+                worker.run_cycle(&fixture.context).await.unwrap();
+                let pass = worker.last_passes().grace;
+                assert_eq!(pass.deferred_in_grace, deferred);
+                assert_eq!(pass.deleted_mentions, deleted);
+            }
+        });
     }
 
     #[test]

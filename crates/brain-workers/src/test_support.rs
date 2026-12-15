@@ -1,6 +1,6 @@
 //! One keyed shard root for a worker fixture.
 //!
-//! Every worker in this crate sweeps `NamespaceStores::sweep_targets()`, which
+//! Namespace-wide workers sweep `NamespaceStores::sweep_targets()`, which
 //! visits one store per `ns/<id>` directory under the shard root and never the
 //! shard-level store. Two consequences decide whether a fixture's rows are
 //! visible to the worker under test, and both are what this module exists to
@@ -15,9 +15,10 @@
 //!   databases it opens, so a store opened keyless stays keyless: the key
 //!   sources go on the chain from construction, never afterwards.
 //!
-//! Seed and assert against [`ShardFixture::tenant`] — the store the sweep
+//! For namespace-wide workers, seed and assert against [`ShardFixture::tenant`] — the store the sweep
 //! reaches. A row seeded into [`ShardFixture::shard`] is a row no worker in
-//! this crate ever visits.
+//! the namespace sweep visits. Exact-space workers use active placements
+//! and their records files.
 //!
 //! The caller owns the shard root (a `tempfile::TempDir` in every current
 //! fixture) and keeps it alive for the test's duration.
@@ -25,6 +26,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(test)]
+use brain_core::NamespaceId;
 use brain_core::{bounds::MachineBounds, MemoryBudget};
 use brain_embed::Dispatcher;
 use brain_index::{IndexParams, SharedHnsw};
@@ -90,6 +93,78 @@ pub fn shard_parts(shard_root: &Path) -> ShardParts {
         hnsw_writer,
         shard,
     }
+}
+
+/// Provision active placements using the caller's test-only crypto dependencies.
+#[macro_export]
+macro_rules! provision_placements {
+    ($root:expr, $stores:expr, $ids:expr) => {{
+        use std::num::{NonZeroU64, NonZeroUsize};
+
+        use brain_core::SpaceId;
+        use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
+        use brain_metadata::{
+            SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation,
+            StagedSpaceRegistration,
+        };
+
+        let root = $root;
+        let stores = $stores;
+        let namespace = stores.admit_namespace("idle-history").unwrap();
+        let catalog = stores.catalog();
+        let paths = catalog.lookup(namespace).unwrap();
+        let control = stores.get(namespace).unwrap();
+        SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
+            .unwrap()
+            .initialize()
+            .unwrap();
+        let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+        let signer = LogSigner::generate().unwrap();
+        let mut custody = GenerationKeystore::create(
+            &root.join("history-custody"),
+            Arc::new(MemoryReplica::new()),
+            signer.verifier(),
+        )
+        .unwrap();
+        let cache = NonZeroUsize::new(1024 * 1024).unwrap();
+        let mut publication = SpacePublicationContinuation::new(
+            &control,
+            catalog,
+            namespace,
+            &mut custody,
+            &ring,
+            cache,
+            NonZeroU64::MIN,
+        )
+        .unwrap();
+        for id in $ids {
+            let registration = StagedSpaceRegistration::new(
+                paths.uuid(),
+                SpaceId::from([id; 16]),
+                [id; 16],
+                1,
+                "history".into(),
+                None,
+            )
+            .unwrap();
+            assert!(matches!(
+                publication.provision_first(registration).unwrap(),
+                SpaceProvisionOutcome::Published(_)
+            ));
+        }
+        namespace
+    }};
+}
+
+pub use crate::provision_placements;
+
+#[cfg(test)]
+pub fn provision_placements(
+    root: &Path,
+    stores: &NamespaceStores,
+    ids: impl IntoIterator<Item = u8>,
+) -> NamespaceId {
+    provision_placements!(root, stores, ids)
 }
 
 /// An executor resolving through `stores` — the same resolver the writer was

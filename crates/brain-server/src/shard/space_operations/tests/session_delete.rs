@@ -6,8 +6,8 @@
 use brain_metadata::legal_hold::{legal_hold_release, legal_hold_set, HoldScope};
 use brain_metadata::RowScope;
 use brain_protocol::{
-    MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire, RequestBody,
-    SessionCreateRequest, SessionCreateResponse, SessionDeleteRequest, SessionDeleteResponse,
+    MemoryListDirWire, MemoryListRequest, MemoryListSortWire, RequestBody, SessionCreateRequest,
+    SessionCreateResponse, SessionDeleteRequest, SessionDeleteResponse,
 };
 use brain_storage::wal::payload::{
     ForgetMode, SpaceTransactionOperationPayload, SpaceTransactionPayload,
@@ -152,6 +152,7 @@ impl Seeder<'_> {
                 let memory_id = self.fixture.memory(slot);
                 let created_at_unix_nanos = 100 + slot;
                 let encode = BufferedEncode {
+                    source: None,
                     speaker: None,
                     memory_id,
                     metadata: MemoryMetadata::new_active(
@@ -306,13 +307,15 @@ impl Seeder<'_> {
             limit: 100,
             cursor: Vec::new(),
             kinds: Vec::new(),
-            include_tombstoned: false,
-            time_axis: MemoryListTimeAxisWire::Created,
-            from_unix_nanos: 0,
-            to_unix_nanos: 0,
-            salience_min: 0.0,
-            salience_max: 1.0,
-            text_contains: String::new(),
+            q: None,
+            state: Default::default(),
+            pipeline: None,
+            speaker: None,
+            entity: None,
+            session: None,
+            ids: Vec::new(),
+            created_from: None,
+            created_to: None,
             act_as: None,
         });
         let read = brain_ops::NativeSpaceRead::prepare(&caller, body).unwrap();

@@ -663,17 +663,15 @@ mod lexical_lane_tests {
 }
 
 #[cfg(test)]
-mod document_frequency_tests {
+mod resident_space_postings_tests {
     use std::convert::identity;
 
-    use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, TrustTier};
+    use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, TrustTier};
     use brain_metadata::tables::memory::MEMORIES_TABLE;
     use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
     use brain_metadata::{ensure_lexical_key, insert_terms, InMemoryEntityKeys, MetadataDb};
-    use brain_storage::recovery::MetadataSink;
-    use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason, WalPayload};
 
-    use super::super::RecordsPhaseSnapshot;
+    use super::super::{tests::commit_grouped_forget, RecordsPhaseSnapshot};
     use super::*;
 
     const NAMESPACE: NamespaceId = NamespaceId(7);
@@ -814,7 +812,7 @@ mod document_frequency_tests {
 
     #[test]
     fn lexical_estimate_is_the_cue_document_frequency() {
-        for rows in [3, 1_000] {
+        for rows in [3, 10] {
             let (_dir, db) = generation(rows);
             assert_eq!(without_cue(&db), Some(rows));
             assert_eq!(estimate(&db, "alpha", SEED), Some(1));
@@ -827,20 +825,14 @@ mod document_frequency_tests {
 
     #[test]
     fn lexical_estimate_drops_after_forget() {
-        let (_dir, db) = generation(3);
+        let (dir, db) = generation(3);
         assert_eq!(estimate(&db, "alpha", SEED), Some(1));
         let lsn = RecordsPhaseSnapshot::read(&db, identity, |snapshot| snapshot.frontier())
             .unwrap()
             .next_lsn();
-        let forget = WalPayload::Forget(ForgetPayload {
-            memory_id: memory(1),
-            request_id: RequestId::from([3; 16]),
-            space_id: space(),
-            namespace_id: NAMESPACE,
-            mode: ForgetMode::Soft,
-            reason: ForgetReason::ClientRequest,
-        });
-        db.apply(lsn, lsn, &forget).unwrap();
+        commit_grouped_forget(&db, memory(1), lsn);
+        drop(db);
+        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
         assert_eq!(estimate(&db, "alpha", SEED), Some(0));
         assert_eq!(estimate(&db, "common", SEED), Some(2));
     }

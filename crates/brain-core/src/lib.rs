@@ -14,6 +14,8 @@
 )]
 #![forbid(unsafe_code)]
 
+use std::num::{NonZeroU32, NonZeroU64};
+
 /// Lanes in every embedding vector the engine stores, indexes and compares.
 ///
 /// One value for the whole workspace, so the arena's slot stride, the HNSW
@@ -22,6 +24,13 @@
 /// other width is refused where it enters rather than stored at a stride that
 /// cannot represent it.
 pub const VECTOR_DIM: usize = 1024;
+
+/// Default maximum number of history entries retained per memory.
+pub const DEFAULT_HISTORY_MAX_ENTRIES_PER_MEMORY: NonZeroU32 = NonZeroU32::new(5_000).unwrap();
+
+/// Default maximum age of a history entry, in nanoseconds.
+pub const DEFAULT_HISTORY_MAX_AGE_NANOS: NonZeroU64 =
+    NonZeroU64::new(30 * 24 * 60 * 60 * 1_000_000_000).unwrap();
 
 pub mod bounds;
 pub mod edges;

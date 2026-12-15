@@ -159,10 +159,10 @@ pub fn statement_embed_enqueue(
 ) -> Result<u64, SpaceEntityVectorsError> {
     let token = increment_meta(txn, NEXT_TOKEN)?;
     if let Some(previous) = statement_embed_token(txn, id)? {
-        replace_obligation(txn, id, previous, token)?;
+        replace_obligation(txn, id, previous, token, enqueued_at)?;
     }
     if let Some(previous) = take_visibility(txn, id)? {
-        replace_obligation(txn, id, previous, token)?;
+        replace_obligation(txn, id, previous, token, enqueued_at)?;
     }
     let mut row = [0; 16];
     row[..8].copy_from_slice(&token.to_be_bytes());
@@ -221,8 +221,9 @@ pub fn start_associated_write(
     txn: &WriteTransaction,
     root: WriteKey,
     entry: Obligation,
+    at: u64,
 ) -> Result<(), SpaceEntityVectorsError> {
-    transition(txn, root, ProgressChange::Start(entry))
+    transition(txn, root, ProgressChange::Start(entry), at)
 }
 
 fn roots(
@@ -243,6 +244,7 @@ fn transition(
     txn: &WriteTransaction,
     root: WriteKey,
     change: ProgressChange,
+    at: u64,
 ) -> Result<(), SpaceEntityVectorsError> {
     let mut sequences = txn.open_table(TRANSITION_SEQUENCE)?;
     let next = sequences.get(root.lsn())?.map_or(0, |row| row.value());
@@ -254,10 +256,23 @@ fn transition(
     }
     // Vector maintenance owns the top quarter of member IDs at the root LSN.
     let operation = WriteKey::new(root.lsn(), u32::MAX - next);
-    apply_transition(txn, Transition::new(operation, root, change))
-        .map_err(|error| StorageError::Corrupted(error.to_string()))?;
+    apply_transition(
+        txn,
+        Transition::new(operation, root, change).with_event_time(at),
+    )
+    .map_err(|error| StorageError::Corrupted(error.to_string()))?;
     sequences.insert(root.lsn(), next + 1)?;
     Ok(())
+}
+
+fn operation_time() -> Result<u64, SpaceEntityVectorsError> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| StorageError::Io(std::io::Error::other(error)))?;
+    u64::try_from(elapsed.as_nanos())
+        .map_err(|error| StorageError::Io(std::io::Error::other(error)).into())
 }
 
 fn obligation(key: VectorToken) -> Obligation {
@@ -282,6 +297,7 @@ fn replace_obligation(
     id: StatementId,
     previous: u64,
     replacement: u64,
+    at: u64,
 ) -> Result<(), SpaceEntityVectorsError> {
     let previous = (id.to_bytes(), previous);
     let replacement = (id.to_bytes(), replacement);
@@ -294,6 +310,7 @@ fn replace_obligation(
                 obligation: obligation(previous),
                 replacement: obligation(replacement),
             },
+            at,
         )?;
     }
     clear_roots(txn, previous, &roots)?;
@@ -309,6 +326,7 @@ fn start(
     key: VectorToken,
     roots: &[WriteKey],
     retry: bool,
+    at: u64,
 ) -> Result<(), SpaceEntityVectorsError> {
     if roots.is_empty() {
         return Ok(());
@@ -319,9 +337,9 @@ fn start(
     }
     for &root in roots {
         if was_running {
-            transition(txn, root, ProgressChange::Retry(obligation(key)))?;
+            transition(txn, root, ProgressChange::Retry(obligation(key)), at)?;
         }
-        transition(txn, root, ProgressChange::Start(obligation(key)))?;
+        transition(txn, root, ProgressChange::Start(obligation(key)), at)?;
     }
     txn.open_table(RUNNING)?.insert(key, ())?;
     Ok(())
@@ -335,17 +353,32 @@ pub fn finish_obligation(
 ) -> Result<(), SpaceEntityVectorsError> {
     let key = (id.to_bytes(), token);
     let roots = roots(txn, key)?;
-    start(txn, key, &roots, false)?;
-    for &root in &roots {
-        transition(
-            txn,
-            root,
-            ProgressChange::Complete {
-                obligation: obligation(key),
-                count,
-                successors: Vec::new(),
-            },
-        )?;
+    if !roots.is_empty() {
+        let at = operation_time()?;
+        let entry = obligation(key);
+        if count == 0 {
+            let running = txn.open_table(RUNNING)?.get(key)?.is_some();
+            for &root in &roots {
+                if running {
+                    transition(txn, root, ProgressChange::Retry(entry), at)?;
+                }
+                transition(txn, root, ProgressChange::Skip(entry), at)?;
+            }
+        } else {
+            start(txn, key, &roots, false, at)?;
+            for &root in &roots {
+                transition(
+                    txn,
+                    root,
+                    ProgressChange::Complete {
+                        obligation: entry,
+                        count,
+                        successors: Vec::new(),
+                    },
+                    at,
+                )?;
+            }
+        }
     }
     clear_roots(txn, key, &roots)
 }
@@ -358,7 +391,7 @@ pub fn record_stored(
     let key = (id.to_bytes(), token);
     let roots = roots(txn, key)?;
     if !roots.is_empty() {
-        start(txn, key, &roots, false)?;
+        start(txn, key, &roots, false, operation_time()?)?;
         txn.open_table(AWAITING_VISIBILITY)?.insert(key.0, token)?;
     }
     Ok(())
@@ -489,11 +522,12 @@ impl StatementEmbedCandidate {
             .take(limit.get())
             .map(|row| row.map(|(key, _)| key.value()))
             .collect::<Result<Vec<_>, _>>()?;
+        let at = operation_time()?;
         for &key in &page {
             let id = StatementId::from_bytes(key.0);
             if statement_embed_token(txn, id)? == Some(key.1) {
                 for root in roots(txn, key)? {
-                    transition(txn, root, ProgressChange::Retry(obligation(key)))?;
+                    transition(txn, root, ProgressChange::Retry(obligation(key)), at)?;
                 }
                 txn.open_table(RUNNING)?.remove(key)?;
             }
@@ -505,6 +539,7 @@ impl StatementEmbedCandidate {
         txn: WriteTransaction,
         candidates: Vec<Self>,
     ) -> Result<Vec<Self>, SpaceEntityVectorsError> {
+        let at = operation_time()?;
         let mut claimed = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             let (id, token) = match &candidate {
@@ -513,7 +548,7 @@ impl StatementEmbedCandidate {
             };
             if statement_embed_token(&txn, id)? == Some(token) {
                 let key = (id.to_bytes(), token);
-                start(&txn, key, &roots(&txn, key)?, true)?;
+                start(&txn, key, &roots(&txn, key)?, true, at)?;
                 claimed.push(candidate);
             }
         }
@@ -741,15 +776,33 @@ mod tests {
     use redb::{Database, ReadableDatabase};
 
     use super::*;
+    use crate::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
     use crate::tables::statement::{metadata_from_statement, EvidenceEntryRow};
     use crate::{StatementMaintainers, StatementWriteTransaction};
+
+    const SCOPE: RowScope = RowScope {
+        namespace_id: 0,
+        space_id_bytes: [2; 16],
+    };
 
     fn fixture(owner: bool) -> (tempfile::TempDir, Database, Arc<StatementMaintainers>) {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::create(dir.path().join("metadata.redb")).unwrap();
         let txn = db.begin_write().unwrap();
         if owner {
-            txn.open_table(SPACE_RECORDS_OWNER_TABLE).unwrap();
+            let mut record = [1; 64];
+            record[16..32].copy_from_slice(&SCOPE.space_id_bytes);
+            txn.open_table(SPACE_RECORDS_OWNER_TABLE)
+                .unwrap()
+                .insert("generation", record.as_slice())
+                .unwrap();
+            txn.open_table(SPACES_TABLE)
+                .unwrap()
+                .insert(
+                    space_key(SCOPE.namespace_id, SCOPE.space_id_bytes),
+                    SpaceMetadata::new(1, String::new(), None),
+                )
+                .unwrap();
         }
         materialize_space_statement_vector_tables(&txn).unwrap();
         txn.commit().unwrap();
@@ -778,7 +831,7 @@ mod tests {
             1,
             1,
         );
-        let mut row = metadata_from_statement(&statement, RowScope::from_bytes(0, [2; 16]));
+        let mut row = metadata_from_statement(&statement, SCOPE);
         row.evidence_inline.push(EvidenceEntryRow {
             memory_id_bytes: memory.to_be_bytes(),
             source_group_id: 1,

@@ -175,6 +175,7 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         }),
     )
     .await;

@@ -390,6 +390,7 @@ impl Fixture {
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         });
         match client.call(request).await {
             (_, ResponseBody::SpaceCreate(created)) => assert!(created.created),

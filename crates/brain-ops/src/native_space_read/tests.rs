@@ -12,8 +12,9 @@ use brain_metadata::tables::scope::DeclScope;
 use brain_metadata::MetadataDb;
 use brain_protocol::{
     GraphNodeKindWire, MemoryInspectRequest, MemoryListDirWire, MemoryListSortWire,
-    MemoryListTimeAxisWire, ResolutionOutcomeWire,
+    ResolutionOutcomeWire,
 };
+use brain_storage::NamespaceUuid;
 
 fn caller(permissions: u32) -> RequestCaller {
     RequestCaller::from_scope(
@@ -66,13 +67,15 @@ fn memory_list(limit: u32) -> RequestBody {
         limit,
         cursor: Vec::new(),
         kinds: Vec::new(),
-        include_tombstoned: false,
-        time_axis: MemoryListTimeAxisWire::Created,
-        from_unix_nanos: 0,
-        to_unix_nanos: 0,
-        salience_min: 0.0,
-        salience_max: 1.0,
-        text_contains: String::new(),
+        q: None,
+        state: Default::default(),
+        pipeline: None,
+        speaker: None,
+        entity: None,
+        session: None,
+        ids: Vec::new(),
+        created_from: None,
+        created_to: None,
         act_as: None,
     })
 }
@@ -140,6 +143,156 @@ fn prepare(body: RequestBody) -> NativeSpaceRead {
 /// The generation's own scope.
 fn own_scope() -> RowScope {
     RowScope::new(NamespaceId::from(3u32), SpaceId::from([7u8; 16]))
+}
+
+fn generation(scope: RowScope, id: u8) -> SpaceIdentity {
+    SpaceIdentity::new(
+        NamespaceUuid::from_bytes([1; 16]),
+        scope.space(),
+        uuid::Uuid::from_bytes([id; 16]),
+    )
+    .unwrap()
+}
+
+fn write_owner(db: &MetadataDb, owner: SpaceIdentity) {
+    let mut row = [0; 64];
+    row[..16].copy_from_slice(owner.namespace().as_bytes());
+    row[16..32].copy_from_slice(owner.space().0.as_bytes());
+    row[32..48].copy_from_slice(owner.generation().as_bytes());
+    let txn = db.write_txn().unwrap();
+    txn.open_table(brain_metadata::db::SPACE_RECORDS_OWNER_TABLE)
+        .unwrap()
+        .insert("generation", row.as_slice())
+        .unwrap();
+    txn.commit().unwrap();
+}
+
+#[test]
+fn memory_get_reads_at_the_bound_clock() {
+    use brain_core::{MemoryKind, TrustTier};
+    use brain_metadata::space_stats::initialize_empty_derived_stats;
+    use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
+    use brain_metadata::tables::memory_payload::{put_text_keyed, MemoryKeying};
+    use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+    use brain_protocol::ops::memory::MemoryLifecycleWire;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let scope = own_scope();
+    let owner = generation(scope, 1);
+    let keys = fixture_entity_keys();
+    let memory = MemoryId::pack(scope.namespace_id, 1, 1);
+    write_owner(&db, owner);
+
+    let txn = db.write_txn().unwrap();
+    txn.open_table(SPACES_TABLE)
+        .unwrap()
+        .insert(
+            &space_key(scope.namespace_id, scope.space_id_bytes),
+            &SpaceMetadata::new(0, "detail".into(), None),
+        )
+        .unwrap();
+    initialize_empty_derived_stats(&txn, scope, owner).unwrap();
+    brain_metadata::initialize_settlement(&txn).unwrap();
+    {
+        let mut rows = txn.open_table(MEMORIES_TABLE).unwrap();
+        let text = b"fixture memory";
+        for slot in 1..=10 {
+            let id = MemoryId::pack(scope.namespace_id, slot, 1);
+            let mut row = MemoryMetadata::new_active(
+                id,
+                scope.namespace(),
+                scope.space(),
+                SessionId(1),
+                slot,
+                1,
+                None,
+                TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                text.len() as u32,
+                11,
+            );
+            if id == memory {
+                row.set_flag(flags::ACTIVE, false);
+                row.tombstoned_at_unix_nanos = Some(20);
+            }
+            let keying = MemoryKeying::of_row(scope, &row).unwrap();
+            put_text_keyed(&txn, Some(&keys), &keying, id, text).unwrap();
+            rows.insert(id.to_be_bytes(), &row).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+
+    let snapshot = db.read_txn().unwrap();
+    let caller = caller(brain_metadata::api_keys::bits::RECALL);
+    let grace = ForgetGrace::new(Duration::from_nanos(10)).unwrap();
+    let get = |now| {
+        NativeSpaceRead::memory_get(
+            &caller,
+            MemoryGetRequest {
+                memory_id: memory.raw(),
+                act_as: None,
+            },
+        )
+        .unwrap()
+        .read(&snapshot, scope, owner, &keys, ReadClock::new(now, grace))
+    };
+
+    let ResponseBody::MemoryGet(detail) = get(29).unwrap() else {
+        panic!("expected MEMORY_GET response");
+    };
+    assert_eq!(
+        detail.memory.lifecycle,
+        MemoryLifecycleWire::Forgotten {
+            forgotten_at: 20,
+            restore_until: Some(30),
+        }
+    );
+    assert!(matches!(
+        get(30),
+        Err(OpError::NotFound { what: "memory", .. })
+    ));
+}
+
+#[test]
+fn memories_read_row_ports_list_pins_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let scope = own_scope();
+    let owner = generation(scope, 1);
+    let keys = fixture_entity_keys();
+    let read = |txn: &redb::ReadTransaction, pinned| {
+        prepare(memory_list(10)).read_with_namespace_schema(txn, scope, pinned, &keys, |_, _| {
+            panic!("MEMORY_LIST uses only the generation snapshot")
+        })
+    };
+
+    let txn = db.write_txn().unwrap();
+    drop(
+        txn.open_table(brain_metadata::db::SPACE_RECORDS_OWNER_TABLE)
+            .unwrap(),
+    );
+    txn.commit().unwrap();
+    let missing = db.read_txn().unwrap();
+    write_owner(&db, owner);
+    let snapshot = db.read_txn().unwrap();
+
+    let ResponseBody::MemoryList(page) = read(&snapshot, owner).unwrap() else {
+        panic!("MEMORY_LIST returns a page");
+    };
+    assert!(page.items.is_empty());
+    assert!(page.next_cursor.is_empty());
+    assert!(matches!(
+        read(&snapshot, generation(scope, 2)),
+        Err(OpError::NamespaceStorageUnavailable { .. })
+    ));
+    assert!(matches!(
+        read(&missing, owner),
+        Err(OpError::NamespaceStorageUnavailable { .. })
+    ));
 }
 
 /// A generation holding two named entities of the caller's scope joined by
@@ -247,6 +400,9 @@ fn memory_and_statement_reads_are_served_by_the_exact_generation() {
     assert!(!is_space_read(&RequestBody::MemoryInspect(
         MemoryInspectRequest {
             memory_id: 1,
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
             act_as: None,
         }
     )));
@@ -297,6 +453,9 @@ fn statement_read_requires_the_recall_permission() {
         &caller(brain_metadata::api_keys::bits::FULL),
         RequestBody::MemoryInspect(MemoryInspectRequest {
             memory_id: 1,
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
             act_as: None,
         }),
     )
@@ -308,32 +467,41 @@ fn statement_read_requires_the_recall_permission() {
 fn reads_of_an_empty_generation_find_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let db = brain_metadata::MetadataDb::open(dir.path().join("records.redb")).unwrap();
-    let txn = db.read_txn().unwrap();
     let scope = own_scope();
+    write_owner(&db, generation(scope, 1));
+    let txn = db.read_txn().unwrap();
     let keys = fixture_entity_keys();
 
     for body in [get(), history()] {
-        let error = prepare(body).read(&txn, scope, &keys).unwrap_err();
+        let error = prepare(body)
+            .read(&txn, scope, generation(scope, 1), &keys)
+            .unwrap_err();
         assert!(matches!(error, OpError::NotFound { .. }), "{error:?}");
     }
-    let ResponseBody::StatementList(page) = prepare(list(10)).read(&txn, scope, &keys).unwrap()
+    let ResponseBody::StatementList(page) = prepare(list(10))
+        .read(&txn, scope, generation(scope, 1), &keys)
+        .unwrap()
     else {
         panic!("a STATEMENT_LIST answers a list page");
     };
     assert!(page.items.is_empty());
     assert!(page.next_cursor.is_empty());
 
-    let error = prepare(list(0)).read(&txn, scope, &keys).unwrap_err();
+    let error = prepare(list(0))
+        .read(&txn, scope, generation(scope, 1), &keys)
+        .unwrap_err();
     assert!(matches!(error, OpError::InvalidRequest(_)), "{error:?}");
 
-    let ResponseBody::MemoryList(page) = prepare(memory_list(10)).read(&txn, scope, &keys).unwrap()
+    let ResponseBody::MemoryList(page) = prepare(memory_list(10))
+        .read(&txn, scope, generation(scope, 1), &keys)
+        .unwrap()
     else {
         panic!("a MEMORY_LIST answers a list page");
     };
     assert!(page.items.is_empty());
     assert!(page.next_cursor.is_empty());
     let error = prepare(memory_list(0))
-        .read(&txn, scope, &keys)
+        .read(&txn, scope, generation(scope, 1), &keys)
         .unwrap_err();
     assert!(matches!(error, OpError::InvalidRequest(_)), "{error:?}");
 }
@@ -345,7 +513,7 @@ fn entity_reads_answer_from_the_generation_and_stop_at_its_wall() {
     let keys = fixture_entity_keys();
 
     let ResponseBody::EntityList(page) = prepare(entity_list(EntityType::PERSON_ID.raw()))
-        .read(&txn, own_scope(), &keys)
+        .read(&txn, own_scope(), generation(own_scope(), 1), &keys)
         .unwrap()
     else {
         panic!("an ENTITY_LIST answers a list page");
@@ -357,7 +525,7 @@ fn entity_reads_answer_from_the_generation_and_stop_at_its_wall() {
     );
 
     let ResponseBody::EntityGet(got) = prepare(entity_get(fixture.alice))
-        .read(&txn, own_scope(), &keys)
+        .read(&txn, own_scope(), generation(own_scope(), 1), &keys)
         .unwrap()
     else {
         panic!("an ENTITY_GET answers one entity");
@@ -366,7 +534,7 @@ fn entity_reads_answer_from_the_generation_and_stop_at_its_wall() {
     assert_eq!(got.entity.canonical_name.as_deref(), Some("Alice Johnson"));
 
     let error = prepare(entity_get(fixture.foreign))
-        .read(&txn, own_scope(), &keys)
+        .read(&txn, own_scope(), generation(own_scope(), 1), &keys)
         .unwrap_err();
     assert!(matches!(error, OpError::NotFound { .. }), "{error:?}");
 }
@@ -378,7 +546,7 @@ fn graph_reads_answer_from_the_generation() {
     let keys = fixture_entity_keys();
 
     let ResponseBody::GraphFetch(page) = prepare(graph_fetch())
-        .read(&txn, own_scope(), &keys)
+        .read(&txn, own_scope(), generation(own_scope(), 1), &keys)
         .unwrap()
     else {
         panic!("a GRAPH_FETCH answers a graph page");
@@ -404,7 +572,7 @@ fn graph_reads_answer_from_the_generation() {
     );
 
     let ResponseBody::RelationListFrom(page) = prepare(relation_list_from(fixture.alice))
-        .read(&txn, own_scope(), &keys)
+        .read(&txn, own_scope(), generation(own_scope(), 1), &keys)
         .unwrap()
     else {
         panic!("a RELATION_LIST_FROM answers a list page");
@@ -431,7 +599,7 @@ fn entity_resolve_answers_from_the_generation_and_stops_at_its_wall() {
     let person = EntityType::PERSON_ID.raw();
     let resolve = |name: &str, hint: u32, scope: RowScope| {
         let ResponseBody::EntityResolve(answer) = prepare(entity_resolve(name, hint, false))
-            .read(&txn, scope, &keys)
+            .read(&txn, scope, generation(scope, 1), &keys)
             .unwrap()
         else {
             panic!("an ENTITY_RESOLVE answers one resolution");
@@ -464,7 +632,7 @@ fn entity_resolve_answers_from_the_generation_and_stops_at_its_wall() {
     assert_eq!(answer.resolved_entity, fixture.foreign.to_bytes());
 
     let error = prepare(entity_resolve("  ", 0, false))
-        .read(&txn, own_scope(), &keys)
+        .read(&txn, own_scope(), generation(own_scope(), 1), &keys)
         .unwrap_err();
     assert!(matches!(error, OpError::InvalidRequest(_)), "{error:?}");
 }
@@ -524,7 +692,7 @@ fn session_list_reads_its_own_scope_and_is_bounded() {
     assert!(is_space_read(&session_list(0)));
     let read = |limit, scope| {
         let ResponseBody::SessionList(page) = prepare(session_list(limit))
-            .read(&txn, scope, &entity_keys)
+            .read(&txn, scope, generation(scope, 1), &entity_keys)
             .unwrap()
         else {
             panic!("a SESSION_LIST answers a session page");
@@ -563,7 +731,7 @@ fn materialize_procedural_reads_its_own_scope() {
     let keys = fixture_entity_keys();
     assert!(is_space_read(&materialize(0)));
     let ResponseBody::MaterializeProcedural(block) = prepare(materialize(0))
-        .read(&txn, own_scope(), &keys)
+        .read(&txn, own_scope(), generation(own_scope(), 1), &keys)
         .unwrap()
     else {
         panic!("a MATERIALIZE_PROCEDURAL answers a system block");
@@ -579,7 +747,7 @@ fn materialize_procedural_refuses_what_the_namespace_path_refuses() {
     let txn = db.read_txn().unwrap();
     let keys = fixture_entity_keys();
     let error = prepare(materialize(1_000))
-        .read(&txn, own_scope(), &keys)
+        .read(&txn, own_scope(), generation(own_scope(), 1), &keys)
         .unwrap_err();
     assert!(matches!(error, OpError::InvalidRequest(_)), "{error:?}");
     let RequestBody::MaterializeProcedural(mut request) = materialize(0) else {
@@ -587,7 +755,7 @@ fn materialize_procedural_refuses_what_the_namespace_path_refuses() {
     };
     request.session_filter = Some(vec![7]);
     let error = prepare(RequestBody::MaterializeProcedural(request))
-        .read(&txn, own_scope(), &keys)
+        .read(&txn, own_scope(), generation(own_scope(), 1), &keys)
         .unwrap_err();
     assert!(
         matches!(&error, OpError::InvalidRequest(message) if message.contains("session_filter")),
@@ -623,7 +791,12 @@ fn lexical(
     hint: u32,
 ) -> brain_protocol::EntityResolveResponse {
     let ResponseBody::EntityResolve(answer) = prepare(entity_resolve(name, hint, false))
-        .read(txn, own_scope(), &fixture_entity_keys())
+        .read(
+            txn,
+            own_scope(),
+            generation(own_scope(), 1),
+            &fixture_entity_keys(),
+        )
         .unwrap()
     else {
         panic!("an ENTITY_RESOLVE answers one resolution");

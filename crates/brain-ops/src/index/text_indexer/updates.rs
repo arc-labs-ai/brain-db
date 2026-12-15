@@ -22,8 +22,7 @@ use brain_metadata::{MetadataDb, SpaceStatementDocument};
 
 use super::memory::{MemoryTextDispatcher, MemoryTextOp};
 use super::statement::{StatementTextDispatcher, StatementTextOp};
-use crate::write::phase::TombstoneMode;
-use crate::write::{Phase, TombstoneTarget, Write};
+use crate::write::{Phase, Write};
 
 /// A committed change to the lexical documents of one space.
 #[derive(Debug, Clone, PartialEq)]
@@ -107,14 +106,6 @@ impl LexicalChange {
                 *created_at_unix_nanos,
                 *session_id,
             )),
-            Phase::Tombstone {
-                target: TombstoneTarget::Memory { id, mode },
-                ..
-            } => Some(Self::MemoryForgotten {
-                id: *id,
-                space,
-                hard: matches!(mode, TombstoneMode::Hard),
-            }),
             Phase::UpdateKind { id, .. } | Phase::UpdateSession { id, .. } => {
                 Some(Self::MemoryRefreshed { id: *id, space })
             }
@@ -155,6 +146,12 @@ impl LexicalChange {
             created_at_unix_ms: created_at_unix_nanos / 1_000_000,
             session: session.raw(),
         }
+    }
+
+    /// Remove a forgotten memory's document, purging its indexed text on hard forget.
+    #[must_use]
+    pub fn memory_forgotten(id: MemoryId, space: SpaceId, hard: bool) -> Self {
+        Self::MemoryForgotten { id, space, hard }
     }
 
     /// The space whose index the change lands in, when the change names it.

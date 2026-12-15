@@ -508,29 +508,22 @@ whether or not anyone asked for the timeline.
 
 #### 17d. Durable per-memory inspection (`MEMORY_INSPECT`)
 
-The live trace is a one-shot view of a *fresh* write, bounded by the drain
-window. The same `EncodeStageArtifact` shape is *also* persisted per memory in
-the `memory_artifacts` table (§10.9a), so **any** memory — not just the one just
-written — can be inspected later via `MEMORY_INSPECT` (§04, `0x0028`). The
-bundle is written by the same producers that emit the trace stages, but as
-durable state rather than a transient event:
+Inspection assembles the durable Record, Keywords, Graph and Questions
+sections from `memory_artifact_sections` (`ARTIFACT_SECTIONS_TABLE`). The
+17-byte key is the memory ID followed by a section byte. Sections are
+independently sealed and can be published separately. Inspection re-tokenizes
+text for its returned keywords and reads the stored embedding separately
+when requested.
+([Section writer](../../crates/brain-metadata/src/tables/memory_payload.rs#L1265),
+[inspect projection](../../crates/brain-ops/src/handlers/memory_inspect.rs#L312).)
 
-- **sync**, on this write's ack txn (`apply_upsert_memory`): `record` and
-  `keyword_fields` — committed atomically with the memory row, no extra
-  transaction on the ack path. The embedding goes to `memory_vectors` in the
-  same txn; it is not stored in the bundle (§10.9a), and `MEMORY_INSPECT`
-  reads it from there.
-- **async**, off the ack path: the extractor worker merges `graph` after its
-  typed-graph commit; the edge workers merge their edges into it.
-
-Each producer merges its own portion via a read-modify-write inside a single
-redb write txn, so a later stage never clobbers an earlier stage's fields. This
-is why `MEMORY_INSPECT` on a just-written memory can return the sync fields
-immediately while the graph is still empty — the durable analogue
-of a `Timeout` stage in the live trace. The one intentional divergence:
-`record.lsn` is `0` in the durable bundle (the WAL position isn't known at apply
-time), whereas the live trace's `persist` stage carries the real LSN from the
-ack.
+Question-vector publication is tracked internally as `QuestionVectors`
+(persisted byte 7). Settlement accepts it as a successor of extraction
+completion when a revision has questions to publish. The seven-value
+`ReportedStage` projects it as extraction in pipeline summaries, status
+counts, list and detail rows, failures and lifecycle subscriptions.
+([Settlement stage and projection](../../crates/brain-metadata/src/space_settlement.rs#L84),
+[successor validation](../../crates/brain-metadata/src/space_settlement.rs#L1165).)
 
 #### 17e. The recommended live-progress pattern (`wait: ack` + scoped SUBSCRIBE)
 
@@ -621,12 +614,13 @@ struct ForgetResponse {
     memory_id: MemoryId,
     was_already_forgotten: bool,     // The memory was tombstoned before this call
     edges_removed: u32,              // Adjacent edges torn down
+    restore_until: Option<u64>,      // Unix nanoseconds, null for hard forget
 }
 ```
 
-The response carries no grace deadline: the window is the slot-reclamation
-worker's, not the request's, and a caller that needs the deadline computes it
-from the memory's tombstone time.
+A soft FORGET returns the server-computed `restore_until`. The same
+restore deadline governs the forgotten row, census, cascade, reclamation
+and RESTORE admission.
 
 ### 4. Idempotency
 
@@ -648,7 +642,7 @@ soft FORGET → tombstoned (active = false)
 During the grace period:
 - The memory doesn't appear in search results.
 - The memory's MemoryId returns "not found" if queried directly (or returns the tombstoned record with `active=false`, depending on the operation).
-- Operators can recover the memory with `POST /v1/memories/{id}/restore?namespace=…` on the admin plane. There is no config switch gating it; reaching the admin listener is the gate.
+- An authorized caller can recover the memory with native RESTORE before `restore_until`.
 
 After grace:
 - The metadata row, the stored text, the adjacent edges and the write-artifact bundle are deleted.
@@ -666,9 +660,8 @@ hard FORGET → tombstoned
               reclaimed — remaining row and adjacent edges deleted, slot retired
 ```
 
-The data is gone immediately. The grace window is just for row teardown; there's
-nothing to recover, and no undo log is written, so `POST /v1/memories/{id}/restore`
-fails on a hard-forgotten memory.
+The data is gone immediately. The grace window controls row teardown,
+and RESTORE returns `hard_forgotten` while the hard tombstone is retained.
 
 Hard forget is irreversible. Use carefully.
 
@@ -755,7 +748,7 @@ After FORGET, an agent that holds the MemoryId externally:
 
 - Can't RECALL it (it's tombstoned, and the index filters the id from the very next search).
 - Can't LINK to or from it (it's not a valid endpoint).
-- Reads it as `found = false` through `MEMORY_INSPECT`.
+- Receives `MemoryNotFound` from `MEMORY_INSPECT`.
 
 There is no client op that changes a memory's kind: `KindChanged` is a
 background-worker event, and the matching WAL record has no wire opcode behind
@@ -764,21 +757,18 @@ it. The agent should treat held MemoryIds as potentially-stale and check with
 
 ### 13. The "undo" facility
 
-For Soft FORGET, the admin route can undo the forget within the grace window:
+Native RESTORE requires FORGET on the memory's exact (namespace, space)
+and the original subject. A soft tombstone before its deadline can be
+restored by undoing the soft-forget cascade. A successful transition
+returns `restored` and publishes a restored notice. An active memory returns
+`already_active`. A retained tombstone returns `hard_forgotten` after a
+hard forget or `restore_window_closed` when its soft deadline has been
+reached, even if reclaim has yet to run. An absent or foreign row returns
+`MemoryNotFound`.
 
-```
-POST /v1/memories/{memory_id}/restore?namespace=<name>
-```
-
-The id is the 128-bit `MemoryId` as a `u128` in the path, and the owning
-namespace is named explicitly in the query string because the admin plane holds
-no API key to resolve `(namespace, space)` from. Restore un-tombstones the
-memory and replays the forget undo log to reverse the soft cascade; replay is
-idempotent. There is no wire op and no config switch gating it — reaching the
-admin listener is the gate.
-
-After grace, restoration is impossible: reclamation has already reaped the undo
-rows along with the memory, and the slot is retired.
+See [keyed RESTORE and REEXTRACT retries](#keyed-restore-and-reextract-retries)
+for replay. See the [restore handler](../../crates/brain-server/src/shard/space_operations/admin.rs#L135)
+and [native restore coverage](../../crates/brain-server/tests/memories_restore.rs#L61).
 
 ### 14. Failure modes
 
@@ -819,16 +809,14 @@ sealed payloads and never writes a plaintext embedding into the arena.
 
 ### 16. The reclamation timing
 
-The grace window defaults to 7 days (`DEFAULT_FORGET_GRACE`,
-`crates/brain-workers/src/workers/slot_reclaim.rs:64`). It is set per worker in
-code, not through TOML — there is no `[workers] grace` key. What *is* a config
-key is how often the worker looks: `[workers] slot_reclamation_interval_sec`,
-600 in the shipped config.
+The `memory.forget_grace` setting is in whole seconds and defaults to
+seven days. The server resolves it at startup and reports it in the memory
+configuration summary. A periodic reclaim can remove eligible rows after
+the deadline. Restore is refused at or after the instant of soft forget plus the
+configured grace, including when reclamation has yet to run.
 
-The worker identifies memories whose `tombstoned_at + grace` is past and deletes
-them one redb write transaction at a time, to keep lock duration small. So
-reclamation lands some minutes after grace expires. That is not a problem — the
-memory has been invisible since the FORGET acked.
+See the [memory configuration](../../crates/brain-server/src/config/mod.rs#L207)
+and [restore deadline fixture](../../crates/brain-server/tests/memories_restore.rs#L157).
 
 ### 17. A stale MemoryId cannot point at someone else's memory
 
@@ -869,6 +857,68 @@ and the engine's shed condition surfaces as `RateLimited` (0x0073).
 What bounds a bulk deletion is therefore the caller's own call rate, plus the two
 cascade ops that delete a whole session (`SESSION_DELETE`) or a whole space
 (`SPACE_DELETE`) in one request.
+
+## MEMORY_SUPERSEDE and REEXTRACT
+
+MEMORY_SUPERSEDE requires ENCODE and FORGET and writes the replacement,
+marks the predecessor superseded, and records the two chain directions in
+one durable transaction. RECALL's default `state: current` excludes the
+superseded predecessor, and `state: superseded` returns it. A
+committed replacement publishes the normal encoded event and a superseded
+journal notice. Replay with the same idempotency key returns the committed
+result. Concurrent requests with distinct keys compete for the predecessor.
+Only one can replace it, and the loser receives `already_superseded`.
+A forgotten predecessor returns `forgotten`.
+
+ENCODE and MEMORY_SUPERSEDE record the authenticated connection principal's
+key ID and optional opaque `client_request_id` from the request envelope.
+The ID is 1–128 UTF-8 bytes. The memory detail source carries those values
+when present, plus the session ID and ordinal.
+
+See the [supersede handler](../../crates/brain-server/src/shard/space_operations/encode.rs#L330),
+[source attribution](../../crates/brain-server/src/shard/space_operations/encode.rs#L916),
+[ENCODE request fixture](../../crates/brain-protocol/tests/conformance/corpus/req_encode.json),
+[supersede request fixture](../../crates/brain-protocol/tests/conformance/corpus/req_memory_supersede.json),
+and [native race and replay case](../../crates/brain-server/tests/memories_lifecycle.rs#L216).
+
+REEXTRACT requires ENCODE and the memory's subject in the effective space. A failed
+or skipped extraction can return `queued` and the durable write LSN for
+the retry. A memory with committed extraction returns `already_extracted`
+and its write LSN. An already queued retry returns `queued` with its existing
+write LSN. A forgotten memory returns `forgotten`. Queue admission
+and the retry's durable state commit together. Follow the retry on
+[SUBSCRIBE](05_subscribe.md#3-lifecycle-events). Backfill classifies candidates
+per memory, so an already-extracted or forgotten candidate can be skipped
+while other candidates are queued.
+
+See the [re-extract handler](../../crates/brain-server/src/shard/space_operations/admin.rs#L185),
+[response fixture](../../crates/brain-protocol/tests/conformance/corpus/resp_memory_reextract.json)
+and [backfill abort and retry case](../../crates/brain-workers/tests/backfill.rs#L236).
+
+### Keyed RESTORE and REEXTRACT retries
+
+The operation key is the request identity: the envelope's
+`idempotency_key`, or the server request ID when the key is absent. The
+request is the memory ID and the effective subject in the exact
+(namespace, space).
+
+- The same key with the same request returns the recorded response with
+  `replayed=true` in the receipt and changes nothing.
+- The same key with a different request is refused with
+  `IdempotencyConflict`. A key whose recorded response is no longer held is
+  refused the same way.
+- No-effect answers are recorded too: `already_active`,
+  `already_extracted` and an already queued `queued` replay as first
+  answered.
+- The recorded response commits in the same durable transaction as the
+  effect, and expires with that transaction's receipt. The space retains
+  at most 4096 transaction receipts, lowest LSN evicted first.
+- Bulk re-extract selectors and an operator restore without a caller
+  record no response. Each run classifies the memories again.
+
+See the [replay check](../../crates/brain-server/src/shard/space_operations/admin.rs#L128),
+[response store](../../crates/brain-metadata/src/space_txn_receipt.rs#L111)
+and [native replay case](../../crates/brain-server/src/shard/space_operations/admin.rs#L981).
 
 ## LINK and UNLINK
 

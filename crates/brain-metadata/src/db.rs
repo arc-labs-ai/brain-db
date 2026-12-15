@@ -41,6 +41,7 @@ use redb::{
     WriteTransaction,
 };
 
+use crate::cascade::ForgetGrace;
 use crate::checkpoint_progress::{CheckpointProgress, CheckpointState};
 use crate::entity::ops::EntityOpError;
 use crate::registry::keys::{RefuseSpaceKeys, SpaceKeys};
@@ -50,6 +51,13 @@ use crate::tables::checkpoint::max_durable_lsn;
 #[cfg(test)]
 use crate::tables::checkpoint::CHECKPOINTS_TABLE;
 use crate::tables::entity_mention::{EntityKeys, MentionKeyError};
+use crate::HistoryRetention;
+
+impl Default for HistoryRetention {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 #[cfg(target_os = "linux")]
 #[path = "space_records.rs"]
@@ -102,6 +110,8 @@ pub enum MetadataReopenCause {
 /// drives `write_txn` — not by the borrow checker.
 pub struct MetadataDb {
     db: Arc<Database>,
+    forget_grace: ForgetGrace,
+    history_retention: HistoryRetention,
     lifecycle: Option<StoreLifecycle>,
     statement_maintainers: Option<Arc<crate::StatementMaintainers>>,
     path: PathBuf,
@@ -571,6 +581,8 @@ impl MetadataDb {
     fn from_opened(db: Database, path: PathBuf, durable_lsn: u64) -> Self {
         Self {
             db: Arc::new(db),
+            forget_grace: ForgetGrace::DEFAULT,
+            history_retention: HistoryRetention::default(),
             lifecycle: None,
             path,
             namespace_write_fault: std::sync::OnceLock::new(),
@@ -641,6 +653,43 @@ impl MetadataDb {
     #[must_use]
     pub fn aids(&self) -> Option<&crate::AidsCache> {
         self.aids.as_deref()
+    }
+
+    /// Attach the configured forget grace period before sharing the store.
+    #[must_use]
+    pub fn with_forget_grace(mut self, forget_grace: ForgetGrace) -> Self {
+        self.set_forget_grace(forget_grace);
+        self
+    }
+
+    /// Set the forget grace period in place.
+    pub fn set_forget_grace(&mut self, forget_grace: ForgetGrace) {
+        self.forget_grace = forget_grace;
+    }
+
+    /// The grace period for restoring forgotten memories.
+    #[must_use]
+    pub fn forget_grace(&self) -> ForgetGrace {
+        self.forget_grace
+    }
+
+    /// Attach the configured history retention before sharing the store.
+    #[must_use]
+    pub fn with_history_retention(mut self, history_retention: HistoryRetention) -> Self {
+        self.set_history_retention(history_retention);
+        self
+    }
+
+    /// Set the retention policy for subsequent history writes in this store.
+    /// Existing history is untouched by this call.
+    pub fn set_history_retention(&mut self, history_retention: HistoryRetention) {
+        self.history_retention = history_retention;
+    }
+
+    /// Return the current retention policy supplied to new statement writers.
+    #[must_use]
+    pub fn history_retention(&self) -> HistoryRetention {
+        self.history_retention
     }
 
     /// Attach the entity graph's key source. Called once, by whoever
@@ -747,7 +796,11 @@ impl MetadataDb {
     pub fn statement_write_txn(
         &self,
     ) -> Result<crate::StatementWriteTransaction, TransactionError> {
-        crate::StatementWriteTransaction::begin(&self.db, self.statement_maintainers.as_ref())
+        crate::StatementWriteTransaction::begin_with_history_retention(
+            &self.db,
+            self.statement_maintainers.as_ref(),
+            self.history_retention(),
+        )
     }
 
     /// The path the DB was opened from. Useful for diagnostics
@@ -788,6 +841,19 @@ mod tests {
 
     fn db_path(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join("metadata.redb")
+    }
+
+    #[test]
+    fn memories_metadata_db_carries_forget_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let one_day = ForgetGrace::new(std::time::Duration::from_secs(24 * 60 * 60)).unwrap();
+        let default = MetadataDb::open(db_path(&dir)).unwrap();
+        assert_eq!(default.forget_grace(), ForgetGrace::DEFAULT);
+
+        let configured = MetadataDb::open(dir.path().join("configured.redb"))
+            .unwrap()
+            .with_forget_grace(one_day);
+        assert_eq!(configured.forget_grace(), one_day);
     }
 
     const CACHE_BYTES: NonZeroUsize = NonZeroUsize::new(1024 * 1024).unwrap();

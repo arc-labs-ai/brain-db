@@ -313,6 +313,128 @@ mod tests {
     use crate::bootstrap::logging::isolated_for_test;
 
     #[test]
+    fn memories_list_rejects_zero_visit_budget() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/docker.toml");
+        let key = "BRAIN__MEMORY__LIST_VISIT_BUDGET";
+        let zero = [(key.into(), "0".into())].into();
+        let error = Config::load_with_env(&path, &zero).unwrap_err().to_string();
+        assert!(
+            error.contains("memory.list_visit_budget must be a positive integer"),
+            "{error}"
+        );
+
+        let (boot, _) = Config::load_with_env(&path, &Default::default()).unwrap();
+        assert_eq!(boot.memory.list_visit_budget().get(), 4_096);
+        let positive = [(key.into(), "17".into())].into();
+        let (requested, _) = Config::load_with_env(&path, &positive).unwrap();
+        assert_eq!(requested.memory.list_visit_budget().get(), 17);
+
+        let (_subscriber, logging) = isolated_for_test();
+        logging.reconfigure(&boot.monitoring.logging);
+        let live = Arc::new(LiveConfig::new(path, &boot, logging).unwrap());
+        let report = live
+            .try_edit()
+            .unwrap()
+            .apply_reload(&boot, requested)
+            .unwrap();
+        assert!(report.reloaded().is_empty());
+        assert_eq!(report.requires_restart(), &["memory.list_visit_budget"]);
+    }
+
+    #[test]
+    fn memories_forget_grace_config_resolves_once() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/docker.toml");
+        let (boot, _) = Config::load_with_env(&path, &Default::default()).unwrap();
+        assert_eq!(
+            boot.memory.forget_grace().duration(),
+            Duration::from_secs(604_800)
+        );
+
+        let env = [("BRAIN__MEMORY__FORGET_GRACE".into(), "18446744073".into())].into();
+        let (requested, _) = Config::load_with_env(&path, &env).unwrap();
+        assert_eq!(
+            requested.memory.forget_grace().as_nanos(),
+            18_446_744_073_000_000_000
+        );
+
+        let (_subscriber, logging) = isolated_for_test();
+        logging.reconfigure(&boot.monitoring.logging);
+        let live = Arc::new(LiveConfig::new(path, &boot, logging).unwrap());
+        let report = live
+            .try_edit()
+            .unwrap()
+            .apply_reload(&boot, requested)
+            .unwrap();
+        assert!(report.reloaded().is_empty());
+        assert_eq!(report.requires_restart(), &["memory.forget_grace"]);
+        let mut effective = boot.clone();
+        live.overlay(&mut effective);
+        assert_eq!(effective.memory, boot.memory);
+    }
+
+    #[test]
+    fn memories_history_policy() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/docker.toml");
+        let (boot, _) = Config::load_with_env(&path, &Default::default()).unwrap();
+        let memory = serde_json::to_value(&boot.memory).unwrap();
+        assert_eq!(memory["max_entries_per_memory"], 5_000);
+        assert_eq!(memory["max_age"], 2_592_000);
+
+        for (key, path_suffix, value, message) in [
+            (
+                "MAX_ENTRIES_PER_MEMORY",
+                "max_entries_per_memory",
+                "0",
+                "must be",
+            ),
+            (
+                "MAX_ENTRIES_PER_MEMORY",
+                "max_entries_per_memory",
+                "4294967296",
+                "must be",
+            ),
+            ("MAX_AGE", "max_age", "0", "positive integer"),
+            ("MAX_AGE", "max_age", "invalid", "positive integer"),
+            ("MAX_AGE", "max_age", "18446744074", "nanosecond range"),
+        ] {
+            let env = [(format!("BRAIN__MEMORY__{key}"), value.into())].into();
+            let error = Config::load_with_env(&path, &env).unwrap_err().to_string();
+            assert!(error.contains(&format!("memory.{path_suffix}")), "{error}");
+            assert!(error.contains(message), "{error}");
+        }
+
+        let env = [
+            ("BRAIN__MEMORY__MAX_ENTRIES_PER_MEMORY".into(), "1".into()),
+            ("BRAIN__MEMORY__MAX_AGE".into(), "18446744073".into()),
+        ]
+        .into();
+        let (requested, _) = Config::load_with_env(&path, &env).unwrap();
+        let memory = serde_json::to_value(&requested.memory).unwrap();
+        assert_eq!(memory["max_entries_per_memory"], 1);
+        assert_eq!(memory["max_age"], 18_446_744_073_u64);
+
+        let (_subscriber, logging) = isolated_for_test();
+        logging.reconfigure(&boot.monitoring.logging);
+        let live = Arc::new(LiveConfig::new(path, &boot, logging).unwrap());
+        let report = live
+            .try_edit()
+            .unwrap()
+            .apply_reload(&boot, requested)
+            .unwrap();
+        assert!(report.reloaded().is_empty());
+        assert_eq!(
+            report.requires_restart(),
+            &["memory.max_age", "memory.max_entries_per_memory"]
+        );
+        let mut effective = boot.clone();
+        live.overlay(&mut effective);
+        assert_eq!(effective.memory, boot.memory);
+    }
+
+    #[test]
     fn direct_set_updates_only_the_named_key() {
         let (_subscriber, logging) = isolated_for_test();
         let boot = Config::for_tests();

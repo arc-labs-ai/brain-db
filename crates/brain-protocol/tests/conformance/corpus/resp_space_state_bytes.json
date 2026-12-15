@@ -67,17 +67,17 @@
   "body": {
     "counts": {
       "state": "unknown",
-      "reason": "unavailable"
+      "reason": "rebuilding"
+    },
+    "by_kind": {
+      "state": "unknown",
+      "reason": "rebuilding"
     },
     "stored_bytes": {
-      "state": "exact",
-      "value": {
-        "records": 4096,
-        "vectors": 8192,
-        "lexical": 1024,
-        "graph": 512
-      }
+      "state": "unknown",
+      "reason": "rebuilding"
     },
-    "stats_epoch": 10
+    "stats_epoch": 10,
+    "extraction": "disabled"
   }
 }

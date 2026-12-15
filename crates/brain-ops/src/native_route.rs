@@ -6,12 +6,15 @@
 use std::fmt;
 
 use brain_core::SpaceId;
+use brain_protocol::ops::memory::{
+    MemoryHistoryRequest, MemoryRelatedRequest, MemorySupersedeRequest, ReextractRequest,
+};
 
 use crate::dispatch::{authorize_native_request, RequestCaller};
 use crate::error::OpError;
 use brain_protocol::envelope::request::{
     EncodeRequest, GetCapabilitiesRequest, MemoryFeedbackRequest, MemoryInspectRequest,
-    PlanRequest, QueryExplainRequest, ReasonRequest, RecallRequest, RequestBody,
+    PlanRequest, QueryExplainRequest, ReasonRequest, RecallRequest, RequestBody, RestoreRequest,
     SessionCreateRequest, SessionDeleteRequest, SpaceCreateRequest, SpaceDeleteRequest,
     TxnAbortRequest, TxnBeginRequest, TxnCommitRequest,
 };
@@ -47,6 +50,9 @@ pub enum OwnerRequest {
     Reason(ReasonRequest),
     /// MEMORY_INSPECT: one memory of the caller's generation.
     MemoryInspect(MemoryInspectRequest),
+    MemoryGet(brain_protocol::MemoryGetRequest),
+    MemorySimilar(brain_protocol::MemorySimilarRequest),
+    SessionGet(brain_protocol::SessionGetRequest),
     /// MEMORY_FEEDBACK: counted in the caller's generation.
     MemoryFeedback(MemoryFeedbackRequest),
     /// QUERY_EXPLAIN: the caller's generation's retrieval plan.
@@ -75,6 +81,12 @@ pub enum OwnerRequest {
     /// FORGET, LINK or UNLINK outside a transaction, committed as a
     /// one-operation transaction of the caller's generation.
     SingleOperation(RequestBody),
+    /// RESTORE: reactivates a soft-forgotten memory in the caller's generation.
+    Restore(RestoreRequest),
+    MemoryHistory(MemoryHistoryRequest),
+    MemoryRelated(MemoryRelatedRequest),
+    MemorySupersede(MemorySupersedeRequest),
+    Reextract(ReextractRequest),
     /// STATEMENT_CREATE, committed as a claim of the caller's generation.
     Claim(RequestBody),
     /// ENTITY_CREATE or RELATION_CREATE, committed as a request-origin
@@ -112,7 +124,15 @@ impl NativeRoute {
             RequestBody::Encode(request) => owner(OwnerRequest::Encode(request)),
             RequestBody::Recall(request) => owner(OwnerRequest::Recall(request)),
             RequestBody::MemoryInspect(request) => owner(OwnerRequest::MemoryInspect(request)),
+            RequestBody::MemoryGet(request) => owner(OwnerRequest::MemoryGet(request)),
+            RequestBody::MemorySimilar(request) => owner(OwnerRequest::MemorySimilar(request)),
+            RequestBody::SessionGet(request) => owner(OwnerRequest::SessionGet(request)),
             RequestBody::MemoryFeedback(request) => owner(OwnerRequest::MemoryFeedback(request)),
+            RequestBody::MemoryHistory(request) => owner(OwnerRequest::MemoryHistory(request)),
+            RequestBody::MemoryRelated(request) => owner(OwnerRequest::MemoryRelated(request)),
+            RequestBody::MemorySupersede(request) => owner(OwnerRequest::MemorySupersede(request)),
+            RequestBody::Restore(request) => owner(OwnerRequest::Restore(request)),
+            RequestBody::Reextract(request) => owner(OwnerRequest::Reextract(request)),
             RequestBody::QueryExplain(request) => owner(OwnerRequest::QueryExplain(request)),
             RequestBody::SpaceCreate(request) => owner(OwnerRequest::SpaceCreate(request)),
             RequestBody::SpaceDelete(request) => owner(OwnerRequest::SpaceDelete(request)),

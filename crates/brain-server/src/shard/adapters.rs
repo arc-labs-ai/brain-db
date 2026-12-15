@@ -1842,6 +1842,8 @@ mod tests {
         use crate::shard::snapshot_manifest::{blake3_hex, SnapshotManifest, MANIFEST_FILE};
         use brain_core::MemoryId;
 
+        const FIXTURE_REVISION: u64 = 1;
+
         let tmp = TempDir::new().unwrap();
         let snapshots_root = tmp.path().join("snapshots");
         // metadata.redb at the root, wal/ as a sibling — the layout
@@ -1869,6 +1871,7 @@ mod tests {
             brain_metadata::hype_vector_put(
                 &wtxn,
                 MemoryId::from_raw(1),
+                FIXTURE_REVISION,
                 0,
                 &[0.25; brain_core::VECTOR_DIM],
             )

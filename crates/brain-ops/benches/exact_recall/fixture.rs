@@ -16,6 +16,7 @@ use brain_core::{
 };
 use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
 use brain_index::{lexical_terms, SpaceAddress, TantivyLexicalRetriever};
+use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::entity::merge::{merge_entity, MergeActor};
 use brain_metadata::recovery::memory::cascade_space_forget;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
@@ -650,7 +651,7 @@ fn lifecycle_cost(
         let txn = db.statement_write_txn().unwrap();
         let at = EXTRACTED_AT + rows + slot;
         let prior = db.forget_memory_in_txn(&txn, slot, at, &forget).unwrap();
-        cascade_space_forget(&txn, &forget, prior, at).unwrap();
+        cascade_space_forget(&txn, &forget, prior, at, ForgetGrace::DEFAULT).unwrap();
         txn.commit().unwrap();
     }
     let elapsed = started.elapsed();
