@@ -32,9 +32,20 @@ impl<'a> QuoteLocator<'a> {
     }
 
     pub fn locate(&self, quote: &str, scopes: &[Span]) -> Result<LocatedQuote, ComposeReason> {
-        if quote.trim().is_empty() {
+        let trimmed = quote.trim_matches(quote_whitespace);
+        if trimmed.is_empty() || self.source.is_empty() {
             return Err(ComposeReason::QuoteNotFound);
         }
+        let full;
+        let scopes = if scopes.is_empty() {
+            let end = u32::try_from(self.source.len()).map_err(|_| ComposeReason::LimitExceeded)?;
+            full = [Span::new(0, end).map_err(|_| ComposeReason::MalformedCitation)?];
+            &full
+        } else {
+            scopes
+        };
+        // Within each match mode the fact, window and memory scopes are searched in order.
+        // Multiple matches in the first matching scope are ambiguous.
         for &scope in scopes {
             let text = scope
                 .slice(self.source)
@@ -47,7 +58,7 @@ impl<'a> QuoteLocator<'a> {
                 return Ok(hit);
             }
         }
-        let needle = NormalizedText::new(quote.trim());
+        let needle = NormalizedText::new(trimmed);
         let normalized = self
             .normalized
             .get_or_init(|| NormalizedText::new(self.source));
@@ -103,10 +114,10 @@ impl NormalizedText {
         };
         let mut chars = source.char_indices().peekable();
         while let Some((start, first)) = chars.next() {
-            let whitespace = first.is_whitespace();
+            let whitespace = quote_whitespace(first);
             while chars.peek().is_some_and(|&(_, next)| {
                 if whitespace {
-                    next.is_whitespace()
+                    quote_whitespace(next)
                 } else {
                     is_combining_mark(next)
                 }
@@ -136,6 +147,10 @@ impl NormalizedText {
         };
         Some(boundary(range.start)?..boundary(range.end)?)
     }
+}
+
+fn quote_whitespace(character: char) -> bool {
+    character.is_whitespace() || matches!(character, '\u{001c}'..='\u{001f}')
 }
 
 fn fold_quotes(character: char) -> char {

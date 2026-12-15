@@ -9,8 +9,8 @@ use brain_core::nodes::assertion_derivation::{
     AssertionPredicateDef, CandidateAttribution, CandidateAttributionAgent, CandidateCitation,
     CandidateOutcome, CandidatePredicate, CandidateRef, CandidateRole, CandidateSlot,
     CandidateSourceRole, CitationRef, ComposeFailure, ComposeReason, ComposeRefusal,
-    ComposedAssertions, ComposedCandidate, FactField, FactFieldPath, ProposedTime, ProposedTimeUse,
-    RoleValueKind, MAX_DERIVATION_CANDIDATES, MAX_SLOT_DOWNGRADES,
+    ComposedAssertions, ComposedCandidate, FactField, FactFieldPath, FactLinkKind, ProposedTime,
+    ProposedTimeUse, RoleValueKind, MAX_DERIVATION_CANDIDATES, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AttributionBasis, Modality, Polarity, PredicateResolution,
@@ -157,31 +157,33 @@ pub fn decode(
 
     for (index, links) in &pending_links {
         let index = *index;
-        let mut subsets = links
+        let subsets = links
             .iter()
             .enumerate()
             .filter(|(_, link)| link.relation.as_ref() == links::QUANTITY_SUBSET);
-        let subset = subsets.next();
-        if let Some((link_index, link)) = subset {
+        let conflicting = subsets.clone().nth(1).is_some();
+        for (link_index, link) in subsets {
             let path = fact_path(index as u32)
                 .field(Links)
                 .item(link_index)
-                .map_err(|_| ComposeFailure::LimitExceeded)?;
-            let result = if subsets.next().is_some() {
-                Err(ComposeReason::MalformedQuantity)
-            } else {
-                bind_quantity_subset(
+                .map_err(|_| ComposeFailure::LimitExceeded)?
+                .field(Target);
+            if conflicting
+                || bind_quantity_subset(
                     input,
                     &mut candidates,
                     &identities,
                     index,
                     &link.target,
-                    path.field(Target),
+                    path,
                 )
-            };
-            if let Err(reason) = result {
-                candidates[index].outcome =
-                    CandidateOutcome::Rejected(path.field(Target).refuse(reason));
+                .is_err()
+            {
+                diagnostics.push(AdmissionDiagnostic {
+                    ordinal: index as u32 + 1,
+                    kind: AdmissionDiagnosticKind::InvalidFactLink,
+                    path: Some(path),
+                });
             }
         }
     }
@@ -234,7 +236,7 @@ fn bind_quantity_subset(
         return Err(ComposeReason::InvalidReference);
     };
     candidate.bind_quantity_subset(reference)?;
-    candidate.cite_reference(reference, path);
+    candidate.cite_fact_link(FactLinkKind::QuantitySubset, reference, path);
     Ok(())
 }
 

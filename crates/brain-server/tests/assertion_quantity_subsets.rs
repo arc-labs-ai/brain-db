@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, ComposeReason,
+    AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason, ComposeReason,
 };
 use brain_core::nodes::{Citation, QuantityValue, StructuralSlot};
 use brain_protocol::ops::assertion_read::{
@@ -266,27 +266,25 @@ async fn quantity_rejects_bad_subset_reference() {
         panic!("expected completed composition: {receipt:?}");
     };
     let AdmitReceiptView::Completed {
-        outcomes: admit, ..
+        outcomes: admit,
+        diagnostics,
+        ..
     } = &receipt.admit
     else {
         panic!("expected completed admission: {receipt:?}");
     };
-    let [total, without_amount] = view.assertions() else {
-        panic!("{view:?}");
-    };
+    let total = &view.assertions()[0];
     let total_id = total.assertion_id;
     assert_eq!(total_id.ordinal(), 1);
     assert_eq!(total_id.memory_id(), memory);
     assert_eq!(total.text.as_ref(), TOTAL);
 
-    let invalid = (
-        None,
-        AdmissionDisposition::Dropped(AdmissionReason::InvalidQuantityReference),
-    );
-    let cyclic = (
-        None,
-        AdmissionDisposition::Dropped(AdmissionReason::CyclicReference),
-    );
+    let admitted = |ordinal| {
+        (
+            None,
+            AdmissionDisposition::Admitted(total_id.key().assertion_id(ordinal)),
+        )
+    };
     let rejected = |reason| {
         (
             Some(reason),
@@ -298,29 +296,20 @@ async fn quantity_rejects_bad_subset_reference() {
             "valid total",
             (None, AdmissionDisposition::Admitted(total_id)),
         ),
-        ("subset exceeds total", invalid),
-        (
-            "missing assertion",
-            rejected(ComposeReason::InvalidReference),
-        ),
-        ("missing target quantity", invalid),
-        ("mismatched property", invalid),
-        ("mismatched metric unit", invalid),
-        ("mismatched unit text", invalid),
-        ("first member of cycle", cyclic),
-        ("second member of cycle", cyclic),
+        ("subset exceeds total", admitted(2)),
+        ("missing assertion", admitted(3)),
+        ("missing target quantity", admitted(4)),
+        ("mismatched property", admitted(5)),
+        ("mismatched metric unit", admitted(6)),
+        ("mismatched unit text", admitted(7)),
+        ("first member of cycle", admitted(8)),
+        ("second member of cycle", admitted(9)),
         ("reversed range", rejected(ComposeReason::MalformedQuantity)),
         (
             "missing Unicode value quote",
             rejected(ComposeReason::QuoteNotFound),
         ),
-        (
-            "ordinary fact without an amount",
-            (
-                None,
-                AdmissionDisposition::Admitted(without_amount.assertion_id),
-            ),
-        ),
+        ("ordinary fact without an amount", admitted(12)),
     ];
     for count in [
         compose.total(),
@@ -342,7 +331,21 @@ async fn quantity_rejects_bad_subset_reference() {
         );
         assert_eq!(admitted.disposition, admission, "{case}");
     }
-    assert_eq!(view.assertions.total(), 2);
+    assert_eq!(
+        diagnostics
+            .rows()
+            .iter()
+            .filter(|row| row.0.kind == AdmissionDiagnosticKind::InvalidFactLink)
+            .map(|row| (row.0.ordinal, row.0.path.unwrap().to_string()))
+            .collect::<Vec<_>>(),
+        (2..=9)
+            .map(|ordinal| (ordinal, format!("facts[{}].links[0].target", ordinal - 1)))
+            .collect::<Vec<_>>()
+    );
+    for row in &view.assertions()[1..9] {
+        assert!(inspected_quantity(row).0.subset_of.is_none());
+    }
+    assert_eq!(view.assertions.total(), 10);
     assert!(view.assertions.next().is_none());
     server.stop().await;
 }

@@ -6,7 +6,6 @@ use std::time::Duration;
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, ComposeWindowFailure, FOLLOWUP_COMPOSE_WINDOW, MAX_COMPOSE_WINDOWS,
 };
-use brain_core::nodes::StructuralSlot;
 use futures_lite::future::or;
 use unicode_normalization::UnicodeNormalization;
 
@@ -306,6 +305,15 @@ pub async fn compose_windows<F: Future<Output = ()>>(
     if completed == 0 {
         return Err(ComposeWindowsError::all_failed(merged.failures));
     }
+    if let Err(reason) = merged.bind_carried_parents() {
+        return Err(ComposeWindowsError::all_failed(vec![
+            ComposeWindowFailure {
+                window: FOLLOWUP_COMPOSE_WINDOW,
+                span: full,
+                reason,
+            },
+        ]));
+    }
     let nested: HashSet<_> = merged
         .rows
         .iter()
@@ -318,13 +326,7 @@ pub async fn compose_windows<F: Future<Output = ()>>(
                 CandidateSlot::Assertion {
                     target: CandidateRef::Local(id),
                     ..
-                } if matches!(
-                    field.slot(),
-                    StructuralSlot::Content | StructuralSlot::Condition | StructuralSlot::Reason
-                ) && candidate.reference_path(CandidateRef::Local(*id)).is_some() =>
-                {
-                    Some(*id)
-                }
+                } if field.slot().embeds_proposition() => Some(*id),
                 _ => None,
             })
         })
@@ -463,6 +465,67 @@ impl Merged {
         }
     }
 
+    fn bind_carried_parents(&mut self) -> Result<(), ComposeFailure> {
+        use brain_core::nodes::assertion_derivation::{
+            AdmissionDiagnosticKind, CandidateCitation, CandidateRole,
+        };
+        let parents: Vec<_> = self
+            .rows
+            .iter()
+            .filter_map(|row| match &row.outcome {
+                CandidateOutcome::Decoded(candidate) => Some(candidate),
+                CandidateOutcome::Rejected(_) => None,
+            })
+            .flat_map(|candidate| {
+                candidate
+                    .carried_parents()
+                    .map(|(parent, path)| (candidate.id(), candidate.parts().span, parent, path))
+            })
+            .collect();
+        for (child, span, parent, path) in parents {
+            let bound = self
+                .rows
+                .binary_search_by_key(&parent, |row| row.ordinal)
+                .ok()
+                .filter(|_| parent != child)
+                .is_some_and(|index| {
+                    let CandidateOutcome::Decoded(candidate) = &mut self.rows[index].outcome else {
+                        return false;
+                    };
+                    let target = CandidateRef::Local(child);
+                    let count = candidate.filler_count();
+                    if candidate
+                        .bind_proposition(CandidateRole::Content {
+                            value: CandidateSlot::Assertion {
+                                target,
+                                citation: CandidateCitation::Quote(span),
+                            },
+                            question: None,
+                        })
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    candidate.cite_inverse_proposition(target, path);
+                    self.roles += candidate.filler_count() - count;
+                    true
+                });
+            if !bound {
+                self.diagnostics.push(AdmissionDiagnostic {
+                    ordinal: child,
+                    kind: AdmissionDiagnosticKind::InvalidFactLink,
+                    path: Some(path),
+                });
+            }
+        }
+        if self.roles > self.limits.max_roles
+            || self.diagnostics.len() > brain_core::nodes::assertion_derivation::MAX_SLOT_DOWNGRADES
+        {
+            return Err(ComposeFailure::LimitExceeded);
+        }
+        Ok(())
+    }
+
     fn add(&mut self, window: u32, output: ComposedAssertions) -> Result<(), ComposeFailure> {
         if window > MAX_COMPOSE_WINDOWS as u32
             || output
@@ -528,9 +591,12 @@ impl Merged {
                             .parts()
                             .links
                             .iter()
-                            .map(|link| (*link, candidate.reference_path(link.target)))
+                            .map(|link| (*link, candidate.fact_link_paths(
+                                brain_core::nodes::assertion_derivation::FactLinkKind::Ordinary, link.target
+                            ).map(|(_, path)| path).collect::<Vec<_>>()))
                             .collect::<Vec<_>>();
-                        links.push((index, path, more));
+                        let parents = candidate.carried_parents().collect::<Vec<_>>();
+                        links.push((index, path, more, parents));
                         continue;
                     }
                     peers.push(self.rows.len());
@@ -548,24 +614,29 @@ impl Merged {
                 });
             }
         }
-        for (index, path, more) in links {
+        for (index, path, more, parents) in links {
             if let CandidateOutcome::Decoded(candidate) = &mut self.rows[index].outcome {
+                for (parent, path) in parents {
+                    candidate.cite_carried_parent(parent, path);
+                }
                 let mut links = candidate.parts().links.clone();
                 let mut paths = Vec::new();
-                for (mut link, path) in more {
+                for (mut link, link_paths) in more {
                     if let CandidateRef::Local(id) = link.target {
                         link.target = CandidateRef::Local(redirect(id));
                     }
+                    paths.extend(link_paths.into_iter().map(|path| (link.target, path)));
                     if !links.contains(&link) {
-                        if let Some(path) = path {
-                            paths.push((link.target, path));
-                        }
                         links.push(link);
                     }
                 }
                 if candidate.replace_links(links).is_ok() {
                     for (target, path) in paths {
-                        candidate.cite_reference(target, path);
+                        candidate.cite_fact_link(
+                            brain_core::nodes::assertion_derivation::FactLinkKind::Ordinary,
+                            target,
+                            path,
+                        );
                     }
                 } else if self.diagnostics.len() + diagnostics.len()
                     < brain_core::nodes::assertion_derivation::MAX_SLOT_DOWNGRADES

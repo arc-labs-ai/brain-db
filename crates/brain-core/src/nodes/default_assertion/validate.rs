@@ -56,6 +56,10 @@ pub enum AssertionError {
 }
 
 impl Assertion {
+    pub fn set_nested(&mut self, nested: bool) {
+        self.parts.nested = nested;
+    }
+
     pub fn new(parts: AssertionParts, memory_text: &str) -> Result<Self, AssertionError> {
         if parts.id == 0 {
             return Err(AssertionError::ZeroIdentity);
@@ -253,6 +257,11 @@ impl Circumstance {
 
 impl StructuralSlot {
     #[must_use]
+    pub const fn embeds_proposition(self) -> bool {
+        matches!(self, Self::Content | Self::Condition | Self::Reason)
+    }
+
+    #[must_use]
     pub const fn allows(self, value: &Value) -> bool {
         use Value::{Assertion, Entity, Literal, Quantity, Time};
 
@@ -347,7 +356,10 @@ fn check_slots(parts: &AssertionParts, memory_text: &str) -> Result<(), Assertio
         );
     let mut filled = [false; StructuralSlot::Quantity as usize + 1];
     for (slot, filler) in slots {
-        if slot.is_single() && std::mem::replace(&mut filled[slot as usize], true) {
+        if slot.is_single()
+            && !(slot.embeds_proposition() && matches!(filler.value, Value::Assertion(_)))
+            && std::mem::replace(&mut filled[slot as usize], true)
+        {
             return Err(AssertionError::SlotCardinality(slot));
         }
         if !slot.allows(&filler.value) {

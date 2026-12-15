@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition, AdmitReceiptRow,
-    AssertionId, AssertionSetRows, CandidateOutcome, CandidateSourceRole, DerivationAttemptContext,
-    DerivationError, DerivationGeneration, DerivationKey, DerivationReceipt, SchemaGenerationId,
-    StageState,
+    AssertionCandidate, AssertionId, AssertionSetRows, CandidateOutcome, CandidateRef,
+    CandidateSourceRole, DerivationAttemptContext, DerivationError, DerivationGeneration,
+    DerivationKey, DerivationReceipt, FactLinkKind, SchemaGenerationId, StageState,
 };
 use brain_core::nodes::relation::{OpenRelationLabel, RelationQualification};
 use brain_core::nodes::{
@@ -3400,6 +3400,41 @@ impl OwnerAdmission<'_> {
     }
 }
 
+fn discard_fact_links(
+    candidate: &mut AssertionCandidate,
+    faults: Vec<(FactLinkKind, CandidateRef)>,
+    diagnostics: &mut Vec<AdmissionDiagnostic>,
+) {
+    let ordinal = candidate.id();
+    for (kind, target) in faults {
+        let previous = diagnostics.len();
+        diagnostics.extend(
+            candidate
+                .fact_link_paths(kind, target)
+                .map(|(author, path)| AdmissionDiagnostic {
+                    ordinal: link_author(ordinal, author),
+                    kind: AdmissionDiagnosticKind::InvalidFactLink,
+                    path: Some(path),
+                }),
+        );
+        if diagnostics.len() == previous {
+            diagnostics.push(AdmissionDiagnostic {
+                ordinal,
+                kind: AdmissionDiagnosticKind::InvalidFactLink,
+                path: None,
+            });
+        }
+        candidate.discard_fact_link(kind, target);
+    }
+}
+
+fn link_author(parent: u32, author: Option<CandidateRef>) -> u32 {
+    match author {
+        Some(CandidateRef::Local(child)) => child,
+        _ => parent,
+    }
+}
+
 impl SpaceDerivation {
     /// Prepare the canonical rows and resolved effects against the owner's pinned vocabulary.
     pub fn prepare_assertions(
@@ -3465,12 +3500,29 @@ impl SpaceDerivation {
         let mut bound = BTreeMap::new();
         let mut outcomes = Vec::with_capacity(candidates.len());
         let mut diagnostics = Vec::new();
+        let mut repaired = BTreeMap::new();
+        let mut link_diagnostics = Vec::new();
         for row in candidates {
             let CandidateOutcome::Decoded(candidate) = &row.outcome else {
                 continue;
             };
+            let mut faults: Vec<_> = candidate
+                .fact_link_targets()
+                .filter(|&(_, target)| bindings.reference(target).is_err())
+                .collect();
+            faults.sort_unstable();
+            faults.dedup();
+            let mut repair_diagnostics = Vec::new();
+            let candidate = if faults.is_empty() {
+                candidate
+            } else {
+                let mut copy = candidate.clone();
+                discard_fact_links(&mut copy, faults, &mut repair_diagnostics);
+                repaired.entry(row.ordinal).or_insert(copy)
+            };
             match bindings.bind_candidate(row.ordinal, candidate) {
                 Ok(candidate) => {
+                    link_diagnostics.extend(repair_diagnostics);
                     if candidate.assertion().id() != row.ordinal {
                         return Err(OwnerRefusal::from(DerivationError::AssertionMembership(
                             row.ordinal,
@@ -3506,10 +3558,13 @@ impl SpaceDerivation {
         if let Some(error) = resolver.error.take() {
             return Err(error);
         }
-        let times =
-            ValidatedCandidateGraph::new(key, schema, bound.values().map(|row| row.assertion()))
-                .map_err(OwnerRefusal::from)?
-                .resolve_times();
+        let times = ValidatedCandidateGraph::for_admission(
+            key,
+            schema,
+            bound.values().map(|row| row.assertion()),
+        )
+        .map_err(OwnerRefusal::from)?
+        .resolve_times();
         for (ordinal, time) in times {
             let disposition = match time {
                 Ok(time) => {
@@ -3549,6 +3604,69 @@ impl SpaceDerivation {
                 disposition,
             });
         }
+        let invalid =
+            admission_graph::invalid_fact_links(key, bound.values().map(|row| row.assertion()));
+        for chunk in invalid.chunk_by(|left, right| left.0 == right.0) {
+            let ordinal = chunk[0].0;
+            let index = candidates
+                .binary_search_by_key(&ordinal, |row| row.ordinal)
+                .expect("bound assertion has a candidate");
+            let CandidateOutcome::Decoded(original) = &candidates[index].outcome else {
+                unreachable!("bound candidate was decoded");
+            };
+            let mut candidate = repaired
+                .remove(&ordinal)
+                .unwrap_or_else(|| original.clone());
+            let mut faults: Vec<_> = candidate
+                .fact_link_targets()
+                .filter(|&(kind, target)| {
+                    bindings
+                        .reference(target)
+                        .is_ok_and(|id| chunk.binary_search(&(ordinal, kind, id)).is_ok())
+                })
+                .collect();
+            faults.sort_unstable();
+            faults.dedup();
+            discard_fact_links(&mut candidate, faults, &mut link_diagnostics);
+            let replacement = bindings
+                .bind_candidate(ordinal, &candidate)
+                .map_err(|reason| OwnerRefusal::Projection { ordinal, reason })?;
+            bound.insert(ordinal, replacement);
+        }
+        if let Some(error) = resolver.error.take() {
+            return Err(error);
+        }
+        let mut nested: std::collections::BTreeSet<_> = bound
+            .values()
+            .flat_map(|row| admission_graph::proposition_targets(row.assertion()))
+            .collect();
+        for row in candidates {
+            let CandidateOutcome::Decoded(candidate) = &row.outcome else {
+                continue;
+            };
+            if let Some(admitted) = bound.get_mut(&row.ordinal) {
+                // An independently supported fact is published on its own when its embedding link is lost.
+                admitted.set_nested(nested.remove(&row.ordinal) || candidate.explicitly_nested());
+            } else {
+                // An inverse link belongs to the child that authored it.
+                for (kind, target) in candidate.fact_link_targets() {
+                    for (author, path) in candidate.fact_link_paths(kind, target) {
+                        if let Some(CandidateRef::Local(ordinal)) = author {
+                            link_diagnostics.push(AdmissionDiagnostic {
+                                ordinal,
+                                kind: AdmissionDiagnosticKind::InvalidFactLink,
+                                path: Some(path),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        diagnostics.extend(
+            link_diagnostics
+                .into_iter()
+                .filter(|row| bound.contains_key(&row.ordinal)),
+        );
         let candidates: Vec<_> = bound.into_values().collect();
         let effects = project_assertions(
             &input,

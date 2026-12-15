@@ -1,9 +1,11 @@
 use super::{
     fact_path, AdmissionDiagnostic, AdmissionDiagnosticKind, CandidateCitation, CandidateOutcome,
-    CandidateRef, CandidateRole, CandidateSlot, ComposeFailure, ComposeInput, ComposeReason,
-    ComposedCandidate, Links, Target, ValidationPath, WireLink, MAX_SLOT_DOWNGRADES,
+    CandidateRef, CandidateRole, CandidateSlot, ComposeFailure, ComposeInput, ComposedCandidate,
+    FactFieldPath, Links, Target, ValidationPath, WireLink, MAX_SLOT_DOWNGRADES,
 };
-use brain_core::nodes::assertion_derivation::{AssertionCandidate, CandidateLink, FactField};
+use brain_core::nodes::assertion_derivation::{
+    AssertionCandidate, CandidateLink, FactField, FactLinkKind,
+};
 use brain_core::nodes::{LinkKind, Question, StructuralSlot};
 use std::collections::HashMap;
 
@@ -16,133 +18,151 @@ pub fn bind(
     pending: Vec<(usize, Vec<WireLink>)>,
     diagnostics: &mut Vec<AdmissionDiagnostic>,
 ) -> Result<(), ComposeFailure> {
+    let mut propositions = Vec::new();
     for (index, links) in pending {
         let mut bound = Vec::new();
         let path = fact_path(index as u32).field(Links);
-        for (link_index, link) in links.into_iter().enumerate() {
-            let CandidateOutcome::Decoded(source) = &candidates[index].outcome else {
-                break;
-            };
-            let field = path
-                .item(link_index)
-                .map_err(|_| ComposeFailure::LimitExceeded)?;
-            let target_path = field.field(Target);
-            let target = match identities.get(link.target.as_ref()) {
-                Some(Some(id)) => Ok(CandidateRef::Local(*id)),
-                Some(None) => Err(AdmissionDiagnosticKind::AmbiguousFactLink),
-                None => input
-                    .prior_id(&link.target)
-                    .map(CandidateRef::Carried)
-                    .ok_or(AdmissionDiagnosticKind::MissingFactLink),
-            };
-            let relation = Relation::parse(&link.relation);
-            let diagnostic = |kind, path| AdmissionDiagnostic {
-                ordinal: index as u32 + 1,
-                kind,
-                path: Some(path),
-            };
-            match (relation, target) {
-                (Some(Relation::QuantitySubset), _) => continue,
-                (None, _) => diagnostics.push(diagnostic(
-                    AdmissionDiagnosticKind::InvalidFactLink,
-                    field.field(FactField::Relation),
-                )),
-                (Some(Relation::Link(kind)), Ok(target)) => {
-                    let link = CandidateLink { kind, target };
-                    if !bound.contains(&link) {
-                        bound.push(link);
-                        let CandidateOutcome::Decoded(source) = &mut candidates[index].outcome
-                        else {
-                            unreachable!("decoded link source")
-                        };
-                        source.cite_reference(target, target_path);
-                    }
+        if let CandidateOutcome::Decoded(source) = &mut candidates[index].outcome {
+            for (link_index, link) in links.into_iter().enumerate() {
+                let field = path
+                    .item(link_index)
+                    .map_err(|_| ComposeFailure::LimitExceeded)?;
+                let target_path = field.field(Target);
+                let target = match identities.get(link.target.as_ref()) {
+                    Some(Some(id)) => Some(CandidateRef::Local(*id)),
+                    Some(None) => None,
+                    None => input.prior_id(&link.target).map(CandidateRef::Carried),
                 }
-                (
-                    Some(Relation::Proposition {
-                        slot,
-                        question,
-                        inverse,
-                    }),
-                    Ok(target),
-                ) => {
-                    let Some((target_candidate, target_index)) = resolve(input, candidates, target)
-                    else {
-                        candidates[index].outcome = CandidateOutcome::Rejected(
-                            target_path.refuse(ComposeReason::InvalidReference),
-                        );
-                        break;
-                    };
-                    let (parent, child, reference, citation) = if inverse {
-                        let Some(parent) = target_index else {
-                            candidates[index].outcome = CandidateOutcome::Rejected(
-                                target_path.refuse(ComposeReason::InvalidReference),
-                            );
-                            break;
-                        };
-                        (
-                            parent,
-                            Some(index),
-                            CandidateRef::Local(source.id()),
-                            source.parts().span,
-                        )
-                    } else {
-                        (index, target_index, target, target_candidate.parts().span)
-                    };
-                    let value = CandidateSlot::Assertion {
-                        target: reference,
-                        citation: CandidateCitation::Quote(citation),
-                    };
-                    let field = match slot {
-                        StructuralSlot::Content => CandidateRole::Content { value, question },
-                        StructuralSlot::Reason => CandidateRole::Reason {
-                            value,
-                            purpose: Some(false),
-                        },
-                        _ => CandidateRole::Slot { slot, value },
-                    };
-                    if let Some(child) = child {
-                        if let CandidateOutcome::Decoded(child) = &mut candidates[child].outcome {
-                            child.mark_nested();
+                .filter(|target| *target != CandidateRef::Local(index as u32 + 1));
+                let relation = Relation::parse(&link.relation);
+                let diagnostic = |path| AdmissionDiagnostic {
+                    ordinal: index as u32 + 1,
+                    kind: AdmissionDiagnosticKind::InvalidFactLink,
+                    path: Some(path),
+                };
+                match (relation, target) {
+                    (Some(Relation::QuantitySubset), _) => {}
+                    (None, _) => diagnostics.push(diagnostic(field.field(FactField::Relation))),
+                    (Some(Relation::Link(kind)), Some(target)) => {
+                        let link = CandidateLink { kind, target };
+                        if !bound.contains(&link) {
+                            bound.push(link);
                         }
+                        source.cite_fact_link(FactLinkKind::Ordinary, target, target_path);
                     }
-                    let CandidateOutcome::Decoded(parent) = &mut candidates[parent].outcome else {
-                        unreachable!("decoded proposition parent")
-                    };
-                    match parent.bind_proposition(field) {
-                        Ok(()) => parent.cite_reference(reference, target_path),
-                        Err(reason) => {
-                            candidates[index].outcome =
-                                CandidateOutcome::Rejected(target_path.refuse(reason));
-                            break;
-                        }
+                    (
+                        Some(Relation::Proposition {
+                            slot,
+                            question,
+                            inverse,
+                        }),
+                        Some(target),
+                    ) => {
+                        propositions.push(PropositionLink {
+                            index,
+                            target,
+                            slot,
+                            question,
+                            inverse,
+                            path: target_path,
+                        });
                     }
-                }
-                (Some(Relation::Proposition { .. }), Err(kind)) => {
-                    diagnostics.push(diagnostic(kind, target_path));
-                    candidates[index].outcome = CandidateOutcome::Rejected(
-                        target_path.refuse(ComposeReason::InvalidReference),
-                    );
-                    break;
-                }
-                (Some(Relation::Link(_)), Err(kind)) => {
-                    diagnostics.push(diagnostic(kind, target_path))
+                    (Some(_), None) => diagnostics.push(diagnostic(target_path)),
                 }
             }
-            if diagnostics.len() > MAX_SLOT_DOWNGRADES {
-                return Err(ComposeFailure::LimitExceeded);
-            }
-        }
-        if let CandidateOutcome::Decoded(candidate) = &mut candidates[index].outcome {
-            if let Err(reason) = candidate.replace_links(bound) {
+            if let Err(reason) = source.replace_links(bound) {
                 candidates[index].outcome = CandidateOutcome::Rejected(path.refuse(reason));
             }
+        }
+    }
+
+    for link in propositions {
+        if link.bind(input, candidates).is_none() {
+            diagnostics.push(AdmissionDiagnostic {
+                ordinal: link.index as u32 + 1,
+                kind: AdmissionDiagnosticKind::InvalidFactLink,
+                path: Some(link.path),
+            });
         }
     }
     if diagnostics.len() > MAX_SLOT_DOWNGRADES {
         return Err(ComposeFailure::LimitExceeded);
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct PropositionLink {
+    index: usize,
+    target: CandidateRef,
+    slot: StructuralSlot,
+    question: Option<Question>,
+    inverse: bool,
+    path: FactFieldPath,
+}
+
+impl PropositionLink {
+    fn bind(self, input: ComposeInput<'_>, candidates: &mut [ComposedCandidate]) -> Option<()> {
+        let Self {
+            index,
+            target,
+            slot,
+            question,
+            inverse,
+            path,
+        } = self;
+        let (target_candidate, target_index) = resolve(input, candidates, target)?;
+        let CandidateOutcome::Decoded(source) = &candidates[index].outcome else {
+            return None;
+        };
+        let (parent, child, reference, citation) = if inverse {
+            let Some(parent) = target_index else {
+                let CandidateRef::Carried(parent) = target else {
+                    return None;
+                };
+                let CandidateOutcome::Decoded(source) = &mut candidates[index].outcome else {
+                    return None;
+                };
+                source.cite_carried_parent(parent, path);
+                return Some(());
+            };
+            (
+                parent,
+                Some(index),
+                CandidateRef::Local(source.id()),
+                source.parts().span,
+            )
+        } else {
+            (index, target_index, target, target_candidate.parts().span)
+        };
+        let value = CandidateSlot::Assertion {
+            target: reference,
+            citation: CandidateCitation::Quote(citation),
+        };
+        let field = match slot {
+            StructuralSlot::Content => CandidateRole::Content { value, question },
+            StructuralSlot::Reason => CandidateRole::Reason {
+                value,
+                purpose: Some(false),
+            },
+            _ => CandidateRole::Slot { slot, value },
+        };
+        let CandidateOutcome::Decoded(parent) = &mut candidates[parent].outcome else {
+            return None;
+        };
+        parent.bind_proposition(field).ok()?;
+        if inverse {
+            parent.cite_inverse_proposition(reference, path);
+        } else {
+            parent.cite_fact_link(FactLinkKind::Proposition, reference, path);
+        }
+        if let Some(child) = child {
+            if let CandidateOutcome::Decoded(child) = &mut candidates[child].outcome {
+                child.mark_nested();
+            }
+        }
+        Some(())
+    }
 }
 
 fn resolve<'a>(

@@ -74,6 +74,10 @@ impl BoundCandidate {
         &self.assertion
     }
 
+    pub fn set_nested(&mut self, nested: bool) {
+        self.assertion.set_nested(nested);
+    }
+
     pub fn aliases(&self) -> &[ResolvedAlias] {
         &self.aliases
     }

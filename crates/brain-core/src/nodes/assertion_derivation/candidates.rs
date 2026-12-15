@@ -202,7 +202,7 @@ impl CitationRef {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum CandidateRef {
     Local(u32),
     Carried(u32),
@@ -467,6 +467,10 @@ impl CandidateRole {
         }
     }
 
+    fn is_proposition(&self) -> bool {
+        matches!(self.value(), CandidateSlot::Assertion { .. }) && self.slot().embeds_proposition()
+    }
+
     fn validate(&self) -> Result<(), ComposeReason> {
         if !self.value().allows(self.slot()) {
             return Err(ComposeReason::InvalidSlot);
@@ -545,6 +549,21 @@ pub struct CandidateLink {
     pub target: CandidateRef,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum FactLinkKind {
+    Ordinary,
+    Proposition,
+    QuantitySubset,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FactLinkCitation {
+    kind: FactLinkKind,
+    target: CandidateRef,
+    author: Option<CandidateRef>,
+    path: FactFieldPath,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum ComposeReason {
     #[error("candidate is malformed")]
@@ -593,6 +612,10 @@ pub enum ComposeReason {
 pub struct AssertionCandidate {
     parts: Box<AssertionCandidateParts>,
     reference_paths: Vec<(CandidateRef, FactFieldPath)>,
+    replaced_propositions: Vec<(CandidateRef, CandidateRole)>,
+    fact_link_paths: Vec<FactLinkCitation>,
+    carried_parents: Vec<(u32, FactFieldPath)>,
+    explicitly_nested: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -654,7 +677,7 @@ impl AssertionCandidate {
                 return Err(ComposeReason::InvalidSlot);
             }
             field.validate()?;
-            if slot.is_single() {
+            if slot.is_single() && !field.is_proposition() {
                 if single_slots.contains(&Some(slot)) {
                     return Err(ComposeReason::InvalidSlot);
                 }
@@ -672,8 +695,12 @@ impl AssertionCandidate {
             return Err(ComposeReason::LimitExceeded);
         }
         Ok(Self {
+            explicitly_nested: parts.nested,
             parts: Box::new(parts),
             reference_paths: Vec::new(),
+            replaced_propositions: Vec::new(),
+            fact_link_paths: Vec::new(),
+            carried_parents: Vec::new(),
         })
     }
 
@@ -721,8 +748,23 @@ impl AssertionCandidate {
         self.parts.nested = true;
     }
 
+    pub fn explicitly_nested(&self) -> bool {
+        self.explicitly_nested
+    }
+
+    pub fn cite_carried_parent(&mut self, parent: u32, path: FactFieldPath) {
+        self.carried_parents.push((parent, path));
+    }
+
+    pub fn carried_parents(&self) -> impl Iterator<Item = (u32, FactFieldPath)> + '_ {
+        self.carried_parents.iter().copied()
+    }
+
     pub fn bind_proposition(&mut self, field: CandidateRole) -> Result<(), ComposeReason> {
         field.validate()?;
+        let CandidateSlot::Assertion { target, .. } = *field.value() else {
+            return Err(ComposeReason::InvalidSlot);
+        };
         let slot = field.slot();
         let fields = match slot {
             StructuralSlot::Content => &mut self.parts.roles,
@@ -732,16 +774,17 @@ impl AssertionCandidate {
         if fields.contains(&field) {
             return Ok(());
         }
+        if fields.contains(&field) {
+            return Ok(());
+        }
         if let Some(existing) = fields.iter_mut().find(|existing| {
             existing.slot() == slot
                 && matches!(existing.value(), CandidateSlot::Literal { .. })
                 && existing.value().citation() == field.value().citation()
         }) {
-            *existing = field;
+            self.replaced_propositions
+                .push((target, std::mem::replace(existing, field)));
             return Ok(());
-        }
-        if slot.is_single() && fields.iter().any(|field| field.slot() == slot) {
-            return Err(ComposeReason::InvalidSlot);
         }
         if self.filler_count() >= MAX_SLOT_FILLERS {
             return Err(ComposeReason::LimitExceeded);
@@ -754,15 +797,150 @@ impl AssertionCandidate {
     }
 
     pub fn cite_reference(&mut self, target: CandidateRef, path: FactFieldPath) {
-        if self.reference_path(target).is_none() {
+        if !self.reference_paths.contains(&(target, path)) {
             self.reference_paths.push((target, path));
         }
     }
 
     pub fn reference_path(&self, target: CandidateRef) -> Option<FactFieldPath> {
+        self.untyped_reference_path(target).or_else(|| {
+            self.fact_link_paths.iter().find_map(|citation| {
+                (citation.target == target && citation.author.is_none()).then_some(citation.path)
+            })
+        })
+    }
+
+    fn untyped_reference_path(&self, target: CandidateRef) -> Option<FactFieldPath> {
         self.reference_paths
             .iter()
             .find_map(|&(reference, path)| (reference == target).then_some(path))
+    }
+
+    pub fn cite_fact_link(
+        &mut self,
+        kind: FactLinkKind,
+        target: CandidateRef,
+        path: FactFieldPath,
+    ) {
+        self.cite_link(FactLinkCitation {
+            kind,
+            target,
+            author: None,
+            path,
+        });
+    }
+
+    pub fn cite_inverse_proposition(&mut self, child: CandidateRef, path: FactFieldPath) {
+        self.cite_link(FactLinkCitation {
+            kind: FactLinkKind::Proposition,
+            target: child,
+            author: Some(child),
+            path,
+        });
+    }
+
+    fn cite_link(&mut self, citation: FactLinkCitation) {
+        if !self.fact_link_paths.contains(&citation) {
+            self.fact_link_paths.push(citation);
+        }
+    }
+
+    pub fn fact_link_paths(
+        &self,
+        kind: FactLinkKind,
+        target: CandidateRef,
+    ) -> impl Iterator<Item = (Option<CandidateRef>, FactFieldPath)> + '_ {
+        let mut paths = self
+            .fact_link_paths
+            .iter()
+            .filter_map(move |citation| {
+                (citation.kind == kind && citation.target == target)
+                    .then_some((citation.author, citation.path))
+            })
+            .peekable();
+        let untyped = if paths.peek().is_none() {
+            self.untyped_reference_path(target).map(|path| (None, path))
+        } else {
+            None
+        };
+        paths.chain(untyped)
+    }
+
+    pub fn fact_link_targets(&self) -> impl Iterator<Item = (FactLinkKind, CandidateRef)> + '_ {
+        self.parts
+            .links
+            .iter()
+            .map(|link| (FactLinkKind::Ordinary, link.target))
+            .chain(self.fields().filter_map(|field| {
+                match field.value() {
+                    CandidateSlot::Assertion { target, .. } if field.is_proposition() => {
+                        Some((FactLinkKind::Proposition, *target))
+                    }
+                    CandidateSlot::Quantity { value, .. } => value
+                        .parts
+                        .subset_of
+                        .map(|reference| (FactLinkKind::QuantitySubset, reference.assertion)),
+                    _ => None,
+                }
+            }))
+    }
+
+    /// A refused edge preserves the fact and any literal evidence it replaced.
+    pub fn discard_fact_link(&mut self, kind: FactLinkKind, target: CandidateRef) {
+        match kind {
+            FactLinkKind::Ordinary => self.parts.links.retain(|link| link.target != target),
+            FactLinkKind::Proposition => {
+                for fields in [&mut self.parts.roles, &mut self.parts.circumstances] {
+                    fields.retain(|field| !field.is_proposition() || !matches!(
+                        field.value(), CandidateSlot::Assertion { target: reference, .. } if *reference == target
+                    ));
+                }
+                let mut replacements = std::mem::take(&mut self.replaced_propositions);
+                for (_, field) in replacements.extract_if(.., |(reference, _)| *reference == target)
+                {
+                    let fields = if field.slot() == StructuralSlot::Content {
+                        &mut self.parts.roles
+                    } else {
+                        &mut self.parts.circumstances
+                    };
+                    let covering_proposition =
+                        fields.iter().find_map(|existing| match existing.value() {
+                            CandidateSlot::Assertion { target, .. }
+                                if existing.slot() == field.slot()
+                                    && existing.value().citation() == field.value().citation() =>
+                            {
+                                Some(*target)
+                            }
+                            _ => None,
+                        });
+                    if let Some(target) = covering_proposition {
+                        self.replaced_propositions.push((target, field));
+                    } else if !fields.contains(&field) {
+                        fields.push(field);
+                    }
+                }
+                replacements.append(&mut self.replaced_propositions);
+                self.replaced_propositions = replacements;
+            }
+            FactLinkKind::QuantitySubset => {
+                for field in self
+                    .parts
+                    .roles
+                    .iter_mut()
+                    .chain(&mut self.parts.circumstances)
+                {
+                    if let CandidateSlot::Quantity { value, .. } = field.value_mut() {
+                        if value
+                            .parts
+                            .subset_of
+                            .is_some_and(|reference| reference.assertion == target)
+                        {
+                            value.parts.subset_of = None;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// An assertion link identifies a quantity only when the fact has a single quantity.
@@ -795,6 +973,13 @@ impl AssertionCandidate {
             link.target = map(link.target);
         }
         for (target, _) in &mut self.reference_paths {
+            *target = map(*target);
+        }
+        for citation in &mut self.fact_link_paths {
+            citation.target = map(citation.target);
+            citation.author = citation.author.map(&map);
+        }
+        for (target, _) in &mut self.replaced_propositions {
             *target = map(*target);
         }
     }

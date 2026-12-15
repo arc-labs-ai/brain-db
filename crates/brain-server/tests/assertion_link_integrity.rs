@@ -6,9 +6,8 @@ use std::sync::Arc;
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason, AssertionCandidate,
     AssertionCandidateParts, AssertionId, CandidateLink, CandidateOutcome, CandidateRef,
-    CitationRef, ComposeDisposition, ComposeLimits, ComposeReason, ComposedAssertions,
-    ComposedCandidate, DerivationAttemptContext, DerivationGeneration, DerivationKey,
-    DetectedSpans, StageState,
+    CitationRef, ComposeLimits, ComposeReason, ComposedAssertions, ComposedCandidate,
+    DerivationAttemptContext, DerivationGeneration, DerivationKey, DetectedSpans, StageState,
 };
 use brain_core::nodes::{
     AssertionKind, Citation, LinkKind, Modality, Polarity, Recurrence, StructuralSlot,
@@ -28,7 +27,7 @@ use brain_metadata::{
 };
 use brain_protocol::ops::assertion_read::{
     AdmitReceiptView, AssertionInspectRow, AssertionInspectView, AssertionLinkView,
-    AssertionValueView, ComposeReceiptView,
+    AssertionValueView,
 };
 use brain_protocol::{RequestBody, ResponseBody, SchemaScope, SchemaUploadRequest};
 use brain_server::config;
@@ -542,10 +541,12 @@ fn invalid_rows(_: &Value) -> Vec<Value> {
     cycle_link["id"] = json!("alarm");
     cycle_link["links"] = json!([
         {"relation": "supports", "target": "pressure-rise"},
-        {"relation": "supports", "target": "report"}
+        {"relation": "supports", "target": "report"},
+        {"relation": "content_of", "target": "report"}
     ]);
     let mut cycle_content = clause("A sensor reported pressure rose", "reported");
     cycle_content["id"] = json!("report");
+    cycle_content["roles"] = json!([{"role": "content", "quote": "the alarm sounded"}]);
     cycle_content["links"] = json!([{"relation": "content", "target": "alarm"}]);
     let mut missing_content = clause("A sensor reported pressure rose", "reported");
     missing_content["links"] = json!([{"relation": "content", "target": "not-in-this-response"}]);
@@ -580,10 +581,9 @@ fn assert_scoped_replacement(
             .unwrap()
             .unwrap()
             .value();
-        let postings = assert_projections(&before, scope, memory, view.assertions(), (0, 0, 0));
-        let [parent, nested] = view.assertions() else {
-            panic!("{view:?}")
-        };
+        let postings = assert_projections(&before, scope, memory, view.assertions(), (1, 1, 0));
+        let parent = &view.assertions()[0];
+        let nested = &view.assertions()[1];
         let key = DerivationKey::new(memory, DerivationGeneration::new(2).unwrap()).unwrap();
         let vocabulary =
             ActiveVocabulary::read_exact(&before, scope, identity, SchemaSnapshotLimits::EMBEDDED)
@@ -598,26 +598,14 @@ fn assert_scoped_replacement(
         let findings =
             DetectedSpans::new(vec![], vocabulary.detection_labels(), INVALID, 8).unwrap();
         let candidates = [
-            (
-                1,
-                CandidateRef::Local(nested.assertion_id.ordinal()),
-                AdmissionReason::InvalidLink,
-            ),
-            (
-                3,
-                CandidateRef::Scoped(nested.assertion_id),
-                AdmissionReason::StaleReference,
-            ),
-            (
-                4,
-                CandidateRef::Scoped(other),
-                AdmissionReason::OutOfScopeReference,
-            ),
+            (1, CandidateRef::Local(nested.assertion_id.ordinal())),
+            (3, CandidateRef::Scoped(nested.assertion_id)),
+            (4, CandidateRef::Scoped(other)),
         ];
         let composed = ComposedAssertions::new(
             candidates
                 .iter()
-                .map(|&(ordinal, target, _)| {
+                .map(|&(ordinal, target)| {
                     let mut candidate = AssertionCandidate::new(AssertionCandidateParts {
                         id: ordinal,
                         text: parent.text.clone(),
@@ -662,9 +650,14 @@ fn assert_scoped_replacement(
             AdmissionInput::new(identity, scope, &attempt, INVALID, &findings, &composed).unwrap();
         let prepared =
             SpaceDerivation::prepare_assertions(&txn, keys, &vocabulary, input, &|_| None).unwrap();
-        assert!(prepared.rows().assertions().is_empty());
+        assert_eq!(prepared.rows().assertions().len(), candidates.len());
+        assert!(prepared
+            .rows()
+            .assertions()
+            .iter()
+            .all(|row| row.links().is_empty()));
         let StageState::Completed(receipt) = prepared.rows().receipt().admit() else {
-            panic!("the replacement must receipt every rejected reference");
+            panic!("the replacement must receipt every refused link");
         };
         assert_eq!(
             receipt
@@ -672,7 +665,10 @@ fn assert_scoped_replacement(
                 .iter()
                 .map(|row| (row.ordinal, row.disposition))
                 .collect::<Vec<_>>(),
-            candidates.map(|(ordinal, _, reason)| (ordinal, AdmissionDisposition::Dropped(reason)))
+            candidates.map(|(ordinal, _)| (
+                ordinal,
+                AdmissionDisposition::Admitted(key.assertion_id(ordinal))
+            ))
         );
         assert_eq!(
             receipt
@@ -720,9 +716,22 @@ fn assert_scoped_replacement(
             .unwrap()
             .unwrap();
         assert_eq!(current.key(), key);
-        assert!(current.assertions().is_empty());
+        assert_eq!(current.assertions().len(), candidates.len());
+        assert!(current
+            .assertions()
+            .iter()
+            .all(|row| row.links().is_empty()));
         assert_eq!(Some(current.receipt()), published.extraction_receipt());
-        assert_withdrawn(&after, scope, memory, &postings);
+        assert!(statements_citing_memory(&after, memory).unwrap().is_empty());
+        assert!(relations_with_evidence(&after, scope, memory)
+            .unwrap()
+            .is_empty());
+        for posting in postings {
+            assert!(posting
+                .time_for_source(&after, memory, |_| true)
+                .unwrap()
+                .is_none_or(|(assertion_id, _)| assertion_id.key() == key));
+        }
         assert_eq!(
             table
                 .read(&before, memory, source.subject(), INVALID)
@@ -735,9 +744,8 @@ fn assert_scoped_replacement(
 }
 
 #[tokio::test]
-async fn assertion_links_refuse_invalid_targets() {
-    use AdmissionDisposition::{Admitted, Dropped};
-    use AdmissionReason::{ComposeRejected, CyclicReference};
+async fn assertion_links_refuse_invalid_targets_without_dropping_evidence() {
+    use AdmissionDisposition::Admitted;
 
     let script = Script::new().await;
     script.set(
@@ -751,13 +759,30 @@ async fn assertion_links_refuse_invalid_targets() {
     let memory = encode(&mut client, INVALID, None).await;
     let response = settled(&mut client, &mut events, memory).await;
     let view = assertions(&response);
-    let [parent, nested] = view.assertions() else {
+    let [parent, nested, _, self_link, cycle_link, cycle_content, missing_content] =
+        view.assertions()
+    else {
         panic!("{view:?}")
     };
     let key = parent.assertion_id.key();
     assert_eq!(key.memory_id(), memory);
     assert_eq!(nested.assertion_id, key.assertion_id(2));
     assert!(nested.nested);
+    assert!(!cycle_link.nested);
+    assert!(self_link.links().is_empty());
+    let [restored] = cycle_content.roles() else {
+        panic!("{cycle_content:?}");
+    };
+    assert_eq!(restored.slot, StructuralSlot::Content);
+    assert_eq!(
+        restored.value,
+        AssertionValueView::Literal("the alarm sounded".into())
+    );
+    assert_eq!(
+        restored.citation,
+        Citation::Span(quote(INVALID, "the alarm sounded"))
+    );
+    assert!(missing_content.roles().is_empty());
     assert_eq!(
         parent.links(),
         [AssertionLinkView {
@@ -767,66 +792,30 @@ async fn assertion_links_refuse_invalid_targets() {
     );
     assert_admission(
         view,
-        &[
-            Admitted(key.assertion_id(1)),
-            Admitted(key.assertion_id(2)),
-            Dropped(ComposeRejected(ComposeReason::InvalidReference)),
-            Dropped(CyclicReference),
-            Dropped(CyclicReference),
-            Dropped(CyclicReference),
-            Dropped(ComposeRejected(ComposeReason::InvalidReference)),
-        ],
+        &(1..=7)
+            .map(|ordinal| Admitted(key.assertion_id(ordinal)))
+            .collect::<Vec<_>>(),
     );
     let receipt = view.receipt.as_ref().unwrap();
-    let ComposeReceiptView::Completed { outcomes, .. } = &receipt.compose else {
-        panic!("{receipt:?}")
-    };
-    for ordinal in [3, 7] {
-        let ComposeDisposition::Refused(refusal) = outcomes.rows()[ordinal - 1].outcome else {
-            panic!("{outcomes:?}")
-        };
-        assert_eq!(refusal.reason(), ComposeReason::InvalidReference);
-        assert_eq!(
-            refusal.path().to_string(),
-            format!("facts[{}].links[0].target", ordinal - 1)
-        );
-    }
     let AdmitReceiptView::Completed { diagnostics, .. } = &receipt.admit else {
         panic!("{receipt:?}")
     };
     let link_diagnostics = diagnostics
         .rows()
         .iter()
-        .filter_map(|row| match row.0.kind {
-            AdmissionDiagnosticKind::MissingFactLink | AdmissionDiagnosticKind::InvalidFactLink => {
-                Some((row.0.ordinal, row.0.kind, row.0.path.unwrap().to_string()))
-            }
-            _ => None,
-        })
+        .filter(|row| row.0.kind == AdmissionDiagnosticKind::InvalidFactLink)
+        .map(|row| (row.0.ordinal, row.0.path.unwrap().to_string()))
         .collect::<Vec<_>>();
     assert_eq!(
         link_diagnostics,
         [
-            (
-                1,
-                AdmissionDiagnosticKind::MissingFactLink,
-                "facts[0].links[2].target".into()
-            ),
-            (
-                4,
-                AdmissionDiagnosticKind::InvalidFactLink,
-                "facts[3].links[0].target".into()
-            ),
-            (
-                5,
-                AdmissionDiagnosticKind::InvalidFactLink,
-                "facts[4].links[1].target".into()
-            ),
-            (
-                6,
-                AdmissionDiagnosticKind::InvalidFactLink,
-                "facts[5].links[0].target".into()
-            ),
+            (1, "facts[0].links[2].target".into()),
+            (3, "facts[2].links[0].target".into()),
+            (4, "facts[3].links[0].target".into()),
+            (5, "facts[4].links[1].target".into()),
+            (5, "facts[4].links[2].target".into()),
+            (6, "facts[5].links[0].target".into()),
+            (7, "facts[6].links[0].target".into()),
         ]
     );
     assert_eq!(assertions(&inspect(&mut client, memory).await), view);
@@ -871,6 +860,94 @@ async fn assertion_links_refuse_invalid_targets() {
     let other_id = other_target.assertion_id;
     server.stop().await;
     assert_scoped_replacement(dir.path(), memory, other_id, view);
+}
+
+#[tokio::test]
+async fn a_rejected_fact_does_not_drop_its_reporting_chain_or_hide_its_orphan() {
+    const TEXT: &str = "Sam arrived. Lee told Sam the pump stopped. The vendor changed the seal. Sam suspected a leak.";
+    let script = Script::new().await;
+    script.set(TEXT, &[], |_| {
+        let mut report = clause("Lee told Sam the pump stopped", "told");
+        report["id"] = json!("report");
+        report["roles"] = json!([
+            {"role": "recipient", "quote": "Sam"},
+            {"role": "content", "quote": "the pump"}
+        ]);
+        report["links"] = json!([
+            {"relation": "content", "target": "stoppage"},
+            {"relation": "reason", "target": "rejected"},
+            {"relation": "whether", "target": "stoppage"}
+        ]);
+        let mut stoppage = clause("the pump stopped", "stopped");
+        stoppage["id"] = json!("stoppage");
+        stoppage["links"] = json!([
+            {"relation": "content_of", "target": "report"},
+            {"relation": "supports", "target": "rejected"}
+        ]);
+        let mut rejected = clause("The vendor changed the seal", "changed");
+        rejected["id"] = json!("rejected");
+        rejected["roles"] = json!([{"role": "subject", "quote": "no such vendor"}]);
+        let mut orphan = clause("Sam suspected a leak", "suspected");
+        orphan["links"] = json!([{"relation": "content_of", "target": "rejected"}]);
+        vec![report, stoppage, rejected, orphan]
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut client, mut events) = script.start(dir.path()).await;
+    let memory = encode(&mut client, TEXT, None).await;
+    let response = settled(&mut client, &mut events, memory).await;
+    let view = assertions(&response);
+    let [report, stoppage, orphan] = view.assertions() else {
+        panic!("{view:?}");
+    };
+    assert!(!report.nested);
+    assert!(stoppage.nested);
+    assert!(!orphan.nested);
+    assert_eq!(
+        report
+            .roles()
+            .iter()
+            .filter(|filler| {
+                filler.slot == StructuralSlot::Content
+                    && filler.value == AssertionValueView::Assertion(stoppage.assertion_id)
+            })
+            .count(),
+        2
+    );
+    let inside = TEXT.find("Sam the pump").unwrap() as u32;
+    assert!(report.roles().iter().any(|filler| {
+        filler.slot == StructuralSlot::Recipient
+            && matches!(filler.citation, Citation::Span(span) if span.start() == inside)
+    }));
+    assert!(stoppage.links().is_empty());
+    assert_admission(
+        view,
+        &[
+            AdmissionDisposition::Admitted(report.assertion_id),
+            AdmissionDisposition::Admitted(stoppage.assertion_id),
+            AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                ComposeReason::QuoteNotFound,
+            )),
+            AdmissionDisposition::Admitted(orphan.assertion_id),
+        ],
+    );
+    let AdmitReceiptView::Completed { diagnostics, .. } = &view.receipt.as_ref().unwrap().admit
+    else {
+        panic!("{view:?}");
+    };
+    assert_eq!(
+        diagnostics
+            .rows()
+            .iter()
+            .filter(|row| row.0.kind == AdmissionDiagnosticKind::InvalidFactLink)
+            .map(|row| (row.0.ordinal, row.0.path.unwrap().to_string()))
+            .collect::<Vec<_>>(),
+        [
+            (1, "facts[0].links[1].target".into()),
+            (2, "facts[1].links[1].target".into()),
+            (4, "facts[3].links[0].target".into()),
+        ]
+    );
+    server.stop().await;
 }
 
 struct CompleteReceipt;

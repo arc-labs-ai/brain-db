@@ -414,3 +414,170 @@ fn two_normalized_quotes_report_their_own_paths() {
         .collect();
     assert_eq!(paths, ["facts[0].quote", "facts[0].roles[0].quote"]);
 }
+
+#[test]
+fn compose_keeps_self_supported_facts_when_link_targets_are_rejected_or_missing() {
+    let mut broken = fact("absent text");
+    broken["id"] = json!("broken");
+    let mut report = fact("the technician reported a stoppage");
+    report["id"] = json!("report");
+    report["links"] = json!([
+        {"relation": "content", "target": "broken"},
+        {"relation": "supports", "target": "missing"},
+    ]);
+    let mut observation = fact("the motor stopped");
+    observation["links"] = json!([{"relation": "content_of", "target": "report"}]);
+    let output = fixture(
+        "the technician reported a stoppage; the motor stopped",
+        json!({"assertions": [broken, report, observation]}),
+    );
+    assert_eq!(rejections(&output), [ComposeReason::QuoteNotFound]);
+    let mut diagnostics = output
+        .diagnostics()
+        .iter()
+        .map(|row| (row.kind, row.path.unwrap().to_string()))
+        .collect::<Vec<_>>();
+    diagnostics.sort_by(|left, right| left.1.cmp(&right.1));
+    assert_eq!(
+        diagnostics,
+        [
+            (
+                AdmissionDiagnosticKind::InvalidFactLink,
+                "facts[1].links[0].target".into()
+            ),
+            (
+                AdmissionDiagnosticKind::InvalidFactLink,
+                "facts[1].links[1].target".into()
+            ),
+        ]
+    );
+    let CandidateOutcome::Decoded(child) = &output.as_slice()[2].outcome else {
+        panic!()
+    };
+    assert!(child.parts().nested);
+}
+
+#[test]
+fn compose_admits_every_nested_relation_alongside_cited_literal_content() {
+    for (relation, question, slot) in [
+        ("content", None, StructuralSlot::Content),
+        ("content_of", None, StructuralSlot::Content),
+        ("condition", None, StructuralSlot::Condition),
+        ("reason", None, StructuralSlot::Reason),
+        (
+            "whether",
+            Some(brain_core::nodes::Question::Whether),
+            StructuralSlot::Content,
+        ),
+    ]
+    .into_iter()
+    .chain(
+        [
+            ("which_subject", StructuralSlot::Subject),
+            ("which_object", StructuralSlot::Object),
+            ("which_recipient", StructuralSlot::Recipient),
+            ("which_participant", StructuralSlot::Participant),
+            ("which_content", StructuralSlot::Content),
+            ("which_origin", StructuralSlot::Origin),
+            ("which_destination", StructuralSlot::Destination),
+            ("which_location", StructuralSlot::Location),
+            ("which_time", StructuralSlot::Time),
+            ("which_reason", StructuralSlot::Reason),
+            ("which_manner", StructuralSlot::Manner),
+            ("which_condition", StructuralSlot::Condition),
+            ("which_quantity", StructuralSlot::Quantity),
+        ]
+        .map(|(label, slot)| {
+            (
+                label,
+                Some(brain_core::nodes::Question::Which(slot)),
+                StructuralSlot::Content,
+            )
+        }),
+    ) {
+        let mut parent = fact("the technician reported a stoppage");
+        parent["id"] = json!("report");
+        parent["roles"] = json!([{"role": "content", "quote": "a stoppage"}]);
+        let mut child = fact("the motor stopped");
+        child["id"] = json!("motor");
+        let mut detail = fact("the backup kicked in");
+        detail["id"] = json!("backup");
+        parent["links"] = json!([{"relation": "content", "target": "backup"}]);
+        if relation == "content_of" {
+            child["links"] = json!([{"relation": relation, "target": "report"}]);
+        } else {
+            parent["links"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"relation": relation, "target": "motor"}));
+        }
+        let output = fixture(
+            "the technician reported a stoppage; the motor stopped; the backup kicked in",
+            json!({"assertions": [parent, child, detail]}),
+        );
+        assert!(rejections(&output).is_empty(), "{relation}: {output:?}");
+        let CandidateOutcome::Decoded(parent) = &output.as_slice()[0].outcome else {
+            panic!()
+        };
+        let field = parent
+            .fields()
+            .find(|field| {
+                matches!(
+                    field.value(),
+                    CandidateSlot::Assertion {
+                        target: CandidateRef::Local(2),
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        assert_eq!(field.slot(), slot, "{relation}");
+        if let CandidateRole::Content {
+            question: actual, ..
+        } = field
+        {
+            assert_eq!(*actual, question, "{relation}");
+        }
+    }
+}
+
+#[test]
+fn compose_repeated_role_quote_uses_the_occurrence_in_the_fact_scope() {
+    let text =
+        "Élan arrived. Élan\u{1c}Rao reported a stoppage. Élan  Rao left. Élan\tRao returned.";
+    let mut row = fact("Élan\u{1c}Rao reported a stoppage");
+    row["roles"] = json!([{"role": "subject", "quote": "Élan Rao"}]);
+    let output = fixture(text, json!({"assertions": [row]}));
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+        panic!("{output:?}")
+    };
+    let span = candidate
+        .fields()
+        .next()
+        .unwrap()
+        .value()
+        .citation()
+        .unwrap();
+    let CitationRef::Text(span) = span else {
+        panic!()
+    };
+    assert_eq!(span.slice(text).unwrap(), "Élan\u{1c}Rao");
+}
+
+#[test]
+fn compose_repeated_role_quote_outside_fact_scope_is_ambiguous() {
+    for text in [
+        "Élan Rao arrived; the motor stopped; Élan Rao left",
+        "Élan\u{1c}Rao arrived; the motor stopped; Élan\u{1f}Rao left",
+    ] {
+        let mut row = fact("the motor stopped");
+        row["roles"] = json!([{"role": "subject", "quote": "Élan Rao"}]);
+        let output = fixture(text, json!({"assertions": [row]}));
+        assert_refusal(
+            &output,
+            0,
+            ComposeReason::QuoteAmbiguous,
+            "facts[0].roles[0].quote",
+        );
+    }
+}

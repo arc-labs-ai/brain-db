@@ -455,6 +455,25 @@ it is observable live on SUBSCRIBE keyed by the write's `lsn`.
 | `temporal_edge` | `TemporalEdge` | Session adjacency → `FollowedBy` edges. | edges (in `graph`) |
 | `extractor` | `Extractor` | Detect, compose and admit a canonical assertion set. The exact-space owner commits it with receipts, projections and settlement. | the knowledge `graph` (nodes + qualified relation edges), plus the `keyword_fields` (analyzed text-index terms) |
 
+Compose locates each fact's quote in its compose window. For its role,
+circumstance and time quotes, Brain searches the fact span, then the compose
+window, then the memory. It searches exact matches across those scopes first
+and repeats the search with normalized text if needed. The first matching
+scope must contain exactly one occurrence. Otherwise the fact receives
+`quote_ambiguous` at the authored quote field.
+
+Admission evaluates a fact on its own evidence and required fields. If a fact
+link has a missing, rejected or invalid target, Brain keeps an independently
+valid fact and discards the link. The admission receipt records
+`invalid_fact_link` at the authored link field. The same rule applies when
+proposition links are authored child-to-parent with `content_of`. Brain stores
+successfully linked propositions as nested under their parent. When the last
+embedding link is lost, an independently valid composed proposition is
+published on its own. Explicitly nested native candidates retain their nesting.
+Multiple cited propositions may fill content alongside a literal content
+filler. A required reference, such as an assertion time anchor, still has to
+resolve for its fact to be admitted.
+
 One derivation runs asynchronously but is **not** a `StageKind` (it does not
 emit `StageCompleted`): the `memory_text` tantivy index upsert. Its output
 isn't captured as a stage artifact.

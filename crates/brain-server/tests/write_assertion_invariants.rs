@@ -844,7 +844,7 @@ async fn predicates_resolve_to_declared_vocabulary() {
     assert!(diagnostics
         .rows()
         .iter()
-        .any(|row| row.0.kind == AdmissionDiagnosticKind::MissingFactLink));
+        .any(|row| row.0.kind == AdmissionDiagnosticKind::InvalidFactLink));
     server.stop().await;
 
     let (identity, records) = support_derived::active_records(dir.path(), SPACE, None);
