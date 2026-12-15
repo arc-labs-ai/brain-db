@@ -1455,6 +1455,17 @@ fn error_details_for(e: &OpError) -> Option<ErrorDetails> {
             expected: expected.clone(),
             actual: actual.clone(),
         }),
+        OpError::InvalidInspectCursor { collection }
+        | OpError::StaleInspectCursor { collection } => Some(ErrorDetails {
+            field: Some(format!("cursors.{}", collection.field())),
+            expected: None,
+            actual: None,
+        }),
+        OpError::InspectRowTooLarge { collection } => Some(ErrorDetails {
+            field: Some(collection.field().into()),
+            expected: None,
+            actual: None,
+        }),
         OpError::PlanError(PlanError::InvalidParameters { field, .. }) => Some(ErrorDetails {
             field: Some((*field).to_owned()),
             expected: None,
@@ -1468,6 +1479,9 @@ fn wire_error(e: &OpError) -> (ErrorCode, Option<u32>) {
     use brain_ops::error::ErrorCode as OpCode;
     match e.error_code() {
         OpCode::InvalidRequest => (ErrorCode::InvalidArgument, None),
+        OpCode::InvalidInspectCursor => (ErrorCode::InvalidInspectCursor, None),
+        OpCode::StaleInspectCursor => (ErrorCode::StaleInspectCursor, None),
+        OpCode::InspectRowTooLarge => (ErrorCode::InspectRowTooLarge, None),
         OpCode::SpaceRequired => (ErrorCode::SpaceRequired, None),
         OpCode::ExactSpaceUnsupported => (ErrorCode::ExactSpaceUnsupported, None),
         // A not-found with no code of its own (a schema, relation or predicate)

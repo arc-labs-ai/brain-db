@@ -110,15 +110,15 @@ async fn quantity_preserves_n_of_m() {
     let [total, subset, range, inferred, derived] = view.assertions() else {
         panic!("expected all five quantity assertions: {view:?}");
     };
-    assert_eq!(view.total_assertions(), 5);
-    assert!(!view.truncated());
+    assert_eq!(view.assertions.total(), 5);
+    assert!(view.assertions.next().is_none());
     let receipt = view.receipt.as_ref().unwrap();
     let AdmitReceiptView::Completed { outcomes, .. } = &receipt.admit else {
         panic!("expected completed admission: {receipt:?}");
     };
     let key = total.assertion_id.key();
     assert_eq!(key.memory_id(), memory);
-    assert_eq!(outcomes.total(), view.total_assertions());
+    assert_eq!(outcomes.total(), view.assertions.total());
     assert_eq!(outcomes.rows().len(), view.assertions().len());
     for (ordinal, ((row, outcome), text)) in (1..).zip(
         view.assertions()
@@ -342,7 +342,7 @@ async fn quantity_rejects_bad_subset_reference() {
         );
         assert_eq!(admitted.disposition, admission, "{case}");
     }
-    assert_eq!(view.total_assertions(), 2);
-    assert!(!view.truncated());
+    assert_eq!(view.assertions.total(), 2);
+    assert!(view.assertions.next().is_none());
     server.stop().await;
 }

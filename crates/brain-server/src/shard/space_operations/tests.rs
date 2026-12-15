@@ -1298,6 +1298,8 @@ fn read_refused_at_permit_counts_nothing() {
                 .inspect(
                     caller.clone(),
                     MemoryInspectRequest {
+                        limit: None,
+                        cursors: Default::default(),
                         trace: false,
                         memory_id: fixture.memory(1).raw(),
                         act_as: None,
@@ -1857,6 +1859,8 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
             .inspect(
                 caller.clone(),
                 MemoryInspectRequest {
+                    limit: None,
+                    cursors: Default::default(),
                     trace: false,
                     memory_id: second_memory.raw(),
                     act_as: None,
@@ -2313,6 +2317,8 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
     let DispatchOutcome::Single(ResponseBody::MemoryInspect(visible)) = handle
         .dispatch_op(
             RequestBody::MemoryInspect(MemoryInspectRequest {
+                limit: None,
+                cursors: Default::default(),
                 trace: false,
                 memory_id: inserted.memory_id,
                 act_as: None,
@@ -3404,6 +3410,8 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     assert_eq!(embedder.calls.load(Ordering::Relaxed), embeds_at_boot + 4);
 
     let inspect = RequestBody::MemoryInspect(MemoryInspectRequest {
+        limit: None,
+        cursors: Default::default(),
         trace: false,
         memory_id: inserted.memory_id,
         act_as: None,
@@ -3529,6 +3537,8 @@ fn effective_memory_subject_commits_knowledge_writes_with_only_a_space_key() {
                 .inspect(
                     caller,
                     MemoryInspectRequest {
+                        limit: None,
+                        cursors: Default::default(),
                         trace: false,
                         memory_id: fixture.memory(slot).raw(),
                         act_as: None,
@@ -3570,6 +3580,8 @@ fn never_created_space_is_refused_as_an_invalid_argument_not_as_retryable_storag
                 .inspect(
                     never_created.clone(),
                     MemoryInspectRequest {
+                        limit: None,
+                        cursors: Default::default(),
                         trace: false,
                         memory_id: fixture.memory(1).raw(),
                         act_as: None,
@@ -3846,6 +3858,8 @@ fn shared_resident_admission_commits_both_payload_keys_and_reopens_receipts() {
                 .inspect(
                     caller.clone(),
                     MemoryInspectRequest {
+                        limit: None,
+                        cursors: Default::default(),
                         trace: false,
                         memory_id: fixture.memory(slot).raw(),
                         act_as: None,
@@ -4069,6 +4083,8 @@ async fn assert_space_faulted(fixture: &Fixture, owner: &Arc<SpaceOperations>, r
             .inspect(
                 caller,
                 MemoryInspectRequest {
+                    limit: None,
+                    cursors: Default::default(),
                     trace: false,
                     memory_id: fixture.memory(1).raw(),
                     act_as: None,

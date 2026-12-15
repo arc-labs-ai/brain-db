@@ -187,6 +187,8 @@ fn detail(response: &RecallResponseFrame) -> &MultihopRecallTrace {
 async fn reader_parity(client: &mut Client, id: u128) -> InspectReaderParity {
     let response = client
         .call(RequestBody::MemoryInspect(MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
             memory_id: id,
             act_as: None,
             trace: true,

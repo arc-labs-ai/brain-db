@@ -75,6 +75,8 @@ async fn inspect(
         .inspect(
             fixture.caller(identity, None),
             MemoryInspectRequest {
+                limit: None,
+                cursors: Default::default(),
                 trace: false,
                 memory_id: fixture.memory(slot).raw(),
                 act_as: None,

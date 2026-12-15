@@ -511,7 +511,7 @@ async fn every_candidate_is_admitted_or_receipted() {
     let memory = encode(&mut client, TEXT, None).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let view = assertions(&inspected);
-    assert_eq!(view.total_assertions(), 1);
+    assert_eq!(view.assertions.total(), 1);
     let receipt = view.receipt.as_ref().unwrap();
     let DetectReceiptView::Completed { findings } = &receipt.detect else {
         panic!("{receipt:?}")
@@ -912,7 +912,7 @@ async fn directional_predicates_keep_role_order() {
         .as_ref()
         .unwrap()
         .rows;
-    assert_eq!(view.total_assertions(), 3);
+    assert_eq!(view.assertions.total(), 3);
     assert_eq!(docs.len(), 3);
     for (row, (key, source_role, target_role, expected_from, expected_to)) in
         view.assertions().iter().zip([
@@ -979,7 +979,7 @@ async fn derivations_follow_assertion_lifecycle() {
     let (server, mut client, mut events) = script.start(dir.path()).await;
     let memory = encode(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
     let before = settled(&mut client, &mut events, memory).await;
-    assert_eq!(assertions(&before).total_assertions(), 2);
+    assert_eq!(assertions(&before).assertions.total(), 2);
     let tampa = client.extracted_entity(SPACE, "Tampa").await.0;
     assert_eq!(
         assertions(&before).assertions()[0]
@@ -1024,7 +1024,7 @@ async fn derivations_follow_assertion_lifecycle() {
         value
             .assertion_inspect
             .as_ref()
-            .is_some_and(|view| view.total_assertions() == 0)
+            .is_some_and(|view| view.assertions.total() == 0)
     })
     .await
     else {
@@ -1065,7 +1065,7 @@ async fn derivations_follow_assertion_lifecycle() {
     let mut events = support_derived::Subscription::open(&server, SPACE).await;
     let populated = encode(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
     let populated_inspection = settled(&mut client, &mut events, populated).await;
-    assert_eq!(assertions(&populated_inspection).total_assertions(), 2);
+    assert_eq!(assertions(&populated_inspection).assertions.total(), 2);
     for id in [memory, populated] {
         client.forget(SPACE, "test-reader", id.raw()).await;
         assert_hidden(&mut client, SPACE, id).await;

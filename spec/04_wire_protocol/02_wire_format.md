@@ -425,8 +425,9 @@ for absent optional scalar or map values. On memory reads, an absent
 `assertion_inspect` is omitted. Inside a present promotion, an absent
 `time` is null. Inside a present assertion row, the absent `predicate` is
 null and arrays may be empty. A present assertion-inspect view uses null
-for an absent `receipt`, and its `assertions`, `total_assertions` and
-`truncated` distinguish an empty set from a bounded sample.
+for an absent `receipt`. Its `assertions` and completed receipt collections
+are maps with `rows` and `total`. They include `next`, a 52-byte CBOR byte
+string, when another page exists.
 
 **Identifiers.** UUID fields in these layouts (`space_id`,
 `source_request_id`, `txn_id`, entity IDs and canonical event IDs) and

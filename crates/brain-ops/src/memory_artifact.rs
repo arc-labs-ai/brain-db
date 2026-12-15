@@ -69,8 +69,7 @@ use brain_protocol::envelope::response::{
 };
 use brain_protocol::ops::assertion_read::{
     AssertionInspectRow, AssertionInspectView, AssertionTimeAnchorView, CreatedAtView,
-    PromotedAssertionView, PromotedTimeView, ASSERTION_INSPECT_MAX_ROWS,
-    DERIVATION_RECEIPT_MAX_ROWS,
+    InspectCollection, InspectCursor, PromotedAssertionView, PromotedTimeView,
 };
 use brain_protocol::ops::memory::{
     trace_encoded_len, InspectMention, InspectNeighbour, InspectNeighbourDirection,
@@ -78,8 +77,8 @@ use brain_protocol::ops::memory::{
     InspectPostingMembership, InspectProjection, InspectReaderIndex, InspectReaderParity,
     InspectReaderState, InspectRelationshipDocument, InspectSieve, InspectSieveReason,
     MemoryInspectDiagnostics, TraceCitation, TraceOccurrenceId, TracePostingField,
-    TraceReadBackend, TraceSection, TraceSpan, TRACE_MAX_LABEL_BYTES, TRACE_MAX_ROW_WITNESSES,
-    TRACE_MAX_SECTION_ROWS,
+    TraceReadBackend, TraceSection, TraceSpan, TRACE_MAX_ENCODED_BYTES, TRACE_MAX_LABEL_BYTES,
+    TRACE_MAX_ROW_WITNESSES, TRACE_MAX_SECTION_ROWS,
 };
 use brain_protocol::ops::relation::typed_relation_qualification;
 use brain_storage::wal::payload::{AssertionSetCodecLimits, MAX_DERIVATION_RECORD_BYTES};
@@ -122,6 +121,11 @@ fn whole_source(id: MemoryId, text: &str) -> Option<TraceCitation> {
     EvidenceSpan::new(id, text, 0, end).ok().map(citation)
 }
 
+mod inspect_paging;
+
+use inspect_paging::InspectPublication;
+pub use inspect_paging::{InspectPageLimit, InspectPageRequest};
+
 pub struct InspectArtifactSource<'a> {
     txn: &'a ReadTransaction,
     scope: RowScope,
@@ -160,6 +164,7 @@ impl<'a> InspectArtifactSource<'a> {
         &self,
         artifact: &mut EncodeStageArtifact,
         lexical: Option<&dyn brain_index::LexicalRetriever>,
+        page: InspectPageRequest,
     ) -> Result<InspectArtifactProjection, OpError> {
         use InspectProjection::*;
         use InspectSieveReason::*;
@@ -174,6 +179,7 @@ impl<'a> InspectArtifactSource<'a> {
             record.ingested_at = self.row.ingested_at;
         }
 
+        let pager = page.bind(self.scope, self.identity, self.row.memory_id())?;
         let table = SpaceAssertionTable::new(
             self.identity,
             self.scope.namespace(),
@@ -194,52 +200,57 @@ impl<'a> InspectArtifactSource<'a> {
                 self.text,
             )
             .map_err(inspect_storage)?;
-        let (receipt, total) = if let Some((_, set)) = &active {
-            let receipt =
-                brain_metadata::project_derivation_receipt(set, DERIVATION_RECEIPT_MAX_ROWS)
-                    .map_err(inspect_storage)?;
-            (Some(receipt), set.rows().len() as u32)
-        } else {
-            let receipt = brain_metadata::read_failed_derivation_receipt(
+        let failed = if active.is_none() {
+            brain_metadata::read_failed_derivation(
                 self.txn,
                 self.identity,
                 self.scope,
                 self.row,
                 self.keys,
-                DERIVATION_RECEIPT_MAX_ROWS,
             )
-            .map_err(inspect_storage)?;
-            (receipt, 0)
+            .map_err(inspect_storage)?
+        } else {
+            None
         };
-        let envelope = receipt
-            .map(|receipt| AssertionInspectView::new(Vec::new(), Some(receipt), total))
-            .transpose()
-            .map_err(inspect_storage)?;
-        let mut sample = InspectSample::new(envelope.as_ref());
-        let assertion_inspect = match (&active, envelope) {
-            (Some((_, set)), Some(view)) => {
-                let mut section = TraceSection::default();
-                for row in set.rows().take(ASSERTION_INSPECT_MAX_ROWS) {
-                    if !sample.budget.record(
-                        &mut section,
-                        1,
-                        AssertionInspectRow::from(row),
-                        trace_encoded_len,
-                    ) {
-                        break;
-                    }
-                }
-                Some(
-                    AssertionInspectView::new(section.rows, view.receipt, total)
-                        .map_err(inspect_storage)?,
-                )
-            }
-            (_, None) => {
-                sample.omit(Receipt, Unavailable, 1);
-                None
-            }
-            (None, failed) => failed,
+        let settlement = match (&active, &failed) {
+            (Some((lsn, set)), _) => Some((
+                InspectPublication::Active(*lsn, set.key().generation()),
+                set.schema_generation_id(),
+                set.receipt(),
+            )),
+            (None, Some(failed)) => Some((
+                InspectPublication::Failed(failed.publication(), failed.generation()),
+                failed.schema_generation(),
+                failed.receipt(),
+            )),
+            (None, None) => None,
         };
+        let assertion_inspect = if let Some((publication, schema, receipt)) = settlement {
+            let mut pages = pager.open(self.row.encoded_at_lsn, publication, schema)?;
+            let receipt = brain_metadata::project_receipt(schema, receipt, &mut pages)?;
+            let allowance = InspectSample::assertion_row_allowance(&receipt);
+            let assertions = if let Some((_, set)) = &active {
+                pages.page(
+                    InspectCollection::Assertions,
+                    set.rows().map(AssertionInspectRow::from),
+                    allowance,
+                )?
+            } else {
+                pages.page(InspectCollection::Assertions, std::iter::empty(), allowance)?
+            };
+            pages.finish()?;
+            Some(AssertionInspectView {
+                assertions,
+                receipt: Some(receipt),
+            })
+        } else {
+            pager.check_unpublished()?;
+            None
+        };
+        let mut sample = InspectSample::new(assertion_inspect.as_ref());
+        if assertion_inspect.is_none() {
+            sample.omit(Receipt, Unavailable, 1);
+        }
 
         let mut occurrences = TraceSection::default();
         let mut relationships = TraceSection::default();
@@ -1045,7 +1056,7 @@ struct InspectSample {
 }
 
 impl InspectSample {
-    fn new(assertion_inspect: Option<&AssertionInspectView>) -> Self {
+    fn fixed_reservation() -> usize {
         let envelope = MemoryInspectDiagnostics {
             occurrences: Some(TraceBudget::section_envelope()),
             relationships: Some(TraceBudget::section_envelope()),
@@ -1060,7 +1071,7 @@ impl InspectSample {
             count: u64::MAX,
         };
         // Each projection has one counter per omission reason.
-        let reserved = trace_encoded_len(&envelope)
+        trace_encoded_len(&envelope)
             + 6 * 10 * trace_encoded_len(&max_sieve_row)
             + trace_encoded_len(&EncodeStageKeywordField {
                 field: "memory_text".into(),
@@ -1068,6 +1079,44 @@ impl InspectSample {
             })
             + 1
             + TRACE_MAX_SECTION_ROWS * (TRACE_MAX_LABEL_BYTES + 3)
+    }
+
+    fn assertion_row_allowance(
+        receipt: &brain_protocol::ops::assertion_read::InspectReceiptView,
+    ) -> usize {
+        #[derive(serde::Serialize)]
+        struct PageEnvelope {
+            rows: [(); 0],
+            total: u32,
+            next: InspectCursor,
+        }
+
+        #[derive(serde::Serialize)]
+        struct AssertionEnvelope<'a> {
+            assertions: PageEnvelope,
+            receipt: &'a brain_protocol::ops::assertion_read::InspectReceiptView,
+        }
+
+        let next = InspectCursor::new(InspectCollection::Assertions, 1, [0; 16], [0; 16])
+            .expect("positive cursor position");
+        let envelope = AssertionEnvelope {
+            assertions: PageEnvelope {
+                rows: [],
+                total: u32::MAX,
+                next,
+            },
+            receipt,
+        };
+        let reserved = Self::fixed_reservation()
+            + trace_encoded_len(&"assertion_inspect")
+            + trace_encoded_len(&envelope)
+            // Diagnostic and assertion arrays can each grow by one header byte.
+            + 7;
+        TRACE_MAX_ENCODED_BYTES.saturating_sub(reserved)
+    }
+
+    fn new(assertion_inspect: Option<&AssertionInspectView>) -> Self {
+        let reserved = Self::fixed_reservation()
             + assertion_inspect.map_or(0, |view| {
                 trace_encoded_len(&"assertion_inspect") + trace_encoded_len(view)
             });

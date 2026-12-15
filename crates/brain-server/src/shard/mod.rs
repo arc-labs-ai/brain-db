@@ -768,6 +768,7 @@ pub struct ShardSpawnConfig {
     runtime_memory: Option<ShardRuntimeMemory>,
     boot_nonce: BootNonce,
     receipt_config: crate::config::ReceiptConfig,
+    memory_inspect_max_rows: brain_ops::memory_artifact::InspectPageLimit,
     telemetry_switches: Arc<brain_telemetry::TelemetrySwitches>,
     channel_capacity: usize,
     /// How many shards this deployment runs in total (`[storage]
@@ -1337,6 +1338,7 @@ impl ShardSpawnConfig {
             runtime_memory: None,
             boot_nonce: BootNonce::from_clock(),
             receipt_config: crate::config::ReceiptConfig::default(),
+            memory_inspect_max_rows: Default::default(),
             telemetry_switches: Arc::new(brain_telemetry::TelemetrySwitches::new(
                 true,
                 false,
@@ -1419,6 +1421,7 @@ impl ShardSpawnConfig {
             runtime_memory: None,
             boot_nonce: BootNonce::from_clock(),
             receipt_config: cfg.monitoring.receipts.clone(),
+            memory_inspect_max_rows: cfg.retrieval.memory_inspect_max_rows,
             telemetry_switches: Arc::new(brain_telemetry::TelemetrySwitches::new(
                 true,
                 false,
@@ -6042,7 +6045,9 @@ fn spawn_shard_with_bounds(
                 stats_scans.clone(),
             )
             .map(|operations| {
-                let operations = operations.with_statement_vectors(cfg.statement_vectors.clone());
+                let operations = operations
+                    .with_statement_vectors(cfg.statement_vectors.clone())
+                    .with_memory_inspect_max_rows(cfg.memory_inspect_max_rows);
                 match schema_budget {
                     Some(budget) => operations.with_schema_budget(budget),
                     None => operations,

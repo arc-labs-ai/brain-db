@@ -31,7 +31,9 @@ use brain_protocol::{EdgeDirectionWire, MemoryEdgeWire, MemoryInspectResponse};
 use redb::ReadableTable;
 
 use crate::error::OpError;
-use crate::memory_artifact::{InspectArtifactProjection, InspectArtifactSource};
+use crate::memory_artifact::{
+    InspectArtifactProjection, InspectArtifactSource, InspectPageRequest,
+};
 
 /// Worst-case CBOR size of one `MemoryEdgeWire` carrying no annotation: the map
 /// header, six text keys with their head bytes, a `u128` peer encoded as a
@@ -71,7 +73,7 @@ pub fn inspect_resident(
     memory_id: MemoryId,
     resident: &ResidentSpaceRead,
     keys: &GenerationReadKeys,
-    trace: bool,
+    page: Option<InspectPageRequest>,
     lexical: Option<&dyn brain_index::LexicalRetriever>,
 ) -> Result<MemoryInspectResponse, OpError> {
     resident.with_scoped_snapshot(inspect_storage, |txn, scope| {
@@ -103,13 +105,13 @@ pub fn inspect_resident(
             .map_err(inspect_storage)?
             .map_or_else(Vec::new, |v| v.to_vec());
         artifact.receipt = None;
-        let (source_context, assertion_inspect, diagnostics) = if trace {
+        let (source_context, assertion_inspect, diagnostics) = if let Some(page) = page {
             let InspectArtifactProjection {
                 source_context,
                 assertion_inspect,
                 diagnostics,
             } = InspectArtifactSource::new(txn, scope, resident.identity(), keys, &row, &text)
-                .project(&mut artifact, lexical)?;
+                .project(&mut artifact, lexical, page)?;
             (source_context, assertion_inspect, Some(diagnostics))
         } else {
             (None, None, None)

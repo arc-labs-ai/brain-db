@@ -235,7 +235,7 @@ the retrieval pipeline; it is a keyed lookup, not a query. Where RECALL answers
 *"what is relevant"* and MEMORY_LIST answers *"what is stored"*, MEMORY_INSPECT
 answers *"how was this one memory built"*.
 
-The response carries `found`, the `memory_id`, the `text`, and an
+The response carries the `memory_id`, the `text`, and an
 `EncodeStageArtifact` bundle with the same shape the live ENCODE trace uses for
 its per-stage `artifact`: the embedding `vector`, the stored `record` (kind,
 salience, times, dims, text length), the analyzed `keyword_fields` (the exact
@@ -244,15 +244,22 @@ terms the `memory_text` index matches on), and the typed `graph` (nodes + edges)
 `memory_vectors`, its one durable home — and populated incrementally: the sync
 fields (record, keywords) are present the instant the write acks; the graph
 fills in as the async workers settle. A memory whose async stages
-have not yet run therefore returns `found = true` with those fields still empty
+have not yet run therefore returns success with those fields still empty
 — the same "how far along is this write" signal the ENCODE trace's drain window
 exposes, but readable for any memory at any later time.
 
 Scope is enforced by the memory's own `(namespace, space)` owner: a
-`memory_id` owned by another tenant reads as `found = false`, indistinguishable
-from a missing one — an id never leaks cross-tenant. Requires the `RECALL`
-capability bit. A hard-forgotten or reclaimed memory returns `found = false`;
-its bundle is purged with the memory (§10.9a).
+missing, foreign, forgotten or reclaimed `memory_id` returns `MemoryNotFound`.
+The read requires the `RECALL` capability bit.
+
+With tracing, the read opens the bounded sealed per-memory assertion set
+or terminal failed receipt in the authorized snapshot. It selects one page
+per assertion and receipt collection, using each supplied cursor's position
+in that collection's existing order. A continuation is valid only for the
+publication and source revision that issued it. Occurrence, relationship
+and posting diagnostics remain bounded live joins. The native
+[request layout](../04_wire_protocol/05_frame_layouts.md#28-memory_inspect_req-0x28)
+defines the paging controls.
 
 #### In-transaction read-your-writes overlay
 

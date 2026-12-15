@@ -287,11 +287,12 @@ pub use space_derivation::{
 };
 pub use space_derivation::{
     bounded_source_documents, erase_derived_search_documents, project_derivation_receipt,
-    read_derived_search_document, read_failed_derivation_lsn, read_failed_derivation_receipt,
-    read_space_search_documents, retraction_matches, CandidateRefusal, ClaimRoles,
-    DerivedDocumentKind, DerivedDocumentPath, DerivedSearchDocument, SourceSpan, TimePrecision,
-    MAX_DERIVATION_CANDIDATES, MAX_DERIVED_QUESTIONS, OCCURRENCE_DOCUMENT_PREDICATE,
-    QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
+    project_receipt, read_derived_search_document, read_failed_derivation,
+    read_failed_derivation_lsn, read_failed_derivation_receipt, read_space_search_documents,
+    retraction_matches, CandidateRefusal, ClaimRoles, DerivedDocumentKind, DerivedDocumentPath,
+    DerivedSearchDocument, ReceiptProjection, SourceSpan, TimePrecision, MAX_DERIVATION_CANDIDATES,
+    MAX_DERIVED_QUESTIONS, OCCURRENCE_DOCUMENT_PREDICATE, QUESTION_PREDICATE,
+    RELATION_DOCUMENT_PREDICATE,
 };
 pub use space_encode_receipt::{
     insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,

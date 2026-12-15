@@ -493,6 +493,8 @@ async fn event_evidence(client: &mut Client, memory: u128) -> ([u8; 16], [u8; 16
     .expect("canonical event fact was published");
     let (_, response) = client
         .call(RequestBody::MemoryInspect(MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
             memory_id: memory,
             act_as: SPACE.act_as(SUBJECT),
             trace: true,

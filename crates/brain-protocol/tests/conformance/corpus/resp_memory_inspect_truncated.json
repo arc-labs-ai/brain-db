@@ -260,7 +260,10 @@
       ]
     },
     "assertion_inspect": {
-      "assertions": [],
+      "assertions": {
+        "rows": [],
+        "total": 0
+      },
       "receipt": {
         "schema_generation_id": [
           102,
@@ -300,8 +303,7 @@
           "completed": {
             "findings": {
               "rows": [],
-              "total": 0,
-              "returned": 0
+              "total": 0
             }
           }
         },
@@ -309,18 +311,15 @@
           "completed": {
             "used": {
               "rows": [],
-              "total": 0,
-              "returned": 0
+              "total": 0
             },
             "unused": {
               "rows": [],
-              "total": 0,
-              "returned": 0
+              "total": 0
             },
             "outcomes": {
               "rows": [],
-              "total": 0,
-              "returned": 0
+              "total": 0
             }
           }
         },
@@ -328,24 +327,19 @@
           "completed": {
             "outcomes": {
               "rows": [],
-              "total": 0,
-              "returned": 0
+              "total": 0
             },
             "downgrades": {
               "rows": [],
-              "total": 0,
-              "returned": 0
+              "total": 0
             },
             "diagnostics": {
               "rows": [],
-              "total": 0,
-              "returned": 0
+              "total": 0
             }
           }
         }
-      },
-      "total_assertions": 0,
-      "truncated": false
+      }
     }
   }
 }

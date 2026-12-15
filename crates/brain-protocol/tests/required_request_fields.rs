@@ -99,6 +99,9 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
         "HelloPayload",
         &["client_id", "protocol_version", "capabilities"],
     ),
+    // The cursor is a byte string. The cursor map has only optional entries.
+    ("InspectCursor", &[]),
+    ("InspectCursors", &[]),
     (
         "LinkRequest",
         &["source", "target", "kind", "weight", "txn_id"],

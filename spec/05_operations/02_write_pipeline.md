@@ -541,11 +541,11 @@ of a `Timeout` stage in the live trace. The one intentional divergence:
 time), whereas the live trace's `persist` stage carries the real LSN from the
 ack.
 
-Traced `MEMORY_INSPECT` reads bounded canonical assertion rows and the
-matching per-stage receipt from the authorized owner snapshot. It reports
-totals and truncation for the bounded response. A completed empty set has a
-generation and receipt. Pending work with no committed set has no assertion
-set to inspect.
+Traced `MEMORY_INSPECT` reads a page of canonical assertion rows and a page
+of each sealed receipt collection from the authorized owner snapshot. Each
+page carries the collection total and a continuation when more rows are
+available. A completed empty set has a generation and receipt. Pending work
+with no published assertion set or terminal failure has no assertion view.
 
 #### 17e. The recommended live-progress pattern (`wait: ack` + scoped SUBSCRIBE)
 
@@ -769,7 +769,7 @@ After FORGET, an agent that holds the MemoryId externally:
 
 - Can't RECALL it (it's tombstoned, and the index filters the id from the very next search).
 - Can't LINK to or from it (it's not a valid endpoint).
-- Reads it as `found = false` through `MEMORY_INSPECT`.
+- Reads it as `MemoryNotFound` through `MEMORY_INSPECT`.
 
 There is no client op that changes a memory's kind: `KindChanged` is a
 background-worker event, and the matching WAL record has no wire opcode behind

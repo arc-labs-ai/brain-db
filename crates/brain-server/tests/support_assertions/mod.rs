@@ -365,6 +365,8 @@ pub async fn encode_ack(
 pub async fn inspect_in(client: &mut Client, space: Space, memory: MemoryId) -> ResponseBody {
     client
         .call(RequestBody::MemoryInspect(MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
             memory_id: u128::from_be_bytes(memory.to_be_bytes()),
             act_as: space.act_as(SUBJECT),
             trace: true,

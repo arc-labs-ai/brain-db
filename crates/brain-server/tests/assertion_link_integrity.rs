@@ -21,9 +21,10 @@ use brain_metadata::statement::list::statements_citing_memory;
 use brain_metadata::tables::{entity_mention::EntityKeys, memory::MEMORIES_TABLE};
 use brain_metadata::{
     apply_space_derivation_in_txn, bounded_source_documents, commit_space_derivation,
-    extraction_queue_enqueue, project_derivation_receipt, AdmissionInput, AssertionProjection,
+    extraction_queue_enqueue, project_receipt, AdmissionInput, AssertionProjection,
     DerivationOrigin, DerivationSeal, DerivationSettlement, GenerationKeyState, GenerationRootKeys,
-    MetadataDb, RowScope, SpaceAssertionTable, SpaceDerivation, SpaceDerivationOutcome,
+    MetadataDb, ReceiptProjection, RowScope, SpaceAssertionTable, SpaceDerivation,
+    SpaceDerivationOutcome,
 };
 use brain_protocol::ops::assertion_read::{
     AdmitReceiptView, AssertionInspectRow, AssertionInspectView, AssertionLinkView,
@@ -130,8 +131,8 @@ fn assert_links(view: &AssertionInspectView, memory: MemoryId) {
     };
     let key = parent.assertion_id.key();
     assert_eq!(key.memory_id(), memory);
-    assert_eq!(view.total_assertions(), 9);
-    assert!(!view.truncated());
+    assert_eq!(view.assertions.total(), 9);
+    assert!(view.assertions.next().is_none());
     for (ordinal, row) in (1..).zip(rows) {
         assert_eq!(row.assertion_id, key.assertion_id(ordinal));
         assert_eq!(row.span.slice(VALID).unwrap(), row.text.as_ref());
@@ -393,7 +394,12 @@ fn assert_atomic_replay(
             view.assertions()
         );
         assert_eq!(
-            &project_derivation_receipt(&linked_rows, 16).unwrap(),
+            &project_receipt(
+                linked_rows.schema_generation_id(),
+                linked_rows.receipt(),
+                &mut CompleteReceipt
+            )
+            .unwrap(),
             view.receipt.as_ref().unwrap()
         );
         let postings = assert_projections(&populated, scope, memory, view.assertions(), (2, 1, 1));
@@ -450,7 +456,7 @@ async fn assertion_links_preserve_scoped_identity_and_order() {
         response
             .assertion_inspect
             .as_ref()
-            .is_some_and(|view| view.total_assertions() > 0)
+            .is_some_and(|view| view.assertions.total() > 0)
     })
     .await
     .expect("native settlement publishes linked generation");
@@ -508,7 +514,7 @@ async fn assertion_links_preserve_scoped_identity_and_order() {
         response
             .assertion_inspect
             .as_ref()
-            .is_some_and(|view| view.total_assertions() == 0)
+            .is_some_and(|view| view.assertions.total() == 0)
     })
     .await
     .expect("native settlement replaces the linked generation");
@@ -865,4 +871,20 @@ async fn assertion_links_refuse_invalid_targets() {
     let other_id = other_target.assertion_id;
     server.stop().await;
     assert_scoped_replacement(dir.path(), memory, other_id, view);
+}
+
+struct CompleteReceipt;
+
+impl ReceiptProjection for CompleteReceipt {
+    type Rows<T> = brain_protocol::ops::assertion_read::InspectPage<T>;
+    type Error = brain_protocol::ops::assertion_read::AssertionReadError;
+
+    fn rows<T, U: serde::Serialize>(
+        &mut self,
+        _collection: brain_protocol::ops::assertion_read::InspectCollection,
+        rows: &[T],
+        project: impl FnMut(&T) -> U,
+    ) -> Result<Self::Rows<U>, Self::Error> {
+        Self::Rows::new(rows.iter().map(project).collect(), rows.len() as u32, None)
+    }
 }

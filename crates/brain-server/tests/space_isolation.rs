@@ -2160,6 +2160,8 @@ async fn txn_recall_write_hits_queue_deadline_while_pending() {
 
 async fn inspect(client: &mut TcpStream, stream_id: u32, memory_id: u128) -> ResponseBody {
     let request = MemoryInspectRequest {
+        limit: None,
+        cursors: Default::default(),
         trace: false,
         memory_id,
         act_as: None,

@@ -58,6 +58,8 @@ async fn inspect(
         .inspect(
             caller.clone(),
             MemoryInspectRequest {
+                limit: None,
+                cursors: Default::default(),
                 trace: false,
                 memory_id: memory.raw(),
                 act_as: None,

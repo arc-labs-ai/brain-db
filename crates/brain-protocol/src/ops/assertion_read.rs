@@ -21,6 +21,12 @@ use brain_core::time::{Span, SpanError, TimePoint, TimePrecision, ZoneOffset};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+mod inspect_paging;
+
+pub use inspect_paging::{
+    InspectCollection, InspectCursor, InspectCursors, InspectPage, MalformedInspectCursor,
+};
+
 pub const ASSERTION_INSPECT_MAX_ROWS: usize = 64;
 pub const DERIVATION_RECEIPT_MAX_ROWS: usize = 64;
 const MAX_SLOT_FILLERS: usize = 4096;
@@ -528,104 +534,76 @@ pub struct AssertionLinkView {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "AssertionInspectFields")]
+#[serde(deny_unknown_fields)]
 pub struct AssertionInspectView {
-    assertions: BoundedRows<AssertionInspectRow, ASSERTION_INSPECT_MAX_ROWS>,
-    pub receipt: Option<DerivationReceiptView>,
-    total_assertions: u32,
-    truncated: bool,
+    pub assertions: InspectPage<AssertionInspectRow>,
+    pub receipt: Option<InspectReceiptView>,
 }
 
 impl AssertionInspectView {
-    pub fn new(
-        assertions: Vec<AssertionInspectRow>,
-        receipt: Option<DerivationReceiptView>,
-        total_assertions: u32,
-    ) -> Result<Self, AssertionReadError> {
-        let assertions = BoundedRows::new(assertions)?;
-        let truncated = assertions.is_truncated(total_assertions)?;
-        Ok(Self {
-            assertions,
-            receipt,
-            total_assertions,
-            truncated,
-        })
-    }
-
     pub fn assertions(&self) -> &[AssertionInspectRow] {
-        &self.assertions.0
-    }
-
-    pub const fn total_assertions(&self) -> u32 {
-        self.total_assertions
-    }
-
-    pub const fn truncated(&self) -> bool {
-        self.truncated
+        self.assertions.rows()
     }
 }
 
-#[derive(Deserialize)]
-struct AssertionInspectFields {
-    assertions: BoundedRows<AssertionInspectRow, ASSERTION_INSPECT_MAX_ROWS>,
-    receipt: Option<DerivationReceiptView>,
-    total_assertions: u32,
-    truncated: bool,
-}
-
-impl TryFrom<AssertionInspectFields> for AssertionInspectView {
-    type Error = AssertionReadError;
-
-    fn try_from(fields: AssertionInspectFields) -> Result<Self, Self::Error> {
-        let view = Self::new(fields.assertions.0, fields.receipt, fields.total_assertions)?;
-        if view.truncated != fields.truncated {
-            return Err(AssertionReadError::Truncation);
-        }
-        Ok(view)
-    }
-}
+pub type InspectReceiptView = DerivationReceiptView<
+    DetectReceiptView<InspectPage<DetectedSpanView>>,
+    ComposeReceiptView<InspectPage<u32>, InspectPage<ComposeReceiptRowView>>,
+    AdmitReceiptView<
+        InspectPage<AdmitReceiptRowView>,
+        InspectPage<SlotDowngradeView>,
+        InspectPage<AdmissionDiagnosticView>,
+    >,
+>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DerivationReceiptView {
+pub struct DerivationReceiptView<
+    Detect = DetectReceiptView,
+    Compose = ComposeReceiptView,
+    Admit = AdmitReceiptView,
+> {
     /// Schema identity of the settled set, including when it has no assertions.
     #[serde(with = "schema_generation_id")]
     pub schema_generation_id: SchemaGenerationId,
-    pub detect: DetectReceiptView,
-    pub compose: ComposeReceiptView,
-    pub admit: AdmitReceiptView,
+    pub detect: Detect,
+    pub compose: Compose,
+    pub admit: Admit,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DetectReceiptView {
+pub enum DetectReceiptView<Findings = ReceiptRows<DetectedSpanView>> {
     NotRun,
     Failed(#[serde(with = "DetectFailureCodec")] DetectFailure),
-    Completed {
-        findings: ReceiptRows<DetectedSpanView>,
-    },
+    Completed { findings: Findings },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ComposeReceiptView {
+pub enum ComposeReceiptView<Spans = ReceiptRows<u32>, Outcomes = ReceiptRows<ComposeReceiptRowView>>
+{
     NotRun,
     Failed(#[serde(with = "ComposeFailureCodec")] ComposeFailure),
     Completed {
-        used: ReceiptRows<u32>,
-        unused: ReceiptRows<u32>,
-        outcomes: ReceiptRows<ComposeReceiptRowView>,
+        used: Spans,
+        unused: Spans,
+        outcomes: Outcomes,
     },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AdmitReceiptView {
+pub enum AdmitReceiptView<
+    Outcomes = ReceiptRows<AdmitReceiptRowView>,
+    Downgrades = ReceiptRows<SlotDowngradeView>,
+    Diagnostics = ReceiptRows<AdmissionDiagnosticView>,
+> {
     NotRun,
     Failed(#[serde(with = "AdmitFailureCodec")] AdmitFailure),
     Completed {
-        outcomes: ReceiptRows<AdmitReceiptRowView>,
-        downgrades: ReceiptRows<SlotDowngradeView>,
-        diagnostics: ReceiptRows<AdmissionDiagnosticView>,
+        outcomes: Outcomes,
+        downgrades: Downgrades,
+        diagnostics: Diagnostics,
     },
 }
 
@@ -733,8 +711,8 @@ pub enum AssertionReadError {
     Total,
     #[error("returned count differs from the read slice length")]
     Returned,
-    #[error("truncation flag differs from the read slice counts")]
-    Truncation,
+    #[error("inspect page has an invalid row count or next position")]
+    Page,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

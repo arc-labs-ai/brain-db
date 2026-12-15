@@ -669,7 +669,7 @@ impl MemoryListResponseFrame {
 }
 
 /// `MEMORY_INSPECT_REQ` — fetch the durable write-artifact bundle for one
-/// memory. Single-shot (not paginated): the reply carries the whole bundle.
+/// memory, with one page per traced assertion and receipt collection.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryInspectRequest {
@@ -680,6 +680,12 @@ pub struct MemoryInspectRequest {
     /// Include scoped diagnostic projections for this memory.
     #[serde(default, skip_serializing_if = "is_false")]
     pub trace: bool,
+    /// Maximum rows per collection in a traced response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Resume the named collections at their returned positions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursors: Option<Box<crate::ops::assertion_read::InspectCursors>>,
 }
 
 /// `MEMORY_INSPECT_RESP` — the durable per-memory artifact bundle: what each
@@ -721,9 +727,7 @@ pub struct MemoryInspectResponse {
     pub edge_total_count: Option<u32>,
     /// True when `edges` carries only part of the set, because at least one
     /// direction holds more edges than this verb returns. A caller that needs
-    /// the complete enumeration reads it from `GRAPH_FETCH`, which paginates;
-    /// this verb is a single-shot diagnostic and answers with a bounded view
-    /// plus the count it did not show.
+    /// the complete edge enumeration reads it from `GRAPH_FETCH`.
     pub edges_truncated: bool,
     /// Source metadata from the authorized snapshot, projected on traced reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]

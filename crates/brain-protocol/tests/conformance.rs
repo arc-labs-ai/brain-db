@@ -80,7 +80,8 @@ use brain_protocol::ops::admin::{
 use brain_protocol::ops::assertion_read::{
     AdmitReceiptRowView, AdmitReceiptView, AssertionInspectRow, AssertionInspectView,
     ComposeReceiptRowView, ComposeReceiptView, CreatedAtView, DerivationReceiptView,
-    DetectReceiptView, PromotedAssertionView, PromotedTimeView, ReceiptRows, SourceContextView,
+    DetectReceiptView, InspectCollection, InspectCursor, InspectCursors, InspectPage,
+    PromotedAssertionView, PromotedTimeView, SourceContextView,
 };
 use brain_protocol::ops::capabilities::{
     Capabilities, GetCapabilitiesRequest, GetCapabilitiesResponse,
@@ -1134,9 +1135,28 @@ fn sample_extractor_list() -> ExtractorListResponseFrame {
 
 fn sample_memory_inspect_request() -> MemoryInspectRequest {
     MemoryInspectRequest {
+        limit: None,
+        cursors: Default::default(),
         trace: false,
         memory_id: mid(),
         act_as: None,
+    }
+}
+
+fn inspect_cursor(collection: InspectCollection) -> InspectCursor {
+    InspectCursor::new(collection, 1, [0x31; 16], [0x42; 16]).unwrap()
+}
+
+fn sample_memory_inspect_page_request() -> MemoryInspectRequest {
+    MemoryInspectRequest {
+        trace: true,
+        limit: Some(2),
+        cursors: Some(Box::new(InspectCursors {
+            assertions: Some(inspect_cursor(InspectCollection::Assertions)),
+            compose_outcomes: Some(inspect_cursor(InspectCollection::ComposeOutcomes)),
+            ..Default::default()
+        })),
+        ..sample_memory_inspect_request()
     }
 }
 
@@ -1168,12 +1188,12 @@ fn sample_assertion_inspect(assertions: Vec<Assertion>) -> AssertionInspectView 
     let receipt = DerivationReceiptView {
         schema_generation_id: set.schema_generation_id(),
         detect: DetectReceiptView::Completed {
-            findings: ReceiptRows::new(Vec::new(), 0).unwrap(),
+            findings: InspectPage::new(Vec::new(), 0, None).unwrap(),
         },
         compose: ComposeReceiptView::Completed {
-            used: ReceiptRows::new(Vec::new(), 0).unwrap(),
-            unused: ReceiptRows::new(Vec::new(), 0).unwrap(),
-            outcomes: ReceiptRows::new(
+            used: InspectPage::new(Vec::new(), 0, None).unwrap(),
+            unused: InspectPage::new(Vec::new(), 0, None).unwrap(),
+            outcomes: InspectPage::new(
                 compose
                     .outcomes()
                     .iter()
@@ -1184,11 +1204,12 @@ fn sample_assertion_inspect(assertions: Vec<Assertion>) -> AssertionInspectView 
                     })
                     .collect(),
                 total,
+                None,
             )
             .unwrap(),
         },
         admit: AdmitReceiptView::Completed {
-            outcomes: ReceiptRows::new(
+            outcomes: InspectPage::new(
                 admit
                     .outcomes()
                     .iter()
@@ -1198,13 +1219,17 @@ fn sample_assertion_inspect(assertions: Vec<Assertion>) -> AssertionInspectView 
                     })
                     .collect(),
                 total,
+                None,
             )
             .unwrap(),
-            downgrades: ReceiptRows::new(Vec::new(), 0).unwrap(),
-            diagnostics: ReceiptRows::new(Vec::new(), 0).unwrap(),
+            downgrades: InspectPage::new(Vec::new(), 0, None).unwrap(),
+            diagnostics: InspectPage::new(Vec::new(), 0, None).unwrap(),
         },
     };
-    AssertionInspectView::new(rows, Some(receipt), total).unwrap()
+    AssertionInspectView {
+        assertions: InspectPage::new(rows, total, None).unwrap(),
+        receipt: Some(receipt),
+    }
 }
 
 fn sample_memory_inspect_response() -> MemoryInspectResponse {
@@ -1926,6 +1951,12 @@ define predicate calibrated {
         &sample_memory_inspect_request(),
     ));
 
+    cases.push(req_case(
+        "req_memory_inspect_page",
+        RequestBody::MemoryInspect(sample_memory_inspect_page_request()),
+        &sample_memory_inspect_page_request(),
+    ));
+
     // ---- Typed-graph export (GRAPH_FETCH) ----
     cases.push(req_case(
         "req_graph_fetch",
@@ -2470,6 +2501,31 @@ define predicate calibrated {
     // bool and both the agreeing and disagreeing count. The vector is trimmed
     // to two edges to keep the golden small — it pins the encoding of the
     // truncated shape, not a realistic cut point.
+    let mut continued = sample_memory_inspect_response();
+    let page = continued.assertion_inspect.as_mut().unwrap();
+    page.assertions = InspectPage::new(
+        page.assertions().to_vec(),
+        2,
+        Some(inspect_cursor(InspectCollection::Assertions)),
+    )
+    .unwrap();
+    let ComposeReceiptView::Completed { outcomes, .. } =
+        &mut page.receipt.as_mut().unwrap().compose
+    else {
+        panic!("fixture composition completed");
+    };
+    *outcomes = InspectPage::new(
+        outcomes.rows().to_vec(),
+        2,
+        Some(inspect_cursor(InspectCollection::ComposeOutcomes)),
+    )
+    .unwrap();
+    cases.push(resp_case(
+        "resp_memory_inspect_page",
+        ResponseBody::MemoryInspect(Box::new(continued.clone())),
+        &continued,
+    ));
+
     let memory_inspect_truncated = MemoryInspectResponse {
         edge_total_count: Some(517),
         edges_truncated: true,
@@ -5180,6 +5236,7 @@ fn envelope_roundtrip() {
         wrong_response.server_request_id,
         ReceiptOutcome::Ok,
     );
+
     let wrong_response_bytes = encode_response(&response, Some(&wrong_response));
     assert!((response_case.roundtrip)(&wrong_response_bytes)
         .unwrap_err()
@@ -5349,6 +5406,59 @@ fn multihop_native_contract_roundtrip() {
         [Some(ErrorCode::MalformedPayload); 2],
         "the request cursor and response cursor require CBOR byte strings"
     );
+}
+
+#[test]
+fn inspect_continuations_round_trip_as_bytes_and_require_a_valid_token() {
+    let request = golden_request(
+        Opcode::MemoryInspectReq,
+        include_bytes!("conformance/corpus/req_memory_inspect_page.bin"),
+    );
+    let wire = request_wire(request);
+    assert_eq!(wire_at(&wire, &["limit"]).as_integer(), Some(2.into()));
+    let token = wire_at(&wire, &["cursors", "assertions"])
+        .as_bytes()
+        .unwrap();
+    assert_eq!(token.len(), 52);
+
+    let response = golden_response(
+        Opcode::MemoryInspectResp,
+        include_bytes!("conformance/corpus/resp_memory_inspect_page.bin"),
+    );
+    let response = response_wire(response);
+    let page = wire_at(&response, &["assertion_inspect", "assertions"]);
+    assert_wire_bytes(page, &["next"], token);
+    assert_eq!(wire_at(page, &["total"]).as_integer(), Some(2.into()));
+    assert_eq!(wire_rows(page, &["rows"]).len(), 1);
+    let receipt = wire_at(&response, &["assertion_inspect", "receipt"]);
+    let outcomes = wire_at(receipt, &["compose", "completed", "outcomes"]);
+    assert_wire_bytes(
+        outcomes,
+        &["next"],
+        wire_at(&wire, &["cursors", "compose_outcomes"])
+            .as_bytes()
+            .unwrap(),
+    );
+    assert!(wire_field(outcomes, "returned").is_none());
+    let last = wire_at(receipt, &["admit", "completed", "outcomes"]);
+    assert!(wire_field(last, "next").is_none());
+
+    let mut damaged = token.clone();
+    damaged[51] ^= 1;
+    for (case, invalid) in [
+        ("empty cursor", Cbor::Bytes(Vec::new())),
+        ("corrupted cursor", Cbor::Bytes(damaged)),
+        (
+            "array cursor",
+            Cbor::Array(token.iter().copied().map(Cbor::from).collect()),
+        ),
+    ] {
+        let mut malformed = wire.clone();
+        set_wire_field(&mut malformed, &["cursors", "assertions"], invalid);
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&malformed, &mut bytes).unwrap();
+        assert_malformed(case, RequestBody::decode(Opcode::MemoryInspectReq, &bytes));
+    }
 }
 
 #[cfg(test)]
@@ -5528,7 +5638,7 @@ fn multihop_diagnostic_matrix() {
         outcome: ComposeDisposition::Decoded,
         time_path: None,
     });
-    *outcomes = ReceiptRows::new(compose_rows, 2).unwrap();
+    *outcomes = InspectPage::new(compose_rows, 2, None).unwrap();
     let AdmitReceiptView::Completed { outcomes, .. } = &mut receipt.admit else {
         panic!("fixture admission completed");
     };
@@ -5537,11 +5647,10 @@ fn multihop_diagnostic_matrix() {
         ordinal: 2,
         disposition: AdmissionDisposition::Dropped(AdmissionReason::InvalidRoleShape),
     });
-    *outcomes = ReceiptRows::new(admit_rows, 2).unwrap();
-    let receipt = receipt.clone();
+    *outcomes = InspectPage::new(admit_rows, 2, None).unwrap();
     let inspected = response_wire(ResponseBody::MemoryInspect(Box::new(inspect)));
     let assertion_inspect = wire_at(&inspected, &["assertion_inspect"]);
-    let assertion = &wire_rows(assertion_inspect, &["assertions"])[0];
+    let assertion = &wire_rows(assertion_inspect, &["assertions", "rows"])[0];
     assert_wire_text(assertion, &["predicate", "base_form"], "work");
     assert_wire_text(assertion, &["predicate", "definition"], "perform work");
     assert_wire_text(assertion, &["text"], INSPECT_FACT);
@@ -5567,7 +5676,7 @@ fn multihop_diagnostic_matrix() {
     let occurrence = &wire_rows(&inspected, &["diagnostics", "occurrences", "rows"])[0];
     assert_wire_bytes(occurrence, &["event_id"], &FP);
 
-    let mut encode = sample_encode_response_trace();
+    let encode = sample_encode_response_trace();
     let encode_map = response_wire(ResponseBody::Encode(encode.clone()));
     let stages = wire_rows(&encode_map, &["trace", "stages"]);
     let extractor = stages
@@ -5575,15 +5684,7 @@ fn multihop_diagnostic_matrix() {
         .position(|stage| wire_field(stage, "name").and_then(Cbor::as_text) == Some("extractor"))
         .unwrap();
     assert!(wire_field(wire_at(&stages[extractor], &["artifact"]), "receipt").is_none());
-    encode.trace.as_mut().unwrap().stages[extractor]
-        .artifact
-        .as_mut()
-        .unwrap()
-        .receipt = Some(receipt);
-    let encode_map = response_wire(ResponseBody::Encode(encode));
-    let stages = wire_rows(&encode_map, &["trace", "stages"]);
-    let receipt = wire_at(&stages[extractor], &["artifact", "receipt"]);
-    assert_eq!(receipt, wire_at(assertion_inspect, &["receipt"]));
+    let receipt = wire_at(assertion_inspect, &["receipt"]);
     let candidate = &wire_rows(receipt, &["admit", "completed", "outcomes", "rows"])[1];
     assert_eq!(
         wire_at(candidate, &["ordinal"]).as_integer(),

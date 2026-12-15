@@ -112,6 +112,8 @@ pub enum ErrorCode {
 
     // Validation
     InvalidArgument,
+    InvalidInspectCursor,
+    InspectRowTooLarge,
     BadSessionId,
     /// Schema-strict mode rejected a STATEMENT_CREATE / QUERY because
     /// the requested predicate qname is not declared in the namespace's
@@ -136,6 +138,7 @@ pub enum ErrorCode {
 
     // Conflict
     IdempotencyConflict,
+    StaleInspectCursor,
     TransactionConflict,
     TransactionTimeout,
     StreamIdInUse,
@@ -278,6 +281,8 @@ impl ErrorCode {
 
             // Validation codes.
             Self::InvalidArgument
+            | Self::InvalidInspectCursor
+            | Self::InspectRowTooLarge
             | Self::BadSessionId
             | Self::PredicateNotInSchema
             | Self::RelationTypeNotInSchema
@@ -293,6 +298,7 @@ impl ErrorCode {
 
             // Conflict codes.
             Self::IdempotencyConflict
+            | Self::StaleInspectCursor
             | Self::TransactionConflict
             | Self::TransactionTimeout
             | Self::StreamIdInUse

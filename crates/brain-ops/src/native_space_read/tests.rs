@@ -246,6 +246,8 @@ fn memory_and_statement_reads_are_served_by_the_exact_generation() {
     assert!(is_space_read(&list(10)));
     assert!(!is_space_read(&RequestBody::MemoryInspect(
         MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
             trace: false,
             memory_id: 1,
             act_as: None,
@@ -297,6 +299,8 @@ fn statement_read_requires_the_recall_permission() {
     let error = NativeSpaceRead::prepare(
         &caller(brain_metadata::api_keys::bits::FULL),
         RequestBody::MemoryInspect(MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
             trace: false,
             memory_id: 1,
             act_as: None,

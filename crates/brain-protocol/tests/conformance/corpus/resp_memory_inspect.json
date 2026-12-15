@@ -260,109 +260,112 @@
       ]
     },
     "assertion_inspect": {
-      "assertions": [
-        {
-          "assertion_id": {
-            "memory_id": 554597137599862185103829696512,
-            "generation": 5,
-            "ordinal": 1
-          },
-          "schema_generation_id": [
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102,
-            102
-          ],
-          "text": "Niraj works on Brain.",
-          "span": {
-            "start": 0,
-            "end": 20
-          },
-          "kind": "state",
-          "predicate": {
-            "base_form": "work",
-            "definition": "perform work",
-            "text": "works",
-            "span": {
-              "start": 6,
-              "end": 11
+      "assertions": {
+        "rows": [
+          {
+            "assertion_id": {
+              "memory_id": 554597137599862185103829696512,
+              "generation": 5,
+              "ordinal": 1
             },
-            "lang": "en",
-            "resolution": "open"
-          },
-          "roles": [
-            {
-              "slot": "subject",
-              "value": {
-                "entity": {
-                  "id": [
-                    68,
-                    68,
-                    68,
-                    68,
-                    68,
-                    68,
-                    68,
-                    68,
-                    68,
-                    68,
-                    68,
-                    68,
-                    68,
-                    68,
-                    68,
-                    68
-                  ],
-                  "text": "niraj"
-                }
+            "schema_generation_id": [
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102
+            ],
+            "text": "Niraj works on Brain.",
+            "span": {
+              "start": 0,
+              "end": 20
+            },
+            "kind": "state",
+            "predicate": {
+              "base_form": "work",
+              "definition": "perform work",
+              "text": "works",
+              "span": {
+                "start": 6,
+                "end": 11
               },
-              "citation": {
-                "span": {
-                  "start": 0,
-                  "end": 5
-                }
-              },
-              "schema_role": null
-            }
-          ],
-          "circumstances": [],
-          "polarity": "positive",
-          "modality": "actual",
-          "recurrence": "single",
-          "attribution": [],
-          "links": [],
-          "nested": false,
-          "fallback": "open"
-        }
-      ],
+              "lang": "en",
+              "resolution": "open"
+            },
+            "roles": [
+              {
+                "slot": "subject",
+                "value": {
+                  "entity": {
+                    "id": [
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68
+                    ],
+                    "text": "niraj"
+                  }
+                },
+                "citation": {
+                  "span": {
+                    "start": 0,
+                    "end": 5
+                  }
+                },
+                "schema_role": null
+              }
+            ],
+            "circumstances": [],
+            "polarity": "positive",
+            "modality": "actual",
+            "recurrence": "single",
+            "attribution": [],
+            "links": [],
+            "nested": false,
+            "fallback": "open"
+          }
+        ],
+        "total": 1
+      },
       "receipt": {
         "schema_generation_id": [
           102,
@@ -402,8 +405,7 @@
           "completed": {
             "findings": {
               "rows": [],
-              "total": 0,
-              "returned": 0
+              "total": 0
             }
           }
         },
@@ -411,13 +413,11 @@
           "completed": {
             "used": {
               "rows": [],
-              "total": 0,
-              "returned": 0
+              "total": 0
             },
             "unused": {
               "rows": [],
-              "total": 0,
-              "returned": 0
+              "total": 0
             },
             "outcomes": {
               "rows": [
@@ -426,8 +426,7 @@
                   "outcome": "decoded"
                 }
               ],
-              "total": 1,
-              "returned": 1
+              "total": 1
             }
           }
         },
@@ -446,24 +445,19 @@
                   }
                 }
               ],
-              "total": 1,
-              "returned": 1
+              "total": 1
             },
             "downgrades": {
               "rows": [],
-              "total": 0,
-              "returned": 0
+              "total": 0
             },
             "diagnostics": {
               "rows": [],
-              "total": 0,
-              "returned": 0
+              "total": 0
             }
           }
         }
-      },
-      "total_assertions": 1,
-      "truncated": false
+      }
     }
   }
 }

@@ -843,6 +843,8 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         &mut client,
         11,
         RequestBody::MemoryInspect(MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
             trace: false,
             memory_id: Default::default(),
             act_as: None,
@@ -885,6 +887,8 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         &mut client,
         7,
         RequestBody::MemoryInspect(MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
             trace: false,
             memory_id: write.memory_id,
             act_as: None,

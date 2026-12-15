@@ -289,6 +289,8 @@ async fn inspect_found(client: &mut TcpStream, stream_id: u32, memory_id: u128) 
         client,
         stream_id,
         RequestBody::MemoryInspect(MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
             trace: false,
             memory_id,
             act_as: None,

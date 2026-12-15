@@ -8121,6 +8121,8 @@ mod native_encode_owner {
             .unwrap();
         let inspect = || {
             RequestBody::MemoryInspect(MemoryInspectRequest {
+                limit: None,
+                cursors: Default::default(),
                 trace: false,
                 memory_id: memory.memory_id,
                 act_as: None,

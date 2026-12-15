@@ -655,6 +655,8 @@ fn plain_reads_count_one_acquisition_each_inspect() {
             .inspect(
                 full_caller(fixture.first),
                 MemoryInspectRequest {
+                    limit: None,
+                    cursors: Default::default(),
                     trace: false,
                     memory_id: fixture.memory(1).raw(),
                     act_as: None,

@@ -18,8 +18,8 @@ use brain_core::nodes::{SourceContext, SourceContextParts};
 use brain_metadata::api_keys::bits;
 use brain_planner::executor::{RecallTraceSink, TraceLimits, TraceRow};
 use brain_protocol::ops::assertion_read::{
-    AdmitReceiptView, ComposeReceiptView, DerivationReceiptView, DetectReceiptView,
-    DERIVATION_RECEIPT_MAX_ROWS,
+    AdmitReceiptView, ComposeReceiptView, DerivationReceiptView, DetectReceiptView, InspectPage,
+    InspectReceiptView, ReceiptRows, DERIVATION_RECEIPT_MAX_ROWS,
 };
 use brain_protocol::{
     AuthCredentials, AuthMethod, AuthPayload, EdgeKindWire, EncodeRequest, EncodeResponse,
@@ -192,6 +192,8 @@ fn encoded(reply: Reply) -> EncodeResponse {
 
 fn inspect(space: Space, memory_id: u128, trace: bool) -> RequestBody {
     RequestBody::MemoryInspect(MemoryInspectRequest {
+        limit: None,
+        cursors: Default::default(),
         memory_id,
         act_as: space.act_as(SUBJECT),
         trace,
@@ -275,6 +277,63 @@ async fn settle(client: &mut Client) {
     })
     .await
     .expect("completed publication");
+}
+
+fn assert_receipt_page<T: std::fmt::Debug + PartialEq>(
+    page: &InspectPage<T>,
+    sample: &ReceiptRows<T>,
+) {
+    assert_eq!(page.total(), sample.total());
+    assert_eq!(page.rows(), &sample.rows()[..page.rows().len()]);
+    assert_eq!(page.next().is_some(), page.returned() < page.total());
+}
+
+fn assert_receipt_matches_encode(page: &InspectReceiptView, sample: &DerivationReceiptView) {
+    assert_eq!(page.schema_generation_id, sample.schema_generation_id);
+    let (
+        DetectReceiptView::Completed { findings },
+        DetectReceiptView::Completed { findings: sampled },
+    ) = (&page.detect, &sample.detect)
+    else {
+        panic!("expected completed detection");
+    };
+    assert_receipt_page(findings, sampled);
+    let (
+        ComposeReceiptView::Completed {
+            used,
+            unused,
+            outcomes,
+        },
+        ComposeReceiptView::Completed {
+            used: sampled_used,
+            unused: sampled_unused,
+            outcomes: sampled_outcomes,
+        },
+    ) = (&page.compose, &sample.compose)
+    else {
+        panic!("expected completed composition");
+    };
+    assert_receipt_page(used, sampled_used);
+    assert_receipt_page(unused, sampled_unused);
+    assert_receipt_page(outcomes, sampled_outcomes);
+    let (
+        AdmitReceiptView::Completed {
+            outcomes,
+            downgrades,
+            diagnostics,
+        },
+        AdmitReceiptView::Completed {
+            outcomes: sampled_outcomes,
+            downgrades: sampled_downgrades,
+            diagnostics: sampled_diagnostics,
+        },
+    ) = (&page.admit, &sample.admit)
+    else {
+        panic!("expected completed admission");
+    };
+    assert_receipt_page(outcomes, sampled_outcomes);
+    assert_receipt_page(downgrades, sampled_downgrades);
+    assert_receipt_page(diagnostics, sampled_diagnostics);
 }
 
 fn receipt_sample(receipt: &DerivationReceiptView, source: u128) {
@@ -380,9 +439,10 @@ async fn inspect_receipt_and_postings(
     let view = inspected(&traced);
     assert_eq!(view.text, text);
     let assertion_inspect = view.assertion_inspect.as_ref().expect("scoped assertions");
-    assert_eq!(assertion_inspect.receipt.as_ref(), Some(receipt));
-    assert_eq!(assertion_inspect.total_assertions(), 1);
-    assert!(!assertion_inspect.truncated());
+    let inspect_receipt = assertion_inspect.receipt.as_ref().unwrap();
+    assert_receipt_matches_encode(inspect_receipt, receipt);
+    assert_eq!(assertion_inspect.assertions.total(), 1);
+    assert!(assertion_inspect.assertions.next().is_none());
     assert_eq!(
         assertion_inspect.assertions()[0].schema_generation_id,
         receipt.schema_generation_id
@@ -441,7 +501,7 @@ async fn inspect_receipt_and_postings(
             .assertion_inspect
             .as_ref()
             .and_then(|view| view.receipt.as_ref()),
-        Some(receipt)
+        Some(inspect_receipt)
     );
     let repeat = repeat.diagnostics.as_ref().unwrap();
     assert_eq!(repeat.posting_membership.as_ref(), Some(postings));

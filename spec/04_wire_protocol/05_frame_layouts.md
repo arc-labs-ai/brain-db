@@ -538,6 +538,8 @@ struct MemoryInspectRequest {
     memory_id: MemoryId,
     act_as: Option<ActAs>,
     trace: bool,                             // defaults to false; omitted when false
+    limit: Option<u32>,                       // omitted for the configured maximum
+    cursors: Option<InspectCursors>,          // omit to start every collection
 }
 ```
 
@@ -552,10 +554,25 @@ Three outcomes, deliberately kept apart:
 A foreign-tenant id is deliberately indistinguishable from a missing one.
 
 `trace = true` requests [scoped inspection diagnostics](#63-memory_inspect_resp-0xa8),
-source context and the bounded canonical assertion set with its per-stage
-receipt when available. The effective caller needs `RECALL`. The memory,
-source context, assertion set and receipt are read under the same scope and
-liveness checks.
+source context and a page of each settled assertion and receipt collection.
+The effective caller needs `RECALL`. Each request reads the memory, source
+context and settled rows under the same scope and liveness checks.
+
+`limit` applies to each collection. Omit it to use the startup setting
+`[retrieval].memory_inspect_max_rows` (range 1–64, default 64). A larger
+request limit is clamped. Zero, or a limit or cursor with `trace = false`,
+return `InvalidArgument`.
+
+`cursors` is an optional CBOR map with optional keys `assertions`,
+`detect_findings`, `compose_used`, `compose_unused`, `compose_outcomes`,
+`admit_outcomes`, `admit_downgrades` and `admit_diagnostics`. Supply the
+corresponding page's `next` value verbatim to resume it. An omitted key
+starts that collection at its first row. Each cursor is an opaque 52-byte
+CBOR byte string bound to the effective namespace, space, memory,
+collection and derivation snapshot. Unsupported, damaged or incorrectly
+encoded tokens return `MalformedPayload`. Cursors for another collection
+or memory return `InvalidInspectCursor`. If the referenced derivation
+snapshot changed, `StaleInspectCursor` tells the client to restart the read.
 
 ### 28a. MEMORY_FEEDBACK_REQ (0x29)
 
@@ -973,10 +990,10 @@ can be unavailable while compose and admission complete.
 | `compose` | `used` and `unused` finding IDs, and `outcomes` by candidate `ordinal` with a decoded or typed rejected outcome. |
 | `admit` | `outcomes` by candidate `ordinal` with an admitted scoped assertion ID or typed drop reason, `downgrades` by candidate ordinal, structural `slot` and `filler` ordinal with a typed reason, and `diagnostics` for admission findings. |
 
-Each collection is a map with `rows` (at most 64), `total` and `returned`
-(u32). `returned` equals the array length. `total` is the count before
-response limits. Sample truncation does not change the recorded stage
-outcome. Each candidate has a recorded admission disposition, including
+The ENCODE receipt uses maps with `rows` (at most 64), `total` and
+`returned` (u32). `returned` equals the array length. Inspect uses the same
+stage and row variants with [page maps](#63-memory_inspect_resp-0xa8).
+`total` counts the complete collection in both operations. Each candidate has a recorded admission disposition, including
 typed drops for compose rejections such as `quote_not_found`,
 `quote_ambiguous`, `invalid_schema`, `invalid_edtf`, `duration_range_mismatch`,
 `actual_after_created_at` and `unsplit_time_range`. A rejected compose outcome
@@ -989,8 +1006,7 @@ the candidate across compose windows.
 Admission diagnostic rows include `ordinal`, `kind` and `path`. Stringified
 field repairs and normalized quotes carry their field path. A field repaired
 more than once contributes one row per repair within the receipt limits.
-Owner diagnostics with no compose field carry a null path. Traced
-`MEMORY_INSPECT` and `ENCODE` with `wait: Derived` use the same receipt shape.
+Owner diagnostics with no compose field carry a null path.
 
 ### 38. ENCODE_VECTOR_DIRECT_RESP (0xAA)
 
@@ -1785,10 +1801,14 @@ struct MemoryInspectResponse {
 }
 
 struct AssertionInspectView {
-    assertions: Vec<AssertionInspectRow>,
-    receipt: Option<DerivationReceiptView>,
-    total_assertions: u32,
-    truncated: bool,
+    assertions: InspectPage<AssertionInspectRow>,
+    receipt: Option<InspectReceiptView>,
+}
+
+struct InspectPage<T> {
+    rows: Vec<T>,
+    total: u32,
+    next: Option<InspectCursor>,             // omitted on the final or empty page
 }
 
 struct AssertionInspectRow {
@@ -1846,12 +1866,26 @@ There is no `found: bool` on this response. An absent, foreign or forgotten memo
 Traced inspection projects `source_context` and `assertion_inspect` from
 the authorized owner snapshot and omits either key when absent. The
 `artifact.record` carries the two memory clocks when a record is present.
-The assertion view samples a stable prefix in ordinal order, up to 64 rows
-and subject to the trace byte budget. `total_assertions` counts the full
-set and `truncated` is true when fewer rows are returned. The view can be
-absent while derivation is pending. A completed empty set has zero
-assertions and a completed [derivation receipt](#372-derivation-receipt-view).
-A settled failure may return the receipt with zero assertion rows.
+Each `InspectPage` returns rows in the collection's stored order. Assertion
+rows follow assertion ordinal. `total` counts the full collection, including
+rows on previous pages. Take the count of returned rows from the array
+length. An absent `next` marks the final page. Use the response's `next`
+tokens for collections still being consumed and ignore repeated first pages
+for collections already complete.
+
+`InspectReceiptView` uses the [derivation receipt](#372-derivation-receipt-view)
+schema generation, stage variants and row encodings. Each completed receipt
+collection uses `InspectPage<T>`. This includes admission diagnostics in the
+sealed receipt. The separate live-join `diagnostics` remain bounded samples
+with observed and returned counts.
+
+The trace has a shared 64 KiB projection budget. Each receipt collection
+can spend up to 2 KiB on row encodings. Assertions use the remaining space
+after reserving the receipt and bounded diagnostic envelopes. If the next
+row cannot fit an otherwise empty page in its collection, the server
+returns `InspectRowTooLarge`. The view can be absent while derivation is
+pending. A completed empty set has an empty assertion page and its receipt.
+A settled failure may return a paged receipt with no assertion rows.
 
 Every row carries the same scoped assertion identity shape as a promoted
 hit and its recorded `schema_generation_id` as a 32-byte CBOR byte string.

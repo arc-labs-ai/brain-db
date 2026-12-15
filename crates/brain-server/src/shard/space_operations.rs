@@ -159,6 +159,7 @@ pub struct SpaceOperations {
     derivation_backlog: SpaceDerivationBacklog,
     schema_admission: Option<SchemaAdmission>,
     recall_accesses: usage::RecallAccesses,
+    memory_inspect_max_rows: brain_ops::memory_artifact::InspectPageLimit,
     #[cfg(feature = "wal-crash-test-hooks")]
     wal_sync_marker: Option<PathBuf>,
 }
@@ -406,9 +407,18 @@ impl SpaceOperations {
             derivation_backlog: SpaceDerivationBacklog::default(),
             schema_admission: None,
             recall_accesses: usage::RecallAccesses::default(),
+            memory_inspect_max_rows: Default::default(),
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
         })
+    }
+
+    pub fn with_memory_inspect_max_rows(
+        mut self,
+        maximum: brain_ops::memory_artifact::InspectPageLimit,
+    ) -> Self {
+        self.memory_inspect_max_rows = maximum;
+        self
     }
 
     pub fn with_schema_budget(mut self, budget: SchemaShardBudget) -> Self {

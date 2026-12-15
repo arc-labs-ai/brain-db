@@ -350,7 +350,7 @@ fn open_proposal(prompt: &Value, surface: &str, entities: [&str; 3]) -> Value {
 }
 
 fn assert_pinned(view: &AssertionInspectView, generation: SchemaGenerationId) {
-    assert!(!view.truncated());
+    assert!(view.assertions.next().is_none());
     assert_eq!(
         view.receipt.as_ref().unwrap().schema_generation_id,
         generation

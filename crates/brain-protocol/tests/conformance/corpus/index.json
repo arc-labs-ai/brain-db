@@ -150,6 +150,12 @@
     "payload_len": 24
   },
   {
+    "name": "req_memory_inspect_page",
+    "opcode": "0x0028",
+    "kind": "request",
+    "payload_len": 183
+  },
+  {
     "name": "req_graph_fetch",
     "opcode": "0x0163",
     "kind": "request",
@@ -309,13 +315,19 @@
     "name": "resp_memory_inspect",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 2392
+    "payload_len": 2306
+  },
+  {
+    "name": "resp_memory_inspect_page",
+    "opcode": "0x00A8",
+    "kind": "response",
+    "payload_len": 2424
   },
   {
     "name": "resp_memory_inspect_truncated",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 1797
+    "payload_len": 1711
   },
   {
     "name": "resp_graph_fetch",

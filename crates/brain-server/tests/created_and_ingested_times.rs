@@ -179,6 +179,8 @@ async fn read_clocks(
         let (_, body) = client
             .call(
                 RequestBody::MemoryInspect(MemoryInspectRequest {
+                    limit: None,
+                    cursors: Default::default(),
                     memory_id: id,
                     act_as: SPACE.act_as(SUBJECT),
                     trace: true,

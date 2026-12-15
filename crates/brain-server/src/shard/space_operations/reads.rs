@@ -142,12 +142,17 @@ impl SpaceOperations {
         request: MemoryInspectRequest,
     ) -> Result<MemoryInspectResponse, OpError> {
         caller.require(brain_metadata::api_keys::bits::RECALL, "MEMORY_INSPECT")?;
+        let memory_id = MemoryId::from_raw(request.memory_id);
+        let page = brain_ops::memory_artifact::InspectPageRequest::resolve(
+            request,
+            self.memory_inspect_max_rows,
+        )?;
         let key = self.slot_key(&caller).await?;
         let (_, read) = self
             .registry
             .acquire_read(key, self.wait_until(None), None)
             .await?;
-        let lexical = if request.trace {
+        let lexical = if page.is_some() {
             self.registry.lexical_reader().cloned()
         } else {
             None
@@ -157,10 +162,10 @@ impl SpaceOperations {
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     brain_ops::handlers::memory_inspect::inspect_resident(
-                        MemoryId::from_raw(request.memory_id),
+                        memory_id,
                         read.records(),
                         read.keys(),
-                        request.trace,
+                        page,
                         lexical.as_deref(),
                     )
                 })

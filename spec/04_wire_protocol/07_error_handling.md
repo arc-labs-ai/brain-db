@@ -94,6 +94,8 @@ The namespace failures above are deliberately **not** separately coded. Each one
 | `PredicateNotInSchema` (0x004B) | Predicate qname is not declared in the active schema for this namespace. Returned in strict mode only. |
 | `RelationTypeNotInSchema` (0x004C) | Relation type qname is not declared in the active schema for this namespace. Returned in strict mode only. |
 | `SpaceRequired` (0x004D) | A memory request is missing its space. Slug: `space_required`. |
+| `InvalidInspectCursor` (0x004F) | The cursor belongs to another memory, scope or collection, or its position is outside the collection. `details.field` names the cursor input. |
+| `InspectRowTooLarge` (0x0043) | A row exceeds the byte allowance for an empty inspection page. `details.field` names the collection. |
 | `ExactSpaceUnsupported` (0x004E) | The command is unsupported on an exact space. This includes `RELATION_CREATE` with a nonempty `properties_blob` and `RELATION_SUPERSEDE` with a nonempty `new_relation.properties_blob`. Slug: `exact_space_unsupported`. |
 
 Field-level validation is **one** code. `InvalidArgument` names the offending input in `ErrorDetails.field`, so an empty or oversize `text`, an out-of-range plan or reason budget, a `model_fingerprint` that does not match the serving embedder, a client-supplied `kind` the server will not accept, and a vector of the wrong dimension or norm all report `InvalidArgument` with the field named rather than a code apiece — a client that branched on a code per field would still have to read the field to recover. Three conditions have no code at all. A field absent from the body never reaches validation: it fails CBOR decode as `MalformedPayload`. The RECALL result cap is **clamped**, not refused, because `0` is its documented "use the server default" sentinel and the cap is a safety bound rather than a meaning the caller chose. And a strategy hint is accepted in every wire-decodable form by design, as is an edge kind: both decode infallibly, so there is no invalid value to report.
@@ -118,6 +120,7 @@ Field-level validation is **one** code. `InvalidArgument` names the offending in
 | `StreamIdInUse` | Tried to open a stream with an already-active stream_id |
 | `SubscriptionLsnTooOld` | Subscription resumption LSN is past WAL retention |
 | `CardinalityViolation` (0x0065) | RELATION_CREATE would violate the declared cardinality (`one_to_one` / `many_to_one` / `one_to_many`). The existing edge must be explicitly `RELATION_SUPERSEDE`d first. |
+| `StaleInspectCursor` (0x0067) | The memory's derivation changed after the cursor was issued. Restart the inspection without cursors. `details.field` names the cursor input. |
 | `LlmCredentialMissing` (0x0066) | The write's namespace is **known** to have no usable LLM provider credential, so the write is refused up front rather than acked. See the note below. |
 
 #### 3.7 Resource exhausted (Category: `ResourceExhausted`)
@@ -681,7 +684,10 @@ The derived ones name the constraint they come from. `RELATION_PROPERTIES_MAX_BY
 
 The policy ones are chosen, and say so. A qname's two halves intern to integer ids before any key is built, so nothing binds it; 96 bounds the registry key while covering any namespace and identifier a caller declares. A category has no storage or wire constraint at all; 64 bounds registry and renderer work. Query text's only real bound is the request frame, a thousand times wider, and a cap that large would stop bounding parser and planner work — which is the whole reason it exists.
 
-These are write-time bounds, and that is the point. `SCHEMA_GET`, `STATEMENT_GET`, `RELATION_GET` and `MEMORY_INSPECT` take no limit argument, so a stored value too large to frame makes that resource permanently unreadable with nothing the client can pass to recover it. A refused write is something the caller can retry smaller; a refused read of data already stored is not.
+These write-time bounds keep whole-resource reads frameable. The `MEMORY_INSPECT`
+limit applies to assertion and receipt collections. The base memory bundle,
+`SCHEMA_GET`, `STATEMENT_GET` and `RELATION_GET` still require frameable stored
+values.
 
 Count caps and range checks are per-op policy and stay with their handler rather than in that module: `MAX_ENTITY_ALIASES` (256) in `brain-ops::handlers::entity`, `MAX_PREDICATE_FILTER` / `MAX_KIND_FILTER` (256 each), `MAX_SESSION_FILTER` (1024) and `MAX_EXPLICIT_RETRIEVERS` (3) in `brain-ops::handlers::query`, `MAX_TXN_OPS` (1000) in `brain-ops::handlers::txn`, and `MIN_MERGE_CONFIDENCE` (0.7) in `brain-metadata::entity::merge`.
 

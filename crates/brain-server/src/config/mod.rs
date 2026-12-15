@@ -1517,6 +1517,9 @@ pub struct RetrievalConfig {
     /// [`brain_ops::DEFAULT_QUERY_EMBED_HEDGE_MS`].
     #[serde(default = "default_query_embed_hedge_ms")]
     pub query_embed_hedge_ms: u64,
+    /// Per-collection row maximum for traced MEMORY_INSPECT.
+    #[serde(default)]
+    pub memory_inspect_max_rows: brain_ops::memory_artifact::InspectPageLimit,
 }
 
 impl Default for RetrievalConfig {
@@ -1526,6 +1529,7 @@ impl Default for RetrievalConfig {
             lexical_language: default_lexical_language(),
             bm25: brain_core::Bm25Config::default(),
             query_embed_hedge_ms: default_query_embed_hedge_ms(),
+            memory_inspect_max_rows: Default::default(),
         }
     }
 }

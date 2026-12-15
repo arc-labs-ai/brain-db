@@ -32,7 +32,7 @@ use brain_metadata::relation::ops::SpaceRelation;
 use brain_metadata::{MetadataDb, RowScope};
 use brain_protocol::ops::assertion_read::{
     AdmitReceiptView, AssertionFallbackView, AssertionFillerView, AssertionInspectView,
-    AssertionValueView, ComposeReceiptView, DetectReceiptView, ReceiptRows,
+    AssertionValueView, ComposeReceiptView, DetectReceiptView, InspectPage,
 };
 use brain_protocol::{
     AuthMethod, EncodeRequest, EntityCreateRequest, EntityGetRequest, EntityResolveRequest,
@@ -697,6 +697,8 @@ async fn status(client: &mut Client, scope: Space) -> SpaceStatusResponse {
 async fn inspect(client: &mut Client, scope: Space, memory: u128) -> MemoryInspectResponse {
     let (_, reply) = client
         .call(RequestBody::MemoryInspect(MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
             memory_id: memory,
             act_as: scope.act_as(OWNER),
             trace: true,
@@ -776,9 +778,9 @@ fn assert_wire_text(value: &ciborium::value::Value, field: &str, expected: &str)
     assert_eq!(actual, Some(expected), "wire field {field}");
 }
 
-fn expect_count<T>(rows: &ReceiptRows<T>, count: usize) {
+fn expect_count<T>(rows: &InspectPage<T>, count: usize) {
     assert_eq!(rows.total() as usize, count);
-    assert_eq!(rows.returned() as usize, count);
+    assert_eq!(rows.rows().len(), count);
     assert_eq!(rows.rows().len(), count);
 }
 
@@ -901,7 +903,7 @@ async fn check_view(
     let text = case.text();
     assert_eq!(view.text, text);
     let set = asserted(view);
-    assert!(!set.truncated());
+    assert!(set.assertions.next().is_none());
     verify_findings(case, prompt, set);
     let receipt = set.receipt.as_ref().unwrap();
     let ComposeReceiptView::Completed {
@@ -929,7 +931,7 @@ async fn check_view(
         .filter(|row| row.outcome.as_deref().unwrap_or("admitted") == "admitted")
         .count();
     assert_eq!(
-        set.total_assertions() as usize,
+        set.assertions.total() as usize,
         count,
         "{}: compose {:?}, admit {:?}",
         case.oracle["id"],

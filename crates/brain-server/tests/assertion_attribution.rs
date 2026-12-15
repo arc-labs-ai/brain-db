@@ -192,7 +192,7 @@ async fn questions_remain_nested() {
     let [whether, opened, which, closed] = view.assertions() else {
         panic!("expected both question parents and their propositions: {view:?}");
     };
-    assert!(!view.truncated());
+    assert!(view.assertions.next().is_none());
     for (row, text, polarity, nested) in [
         (whether, WHETHER_PARENT, Polarity::Negative, false),
         (opened, WHETHER_CONTENT, Polarity::Positive, true),

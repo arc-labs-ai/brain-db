@@ -3350,6 +3350,8 @@ mod tests {
                 let inspect = handle
                     .dispatch_op(
                         RequestBody::MemoryInspect(MemoryInspectRequest {
+                            limit: None,
+                            cursors: Default::default(),
                             trace: false,
                             memory_id,
                             act_as: None,
@@ -3631,6 +3633,8 @@ mod tests {
                 let inspect = handle
                     .dispatch_op(
                         RequestBody::MemoryInspect(MemoryInspectRequest {
+                            limit: None,
+                            cursors: Default::default(),
                             trace: false,
                             memory_id,
                             act_as: None,
@@ -4080,6 +4084,8 @@ mod tests {
         let (handle, joiner) =
             spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder))).unwrap();
         let target = RequestBody::MemoryInspect(MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
             trace: false,
             memory_id: fixture.memory().raw(),
             act_as: None,

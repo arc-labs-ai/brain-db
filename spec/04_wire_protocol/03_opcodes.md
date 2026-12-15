@@ -41,7 +41,7 @@ The opcode is a big-endian `u16` in the frame header (bytes 4–5). The high byt
 | 0x0027 | `MEMORY_LIST_REQ` | C → S | Paginated enumeration of the caller's memories (non-ranked) |
 | 0x00A7 | `MEMORY_LIST_RESP` | S → C | Enumeration page with optional source said-at and keyset cursor |
 | 0x0028 | `MEMORY_INSPECT_REQ` | C → S | Fetch one memory's durable write-artifact bundle |
-| 0x00A8 | `MEMORY_INSPECT_RESP` | S → C | Text and artifacts. Trace adds source context and bounded assertion rows with their recorded schema generation and stage receipt. |
+| 0x00A8 | `MEMORY_INSPECT_RESP` | S → C | Text and artifacts. Trace adds source context, assertion and receipt pages, and bounded live diagnostics. |
 | 0x0029 | `MEMORY_FEEDBACK_REQ` | C → S | Report used / not-used / wrong verdicts on up to 64 recalled memories |
 | 0x00A9 | `MEMORY_FEEDBACK_RESP` | S → C | Recorded count, unknown memory ids, and the current claims evidenced by memories marked wrong |
 | 0x002A | `ENCODE_VECTOR_DIRECT_REQ` | C → S | Encode with a supplied vector and optional source context |

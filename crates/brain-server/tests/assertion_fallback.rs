@@ -142,7 +142,7 @@ async fn admission_preserves_three_fallback_levels() {
         panic!("expected all three fallback levels: {view:?}");
     };
     let receipt = view.receipt.as_ref().unwrap();
-    assert_eq!(view.total_assertions(), 3);
+    assert_eq!(view.assertions.total(), 3);
     for (row, expected) in [(declared, DECLARED), (open, OPEN), (residual, RESIDUAL)] {
         assert_eq!(row.schema_generation_id, receipt.schema_generation_id);
         assert_eq!(

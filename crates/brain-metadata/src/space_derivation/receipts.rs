@@ -8,7 +8,8 @@ use brain_core::nodes::assertion_derivation::{
 use brain_protocol::ops::assertion_read::{
     AdmissionDiagnosticView, AdmitReceiptRowView, AdmitReceiptView, AssertionReadError,
     ComposeReceiptRowView, ComposeReceiptView, DerivationReceiptView, DetectReceiptView,
-    DetectedSpanView, ReceiptRows, SlotDowngradeView, DERIVATION_RECEIPT_MAX_ROWS,
+    DetectedSpanView, InspectCollection, ReceiptRows, SlotDowngradeView,
+    DERIVATION_RECEIPT_MAX_ROWS,
 };
 
 pub fn complete_admission(
@@ -58,15 +59,53 @@ pub fn project_stage_receipt(
     receipt: &DerivationReceipt,
     limit: usize,
 ) -> Result<DerivationReceiptView, AssertionReadError> {
+    project_receipt(schema_generation_id, receipt, &mut ReceiptPrefix(limit))
+}
+
+/// Collection selection for a projection of one decoded receipt.
+pub trait ReceiptProjection {
+    type Rows<T>;
+    type Error;
+
+    fn rows<T, U: serde::Serialize>(
+        &mut self,
+        collection: InspectCollection,
+        rows: &[T],
+        project: impl FnMut(&T) -> U,
+    ) -> Result<Self::Rows<U>, Self::Error>;
+}
+
+pub type ProjectedReceipt<P> = DerivationReceiptView<
+    DetectReceiptView<<P as ReceiptProjection>::Rows<DetectedSpanView>>,
+    ComposeReceiptView<
+        <P as ReceiptProjection>::Rows<u32>,
+        <P as ReceiptProjection>::Rows<ComposeReceiptRowView>,
+    >,
+    AdmitReceiptView<
+        <P as ReceiptProjection>::Rows<AdmitReceiptRowView>,
+        <P as ReceiptProjection>::Rows<SlotDowngradeView>,
+        <P as ReceiptProjection>::Rows<AdmissionDiagnosticView>,
+    >,
+>;
+
+pub fn project_receipt<P: ReceiptProjection>(
+    schema_generation_id: SchemaGenerationId,
+    receipt: &DerivationReceipt,
+    projection: &mut P,
+) -> Result<ProjectedReceipt<P>, P::Error> {
+    use InspectCollection::*;
+
     let detect = match receipt.detect() {
         StageState::NotRun => DetectReceiptView::NotRun,
         StageState::Failed(reason) => DetectReceiptView::Failed(*reason),
         StageState::Completed(findings) => DetectReceiptView::Completed {
-            findings: project_rows(findings.as_slice(), limit, |row| DetectedSpanView {
-                id: row.id.0,
-                label: row.label.0,
-                span: row.span,
-                score: row.score,
+            findings: projection.rows(DetectFindings, findings.as_slice(), |row| {
+                DetectedSpanView {
+                    id: row.id.0,
+                    label: row.label.0,
+                    span: row.span,
+                    score: row.score,
+                }
             })?,
         },
     };
@@ -74,12 +113,14 @@ pub fn project_stage_receipt(
         StageState::NotRun => ComposeReceiptView::NotRun,
         StageState::Failed(reason) => ComposeReceiptView::Failed(*reason),
         StageState::Completed(rows) => ComposeReceiptView::Completed {
-            used: project_rows(rows.used(), limit, |id| id.0)?,
-            unused: project_rows(rows.unused(), limit, |id| id.0)?,
-            outcomes: project_rows(rows.outcomes(), limit, |row| ComposeReceiptRowView {
-                ordinal: row.ordinal,
-                outcome: row.outcome,
-                time_path: None,
+            used: projection.rows(ComposeUsed, rows.used(), |id| id.0)?,
+            unused: projection.rows(ComposeUnused, rows.unused(), |id| id.0)?,
+            outcomes: projection.rows(ComposeOutcomes, rows.outcomes(), |row| {
+                ComposeReceiptRowView {
+                    ordinal: row.ordinal,
+                    outcome: row.outcome,
+                    time_path: None,
+                }
             })?,
         },
     };
@@ -87,17 +128,21 @@ pub fn project_stage_receipt(
         StageState::NotRun => AdmitReceiptView::NotRun,
         StageState::Failed(reason) => AdmitReceiptView::Failed(*reason),
         StageState::Completed(rows) => AdmitReceiptView::Completed {
-            outcomes: project_rows(rows.outcomes(), limit, |row| AdmitReceiptRowView {
-                ordinal: row.ordinal,
-                disposition: row.disposition,
+            outcomes: projection.rows(AdmitOutcomes, rows.outcomes(), |row| {
+                AdmitReceiptRowView {
+                    ordinal: row.ordinal,
+                    disposition: row.disposition,
+                }
             })?,
-            downgrades: project_rows(rows.downgrades(), limit, |row| SlotDowngradeView {
-                ordinal: row.ordinal,
-                slot: row.slot,
-                filler: row.filler,
-                reason: row.reason,
+            downgrades: projection.rows(AdmitDowngrades, rows.downgrades(), |row| {
+                SlotDowngradeView {
+                    ordinal: row.ordinal,
+                    slot: row.slot,
+                    filler: row.filler,
+                    reason: row.reason,
+                }
             })?,
-            diagnostics: project_rows(rows.diagnostics(), limit, |row| {
+            diagnostics: projection.rows(AdmitDiagnostics, rows.diagnostics(), |row| {
                 AdmissionDiagnosticView(*row)
             })?,
         },
@@ -110,11 +155,19 @@ pub fn project_stage_receipt(
     })
 }
 
-fn project_rows<T, U>(
-    rows: &[T],
-    limit: usize,
-    project: impl FnMut(&T) -> U,
-) -> Result<ReceiptRows<U>, AssertionReadError> {
-    let returned = rows.iter().take(limit.min(DERIVATION_RECEIPT_MAX_ROWS));
-    ReceiptRows::new(returned.map(project).collect(), rows.len() as u32)
+struct ReceiptPrefix(usize);
+
+impl ReceiptProjection for ReceiptPrefix {
+    type Rows<T> = ReceiptRows<T>;
+    type Error = AssertionReadError;
+
+    fn rows<T, U: serde::Serialize>(
+        &mut self,
+        _collection: InspectCollection,
+        rows: &[T],
+        project: impl FnMut(&T) -> U,
+    ) -> Result<ReceiptRows<U>, AssertionReadError> {
+        let returned = rows.iter().take(self.0.min(DERIVATION_RECEIPT_MAX_ROWS));
+        ReceiptRows::new(returned.map(project).collect(), rows.len() as u32)
+    }
 }

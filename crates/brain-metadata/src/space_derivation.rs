@@ -104,7 +104,7 @@ pub use documents::{
     bounded_source_documents, erase_derived_search_documents, read_derived_search_document,
     read_space_search_documents, DerivedDocumentKind, DerivedDocumentPath, DerivedSearchDocument,
 };
-pub use receipts::project_derivation_receipt;
+pub use receipts::{project_derivation_receipt, project_receipt, ReceiptProjection};
 pub use requeue::{
     apply_schema_page, apply_space_derivation_requeue, preview_schema_page,
     preview_space_derivation_requeue, DerivationRequeue, DerivationRequeueError,
@@ -2479,6 +2479,45 @@ pub fn read_failed_derivation_receipt(
     limit: usize,
 ) -> Result<Option<brain_protocol::ops::assertion_read::DerivationReceiptView>, SpaceDerivationError>
 {
+    read_failed_derivation(txn, identity, scope, row, keys)?
+        .map(|failed| {
+            receipts::project_stage_receipt(failed.schema_generation(), failed.receipt(), limit)
+        })
+        .transpose()
+        .map_err(|_| SpaceDerivationCorruption::ReceiptEncoding.into())
+}
+
+/// A terminal failed derivation for the memory's current source revision.
+pub struct FailedDerivationRead {
+    publication: Lsn,
+    failed: Arc<FailedDerivation>,
+}
+
+impl FailedDerivationRead {
+    pub const fn publication(&self) -> Lsn {
+        self.publication
+    }
+
+    pub fn schema_generation(&self) -> SchemaGenerationId {
+        self.failed.schema_generation_id
+    }
+
+    pub fn generation(&self) -> DerivationGeneration {
+        self.failed.key.generation()
+    }
+
+    pub fn receipt(&self) -> &DerivationReceipt {
+        &self.failed.receipt
+    }
+}
+
+pub fn read_failed_derivation(
+    txn: &ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    row: &MemoryMetadata,
+    keys: &dyn SubjectDataKeys,
+) -> Result<Option<FailedDerivationRead>, SpaceDerivationError> {
     if identity.space() != scope.space()
         || !row.is_active()
         || !scope.owns(row.namespace_id, row.space_id_bytes)
@@ -2494,7 +2533,7 @@ pub fn read_failed_derivation_receipt(
     let Some(stored) = table.get(memory_id.to_be_bytes())? else {
         return Ok(None);
     };
-    let (_, derived_at, sealed) = stored.value();
+    let (publication, derived_at, sealed) = stored.value();
     let derivation = SpaceDerivation::open(
         identity,
         scope.namespace(),
@@ -2513,9 +2552,10 @@ pub fn read_failed_derivation_receipt(
     if failed.source_revision != row.encoded_at_lsn {
         return Ok(None);
     }
-    receipts::project_stage_receipt(failed.schema_generation_id, &failed.receipt, limit)
-        .map(Some)
-        .map_err(|_| SpaceDerivationCorruption::ReceiptEncoding.into())
+    Ok(Some(FailedDerivationRead {
+        publication: Lsn(publication),
+        failed,
+    }))
 }
 
 pub fn discard_failed_derivation_receipt(

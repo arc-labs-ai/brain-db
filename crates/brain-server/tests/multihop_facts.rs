@@ -177,6 +177,8 @@ async fn boot(data: &Path, provider: &Provider) -> (Server, Client) {
 async fn inspect(client: &mut Client, space: Space, source: u128, trace: bool) -> ResponseBody {
     client
         .call(RequestBody::MemoryInspect(MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
             memory_id: source,
             act_as: space.act_as(OWNER),
             trace,
@@ -766,8 +768,8 @@ async fn fact_has_entity_subject_and_evidence_span() {
     let set = &before[0].1;
     let projection = extracted_inspection.assertion_inspect.as_ref().unwrap();
     assert_receipt_projection(projection, set);
-    assert_eq!(projection.total_assertions(), 1);
-    assert!(!projection.truncated());
+    assert_eq!(projection.assertions.total(), 1);
+    assert!(projection.assertions.next().is_none());
     let [assertion] = projection.assertions() else {
         panic!("expected the assertion that produced the extracted fact");
     };
@@ -938,7 +940,7 @@ fn assert_receipt_projection(projection: &AssertionInspectView, set: &AssertionS
     let view = projection.receipt.as_ref().expect("projected receipt");
     assert_eq!(view.schema_generation_id, set.schema_generation_id());
     assert_eq!(
-        projection.total_assertions() as usize,
+        projection.assertions.total() as usize,
         set.assertions().len()
     );
     for (projected, stored) in projection.assertions().iter().zip(set.rows()) {
@@ -967,12 +969,18 @@ fn assert_receipt_projection(projection: &AssertionInspectView, set: &AssertionS
 
     assert_eq!(compose.total() as usize, stored_compose.outcomes().len());
     assert_eq!(admit.total() as usize, stored_admit.outcomes().len());
-    let returned = stored_admit
-        .outcomes()
-        .len()
-        .min(DERIVATION_RECEIPT_MAX_ROWS);
-    assert_eq!(compose.returned() as usize, returned);
-    assert_eq!(admit.returned() as usize, returned);
+    for (returned, total, has_next) in [
+        (
+            compose.returned(),
+            compose.total(),
+            compose.next().is_some(),
+        ),
+        (admit.returned(), admit.total(), admit.next().is_some()),
+    ] {
+        assert!(returned as usize <= DERIVATION_RECEIPT_MAX_ROWS);
+        assert!(returned > 0 || total == 0);
+        assert_eq!(has_next, returned < total);
+    }
     for (row, stored) in compose.rows().iter().zip(stored_compose.outcomes()) {
         assert_eq!((row.ordinal, row.outcome), (stored.ordinal, stored.outcome));
     }
@@ -1216,7 +1224,7 @@ async fn extraction_receipt_records_every_dropped_candidate() {
     }
 
     assert_receipt_projection(&empty_view, &stored[1].1);
-    assert_eq!(empty_view.total_assertions(), 0);
+    assert_eq!(empty_view.assertions.total(), 0);
     let empty_receipt = empty_view.receipt.as_ref().unwrap();
     assert!(
         matches!(&empty_receipt.compose, ComposeReceiptView::Completed { outcomes, .. } if outcomes.total() == 0)

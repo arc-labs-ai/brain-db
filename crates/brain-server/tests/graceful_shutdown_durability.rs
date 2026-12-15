@@ -268,6 +268,8 @@ async fn recall_ids(client: &mut TcpStream, stream_id: u32, cue: &str) -> Vec<u1
 /// do with whether the bytes are on disk.
 async fn inspect_found(client: &mut TcpStream, stream_id: u32, memory_id: u128) -> bool {
     let req = MemoryInspectRequest {
+        limit: None,
+        cursors: Default::default(),
         trace: false,
         memory_id,
         act_as: None,

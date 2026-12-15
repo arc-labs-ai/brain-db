@@ -504,6 +504,8 @@ impl Client {
     async fn inspect(&mut self, memory_id: u128) -> ResponseBody {
         self.call(
             RequestBody::MemoryInspect(MemoryInspectRequest {
+                limit: None,
+                cursors: Default::default(),
                 memory_id,
                 act_as: act_as(TARGET),
                 trace: true,
@@ -753,7 +755,7 @@ fn candidate(prompt: &Value, predicate: &str, polarity: Polarity) -> Option<Valu
 }
 
 async fn wait_view(client: &mut Client, memory: u128) -> AssertionInspectView {
-    wait_inspect(client, memory, |view| view.total_assertions() > 0).await
+    wait_inspect(client, memory, |view| view.assertions.total() > 0).await
 }
 
 async fn wait_inspect(
@@ -927,8 +929,8 @@ async fn schema_rederivation_replaces_assertions_atomically() {
             if view != old {
                 let rows = view.assertions();
                 assert_eq!(rows.len(), 2, "{view:?}");
-                assert_eq!(view.total_assertions(), 2);
-                assert!(!view.truncated());
+                assert_eq!(view.assertions.total(), 2);
+                assert!(view.assertions.next().is_none());
                 for ((row, id), surface) in rows.iter().zip(predicate_ids).zip(["fastens", "joins"])
                 {
                     assert_eq!(row.schema_generation_id, latest_generation);
@@ -1098,8 +1100,8 @@ async fn restart_distinguishes_a_hint_from_a_synced_activation() {
     let old = wait_inspect(&mut client, memory, |view| view.receipt.is_some()).await;
     let second = client.encode(TARGET, "M77 fastens N78").await;
     let second_old = wait_inspect(&mut client, second, |view| view.receipt.is_some()).await;
-    assert_eq!(old.total_assertions(), 0);
-    assert_eq!(second_old.total_assertions(), 0);
+    assert_eq!(old.assertions.total(), 0);
+    assert_eq!(second_old.assertions.total(), 0);
     let original = client.status(TARGET).await;
     assert_eq!(original.state(), SchemaRederivationState::Idle);
     let records = schema_records(root.path());
@@ -1149,8 +1151,8 @@ async fn restart_distinguishes_a_hint_from_a_synced_activation() {
     assert_eq!(complete.pending(), 0);
     assert_eq!(complete.failed(), 0);
     let replaced = client.view(memory).await.unwrap();
-    assert_eq!(replaced.total_assertions(), 1);
-    assert_eq!(client.view(second).await.unwrap().total_assertions(), 1);
+    assert_eq!(replaced.assertions.total(), 1);
+    assert_eq!(client.view(second).await.unwrap().assertions.total(), 1);
     assert_eq!(
         replaced.receipt.as_ref().unwrap().schema_generation_id,
         complete.schema_generation_id()
@@ -1194,8 +1196,8 @@ async fn exhausted_provider_work_is_visible_before_and_after_drainage() {
     let old_failure = wait_inspect(&mut client, failure, |view| view.receipt.is_some()).await;
     let success = client.encode(TARGET, "R97 fastens S98").await;
     let old_success = wait_inspect(&mut client, success, |view| view.receipt.is_some()).await;
-    assert_eq!(old_failure.total_assertions(), 0);
-    assert_eq!(old_success.total_assertions(), 0);
+    assert_eq!(old_failure.assertions.total(), 0);
+    assert_eq!(old_success.assertions.total(), 0);
     assert!(failure < success);
 
     let schema = client

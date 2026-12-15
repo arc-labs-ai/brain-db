@@ -734,7 +734,7 @@ subject, a canonical predicate and typed object, and at least one live scoped
 citation. Pending subjects and occurrence, relationship and generated-question
 search documents occupy no list positions. Use opt-in
 [`MEMORY_INSPECT`](05_frame_layouts.md#28-memory_inspect_req-0x28) on the source memory
-for cited occurrence and relationship documents and their mention provenance.
+for bounded samples of cited occurrence and relationship documents and their mention provenance.
 The list uses the existing `StatementView.evidence` memory reference projection.
 
 #### Request — `StatementListRequest`

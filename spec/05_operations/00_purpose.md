@@ -25,7 +25,7 @@ These are:
 - **FORGET** — delete a memory.
 - **LINK** / **UNLINK** — create or remove edges between memories.
 - **MEMORY_LIST** — enumerate what is stored, paginated, without ranking.
-- **MEMORY_INSPECT** — one memory's write-artifact bundle.
+- **MEMORY_INSPECT** — one memory's write-artifact bundle, with assertion and receipt pages when traced.
 - **GRAPH_FETCH** — paginated export of the typed graph.
 - **MATERIALIZE_PROCEDURAL** — render the subject's current textual preferences as one system-prompt block.
 - **SPACE_CREATE / SPACE_LIST / SPACE_DELETE**, **SESSION_CREATE / SESSION_LIST / SESSION_DELETE** — tenancy, on the data plane.

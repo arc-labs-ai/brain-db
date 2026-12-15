@@ -606,6 +606,7 @@ dependencies = [
 name = "brain-protocol"
 version = "0.4.3"
 dependencies = [
+ "blake3",
  "brain-core",
  "bytemuck",
  "ciborium",

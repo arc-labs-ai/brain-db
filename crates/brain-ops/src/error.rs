@@ -75,6 +75,21 @@ pub enum OpError {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
+    #[error("inspect cursor is invalid for {}", collection.field())]
+    InvalidInspectCursor {
+        collection: brain_protocol::ops::assertion_read::InspectCollection,
+    },
+
+    #[error("inspect cursor is stale for {}", collection.field())]
+    StaleInspectCursor {
+        collection: brain_protocol::ops::assertion_read::InspectCollection,
+    },
+
+    #[error("inspect row exceeds the page byte budget for {}", collection.field())]
+    InspectRowTooLarge {
+        collection: brain_protocol::ops::assertion_read::InspectCollection,
+    },
+
     /// The request has no effective space.
     #[error("request requires a space")]
     SpaceRequired,
@@ -343,6 +358,9 @@ pub enum OpError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
     InvalidRequest,
+    InvalidInspectCursor,
+    StaleInspectCursor,
+    InspectRowTooLarge,
     SpaceRequired,
     ExactSpaceUnsupported,
     NotFound,
@@ -476,6 +494,9 @@ impl OpError {
             | Self::InvalidField { .. }
             | Self::TooManyMemories
             | Self::SchemaConflict { .. } => ErrorCode::InvalidRequest,
+            Self::InvalidInspectCursor { .. } => ErrorCode::InvalidInspectCursor,
+            Self::StaleInspectCursor { .. } => ErrorCode::StaleInspectCursor,
+            Self::InspectRowTooLarge { .. } => ErrorCode::InspectRowTooLarge,
             Self::SpaceRequired => ErrorCode::SpaceRequired,
             Self::ExactSpaceUnsupported(_) => ErrorCode::ExactSpaceUnsupported,
             Self::NotFound { what, .. } => not_found_code(what),
@@ -580,6 +601,9 @@ impl OpError {
             Self::ExecError(ExecError::StoreAdmission(cause)) => Some(cause.to_string()),
             Self::ExecError(ExecError::WriterFailed(writer)) => writer_server_detail(writer),
             Self::InvalidRequest(_)
+            | Self::InvalidInspectCursor { .. }
+            | Self::StaleInspectCursor { .. }
+            | Self::InspectRowTooLarge { .. }
             | Self::SpaceRequired
             | Self::ExactSpaceUnsupported(_)
             | Self::InvalidField { .. }

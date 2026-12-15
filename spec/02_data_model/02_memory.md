@@ -417,6 +417,16 @@ Runtime shard id is bounded at 65,535 shards per cluster. This is a soft cap; if
 
 The wire formats use big-endian byte order. Storage uses host byte order and restore requires the same architecture.
 
+### 7.8 Inspect assertion pages
+
+Traced native [`MEMORY_INSPECT`](../04_wire_protocol/05_frame_layouts.md#63-memory_inspect_resp-0xa8)
+returns the memory's published assertions in ordinal order and pages the
+row collections from the sealed derivation receipt. Each page carries the
+collection total and a continuation when more rows remain. The continuation
+is scoped to the memory and its published derivation. A new publication or
+source revision requires a fresh inspection. Live-join occurrence,
+relationship and posting diagnostics are bounded samples.
+
 ## 8. Provenance
 
 Two fields track where a memory came from:

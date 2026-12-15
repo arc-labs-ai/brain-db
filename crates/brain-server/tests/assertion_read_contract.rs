@@ -7,9 +7,10 @@ mod support_harness;
 use std::path::Path;
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmitReceiptRow, AdmitRows, AssertionId, AssertionSetRows,
-    ComposeDisposition, ComposeReceiptRow, ComposeRows, DerivationGeneration, DerivationKey,
-    DerivationReceipt, DetectFindings, SchemaGenerationId, StageState,
+    AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition, AdmitReceiptRow, AdmitRows,
+    AssertionId, AssertionSetRows, ComposeDisposition, ComposeReceiptRow, ComposeRows,
+    DerivationGeneration, DerivationKey, DerivationReceipt, DetectFindings, DetectedSpan,
+    DetectionLabelId, DowngradeReason, SchemaGenerationId, SlotDowngrade, SpanId, StageState,
 };
 use brain_core::nodes::relation::{GenericRelationSlot, RelationQualification};
 use brain_core::nodes::statement::EvidenceSpan;
@@ -17,7 +18,7 @@ use brain_core::nodes::{
     AnchorRelation, Assertion, AssertionKind, AssertionParts, AssertionPredicate, AssertionTime,
     AssertionTimeBound, AssertionTimeBounds, Circumstance, Citation, CitedValue, CreatedAt,
     Fallback, Modality as AssertionModality, Polarity as AssertionPolarity, PredicateResolution,
-    Recurrence, Role, SourceContext, SourceContextParts, TimeAnchor, Value, Zone,
+    Recurrence, Role, SourceContext, SourceContextParts, StructuralSlot, TimeAnchor, Value, Zone,
 };
 use brain_core::nodes::{
     EventContribution, EventId, EventIdentity, EventParticipant, EventRecord, EventRole,
@@ -42,7 +43,8 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::ops::assertion_read::{
-    AssertionValueView, CreatedAtView, ASSERTION_INSPECT_MAX_ROWS,
+    AdmitReceiptView, AssertionInspectView, AssertionValueView, ComposeReceiptView, CreatedAtView,
+    DetectReceiptView, InspectCursor, InspectCursors, InspectPage, ASSERTION_INSPECT_MAX_ROWS,
 };
 use brain_protocol::ops::graph::GraphEdgeKindWire;
 use brain_protocol::ops::memory::{
@@ -51,7 +53,7 @@ use brain_protocol::ops::memory::{
 };
 use brain_protocol::ops::relation::RelationIdentity;
 use brain_protocol::{
-    EncodeRequest, EncodeResponse, EntityTypeListRequest, EvidenceRefWire, Frame,
+    EncodeRequest, EncodeResponse, EntityTypeListRequest, ErrorCodeWire, EvidenceRefWire, Frame,
     GraphFetchRequest, MemoryInspectRequest, MemoryListRequest, Opcode, RelationGetRequest,
     RelationListFromRequest, RelationListToRequest, RelationTraverseRequest, RelationView,
     RequestBody, ResponseBody, SchemaScope, SchemaUploadRequest, SpaceStatusRequest,
@@ -62,7 +64,8 @@ use brain_storage::wal::Lsn;
 use ciborium::value::Value as Cbor;
 use redb::ReadableTable;
 use support_derived::{
-    active_records, namespace_paths, read_one_frame, Client, FLAG_EOS, POLL_DEADLINE, POLL_INTERVAL,
+    active_records, namespace_paths, read_one_frame, Client, Space, FLAG_EOS, POLL_DEADLINE,
+    POLL_INTERVAL,
 };
 use support_exchange::{exchange, hit, recall, request, SESSION, SPACE, SUBJECT};
 use support_harness::Server;
@@ -890,10 +893,11 @@ fn admitted_receipt(ids: &[AssertionId]) -> DerivationReceipt {
 
 const UNSTRUCTURED_TURN: &str = "The relay report is filed.";
 
-fn seed_truncated_inspection(
+fn seed_inspection_pages(
     path: &Path,
     encoded: &EncodeResponse,
     schema: SchemaGenerationId,
+    generation: u64,
 ) -> Vec<AssertionId> {
     let memory = MemoryId::from_raw(encoded.memory_id);
     let (identity, db) = fixture_records(path);
@@ -905,7 +909,7 @@ fn seed_truncated_inspection(
         .unwrap()
         .unwrap()
         .value();
-    let key = DerivationKey::new(memory, DerivationGeneration::new(7).unwrap()).unwrap();
+    let key = DerivationKey::new(memory, DerivationGeneration::new(generation).unwrap()).unwrap();
     let ids: Vec<_> = (1..=ASSERTION_INSPECT_MAX_ROWS as u32 + 1)
         .map(|ordinal| key.assertion_id(ordinal))
         .collect();
@@ -944,13 +948,67 @@ fn seed_truncated_inspection(
         })
         .collect();
     let lsn = encoded.lsn;
-    let set = AssertionSetRows::new(key, lsn, schema, assertions, admitted_receipt(&ids)).unwrap();
+    let set =
+        AssertionSetRows::new(key, lsn, schema, assertions, paged_receipt(&ids, span)).unwrap();
     let keys = fixture_payload_keys(path, identity, row.subject());
     SpaceAssertionTable::for_generation(identity, memory.namespace(), &keys)
         .put(&txn, &set, row.subject(), Lsn(lsn))
         .expect("store bounded inspection fixture");
     txn.commit().unwrap();
     ids
+}
+
+fn paged_receipt(ids: &[AssertionId], span: Span) -> DerivationReceipt {
+    let count = ids.len() as u32;
+    let findings = (0..count * 2)
+        .map(|id| DetectedSpan {
+            id: SpanId(id),
+            label: DetectionLabelId(id as u16),
+            span,
+            score: 0.5,
+        })
+        .collect();
+    let compose = ComposeRows::new(
+        (0..count).map(SpanId).collect(),
+        (count..count * 2).map(SpanId).collect(),
+        ids.iter()
+            .map(|id| ComposeReceiptRow {
+                ordinal: id.ordinal(),
+                outcome: ComposeDisposition::Decoded,
+            })
+            .collect(),
+    )
+    .unwrap();
+    let admit = AdmitRows::new(
+        ids.iter()
+            .map(|id| AdmitReceiptRow {
+                ordinal: id.ordinal(),
+                disposition: AdmissionDisposition::Admitted(*id),
+            })
+            .collect(),
+        ids.iter()
+            .map(|id| SlotDowngrade {
+                ordinal: id.ordinal(),
+                slot: StructuralSlot::Object,
+                filler: 0,
+                reason: DowngradeReason::MissingEntityEvidence,
+            })
+            .collect(),
+        ids.iter()
+            .map(|id| AdmissionDiagnostic {
+                ordinal: id.ordinal(),
+                kind: AdmissionDiagnosticKind::DeclaredValueMismatch,
+                path: None,
+            })
+            .collect(),
+    )
+    .unwrap();
+    DerivationReceipt::new(
+        StageState::Completed(DetectFindings::new(findings).unwrap()),
+        StageState::Completed(compose),
+        StageState::Completed(admit),
+    )
+    .unwrap()
 }
 
 async fn send_native(
@@ -1205,13 +1263,15 @@ async fn native_assertion_read_contract() {
         actor,
         &[(source.memory_id, heron, POSITIVE_ACTUAL)],
     );
-    let truncated_ids = seed_truncated_inspection(data.path(), &neighbour, schema);
+    let truncated_ids = seed_inspection_pages(data.path(), &neighbour, schema, 7);
     let (server, mut client) = boot(data.path()).await;
     let mut native = connect_native(&server).await;
     let (raw, answer) = native_read(
         &mut native,
         1,
         RequestBody::MemoryInspect(MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
             memory_id: source.memory_id,
             act_as: SPACE.act_as(SUBJECT),
             trace: true,
@@ -1225,10 +1285,8 @@ async fn native_assertion_read_contract() {
     let record = inspected.artifact.record.expect("inspected memory record");
     assert_eq!(record.created_at, Some((&created_at).into()));
     assert_eq!(record.ingested_at, source.ingested_at);
-    let raw_rows = field(field(&raw, "assertion_inspect").unwrap(), "assertions")
-        .unwrap()
-        .as_array()
-        .unwrap();
+    let assertion_page = field(field(&raw, "assertion_inspect").unwrap(), "assertions").unwrap();
+    let raw_rows = field(assertion_page, "rows").unwrap().as_array().unwrap();
     assert_eq!(raw_rows.len(), 2);
     for (row, id) in raw_rows.iter().zip(ids) {
         wire_assertion_id(field(row, "assertion_id").unwrap(), id);
@@ -1244,8 +1302,8 @@ async fn native_assertion_read_contract() {
             .collect::<Vec<_>>(),
         ids
     );
-    assert_eq!(inspection.total_assertions(), 2);
-    assert!(!inspection.truncated());
+    assert_eq!(inspection.assertions.total(), 2);
+    assert!(inspection.assertions.next().is_none());
     let winning_assertion = &inspection.assertions()[1];
     assert_eq!(winning_assertion.schema_generation_id, schema);
     let [subject, object] = winning_assertion.roles() else {
@@ -1277,6 +1335,8 @@ async fn native_assertion_read_contract() {
         &mut native,
         3,
         RequestBody::MemoryInspect(MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
             memory_id: source.memory_id,
             act_as: selector.clone(),
             trace: false,
@@ -1295,6 +1355,8 @@ async fn native_assertion_read_contract() {
         &mut native,
         5,
         RequestBody::MemoryInspect(MemoryInspectRequest {
+            limit: None,
+            cursors: Default::default(),
             memory_id: neighbour.memory_id,
             act_as: selector.clone(),
             trace: true,
@@ -1307,8 +1369,8 @@ async fn native_assertion_read_contract() {
     let truncated = truncated
         .assertion_inspect
         .expect("bounded assertion inspection");
-    assert!(truncated.truncated());
-    assert_eq!(truncated.total_assertions() as usize, truncated_ids.len());
+    assert!(truncated.assertions.next().is_some());
+    assert_eq!(truncated.assertions.total() as usize, truncated_ids.len());
     assert!(!truncated.assertions().is_empty());
     assert!(truncated.assertions().len() <= ASSERTION_INSPECT_MAX_ROWS);
     assert_eq!(
@@ -1594,6 +1656,236 @@ async fn native_assertion_read_contract() {
     };
     assert_eq!(refused.code, brain_protocol::ErrorCodeWire::InvalidArgument);
 
+    drop(client);
+    server.stop().await;
+}
+
+fn inspect_request(
+    memory_id: u128,
+    space: Space,
+    limit: u32,
+    cursors: InspectCursors,
+) -> MemoryInspectRequest {
+    MemoryInspectRequest {
+        memory_id,
+        act_as: space.act_as(SUBJECT),
+        trace: true,
+        limit: Some(limit),
+        cursors: (!cursors.is_empty()).then(|| Box::new(cursors)),
+    }
+}
+
+async fn read_inspect_page(
+    client: &mut Client,
+    request: MemoryInspectRequest,
+) -> AssertionInspectView {
+    let (_, response) = client.call(RequestBody::MemoryInspect(request)).await;
+    let ResponseBody::MemoryInspect(inspected) = response else {
+        panic!("{response:?}");
+    };
+    inspected.assertion_inspect.expect("settled inspection")
+}
+
+fn collect_page<T>(
+    values: &mut Vec<u32>,
+    page: &InspectPage<T>,
+    value: impl Fn(&T) -> u32,
+) -> Option<InspectCursor> {
+    if values.len() == page.total() as usize {
+        return None;
+    }
+    assert!((1..=11).contains(&page.rows().len()));
+    values.extend(page.rows().iter().map(value));
+    assert_eq!(page.next().is_none(), values.len() == page.total() as usize);
+    page.next()
+}
+
+#[tokio::test]
+async fn inspect_pages_every_sealed_collection_once_in_ordinal_order() {
+    let data = tempfile::tempdir().unwrap();
+    let (server, mut client) = boot(data.path()).await;
+    let (schema, _) = install_schema(&server, &mut client).await;
+    let memory = encode(&mut client, UNSTRUCTURED_TURN, None).await;
+    drop(client);
+    server.stop().await;
+    let ids = seed_inspection_pages(data.path(), &memory, schema, 7);
+    let count = ids.len() as u32;
+    let (server, mut client) = boot(data.path()).await;
+
+    let mut cursors = InspectCursors::default();
+    let [mut assertions, mut findings, mut used, mut unused, mut compose, mut admit, mut downgrades, mut diagnostics] =
+        std::array::from_fn(|_| Vec::new());
+    for _ in 0..count * 2 {
+        let view = read_inspect_page(
+            &mut client,
+            inspect_request(memory.memory_id, SPACE, 11, cursors),
+        )
+        .await;
+        assert_eq!(view.assertions.total(), count);
+        let receipt = view.receipt.as_ref().unwrap();
+        let DetectReceiptView::Completed { findings: detected } = &receipt.detect else {
+            panic!("missing detection: {receipt:?}");
+        };
+        let ComposeReceiptView::Completed {
+            used: used_page,
+            unused: unused_page,
+            outcomes: composed,
+        } = &receipt.compose
+        else {
+            panic!("missing composition: {receipt:?}");
+        };
+        let AdmitReceiptView::Completed {
+            outcomes: admitted,
+            downgrades: downgraded,
+            diagnostics: diagnosed,
+        } = &receipt.admit
+        else {
+            panic!("missing admission: {receipt:?}");
+        };
+        cursors = InspectCursors {
+            assertions: collect_page(&mut assertions, &view.assertions, |row| {
+                row.assertion_id.ordinal()
+            }),
+            detect_findings: collect_page(&mut findings, detected, |row| row.id),
+            compose_used: collect_page(&mut used, used_page, |row| *row),
+            compose_unused: collect_page(&mut unused, unused_page, |row| *row),
+            compose_outcomes: collect_page(&mut compose, composed, |row| row.ordinal),
+            admit_outcomes: collect_page(&mut admit, admitted, |row| row.ordinal),
+            admit_downgrades: collect_page(&mut downgrades, downgraded, |row| row.ordinal),
+            admit_diagnostics: collect_page(&mut diagnostics, diagnosed, |row| row.0.ordinal),
+        };
+        if cursors.is_empty() {
+            break;
+        }
+    }
+    assert!(cursors.is_empty());
+    let ordinals = ids.iter().map(|id| id.ordinal()).collect::<Vec<_>>();
+    for rows in [assertions, compose, admit, downgrades, diagnostics] {
+        assert_eq!(rows, ordinals);
+    }
+    assert_eq!(findings, (0..count * 2).collect::<Vec<_>>());
+    assert_eq!(used, (0..count).collect::<Vec<_>>());
+    assert_eq!(unused, (count..count * 2).collect::<Vec<_>>());
+    drop(client);
+    server.stop().await;
+}
+
+async fn expect_inspect_error(
+    client: &mut Client,
+    request: MemoryInspectRequest,
+    expected: ErrorCodeWire,
+    field: &str,
+) {
+    let (_, reply) = client.call(RequestBody::MemoryInspect(request)).await;
+    let ResponseBody::Error(error) = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(error.code, expected);
+    assert_eq!(error.details.unwrap().field.as_deref(), Some(field));
+}
+
+#[tokio::test]
+async fn inspect_refuses_foreign_swapped_and_stale_cursors_and_clamps_the_limit() {
+    const OTHER: Space = Space::new(SPACE.namespace, "other_dialogue");
+    let data = tempfile::tempdir().unwrap();
+    let (server, mut client) = boot(data.path()).await;
+    let (schema, _) = install_schema(&server, &mut client).await;
+    let source = encode(&mut client, UNSTRUCTURED_TURN, None).await;
+    let neighbour = encode(&mut client, "A different memory in the same space.", None).await;
+    client.create_space(OTHER, SUBJECT).await;
+    let foreign = support_exchange::encode(
+        &mut client,
+        OTHER,
+        SUBJECT,
+        SESSION,
+        "Foreign memory.",
+        None,
+    )
+    .await;
+    drop(client);
+    server.stop().await;
+    seed_inspection_pages(data.path(), &source, schema, 7);
+
+    let (server, mut client) = boot(data.path()).await;
+    let first = read_inspect_page(
+        &mut client,
+        inspect_request(source.memory_id, SPACE, u32::MAX, Default::default()),
+    )
+    .await;
+    assert!(first.assertions.rows().len() <= ASSERTION_INSPECT_MAX_ROWS);
+    let cursor = first.assertions.next().expect("clamped to a partial page");
+    let resume = InspectCursors {
+        assertions: Some(cursor),
+        ..Default::default()
+    };
+    for (memory, space) in [(neighbour.memory_id, SPACE), (foreign, OTHER)] {
+        expect_inspect_error(
+            &mut client,
+            inspect_request(memory, space, 1, resume),
+            ErrorCodeWire::InvalidInspectCursor,
+            "cursors.assertions",
+        )
+        .await;
+    }
+    expect_inspect_error(
+        &mut client,
+        inspect_request(
+            source.memory_id,
+            SPACE,
+            1,
+            InspectCursors {
+                detect_findings: Some(cursor),
+                ..Default::default()
+            },
+        ),
+        ErrorCodeWire::InvalidInspectCursor,
+        "cursors.detect_findings",
+    )
+    .await;
+    expect_inspect_error(
+        &mut client,
+        inspect_request(source.memory_id, SPACE, 0, Default::default()),
+        ErrorCodeWire::InvalidArgument,
+        "limit",
+    )
+    .await;
+
+    let mut native = connect_native(&server).await;
+    let mut payload = support_harness::operation_payload(
+        &RequestBody::MemoryInspect(inspect_request(source.memory_id, SPACE, 1, resume)),
+        None,
+    );
+    // The request ends in the cursor bytes. Corrupt the integrity tag.
+    *payload.last_mut().unwrap() ^= 1;
+    let reply = send_native(&mut native, 1, Opcode::MemoryInspectReq, payload).await;
+    let decoded = ResponseBody::decode(
+        Opcode::Error,
+        support_harness::operation_response(&reply.payload),
+    )
+    .unwrap();
+    let ResponseBody::Error(error) = decoded else {
+        panic!("{decoded:?}");
+    };
+    assert_eq!(error.code, ErrorCodeWire::MalformedPayload);
+    drop(native);
+    drop(client);
+    server.stop().await;
+
+    seed_inspection_pages(data.path(), &source, schema, 8);
+    let (server, mut client) = boot(data.path()).await;
+    let fresh = read_inspect_page(
+        &mut client,
+        inspect_request(source.memory_id, SPACE, 1, Default::default()),
+    )
+    .await;
+    assert_eq!(fresh.assertions()[0].assertion_id.generation().get(), 8);
+    expect_inspect_error(
+        &mut client,
+        inspect_request(source.memory_id, SPACE, 1, resume),
+        ErrorCodeWire::StaleInspectCursor,
+        "cursors.assertions",
+    )
+    .await;
     drop(client);
     server.stop().await;
 }

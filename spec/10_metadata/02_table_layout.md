@@ -245,8 +245,9 @@ it runs under reserved a fresh MemoryId and so has no bundle to preserve:
   graph projection with the set. The edge workers merge their memory edges
   into the artifact separately.
 
-So `MEMORY_INSPECT` returns `found = true` with the sync fields immediately,
-and the graph fills in as the workers settle.
+`MEMORY_INSPECT` returns the sync fields immediately. The graph fills in as
+workers settle. Traced inspection reads [assertion and receipt pages](../04_wire_protocol/05_frame_layouts.md#63-memory_inspect_resp-0xa8)
+from the published derivation in the authorized records snapshot.
 
 **Lifecycle.** The bundle's derived graph and the memory's stored embedding are
 recoverable information about the memory, so both rows are purged alongside the
