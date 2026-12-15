@@ -23,6 +23,50 @@ impl SpaceDerivationAdapter {
 }
 
 impl SpaceDerivationPort for SpaceDerivationAdapter {
+    fn collect_post_timings(
+        &self,
+        target: SpaceDerivationTarget,
+        memory: MemoryId,
+        source_revision: u64,
+        cycle: &brain_core::derivation_timing::Cycle,
+    ) {
+        if let Ok(key) = super::SlotKey::new(target.namespace(), target.space()) {
+            self.owner
+                .derivation_timing
+                .post_stages((key, memory, source_revision), cycle);
+        }
+    }
+
+    fn observe_pipeline(
+        &self,
+        target: SpaceDerivationTarget,
+        memory: MemoryId,
+        source_revision: u64,
+        attempt: &brain_core::derivation_timing::Attempt,
+        usage: [u64; 4],
+    ) {
+        if let Ok(key) = super::SlotKey::new(target.namespace(), target.space()) {
+            self.owner
+                .derivation_timing
+                .pipeline((key, memory, source_revision), attempt, usage);
+        }
+    }
+
+    fn observe_stage(
+        &self,
+        target: SpaceDerivationTarget,
+        memory: MemoryId,
+        source_revision: u64,
+        stage: brain_core::derivation_timing::Stage,
+        sample: brain_core::derivation_timing::Sample,
+    ) {
+        if let Ok(key) = super::SlotKey::new(target.namespace(), target.space()) {
+            self.owner
+                .derivation_timing
+                .save((key, memory, source_revision), stage, sample);
+        }
+    }
+
     fn pending_spaces<'a>(
         &'a self,
         limit: NonZeroUsize,

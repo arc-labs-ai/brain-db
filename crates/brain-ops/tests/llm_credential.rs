@@ -819,30 +819,23 @@ fn a_dialect_this_build_cannot_frame_is_refused() {
 /// A key is never sent over a connection anything on the path can read. The
 /// loopback is the exception, because that is a local engine.
 #[test]
-fn a_cleartext_endpoint_off_the_loopback_is_refused_naming_the_host() {
+fn hosted_credentials_refuse_cleartext_even_on_loopback() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
         intern(&ctx, &metadata, NS);
 
-        let err = send(
-            &ctx,
-            caller(NS, bits::FULL),
-            put_with("openai", "mine", "http://llm.acme.example/v1", KEY),
-        )
-        .await
-        .expect_err("cleartext off the loopback must be refused");
-        assert!(
-            matches!(err, OpError::InvalidRequest(ref m) if m.contains("llm.acme.example")),
-            "the refusal must name the host, got {err:?}"
-        );
-
-        send(
-            &ctx,
-            caller(NS, bits::FULL),
-            put_with("openai", "mine", "http://localhost:8000/v1", KEY),
-        )
-        .await
-        .expect("a local engine on the loopback must be accepted");
+        for base in ["http://llm.acme.example/v1", "http://localhost:8000/v1"] {
+            let err = send(
+                &ctx,
+                caller(NS, bits::FULL),
+                put_with("openai", "mine", base, KEY),
+            )
+            .await
+            .expect_err("hosted credentials require HTTPS");
+            assert!(
+                matches!(err, OpError::InvalidRequest(ref detail) if detail.contains("allowed scheme"))
+            );
+        }
     });
 }
 
@@ -938,7 +931,7 @@ fn a_deployment_that_is_not_a_vendor_host_keeps_whatever_path_it_names() {
         for base_url in [
             "https://gateway.acme.example/anthropic",
             "https://acme.openai.azure.com/openai/v1",
-            "http://localhost:8000",
+            " HTTPS://PROVIDER.EXAMPLE:443/inference/v1/ ",
         ] {
             let out = send(
                 &ctx,
@@ -951,8 +944,12 @@ fn a_deployment_that_is_not_a_vendor_host_keeps_whatever_path_it_names() {
                 panic!("wrong response body");
             };
             assert_eq!(
-                out.base_url, base_url,
-                "the registered prefix is stored as the tenant wrote it"
+                out.base_url,
+                base_url
+                    .trim()
+                    .replace("HTTPS://PROVIDER.EXAMPLE:443", "https://provider.example")
+                    .trim_end_matches('/'),
+                "the registered prefix is stored in canonical form"
             );
         }
     });

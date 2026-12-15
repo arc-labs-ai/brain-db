@@ -1006,6 +1006,8 @@ async fn admin_live_config_get_returns_json_without_controller() {
         body.contains("\"monitoring\""),
         "expected monitoring section; body:\n{body}"
     );
+    let config: serde_json::Value = serde_json::from_str(&body).expect("effective config JSON");
+    assert_eq!(config["egress"]["allow_local_base_url"], false);
     server.stop().await;
 }
 

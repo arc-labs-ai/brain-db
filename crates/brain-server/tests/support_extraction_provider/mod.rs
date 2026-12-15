@@ -40,6 +40,7 @@ impl Provider {
         delay: Duration,
         script: impl Fn(&Value) -> Option<Value> + Send + 'static,
     ) -> Self {
+        brain_llm::egress::configure(brain_llm::EgressPolicy::Development);
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind fixture provider");

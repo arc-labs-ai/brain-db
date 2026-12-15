@@ -1589,12 +1589,12 @@ impl ResidentSpaceUse {
         )
     }
 
-    /// At most `limit` memories of this generation still awaiting derivation,
-    /// in memory-id order.
+    /// At most `limit` queued memories and their enqueue timestamps, in
+    /// memory-id order.
     pub fn derivation_queue(
         &self,
         limit: usize,
-    ) -> Result<Vec<MemoryId>, ResidentSpaceRecordsError> {
+    ) -> Result<Vec<(MemoryId, u64)>, ResidentSpaceRecordsError> {
         derivation_queue_in(&self.records.db, limit)
     }
 
@@ -2315,7 +2315,7 @@ impl ResidentSpaceRead {
     pub fn derivation_queue(
         &self,
         limit: usize,
-    ) -> Result<Vec<MemoryId>, ResidentSpaceRecordsError> {
+    ) -> Result<Vec<(MemoryId, u64)>, ResidentSpaceRecordsError> {
         self.resident.derivation_queue(limit)
     }
 
@@ -2565,10 +2565,10 @@ fn usage_rows_in(
 fn derivation_queue_in(
     db: &MetadataDb,
     limit: usize,
-) -> Result<Vec<MemoryId>, ResidentSpaceRecordsError> {
+) -> Result<Vec<(MemoryId, u64)>, ResidentSpaceRecordsError> {
     let txn = db.read_txn().map_err(MetadataDbError::from)?;
     match brain_metadata::extraction_queue_drain(&txn, limit) {
-        Ok(rows) => Ok(rows.into_iter().map(|(id, _)| id).collect()),
+        Ok(rows) => Ok(rows),
         Err(ExtractionQueueError::Table(redb::TableError::TableDoesNotExist(_))) => Ok(Vec::new()),
         Err(error) => Err(SpaceDerivationError::from(error).into()),
     }

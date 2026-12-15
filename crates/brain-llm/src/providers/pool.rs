@@ -1,25 +1,13 @@
-//! Every tenant registers their own provider endpoint, so a deployment faces
-//! as many hosts as it has tenants. This module holds one connection pool per
-//! ENDPOINT, never one per tenant, and a tenant's client is built over it.
+//! Provider adapter and tenant admission state shared by the shard resolvers.
 //!
-//! The pooled entry is keyed by the wire dialect and the endpoint. An entry
-//! is only ever reused for a request framed in the dialect it was keyed under,
-//! so a tenant's key can never be signed into a wire shape its endpoint does
-//! not accept.
+//! Endpoints keep their own adapter entries keyed by wire dialect and URL.
+//! Completion and embedding adapters clone the process-wide egress client.
+//! The HTTP pool keys sockets by origin and the adapters sign each request
+//! with the current credential.
 //!
-//! One endpoint is one entry whichever shape reaches it. A derivation call
-//! and a hosted embed to the same endpoint draw on the same entry, so the
-//! cap counts endpoints and not the shapes a deployment sends to them.
-//!
-//! The cap and the two evictions are fixed: a transport idle past
-//! `TRANSPORT_IDLE_TTL` is dropped, and when the pool is full the least
-//! recently used one is dropped to make room. A tenant that wrote once holds
-//! no socket.
-//!
-//! Eviction cannot race a request: a resolved client owns its own handle on
-//! the transport, and `reqwest::Client` is reference counted, so dropping the
-//! pool's entry leaves the connection pool alive for every client still
-//! holding it. An evicted endpoint is rebuilt on its next resolution.
+//! The adapter cache drops idle entries and evicts the least recently used
+//! entry when full. An adapter eviction leaves established connections in
+//! the shared HTTP pool until that pool expires them.
 //!
 //! What a tenant is held to is explicit: `TenantGate` bounds one tenant's
 //! in-flight calls and in-flight bytes. The gate is taken BEFORE the
@@ -59,13 +47,9 @@ use crate::resolver::CredentialScope;
 use crate::router::Provider;
 
 /// Connections one pooled transport keeps warm per host between calls.
-pub const IDLE_SOCKETS_PER_TRANSPORT: usize = 4;
+pub const IDLE_SOCKETS_PER_TRANSPORT: usize = brain_core::bounds::SOCKETS_PER_PROVIDER_TRANSPORT;
 
-/// How long a pooled transport outlives its last call.
-///
-/// Five minutes. A tenant deriving from a durable queue returns inside this
-/// window, so a working endpoint keeps its sockets, and a tenant that wrote
-/// once holds none.
+/// Retention of idle endpoint adapters and unheld tenant gates.
 pub const TRANSPORT_IDLE_TTL: Duration = Duration::from_secs(300);
 
 /// Permits are kibibytes, so a tenant ceiling of many gibibytes still fits the
@@ -84,9 +68,8 @@ const _: () = assert!(
 /// Identifies one pooled transport: the wire dialect and the endpoint.
 type TransportKey = (Provider, String);
 
-/// One endpoint's connection pool, and when a tenant last sent on it.
+/// An endpoint adapter and when a tenant last resolved it.
 struct Pooled {
-    http: reqwest::Client,
     /// The embeddings transport for this endpoint, built on the first embed
     /// that reaches it and shared by every tenant after.
     embed: Option<Arc<dyn EmbedTransport>>,
@@ -330,7 +313,7 @@ impl ClientPool {
         })
     }
 
-    /// Endpoint transports the pool currently holds.
+    /// Endpoint adapter entries the pool currently holds.
     pub fn pooled_transports(&self) -> usize {
         self.transports.lock().len()
     }
@@ -340,12 +323,12 @@ impl ClientPool {
         self.gates.lock().len()
     }
 
-    /// Transports dropped for sitting idle past the ttl.
+    /// Endpoint adapter entries dropped for exceeding their idle lifetime.
     pub fn evicted_idle(&self) -> u64 {
         self.evicted_idle.load(Ordering::Relaxed)
     }
 
-    /// Transports dropped to make room for another endpoint.
+    /// Endpoint adapter entries dropped to make room for another endpoint.
     pub fn evicted_for_room(&self) -> u64 {
         self.evicted_for_room.load(Ordering::Relaxed)
     }
@@ -379,7 +362,6 @@ impl ClientPool {
         let key: TransportKey = (dialect, base_url.to_string());
         let now = Instant::now();
         let mut held = self.transports.lock();
-        // Idle entries cannot hold a socket past the configured transport TTL.
         let ttl = self.idle_ttl;
         let before = held.len();
         held.retain(|_, pooled| now.saturating_duration_since(pooled.last_used) <= ttl);
@@ -400,11 +382,9 @@ impl ClientPool {
             held.remove(&stale);
             self.evicted_for_room.fetch_add(1, Ordering::Relaxed);
         }
-        let http = crate::egress::pooled_client(IDLE_SOCKETS_PER_TRANSPORT);
         held.insert(
             key,
             Pooled {
-                http: http.clone(),
                 embed: None,
                 last_used: now,
             },
@@ -415,15 +395,10 @@ impl ClientPool {
         )
     }
 
-    /// The transport for one endpoint, built once and shared by every tenant
-    /// reaching it.
-    ///
-    /// Public because a hosted embed reaches the same endpoints: a caller that
-    /// frames its own request shape builds over this rather than over a client
-    /// of its own, and a thousand tenants on one endpoint then hold one
-    /// connection pool between them.
+    /// Touch the endpoint entry and return a handle on the process-wide client.
     pub fn transport(&self, dialect: Provider, base_url: &str) -> reqwest::Client {
-        self.with_entry(dialect, base_url, |pooled| pooled.http.clone())
+        self.with_entry(dialect, base_url, |_| ());
+        crate::egress::client()
     }
 
     /// The embeddings transport for one endpoint, held to `scope`'s own
@@ -449,7 +424,7 @@ impl ClientPool {
             if let Some(held) = &pooled.embed {
                 return Arc::clone(held);
             }
-            let built = build(pooled.http.clone());
+            let built = build(crate::egress::client());
             pooled.embed = Some(Arc::clone(&built));
             built
         });
@@ -636,7 +611,7 @@ mod tests {
     use crate::types::LlmRequest;
     use std::sync::atomic::AtomicUsize;
 
-    use http_body_util::Full;
+    use http_body_util::{BodyExt, Full};
     use hyper::body::Bytes;
     use hyper::service::service_fn;
     use hyper::{Request, Response};
@@ -696,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn two_endpoints_never_share_a_transport() {
+    fn distinct_endpoints_keep_distinct_adapter_entries() {
         let p = pool(8, 4, 1 << 20);
         let _a = p
             .client_for(Provider::OpenAi, OPENAI_HOST, MODEL, "sk-one", tenant(1))
@@ -713,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn two_dialects_at_one_endpoint_never_share_a_transport() {
+    fn distinct_dialects_keep_distinct_adapter_entries() {
         let p = pool(8, 4, 1 << 20);
         let _a = p
             .client_for(Provider::OpenAi, OPENAI_HOST, MODEL, "sk-one", tenant(1))
@@ -1054,44 +1029,106 @@ mod tests {
         );
     }
 
-    const CHAT_COMPLETION: &str = r#"{"model":"gpt-4.1-mini","choices":[{"message":{"content":"{\"a\":1}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":20}}"#;
+    const CHAT_COMPLETION: &str = r#"{"model":"gpt-4.1-mini","choices":[{"message":{"role":"assistant","content":"{\"a\":1}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":20}}"#;
+    const CHAT_STREAM: &str = concat!(
+        r#"data: {"model":"gpt-4.1-mini","choices":[{"delta":{"content":"{\"a\":1}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":20}}"#,
+        "\n\ndata: [DONE]\n\n",
+    );
 
-    async fn chat_server() -> String {
+    struct ChatServer {
+        base: String,
+        accepts: Arc<AtomicU64>,
+        authorization: Arc<Mutex<Vec<String>>>,
+        closed: Arc<tokio::sync::Notify>,
+        listener: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for ChatServer {
+        fn drop(&mut self) {
+            self.listener.abort();
+        }
+    }
+
+    async fn chat_server(concurrent_wave: Option<usize>) -> ChatServer {
+        crate::egress::enable_test_development();
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock server");
         let addr = listener.local_addr().expect("mock server address");
-        tokio::spawn(async move {
+        let accepts = Arc::new(AtomicU64::new(0));
+        let authorization = Arc::new(Mutex::new(Vec::new()));
+        let barrier = concurrent_wave.map(|width| Arc::new(tokio::sync::Barrier::new(width)));
+        let count = Arc::clone(&accepts);
+        let closed = Arc::new(tokio::sync::Notify::new());
+        let connections = Arc::clone(&closed);
+        let headers = Arc::clone(&authorization);
+        let listener = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
+                let stream = tokio::select! {
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _)) => stream,
+                        Err(_) => break,
+                    },
+                    _ = tasks.join_next(), if !tasks.is_empty() => continue,
                 };
-                tokio::spawn(async move {
+                count.fetch_add(1, Ordering::Relaxed);
+                let headers = Arc::clone(&headers);
+                let barrier = barrier.clone();
+                let connections = Arc::clone(&connections);
+                tasks.spawn(async move {
                     let io = TokioIo::new(stream);
-                    let service =
-                        service_fn(|_request: Request<hyper::body::Incoming>| async move {
-                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(
-                                Bytes::from_static(CHAT_COMPLETION.as_bytes()),
-                            )))
-                        });
+                    let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+                        let headers = Arc::clone(&headers);
+                        let barrier = barrier.clone();
+                        async move {
+                            let (parts, body) = request.into_parts();
+                            if let Some(value) = parts.headers.get("authorization") {
+                                headers.lock().push(value.to_str().unwrap().to_owned());
+                            }
+                            let bytes = body.collect().await.unwrap().to_bytes();
+                            let request: serde_json::Value =
+                                serde_json::from_slice(&bytes).unwrap();
+                            let (mime, response) = if request["stream"] == true {
+                                ("text/event-stream", CHAT_STREAM)
+                            } else {
+                                ("application/json", CHAT_COMPLETION)
+                            };
+                            if let Some(barrier) = barrier {
+                                barrier.wait().await;
+                            }
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .header("content-type", mime)
+                                    .body(Full::new(Bytes::from_static(response.as_bytes())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(io, service)
                         .await;
+                    connections.notify_one();
                 });
             }
         });
-        format!("http://{addr}")
+        ChatServer {
+            base: format!("http://{addr}"),
+            accepts,
+            authorization,
+            closed,
+            listener,
+        }
     }
 
-    /// A client evicted between resolution and use must still send. The
-    /// resolved client owns its handle on the transport, so the pool dropping
-    /// its own entry cannot fail a call already resolved.
+    /// Resolved clients retain their shared HTTP handle when an adapter is evicted.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_whose_transport_was_evicted_still_completes() {
-        let base = chat_server().await;
+        let server = chat_server(None).await;
+        let base = &server.base;
         let p = pool(1, 4, 1 << 20);
         let client = p
-            .client_for(Provider::OpenAi, &base, MODEL, "sk-one", tenant(1))
+            .client_for(Provider::OpenAi, base, MODEL, "sk-one", tenant(1))
             .expect("a client for the mock endpoint");
         // One slot, so another endpoint evicts this one.
         let _other = p
@@ -1106,33 +1143,100 @@ mod tests {
         );
     }
 
-    /// Sharing is observable at the endpoint: two tenants' completions arrive
-    /// on connections the same pool opened.
     #[tokio::test(flavor = "multi_thread")]
-    async fn two_tenants_at_one_endpoint_send_on_the_same_transport() {
-        let base = chat_server().await;
+    async fn repeated_completions_reuse_one_connection() {
+        let server = chat_server(None).await;
         let p = pool(8, 4, 1 << 20);
-        let a = p
-            .client_for(Provider::OpenAi, &base, MODEL, "sk-one", tenant(1))
-            .expect("a client");
-        let b = p
-            .client_for(Provider::OpenAi, &base, MODEL, "sk-two", tenant(2))
-            .expect("a client");
-        let a_answered = a.complete(LlmRequest::new(MODEL, "hi")).await;
-        let b_answered = b.complete(LlmRequest::new(MODEL, "hi")).await;
-        assert!(a_answered.is_ok());
-        assert!(b_answered.is_ok());
-        assert_eq!(p.pooled_transports(), 1);
+        let client = p
+            .client_for(Provider::OpenAi, &server.base, MODEL, "sk-one", tenant(1))
+            .unwrap();
+        for stream in [false, true, false] {
+            let observation = crate::client::ProviderCallDiagnostics::timing_only();
+            observation.start_timing();
+            let mut request = LlmRequest::new(MODEL, "hi");
+            if stream {
+                request.messages[0].role = crate::LlmRole::CachedUserContext;
+            }
+            client
+                .complete_observed(request, observation.clone())
+                .await
+                .unwrap();
+            assert!(observation.first_byte().is_some());
+        }
+        assert_eq!(server.accepts.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rotated_credential_uses_the_existing_connection_and_its_own_header() {
+        let server = chat_server(None).await;
+        let p = pool(1, 4, 1 << 20);
+        p.client_for(Provider::OpenAi, &server.base, MODEL, "sk-one", tenant(1))
+            .unwrap()
+            .complete(LlmRequest::new(MODEL, "hi"))
+            .await
+            .unwrap();
+        // Evict the endpoint adapter between calls.
+        p.transport(Provider::OpenAi, AZURE_HOST);
+        p.client_for(
+            Provider::OpenAi,
+            &server.base,
+            MODEL,
+            "sk-rotated",
+            tenant(1),
+        )
+        .unwrap()
+        .complete(LlmRequest::new(MODEL, "hi"))
+        .await
+        .unwrap();
+        assert_eq!(server.accepts.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *server.authorization.lock(),
+            ["Bearer sk-one", "Bearer sk-rotated"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_credentials_share_the_bounded_idle_pool() {
+        let width = IDLE_SOCKETS_PER_TRANSPORT + 1;
+        let server = chat_server(Some(width)).await;
+        let p = pool(8, width, 1 << 20);
+        for wave in 0..2 {
+            let mut calls = tokio::task::JoinSet::new();
+            for n in 0..width {
+                let client = p
+                    .client_for(
+                        Provider::OpenAi,
+                        &server.base,
+                        MODEL,
+                        &format!("key-{n}"),
+                        tenant(n as u64),
+                    )
+                    .unwrap();
+                calls.spawn(async move {
+                    let mut request = LlmRequest::new(MODEL, "hi");
+                    request.timeout = Duration::from_secs(5);
+                    client.complete(request).await.unwrap();
+                });
+            }
+            while let Some(call) = calls.join_next().await {
+                call.unwrap();
+            }
+            assert_eq!(server.accepts.load(Ordering::Relaxed), width as u64 + wave);
+            tokio::time::timeout(Duration::from_secs(2), server.closed.notified())
+                .await
+                .expect("the pool closes the socket above its idle bound");
+        }
     }
 
     /// A resolved client takes the tenant's slot before it sends. A tenant at
     /// its ceiling waits; it never opens a provider call beyond its share.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_resolved_client_takes_the_tenants_slot_before_it_sends() {
-        let base = chat_server().await;
+        let server = chat_server(None).await;
+        let base = &server.base;
         let p = pool(8, 1, 1 << 20);
         let client = p
-            .client_for(Provider::OpenAi, &base, MODEL, "sk-one", tenant(1))
+            .client_for(Provider::OpenAi, base, MODEL, "sk-one", tenant(1))
             .expect("a client");
 
         // The endpoint answers immediately, so only the gate can hold this

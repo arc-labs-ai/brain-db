@@ -151,6 +151,7 @@ pub struct LlmComposer<'a> {
     resolver: &'a dyn LlmCredentialResolver,
     namespace: &'a str,
     max_tokens: Option<u32>,
+    retry_after_ms: Mutex<Option<u64>>,
 }
 
 impl<'a> LlmComposer<'a> {
@@ -163,7 +164,14 @@ impl<'a> LlmComposer<'a> {
             resolver,
             namespace,
             max_tokens,
+            retry_after_ms: Mutex::new(None),
         }
+    }
+
+    /// Longest provider retry hint observed by this composer.
+    #[must_use]
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        *self.retry_after_ms.lock()
     }
 }
 
@@ -201,10 +209,29 @@ impl ComposePort for LlmComposer<'_> {
             request.timeout = timeout;
 
             let call = match input.provider_diagnostics() {
-                Some(diagnostics) => client.complete_observed(request, diagnostics.clone()),
+                Some(diagnostics) => {
+                    diagnostics.start_timing();
+                    client.complete_observed(request, diagnostics.clone())
+                }
                 None => client.complete(request),
             };
-            let response = call.await.map_err(compose_provider_failure)?;
+            let result = call.await;
+            if let Some(diagnostics) = input.provider_diagnostics() {
+                if let Some(usage) = result
+                    .as_ref()
+                    .ok()
+                    .or_else(|| result.as_ref().err().and_then(LlmError::billed_usage))
+                {
+                    diagnostics.add_usage(usage);
+                }
+            }
+            let response = result.map_err(|error| {
+                if let Some(delay) = error.retry_after_ms() {
+                    let mut retry_after = self.retry_after_ms.lock();
+                    *retry_after = (*retry_after).max(Some(delay));
+                }
+                compose_provider_failure(error)
+            })?;
             remaining(deadline)?;
             if response.truncated {
                 return Err(ComposeFailure::LimitExceeded);

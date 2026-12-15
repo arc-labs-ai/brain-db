@@ -175,11 +175,11 @@ fn phase_snapshot_stats_count_the_generation() {
 }
 
 mod derivation {
-    use brain_core::{EntityId, StatementId, StatementKind};
+    use brain_core::{EntityId, RelationId};
     use brain_metadata::tables::memory::MemorySubject;
     use brain_metadata::{
         DerivationOrigin, DerivationSettlement, DerivedEntity, DerivedGraph, DerivedNode,
-        DerivedObject, DerivedStatement, InMemoryEntityKeys, QualifiedName, SpaceDerivationOutcome,
+        DerivedRelation, InMemoryEntityKeys, QualifiedName, SpaceDerivationOutcome,
     };
     use brain_storage::NamespaceUuid;
 
@@ -207,6 +207,7 @@ mod derivation {
         let dir = tempfile::tempdir().unwrap();
         let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
         let txn = db.write_txn().unwrap();
+        brain_metadata::test_support::fixture_entity_type(&txn, NAMESPACE.raw(), "Person");
         for &slot in slots {
             let id = MemoryId::pack(NAMESPACE.raw(), slot, 1);
             let row = MemoryMetadata::new_active(
@@ -241,42 +242,40 @@ mod derivation {
         (dir, db)
     }
 
-    fn derivation(memory_id: MemoryId) -> SpaceDerivation {
-        let qn = |s: &str| QualifiedName::parse(s).unwrap();
-        let graph = DerivedGraph::new(
-            vec![DerivedEntity::new(
-                EntityId::from_bytes([0x41; 16]),
-                qn("fixture:Person"),
-                "Alice Johnson".into(),
-                Vec::new(),
-                0.9,
-            )
-            .unwrap()],
-            vec![DerivedStatement::new(
-                StatementId::from_bytes([0x51; 16]),
-                StatementKind::Fact,
-                DerivedNode::Derived(0),
-                qn("acme:likes"),
-                DerivedObject::Text("tea".into()),
-                0.8,
-                brain_core::ExtractorId::default(),
-                false,
-                None,
-            )
-            .unwrap()],
+    fn entity(id: u8, name: &str) -> DerivedEntity {
+        DerivedEntity::new(
+            EntityId::from_bytes([id; 16]),
+            QualifiedName::parse("fixture:Person").unwrap(),
+            name.into(),
             Vec::new(),
+            0.9,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn request(memory_id: MemoryId, graph: DerivedGraph) -> SpaceDerivation {
+        let id = memory_id.to_be_bytes();
+        let mut digest = [0; 32];
+        digest[..id.len()].copy_from_slice(&id);
         SpaceDerivation::new(
             identity(),
             NAMESPACE,
-            DerivationOrigin::Extraction { memory_id },
+            DerivationOrigin::Request {
+                request_id: RequestId::from(id),
+                request_digest: digest,
+            },
             Some(SUBJECT),
             SessionId(1),
             AT,
             DerivationSettlement::Graph(graph),
         )
         .unwrap()
+    }
+
+    fn derivation(memory_id: MemoryId) -> SpaceDerivation {
+        let graph =
+            DerivedGraph::new(vec![entity(0x41, "Alice Johnson")], Vec::new(), Vec::new()).unwrap();
+        request(memory_id, graph)
     }
 
     #[test]
@@ -289,11 +288,9 @@ mod derivation {
             panic!("a valid record checks as applied");
         };
         assert_eq!(receipt.counts().entities, 1);
-        assert_eq!(receipt.counts().statements, 1);
         assert_eq!(checked.entities(), &[EntityId::from_bytes([0x41; 16])]);
-        assert_eq!(checked.clone().into_documents().len(), 1);
 
-        assert_eq!(derivation_queue_in(&db, 8).unwrap(), vec![memory_id]);
+        assert_eq!(derivation_queue_in(&db, 8).unwrap(), vec![(memory_id, AT)]);
         let txn = db.read_txn().unwrap();
         assert!(txn
             .open_table(brain_metadata::tables::entity::ENTITIES_TABLE)
@@ -326,36 +323,26 @@ mod derivation {
         }
     }
 
-    /// A derivation of `memory_id` whose only row is a fact about `subject`,
-    /// an entity it does not create.
-    fn fact_about(memory_id: MemoryId, subject: EntityId) -> SpaceDerivation {
+    /// A relation request that cites the source and requires an existing entity.
+    fn relation_about(memory_id: MemoryId, subject: EntityId) -> SpaceDerivation {
         let graph = DerivedGraph::new(
+            vec![entity(0x42, "Bob Martin")],
             Vec::new(),
-            vec![DerivedStatement::new(
-                StatementId::from_bytes([0x52; 16]),
-                StatementKind::Fact,
+            vec![DerivedRelation::new(
+                RelationId::from_bytes([0x53; 16]),
+                QualifiedName::parse("brain:related_to").unwrap(),
                 DerivedNode::Existing(subject),
-                QualifiedName::parse("acme:likes").unwrap(),
-                DerivedObject::Text("coffee".into()),
+                DerivedNode::Derived(0),
                 0.8,
                 brain_core::ExtractorId::default(),
-                false,
+                vec![memory_id],
+                None,
                 None,
             )
             .unwrap()],
-            Vec::new(),
         )
         .unwrap();
-        SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            DerivationOrigin::Extraction { memory_id },
-            Some(SUBJECT),
-            SessionId(1),
-            AT,
-            DerivationSettlement::Graph(graph),
-        )
-        .unwrap()
+        request(memory_id, graph)
     }
 
     fn entity_count(db: &MetadataDb) -> u64 {
@@ -370,7 +357,7 @@ mod derivation {
         let first = MemoryId::pack(NAMESPACE.raw(), 1, 1);
         let second = MemoryId::pack(NAMESPACE.raw(), 2, 1);
         let created = EntityId::from_bytes([0x41; 16]);
-        let batch = [derivation(first), fact_about(second, created)];
+        let batch = [derivation(first), relation_about(second, created)];
 
         assert!(
             matches!(
@@ -385,7 +372,10 @@ mod derivation {
         assert_eq!(checked.accepted(), &[0, 1]);
         assert!(checked.refused().is_empty());
         assert_eq!(entity_count(&db), 0, "a check writes nothing");
-        assert_eq!(derivation_queue_in(&db, 8).unwrap(), vec![first, second]);
+        assert_eq!(
+            derivation_queue_in(&db, 8).unwrap(),
+            vec![(first, AT), (second, AT)]
+        );
         assert_eq!(frontier(&db).next_lsn(), 0, "a check advances no LSN");
 
         let applied = commit_derivations_in(
@@ -398,8 +388,11 @@ mod derivation {
         )
         .unwrap();
         assert_eq!(applied.len(), 2);
-        assert_eq!(applied[1].outcome().receipt().counts().statements, 1);
-        assert!(derivation_queue_in(&db, 8).unwrap().is_empty());
+        assert_eq!(applied[1].outcome().receipt().counts().relations, 1);
+        assert_eq!(
+            derivation_queue_in(&db, 8).unwrap(),
+            vec![(first, AT), (second, AT)]
+        );
     }
 
     #[test]
@@ -408,7 +401,7 @@ mod derivation {
         let first = MemoryId::pack(NAMESPACE.raw(), 1, 1);
         let second = MemoryId::pack(NAMESPACE.raw(), 2, 1);
         let batch = [
-            fact_about(first, EntityId::from_bytes([0x99; 16])),
+            relation_about(first, EntityId::from_bytes([0x99; 16])),
             derivation(second),
         ];
         let checked = check_derivations_in(&db, identity(), NAMESPACE, &batch, &keys()).unwrap();
@@ -426,7 +419,7 @@ mod derivation {
         let second = MemoryId::pack(NAMESPACE.raw(), 2, 1);
         let batch = [
             derivation(first),
-            fact_about(second, EntityId::from_bytes([0x99; 16])),
+            relation_about(second, EntityId::from_bytes([0x99; 16])),
         ];
         assert!(matches!(
             commit_derivations_in(
@@ -446,7 +439,10 @@ mod derivation {
             0,
             "the first member's entity is not committed"
         );
-        assert_eq!(derivation_queue_in(&db, 8).unwrap(), vec![first, second]);
+        assert_eq!(
+            derivation_queue_in(&db, 8).unwrap(),
+            vec![(first, AT), (second, AT)]
+        );
         let txn = db.read_txn().unwrap();
         assert!(
             brain_metadata::read_space_derivation_receipt(&txn, identity(), batch[0].origin())
@@ -497,16 +493,30 @@ mod derivation {
         assert_eq!(derivation_queue_in(&db, 2).unwrap().len(), 2);
         assert!(derivation_queue_in(&db, 0).unwrap().is_empty());
         let first = MemoryId::pack(NAMESPACE.raw(), 1, 1);
+        let settled = SpaceDerivation::new(
+            identity(),
+            NAMESPACE,
+            DerivationOrigin::Extraction { memory_id: first },
+            Some(SUBJECT),
+            SessionId(1),
+            AT,
+            DerivationSettlement::Abandoned {
+                reason: "fixture extraction failure".into(),
+            },
+        )
+        .unwrap();
         brain_metadata::commit_space_derivation(
             db.statement_write_txn().unwrap(),
-            &derivation(first),
+            &settled,
             &keys(),
             Lsn(5),
         )
         .unwrap();
         let remaining = derivation_queue_in(&db, 8).unwrap();
         assert_eq!(remaining.len(), 2);
-        assert!(!remaining.contains(&first));
+        assert!(remaining
+            .iter()
+            .all(|&(id, enqueued)| id != first && enqueued == AT));
     }
 }
 

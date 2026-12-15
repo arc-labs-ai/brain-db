@@ -867,7 +867,7 @@ mod probe {
             .collect();
 
         let (base, key) = if let Some(port) = args.offline_port {
-            brain_llm::egress::configure(brain_llm::EgressPolicy::new(Vec::new(), true));
+            brain_llm::egress::configure(brain_llm::EgressPolicy::Development);
             (
                 format!("http://127.0.0.1:{port}/v1"),
                 "compose-probe-offline-key".to_owned(),

@@ -160,18 +160,16 @@ impl Assembly {
     }
 }
 
-pub async fn read(response: reqwest::Response, idle: ReadIdle) -> Result<Outcome, LlmError> {
+pub async fn read(
+    response: reqwest::Response,
+    idle: ReadIdle,
+    received: impl FnMut(usize),
+) -> Result<Outcome, LlmError> {
     let mut assembly = Assembly::default();
-    crate::providers::sse::read(
-        response,
-        idle,
-        RESPONSE_LIMIT,
-        |_| {},
-        |data| {
-            let event = serde_json::from_slice(data)
-                .map_err(|_| decode_error("invalid Anthropic SSE event"))?;
-            assembly.event(event)
-        },
-    )
+    crate::providers::sse::read(response, idle, RESPONSE_LIMIT, received, |data| {
+        let event = serde_json::from_slice(data)
+            .map_err(|_| decode_error("invalid Anthropic SSE event"))?;
+        assembly.event(event)
+    })
     .await
 }

@@ -116,7 +116,6 @@ pub struct AnthropicClient {
 impl std::fmt::Debug for AnthropicClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnthropicClient")
-            .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("api_key_present", &!self.api_key.is_empty())
             .finish_non_exhaustive()
@@ -234,18 +233,20 @@ impl AnthropicClient {
                         provider: PROVIDER_ANTHROPIC,
                     });
                 }
-                let mut url =
-                    reqwest::Url::parse(&call.base_url).map_err(|_| LlmError::InvalidRequest {
-                        reason: "invalid Anthropic base URL".into(),
+                let base =
+                    crate::CheckedBaseUrl::new("anthropic", &call.base_url).map_err(|denied| {
+                        LlmError::EgressRefused {
+                            provider: PROVIDER_ANTHROPIC,
+                            detail: denied.to_string(),
+                        }
                     })?;
-                crate::egress::global()
-                    .check_url(url.as_str())
-                    .map_err(|denied| LlmError::EgressRefused {
-                        provider: PROVIDER_ANTHROPIC,
-                        detail: denied.to_string(),
+                let mut url =
+                    reqwest::Url::parse(base.as_str()).map_err(|_| LlmError::InvalidRequest {
+                        reason: "invalid Anthropic request URL".into(),
                     })?;
                 let weight = crate::inflight::request_bytes(&request);
                 let _tenant_slot = gate.enter_call(weight).await;
+                let _origin = crate::egress::reserve_origin(&url).await;
                 let _admitted = crate::admission::global().admit_bytes(weight).await;
                 let mut retries = Retries::new();
                 let max_tokens = match NonZeroU32::new(request.max_tokens).or(config.max_tokens) {
@@ -446,10 +447,18 @@ impl Call {
         mode: OutputMode,
         schema: Option<&str>,
     ) -> Result<Message, LlmError> {
-        let schema_bytes = match (&body.output_config.format, &body.tools) {
-            (Some(format), _) => format.schema.to_string().len(),
-            (_, Some([tool])) => tool.input_schema.to_string().len(),
-            _ => 0,
+        let schema_bytes = if self
+            .diagnostics
+            .as_ref()
+            .is_some_and(ProviderCallDiagnostics::is_detailed)
+        {
+            match (&body.output_config.format, &body.tools) {
+                (Some(format), _) => format.schema.to_string().len(),
+                (_, Some([tool])) => tool.input_schema.to_string().len(),
+                _ => 0,
+            }
+        } else {
+            0
         };
         let bytes = serde_json::to_vec(body).map_err(|_| LlmError::InvalidRequest {
             reason: "Anthropic request could not be encoded".into(),
@@ -496,6 +505,9 @@ impl Call {
             )
             .await?;
         let status = response.status().as_u16();
+        if status == 429 {
+            brain_core::derivation_timing::provider_throttle();
+        }
         let wait = parse_retry_after(response.headers());
         if let Some(diagnostics) = &self.diagnostics {
             diagnostics.provider_attempt_status(status);
@@ -518,9 +530,18 @@ impl Call {
                 self.read.body(response, ERROR_LIMIT).await?,
             )),
             WireCall::Messages { stream: true, .. } => {
-                match stream::read(response, self.read).await? {
+                match stream::read(response, self.read, |bytes| {
+                    if let Some(diagnostics) = &self.diagnostics {
+                        diagnostics.observe_body_bytes(bytes);
+                    }
+                })
+                .await?
+                {
                     stream::Outcome::Message(message) => Ok(WireResponse::Message(message)),
                     stream::Outcome::Error(fault) => {
+                        if fault.status() == 429 {
+                            brain_core::derivation_timing::provider_throttle();
+                        }
                         let mut failed =
                             self.classify(fault.status(), Some(&fault), request.schema());
                         failed.retry_after_ms = failed.retry_after_ms.map(|delay| delay.max(wait));
@@ -529,7 +550,10 @@ impl Call {
                 }
             }
             WireCall::Messages { .. } => {
-                let bytes = self.read.body(response, RESPONSE_LIMIT).await?;
+                let bytes = self
+                    .read
+                    .observed_body(response, RESPONSE_LIMIT, self.diagnostics.as_ref())
+                    .await?;
                 let message = serde_json::from_slice(&bytes)
                     .map_err(|_| decode_error("invalid Anthropic message envelope"))?;
                 Ok(WireResponse::Message(message))

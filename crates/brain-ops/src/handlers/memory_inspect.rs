@@ -75,6 +75,7 @@ pub fn inspect_resident(
     keys: &GenerationReadKeys,
     page: Option<InspectPageRequest>,
     lexical: Option<&dyn brain_index::LexicalRetriever>,
+    derivation_timing: impl FnOnce(u64) -> Option<brain_protocol::ops::memory::InspectDerivationTiming>,
 ) -> Result<MemoryInspectResponse, OpError> {
     resident.with_scoped_snapshot(inspect_storage, |txn, scope| {
         let row =
@@ -109,9 +110,10 @@ pub fn inspect_resident(
             let InspectArtifactProjection {
                 source_context,
                 assertion_inspect,
-                diagnostics,
+                mut diagnostics,
             } = InspectArtifactSource::new(txn, scope, resident.identity(), keys, &row, &text)
                 .project(&mut artifact, lexical, page)?;
+            diagnostics.derivation_timing = derivation_timing(row.encoded_at_lsn);
             (source_context, assertion_inspect, Some(diagnostics))
         } else {
             (None, None, None)

@@ -396,10 +396,7 @@ fn credential_identity(namespace: &str, status: &CredentialStatus) -> [u8; 16] {
 
 fn redacted_endpoint_error(error: EndpointError) -> TenantEmbedderResolutionError {
     let reason = match error {
-        EndpointError::MalformedUrl { .. } => "malformed URL",
-        EndpointError::UnsupportedScheme { .. } => "unsupported URL scheme",
-        EndpointError::NoHost { .. } => "missing URL host",
-        EndpointError::CleartextCredential { .. } => "cleartext credential transport",
+        EndpointError::Policy { .. } => "URL refused by provider egress policy",
         EndpointError::MissingApiVersion { .. } => "missing API version",
         EndpointError::Blank { .. } => "blank required field",
         EndpointError::UnsupportedDimensions { .. } => "unsupported embedding dimensions",

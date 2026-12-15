@@ -48,6 +48,9 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use brain_core::derivation_timing::{
+    Cycle as StageCycle, Outcome as TimingOutcome, Sample as StageSample, Stage as TimingStage,
+};
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NodeRef, RequestId, SubjectId};
 use brain_metadata::tables::edge::{
     range_bounds, EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
@@ -580,6 +583,14 @@ pub enum ConsolidationApplied {
 ///   worker does not reach that space again before `retry_after_ms`.
 /// - `SpaceGone` means the space no longer exists; its hint goes with it.
 pub trait SpaceConsolidationPort {
+    fn observe_consolidation(
+        &self,
+        _target: SpaceDerivationTarget,
+        _memory: MemoryId,
+        _sample: StageSample,
+    ) {
+    }
+
     fn pending_spaces(&self, limit: NonZeroUsize) -> PortFuture<'_, Vec<SpaceDerivationTarget>>;
     fn load(
         &self,
@@ -663,6 +674,8 @@ struct ConsolidationPassReport {
     /// Spaces whose namespace has no LLM credential.
     no_credential: usize,
     health: Vec<(SpaceDerivationTarget, SpaceHealth)>,
+    consolidation_p50_ms: Option<u64>,
+    consolidation_p95_ms: Option<u64>,
 }
 
 impl ConsolidationPassReport {
@@ -689,6 +702,8 @@ impl ConsolidationPassReport {
             faults = self.faults,
             no_credential = self.no_credential,
             pass_ms,
+            consolidation_p50_ms = self.consolidation_p50_ms,
+            consolidation_p95_ms = self.consolidation_p95_ms,
             "space consolidation pass",
         );
     }
@@ -709,6 +724,7 @@ struct PassBudget<'s> {
     examined: usize,
     consolidations: usize,
     stop: &'s dyn Fn() -> bool,
+    timing: StageCycle,
 }
 
 /// Consolidate the queues of at most [`SPACE_CONSOLIDATION_TARGETS_PER_CYCLE`]
@@ -755,6 +771,7 @@ async fn run_consolidation_pass(
         examined: budget,
         consolidations: CONSOLIDATIONS_PER_CYCLE,
         stop,
+        timing: StageCycle::new(),
     };
     for target in targets.into_iter().take(targets_limit.get()) {
         if stop() || pass.examined == 0 || pass.consolidations == 0 {
@@ -814,6 +831,8 @@ async fn run_consolidation_pass(
             }
         }
     }
+    report.consolidation_p50_ms = pass.timing.percentile(TimingStage::Consolidation, 50);
+    report.consolidation_p95_ms = pass.timing.percentile(TimingStage::Consolidation, 95);
     report
 }
 
@@ -832,6 +851,7 @@ async fn drain_space(
         let Some(limit) = NonZeroUsize::new(pass.examined.min(MAX_CONSOLIDATION_LOAD)) else {
             return SpaceEnd::Paused;
         };
+        let started = Instant::now();
         let graph = match port.load(target, limit).await {
             Ok(graph) => graph,
             Err(error) => return SpaceEnd::Failed(error),
@@ -854,7 +874,40 @@ async fn drain_space(
         let plan = graph.plan();
         for commit in plan.into_commits(pass.consolidations) {
             let consolidates = commit.consolidates();
-            match port.commit(target, commit).await {
+            let (members, additional): (&[MemoryId], &[MemoryId]) = match &commit {
+                ConsolidationCommit::Settle { memories } => (memories, &[]),
+                ConsolidationCommit::Consolidate {
+                    cluster,
+                    also_settles,
+                } => (cluster.sources(), also_settles),
+            };
+            let count = members.len() + additional.len();
+            let mut sources = [MemoryId::NULL; MAX_CONSOLIDATION_LOAD];
+            sources[..members.len()].copy_from_slice(members);
+            sources[members.len()..count].copy_from_slice(additional);
+            let result = port.commit(target, commit).await;
+            let outcome = match result.as_ref() {
+                Ok(_) => TimingOutcome::Success,
+                Err(
+                    SpaceDerivationPortError::QueueFull { .. }
+                    | SpaceDerivationPortError::NoCredential(_),
+                ) => TimingOutcome::Deferred,
+                Err(_) => TimingOutcome::Failed,
+            };
+            let sample = StageSample {
+                elapsed: started.elapsed(),
+                outcome,
+            };
+            for &memory in &sources[..count] {
+                crate::derivation_probe::memory_stage(
+                    &pass.timing,
+                    memory,
+                    TimingStage::Consolidation,
+                    sample,
+                );
+                port.observe_consolidation(target, memory, sample);
+            }
+            match result {
                 Ok(ConsolidationApplied::Consolidated(_)) => report.consolidated += 1,
                 Ok(ConsolidationApplied::Stale) => report.stale += 1,
                 Ok(ConsolidationApplied::Settled) => report.settled += 1,

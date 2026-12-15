@@ -2117,7 +2117,12 @@ fn apply_space_derivation_member(
                 }
                 Err(error) => return Err(error),
             };
-            let rows = apply_prepared_assertion_set(txn, derivation, set, keys, lsn, predecessor)?;
+            let rows = crate::space_settlement::observations::measure(
+                set.rows.key().memory_id(),
+                set.rows.source_revision(),
+                brain_core::derivation_timing::Stage::StatementIndexing,
+                || apply_prepared_assertion_set(txn, derivation, set, keys, lsn, predecessor),
+            )?;
             txn.open_table(FAILED_RECEIPTS)?
                 .remove(set.rows.key().memory_id().to_be_bytes())?;
             receipt.extraction_revision = Some(set.rows.source_revision());

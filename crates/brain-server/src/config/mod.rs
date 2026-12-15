@@ -128,6 +128,8 @@ pub struct Config {
     pub server: ServerConfig,
     pub storage: StorageConfig,
     pub shard: ShardConfig,
+    #[serde(default)]
+    pub bounds: BoundsConfig,
     pub hnsw: HnswConfig,
     pub embedder: EmbedderConfig,
     /// Cross-encoder rerank capability. **Defaults to disabled**
@@ -188,6 +190,14 @@ pub struct Config {
     /// it — a deletion guarantee that cannot be honoured must not be offered.
     #[serde(default)]
     pub keystore: KeystoreConfig,
+}
+
+/// Startup ceilings for machine-sized resources.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BoundsConfig {
+    /// Overrides the measured default for prepared memories per shard.
+    pub inflight_memories_ceiling: Option<usize>,
 }
 
 /// `[keystore]` TOML section — where the key tree below the deployment KEK
@@ -266,8 +276,8 @@ impl std::fmt::Debug for KeystoreConfig {
 /// provider key lives here. The provider is derived from the model id
 /// prefix, so adding one is a routing-table entry, not a new config key.
 /// Both fields are optional; `BRAIN__LLM__MODEL` wins when present.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct LlmConfig {
     /// Model id a tenant's extraction runs on when their registered
     /// credential does not name one. Override with `BRAIN__LLM__MODEL`.
@@ -280,6 +290,21 @@ pub struct LlmConfig {
     /// `[llm.credentials]` — how stored tenant credentials are sealed.
     #[serde(default)]
     pub credentials: LlmCredentialsConfig,
+    /// Idle keep-alive lifetime for connections to provider origins.
+    pub pool_idle_timeout_secs: std::num::NonZeroU32,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            model: None,
+            credentials: LlmCredentialsConfig::default(),
+            pool_idle_timeout_secs: std::num::NonZeroU32::new(
+                brain_llm::egress::DEFAULT_POOL_IDLE_TIMEOUT_SECS,
+            )
+            .expect("positive provider idle timeout"),
+        }
+    }
 }
 
 /// `[llm.credentials]` — where the key that seals stored tenant credentials
@@ -310,87 +335,23 @@ impl std::fmt::Debug for LlmCredentialsConfig {
     }
 }
 
-/// `[egress]` — the addresses a tenant's registered provider endpoint may be
-/// reached at.
-///
-/// Every namespace registers its own LLM and embedding endpoint, so the host
-/// a credential is sent to is supplied by a tenant. Cloud metadata,
-/// link-local, private, carrier-shared and unspecified addresses are refused
-/// in every deployment; this section is the only thing that widens that, and
-/// it widens it one named range at a time.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+/// Egress policy for tenant provider destinations.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct EgressConfig {
-    /// Whether a tenant endpoint may be reached on the loopback.
-    ///
-    /// Off by default: a tenant names the endpoint and the bearer token the
-    /// server sends to it, so an open loopback lets a key holder probe and
-    /// call every unauthenticated service on the host. A deployment that runs
-    /// a vLLM or Ollama beside the server turns it on. It answers to this
-    /// field alone — a range named under `[[egress.permit]]` never makes the
-    /// loopback reachable.
-    #[serde(default = "default_egress_loopback")]
-    pub allow_loopback: bool,
-
-    /// `[[egress.permit]]` — one entry per range, each stating why.
-    ///
-    /// There is no blanket permission for private addresses. A deployment
-    /// whose tenant endpoints genuinely sit on `10.x` names that range here
-    /// and nothing else is widened with it.
+    /// Permit HTTP, loopback and private destinations for local development.
     #[serde(default)]
-    pub permit: Vec<EgressPermit>,
-}
-
-impl Default for EgressConfig {
-    fn default() -> Self {
-        Self {
-            allow_loopback: default_egress_loopback(),
-            permit: Vec::new(),
-        }
-    }
-}
-
-fn default_egress_loopback() -> bool {
-    false
-}
-
-/// `[[egress.permit]]` — one range a tenant endpoint may be reached at, and
-/// the reason it is permitted.
-///
-/// Both fields are required. A range carries the reason it exists because a
-/// range nobody can account for is one nobody will remove.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct EgressPermit {
-    /// The block, in CIDR form, e.g. `10.4.0.0/16`. Refused at load unless it
-    /// is the block's own base address: `10.4.0.1/16` names a host, not a
-    /// range.
-    pub range: String,
-
-    /// Why this deployment reaches tenant endpoints there.
-    pub reason: String,
+    pub allow_local_base_url: bool,
 }
 
 impl EgressConfig {
-    /// The policy this section describes.
-    ///
-    /// # Errors
-    /// [`ConfigError::Invariant`] for a range that is not a CIDR block, or an
-    /// entry with no reason.
-    pub fn policy(&self) -> Result<brain_llm::EgressPolicy, ConfigError> {
-        let mut permitted = Vec::with_capacity(self.permit.len());
-        for entry in &self.permit {
-            if entry.reason.trim().is_empty() {
-                return Err(ConfigError::Invariant(format!(
-                    "egress.permit range '{}' must state a reason",
-                    entry.range
-                )));
-            }
-            permitted.push(brain_llm::Cidr::parse(&entry.range).map_err(|source| {
-                ConfigError::Invariant(format!("egress.permit range '{}': {source}", entry.range))
-            })?);
+    #[must_use]
+    pub fn policy(&self) -> brain_llm::EgressPolicy {
+        if self.allow_local_base_url {
+            brain_llm::EgressPolicy::Development
+        } else {
+            brain_llm::EgressPolicy::Hosted
         }
-        Ok(brain_llm::EgressPolicy::new(permitted, self.allow_loopback))
     }
 }
 
@@ -622,9 +583,18 @@ impl OpenaiEmbedderConfig {
     ///
     /// The one step from a declared entry to something a credential may be
     /// sent to, so the scheme and host rules cannot be bypassed.
-    pub fn endpoint(&self) -> Result<brain_llm::EmbedEndpoint, ConfigError> {
-        brain_llm::EmbedEndpoint::new("openai", &self.base_url, &self.model, self.dimensions)
-            .map_err(|e| ConfigError::Invariant(e.to_string()))
+    pub fn endpoint(
+        &self,
+        egress: brain_llm::EgressPolicy,
+    ) -> Result<brain_llm::EmbedEndpoint, ConfigError> {
+        brain_llm::EmbedEndpoint::over(
+            egress,
+            "openai",
+            &self.base_url,
+            &self.model,
+            self.dimensions,
+        )
+        .map_err(|e| ConfigError::Invariant(e.to_string()))
     }
 
     /// Read this entry's key from the source it names.
@@ -2472,6 +2442,17 @@ impl Config {
         }
     }
 
+    pub fn bounds_overrides(&self) -> brain_core::bounds::Overrides {
+        brain_core::bounds::Overrides {
+            wal_batch_bytes: self
+                .shard
+                .wal_batch_bytes
+                .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX)),
+            llm_fanout: self.workers.extractor.batch_size,
+            inflight_memories_ceiling: self.bounds.inflight_memories_ceiling,
+        }
+    }
+
     /// Minimal valid `Config` used by integration tests that need to
     /// construct an [`AdminState`](crate::admin::AdminState) without
     /// reading a TOML file. Numeric defaults mirror `config/dev.toml`.
@@ -2494,6 +2475,7 @@ impl Config {
                 wal_segment_size_bytes: 1u64 << 20,
                 wal_batch_bytes: None,
             },
+            bounds: BoundsConfig::default(),
             hnsw: HnswConfig {
                 m: 16,
                 ef_construction: 64,
@@ -2530,9 +2512,6 @@ impl Config {
 
     #[allow(clippy::too_many_lines)]
     fn validate_post(&self) -> Result<(), ConfigError> {
-        // A range that is not a block, or one with no reason, stops the boot
-        // rather than silently widening nothing.
-        self.egress.policy()?;
         self.retrieval.query_embed_hedge()?;
         let width = self.statement_vectors.width;
         #[cfg(target_os = "linux")]
@@ -2615,7 +2594,7 @@ impl Config {
                 ));
             }
             // The scheme and host rules a credential may be sent under.
-            openai.endpoint()?;
+            openai.endpoint(self.egress.policy())?;
         }
 
         // Worker cadences and queue depths. A zero interval busy-spins a shard
@@ -2782,6 +2761,32 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_ceiling_accepts_toml_and_environment_overrides() {
+        let mut value: toml::Value =
+            toml::from_str(include_str!("../../../../config/dev.toml")).unwrap();
+        value.as_table_mut().unwrap().insert(
+            "bounds".into(),
+            toml::from_str("inflight_memories_ceiling = 4").unwrap(),
+        );
+        let config: Config = value.clone().try_into().unwrap();
+        assert_eq!(config.bounds_overrides().inflight_memories_ceiling, Some(4));
+        let key = "BRAIN__BOUNDS__INFLIGHT_MEMORIES_CEILING";
+        let overrides = apply_env_overrides(&mut value, &env_of(&[(key, "2")])).unwrap();
+        assert_eq!(overrides.override_keys, [key]);
+        let config: Config = value.try_into().unwrap();
+        assert_eq!(config.bounds_overrides().inflight_memories_ceiling, Some(2));
+    }
+
+    #[test]
+    fn the_provider_pool_idle_timeout_defaults_and_rejects_zero() {
+        let default: super::LlmConfig = toml::from_str("").unwrap();
+        assert_eq!(default.pool_idle_timeout_secs.get(), 90);
+        let configured: super::LlmConfig = toml::from_str("pool_idle_timeout_secs = 15").unwrap();
+        assert_eq!(configured.pool_idle_timeout_secs.get(), 15);
+        assert!(toml::from_str::<super::LlmConfig>("pool_idle_timeout_secs = 0").is_err());
+    }
 
     #[test]
     fn extraction_provider_config_uses_model_limits_and_high_effort_by_default() {
@@ -3918,7 +3923,7 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
     #[test]
     fn the_hosted_entry_resolves_to_its_endpoint() {
         let endpoint = entry("https://api.betterrate.staging.scalerailabs.com/v1")
-            .endpoint()
+            .endpoint(brain_llm::EgressPolicy::Hosted)
             .expect("a well-formed endpoint");
         assert_eq!(endpoint.name(), "openai");
         assert_eq!(
@@ -4017,79 +4022,16 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
     }
 
     #[test]
-    fn egress_defaults_to_no_widened_range_and_a_refused_loopback() {
-        let cfg = EgressConfig::default();
-        assert!(!cfg.allow_loopback);
-        assert!(cfg.permit.is_empty());
-        let policy = cfg.policy().expect("the default section is valid");
-        assert!(policy.permitted().is_empty());
-        assert!(!policy.loopback_permitted());
-    }
-
-    #[test]
-    fn an_egress_range_is_parsed_and_its_siblings_stay_refused() {
-        let cfg = EgressConfig {
-            allow_loopback: false,
-            permit: vec![EgressPermit {
-                range: "10.4.0.0/16".into(),
-                reason: "tenant inference endpoints on the service subnet".into(),
-            }],
-        };
-        let policy = cfg.policy().expect("a valid block");
+    fn egress_defaults_to_hosted_and_accepts_explicit_development_mode() {
         assert_eq!(
-            policy.check("10.4.1.1".parse().expect("an address")),
-            Ok(())
+            EgressConfig::default().policy(),
+            brain_llm::EgressPolicy::Hosted
         );
-        assert_eq!(
-            policy.check("10.5.1.1".parse().expect("an address")),
-            Err("private")
-        );
-        assert!(!policy.loopback_permitted());
-    }
-
-    #[test]
-    fn an_egress_range_that_names_a_host_stops_the_boot() {
-        let cfg = EgressConfig {
-            allow_loopback: true,
-            permit: vec![EgressPermit {
-                range: "10.4.0.1/16".into(),
-                reason: "a host, not a range".into(),
-            }],
-        };
-        let failed = cfg.policy().expect_err("a host-bearing range is refused");
-        assert!(failed.to_string().contains("10.4.0.1/16"), "{failed}");
-    }
-
-    #[test]
-    fn an_egress_range_without_a_reason_stops_the_boot() {
-        let cfg = EgressConfig {
-            allow_loopback: true,
-            permit: vec![EgressPermit {
-                range: "10.4.0.0/16".into(),
-                reason: "   ".into(),
-            }],
-        };
-        let failed = cfg.policy().expect_err("a range with no reason is refused");
-        assert!(
-            failed.to_string().contains("must state a reason"),
-            "{failed}"
-        );
-    }
-
-    /// A range the boot cannot act on stops the boot, rather than loading a
-    /// deployment whose operator believes a range was widened.
-    #[test]
-    fn a_malformed_egress_range_fails_config_validation() {
-        assert!(
-            Config::for_tests().validate_post().is_ok(),
-            "the baseline must validate, or this proves nothing"
-        );
-        let mut cfg = Config::for_tests();
-        cfg.egress.permit = vec![EgressPermit {
-            range: "10.4.0.0/33".into(),
-            reason: "a prefix no IPv4 range has".into(),
-        }];
-        let failed = cfg.validate_post().expect_err("the range is refused");
-        assert!(failed.to_string().contains("10.4.0.0/33"), "{failed}");
+        let development: EgressConfig = toml::from_str("allow_local_base_url = true").unwrap();
+        assert_eq!(development.policy(), brain_llm::EgressPolicy::Development);
+        let mut local = hosted(entry("http://127.0.0.1:8000/v1"));
+        assert!(local.validate_post().is_err());
+        local.egress = development;
+        assert!(local.validate_post().is_ok());
     }
 }

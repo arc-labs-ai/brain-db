@@ -181,15 +181,7 @@ pub fn run() -> ExitCode {
     }
     .install();
 
-    // The egress policy every provider and embedder client in this process is
-    // built over. Installed before any client exists, because a client built
-    // earlier carries the unwidened policy and reaches no private range the
-    // operator named. `validate_post` has already refused a malformed range.
-    let _ = brain_llm::egress::configure(
-        cfg.egress
-            .policy()
-            .expect("invariant: the egress ranges were validated at load"),
-    );
+    let _ = brain_llm::egress::configure(cfg.egress.policy());
 
     // Settle the shard count before anything reads it. An unpinned count is
     // sized to this machine on a fresh data directory and taken from the
@@ -278,7 +270,7 @@ pub fn run() -> ExitCode {
     let available = machine::available_memory_bytes();
     let fd_soft_limit = machine::fd_soft_limit();
     // Every sizing value this process runs with, resolved from one reading of
-    // the machine and the operator's `[shard]` overrides. The table carries
+    // the machine and the operator's overrides. The table carries
     // the page caches, lexical writer heaps, derivation budget and every
     // runtime's thread count, and each is installed before the first thing
     // that reads it: no database is opened, no writer built, no provider
@@ -288,13 +280,7 @@ pub fn run() -> ExitCode {
     // sizing value nobody reports is one nobody can tell is wrong.
     let bounds = brain_core::bounds::resolve(
         &machine::probe(available, fd_soft_limit, cfg.storage.shards()),
-        &brain_core::bounds::Overrides {
-            wal_batch_bytes: cfg
-                .shard
-                .wal_batch_bytes
-                .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX)),
-            llm_fanout: cfg.workers.extractor.batch_size,
-        },
+        &cfg.bounds_overrides(),
     );
     // Every shard keeps two spaces resident with a segment handle each, so a
     // descriptor limit that cannot hold that refuses the boot here, before any
@@ -328,6 +314,7 @@ pub fn run() -> ExitCode {
             classifier_batch = bounds.classifier_batch,
             llm_fanout = bounds.llm_fanout,
             inflight_memories = bounds.inflight_memories,
+            inflight_memories_ceiling = bounds.inflight_memories_ceiling,
             provider_transports_max = bounds.provider_transports_max,
             tenant_llm_calls = bounds.tenant_llm_calls,
             tenant_llm_budget_bytes = bounds.tenant_llm_budget_bytes,
@@ -614,7 +601,7 @@ mod linux_main {
     ) -> Result<BoundEmbedder, EmbedderInitError> {
         let super::config::EmbedderConfig::Openai(openai) = cfg;
         let endpoint = openai
-            .endpoint()
+            .endpoint(brain_llm::egress::global())
             .map_err(|e| EmbedderInitError::Endpoint(e.to_string()))?;
         let transport: Arc<dyn brain_llm::EmbedTransport> =
             Arc::new(brain_llm::ReqwestTransport::new(
@@ -798,6 +785,11 @@ mod linux_main {
             "connection runtime sized against the cores the shards left"
         );
 
+        if let Err(error) = brain_llm::egress::configure_http(cfg.llm.pool_idle_timeout_secs) {
+            tracing::error!(dependency = "provider_http", %error, "refusing to start");
+            runtime.shutdown_background();
+            return ExitCode::FAILURE;
+        }
         BootMemory::record("before_models");
         let tuning = cfg.extraction.worker.clone();
         let memory_ceiling = boot_memory.memory_ceiling();
@@ -1682,7 +1674,9 @@ mod linux_main {
             transport: Arc<ScriptedTransport>,
         ) -> Result<BoundEmbedder, EmbedderInitError> {
             let crate::config::EmbedderConfig::Openai(entry) = cfg;
-            let endpoint = entry.endpoint().expect("a well-formed endpoint");
+            let endpoint = entry
+                .endpoint(brain_llm::EgressPolicy::Hosted)
+                .expect("a well-formed endpoint");
             futures_lite::future::block_on(build_api_dispatcher(
                 entry,
                 endpoint,
@@ -1910,8 +1904,11 @@ mod linux_main {
                 key_at(dir.path(), "sk-not-a-real-key"),
             );
             let crate::config::EmbedderConfig::Openai(entry) = &cfg;
-            let err = entry.endpoint().expect_err("cleartext").to_string();
-            assert!(err.contains("cleartext"), "{err}");
+            let err = entry
+                .endpoint(brain_llm::EgressPolicy::Hosted)
+                .expect_err("cleartext")
+                .to_string();
+            assert!(err.contains("allowed scheme"), "{err}");
         }
 
         /// The first boot records what it measured, so every later boot has a

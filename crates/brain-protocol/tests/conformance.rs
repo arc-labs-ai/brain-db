@@ -5592,6 +5592,19 @@ fn multihop_diagnostic_matrix() {
     assert!(wire_field(&baseline, "assertion_inspect").is_none());
     assert!(wire_field(wire_at(&baseline, &["artifact"]), "receipt").is_none());
     inspect.diagnostics = Some(MemoryInspectDiagnostics {
+        derivation_timing: Some(brain_protocol::ops::memory::InspectDerivationTiming {
+            stages: vec![brain_protocol::ops::memory::InspectDerivationStage {
+                stage: brain_core::derivation_timing::Stage::ComposeFirstByte,
+                outcome: brain_core::derivation_timing::Outcome::Deadline,
+                elapsed_ns: 300_000_000_000,
+            }],
+            compose_usage: Some(brain_protocol::ops::memory::InspectComposeUsage {
+                input: 15,
+                cached_input: 7,
+                output: 3,
+                reasoning: 2,
+            }),
+        }),
         occurrences: Some(trace_sample(
             1,
             vec![InspectOccurrence {
@@ -5649,6 +5662,18 @@ fn multihop_diagnostic_matrix() {
     });
     *outcomes = InspectPage::new(admit_rows, 2, None).unwrap();
     let inspected = response_wire(ResponseBody::MemoryInspect(Box::new(inspect)));
+    let timing = wire_at(&inspected, &["diagnostics", "derivation_timing"]);
+    let stage = &wire_rows(timing, &["stages"])[0];
+    assert_wire_text(stage, &["stage"], "compose_first_byte");
+    assert_wire_text(stage, &["outcome"], "deadline");
+    assert_eq!(
+        wire_at(stage, &["elapsed_ns"]).as_integer(),
+        Some(300_000_000_000_u64.into())
+    );
+    assert_eq!(
+        wire_at(timing, &["compose_usage", "reasoning"]).as_integer(),
+        Some(2.into())
+    );
     let assertion_inspect = wire_at(&inspected, &["assertion_inspect"]);
     let assertion = &wire_rows(assertion_inspect, &["assertions", "rows"])[0];
     assert_wire_text(assertion, &["predicate", "base_form"], "work");

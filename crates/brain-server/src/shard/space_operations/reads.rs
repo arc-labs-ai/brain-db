@@ -167,6 +167,7 @@ impl SpaceOperations {
                         read.keys(),
                         page,
                         lexical.as_deref(),
+                        |revision| self.derivation_timing.inspect((key, memory_id, revision)),
                     )
                 })
             })

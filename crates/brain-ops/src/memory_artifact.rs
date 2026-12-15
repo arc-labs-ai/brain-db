@@ -276,6 +276,7 @@ impl<'a> InspectArtifactSource<'a> {
         };
 
         let diagnostics = MemoryInspectDiagnostics {
+            derivation_timing: None,
             occurrences: (occurrences.observed != 0).then_some(occurrences),
             relationships: (relationships.observed != 0).then_some(relationships),
             posting_membership: Some(posting_membership),
@@ -1057,7 +1058,28 @@ struct InspectSample {
 
 impl InspectSample {
     fn fixed_reservation() -> usize {
+        use brain_core::derivation_timing::{Outcome, Stage};
+        use brain_protocol::ops::memory::{
+            InspectComposeUsage, InspectDerivationStage, InspectDerivationTiming,
+        };
+
         let envelope = MemoryInspectDiagnostics {
+            derivation_timing: Some(InspectDerivationTiming {
+                stages: Stage::ALL
+                    .into_iter()
+                    .map(|stage| InspectDerivationStage {
+                        stage,
+                        outcome: Outcome::Cancelled,
+                        elapsed_ns: u64::MAX,
+                    })
+                    .collect(),
+                compose_usage: Some(InspectComposeUsage {
+                    input: u64::MAX,
+                    cached_input: u64::MAX,
+                    output: u64::MAX,
+                    reasoning: u64::MAX,
+                }),
+            }),
             occurrences: Some(TraceBudget::section_envelope()),
             relationships: Some(TraceBudget::section_envelope()),
             sieve: Some(TraceBudget::section_envelope()),

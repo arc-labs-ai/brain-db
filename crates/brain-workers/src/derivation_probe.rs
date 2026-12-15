@@ -192,3 +192,29 @@ pub fn report() -> String {
     }
     out
 }
+
+// Exact-space stage events use the same probe as the legacy cycle stages.
+pub fn memory_stage(
+    cycle: &brain_core::derivation_timing::Cycle,
+    memory_id: brain_core::MemoryId,
+    stage: brain_core::derivation_timing::Stage,
+    sample: brain_core::derivation_timing::Sample,
+) {
+    cycle.record(stage, sample);
+    trace_memory_stage(memory_id, stage, sample);
+}
+
+pub fn trace_memory_stage(
+    memory_id: brain_core::MemoryId,
+    stage: brain_core::derivation_timing::Stage,
+    sample: brain_core::derivation_timing::Sample,
+) {
+    tracing::debug!(
+        target: "brain_workers::derivation_probe",
+        memory_id = %format_args!("{:032x}", u128::from(memory_id)),
+        stage = stage.label(),
+        outcome = sample.outcome.label(),
+        elapsed_ms = sample.elapsed.as_secs_f64() * 1_000.0,
+        "derivation stage",
+    );
+}

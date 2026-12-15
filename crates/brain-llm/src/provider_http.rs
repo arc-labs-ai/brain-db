@@ -67,11 +67,23 @@ impl ReadIdle {
 
     pub async fn body(
         self,
+        response: reqwest::Response,
+        limit: usize,
+    ) -> Result<Vec<u8>, LlmError> {
+        self.observed_body(response, limit, None).await
+    }
+
+    pub async fn observed_body(
+        self,
         mut response: reqwest::Response,
         limit: usize,
+        observation: Option<&crate::client::ProviderCallDiagnostics>,
     ) -> Result<Vec<u8>, LlmError> {
         let mut body = Vec::new();
         while let Some(chunk) = self.read(response.chunk()).await? {
+            if let Some(observation) = observation {
+                observation.observe_body_bytes(chunk.len());
+            }
             if chunk.len() > limit - body.len() {
                 return Err(LlmError::OutputDecodeFailed {
                     reason: "provider response exceeded the body limit".into(),

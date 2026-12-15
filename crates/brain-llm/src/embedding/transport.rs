@@ -143,16 +143,16 @@ impl EmbedTransport for ReqwestTransport {
         Box::pin(run_on_provider_runtime(
             request.timeout,
             async move {
-                // Literal addresses bypass the resolver, so the URL check is
-                // the only opportunity to refuse them.
-                if let Err(denied) = crate::egress::global().check_url(&request.url) {
-                    return Err(EmbedError::ProviderTransport {
-                        provider,
-                        detail: denied.to_string(),
-                    });
-                }
+                let endpoint =
+                    crate::egress::global()
+                        .parse_url(&request.url)
+                        .map_err(|denied| EmbedError::ProviderTransport {
+                            provider,
+                            detail: denied.to_string(),
+                        })?;
+                let _origin = crate::egress::reserve_origin(&endpoint).await;
                 let response = http
-                    .post(&request.url)
+                    .post(endpoint)
                     .header(auth_header, auth_value)
                     .header("content-type", "application/json")
                     .body(request.body)

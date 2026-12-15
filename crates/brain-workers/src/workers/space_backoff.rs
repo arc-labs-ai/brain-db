@@ -35,7 +35,15 @@ pub const NO_CREDENTIAL_RETRY_MS: u32 = 15 * 60_000;
 #[derive(Default)]
 pub struct SpaceBackoff {
     phase_due_unix_nanos: u64,
+    provider_due_unix_nanos: u64,
     spaces: HashMap<SpaceDerivationTarget, SpaceDue>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderAdmission {
+    Held,
+    Probe,
+    Open,
 }
 
 #[derive(Clone, Copy)]
@@ -55,14 +63,42 @@ impl SpaceBackoff {
         self.spaces
             .values()
             .map(|due| due.at_unix_nanos)
-            .chain([self.phase_due_unix_nanos])
+            .chain([self.phase_due_unix_nanos, self.provider_due_unix_nanos])
             .filter(|&due| due > now)
             .min()
     }
 
     /// Holds back the whole pass for the owner's retry hint.
     pub fn defer_phase(&mut self, now: u64, retry_after_ms: u32) {
-        self.phase_due_unix_nanos = due_after(now, retry_after_ms);
+        self.phase_due_unix_nanos = due_after(now, u64::from(retry_after_ms));
+    }
+
+    /// After a hold, a single probe can restore provider capacity.
+    pub fn provider_admission(&self, now: u64) -> ProviderAdmission {
+        match self.provider_due_unix_nanos {
+            0 => ProviderAdmission::Open,
+            due if now < due => ProviderAdmission::Held,
+            _ => ProviderAdmission::Probe,
+        }
+    }
+
+    pub fn provider_throttled(&mut self, now: u64, retry_after_ms: u64) {
+        let delay = if retry_after_ms == 0 {
+            u64::from(FAULT_BACKOFF_BASE_MS)
+        } else {
+            retry_after_ms
+        };
+        let due = due_after(now, delay);
+        self.provider_due_unix_nanos = self.provider_due_unix_nanos.max(due);
+    }
+
+    /// Only a successful probe launched after the latest hold restores capacity.
+    pub fn provider_recovered(&mut self, launched_at: u64) -> bool {
+        if self.provider_admission(launched_at) != ProviderAdmission::Probe {
+            return false;
+        }
+        self.provider_due_unix_nanos = 0;
+        true
     }
 
     /// Whether `target` may be reached at `now`.
@@ -75,21 +111,26 @@ impl SpaceBackoff {
     /// Defers `target` for the owner's full-queue retry hint.
     pub fn queue_full(&mut self, target: SpaceDerivationTarget, now: u64, retry_after_ms: u32) {
         let faults = self.faults(target);
-        self.insert(target, due_after(now, retry_after_ms), faults, now);
+        self.insert(
+            target,
+            due_after(now, u64::from(retry_after_ms)),
+            faults,
+            now,
+        );
     }
 
     /// Records an owner fault and returns the delay it imposes.
     pub fn fault(&mut self, target: SpaceDerivationTarget, now: u64) -> u32 {
         let faults = self.faults(target).saturating_add(1);
         let delay_ms = fault_delay_ms(faults);
-        self.insert(target, due_after(now, delay_ms), faults, now);
+        self.insert(target, due_after(now, u64::from(delay_ms)), faults, now);
         delay_ms
     }
 
     /// Defers `target` for `delay_ms` and returns it.
     pub fn hold(&mut self, target: SpaceDerivationTarget, now: u64, delay_ms: u32) -> u32 {
         let faults = self.faults(target);
-        self.insert(target, due_after(now, delay_ms), faults, now);
+        self.insert(target, due_after(now, u64::from(delay_ms)), faults, now);
         delay_ms
     }
 
@@ -133,8 +174,8 @@ fn fault_delay_ms(faults: u32) -> u32 {
 }
 
 /// `now` plus a delay of at least one millisecond.
-fn due_after(now: u64, delay_ms: u32) -> u64 {
-    now.saturating_add(u64::from(delay_ms.max(1)).saturating_mul(1_000_000))
+fn due_after(now: u64, delay_ms: u64) -> u64 {
+    now.saturating_add(delay_ms.max(1).saturating_mul(1_000_000))
 }
 
 #[cfg(test)]
@@ -150,6 +191,21 @@ mod tests {
         let mut bytes = [0u8; 16];
         bytes[..8].copy_from_slice(&(i + 1).to_be_bytes());
         SpaceDerivationTarget::new(NamespaceId::from(7), SpaceId::from(bytes))
+    }
+
+    #[test]
+    fn provider_retry_hint_holds_admission_until_a_probe_can_recover() {
+        let mut backoff = SpaceBackoff::default();
+        assert_eq!(backoff.provider_admission(NOW), ProviderAdmission::Open);
+        backoff.provider_throttled(NOW, 900);
+        backoff.provider_throttled(NOW, 100);
+        assert!(!backoff.provider_recovered(NOW));
+        let due = NOW + 900 * MS;
+        assert_eq!(backoff.next_due(NOW), Some(due));
+        assert_eq!(backoff.provider_admission(due - 1), ProviderAdmission::Held);
+        assert_eq!(backoff.provider_admission(due), ProviderAdmission::Probe);
+        assert!(backoff.provider_recovered(due));
+        assert_eq!(backoff.provider_admission(due), ProviderAdmission::Open);
     }
 
     #[test]

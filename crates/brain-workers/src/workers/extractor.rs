@@ -45,9 +45,15 @@
 //!   budget. It is charged to the memory only when the provider is demonstrably
 //!   reachable; an exhausted memory gets a terminal audit row and leaves the
 //!   extraction queue.
+use brain_core::derivation_timing::{
+    Attempt as StageAttempt, Cycle as StageCycle, Outcome as TimingOutcome, Sample as StageSample,
+    Stage as TimingStage,
+};
 use brain_core::nodes::{IngestedAt, SourceContext};
 use brain_extractors::framework::extractor::ExtractionOverflow;
+use brain_llm::client::ProviderCallDiagnostics;
 use brain_metadata::{CandidateRefusal, StatementWriteTransaction, MAX_DERIVATION_CANDIDATES};
+use futures_util::stream::{self, FuturesUnordered, StreamExt as _};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -57,9 +63,12 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{oneshot, Semaphore};
 
 use super::cycle_deadline::CycleDeadline;
-use super::space_backoff::{SpaceBackoff, FAULT_BACKOFF_BASE_MS, NO_CREDENTIAL_RETRY_MS};
+use super::space_backoff::{
+    ProviderAdmission, SpaceBackoff, FAULT_BACKOFF_BASE_MS, NO_CREDENTIAL_RETRY_MS,
+};
 use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
 use super::{
     DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationMember,
@@ -79,8 +88,9 @@ use brain_core::{StatementKind, StatementObject, StatementValue, SubjectRef};
 use brain_extractors::classifier::model::{ClassifyBudget, ClassifyProgress};
 use brain_extractors::classifier::ClassifierDetectionConfig;
 use brain_extractors::framework::assertion_stages::{
-    extract_assertions, ComposePort, ComposeStageLimits, ComposeWindowLimits, ComposeWindowsError,
-    DetectInput, DetectLimits, DetectPort, ExtractionPlan, StageOutput,
+    extract_assertions_observed, ComposePort, ComposeStageLimits, ComposeWindowLimits,
+    ComposeWindowsError, DetectInput, DetectLimits, DetectPort, ExtractionObservation,
+    ExtractionPlan, StageFuture, StageOutput,
 };
 use brain_extractors::framework::extractor::BatchRowOutcome;
 use brain_extractors::{
@@ -143,6 +153,10 @@ use crate::error::WorkerError;
 use crate::worker::Worker;
 use brain_planner::executor::context::NamespaceStores;
 use futures_lite::future::block_on;
+
+mod space_permits;
+
+use space_permits::{PreparationPermit, SpacePermitLimits, SpacePermits};
 
 type MetadataStore = brain_planner::SharedMetadataDb;
 
@@ -308,6 +322,8 @@ pub struct ExtractorWorker {
     space_detector: Option<Rc<dyn DetectPort>>,
     space_composer: Option<Rc<dyn ComposePort>>,
     space_stage_timeouts: SpaceStageTimeouts,
+    space_permit_limits: SpacePermitLimits,
+    space_detection_lanes: usize,
     /// When each space whose write queue was full may be reached again.
     space_backoff: Mutex<SpaceBackoff>,
     /// The exact-space entity-vector phase. `None` leaves exact-space entity
@@ -573,6 +589,7 @@ impl ExtractorWorker {
     #[must_use]
     pub fn new(queue: flume::Receiver<ExtractorEnqueue>) -> Self {
         let progress_capacity = queue.capacity().unwrap_or(EXTRACTION_QUEUE_MAX_SCAN).max(1);
+        let bounds = brain_core::bounds::active();
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::Extractor),
             knobs: ExtractorKnobs::default(),
@@ -594,6 +611,11 @@ impl ExtractorWorker {
             space_detector: None,
             space_composer: None,
             space_stage_timeouts: SpaceStageTimeouts::DEFAULT,
+            space_permit_limits: SpacePermitLimits::from_bounds(bounds),
+            space_detection_lanes: bounds
+                .blocking_pool_width
+                .min(bounds.inflight_memories)
+                .max(1),
             space_backoff: Mutex::new(SpaceBackoff::default()),
             space_entity_index: None,
         }
@@ -917,8 +939,8 @@ async fn do_extractor_cycle_inner(
     }
 
     let mut space_backing_off = 0;
+    let mut in_flight = 0;
     if let Some(port) = worker.space_derivation.as_deref() {
-        let phase_started = Instant::now();
         let space = run_space_phase(
             worker,
             ctx,
@@ -929,10 +951,10 @@ async fn do_extractor_cycle_inner(
             now_unix_nanos,
         )
         .await;
-        space.log(phase_started.elapsed().as_millis() as u64);
         work.drained += space.settled;
         work.deferred += space.deferred;
         space_backing_off = space.backing_off;
+        in_flight = space.in_flight;
     }
 
     let mut entity_pending = false;
@@ -1001,6 +1023,7 @@ async fn do_extractor_cycle_inner(
     CycleSummary {
         work,
         cycle_ms: elapsed.as_millis() as u64,
+        in_flight,
     }
     .log();
     Ok(work.drained)
@@ -1024,6 +1047,7 @@ impl std::ops::AddAssign for ChunkReport {
 struct CycleSummary {
     work: ChunkReport,
     cycle_ms: u64,
+    in_flight: usize,
 }
 
 impl CycleSummary {
@@ -1034,10 +1058,25 @@ impl CycleSummary {
             partial,
         } = self.work;
         let cycle_ms = self.cycle_ms;
+        let in_flight = self.in_flight;
         if deferred == 0 {
-            trace!(drained, cycle_ms, deferred, partial, "extractor cycle");
+            trace!(
+                drained,
+                cycle_ms,
+                deferred,
+                partial,
+                in_flight,
+                "extractor cycle"
+            );
         } else {
-            tracing::info!(drained, cycle_ms, deferred, partial, "extractor cycle");
+            tracing::info!(
+                drained,
+                cycle_ms,
+                deferred,
+                partial,
+                in_flight,
+                "extractor cycle"
+            );
         }
     }
 }
@@ -1050,6 +1089,9 @@ impl CycleSummary {
 #[derive(Clone, Copy, Default)]
 struct SpacePhaseReport {
     spaces: usize,
+    scheduled: usize,
+    /// Peak admitted preparations, including results awaiting ordered settlement.
+    in_flight: usize,
     /// Memories whose derivation the owner committed, abandoned ones included.
     settled: usize,
     abandoned: usize,
@@ -1061,20 +1103,23 @@ struct SpacePhaseReport {
     statements: u32,
     /// Commit batches sent to the owner.
     batches: usize,
-    /// A space's write queue was full; the phase ended early.
+    /// An owner queue was full; the phase stopped admitting new work.
     queue_full: bool,
     /// The longest retry hint a full queue answered, in milliseconds.
     max_retry_after_ms: u32,
 }
 
 impl SpacePhaseReport {
-    fn log(&self, phase_ms: u64) {
+    fn log(&self, phase_ms: u64, timing: &StageCycle) {
         if self.spaces == 0 && !self.queue_full {
             return;
         }
+        let p50 = |stage| timing.percentile(stage, 50);
+        let p95 = |stage| timing.percentile(stage, 95);
         debug!(
             target: "brain_workers::extractor",
             spaces = self.spaces,
+            scheduled = self.scheduled,
             settled = self.settled,
             abandoned = self.abandoned,
             deferred = self.deferred,
@@ -1084,8 +1129,51 @@ impl SpacePhaseReport {
             queue_full = self.queue_full,
             max_retry_after_ms = self.max_retry_after_ms,
             phase_ms,
+            queue_wait_p50_ms = p50(TimingStage::QueueWait),
+            queue_wait_p95_ms = p95(TimingStage::QueueWait),
+            segment_p50_ms = p50(TimingStage::Segment),
+            segment_p95_ms = p95(TimingStage::Segment),
+            detect_p50_ms = p50(TimingStage::Detect),
+            detect_p95_ms = p95(TimingStage::Detect),
+            hint_wait_p50_ms = p50(TimingStage::HintWait),
+            hint_wait_p95_ms = p95(TimingStage::HintWait),
+            compose_p50_ms = p50(TimingStage::Compose),
+            compose_p95_ms = p95(TimingStage::Compose),
+            compose_first_byte_p50_ms = p50(TimingStage::ComposeFirstByte),
+            compose_first_byte_p95_ms = p95(TimingStage::ComposeFirstByte),
+            locate_validate_p50_ms = p50(TimingStage::LocateValidate),
+            locate_validate_p95_ms = p95(TimingStage::LocateValidate),
+            safety_net_p50_ms = p50(TimingStage::SafetyNet),
+            safety_net_p95_ms = p95(TimingStage::SafetyNet),
+            ground_p50_ms = p50(TimingStage::Ground),
+            ground_p95_ms = p95(TimingStage::Ground),
+            ordered_commit_wait_p50_ms = p50(TimingStage::OrderedCommitWait),
+            ordered_commit_wait_p95_ms = p95(TimingStage::OrderedCommitWait),
+            admit_commit_p50_ms = p50(TimingStage::AdmitCommit),
+            admit_commit_p95_ms = p95(TimingStage::AdmitCommit),
+            entity_resolution_p50_ms = p50(TimingStage::EntityResolution),
+            entity_resolution_p95_ms = p95(TimingStage::EntityResolution),
+            statement_indexing_p50_ms = p50(TimingStage::StatementIndexing),
+            statement_indexing_p95_ms = p95(TimingStage::StatementIndexing),
+            lexical_publication_p50_ms = p50(TimingStage::LexicalPublication),
+            lexical_publication_p95_ms = p95(TimingStage::LexicalPublication),
+            end_to_end_p50_ms = p50(TimingStage::EndToEnd),
+            end_to_end_p95_ms = p95(TimingStage::EndToEnd),
             "extractor space phase",
         );
+    }
+
+    fn merge_settlements(&mut self, other: Self) {
+        self.scheduled += other.scheduled;
+        self.settled += other.settled;
+        self.abandoned += other.abandoned;
+        self.deferred += other.deferred;
+        self.backing_off += other.backing_off;
+        self.statements = self.statements.saturating_add(other.statements);
+        self.batches += other.batches;
+        if other.queue_full {
+            self.note_queue_full(other.max_retry_after_ms);
+        }
     }
 
     fn note_queue_full(&mut self, retry_after_ms: u32) {
@@ -1119,31 +1207,28 @@ impl SpacePhaseReport {
     }
 }
 
-struct SpaceDrainFailure {
-    used: usize,
-    error: SpaceDerivationPortError,
-}
-
 /// What the pipeline decided for one exact-space memory.
 enum SpaceVerdict {
     Settle(Box<SpaceDerivationMember>),
     /// Stays queued; a later cycle runs it again.
     Deferred,
-    /// Stays queued until its transient-failure backoff elapses.
-    BackingOff,
     Fault(SpaceDerivationPortError),
 }
 
-/// Drain up to `budget` queued memories, alternating priority between
-/// durable discovery and a retry target omitted from the discovery page.
-///
-/// The owner is reached only through `port`, between pipeline runs: the
-/// pipeline of a micro-batch completes before any of its memories is
-/// committed, and micro-batches run one after another. Each micro-batch holds
-/// at most [`MAX_DERIVATIONS_PER_RECORD`] memories. A full write queue ends the
-/// phase, and that space is not reached again before its retry hint has
-/// passed; a full queue during pending-space listing holds back the whole phase.
-/// Owner faults and missing credentials defer only the affected space.
+struct SpaceLane {
+    target: SpaceDerivationTarget,
+    inputs: Vec<SpaceDerivationInput>,
+    selected: usize,
+    admission: Semaphore,
+}
+
+impl SpaceLane {
+    fn active(&self) -> &[SpaceDerivationInput] {
+        let stale = self.inputs.partition_point(SpaceDerivationInput::is_stale);
+        &self.inputs[stale..]
+    }
+}
+
 async fn run_space_phase(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
@@ -1153,12 +1238,22 @@ async fn run_space_phase(
     deadline: CycleDeadline,
     now: impl Fn() -> u64,
 ) -> SpacePhaseReport {
+    let phase_started = Instant::now();
+    let timing = StageCycle::new();
     let mut report = SpacePhaseReport::default();
     let stop = || ctx.is_shutdown() || deadline.expired();
     let Some(targets_limit) = NonZeroUsize::new(SPACE_TARGETS_PER_CYCLE) else {
         return report;
     };
-    if budget == 0 || stop() || !worker.space_backoff.lock().phase_due(now()) {
+    let provider = {
+        let backoff = worker.space_backoff.lock();
+        let now = now();
+        if budget == 0 || stop() || !backoff.phase_due(now) {
+            return report;
+        }
+        backoff.provider_admission(now)
+    };
+    if provider == ProviderAdmission::Held {
         return report;
     }
     let mut cursor = worker.space_retries.lock().hint_cursor;
@@ -1176,10 +1271,11 @@ async fn run_space_phase(
             return report;
         }
     };
-    {
+    let omitted = {
         let mut retries = worker.space_retries.lock();
         let prefer_discovery = retries.prefer_discovery;
-        if let Some(target) = retries.next_omitted(|target| targets.contains(target)) {
+        let omitted = retries.next_omitted(|target| targets.contains(target));
+        if let Some(target) = omitted {
             if prefer_discovery && !targets.is_empty() {
                 targets.push(target);
             } else {
@@ -1190,184 +1286,191 @@ async fn run_space_phase(
             retries.hint_cursor = cursor;
         }
         retries.prefer_discovery = !prefer_discovery;
+        omitted
+    };
+    let mut targets: Vec<_> = targets
+        .into_iter()
+        .filter(|target| worker.space_backoff.lock().space_due(*target, now()))
+        .collect();
+    if !targets.iter().any(|&target| Some(target) == omitted) {
+        let previous = worker.space_retries.lock().last_launched;
+        if let Some(index) = targets.iter().position(|target| Some(*target) == previous) {
+            let next = (index + 1) % targets.len();
+            targets.rotate_left(next);
+        }
     }
-    let mut remaining = budget;
+
+    let mut lanes = Vec::new();
     for target in targets {
-        if stop() || remaining == 0 {
+        if stop() || report.queue_full {
             break;
         }
-        if !worker.space_backoff.lock().space_due(target, now()) {
-            continue;
-        }
         report.spaces += 1;
-        let backed_off_before = report.backing_off;
-        let deferred_before = report.deferred;
-        let drained = drain_space(
+        let backing_off = report.backing_off;
+        match load_space(worker, port, target, budget, &now, &mut report).await {
+            Ok(inputs) if !inputs.is_empty() => lanes.push(SpaceLane {
+                target,
+                inputs,
+                selected: 0,
+                admission: Semaphore::new(1),
+            }),
+            Ok(_) if backing_off == report.backing_off => {
+                worker.space_backoff.lock().forget(target)
+            }
+            Ok(_) => {}
+            Err(error) => note_space_error(worker, target, error, now(), &mut report),
+        }
+    }
+    let selected = select_space_snapshot(&mut lanes, budget);
+    if stop() || report.queue_full {
+        report.deferred += lanes.iter().map(|lane| lane.inputs.len()).sum::<usize>();
+    } else if let Some(last) = selected {
+        worker.space_retries.lock().last_launched = Some(last);
+        let cycle = SpaceCycle {
             worker,
             ctx,
             port,
-            target,
-            remaining,
-            micro_batch,
             deadline,
-            &now,
-            &mut report,
-        )
-        .await;
-        match drained {
-            Ok(used) => {
-                // Waiting members and capacity deferrals leave the space fault ladder intact.
-                if used != 0
-                    || (report.backing_off == backed_off_before
-                        && report.deferred == deferred_before)
-                {
-                    worker.space_backoff.lock().forget(target);
-                }
-                remaining = remaining.saturating_sub(used);
-            }
-            Err(SpaceDrainFailure { used, error }) => {
-                remaining = remaining.saturating_sub(used);
-                match error {
-                    SpaceDerivationPortError::QueueFull { retry_after_ms } => {
-                        worker
-                            .space_backoff
-                            .lock()
-                            .queue_full(target, now(), retry_after_ms);
-                        report.note_queue_full(retry_after_ms);
-                        break;
-                    }
-                    SpaceDerivationPortError::SpaceGone => {
-                        worker.space_retries.lock().forget_target(target);
-                        worker.space_backoff.lock().forget(target);
-                    }
-                    error @ SpaceDerivationPortError::NoCredential(_) => {
-                        let delay_ms =
-                            worker
-                                .space_backoff
-                                .lock()
-                                .hold(target, now(), NO_CREDENTIAL_RETRY_MS);
-                        debug!(
-                            target: "brain_workers::extractor",
-                            namespace = target.namespace().raw(),
-                            space = %target.space().0,
-                            %error,
-                            delay_ms,
-                            "exact-space derivation credential hold",
-                        );
-                    }
-                    error @ (SpaceDerivationPortError::Refused(_)
-                    | SpaceDerivationPortError::Unavailable(_)
-                    | SpaceDerivationPortError::MissingContributor { .. }) => {
-                        let delay_ms = worker.space_backoff.lock().fault(target, now());
-                        if delay_ms == FAULT_BACKOFF_BASE_MS {
-                            warn!(
-                                target: "brain_workers::extractor",
-                                namespace = target.namespace().raw(),
-                                space = %target.space().0,
-                                %error,
-                                delay_ms,
-                                "exact-space derivation owner fault",
-                            );
-                        } else {
-                            debug!(
-                                target: "brain_workers::extractor",
-                                namespace = target.namespace().raw(),
-                                space = %target.space().0,
-                                %error,
-                                delay_ms,
-                                "exact-space derivation owner fault",
-                            );
-                        }
-                    }
-                }
-            }
-        }
+            now,
+            timing: &timing,
+            permits: worker
+                .space_permit_limits
+                .new_pool(micro_batch.max(1), provider == ProviderAdmission::Probe),
+            detection_lanes: glommio::sync::Semaphore::new(worker.space_detection_lanes as u64),
+        };
+        report.merge_settlements(cycle.run(&lanes).await);
+        report.in_flight = cycle.permits.peak();
     }
+    report.log(phase_started.elapsed().as_millis() as u64, &timing);
     report
 }
 
-/// Drain one space's stale and due active queue rows within `remaining`,
-/// returning how many rows it took from the cycle budget.
-#[allow(clippy::too_many_arguments)]
-async fn drain_space(
+/// The cycle budget caps snapshot rows, independent of permit capacity.
+fn select_space_snapshot(
+    lanes: &mut [SpaceLane],
+    mut budget: usize,
+) -> Option<SpaceDerivationTarget> {
+    let mut last = None;
+    while budget != 0 {
+        let before = budget;
+        for lane in lanes
+            .iter_mut()
+            .filter(|lane| lane.selected < lane.inputs.len())
+            .take(before)
+        {
+            lane.selected += 1;
+            last = Some(lane.target);
+            budget -= 1;
+        }
+        if budget == before {
+            break;
+        }
+    }
+    for lane in lanes {
+        lane.inputs.truncate(lane.selected);
+    }
+    last
+}
+
+fn note_space_error(
     worker: &ExtractorWorker,
-    ctx: &WorkerContext,
+    target: SpaceDerivationTarget,
+    error: SpaceDerivationPortError,
+    now: u64,
+    report: &mut SpacePhaseReport,
+) {
+    match error {
+        SpaceDerivationPortError::QueueFull { retry_after_ms } => {
+            worker
+                .space_backoff
+                .lock()
+                .queue_full(target, now, retry_after_ms);
+            report.note_queue_full(retry_after_ms);
+        }
+        SpaceDerivationPortError::SpaceGone => {
+            worker.space_retries.lock().forget_target(target);
+            worker.space_backoff.lock().forget(target);
+        }
+        error @ SpaceDerivationPortError::NoCredential(_) => {
+            let delay_ms = worker
+                .space_backoff
+                .lock()
+                .hold(target, now, NO_CREDENTIAL_RETRY_MS);
+            debug!(
+                target: "brain_workers::extractor",
+                namespace = target.namespace().raw(),
+                space = %target.space().0,
+                %error,
+                delay_ms,
+                "exact-space derivation credential hold",
+            );
+        }
+        error @ (SpaceDerivationPortError::Refused(_)
+        | SpaceDerivationPortError::Unavailable(_)
+        | SpaceDerivationPortError::MissingContributor { .. }) => {
+            let delay_ms = worker.space_backoff.lock().fault(target, now);
+            if delay_ms == FAULT_BACKOFF_BASE_MS {
+                warn!(
+                    target: "brain_workers::extractor",
+                    namespace = target.namespace().raw(),
+                    space = %target.space().0,
+                    %error,
+                    delay_ms,
+                    "exact-space derivation owner fault",
+                );
+            } else {
+                debug!(
+                    target: "brain_workers::extractor",
+                    namespace = target.namespace().raw(),
+                    space = %target.space().0,
+                    %error,
+                    delay_ms,
+                    "exact-space derivation owner fault",
+                );
+            }
+        }
+    }
+}
+
+async fn load_space(
+    worker: &ExtractorWorker,
     port: &dyn SpaceDerivationPort,
     target: SpaceDerivationTarget,
     remaining: usize,
-    micro_batch: usize,
-    deadline: CycleDeadline,
     now: &impl Fn() -> u64,
     report: &mut SpacePhaseReport,
-) -> Result<usize, SpaceDrainFailure> {
+) -> Result<Vec<SpaceDerivationInput>, SpaceDerivationPortError> {
     let ids = worker.space_retries.lock().tracked_page(target);
-    let tracked_inputs = if ids.is_empty() {
+    let tracked = if ids.is_empty() {
         Vec::new()
     } else {
-        port.load_tracked(target, ids.clone())
-            .await
-            .map_err(|error| SpaceDrainFailure { used: 0, error })?
+        port.load_tracked(target, ids.clone()).await?
     };
-    let scan = if !ids.is_empty() {
-        EXTRACTION_QUEUE_MAX_SCAN
-    } else {
+    let scan = if ids.is_empty() {
         remaining
             .saturating_mul(EXTRACTION_QUEUE_OVERDRAIN_FACTOR)
             .min(EXTRACTION_QUEUE_MAX_SCAN)
+    } else {
+        EXTRACTION_QUEUE_MAX_SCAN
     };
-    let Some(scan) = NonZeroUsize::new(scan) else {
-        return Ok(0);
-    };
-    let inputs = port
-        .load(target, scan)
-        .await
-        .map_err(|error| SpaceDrainFailure { used: 0, error })?;
-    let stop = || ctx.is_shutdown() || deadline.expired();
-    let batch_size = micro_batch.clamp(1, MAX_DERIVATIONS_PER_RECORD);
-    let mut used = 0;
-    let mut seen = HashSet::new();
-    let stale: Vec<_> = tracked_inputs
-        .iter()
-        .chain(&inputs)
-        .filter(|input| input.is_stale())
-        .map(SpaceDerivationInput::memory_id)
-        .filter(|id| seen.insert(*id))
-        .collect();
-    for chunk in stale.chunks(batch_size) {
-        let ids = &chunk[..chunk.len().min(remaining - used)];
-        if ids.is_empty() {
-            break;
-        }
-        if stop() {
-            report.deferred += ids.len();
-            return Ok(used);
-        }
-        used += ids.len();
-        commit_stale_batch(worker, ctx, port, target, ids, report)
-            .await
-            .map_err(|error| SpaceDrainFailure { used, error })?;
-    }
-
+    let scan = NonZeroUsize::new(scan).expect("loading requires cycle budget");
+    let mut inputs = port.load(target, scan).await?;
+    let mut seen: HashSet<_> = inputs.iter().map(SpaceDerivationInput::memory_id).collect();
+    inputs.extend(
+        tracked
+            .into_iter()
+            .filter(|input| seen.insert(input.memory_id())),
+    );
     let scan_time = now();
-    let mut tracked = Vec::new();
-    let mut untracked = Vec::new();
     {
         let mut retries = worker.space_retries.lock();
-        let found: HashSet<_> = tracked_inputs
-            .iter()
-            .chain(&inputs)
-            .map(SpaceDerivationInput::memory_id)
-            .collect();
-        seen.reserve(found.len().saturating_sub(seen.len()));
         for id in ids {
-            if !found.contains(&id) {
+            if !seen.contains(&id) {
                 retries.remove(target, id);
             }
         }
-        for input in tracked_inputs.iter().chain(&inputs) {
-            if !seen.insert(input.memory_id()) {
-                continue;
-            }
+        // Stale fences can release retry capacity before eligibility is decided.
+        for input in inputs.iter().filter(|input| !input.is_stale()) {
             let id = input.memory_id();
             if retries.get(target, id).is_some_and(|retry| {
                 retry
@@ -1376,72 +1479,318 @@ async fn drain_space(
             }) {
                 retries.remove(target, id);
             }
-            match retries.get(target, id) {
-                Some(retry) if retry.due() > scan_time => report.backing_off += 1,
-                Some(_) => tracked.push(input),
-                None => untracked.push(input),
+        }
+        let accepts_new = retries.accepts_new(target);
+        inputs.retain(|input| {
+            if input.is_stale() {
+                return true;
+            }
+            if let Some(retry) = retries.get(target, input.memory_id()) {
+                let due = retry.due() <= scan_time;
+                report.backing_off += usize::from(!due);
+                return due;
+            }
+            // Untracked rows cannot consume the cycle budget when the retry
+            // ledger is full. A due tracked receipt can still settle.
+            report.deferred += usize::from(!accepts_new);
+            accepts_new
+        });
+    }
+    inputs.sort_unstable_by_key(|input| {
+        (
+            input.attempt().map(|attempt| attempt.source_revision()),
+            input.memory_id(),
+        )
+    });
+    Ok(inputs)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpaceProgress {
+    Advanced,
+    Blocked,
+}
+
+struct SpaceCycle<'a, F> {
+    worker: &'a ExtractorWorker,
+    ctx: &'a WorkerContext,
+    port: &'a dyn SpaceDerivationPort,
+    deadline: CycleDeadline,
+    now: F,
+    timing: &'a StageCycle,
+    permits: SpacePermits,
+    detection_lanes: glommio::sync::Semaphore,
+}
+
+enum SpaceTaskResult<'a> {
+    Prepared {
+        member: Box<SpaceDerivationMember>,
+        ordered: OrderedTiming<'a>,
+        hold: PreparationHold<'a>,
+    },
+    Deferred,
+    Skipped,
+    Fault(SpaceDerivationPortError),
+}
+
+type SpaceReceiver<'a> = (
+    &'a SpaceDerivationInput,
+    oneshot::Receiver<SpaceTaskResult<'a>>,
+);
+
+struct PreparationHold<'a> {
+    _memory: PreparationPermit<'a>,
+    _retry: Option<SpaceReservation<'a>>,
+}
+
+impl<F: Fn() -> u64> SpaceCycle<'_, F> {
+    /// The shard polls one scoped task per selected active row and an independent
+    /// ordered receiver per space. Each receiver owns cancellation of its suffix.
+    async fn run(&self, lanes: &[SpaceLane]) -> SpacePhaseReport {
+        let mut tenants = HashMap::new();
+        for lane in lanes {
+            tenants
+                .entry(lane.target.namespace())
+                .or_insert_with(|| self.worker.space_permit_limits.new_tenant());
+        }
+        let mut tasks = FuturesUnordered::new();
+        let mut inputs: Vec<_> = lanes.iter().map(|lane| lane.active().iter()).collect();
+        let mut receivers: Vec<Vec<_>> = inputs
+            .iter()
+            .map(|rows| Vec::with_capacity(rows.len()))
+            .collect();
+        loop {
+            let mut added = false;
+            for ((lane, inputs), receivers) in lanes.iter().zip(&mut inputs).zip(&mut receivers) {
+                if let Some(input) = inputs.next() {
+                    let tenant = &tenants[&lane.target.namespace()];
+                    let (mut answer, receive) = oneshot::channel();
+                    receivers.push((input, receive));
+                    tasks.push(async move {
+                        let result = async {
+                            answer.closed().await;
+                            None
+                        }
+                        .or(async { Some(self.prepare(lane, tenant, input).await) })
+                        .await;
+                        if let Some(result) = result {
+                            let _ = answer.send(result);
+                        }
+                    });
+                    added = true;
+                }
+            }
+            if !added {
+                break;
             }
         }
-    }
-    tracked.extend(untracked);
-    for chunk in tracked.chunks(batch_size) {
-        if used == remaining {
-            break;
-        }
-        if stop() {
-            report.deferred += chunk.len().min(remaining - used);
-            break;
-        }
-        let mut settles: Vec<SpaceSettle<'_>> = Vec::with_capacity(chunk.len());
-        let mut extract = Vec::with_capacity(chunk.len());
-        let mut reservations = SpaceReservations {
-            retries: &worker.space_retries,
-            target,
-            members: Vec::new(),
+        let scheduled = tasks.len();
+        let settlements = futures_util::future::join_all(
+            lanes
+                .iter()
+                .zip(receivers)
+                .map(|(lane, receivers)| self.settle(lane, receivers)),
+        );
+        let (_, reports) = futures_util::future::join(
+            async {
+                while tasks.next().await.is_some() {
+                    glommio::executor().yield_if_needed().await;
+                }
+            },
+            settlements,
+        )
+        .await;
+        let mut report = SpacePhaseReport {
+            scheduled,
+            ..SpacePhaseReport::default()
         };
-        {
-            let mut retries = worker.space_retries.lock();
-            for &input in chunk {
-                if used == remaining {
-                    break;
-                }
-                input
-                    .require_contributor()
-                    .map_err(|error| SpaceDrainFailure { used, error })?;
-                let id = input.memory_id();
-                match retries.admit(target, id) {
-                    Some(SpaceRetry::PendingAbandonment { receipt, .. }) => {
-                        let member = SpaceDerivationMember::failed(input, receipt.clone())
-                            .map_err(|error| SpaceDrainFailure { used, error })?;
-                        settles.push((input, member));
-                    }
-                    Some(SpaceRetry::Reserved) => {
-                        reservations.members.push(id);
-                        extract.push(input);
-                    }
-                    Some(SpaceRetry::Ladder { .. }) => extract.push(input),
-                    None => {
-                        report.deferred += 1;
-                        continue;
-                    }
-                }
-                used += 1;
-            }
+        for settled in reports {
+            report.merge_settlements(settled);
         }
-        let verdicts = derive_space_chunk(worker, ctx, target, &extract, deadline, now).await;
-        for (input, verdict) in extract.into_iter().zip(verdicts) {
-            match verdict {
-                SpaceVerdict::Fault(error) => return Err(SpaceDrainFailure { used, error }),
-                SpaceVerdict::Deferred => report.deferred += 1,
-                SpaceVerdict::BackingOff => report.backing_off += 1,
-                SpaceVerdict::Settle(member) => settles.push((input, *member)),
-            }
-        }
-        commit_space_batch(worker, ctx, port, target, settles, now, report)
-            .await
-            .map_err(|error| SpaceDrainFailure { used, error })?;
+        report
     }
-    Ok(used)
+
+    async fn prepare<'a>(
+        &'a self,
+        lane: &'a SpaceLane,
+        tenant: &'a Semaphore,
+        input: &'a SpaceDerivationInput,
+    ) -> SpaceTaskResult<'a> {
+        let stop = || self.deadline.expired() || self.ctx.is_shutdown();
+        if stop() {
+            return SpaceTaskResult::Deferred;
+        }
+        let Ok(turn) = lane.admission.acquire().await else {
+            return SpaceTaskResult::Deferred;
+        };
+        if stop() {
+            return SpaceTaskResult::Deferred;
+        }
+        let Some(permits) = self.permits.acquire(tenant).await else {
+            return SpaceTaskResult::Deferred;
+        };
+        drop(turn);
+        if stop() || lane.admission.is_closed() {
+            return SpaceTaskResult::Deferred;
+        }
+        if let Err(error) = input.require_contributor() {
+            return SpaceTaskResult::Fault(error);
+        }
+        let target = lane.target;
+        let reservation = {
+            let mut retries = self.worker.space_retries.lock();
+            match retries.admit(target, input.memory_id()) {
+                Some(SpaceRetry::Reserved) => Some(SpaceReservation {
+                    retries: &self.worker.space_retries,
+                    target,
+                    memory: input.memory_id(),
+                }),
+                Some(_) => None,
+                None => return SpaceTaskResult::Skipped,
+            }
+        };
+        let launched_at = (self.now)();
+        // The stage state belongs only to admitted work.
+        let verdict = Box::pin(derive_space_member(self, target, input)).await;
+        let ordered = OrderedTiming::new(
+            self.port,
+            target,
+            input,
+            self.timing,
+            matches!(verdict, SpaceVerdict::Settle(_)),
+        );
+        match verdict {
+            SpaceVerdict::Settle(member) => {
+                if matches!(member.stages(), SpaceDerivationStages::Completed { .. })
+                    && self
+                        .worker
+                        .space_backoff
+                        .lock()
+                        .provider_recovered(launched_at)
+                {
+                    self.permits.recover();
+                }
+                SpaceTaskResult::Prepared {
+                    member,
+                    ordered,
+                    hold: PreparationHold {
+                        _memory: permits.prepared(),
+                        _retry: reservation,
+                    },
+                }
+            }
+            SpaceVerdict::Deferred => SpaceTaskResult::Deferred,
+            SpaceVerdict::Fault(error) => SpaceTaskResult::Fault(error),
+        }
+    }
+
+    async fn settle(
+        &self,
+        lane: &SpaceLane,
+        receivers: Vec<SpaceReceiver<'_>>,
+    ) -> SpacePhaseReport {
+        let mut report = SpacePhaseReport::default();
+        let result = self.commit_ordered(lane, receivers, &mut report).await;
+        match result {
+            Ok(SpaceProgress::Advanced) if !lane.inputs.is_empty() => {
+                self.worker.space_backoff.lock().forget(lane.target);
+            }
+            Ok(SpaceProgress::Advanced) => {}
+            Ok(SpaceProgress::Blocked) => {
+                report.deferred = lane
+                    .inputs
+                    .len()
+                    .saturating_sub(report.settled + report.backing_off);
+            }
+            Err(error) => {
+                if matches!(error, SpaceDerivationPortError::QueueFull { .. }) {
+                    self.permits.close_admission();
+                }
+                report.deferred = lane
+                    .inputs
+                    .len()
+                    .saturating_sub(report.settled + report.backing_off);
+                note_space_error(self.worker, lane.target, error, (self.now)(), &mut report);
+            }
+        }
+        report
+    }
+
+    async fn commit_ordered(
+        &self,
+        lane: &SpaceLane,
+        receivers: Vec<SpaceReceiver<'_>>,
+        report: &mut SpacePhaseReport,
+    ) -> Result<SpaceProgress, SpaceDerivationPortError> {
+        let stale_ids: Vec<_> = lane
+            .inputs
+            .iter()
+            .take_while(|input| input.is_stale())
+            .map(SpaceDerivationInput::memory_id)
+            .collect();
+        for ids in stale_ids.chunks(MAX_DERIVATIONS_PER_RECORD) {
+            if self.ctx.is_shutdown() {
+                return Ok(SpaceProgress::Blocked);
+            }
+            commit_stale_batch(self.worker, self.ctx, self.port, lane.target, ids, report).await?;
+        }
+        let ordered = stream::iter(receivers).then(|(input, receive)| async move {
+            (input, receive.await.unwrap_or(SpaceTaskResult::Deferred))
+        });
+        let mut ready = std::pin::pin!(ordered.ready_chunks(MAX_DERIVATIONS_PER_RECORD));
+        while let Some(chunk) = ready.next().await {
+            if self.ctx.is_shutdown() {
+                return Ok(SpaceProgress::Blocked);
+            }
+            let mut batch = Vec::with_capacity(chunk.len());
+            let mut holds = Vec::with_capacity(chunk.len());
+            let mut outcome = Ok(SpaceProgress::Advanced);
+            for (input, result) in chunk {
+                match result {
+                    SpaceTaskResult::Prepared {
+                        member,
+                        ordered,
+                        hold,
+                    } => {
+                        batch.push((input, *member, ordered));
+                        holds.push(hold);
+                    }
+                    SpaceTaskResult::Deferred => {
+                        outcome = Ok(SpaceProgress::Blocked);
+                        break;
+                    }
+                    SpaceTaskResult::Skipped => report.deferred += 1,
+                    SpaceTaskResult::Fault(error) => {
+                        outcome = Err(error);
+                        break;
+                    }
+                }
+            }
+            if !matches!(outcome, Ok(SpaceProgress::Advanced)) {
+                lane.admission.close();
+            }
+            if !batch.is_empty() {
+                let progress = commit_space_batch(
+                    self.worker,
+                    self.ctx,
+                    self.port,
+                    lane.target,
+                    batch,
+                    &self.now,
+                    report,
+                )
+                .await?;
+                if progress == SpaceProgress::Blocked {
+                    return Ok(progress);
+                }
+            }
+            drop(holds);
+            if !matches!(outcome, Ok(SpaceProgress::Advanced)) {
+                return outcome;
+            }
+        }
+        Ok(SpaceProgress::Advanced)
+    }
 }
 
 const MAX_DETECT_GROUP_WINDOWS: usize = 4096;
@@ -1462,74 +1811,164 @@ impl SpaceStageTimeouts {
     };
 }
 
-async fn derive_space_chunk(
-    worker: &ExtractorWorker,
-    ctx: &WorkerContext,
+async fn derive_space_member(
+    cycle: &SpaceCycle<'_, impl Fn() -> u64>,
     target: SpaceDerivationTarget,
-    chunk: &[&SpaceDerivationInput],
-    launch_deadline: CycleDeadline,
-    now: &impl Fn() -> u64,
-) -> Vec<SpaceVerdict> {
-    let mut verdicts = Vec::with_capacity(chunk.len());
-    for input in chunk {
-        if ctx.is_shutdown() || launch_deadline.expired() {
-            break;
+    input: &SpaceDerivationInput,
+) -> SpaceVerdict {
+    let SpaceCycle {
+        worker,
+        ctx,
+        port,
+        timing,
+        now,
+        ..
+    } = cycle;
+    let planned = {
+        let retries = worker.space_retries.lock();
+        match retries.get(target, input.memory_id()) {
+            Some(SpaceRetry::PendingAbandonment { receipt, .. }) => {
+                Some(SpaceDerivationMember::failed(input, receipt.clone()))
+            }
+            _ => None,
         }
-        let composer = worker
-            .rebuild_deps
-            .as_ref()
-            .and_then(|deps| deps.deps.composer(input.namespace_name()));
-        let composer = worker
-            .space_composer
-            .as_deref()
-            .or_else(|| composer.as_ref().map(|port| port as &dyn ComposePort));
-        let stage_result = ctx
-            .until_shutdown(derive_space_attempt(
-                input,
-                worker.space_detector.as_deref(),
-                composer,
-                worker.space_stage_timeouts,
-            ))
-            .await;
-        let Some(stage_result) = stage_result else {
-            break;
-        };
-        let verdict = match stage_result {
-            Ok((findings, composed)) => {
-                worker
-                    .last_llm_success_unix_nanos
-                    .store(now_unix_nanos(), Ordering::Relaxed);
-                match SpaceDerivationMember::new(input, findings, composed) {
-                    Ok(member) => SpaceVerdict::Settle(Box::new(member)),
-                    Err(error) => SpaceVerdict::Fault(error),
-                }
-            }
-            Err(failure) if failure.is_deferred() => SpaceVerdict::Deferred,
-            Err(failure) => {
-                let mut retries = worker.space_retries.lock();
-                if !failure.is_terminal()
-                    && !retries.charge(
-                        target,
-                        input,
-                        now(),
-                        worker.retry_policy.max_apply_attempts_per_memory,
-                    )
-                {
-                    SpaceVerdict::BackingOff
-                } else {
-                    match failed_attempt(failure)
-                        .and_then(|receipt| retries.plan_abandonment(target, input, receipt, now()))
-                    {
-                        Ok(member) => SpaceVerdict::Settle(Box::new(member)),
-                        Err(error) => SpaceVerdict::Fault(error),
-                    }
-                }
-            }
-        };
-        verdicts.push(verdict);
+    };
+    if let Some(member) = planned {
+        return member.map_or_else(SpaceVerdict::Fault, |member| {
+            SpaceVerdict::Settle(Box::new(member))
+        });
     }
-    verdicts.resize_with(chunk.len(), || SpaceVerdict::Deferred);
-    verdicts
+
+    let attempt_timing = StageAttempt::new();
+    if let Some(enqueued) = input.enqueued_at_unix_nanos() {
+        attempt_timing.add(
+            TimingStage::QueueWait,
+            Duration::from_nanos(now().saturating_sub(enqueued)),
+            TimingOutcome::Success,
+        );
+    }
+    let provider = ProviderCallDiagnostics::timing_only();
+    let resolved = worker
+        .rebuild_deps
+        .as_ref()
+        .and_then(|deps| deps.deps.composer(input.namespace_name()));
+    let composer = worker
+        .space_composer
+        .as_deref()
+        .or_else(|| resolved.as_ref().map(|port| port as &dyn ComposePort));
+    let detector = worker
+        .space_detector
+        .as_deref()
+        .map(|detector| SpaceDetector {
+            detector,
+            lanes: &cycle.detection_lanes,
+        });
+    let result = ctx
+        .until_shutdown(derive_space_attempt(
+            input,
+            detector
+                .as_ref()
+                .map(|detector| detector as &dyn DetectPort),
+            composer,
+            worker.space_stage_timeouts,
+            Some(ExtractionObservation {
+                timing: &attempt_timing,
+                provider: &provider,
+            }),
+        ))
+        .await;
+    if let Some(elapsed) = provider.first_byte() {
+        attempt_timing.add(
+            TimingStage::ComposeFirstByte,
+            elapsed,
+            attempt_timing.sample(TimingStage::Compose).outcome,
+        );
+    } else {
+        let compose = attempt_timing.sample(TimingStage::Compose);
+        if compose.outcome > TimingOutcome::Success {
+            attempt_timing.add(
+                TimingStage::ComposeFirstByte,
+                compose.elapsed,
+                compose.outcome,
+            );
+        }
+    }
+    for stage in TimingStage::PIPELINE {
+        crate::derivation_probe::memory_stage(
+            timing,
+            input.memory_id(),
+            stage,
+            attempt_timing.sample(stage),
+        );
+    }
+    let usage = provider.usage();
+    if let Some(attempt) = input.attempt() {
+        port.observe_pipeline(
+            target,
+            input.memory_id(),
+            attempt.source_revision(),
+            &attempt_timing,
+            usage,
+        );
+    }
+    let [tokens_in, tokens_cached, tokens_out, tokens_reasoning] = usage;
+    debug!(
+        target: "brain_workers::derivation_probe",
+        memory_id = %format_args!("{:032x}", u128::from(input.memory_id())),
+        tokens_in, tokens_cached, tokens_out, tokens_reasoning,
+        safety_net_ran = attempt_timing.sample(TimingStage::SafetyNet).outcome != TimingOutcome::Skipped,
+        "derivation compose usage",
+    );
+    if let Some(delay) = resolved
+        .as_ref()
+        .and_then(|composer| composer.retry_after_ms())
+    {
+        worker.space_backoff.lock().provider_throttled(now(), delay);
+        cycle.permits.close_admission();
+    }
+
+    let member = match result {
+        Some(Ok((findings, composed))) => {
+            worker
+                .last_llm_success_unix_nanos
+                .store(now(), Ordering::Relaxed);
+            SpaceDerivationMember::new(input, findings, composed)
+        }
+        Some(Err(failure)) if !failure.is_deferred() => {
+            failed_attempt(failure).and_then(|receipt| {
+                worker
+                    .space_retries
+                    .lock()
+                    .plan_abandonment(target, input, receipt, now())
+            })
+        }
+        _ => return SpaceVerdict::Deferred,
+    };
+    member.map_or_else(SpaceVerdict::Fault, |member| {
+        SpaceVerdict::Settle(Box::new(member))
+    })
+}
+
+/// Detection waits for a shard classifier lane within the attempt's deadline.
+struct SpaceDetector<'a> {
+    detector: &'a dyn DetectPort,
+    lanes: &'a glommio::sync::Semaphore,
+}
+
+impl DetectPort for SpaceDetector<'_> {
+    fn detect<'a>(
+        &'a self,
+        input: DetectInput<'a>,
+    ) -> StageFuture<'a, Result<StageOutput<DetectedSpans>, DetectFailure>> {
+        Box::pin(async move {
+            let _lane = self
+                .lanes
+                .acquire_permit(1)
+                .await
+                .map_err(|_| DetectFailure::Deferred)?;
+            self.detector.detect(input).await
+        })
+    }
 }
 
 async fn derive_space_attempt(
@@ -1537,6 +1976,7 @@ async fn derive_space_attempt(
     detector: Option<&dyn DetectPort>,
     composer: Option<&dyn ComposePort>,
     timeouts: SpaceStageTimeouts,
+    observation: Option<ExtractionObservation<'_>>,
 ) -> Result<(StageOutput<DetectedSpans>, StageOutput<ComposedAssertions>), SpaceStageFailure> {
     let attempt = input.attempt().expect("derivation input is active");
     let schema = attempt.schema();
@@ -1552,6 +1992,11 @@ async fn derive_space_attempt(
         limits,
     };
     let Some(composer) = composer else {
+        if let Some(observation) = observation {
+            observation
+                .timing
+                .add(TimingStage::Compose, Duration::ZERO, TimingOutcome::Failed);
+        }
         let findings = detect
             .complete(Vec::new())
             .map_err(SpaceStageFailure::Detect)?;
@@ -1560,7 +2005,7 @@ async fn derive_space_attempt(
             ComposeFailure::Provider.into(),
         ));
     };
-    let (findings, composed) = extract_assertions(
+    let (findings, composed) = extract_assertions_observed(
         detector,
         detect,
         composer,
@@ -1577,6 +2022,7 @@ async fn derive_space_attempt(
             timeout: timeouts.compose,
         },
         sleep,
+        observation,
     )
     .await
     .map_err(SpaceStageFailure::Detect)?;
@@ -1596,13 +2042,6 @@ impl SpaceStageFailure {
         match self {
             Self::Detect(reason) => *reason == DetectFailure::Deferred,
             Self::Compose(_, error) => error.reason() == ComposeFailure::Deferred,
-        }
-    }
-
-    fn is_terminal(&self) -> bool {
-        match self {
-            Self::Detect(reason) => *reason == DetectFailure::LimitExceeded,
-            Self::Compose(_, error) => error.reason() == ComposeFailure::LimitExceeded,
         }
     }
 }
@@ -1647,7 +2086,132 @@ fn receipt_refusal(error: DerivationError) -> SpaceDerivationPortError {
 }
 
 /// A memory the pipeline settled, waiting for its commit.
-type SpaceSettle<'a> = (&'a SpaceDerivationInput, SpaceDerivationMember);
+type SpaceSettle<'a> = (
+    &'a SpaceDerivationInput,
+    SpaceDerivationMember,
+    OrderedTiming<'a>,
+);
+
+enum CommitTiming {
+    Skipped,
+    Waiting(Instant),
+    Committing(Instant),
+    Returned,
+}
+
+struct OrderedTiming<'a> {
+    port: &'a dyn SpaceDerivationPort,
+    target: SpaceDerivationTarget,
+    input: &'a SpaceDerivationInput,
+    cycle: &'a StageCycle,
+    current: CommitTiming,
+    admission: Option<StageSample>,
+}
+
+impl<'a> OrderedTiming<'a> {
+    fn new(
+        port: &'a dyn SpaceDerivationPort,
+        target: SpaceDerivationTarget,
+        input: &'a SpaceDerivationInput,
+        cycle: &'a StageCycle,
+        ready: bool,
+    ) -> Self {
+        let current = if ready {
+            CommitTiming::Waiting(Instant::now())
+        } else {
+            CommitTiming::Skipped
+        };
+        Self {
+            port,
+            target,
+            input,
+            cycle,
+            current,
+            admission: None,
+        }
+    }
+
+    fn record(&self, stage: TimingStage, elapsed: Duration, outcome: TimingOutcome) {
+        let memory = self.input.memory_id();
+        let sample = StageSample { elapsed, outcome };
+        crate::derivation_probe::memory_stage(self.cycle, memory, stage, sample);
+        if let Some(attempt) = self.input.attempt() {
+            self.port.observe_stage(
+                self.target,
+                memory,
+                attempt.source_revision(),
+                stage,
+                sample,
+            );
+        }
+    }
+
+    fn start_commit(&mut self) {
+        if let CommitTiming::Waiting(ready) = self.current {
+            let now = Instant::now();
+            self.record(
+                TimingStage::OrderedCommitWait,
+                now.saturating_duration_since(ready),
+                TimingOutcome::Success,
+            );
+            self.current = CommitTiming::Committing(now);
+        } else if matches!(self.current, CommitTiming::Returned) {
+            self.current = CommitTiming::Committing(Instant::now());
+        }
+    }
+
+    fn finish(&mut self, at: Instant, outcome: TimingOutcome) {
+        if let CommitTiming::Committing(started) = self.current {
+            let mut sample = self.admission.unwrap_or(StageSample {
+                elapsed: Duration::ZERO,
+                outcome: TimingOutcome::Skipped,
+            });
+            sample.elapsed = sample
+                .elapsed
+                .saturating_add(at.saturating_duration_since(started));
+            sample.outcome = sample.outcome.max(outcome);
+            self.admission = Some(sample);
+            self.current = CommitTiming::Returned;
+        }
+    }
+}
+
+impl Drop for OrderedTiming<'_> {
+    fn drop(&mut self) {
+        self.finish(Instant::now(), TimingOutcome::Cancelled);
+        match self.current {
+            CommitTiming::Skipped => {
+                self.record(
+                    TimingStage::OrderedCommitWait,
+                    Duration::ZERO,
+                    TimingOutcome::Skipped,
+                );
+                self.record(
+                    TimingStage::AdmitCommit,
+                    Duration::ZERO,
+                    TimingOutcome::Skipped,
+                );
+            }
+            CommitTiming::Waiting(ready) => {
+                self.record(
+                    TimingStage::OrderedCommitWait,
+                    ready.elapsed(),
+                    TimingOutcome::Deferred,
+                );
+                self.record(
+                    TimingStage::AdmitCommit,
+                    Duration::ZERO,
+                    TimingOutcome::Skipped,
+                );
+            }
+            CommitTiming::Returned | CommitTiming::Committing(_) => {
+                if let Some(sample) = self.admission {
+                    self.record(TimingStage::AdmitCommit, sample.elapsed, sample.outcome);
+                }
+            }
+        }
+    }
+}
 
 async fn commit_stale_batch(
     worker: &ExtractorWorker,
@@ -1694,37 +2258,52 @@ async fn commit_space_batch(
     mut round: Vec<SpaceSettle<'_>>,
     now: &impl Fn() -> u64,
     report: &mut SpacePhaseReport,
-) -> Result<(), SpaceDerivationPortError> {
+) -> Result<SpaceProgress, SpaceDerivationPortError> {
+    let mut answered_all = true;
     while !round.is_empty() {
         if ctx.is_shutdown() {
             report.deferred += round.len();
-            break;
+            return Ok(SpaceProgress::Blocked);
         }
         let mut pending = Vec::with_capacity(round.len());
         let mut members = Vec::with_capacity(round.len());
-        for (input, member) in round {
+        for (input, member, mut timing) in round {
+            timing.start_commit();
             let receipt = match member.stages() {
                 SpaceDerivationStages::Completed { findings, composed } => {
-                    CommitReceipt::Rollback(rolled_back_attempt(findings, composed)?)
+                    let receipt = rolled_back_attempt(findings, composed).inspect_err(|_| {
+                        timing.finish(Instant::now(), TimingOutcome::Failed);
+                    })?;
+                    CommitReceipt::Rollback(receipt)
                 }
                 SpaceDerivationStages::Failed(receipt) => {
                     CommitReceipt::Failed(failed_attempt_reason(receipt))
                 }
             };
-            pending.push((input, receipt));
+            pending.push((input, receipt, timing));
             members.push(member);
         }
         report.batches += 1;
         let outcomes = match port.commit_batch(target, members).await {
             Ok(outcomes) => outcomes,
             Err(error) => {
+                let outcome = if matches!(error, SpaceDerivationPortError::QueueFull { .. }) {
+                    TimingOutcome::Deferred
+                } else {
+                    TimingOutcome::Failed
+                };
+                let at = Instant::now();
+                for (_, _, timing) in &mut pending {
+                    timing.finish(at, outcome);
+                }
                 if matches!(
                     error,
                     SpaceDerivationPortError::Refused(_) | SpaceDerivationPortError::Unavailable(_)
                 ) {
                     let mut retries = worker.space_retries.lock();
                     let now = now();
-                    for (input, receipt) in pending {
+                    report.backing_off += pending.len();
+                    for (input, receipt, _) in pending {
                         match receipt {
                             CommitReceipt::Failed(_) => retries
                                 .member_mut(target, input.memory_id())
@@ -1748,9 +2327,28 @@ async fn commit_space_batch(
                 return Err(error);
             }
         };
-        report.deferred += pending.len().saturating_sub(outcomes.len());
+        let unanswered = pending.len().saturating_sub(outcomes.len());
+        answered_all &= unanswered == 0;
+        report.deferred += unanswered;
         round = Vec::new();
-        for ((input, receipt), outcome) in pending.into_iter().zip(outcomes) {
+        let at = Instant::now();
+        for (index, (input, _, timing)) in pending.iter_mut().enumerate() {
+            if let Some(attempt) = input.attempt() {
+                port.collect_post_timings(
+                    target,
+                    input.memory_id(),
+                    attempt.source_revision(),
+                    timing.cycle,
+                );
+            }
+            let outcome = match outcomes.get(index) {
+                Some(DerivationMemberOutcome::Committed(_)) => TimingOutcome::Success,
+                Some(DerivationMemberOutcome::Refused(_)) => TimingOutcome::Failed,
+                Some(DerivationMemberOutcome::Stale) | None => TimingOutcome::Deferred,
+            };
+            timing.finish(at, outcome);
+        }
+        for ((input, receipt, timing), outcome) in pending.into_iter().zip(outcomes) {
             let id = input.memory_id();
             match outcome {
                 DerivationMemberOutcome::Committed(committed) => {
@@ -1786,14 +2384,18 @@ async fn commit_space_batch(
                         }
                         CommitReceipt::Rollback(receipt) => {
                             let failed = retries.plan_abandonment(target, input, receipt, now)?;
-                            round.push((input, failed));
+                            round.push((input, failed, timing));
                         }
                     }
                 }
             }
         }
     }
-    Ok(())
+    Ok(if answered_all {
+        SpaceProgress::Advanced
+    } else {
+        SpaceProgress::Blocked
+    })
 }
 
 enum CommitReceipt {
@@ -2460,6 +3062,7 @@ struct SpaceRetries {
     targets: BTreeMap<SpaceDerivationTarget, BTreeMap<MemoryId, SpaceRetry>>,
     len: usize,
     revisit_after: Option<SpaceDerivationTarget>,
+    last_launched: Option<SpaceDerivationTarget>,
     hint_cursor: Option<(brain_core::NamespaceId, Option<SpaceId>)>,
     prefer_discovery: bool,
     scan_after: HashMap<SpaceDerivationTarget, MemoryId>,
@@ -2554,15 +3157,18 @@ impl SpaceRetries {
         self.targets.get(&target)?.get(&id)
     }
 
+    fn accepts_new(&self, target: SpaceDerivationTarget) -> bool {
+        let held = self.targets.get(&target).map_or(0, BTreeMap::len);
+        let active = self.targets.len() + usize::from(held == 0);
+        let share = (SPACE_RETRY_ORDINARY_CAPACITY / active).max(1);
+        self.len < MAX_TRACKED_APPLY_FAILURES
+            && (self.len < SPACE_RETRY_ORDINARY_CAPACITY || held == 0)
+            && held < share
+    }
+
     fn admit(&mut self, target: SpaceDerivationTarget, id: MemoryId) -> Option<&SpaceRetry> {
         if self.get(target, id).is_none() {
-            let held = self.targets.get(&target).map_or(0, BTreeMap::len);
-            let active = self.targets.len() + usize::from(held == 0);
-            let share = (SPACE_RETRY_ORDINARY_CAPACITY / active).max(1);
-            if self.len >= MAX_TRACKED_APPLY_FAILURES
-                || (self.len >= SPACE_RETRY_ORDINARY_CAPACITY && held != 0)
-                || held >= share
-            {
+            if !self.accepts_new(target) {
                 return None;
             }
             self.targets
@@ -2656,22 +3262,21 @@ impl SpaceRetries {
     }
 }
 
-/// Release uncharged reservations on every exit from an extraction round.
-struct SpaceReservations<'a> {
+/// Releases a memory's uncharged retry reservation after settlement or cancellation.
+struct SpaceReservation<'a> {
     retries: &'a Mutex<SpaceRetries>,
     target: SpaceDerivationTarget,
-    members: Vec<MemoryId>,
+    memory: MemoryId,
 }
 
-impl Drop for SpaceReservations<'_> {
+impl Drop for SpaceReservation<'_> {
     fn drop(&mut self) {
-        if !self.members.is_empty() {
-            let mut retries = self.retries.lock();
-            for &id in &self.members {
-                if matches!(retries.get(self.target, id), Some(SpaceRetry::Reserved)) {
-                    retries.remove(self.target, id);
-                }
-            }
+        let mut retries = self.retries.lock();
+        if matches!(
+            retries.get(self.target, self.memory),
+            Some(SpaceRetry::Reserved)
+        ) {
+            retries.remove(self.target, self.memory);
         }
     }
 }
@@ -14224,16 +14829,16 @@ define kind audit_entry {
         use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
         use std::num::NonZeroUsize;
         use std::rc::Rc;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
         use brain_core::nodes::assertion_derivation::{
             AssertionSchema, CandidateOutcome, ComposeFailure, ComposeReason, ComposeRefusal,
             ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationGeneration,
-            DerivationKey, DetectFailure, DetectedMatch, DetectedSpans, DetectionLabel,
-            DetectionLabelGroup, DetectionLabelId, FactFieldPath, LabelGroupKind,
-            SchemaGenerationId, SchemaViewLimits,
+            DerivationKey, DerivationReceipt, DetectFailure, DetectedMatch, DetectedSpans,
+            DetectionLabel, DetectionLabelGroup, DetectionLabelId, FactFieldPath, LabelGroupKind,
+            SchemaGenerationId, SchemaViewLimits, StageState,
         };
         use brain_core::time::Span;
         use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
@@ -14244,8 +14849,8 @@ define kind audit_entry {
 
         use super::super::{
             derive_space_attempt, failed_attempt, failed_attempt_reason, now_unix_nanos,
-            run_space_phase, CycleDeadline, ExtractorWorker, SpacePhaseReport, SpaceStageFailure,
-            SpaceStageTimeouts,
+            run_space_phase, CycleDeadline, ExtractorWorker, SpaceCycle, SpaceLane,
+            SpacePermitLimits, SpacePhaseReport, SpaceStageFailure, SpaceStageTimeouts,
         };
         use crate::context::WorkerContext;
         use crate::worker::Worker;
@@ -14287,7 +14892,28 @@ define kind audit_entry {
             schema_id: u8,
             kind: LabelGroupKind,
         ) -> SpaceDerivationInput {
-            let memory_id = MemoryId::pack(7, slot, 1);
+            input_for_attempt(slot, text, schema_id, kind, slot)
+        }
+
+        fn input_for_attempt(
+            slot: u64,
+            text: Arc<str>,
+            schema_id: u8,
+            kind: LabelGroupKind,
+            write_lsn: u64,
+        ) -> SpaceDerivationInput {
+            input_for_namespace(7, slot, text, schema_id, kind, write_lsn)
+        }
+
+        fn input_for_namespace(
+            namespace: u32,
+            slot: u64,
+            text: Arc<str>,
+            schema_id: u8,
+            kind: LabelGroupKind,
+            write_lsn: u64,
+        ) -> SpaceDerivationInput {
+            let memory_id = MemoryId::pack(namespace, slot, 1);
             let generation = DerivationGeneration::new(u64::from(schema_id)).unwrap();
             let key = DerivationKey::new(memory_id, generation).unwrap();
             let schema = AssertionSchema::new(
@@ -14312,7 +14938,7 @@ define kind audit_entry {
             )
             .unwrap();
             SpaceDerivationInput::new(
-                DerivationAttemptContext::new(key, 1, None, Arc::new(schema)).unwrap(),
+                DerivationAttemptContext::new(key, write_lsn, None, Arc::new(schema)).unwrap(),
                 text,
                 "acme".into(),
                 SessionId::from(3),
@@ -14371,15 +14997,16 @@ define kind audit_entry {
             refuse_abandonments: Cell<bool>,
             answer_limit: Cell<Option<usize>>,
             calls: RefCell<Vec<Call>>,
-            pipeline_running: Arc<AtomicBool>,
+            pipeline_running: Arc<AtomicUsize>,
             calls_during_pipeline: Cell<usize>,
             schema_ids: RefCell<Vec<SchemaGenerationId>>,
+            failure_receipts: RefCell<Vec<(MemoryId, DerivationReceipt)>>,
             stale_inputs: RefCell<HashMap<MemoryId, SpaceDerivationInput>>,
         }
 
         impl FakePort {
             fn new(
-                pipeline_running: Arc<AtomicBool>,
+                pipeline_running: Arc<AtomicUsize>,
                 queues: Vec<(SpaceDerivationTarget, Vec<SpaceDerivationInput>)>,
             ) -> Rc<Self> {
                 Rc::new(Self {
@@ -14402,12 +15029,13 @@ define kind audit_entry {
                     pipeline_running,
                     calls_during_pipeline: Cell::new(0),
                     schema_ids: RefCell::new(Vec::new()),
+                    failure_receipts: RefCell::new(Vec::new()),
                     stale_inputs: RefCell::new(HashMap::new()),
                 })
             }
 
             fn record(&self, call: Call) {
-                if self.pipeline_running.load(Ordering::SeqCst) {
+                if self.pipeline_running.load(Ordering::SeqCst) != 0 {
                     self.calls_during_pipeline
                         .set(self.calls_during_pipeline.get() + 1);
                 }
@@ -14559,6 +15187,9 @@ define kind audit_entry {
                                 .push(member.attempt().schema_generation_id());
                             let (abandoned, entities) = match member.stages() {
                                 SpaceDerivationStages::Failed(receipt) => {
+                                    self.failure_receipts
+                                        .borrow_mut()
+                                        .push((member.memory_id(), receipt.clone()));
                                     (Some(failed_attempt_reason(receipt).to_owned()), 0)
                                 }
                                 SpaceDerivationStages::Completed { findings, composed } => {
@@ -14612,7 +15243,11 @@ define kind audit_entry {
                                 outcomes.push(DerivationMemberOutcome::Stale);
                                 continue;
                             }
-                            queue.retain(|input| input.memory_id() != member.memory_id);
+                            let index = queue
+                                .iter()
+                                .position(|input| input.memory_id() == member.memory_id)
+                                .expect("the owner settles a pending memory once");
+                            queue.remove(index);
                         }
                         outcomes.push(DerivationMemberOutcome::Committed(
                             SpaceDerivationCommitted::new(
@@ -14706,7 +15341,7 @@ define kind audit_entry {
             }
         }
 
-        struct ClassifierFixtureComposer(flume::Receiver<()>);
+        struct ClassifierFixtureComposer(Option<flume::Receiver<()>>);
 
         impl ComposePort for ClassifierFixtureComposer {
             fn compose<'a>(
@@ -14718,31 +15353,17 @@ define kind audit_entry {
                     if input.followup().is_some() {
                         return input.complete(0, Vec::new());
                     }
-                    self.0
-                        .recv_async()
-                        .await
-                        .expect("classifier dispatch observed");
+                    if let Some(started) = &self.0 {
+                        started
+                            .recv_async()
+                            .await
+                            .expect("classifier dispatch observed");
+                    } else {
+                        while input.window_findings().is_empty() {
+                            glommio::timer::sleep(Duration::from_millis(1)).await;
+                        }
+                    }
                     input.complete(1, vec![fixture_rejected_row()])
-                })
-            }
-        }
-
-        struct ClassifierFixtureDetector {
-            classifier: brain_extractors::ClassifierExtractor,
-            finished: flume::Sender<()>,
-        }
-
-        impl DetectPort for ClassifierFixtureDetector {
-            fn detect<'a>(
-                &'a self,
-                input: DetectInput<'a>,
-            ) -> StageFuture<'a, Result<StageOutput<DetectedSpans>, DetectFailure>> {
-                Box::pin(async move {
-                    let outcome = self.classifier.detect(input).await;
-                    self.finished
-                        .try_send(())
-                        .expect("classifier request completed once");
-                    outcome
                 })
             }
         }
@@ -14755,17 +15376,14 @@ define kind audit_entry {
             Arc<crate::GlommioClassifierOffload>,
         ) {
             let (signal, observed) = flume::bounded(1);
-            let (started, finished) = if wait_for_deadline {
-                (Some(signal), None)
-            } else {
-                (None, Some(signal))
-            };
             let model = Arc::new(RecordingDetectorModel {
                 requests: parking_lot::Mutex::new(Vec::new()),
-                started,
+                started: wait_for_deadline.then_some(signal),
                 wait_for_deadline,
             });
-            env.worker.space_composer = Some(Rc::new(ClassifierFixtureComposer(observed)));
+            env.worker.space_composer = Some(Rc::new(ClassifierFixtureComposer(
+                wait_for_deadline.then_some(observed),
+            )));
             env.worker.space_stage_timeouts.compose = Duration::from_secs(5);
             let offload = Arc::new(crate::GlommioClassifierOffload::default());
             let classifier = brain_extractors::ClassifierExtractor::new(
@@ -14773,13 +15391,7 @@ define kind audit_entry {
                 offload.clone(),
                 brain_extractors::classifier::ClassifierDetectionConfig::default(),
             );
-            env.worker.space_detector = Some(match finished {
-                Some(finished) => Rc::new(ClassifierFixtureDetector {
-                    classifier,
-                    finished,
-                }),
-                None => Rc::new(classifier),
-            });
+            env.worker.space_detector = Some(Rc::new(classifier));
             (model, offload)
         }
 
@@ -14798,7 +15410,8 @@ define kind audit_entry {
                 );
                 offload.drain().await;
             });
-            let calls = model.requests.lock();
+            let mut calls = model.requests.lock().clone();
+            calls.sort_unstable();
             assert_eq!(
                 calls.as_slice(),
                 &(1..=5)
@@ -14854,6 +15467,7 @@ define kind audit_entry {
                 Some(&detector),
                 Some(&PendingComposer),
                 timeouts,
+                None,
             ));
             let Err(SpaceStageFailure::Compose(findings, failure)) = result else {
                 panic!("composition should expire after detection completes");
@@ -14896,7 +15510,7 @@ define kind audit_entry {
         }
 
         struct ScriptedComposer {
-            running: Arc<AtomicBool>,
+            running: Arc<AtomicUsize>,
             runs: Arc<AtomicUsize>,
             failure: Option<ComposeFailure>,
             fail_first: usize,
@@ -14909,10 +15523,10 @@ define kind audit_entry {
             ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>>
             {
                 Box::pin(async move {
-                    self.running.store(true, Ordering::SeqCst);
+                    self.running.fetch_add(1, Ordering::SeqCst);
                     let attempt = self.runs.fetch_add(1, Ordering::SeqCst);
                     futures_lite::future::yield_now().await;
-                    self.running.store(false, Ordering::SeqCst);
+                    self.running.fetch_sub(1, Ordering::SeqCst);
 
                     if let Some(reason) = self.failure.filter(|_| attempt < self.fail_first) {
                         return Err(reason);
@@ -14925,7 +15539,7 @@ define kind audit_entry {
         struct Env {
             worker: ExtractorWorker,
             ctx: WorkerContext,
-            running: Arc<AtomicBool>,
+            running: Arc<AtomicUsize>,
             runs: Arc<AtomicUsize>,
             detector: Rc<ScriptedDetector>,
         }
@@ -14939,8 +15553,9 @@ define kind audit_entry {
             fail_first: usize,
             detect_fail_first: usize,
         ) -> Env {
-            let (worker, ctx, _metadata) = super::__join_env();
-            let running = Arc::new(AtomicBool::new(false));
+            let (mut worker, ctx, _metadata) = super::__join_env();
+            worker.space_permit_limits = SpacePermitLimits::fixture(64, 64, 64);
+            let running = Arc::new(AtomicUsize::new(0));
             let runs = Arc::new(AtomicUsize::new(0));
             let detector = Rc::new(ScriptedDetector {
                 runs: Cell::new(0),
@@ -14995,29 +15610,18 @@ define kind audit_entry {
             .await
         }
 
-        fn retry_due(env: &Env, id: MemoryId) -> u64 {
-            env.worker
-                .space_retries
-                .lock()
-                .get(target(), id)
-                .unwrap()
-                .due()
-        }
-
         #[test]
-        fn compose_retries_consume_one_detection_each() {
-            let mut env = setup_with_failures(Some(ComposeFailure::Provider), 2, 0);
-            env.worker.retry_policy.max_apply_attempts_per_memory = 3;
+        fn compose_deferral_retries_without_charging_a_failure() {
+            let env = setup_with_failures(Some(ComposeFailure::Deferred), 2, 0);
             let id = input(1).memory_id();
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
             glommio::LocalExecutor::default().run(async {
-                let mut time = 0;
                 for _ in 0..2 {
-                    assert_eq!(run_phase(&env, &port, 32, 8, || time).await.backing_off, 1);
+                    assert_eq!(run_phase(&env, &port, 32, 8, || 0).await.deferred, 1);
                     assert!(port.commits().is_empty());
-                    time = retry_due(&env, id);
+                    assert_eq!(env.worker.space_retries.lock().len, 0);
                 }
-                assert_eq!(run_phase(&env, &port, 32, 8, || time).await.settled, 1);
+                assert_eq!(run_phase(&env, &port, 32, 8, || 0).await.settled, 1);
                 assert_eq!(port.commits(), vec![(id, None, 2)]);
                 assert_eq!(env.worker.space_retries.lock().len, 0);
             });
@@ -15037,6 +15641,380 @@ define kind audit_entry {
             });
             assert_eq!(env.detector.runs.get(), 1);
             assert_eq!(env.runs.load(Ordering::SeqCst), 1);
+        }
+
+        type ComposeResult = Result<(), ComposeFailure>;
+
+        struct GatedComposer {
+            running: Arc<AtomicUsize>,
+            gates: BTreeMap<u64, flume::Receiver<ComposeResult>>,
+            started: RefCell<Vec<u64>>,
+            finished: RefCell<Vec<u64>>,
+            active: Cell<usize>,
+            peak: Cell<usize>,
+        }
+
+        struct ActiveCompose<'a>(&'a Cell<usize>, &'a AtomicUsize);
+
+        impl Drop for ActiveCompose<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+                self.1.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        impl GatedComposer {
+            fn install(
+                env: &mut Env,
+                slots: impl IntoIterator<Item = u64>,
+            ) -> (Rc<Self>, BTreeMap<u64, flume::Sender<ComposeResult>>) {
+                let mut senders = BTreeMap::new();
+                let mut gates = BTreeMap::new();
+                for slot in slots {
+                    let (sender, gate) = flume::bounded(1);
+                    senders.insert(slot, sender);
+                    gates.insert(slot, gate);
+                }
+                let composer = Rc::new(Self {
+                    running: env.running.clone(),
+                    gates,
+                    started: RefCell::default(),
+                    finished: RefCell::default(),
+                    active: Cell::default(),
+                    peak: Cell::default(),
+                });
+                env.worker.space_composer = Some(composer.clone());
+                (composer, senders)
+            }
+        }
+
+        impl ComposePort for GatedComposer {
+            fn compose<'a>(
+                &'a self,
+                input: ComposeInput<'a>,
+            ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>>
+            {
+                Box::pin(async move {
+                    if input.followup().is_some() {
+                        return input.complete(0, Vec::new());
+                    }
+                    let (_, slot) = input.memory_text().rsplit_once('(').unwrap();
+                    let slot = slot.trim_end_matches(')').parse::<u64>().unwrap();
+                    self.started.borrow_mut().push(slot);
+                    self.active.set(self.active.get() + 1);
+                    self.peak.set(self.peak.get().max(self.active.get()));
+                    self.running.fetch_add(1, Ordering::SeqCst);
+                    let _active = ActiveCompose(&self.active, &self.running);
+                    let result = self.gates[&slot].recv_async().await.unwrap();
+                    self.finished.borrow_mut().push(slot);
+                    result?;
+                    input.complete(1, vec![fixture_rejected_row()])
+                })
+            }
+        }
+
+        #[test]
+        fn space_drain_commits_in_lsn_order_when_composition_finishes_out_of_order() {
+            let mut env = setup(None);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=3);
+            let row = |slot, lsn| {
+                input_for_attempt(
+                    slot,
+                    format!("Alice Johnson met Bob Smith ({slot})").into(),
+                    1,
+                    LabelGroupKind::ActionState,
+                    lsn,
+                )
+            };
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), vec![row(1, 30), row(2, 10), row(3, 20)])],
+            );
+            glommio::LocalExecutor::default().run(async {
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, 8, 3, || 0));
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert_eq!(composer.active.get(), 3);
+
+                release[&3].try_send(Ok(())).unwrap();
+                release[&1].try_send(Ok(())).unwrap();
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert_eq!(*composer.finished.borrow(), [3, 1]);
+                assert!(port.commits().is_empty());
+                release[&2].try_send(Ok(())).unwrap();
+
+                assert_eq!(cycle.await.settled, 3);
+                assert_eq!(
+                    port.batches(),
+                    [vec![
+                        complete_member(2),
+                        complete_member(3),
+                        complete_member(1)
+                    ]]
+                );
+                assert!(port.queued(target()).is_empty());
+            });
+        }
+
+        #[test]
+        fn space_drain_commits_a_failed_middle_receipt_in_its_lsn_slot() {
+            let mut env = setup(None);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=3);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), (1..=3).map(input).collect())],
+            );
+            glommio::LocalExecutor::default().run(async {
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, 8, 3, || 0));
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                release[&2].try_send(Err(ComposeFailure::Provider)).unwrap();
+                release[&3].try_send(Ok(())).unwrap();
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert_eq!(*composer.finished.borrow(), [2, 3]);
+                assert!(port.commits().is_empty());
+                release[&1].try_send(Ok(())).unwrap();
+
+                let report = cycle.await;
+                assert_eq!((report.settled, report.abandoned), (3, 1));
+                assert_eq!(
+                    port.batches(),
+                    [vec![
+                        complete_member(1),
+                        Member {
+                            memory_id: input(2).memory_id(),
+                            abandoned: Some("assertion composition failed".into()),
+                            entities: 0,
+                        },
+                        complete_member(3),
+                    ]]
+                );
+                let failed = port.failure_receipts.borrow();
+                assert_eq!(failed.len(), 1);
+                assert_eq!(failed[0].0, input(2).memory_id());
+                assert!(matches!(
+                    failed[0].1.compose(),
+                    StageState::Failed(ComposeFailure::Provider)
+                ));
+                assert!(port.queued(target()).is_empty());
+            });
+        }
+
+        #[test]
+        fn space_drain_bounds_running_and_buffered_memories_by_preparation_permits() {
+            let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 2, 2);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=5);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), (1..=5).map(input).collect())],
+            );
+            glommio::LocalExecutor::default().run(async {
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, 8, 8, || 0));
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert_eq!(*composer.started.borrow(), [1, 2]);
+                release[&2].try_send(Ok(())).unwrap();
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert_eq!(*composer.finished.borrow(), [2]);
+                assert_eq!(*composer.started.borrow(), [1, 2]);
+                assert!(port.commits().is_empty());
+
+                for slot in [1, 3, 4, 5] {
+                    release[&slot].try_send(Ok(())).unwrap();
+                }
+                let report = cycle.await;
+                assert_eq!((report.in_flight, report.settled), (2, 5));
+                assert_eq!(composer.peak.get(), 2);
+            });
+        }
+
+        #[test]
+        fn space_drain_deadline_stops_admission_and_settles_in_flight_memories() {
+            let mut env = setup(None);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=3);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), (1..=3).map(input).collect())],
+            );
+            glommio::LocalExecutor::default().run(async {
+                let deadline = CycleDeadline::new(Instant::now(), Duration::from_millis(100));
+                let mut cycle = std::pin::pin!(run_space_phase(
+                    &env.worker,
+                    &env.ctx,
+                    &*port,
+                    8,
+                    2,
+                    deadline,
+                    || 0
+                ));
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert_eq!(*composer.started.borrow(), [1, 2]);
+                glommio::timer::sleep(deadline.remaining() + Duration::from_millis(1)).await;
+                assert!(deadline.expired());
+                release[&1].try_send(Ok(())).unwrap();
+                release[&2].try_send(Ok(())).unwrap();
+
+                let report = cycle.await;
+                assert_eq!((report.settled, report.deferred), (2, 1));
+                assert_eq!(*composer.finished.borrow(), [1, 2]);
+                assert_eq!(port.queued(target()), [input(3).memory_id()]);
+            });
+        }
+
+        #[test]
+        fn space_drain_shares_preparation_capacity_between_busy_and_small_spaces() {
+            let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 2, 2);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=4);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![
+                    (target(), (1..=3).map(input).collect()),
+                    (other(), vec![input(4)]),
+                ],
+            );
+            glommio::LocalExecutor::default().run(async {
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, 8, 8, || 0));
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert_eq!(*composer.started.borrow(), [1, 4]);
+                release[&4].try_send(Ok(())).unwrap();
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert_eq!(
+                    port.calls().last(),
+                    Some(&Call::CommitBatch(other(), vec![complete_member(4)]))
+                );
+                assert!(port.queued(other()).is_empty());
+                for slot in 1..=3 {
+                    release[&slot].try_send(Ok(())).unwrap();
+                }
+                let report = cycle.await;
+                assert_eq!((report.in_flight, report.settled), (2, 4));
+                assert!(port.queued(target()).is_empty());
+            });
+        }
+
+        #[test]
+        fn space_drain_probes_with_one_memory_after_provider_backoff() {
+            let mut env = setup(None);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=3);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), (1..=3).map(input).collect())],
+            );
+            env.worker.space_backoff.lock().provider_throttled(0, 400);
+            glommio::LocalExecutor::default().run(async {
+                let held = run_phase(&env, &port, 8, 3, || 399_999_999).await;
+                assert_eq!(held.in_flight, 0);
+                assert!(port.calls().is_empty());
+
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, 8, 3, || 400_000_000));
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert_eq!(*composer.started.borrow(), [1]);
+                release[&1].try_send(Ok(())).unwrap();
+                for _ in 0..3 {
+                    assert!(futures_lite::future::poll_once(cycle.as_mut())
+                        .await
+                        .is_none());
+                }
+                assert_eq!(*composer.started.borrow(), [1, 2, 3]);
+                assert_eq!(composer.active.get(), 2);
+                for slot in [2, 3] {
+                    release[&slot].try_send(Ok(())).unwrap();
+                }
+                assert_eq!(cycle.await.settled, 3);
+                let ids: Vec<_> = port.commits().iter().map(|entry| entry.0).collect();
+                assert_eq!(
+                    ids,
+                    (1..=3)
+                        .map(|slot| input(slot).memory_id())
+                        .collect::<Vec<_>>()
+                );
+            });
+        }
+
+        #[test]
+        fn space_drain_rotates_spaces_across_single_slot_cycles() {
+            let env = setup(None);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![
+                    (target(), (1..=3).map(input).collect()),
+                    (other(), (4..=6).map(input).collect()),
+                ],
+            );
+            glommio::LocalExecutor::default().run(async {
+                for (space, slot) in [(target(), 1), (other(), 4), (target(), 2), (other(), 5)] {
+                    assert_eq!(run_phase(&env, &port, 1, 1, || 0).await.settled, 1);
+                    assert_eq!(
+                        port.take_calls().last(),
+                        Some(&Call::CommitBatch(space, vec![complete_member(slot)]))
+                    );
+                }
+            });
+        }
+
+        #[test]
+        fn space_drain_shutdown_preserves_pending_rows_and_retries_them_once() {
+            let mut env = setup(None);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=3);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), (1..=3).map(input).collect())],
+            );
+            glommio::LocalExecutor::default().run(async {
+                release[&1].try_send(Ok(())).unwrap();
+                assert_eq!(run_phase(&env, &port, 1, 2, || 0).await.settled, 1);
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, 8, 2, || 0));
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert_eq!(composer.active.get(), 2);
+                release[&3].try_send(Ok(())).unwrap();
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert_eq!(composer.active.get(), 1);
+                assert_eq!(port.batches(), [vec![complete_member(1)]]);
+
+                env.ctx.shutdown.store(true, Ordering::Relaxed);
+                let report = cycle.await;
+                assert_eq!((report.settled, report.deferred), (0, 2));
+                assert_eq!(composer.active.get(), 0);
+                assert_eq!(env.worker.space_retries.lock().len, 0);
+                assert_eq!(
+                    port.queued(target()),
+                    [input(2).memory_id(), input(3).memory_id()]
+                );
+
+                let restarted = setup(None);
+                assert_eq!(run_phase(&restarted, &port, 8, 2, || 0).await.settled, 2);
+                assert_eq!(
+                    port.batches(),
+                    [
+                        vec![complete_member(1)],
+                        vec![complete_member(2), complete_member(3)]
+                    ]
+                );
+                assert!(port.queued(target()).is_empty());
+            });
         }
 
         #[test]
@@ -15143,19 +16121,118 @@ define kind audit_entry {
             );
         }
 
-        /// The owner is reached only between pipeline runs: no port call is
-        /// made while any tier of a micro-batch is still running.
         #[test]
-        fn space_drain_never_calls_the_port_while_a_pipeline_runs() {
-            let env = setup(None);
+        fn space_drain_commits_the_ready_prefix_while_a_later_lsn_is_running() {
+            let mut env = setup(None);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
-                vec![(target(), (1..=6).map(input).collect())],
+                vec![(target(), (1..=3).map(input).collect())],
             );
-            let report = phase(&env, &port, 32, 2);
-            assert_eq!(report.settled, 6);
-            assert_eq!(port.calls_during_pipeline.get(), 0);
-            assert_eq!(env.runs.load(Ordering::SeqCst), 6);
+            glommio::LocalExecutor::default().run(async {
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, 8, 2, || 0));
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert_eq!(*composer.started.borrow(), [1, 2]);
+                release[&1].try_send(Ok(())).unwrap();
+                for _ in 0..3 {
+                    assert!(futures_lite::future::poll_once(cycle.as_mut())
+                        .await
+                        .is_none());
+                }
+                assert_eq!(port.batches(), [vec![complete_member(1)]]);
+                assert_eq!(port.calls_during_pipeline.get(), 1);
+                assert_eq!(*composer.started.borrow(), [1, 2, 3]);
+                for slot in [2, 3] {
+                    release[&slot].try_send(Ok(())).unwrap();
+                }
+                assert_eq!(cycle.await.settled, 3);
+            });
+        }
+
+        #[test]
+        fn space_drain_schedules_every_memory_in_a_ten_thousand_row_snapshot() {
+            let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(3, 4, 2);
+            let count = 10_000;
+            let inputs: Vec<_> = (1..=count).map(input).collect();
+            let port = FakePort::new(env.running.clone(), vec![(target(), inputs.clone())]);
+            let lane = SpaceLane {
+                target: target(),
+                inputs,
+                selected: count as usize,
+                admission: tokio::sync::Semaphore::new(1),
+            };
+            let timing = brain_core::derivation_timing::Cycle::new();
+            let cycle = SpaceCycle {
+                worker: &env.worker,
+                ctx: &env.ctx,
+                port: &*port,
+                deadline: CycleDeadline::new(Instant::now(), Duration::from_secs(300)),
+                now: || 0,
+                timing: &timing,
+                permits: env.worker.space_permit_limits.new_pool(4, false),
+                detection_lanes: glommio::sync::Semaphore::new(2),
+            };
+
+            let report = glommio::LocalExecutor::default().run(cycle.run(&[lane]));
+            assert_eq!(
+                (report.scheduled, report.settled),
+                (count as usize, count as usize)
+            );
+            assert_eq!(cycle.permits.peak(), 2);
+            assert_eq!(env.worker.space_retries.lock().len, 0);
+            assert!(port.queued(target()).is_empty());
+        }
+
+        #[test]
+        fn space_drain_a_busy_namespace_does_not_use_another_namespaces_llm_permits() {
+            let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(1, 2, 4);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=5);
+            let small = SpaceDerivationTarget::new(NamespaceId::from(8), other().space());
+            let small_input = input_for_namespace(
+                8,
+                5,
+                "Alice Johnson met Bob Smith (5)".into(),
+                1,
+                LabelGroupKind::ActionState,
+                5,
+            );
+            let small_memory = small_input.memory_id();
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![
+                    (target(), vec![input(1), input(2)]),
+                    (other(), vec![input(3), input(4)]),
+                    (small, vec![small_input]),
+                ],
+            );
+            glommio::LocalExecutor::default().run(async {
+                // Retry discovery contributes the third space to the phase.
+                {
+                    let mut retries = env.worker.space_retries.lock();
+                    retries.admit(small, small_memory).unwrap();
+                }
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, 8, 2, || 0));
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                let mut started = composer.started.borrow().clone();
+                started.sort_unstable();
+                assert_eq!(started.len(), 2);
+                assert_eq!(started[1], 5);
+                release[&5].try_send(Ok(())).unwrap();
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert!(port.queued(small).is_empty());
+                for slot in 1..=4 {
+                    release[&slot].try_send(Ok(())).unwrap();
+                }
+                assert_eq!(cycle.await.settled, 5);
+            });
         }
 
         /// The cycle budget bounds the phase: a queue longer than the budget
@@ -15175,7 +16252,7 @@ define kind audit_entry {
         /// Fresh memories go to the owner in queue order, in batches
         /// of at most one derivation record's members.
         #[test]
-        fn space_drain_commits_a_micro_batch_in_record_sized_batches() {
+        fn space_drain_keeps_ordered_batches_within_the_record_limit() {
             let env = setup(None);
             let count = MAX_DERIVATIONS_PER_RECORD as u64 + 4;
             let port = FakePort::new(
@@ -15184,9 +16261,11 @@ define kind audit_entry {
             );
             let report = phase(&env, &port, 64, 64);
             assert_eq!(report.settled, count as usize);
-            assert_eq!(report.batches, 2);
-            let sizes: Vec<usize> = port.batches().iter().map(Vec::len).collect();
-            assert_eq!(sizes, vec![MAX_DERIVATIONS_PER_RECORD, 4]);
+            assert!(report.batches >= 2);
+            assert!(port
+                .batches()
+                .iter()
+                .all(|batch| batch.len() <= MAX_DERIVATIONS_PER_RECORD));
             let ids: Vec<MemoryId> = port.commits().iter().map(|(id, _, _)| *id).collect();
             let expected: Vec<MemoryId> =
                 (1..=count).map(|slot| MemoryId::pack(7, slot, 1)).collect();
@@ -15194,36 +16273,32 @@ define kind audit_entry {
             assert!(port.queued(target()).is_empty());
         }
 
-        /// A full write queue ends the phase on the spot: nothing after the
-        /// full answer is attempted in the same cycle, neither another batch
-        /// nor the next space.
+        /// A full write queue ends admission while the other space can settle its round.
         #[test]
-        fn space_drain_queue_full_stops_the_phase_without_retrying() {
+        fn space_drain_queue_full_stops_admission_and_settles_the_other_space() {
             let queues = || {
                 vec![
-                    (target(), vec![input(1), input(2), input(3)]),
-                    (other(), vec![input(4)]),
+                    (target(), (1..=5).map(input).collect()),
+                    (other(), (6..=8).map(input).collect()),
                 ]
             };
 
-            let env = setup(None);
+            let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 64, 4);
             let port = FakePort::new(env.running.clone(), queues());
             port.commit_answers.borrow_mut().push_back(queue_full(250));
-            let report = phase(&env, &port, 32, 8);
+            let report = phase(&env, &port, 32, 4);
             assert!(report.queue_full);
             assert_eq!(report.max_retry_after_ms, 250);
-            assert_eq!(report.settled, 0);
+            assert_eq!(report.settled, 2);
+            assert_eq!(env.runs.load(Ordering::SeqCst), 4);
             assert_eq!(
-                port.calls(),
-                vec![
-                    Call::Pending,
-                    Call::Load(target()),
-                    Call::CommitBatch(
-                        target(),
-                        vec![complete_member(1), complete_member(2), complete_member(3)]
-                    ),
-                ],
+                port.queued(target()),
+                (1..=5)
+                    .map(|slot| input(slot).memory_id())
+                    .collect::<Vec<_>>()
             );
+            assert_eq!(port.queued(other()), [input(8).memory_id()]);
 
             let env = setup(None);
             let port = FakePort::new(env.running.clone(), queues());
@@ -15241,69 +16316,43 @@ define kind audit_entry {
             assert_eq!(port.calls(), vec![Call::Pending, Call::Load(target())]);
         }
 
-        /// A space whose queue was full is skipped until its retry hint has
-        /// passed while other spaces drain, and is retried once it has.
         #[test]
         fn space_drain_backs_off_a_full_space_for_its_retry_hint_then_retries() {
-            let retry_after_ms = 400;
-            let env = setup(None);
+            let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 64, 2);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![
                     (target(), vec![input(1), input(2)]),
-                    (other(), vec![input(4)]),
+                    (other(), vec![input(3), input(4)]),
                 ],
             );
-            port.commit_answers
-                .borrow_mut()
-                .push_back(queue_full(retry_after_ms));
-            let before_full = Instant::now();
-            let report = phase(&env, &port, 32, 8);
-            let after_full = Instant::now();
-            assert!(report.queue_full);
-            assert_eq!(
-                port.take_calls(),
-                vec![
-                    Call::Pending,
-                    Call::Load(target()),
-                    Call::CommitBatch(target(), vec![complete_member(1), complete_member(2)]),
-                ],
-            );
+            port.commit_answers.borrow_mut().push_back(queue_full(400));
+            glommio::LocalExecutor::default().run(async {
+                let first = run_phase(&env, &port, 32, 2, || 0).await;
+                assert!(first.queue_full);
+                assert_eq!(first.settled, 1);
+                port.take_calls();
 
-            let report = phase(&env, &port, 32, 8);
-            assert!(
-                before_full.elapsed() < Duration::from_millis(u64::from(retry_after_ms)),
-                "the second phase ran inside the retry hint",
-            );
-            assert!(!report.queue_full);
-            assert_eq!(report.settled, 1);
-            assert_eq!(
-                port.take_calls(),
-                vec![
-                    Call::Pending,
-                    Call::Load(other()),
-                    Call::CommitBatch(other(), vec![complete_member(4)]),
-                ],
-                "the full space is not reached before its retry hint",
-            );
+                let next = run_phase(&env, &port, 32, 8, || 400_000_000 - 1).await;
+                assert_eq!(next.settled, 1);
+                assert_eq!(
+                    port.take_calls(),
+                    [
+                        Call::Pending,
+                        Call::Load(other()),
+                        Call::CommitBatch(other(), vec![complete_member(4)]),
+                    ]
+                );
 
-            std::thread::sleep(
-                Duration::from_millis(u64::from(retry_after_ms))
-                    .saturating_sub(after_full.elapsed())
-                    + Duration::from_millis(20),
-            );
-            let report = phase(&env, &port, 32, 8);
-            assert_eq!(report.settled, 2);
-            assert_eq!(
-                port.take_calls(),
-                vec![
-                    Call::Pending,
-                    Call::Load(target()),
-                    Call::CommitBatch(target(), vec![complete_member(1), complete_member(2)]),
-                    Call::Load(other()),
-                ],
-            );
-            assert!(port.queued(target()).is_empty());
+                let resumed = run_phase(&env, &port, 32, 8, || 400_000_000).await;
+                assert_eq!(resumed.settled, 2);
+                assert_eq!(
+                    port.batches(),
+                    [vec![complete_member(1), complete_member(2)]]
+                );
+                assert!(port.queued(target()).is_empty());
+            });
         }
 
         /// A refused pending-space listing holds back the whole phase until
@@ -15336,33 +16385,6 @@ define kind audit_entry {
             let report = phase(&env, &port, 32, 8);
             assert_eq!(report.settled, 1);
             assert_eq!(port.commits().len(), 1);
-        }
-
-        /// A transient LLM failure leaves the memory queued and backs it off:
-        /// the next phase does not run its pipeline again before it is due.
-        #[test]
-        fn space_drain_transient_failure_backs_off() {
-            let env = setup(Some(ComposeFailure::Provider));
-            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
-            let report = phase(&env, &port, 32, 8);
-            assert_eq!(report.backing_off, 1);
-            assert!(port.commits().is_empty());
-            assert_eq!(env.runs.load(Ordering::SeqCst), 1);
-            assert!(env
-                .worker
-                .space_retries
-                .lock()
-                .get(target(), MemoryId::pack(7, 1, 1))
-                .is_some_and(|failure| failure.due() > super::super::now_unix_nanos()));
-
-            let report = phase(&env, &port, 32, 8);
-            assert_eq!(report.backing_off, 1);
-            assert_eq!(
-                env.runs.load(Ordering::SeqCst),
-                1,
-                "a backing-off memory is not re-run"
-            );
-            assert!(port.commits().is_empty());
         }
 
         const SECOND_NS: u64 = 1_000_000_000;
@@ -16236,32 +17258,44 @@ define kind audit_entry {
             assert!(port.queued(target()).is_empty());
         }
 
-        /// Members the owner leaves unanswered stay queued and count as
-        /// deferred; the space's later micro-batches still commit, and the
-        /// next cycle commits the unanswered members.
+        /// An unanswered owner suffix stays queued ahead of later work in the space.
         #[test]
-        fn space_drain_unanswered_members_stay_queued() {
-            let env = setup(None);
+        fn space_drain_unanswered_members_stay_ahead_of_later_work() {
+            let mut env = setup(None);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), vec![input(1), input(2), input(3)])],
             );
             port.answer_limit.set(Some(1));
-            let report = phase(&env, &port, 32, 2);
-            assert_eq!(report.settled, 2);
-            assert_eq!(report.deferred, 1);
+            glommio::LocalExecutor::default().run(async {
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, 32, 2, || 0));
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                release[&2].try_send(Ok(())).unwrap();
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert_eq!(*composer.finished.borrow(), [2]);
+                release[&1].try_send(Ok(())).unwrap();
+                let report = cycle.await;
+                assert_eq!((report.settled, report.deferred), (1, 2));
+            });
             assert_eq!(
                 port.batches(),
-                vec![
-                    vec![complete_member(1), complete_member(2)],
-                    vec![complete_member(3)],
-                ],
+                [vec![complete_member(1), complete_member(2)]]
             );
-            assert_eq!(port.queued(target()), vec![MemoryId::pack(7, 2, 1)]);
+            assert_eq!(
+                port.queued(target()),
+                [input(2).memory_id(), input(3).memory_id()]
+            );
 
-            let report = phase(&env, &port, 32, 2);
-            assert_eq!(report.settled, 1);
-            assert_eq!(report.deferred, 0);
+            port.take_calls();
+            let report = phase(&setup(None), &port, 32, 2);
+            assert_eq!((report.settled, report.deferred), (2, 0));
+            let submitted: Vec<_> = port.batches().into_iter().flatten().collect();
+            assert_eq!(submitted, [complete_member(2), complete_member(3)]);
             assert!(port.queued(target()).is_empty());
         }
 

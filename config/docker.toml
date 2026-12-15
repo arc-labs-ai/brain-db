@@ -80,12 +80,9 @@ replica_dir = "/var/lib/brain/destruction-log"
 # every destruction receipt a tenant holds verifies against its verifier.
 # signing_seed = "..."
 
-# Where a tenant's registered LLM endpoint may be reached. The loopback is
-# off here: a tenant endpoint at 127.0.0.1 would let a key holder probe every
-# unauthenticated service on this host. An operator running a vLLM or Ollama
-# beside the server sets `allow_loopback = true`.
+# Enable only for deployments that use local model endpoints.
 [egress]
-allow_loopback = false
+allow_local_base_url = false
 
 [shard]
 # 1 GiB arena per shard ≈ 16.7M slots at 64 B/slot. A slot holds occupancy,
@@ -139,8 +136,7 @@ kind = "openai"
 # `key_file` is a path, and exactly one of the two must be set. A provider key
 # is never a value in this file.
 #
-# `base_url` must be https, except against localhost, 127.0.0.1, [::1] or a
-# .localhost name, where a local engine is reached without a certificate. A
+# `base_url` must be HTTPS unless development egress is enabled. A
 # private address is still a network and is refused.
 #
 # The key is bound to the base_url it was first used with. Editing that URL in

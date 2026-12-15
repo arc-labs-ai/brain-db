@@ -434,6 +434,31 @@ pub struct MemoryInspectDiagnostics {
     pub reader_parity: Option<TraceSection<InspectReaderParity>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neighbours: Option<TraceSection<InspectNeighbour>>,
+    /// Recent live timings for the inspected memory's source revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivation_timing: Option<InspectDerivationTiming>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectDerivationTiming {
+    pub stages: Vec<InspectDerivationStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose_usage: Option<InspectComposeUsage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectDerivationStage {
+    pub stage: brain_core::derivation_timing::Stage,
+    pub outcome: brain_core::derivation_timing::Outcome,
+    pub elapsed_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectComposeUsage {
+    pub input: u64,
+    pub cached_input: u64,
+    pub output: u64,
+    pub reasoning: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

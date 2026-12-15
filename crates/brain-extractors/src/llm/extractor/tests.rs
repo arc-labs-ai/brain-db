@@ -1984,6 +1984,75 @@ impl brain_llm::LlmCredentialResolver for ComposeTestResolver {
     }
 }
 
+#[test]
+fn compose_retains_the_provider_retry_hint_for_deferred_windows() {
+    use brain_core::nodes::assertion_derivation::ComposeFailure;
+
+    use super::LlmComposer;
+    use crate::framework::assertion_stages::ComposePort;
+
+    let resolver = ComposeTestResolver(Arc::new(MockClient::new(
+        "gpt-4o-mini",
+        vec![
+            Err(LlmError::RateLimit {
+                retry_after_ms: 1200,
+            }),
+            Err(LlmError::RateLimit {
+                retry_after_ms: 400,
+            }),
+        ],
+    )));
+    let composer = LlmComposer::new(&resolver, "test", None);
+    let schema = AssertionSchema::new(
+        SchemaGenerationId::from_bytes([1; 32]),
+        Box::new([]),
+        Box::new([]),
+        SchemaViewLimits {
+            max_entries: 16,
+            max_text_bytes: 1024,
+        },
+    )
+    .unwrap();
+    let text = "I walked to the beach.";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let findings = DetectInput {
+        memory_id: memory(text).id,
+        text,
+        schema: &schema,
+        deadline,
+        limits: DetectLimits {
+            max_group_windows: 1,
+            max_findings: 1,
+        },
+    }
+    .complete(Vec::new())
+    .unwrap();
+    let input = ComposeInput::new(
+        text,
+        None,
+        &findings,
+        &schema,
+        deadline,
+        ComposeStageLimits {
+            max_document_bytes: 1024,
+            candidates: ComposeLimits {
+                max_candidates: 4,
+                max_roles: 4,
+            },
+        },
+    )
+    .unwrap();
+
+    assert_eq!(composer.retry_after_ms(), None);
+    for _ in 0..2 {
+        assert!(matches!(
+            futures_lite::future::block_on(composer.compose(input)),
+            Err(ComposeFailure::Deferred)
+        ));
+        assert_eq!(composer.retry_after_ms(), Some(1200));
+    }
+}
+
 async fn compose_provider_request(
     provider: Provider,
     model: &str,
@@ -1999,6 +2068,7 @@ async fn compose_provider_request(
     use super::LlmComposer;
     use crate::framework::assertion_stages::ComposePort;
 
+    brain_llm::egress::configure(brain_llm::EgressPolicy::Development);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let exchanges = exchanges.to_vec();

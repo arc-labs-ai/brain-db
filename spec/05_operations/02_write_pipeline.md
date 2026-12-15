@@ -566,6 +566,14 @@ page carries the collection total and a continuation when more rows are
 available. A completed empty set has a generation and receipt. Pending work
 with no published assertion set or terminal failure has no assertion view.
 
+Recent source revisions can expose live derivation timing in traced
+inspection. Queue wait starts at the durable extraction enqueue time.
+End-to-end starts when the owner returns the write acknowledgement and ends
+when the write's last settlement obligation commits or the ledger marks the
+write failed. Consolidation has its own queue and timing. The live timings are
+bounded by the shard's diagnostic retention and may overlap when work runs
+concurrently.
+
 #### 17e. The recommended live-progress pattern (`wait: ack` + scoped SUBSCRIBE)
 
 A client wanting genuine per-stage progress on a write — not the batched,

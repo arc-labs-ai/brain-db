@@ -63,7 +63,7 @@ pub mod router;
 pub mod types;
 
 pub use client::LlmClient;
-pub use egress::{Cidr, CidrError, EgressDenied, EgressPolicy, EgressResolver};
+pub use egress::{EgressDenied, EgressPolicy, EgressResolver};
 pub use embedding::{
     probe_endpoint, ApiDispatcher, AuthScheme, CheckedBaseUrl, EmbedEndpoint, EmbedTransport,
     EmbeddingProvider, EndpointError, IdentityError, KeyCheck, OpenAiEmbeddings,

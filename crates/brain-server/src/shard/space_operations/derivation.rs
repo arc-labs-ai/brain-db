@@ -342,7 +342,7 @@ impl SpaceOperations {
                                         txn,
                                         scope,
                                         records.identity(),
-                                        queued.first().copied(),
+                                        queued.first().map(|&(id, _)| id),
                                     )
                                     .map_err(port_unavailable)
                                 })?;
@@ -466,7 +466,7 @@ impl SpaceOperations {
                                 queued_retry_ids(ids, |id| {
                                     table
                                         .get(id.to_be_bytes())
-                                        .map(|row| row.is_some())
+                                        .map(|row| row.map(|entry| entry.value()))
                                         .map_err(port_unavailable)
                                 })
                             })?;
@@ -544,7 +544,7 @@ impl SpaceOperations {
         &self,
         read: &super::registry::SlotRead,
         target: SpaceDerivationTarget,
-        queued: Vec<MemoryId>,
+        queued: Vec<(MemoryId, u64)>,
     ) -> Result<Vec<SpaceDerivationInput>, SpaceDerivationPortError> {
         if queued.is_empty() {
             return Ok(Vec::new());
@@ -566,7 +566,7 @@ impl SpaceOperations {
             );
             let memories = txn.open_table(MEMORIES_TABLE).map_err(port_unavailable)?;
             let mut inputs = Vec::with_capacity(queued.len());
-            for memory in queued {
+            for (memory, enqueued) in queued {
                 if let Some(rebuild) = &rebuild {
                     if rebuild
                         .scan_precedes(txn, records.identity(), scope.namespace(), memory)
@@ -605,14 +605,17 @@ impl SpaceOperations {
                     Arc::clone(vocabulary.schema()),
                 )
                 .map_err(port_unavailable)?;
-                inputs.push(SpaceDerivationInput::new(
-                    attempt,
-                    Arc::from(text),
-                    namespace_name.clone(),
-                    row.session(),
-                    row.kind().unwrap_or(MemoryKind::Episodic),
-                    row.subject(),
-                ));
+                inputs.push(
+                    SpaceDerivationInput::new(
+                        attempt,
+                        Arc::from(text),
+                        namespace_name.clone(),
+                        row.session(),
+                        row.kind().unwrap_or(MemoryKind::Episodic),
+                        row.subject(),
+                    )
+                    .enqueued_at(enqueued),
+                );
             }
             Ok(inputs)
         })
@@ -990,9 +993,13 @@ impl DerivationBatch {
                                 composed,
                             )
                             .map_err(|error| invalid_field("assertions", &error))?;
-                            let prepared = records
-                                .prepare_assertions(ctx.keys(), vocabulary, input)
-                                .map_err(derivation_error)?;
+                            let prepared = brain_metadata::settlement_observations::measure(
+                                memory_id,
+                                attempt.source_revision(),
+                                brain_core::derivation_timing::Stage::EntityResolution,
+                                || records.prepare_assertions(ctx.keys(), vocabulary, input),
+                            )
+                            .map_err(derivation_error)?;
                             DerivationSettlement::Assertions(prepared)
                         }
                         SpaceDerivationStages::Failed(receipt) => DerivationSettlement::Failed {
@@ -1126,6 +1133,7 @@ impl PendingDerivations {
                             )
                         })?;
                         let counts = applied.outcome().receipt().counts();
+                        let source_revision = applied.outcome().receipt().extraction_revision();
                         let search_documents: Vec<_> = applied
                             .search_documents()
                             .iter()
@@ -1133,7 +1141,8 @@ impl PendingDerivations {
                             .collect();
                         Ok(DerivationMemberOutcome::Committed(
                             SpaceDerivationCommitted::new(counts, applied.into_documents())
-                                .with_search_documents(search_documents),
+                                .with_search_documents(search_documents)
+                                .with_source_revision(source_revision),
                         ))
                     }
                     MemberAnswer::Stale => Ok(DerivationMemberOutcome::Stale),
@@ -1907,12 +1916,12 @@ fn derivation_request_id(origin: DerivationOrigin) -> RequestId {
 
 fn queued_retry_ids(
     ids: Vec<MemoryId>,
-    mut contains: impl FnMut(MemoryId) -> Result<bool, SpaceDerivationPortError>,
-) -> Result<Vec<MemoryId>, SpaceDerivationPortError> {
+    mut lookup: impl FnMut(MemoryId) -> Result<Option<u64>, SpaceDerivationPortError>,
+) -> Result<Vec<(MemoryId, u64)>, SpaceDerivationPortError> {
     let mut queued = Vec::with_capacity(ids.len());
     for id in ids {
-        if contains(id)? {
-            queued.push(id);
+        if let Some(enqueued) = lookup(id)? {
+            queued.push((id, enqueued));
         }
     }
     Ok(queued)
@@ -1933,11 +1942,11 @@ mod tracked_queue_tests {
             let mut calls = Vec::new();
             let found = queued_retry_ids(requested.to_vec(), |id| {
                 calls.push(id);
-                Ok(queue.contains(&id))
+                Ok(queue.contains(&id).then_some(4_567))
             })
             .unwrap();
             assert_eq!(calls, requested);
-            assert_eq!(found, [id(depth), id(1)]);
+            assert_eq!(found, [(id(depth), 4_567), (id(1), 4_567)]);
 
             calls.clear();
             let result = queued_retry_ids(requested.to_vec(), |id| {
@@ -1947,7 +1956,7 @@ mod tracked_queue_tests {
                         "lookup failed".into(),
                     ));
                 }
-                Ok(queue.contains(&id))
+                Ok(queue.contains(&id).then_some(4_567))
             });
             assert_eq!(calls, requested[..2]);
             assert!(

@@ -346,6 +346,7 @@ pub use space_retirement::{
     SpaceRetirementError,
 };
 pub use space_session_index::{select_session_forget, session_memories_first_n};
+pub use space_settlement::observations as settlement_observations;
 pub use space_settlement::{
     apply_transition, initialize_settlement, read_events, read_status, read_write_settlement,
     EventPage, Failure, FailureCause, JournalItem, MissedEvents, Obligation, ProgressChange,

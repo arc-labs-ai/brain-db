@@ -13,7 +13,11 @@ use std::time::Instant;
 
 use crate::machine::{SchemaResourceLimits, SchemaShardBudget, StatsScanExecutor};
 use crate::network::auth::AuthStore;
+use brain_core::derivation_timing::{
+    Outcome as TimingOutcome, Sample as StageSample, Stage as TimingStage,
+};
 use brain_core::{MemoryId, NamespaceId, RequestId, SessionId, SpaceId, TrustTier};
+use brain_metadata::settlement_observations::capture;
 use brain_metadata::space_schema::SystemSchemaBaseline;
 use brain_metadata::tables::memory::MemorySubject;
 use brain_metadata::{
@@ -67,6 +71,7 @@ mod consolidation;
 mod create;
 mod custody;
 mod derivation;
+mod derivation_timing;
 mod derived_index;
 mod derived_reads;
 mod derived_statement_index;
@@ -157,6 +162,7 @@ pub struct SpaceOperations {
     hints: SpaceWorkHints,
     statement_vectors: Option<Arc<StatementVectorShard>>,
     derivation_backlog: SpaceDerivationBacklog,
+    derivation_timing: derivation_timing::DerivationTiming,
     schema_admission: Option<SchemaAdmission>,
     recall_accesses: usage::RecallAccesses,
     memory_inspect_max_rows: brain_ops::memory_artifact::InspectPageLimit,
@@ -405,12 +411,26 @@ impl SpaceOperations {
             hints: SpaceWorkHints::new(),
             statement_vectors: None,
             derivation_backlog: SpaceDerivationBacklog::default(),
+            derivation_timing: derivation_timing::DerivationTiming::new(
+                brain_core::bounds::active().requests_per_shard,
+            ),
             schema_admission: None,
             recall_accesses: usage::RecallAccesses::default(),
             memory_inspect_max_rows: Default::default(),
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
         })
+    }
+
+    pub fn observe_consolidation(
+        &self,
+        target: brain_workers::workers::SpaceDerivationTarget,
+        memory: MemoryId,
+        sample: StageSample,
+    ) {
+        if let Ok(key) = SlotKey::new(target.namespace(), target.space()) {
+            self.derivation_timing.consolidation(key, memory, sample);
+        }
     }
 
     pub fn with_memory_inspect_max_rows(
@@ -1008,20 +1028,23 @@ impl SpaceOperations {
         self.hold_after_sync(&outcome).await;
         let operations = Arc::clone(&self);
         let span = tracing::Span::current();
-        let (held, effect, answer) = glommio::executor()
+        let ((held, effect, answer), observations, committed_at) = glommio::executor()
             .spawn_blocking(move || {
-                span.in_scope(|| match pending {
-                    PendingWrite::Derivations(pending, reply) => {
-                        let ctx = held.ctx(key, operations.write_env());
-                        let (effect, result) = pending.finish(&ctx, outcome);
-                        (held, effect, AppliedReply::Derivations(reply, result))
-                    }
-                    pending => {
-                        let (held, effect, answer) =
-                            operations.finish_write(key, held, pending, outcome);
-                        (held, effect, AppliedReply::Ordinary(answer))
-                    }
-                })
+                let (result, observations) = capture(|| {
+                    span.in_scope(|| match pending {
+                        PendingWrite::Derivations(pending, reply) => {
+                            let ctx = held.ctx(key, operations.write_env());
+                            let (effect, result) = pending.finish(&ctx, outcome);
+                            (held, effect, AppliedReply::Derivations(reply, result))
+                        }
+                        pending => {
+                            let (held, effect, answer) =
+                                operations.finish_write(key, held, pending, outcome);
+                            (held, effect, AppliedReply::Ordinary(answer))
+                        }
+                    })
+                });
+                (result, observations, Instant::now())
             })
             .await;
         let published = Arc::clone(&held.published);
@@ -1030,8 +1053,12 @@ impl SpaceOperations {
         if let Some(stages) = stages.as_mut().filter(|_| appended) {
             stages.apply_finished();
         }
+        self.derivation_timing.measured(key, &observations);
+        let applied = matches!(&effect, Effect::Applied { .. });
         match effect {
             Effect::Applied { lsn, lexical } => {
+                self.derivation_timing
+                    .settled(key, identity, &observations, committed_at);
                 self.watermark.commit(lsn.raw(), lsn.raw());
                 slot.advance(|current| current.advanced(lsn));
                 self.stats.changed(identity);
@@ -1095,7 +1122,7 @@ impl SpaceOperations {
                         });
                     let result = match publication {
                         Ok(Some(publication)) => {
-                            self.publish_derivation_lexical(published, lsn, publication)
+                            self.publish_derivation_lexical(key, published, lsn, publication)
                                 .await
                         }
                         Ok(None) => Ok(()),
@@ -1122,6 +1149,10 @@ impl SpaceOperations {
                 let fault = SlotFault::new(identity, fault.request_id(), fault.lsn());
                 self.registry.fault_slot(key, &slot, fault);
             }
+        }
+        if applied {
+            self.derivation_timing
+                .acknowledge(identity, &observations, Instant::now());
         }
         match answer {
             AppliedReply::Ordinary(mut answer) => {
@@ -1238,16 +1269,55 @@ impl SpaceOperations {
 
     async fn publish_derivation_lexical(
         &self,
+        key: SlotKey,
         published: Arc<PublishedRead>,
         lsn: Lsn,
         publication: LexicalPublication,
     ) -> Result<(), String> {
-        let identity = published.identity();
+        let started = Instant::now();
         let LexicalPublication {
             facts,
             derived,
             members,
         } = publication;
+        let dispatched = self
+            .dispatch_derivation_lexical(&published, facts, derived)
+            .await;
+        let (members, result) = match dispatched {
+            Ok(()) => Self::complete_derivation_lexical(published.clone(), lsn, members).await,
+            Err(error) => (members, Err(error)),
+        };
+        let completed = Instant::now();
+        let sample = StageSample {
+            elapsed: completed.saturating_duration_since(started),
+            outcome: if result.is_ok() {
+                TimingOutcome::Success
+            } else {
+                TimingOutcome::Failed
+            },
+        };
+        for member in &members {
+            if let Some(revision) = member.source_revision {
+                self.derivation_timing.record(
+                    (key, member.memory_id, revision),
+                    TimingStage::LexicalPublication,
+                    sample,
+                );
+            }
+        }
+        let (observations, committed_at) = result?;
+        self.derivation_timing
+            .settled(key, published.identity(), &observations, committed_at);
+        Ok(())
+    }
+
+    async fn dispatch_derivation_lexical(
+        &self,
+        published: &PublishedRead,
+        facts: Vec<brain_core::StatementId>,
+        derived: Vec<(MemoryId, brain_core::StatementId)>,
+    ) -> Result<(), String> {
+        let identity = published.identity();
         let read = published.read().map_err(|error| error.to_string())?;
         let span = tracing::Span::current();
         let documents = glommio::executor()
@@ -1300,27 +1370,46 @@ impl SpaceOperations {
                 documents,
             )
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())
+    }
 
+    async fn complete_derivation_lexical(
+        published: Arc<PublishedRead>,
+        lsn: Lsn,
+        members: Vec<LexicalMember>,
+    ) -> (
+        Vec<LexicalMember>,
+        Result<
+            (
+                brain_metadata::settlement_observations::Observations,
+                Instant,
+            ),
+            String,
+        >,
+    ) {
         let span = tracing::Span::current();
+        let identity = published.identity();
         glommio::executor()
             .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let writer = published
-                        .records()
-                        .try_write(identity)
-                        .map_err(|error| error.to_string())?;
-                    writer.resident().commit_with_records(
-                        published.placement(),
-                        |error| error.to_string(),
-                        |_, txn| {
-                            for member in members {
-                                member.complete(&txn, lsn)?;
-                            }
-                            txn.commit().map_err(|error| error.to_string())
-                        },
-                    )
-                })
+                let (result, observations) = capture(|| {
+                    span.in_scope(|| {
+                        let writer = published
+                            .records()
+                            .try_write(identity)
+                            .map_err(|error| error.to_string())?;
+                        writer.resident().commit_with_records(
+                            published.placement(),
+                            |error| error.to_string(),
+                            |_, txn| {
+                                for member in &members {
+                                    member.complete(&txn, lsn)?;
+                                }
+                                txn.commit().map_err(|error| error.to_string())
+                            },
+                        )
+                    })
+                });
+                (members, result.map(|()| (observations, Instant::now())))
             })
             .await
     }
@@ -1351,7 +1440,8 @@ impl SpaceOperations {
         };
         let (staged, notifications) = {
             let mut ctx = held.ctx(key, self.write_env());
-            let staged = writes::stage(&mut ctx, write);
+            let (staged, observations) = capture(|| writes::stage(&mut ctx, write));
+            self.derivation_timing.measured(key, &observations);
             (staged, ctx.notifications())
         };
         match staged {
@@ -1484,6 +1574,7 @@ impl LexicalPublication {
             if count != 0 || outcome.counts().retracted > 0 {
                 publication.members.push(LexicalMember {
                     memory_id,
+                    source_revision: outcome.source_revision(),
                     member: member as u32,
                     count: count as u64,
                 });
@@ -1500,8 +1591,10 @@ impl LexicalPublication {
     }
 }
 
+#[derive(Clone, Copy)]
 struct LexicalMember {
     memory_id: MemoryId,
+    source_revision: Option<u64>,
     member: u32,
     count: u64,
 }

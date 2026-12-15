@@ -122,16 +122,16 @@ fn docker_toml_round_trips_cleanly() {
     assert_eq!(docker_cfg.embedder, dev_cfg.embedder);
 }
 
-/// The shipped image does not let a tenant endpoint reach the host's loopback;
-/// local development, which runs a model server beside the binary, does.
 #[test]
-fn only_dev_toml_lets_a_tenant_endpoint_reach_the_loopback() {
-    let (docker, _) =
-        Config::load_with_env(docker_toml_path(), &HashMap::new()).expect("docker.toml must load");
-    assert!(!docker.egress.allow_loopback);
-    let (dev, _) =
-        Config::load_with_env(dev_toml_path(), &HashMap::new()).expect("dev.toml must load");
-    assert!(dev.egress.allow_loopback);
+fn shipped_configs_require_hosted_provider_egress() {
+    for path in [docker_toml_path(), dev_toml_path()] {
+        let (cfg, _) = Config::load_with_env(path, &HashMap::new()).expect("config must load");
+        assert_eq!(cfg.egress.policy(), brain_llm::EgressPolicy::Hosted);
+    }
+
+    let env = HashMap::from([("BRAIN__EGRESS__ALLOW_LOCAL_BASE_URL".into(), "true".into())]);
+    let (cfg, _) = Config::load_with_env(dev_toml_path(), &env).expect("override must load");
+    assert_eq!(cfg.egress.policy(), brain_llm::EgressPolicy::Development);
 }
 
 /// The operator supplies the nonblank admin token required by boot preflight.
@@ -176,7 +176,7 @@ fn shipped_tomls_declare_the_hosted_endpoint() {
         assert_eq!(openai.key_env.as_deref(), Some("BRAIN_EMBED_OPENAI_KEY"));
         assert!(openai.key_file.is_none());
         // The scheme and host rules a credential may be sent under.
-        openai.endpoint().unwrap_or_else(|e| {
+        openai.endpoint(cfg.egress.policy()).unwrap_or_else(|e| {
             panic!("{} endpoint must be reachable-by-rule: {e}", path.display())
         });
     }
@@ -804,7 +804,9 @@ key_env    = "BRAIN_EMBED_OPENAI_KEY"
     assert_eq!(entry.model, "text-embedding-3-small");
     assert_eq!(entry.dimensions, brain_embed::VECTOR_DIM as u32);
     assert_eq!(entry.key_env.as_deref(), Some("BRAIN_EMBED_OPENAI_KEY"));
-    let endpoint = entry.endpoint().expect("a well-formed endpoint");
+    let endpoint = entry
+        .endpoint(brain_llm::EgressPolicy::Hosted)
+        .expect("a well-formed endpoint");
     assert_eq!(endpoint.name(), "openai");
     assert_eq!(
         endpoint.embeddings_url(),

@@ -53,7 +53,7 @@ Nothing is redistributed, so no model licence binds this repository. What binds 
 
 ### 2.6 Where the text goes
 
-Every memory's text and every cue is sent to the configured host. A deployment that must not egress names a `base_url` that does not leave its network: `base_url` accepts `http` against `localhost`, `127.0.0.1`, `[::1]` or a `.localhost` name precisely so a local vLLM or Ollama is reachable without a certificate. Every other host must be `https`, and a credential is never sent in cleartext.
+Every memory's text and every cue is sent to the configured host. Provider base URLs require HTTPS by default. An operator running a local vLLM or Ollama instance can set `[egress].allow_local_base_url = true` to allow HTTP, loopback and private destinations. Both modes refuse cloud metadata, link-local, carrier-grade NAT, multicast and unspecified addresses. Each connection checks the full DNS answer set, and provider requests stop at redirects.
 
 ## 3. The alternatives considered
 

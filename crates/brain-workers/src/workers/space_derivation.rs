@@ -56,6 +56,7 @@ struct ActiveDerivationInput {
     session_id: SessionId,
     kind: MemoryKind,
     subject: Option<SubjectId>,
+    enqueued_at_unix_nanos: Option<u64>,
 }
 
 impl SpaceDerivationInput {
@@ -79,8 +80,21 @@ impl SpaceDerivationInput {
                 session_id,
                 kind,
                 subject,
+                enqueued_at_unix_nanos: None,
             }),
         }
+    }
+
+    #[must_use]
+    pub fn enqueued_at(mut self, unix_nanos: u64) -> Self {
+        if let Some(active) = &mut self.active {
+            active.enqueued_at_unix_nanos = Some(unix_nanos);
+        }
+        self
+    }
+
+    pub fn enqueued_at_unix_nanos(&self) -> Option<u64> {
+        self.active().enqueued_at_unix_nanos
     }
 
     pub fn stale(memory_id: MemoryId) -> Self {
@@ -145,6 +159,7 @@ pub struct SpaceDerivationCommitted {
     counts: DerivedCounts,
     documents: Vec<SpaceStatementDocument>,
     search_documents: Vec<(MemoryId, StatementId)>,
+    source_revision: Option<u64>,
 }
 
 impl SpaceDerivationCommitted {
@@ -153,6 +168,7 @@ impl SpaceDerivationCommitted {
             counts,
             documents,
             search_documents: Vec::new(),
+            source_revision: None,
         }
     }
 
@@ -162,6 +178,16 @@ impl SpaceDerivationCommitted {
     ) -> Self {
         self.search_documents.extend(documents);
         self
+    }
+
+    #[must_use]
+    pub fn with_source_revision(mut self, source_revision: Option<u64>) -> Self {
+        self.source_revision = source_revision;
+        self
+    }
+
+    pub fn source_revision(&self) -> Option<u64> {
+        self.source_revision
     }
 
     pub fn counts(&self) -> DerivedCounts {
@@ -297,6 +323,35 @@ impl SpaceDerivationMember {
 ///
 /// [`MAX_DERIVATIONS_PER_RECORD`]: brain_metadata::MAX_DERIVATIONS_PER_RECORD
 pub trait SpaceDerivationPort {
+    fn collect_post_timings(
+        &self,
+        _target: SpaceDerivationTarget,
+        _memory: MemoryId,
+        _source_revision: u64,
+        _cycle: &brain_core::derivation_timing::Cycle,
+    ) {
+    }
+
+    fn observe_pipeline(
+        &self,
+        _target: SpaceDerivationTarget,
+        _memory: MemoryId,
+        _source_revision: u64,
+        _attempt: &brain_core::derivation_timing::Attempt,
+        _usage: [u64; 4],
+    ) {
+    }
+
+    fn observe_stage(
+        &self,
+        _target: SpaceDerivationTarget,
+        _memory: MemoryId,
+        _source_revision: u64,
+        _stage: brain_core::derivation_timing::Stage,
+        _sample: brain_core::derivation_timing::Sample,
+    ) {
+    }
+
     /// Read up to `limit` cached hints and take one durable sweep step.
     /// The step can add one uncached target and advance the cursor on an empty
     /// page. `None` starts a sweep, `Some((namespace, Some(space)))` resumes

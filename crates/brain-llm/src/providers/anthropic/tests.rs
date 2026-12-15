@@ -57,6 +57,7 @@ struct Seen {
 type Requests = Arc<Mutex<Vec<Seen>>>;
 
 async fn server(replies: Vec<Reply>) -> (String, Requests) {
+    crate::egress::enable_test_development();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
@@ -610,7 +611,7 @@ async fn read_idle_defaults_to_150_seconds_and_can_interrupt_an_unfinished_event
     let (url, _) = server(vec![stalled]).await;
     let response = crate::egress::client().get(url).send().await.unwrap();
     assert!(matches!(
-        stream::read(response, ReadIdle::new(Duration::from_millis(50))).await,
+        stream::read(response, ReadIdle::new(Duration::from_millis(50)), |_| {}).await,
         Err(LlmError::Timeout)
     ));
 }

@@ -124,6 +124,15 @@ fn run(
     all_cited: bool,
     budget: usize,
 ) -> (DetectedSpans, ComposedAssertions, Vec<ComposeCall>) {
+    run_observed(result, all_cited, budget, None)
+}
+
+fn run_observed(
+    result: Option<Result<(), DetectFailure>>,
+    all_cited: bool,
+    budget: usize,
+    observation: Option<ExtractionObservation<'_>>,
+) -> (DetectedSpans, ComposedAssertions, Vec<ComposeCall>) {
     let schema = schema();
     let started = Cell::new(false);
     let detector = ScriptedDetector {
@@ -135,7 +144,7 @@ fn run(
         calls: RefCell::default(),
         all_cited,
     };
-    let (findings, composed) = block_on(extract_assertions(
+    let (findings, composed) = block_on(extract_assertions_observed(
         Some(&detector),
         DetectInput {
             memory_id: MemoryId::NULL,
@@ -161,6 +170,7 @@ fn run(
             timeout: Duration::from_secs(30),
         },
         |_| pending(),
+        observation,
     ))
     .unwrap();
     (
@@ -168,6 +178,50 @@ fn run(
         composed.unwrap().into_value(),
         composer.calls.into_inner(),
     )
+}
+
+#[test]
+fn stage_outcomes_capture_detector_failure_and_a_separate_safety_net_call() {
+    let provider = ProviderCallDiagnostics::timing_only();
+    let failed = Attempt::new();
+    run_observed(
+        Some(Err(DetectFailure::Deferred)),
+        false,
+        4096,
+        Some(ExtractionObservation {
+            timing: &failed,
+            provider: &provider,
+        }),
+    );
+    assert_eq!(failed.sample(Stage::Detect).outcome, Outcome::Deferred);
+    assert_eq!(failed.sample(Stage::SafetyNet).outcome, Outcome::Skipped);
+    let completed = Attempt::new();
+    let (_, _, calls) = run_observed(
+        Some(Ok(())),
+        false,
+        4096,
+        Some(ExtractionObservation {
+            timing: &completed,
+            provider: &provider,
+        }),
+    );
+    assert_eq!(calls.len(), 2);
+    for stage in [
+        Stage::Segment,
+        Stage::Detect,
+        Stage::HintWait,
+        Stage::Compose,
+        Stage::SafetyNet,
+        Stage::LocateValidate,
+        Stage::Ground,
+    ] {
+        assert_eq!(
+            completed.sample(stage).outcome,
+            Outcome::Success,
+            "{}",
+            stage.label()
+        );
+    }
 }
 
 #[test]

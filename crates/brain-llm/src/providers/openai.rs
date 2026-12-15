@@ -144,10 +144,9 @@ pub struct OpenAIClient {
 impl std::fmt::Debug for OpenAIClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpenAIClient")
-            .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("api_key_present", &!self.api_key.is_empty())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -242,6 +241,7 @@ impl OpenAIClient {
     ///
     /// `base_url` carries the version segment the registered row named, so
     /// only the request path is appended here.
+    #[cfg(test)]
     fn chat_url(&self) -> String {
         format!("{}/chat/completions", self.base_url)
     }
@@ -257,7 +257,8 @@ impl OpenAIClient {
         // per completion.
         let http = self.http.clone();
         let api_key = self.api_key.clone();
-        let url = self.chat_url();
+        let endpoint = crate::CheckedBaseUrl::new("openai", &self.base_url)
+            .map(|base| format!("{}/chat/completions", base.as_str()));
         let tenant_gate = self.tenant_gate.clone();
         let negotiate_features = self.negotiate_features;
         let reasoning = self.reasoning.clone();
@@ -270,15 +271,13 @@ impl OpenAIClient {
                         provider: crate::router::PROVIDER_OPENAI,
                     });
                 }
-                // Literal addresses bypass the resolver, so the URL check is
-                // the only opportunity to refuse them.
-                if let Err(denied) = crate::egress::global().check_url(&url) {
-                    return Err(LlmError::EgressRefused {
-                        provider: crate::router::PROVIDER_OPENAI,
-                        detail: denied.to_string(),
-                    });
-                }
-
+                let url = endpoint.map_err(|denied| LlmError::EgressRefused {
+                    provider: crate::router::PROVIDER_OPENAI,
+                    detail: denied.to_string(),
+                })?;
+                let endpoint = reqwest::Url::parse(&url).map_err(|_| LlmError::InvalidRequest {
+                    reason: "invalid OpenAI request URL".into(),
+                })?;
                 let weight = crate::inflight::request_bytes(&request);
                 // Take the tenant ceiling first. A call waiting for its
                 // tenant's capacity holds none of the process-wide budget.
@@ -287,6 +286,7 @@ impl OpenAIClient {
                 // independently of call count. Parking applies backpressure:
                 // the durable queue retains deferred work. The request
                 // deadline bounds both the tenant wait and the byte wait.
+                let _origin = crate::egress::reserve_origin(&endpoint).await;
                 let _admitted = crate::admission::global().admit_bytes(weight).await;
                 let call = ChatCall {
                     http,
@@ -327,7 +327,11 @@ impl OpenAIClient {
                 let status = resp.status();
                 if !status.is_success() {
                     let retry_after_ms = parse_retry_after(resp.headers());
-                    let envelope = if call.diagnostics.is_some() {
+                    let envelope = if call
+                        .diagnostics
+                        .as_ref()
+                        .is_some_and(ProviderCallDiagnostics::is_detailed)
+                    {
                         negotiation::error_body(resp, MAX_ERROR_BODY_BYTES, |bytes| {
                             call.observe_error_chunk(bytes);
                         })
@@ -391,12 +395,28 @@ impl OpenAIClient {
                 };
                 let payload: OpenAIResponseBody = match observed {
                     Some(body) => decode_probe_envelope(&body).map_err(|e| e.to_string()),
+                    None if call.diagnostics.is_some() => {
+                        let bytes = READ_IDLE
+                            .observed_body(resp, RESPONSE_LIMIT, call.diagnostics.as_ref())
+                            .await?;
+                        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+                    }
                     None => resp.json().await.map_err(|e| e.to_string()),
                 }
                 .map_err(|e| LlmError::OutputDecodeFailed {
                     reason: format!("openai response JSON decode: {e}"),
                 })?;
 
+                if let Some(diagnostics) = &call.diagnostics {
+                    diagnostics.provider_usage(
+                        None,
+                        payload
+                            .usage
+                            .completion_tokens_details
+                            .as_ref()
+                            .map(|details| details.reasoning_tokens),
+                    );
+                }
                 decode_openai_response(payload, &request, relaxed)
             },
             || LlmError::Timeout,
@@ -446,6 +466,9 @@ struct ChatCall {
 
 impl ChatCall {
     fn observe_chunk(&self, bytes: usize) {
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.observe_body_bytes(bytes);
+        }
         if let Some(probe) = &self.probe {
             if bytes != 0 {
                 (probe.observer)(OpenAIProbeEvent::Chunk(bytes));
@@ -457,7 +480,11 @@ impl ChatCall {
         if let Some(probe) = &self.probe {
             (probe.observer)(OpenAIProbeEvent::Error);
         }
-        let Some(diagnostics) = &self.diagnostics else {
+        let Some(diagnostics) = self
+            .diagnostics
+            .as_ref()
+            .filter(|diagnostics| diagnostics.is_detailed())
+        else {
             return;
         };
         let Ok(payload) = serde_json::from_str::<serde_json::Value>(envelope) else {
@@ -529,7 +556,11 @@ impl Negotiator for ChatCall {
                 .header("content-type", "application/json")
                 .json(body)
                 .build()?;
-            if let Some(diagnostics) = &self.diagnostics {
+            if let Some(diagnostics) = self
+                .diagnostics
+                .as_ref()
+                .filter(|diagnostics| diagnostics.is_detailed())
+            {
                 let request_bytes = request
                     .body()
                     .and_then(reqwest::Body::as_bytes)
@@ -549,6 +580,9 @@ impl Negotiator for ChatCall {
                 (probe.observer)(OpenAIProbeEvent::Request);
             }
             let response = self.http.execute(request).await?;
+            if response.status().as_u16() == 429 {
+                brain_core::derivation_timing::provider_throttle();
+            }
             if let Some(diagnostics) = &self.diagnostics {
                 diagnostics.response_status(response.status().as_u16());
             }
@@ -1168,6 +1202,7 @@ mod tests {
             let (base, seen, server) =
                 reasoning_refusal_endpoint(code, reasoning_error(code)).await;
             let model = "gpt-6-luna";
+            crate::egress::enable_test_development();
             let client = OpenAIClient::with_endpoint(
                 Arc::new(TenantGate::new(1, 1 << 20)),
                 model,
@@ -1248,6 +1283,7 @@ mod tests {
             let refusal = reasoning_error(code);
             let case = format!("terminal-{model}-{code}");
             let (base, seen, server) = reasoning_refusal_endpoint(&case, refusal.clone()).await;
+            crate::egress::enable_test_development();
             let client = OpenAIClient::with_endpoint(
                 Arc::new(TenantGate::new(1, 1 << 20)),
                 model,
@@ -1717,6 +1753,7 @@ mod tests {
         //
         // Port 1 refuses immediately, so this exercises the connect path — the
         // one that panicked — without needing a server.
+        crate::egress::enable_test_development();
         let client = OpenAIClient::with_endpoint(
             Arc::new(TenantGate::new(1, 1 << 20)),
             "gpt-4o-mini",
@@ -1736,6 +1773,7 @@ mod tests {
     async fn a_call_waits_for_its_tenants_gate() {
         let gate = Arc::new(TenantGate::new(1, 1 << 20));
         let _held = gate.enter_call(1).await;
+        crate::egress::enable_test_development();
         let client = OpenAIClient::with_endpoint(
             Arc::clone(&gate),
             "gpt-4o-mini",
@@ -1934,11 +1972,12 @@ mod tests {
     /// the same endpoint is named on every retry.
     #[tokio::test]
     async fn an_endpoint_naming_cloud_metadata_is_refused() {
+        crate::egress::enable_test_development();
         let client = OpenAIClient::with_endpoint(
             Arc::new(TenantGate::new(1, 1 << 20)),
             "gpt-4.1-mini",
             "sk-supersecret-value",
-            "http://169.254.169.254",
+            "https://169.254.169.254",
         );
         let request = LlmRequest {
             model: "gpt-4.1-mini".into(),

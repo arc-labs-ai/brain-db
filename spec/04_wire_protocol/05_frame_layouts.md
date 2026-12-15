@@ -1862,6 +1862,17 @@ There is no `found: bool` on this response. An absent, foreign or forgotten memo
 | `posting_membership` | Physical membership by backend and key, including speaker, term and typed path postings, with a source citation and term frequency when available. |
 | `reader_parity` | Reported backend/index state and records and reader generation/frontier where available. |
 | `neighbours` | Authorized previous or next members in stored exchange order, with session and source citation. |
+| `derivation_timing` | Recent live stage outcomes and durations for the inspected source revision, plus provider token usage when captured. |
+
+`diagnostics.derivation_timing` is opt-in and may be absent after restart,
+eviction, or before work reaches a measured stage. Its `stages` array has at
+most one row per stage. Each row carries a snake-case `stage`, a snake-case
+`outcome` and an unsigned `elapsed_ns`. Outcomes are `skipped`, `success`,
+`cancelled`, `deferred`, `deadline` and `failed`. The optional
+`compose_usage` map carries unsigned `input`, `cached_input`, `output` and
+`reasoning` token counts for the primary provider calls. The input total
+includes cached input and cache-creation tokens. The timing sample is scoped to the authorized memory, with the same trace
+budget as the other diagnostics.
 
 Traced inspection projects `source_context` and `assertion_inspect` from
 the authorized owner snapshot and omits either key when absent. The

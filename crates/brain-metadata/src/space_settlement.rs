@@ -6,6 +6,10 @@ use std::ops::Bound::{Excluded, Unbounded};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use rkyv::{Archive, Deserialize, Serialize};
 
+pub mod observations;
+
+use observations::{register, Observation};
+
 type RootKey = (u64, u32);
 type ObligationKey = (RootKey, u8, [u8; 16], u64);
 type FailureOrder = (RootKey, RootKey);
@@ -795,6 +799,15 @@ pub fn apply_transition(
             && summary.accepted.is_none_or(|accepted| write > accepted) =>
         {
             summary.accepted = Some(write);
+            if let Some(entry) = initial
+                .iter()
+                .find(|entry| entry.stage() == Stage::Extraction)
+            {
+                register(Observation::Accepted {
+                    write,
+                    memory: brain_core::MemoryId::from_be_bytes(entry.item()),
+                });
+            }
             let mut effects = Effects::new(WriteProgress {
                 attempt: 0,
                 outstanding: 0,
@@ -920,5 +933,15 @@ pub fn apply_transition(
     }
     summary_table.insert((), summary_bytes.as_slice())?;
     applied.insert(operation, ())?;
+    if terminal {
+        register(Observation::Terminal {
+            write,
+            outcome: if effects.failure.is_some() {
+                brain_core::derivation_timing::Outcome::Failed
+            } else {
+                brain_core::derivation_timing::Outcome::Success
+            },
+        });
+    }
     Ok(())
 }

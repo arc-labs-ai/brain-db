@@ -104,7 +104,21 @@ pub async fn execute(
     timeout: std::time::Duration,
 ) -> Result<String, SummarizerError> {
     let OllamaRequest { url, body } = req;
-    let resp = match client.post(&url).timeout(timeout).json(&body).send().await {
+    let endpoint = brain_llm::egress::global()
+        .parse_url(&url)
+        .map_err(|error| SummarizerError::Failed(error.to_string()))?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let _origin = tokio::time::timeout_at(deadline, brain_llm::egress::reserve_origin(&endpoint))
+        .await
+        .map_err(|_| SummarizerError::Failed("ollama provider origin wait expired".into()))?;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let resp = match client
+        .post(endpoint)
+        .timeout(remaining)
+        .json(&body)
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             return Err(SummarizerError::Failed(format!("ollama POST {url}: {e}")));

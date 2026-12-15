@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use brain_core::bounds::{self, MachineBounds, Overrides, Probe};
+use brain_core::bounds::{self, MachineBounds, Probe};
 use brain_server::admin::{AdminServer, AdminState};
 use brain_server::config::Config;
 use brain_server::metrics::request::RequestMetrics;
@@ -15,6 +15,12 @@ use tokio::net::TcpStream;
 
 const OPERATOR_TOKEN: &str = "test-admin-token";
 const DEADLINE: Duration = Duration::from_secs(5);
+
+fn startup_config() -> Config {
+    let mut config = Config::for_tests();
+    config.bounds.inflight_memories_ceiling = Some(3);
+    config
+}
 
 fn startup_sizing() -> &'static MachineBounds {
     static SIZING: OnceLock<MachineBounds> = OnceLock::new();
@@ -29,7 +35,7 @@ fn startup_sizing() -> &'static MachineBounds {
             fd_soft_limit: Some(8192),
             ..Probe::unconfigured()
         };
-        let sizing = bounds::resolve(&probe, &Overrides::default());
+        let sizing = bounds::resolve(&probe, &startup_config().bounds_overrides());
         assert!(bounds::install(sizing));
         sizing
     })
@@ -42,7 +48,7 @@ async fn get_bounds(token: Option<&str>) -> (u16, String, Value) {
     let state = AdminState::new(
         Arc::new(Vec::new()),
         Arc::new(ConnectionMetrics::default()),
-        Arc::new(Config::for_tests()),
+        Arc::new(startup_config()),
         Arc::new(RequestMetrics::new()),
         Arc::new(AuthStore::open(data.path().join("api_keys.redb")).expect("open auth store")),
         None,
@@ -93,6 +99,8 @@ async fn get_bounds(token: Option<&str>) -> (u16, String, Value) {
 async fn bounds_get_serves_every_resolved_sizing_value() {
     let (status, _, body) = get_bounds(Some(OPERATOR_TOKEN)).await;
     assert_eq!(status, 200);
+    assert_eq!(body["inflight_memories_ceiling"], 3);
+    assert_eq!(body["inflight_memories"], 3);
     let expected = serde_json::to_value(startup_sizing()).expect("serialize startup sizing");
     for field in [
         "namespace_metadata_cache_bytes_per_store",

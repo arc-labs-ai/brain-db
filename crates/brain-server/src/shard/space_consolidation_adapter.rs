@@ -244,6 +244,15 @@ impl SpaceConsolidationAdapter {
 }
 
 impl SpaceConsolidationPort for SpaceConsolidationAdapter {
+    fn observe_consolidation(
+        &self,
+        target: SpaceDerivationTarget,
+        memory: MemoryId,
+        sample: brain_core::derivation_timing::Sample,
+    ) {
+        self.owner.observe_consolidation(target, memory, sample);
+    }
+
     /// The spaces whose `Consolidation` hint is set, resident spaces first.
     fn pending_spaces(&self, limit: NonZeroUsize) -> PortFuture<'_, Vec<SpaceDerivationTarget>> {
         Box::pin(Arc::clone(&self.owner).consolidation_targets(limit))

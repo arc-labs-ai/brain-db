@@ -15,8 +15,7 @@
 //!
 //! ## What this refuses
 //!
-//! - **A credential over cleartext.** `https` is required, except against a
-//!   loopback host, which is the local vLLM and Ollama case.
+//! - **A credential over cleartext** unless development egress is enabled.
 //! - **A base URL that is not an absolute http(s) URL with a host.**
 //! - **A known vendor host named with no path**, which is a base URL missing
 //!   the version segment that vendor serves its API under.
@@ -28,12 +27,7 @@
 
 use std::fmt;
 
-/// Hosts a cleartext credential may be sent to.
-///
-/// Exactly these names and nothing else. A private address is not on the list:
-/// `10.x`, `172.16.x` and a `.internal` name all cross a network where a key
-/// can be read off the wire, and a deployment that wants one of them wants TLS.
-const CLEARTEXT_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+use crate::egress::{self, EgressDenied, EgressPolicy};
 
 /// Widths a model named here answers in.
 ///
@@ -49,9 +43,6 @@ const MODEL_DIMENSIONS: [(&str, &[u32]); 2] = [
     ),
     ("text-embedding-ada-002", &[1536]),
 ];
-
-/// Suffix of a name that resolves to the loopback by convention.
-const CLEARTEXT_HOST_SUFFIX: &str = ".localhost";
 
 /// The path a known vendor serves its API under, by host.
 ///
@@ -101,15 +92,11 @@ impl AuthScheme {
 /// nothing here has read one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EndpointError {
-    /// `base_url` is not an absolute URL.
-    MalformedUrl { provider: String, detail: String },
-    /// `base_url` names a scheme that carries no embeddings request.
-    UnsupportedScheme { provider: String, scheme: String },
-    /// `base_url` has no host to send a request to.
-    NoHost { provider: String },
-    /// `base_url` is `http://` against a host that is not the loopback, so the
-    /// credential would cross the network in cleartext.
-    CleartextCredential { provider: String, host: String },
+    /// The base URL violates the configured provider egress policy.
+    Policy {
+        provider: String,
+        reason: EgressDenied,
+    },
     /// `base_url` names a known vendor host with no path, so it is missing
     /// the version segment that host serves its API under and every request
     /// built from it would reach a route that does not exist.
@@ -132,25 +119,7 @@ pub enum EndpointError {
 impl fmt::Display for EndpointError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MalformedUrl { provider, detail } => write!(
-                f,
-                "provider `{provider}`: `base_url` is not an absolute URL: {detail}"
-            ),
-            Self::UnsupportedScheme { provider, scheme } => write!(
-                f,
-                "provider `{provider}`: `base_url` uses the `{scheme}` scheme; a provider \
-                 endpoint is reached over https, or over http on the loopback"
-            ),
-            Self::NoHost { provider } => {
-                write!(f, "provider `{provider}`: `base_url` names no host")
-            }
-            Self::CleartextCredential { provider, host } => write!(
-                f,
-                "provider `{provider}`: `base_url` is http:// against `{host}`, which \
-                 would send the provider key across the network in cleartext. \
-                 Use https, or one of {} and *{CLEARTEXT_HOST_SUFFIX} for a local engine",
-                CLEARTEXT_HOSTS.join(", ")
-            ),
+            Self::Policy { provider, reason } => write!(f, "provider `{provider}`: {reason}"),
             Self::MissingApiVersion {
                 provider,
                 base_url,
@@ -185,7 +154,14 @@ impl fmt::Display for EndpointError {
     }
 }
 
-impl std::error::Error for EndpointError {}
+impl std::error::Error for EndpointError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Policy { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+}
 
 /// A base URL a credential may be sent to, checked.
 ///
@@ -204,45 +180,39 @@ impl CheckedBaseUrl {
     /// # Errors
     /// Every variant of [`EndpointError`] except `Blank { field: "model" }`.
     pub fn new(provider: &str, base_url: &str) -> Result<Self, EndpointError> {
-        let url =
-            reqwest::Url::parse(base_url.trim()).map_err(|e| EndpointError::MalformedUrl {
+        Self::over(egress::global(), provider, base_url)
+    }
+
+    /// Check a credential destination under an explicit policy.
+    ///
+    /// # Errors
+    /// Returns the violated URL or egress invariant.
+    pub fn over(
+        policy: EgressPolicy,
+        provider: &str,
+        base_url: &str,
+    ) -> Result<Self, EndpointError> {
+        let url = policy
+            .parse_url(base_url)
+            .map_err(|reason| EndpointError::Policy {
                 provider: provider.to_owned(),
-                detail: e.to_string(),
+                reason,
             })?;
-        let scheme = url.scheme();
-        if scheme != "https" && scheme != "http" {
-            return Err(EndpointError::UnsupportedScheme {
-                provider: provider.to_owned(),
-                scheme: scheme.to_owned(),
-            });
-        }
-        let host = url
-            .host_str()
-            .map(str::to_owned)
-            .ok_or_else(|| EndpointError::NoHost {
-                provider: provider.to_owned(),
-            })?;
-        if scheme == "http" && !is_cleartext_host(&host) {
-            return Err(EndpointError::CleartextCredential {
-                provider: provider.to_owned(),
-                host,
-            });
-        }
         if let Some(corrected) = vendor_api_root(&url) {
             return Err(EndpointError::MissingApiVersion {
                 provider: provider.to_owned(),
-                base_url: base_url.trim().to_owned(),
+                base_url: url.as_str().to_owned(),
                 corrected,
             });
         }
 
         Ok(Self {
-            base_url: base_url.trim().trim_end_matches('/').to_owned(),
-            host,
+            base_url: url.as_str().trim_end_matches('/').to_owned(),
+            host: url.host_str().expect("validated host").to_owned(),
         })
     }
 
-    /// The trimmed URL, with trailing slashes removed.
+    /// The canonical API prefix.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.base_url
@@ -284,6 +254,20 @@ impl EmbedEndpoint {
         model: &str,
         dimensions: u32,
     ) -> Result<Self, EndpointError> {
+        Self::over(egress::global(), name, base_url, model, dimensions)
+    }
+
+    /// Validate an endpoint under a policy selected by configuration.
+    ///
+    /// # Errors
+    /// Returns the violated URL or embedding invariant.
+    pub fn over(
+        policy: EgressPolicy,
+        name: &str,
+        base_url: &str,
+        model: &str,
+        dimensions: u32,
+    ) -> Result<Self, EndpointError> {
         let model = model.trim();
         if model.is_empty() {
             return Err(EndpointError::Blank {
@@ -301,12 +285,12 @@ impl EmbedEndpoint {
                 });
             }
         }
-        let checked_base_url = CheckedBaseUrl::new(name, base_url)?;
+        let checked_base_url = CheckedBaseUrl::over(policy, name, base_url)?;
 
         Ok(Self {
             name: name.to_owned(),
-            base_url: checked_base_url.as_str().to_owned(),
-            host: checked_base_url.host().to_owned(),
+            base_url: checked_base_url.base_url,
+            host: checked_base_url.host,
             model: model.to_owned(),
             dimensions,
         })
@@ -348,12 +332,6 @@ impl EmbedEndpoint {
     pub fn embeddings_url(&self) -> String {
         format!("{}/embeddings", self.base_url)
     }
-}
-
-/// Whether a cleartext credential may be sent to `host`.
-fn is_cleartext_host(host: &str) -> bool {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    CLEARTEXT_HOSTS.contains(&host) || host.ends_with(CLEARTEXT_HOST_SUFFIX)
 }
 
 /// The URL `url` should have been, when it names a known vendor host and no
@@ -417,72 +395,95 @@ mod tests {
         assert_eq!(bare.embeddings_url(), slashed.embeddings_url());
     }
 
-    /// A key sent over plain http is readable by everything on the path. The
-    /// refusal names the host so an operator can see which entry is wrong.
     #[test]
-    fn http_to_a_host_that_is_not_the_loopback_is_refused() {
-        for base in [
-            "http://api.openai.com/v1",
-            "http://10.0.0.7:8000/v1",
-            "http://172.16.4.2/v1",
-            "http://embed.internal/v1",
-            "http://127.0.0.2:8000/v1",
-            "http://localhost.evil.example/v1",
+    fn checked_base_url_refuses_hosted_cleartext_and_dangerous_destinations() {
+        use EgressDenied as D;
+        for (base, expected) in [
+            ("http://provider.example/v1", D::Scheme),
+            ("ftp://provider.example/v1", D::Scheme),
+            ("provider.example/v1", D::Malformed),
+            ("https://user:dummy@provider.example/v1", D::Userinfo),
+            ("https://@provider.example/v1", D::Userinfo),
+            ("https://provider.example/v1#part", D::Fragment),
+            ("https://provider.example/v1?key=dummy", D::Query),
+            ("https://127.1/v1", D::Loopback),
+            ("https://[::1]/v1", D::Loopback),
+            ("https://sub.localhost./v1", D::Loopback),
+            ("https://10.0.0.1/v1", D::Private),
+            ("https://172.31.0.1/v1", D::Private),
+            ("https://192.168.1.1/v1", D::Private),
+            ("https://[fd12::1]/v1", D::Private),
+            ("https://169.254.1.1/v1", D::LinkLocal),
+            ("https://[fe80::1]/v1", D::LinkLocal),
+            ("https://100.64.0.1/v1", D::Cgnat),
+            ("https://224.1.2.3/v1", D::Multicast),
+            ("https://[ff02::1]/v1", D::Multicast),
+            ("https://printer.local./v1", D::Multicast),
+            ("https://0.0.0.0/v1", D::Unspecified),
+            ("https://[::]/v1", D::Unspecified),
+            ("https://[::10.0.0.1]/v1", D::Unspecified),
+            ("https://[::ffff:127.0.0.1]/v1", D::Loopback),
+            ("https://169.254.169.254/v1", D::Metadata),
+            ("https://100.100.100.200/v1", D::Metadata),
+            ("https://[fd00:ec2::254]/v1", D::Metadata),
         ] {
-            let err = endpoint(base).expect_err("cleartext must be refused");
-            match &err {
-                EndpointError::CleartextCredential { host, .. } => {
-                    assert!(
-                        err.to_string().contains(host),
-                        "the refusal must name the host: {err}"
-                    );
-                }
-                other => panic!("{base} must be refused as cleartext, got {other:?}"),
+            let err = CheckedBaseUrl::over(EgressPolicy::Hosted, "p", base).unwrap_err();
+            assert!(
+                matches!(err, EndpointError::Policy { reason, .. } if reason == expected),
+                "{base}: {err}"
+            );
+            assert!(!err.to_string().contains("dummy"));
+            if !matches!(expected, D::Scheme | D::Loopback | D::Private) {
+                assert!(
+                    CheckedBaseUrl::over(EgressPolicy::Development, "p", base).is_err(),
+                    "{base}"
+                );
             }
         }
     }
 
-    /// Local vLLM and Ollama development is the whole reason the exception
-    /// exists, and it is these names, not "any address that looks private".
     #[test]
-    fn http_to_the_loopback_is_allowed() {
-        for base in [
-            "http://localhost:8000/v1",
-            "http://127.0.0.1:11434/v1",
-            "http://[::1]:8000/v1",
-            "http://vllm.localhost/v1",
+    fn checked_base_url_canonicalizes_and_allows_development_endpoints() {
+        for (policy, base, expected) in [
+            (
+                EgressPolicy::Hosted,
+                " HTTPS://BÜCHER.EXAMPLE.:443/inference/v1// ",
+                "https://xn--bcher-kva.example/inference/v1",
+            ),
+            (
+                EgressPolicy::Hosted,
+                "https://8.8.8.8/v1",
+                "https://8.8.8.8/v1",
+            ),
+            (
+                EgressPolicy::Hosted,
+                "https://[2606:4700:0::1]:443/v1",
+                "https://[2606:4700::1]/v1",
+            ),
+            (
+                EgressPolicy::Development,
+                "http://LOCALHOST:80/v1/",
+                "http://localhost/v1",
+            ),
+            (
+                EgressPolicy::Development,
+                "http://127.0.0.1:11434",
+                "http://127.0.0.1:11434",
+            ),
+            (
+                EgressPolicy::Development,
+                "http://10.0.0.7/v1",
+                "http://10.0.0.7/v1",
+            ),
+            (
+                EgressPolicy::Development,
+                "http://[fd12::1]/v1",
+                "http://[fd12::1]/v1",
+            ),
         ] {
-            assert!(
-                endpoint(base).is_ok(),
-                "{base} is a local engine and must be allowed"
-            );
-        }
-    }
-
-    #[test]
-    fn https_to_the_loopback_is_allowed_too() {
-        assert!(endpoint("https://localhost:8000/v1").is_ok());
-    }
-
-    #[test]
-    fn a_base_url_that_is_not_a_url_is_refused() {
-        let err = endpoint("api.openai.com/v1").expect_err("refused");
-        assert!(
-            matches!(err, EndpointError::MalformedUrl { .. }),
-            "got {err:?}"
-        );
-    }
-
-    #[test]
-    fn a_scheme_that_carries_no_request_is_refused() {
-        for base in ["ftp://api.openai.com/v1", "file:///tmp/embed"] {
-            let err = endpoint(base).expect_err("refused");
-            assert!(
-                matches!(
-                    err,
-                    EndpointError::UnsupportedScheme { .. } | EndpointError::NoHost { .. }
-                ),
-                "{base} gave {err:?}"
+            assert_eq!(
+                CheckedBaseUrl::over(policy, "p", base).unwrap().as_str(),
+                expected
             );
         }
     }
@@ -521,11 +522,10 @@ mod tests {
     /// module has read a credential, and nothing it renders may look like one.
     #[test]
     fn a_refusal_names_the_provider_entry_and_nothing_read() {
-        let err = EmbedEndpoint::new(
+        let err = CheckedBaseUrl::over(
+            EgressPolicy::Hosted,
             "betterrate",
-            "http://api.betterrate.staging.scalerailabs.com/v1",
-            "text-embedding-3-small",
-            384,
+            "http://provider.example/v1",
         )
         .expect_err("refused");
         let rendered = err.to_string();
@@ -692,8 +692,6 @@ mod tests {
             "https://acme.openai.azure.com/openai/v1",
             "https://eu.api.openai.com",
             "https://api.anthropic.com.acme.example",
-            "http://localhost:8000",
-            "http://127.0.0.1:11434/v1",
         ] {
             assert!(
                 CheckedBaseUrl::new("mine", base).is_ok(),

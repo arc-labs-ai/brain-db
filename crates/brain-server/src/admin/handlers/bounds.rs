@@ -8,10 +8,8 @@
 //! can only ever return its ceiling. None of those four defects was visible
 //! anywhere before this endpoint existed.
 //!
-//! Derived, not configured: nothing here is settable through this surface, and
-//! the one operator input it depends on (`shard.wal_batch_bytes`) is served by
-//! `GET /v1/config`. A value that was clamped is reported at the figure in
-//! force, so the two surfaces disagreeing is itself the answer.
+//! Read-only. The endpoint reports the resolved ceiling and the capacity in
+//! force after applying the request lane and memory budget.
 //!
 //! Carries no secrets, so it needs no redaction pass of its own.
 
@@ -64,6 +62,7 @@ mod tests {
             "classifier_batch",
             "llm_fanout",
             "inflight_memories",
+            "inflight_memories_ceiling",
             "provider_transports_max",
             "tenant_llm_calls",
             "tenant_llm_budget_bytes",

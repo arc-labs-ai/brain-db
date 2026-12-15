@@ -1069,6 +1069,54 @@ async fn native_trace_is_bounded_and_opt_in() {
     let ack = wire.call(request).await;
     omitted(&ack.wire, "trace");
     let source = encoded(ack).memory_id;
+    settle(&mut client).await;
+    use brain_core::derivation_timing::{Outcome as TimingOutcome, Stage as TimingStage};
+    let timings = tokio::time::timeout(POLL_DEADLINE, async {
+        loop {
+            let reply = wire.call(inspect(SPACE, source, true)).await;
+            if let Some(timing) = inspected(&reply)
+                .diagnostics
+                .as_ref()
+                .and_then(|diagnostics| diagnostics.derivation_timing.as_ref())
+            {
+                let has = |stage| timing.stages.iter().any(|row| row.stage == stage);
+                if has(TimingStage::AdmitCommit) && has(TimingStage::EndToEnd) {
+                    break timing.clone();
+                }
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("live source revision carries finished timing");
+    for stage in [
+        TimingStage::QueueWait,
+        TimingStage::Segment,
+        TimingStage::Detect,
+        TimingStage::HintWait,
+        TimingStage::Compose,
+        TimingStage::ComposeFirstByte,
+        TimingStage::LocateValidate,
+        TimingStage::SafetyNet,
+        TimingStage::Ground,
+        TimingStage::OrderedCommitWait,
+        TimingStage::AdmitCommit,
+        TimingStage::EntityResolution,
+        TimingStage::StatementIndexing,
+        TimingStage::LexicalPublication,
+        TimingStage::EndToEnd,
+    ] {
+        let rows: Vec<_> = timings
+            .stages
+            .iter()
+            .filter(|sample| sample.stage == stage)
+            .collect();
+        assert_eq!(rows.len(), 1, "{}", stage.label());
+        if stage == TimingStage::EndToEnd {
+            assert_eq!(rows[0].outcome, TimingOutcome::Success);
+        }
+    }
+    assert!(timings.compose_usage.is_some());
     let mut expected = BTreeSet::from([source]);
     for index in 2..=SOURCE_COUNT {
         let request = encode(

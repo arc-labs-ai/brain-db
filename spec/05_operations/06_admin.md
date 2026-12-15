@@ -310,8 +310,16 @@ problem body.
 The limits below are JSON numbers. These fields describe fixed limits for the
 life of the process.
 
+Operators can set `[bounds].inflight_memories_ceiling` or
+`BRAIN__BOUNDS__INFLIGHT_MEMORIES_CEILING` before startup. Zero resolves to one.
+Exact-space preparation reserves up to half of the process derivation budget,
+partitioned across shards. The remaining bytes cover provider payloads and
+namespace-sweep preparation.
+
 | Field | Limit |
 |---|---|
+| `inflight_memories_ceiling` | Configured preparation ceiling per shard, default 64 |
+| `inflight_memories` | Resolved preparation limit per shard, at most the configured ceiling |
 | `namespace_metadata_cache_bytes_per_store` | Bytes per namespace metadata database |
 | `shard_metadata_cache_bytes_per_store` | Bytes per shard metadata database |
 | `space_records_cache_bytes_per_store` | Bytes per space record database |

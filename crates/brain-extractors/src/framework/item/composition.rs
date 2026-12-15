@@ -41,6 +41,13 @@ pub fn decode(
     input: ComposeInput<'_>,
     document: &str,
 ) -> Result<StageOutput<ComposedAssertions>, ComposeFailure> {
+    input.locate_and_validate(|| decode_document(input, document))
+}
+
+fn decode_document(
+    input: ComposeInput<'_>,
+    document: &str,
+) -> Result<StageOutput<ComposedAssertions>, ComposeFailure> {
     input.check_document_size(document.len())?;
     let mut envelope: Value =
         serde_json::from_str(document).map_err(|_| ComposeFailure::InvalidOutput)?;

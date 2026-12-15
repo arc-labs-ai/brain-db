@@ -3,6 +3,7 @@ use std::future::poll_fn;
 use std::task::Poll;
 use std::time::Duration;
 
+use brain_core::derivation_timing::{self, InFlight};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, ComposeWindowFailure, FOLLOWUP_COMPOSE_WINDOW, MAX_COMPOSE_WINDOWS,
 };
@@ -74,6 +75,30 @@ pub struct ExtractionPlan {
     pub timeout: Duration,
 }
 
+#[derive(Clone, Copy)]
+pub struct ExtractionObservation<'a> {
+    pub timing: &'a Attempt,
+    pub provider: &'a ProviderCallDiagnostics,
+}
+
+pub fn compose_outcome<T>(result: &Result<T, ComposeFailure>) -> Outcome {
+    match result {
+        Ok(_) => Outcome::Success,
+        Err(ComposeFailure::Deferred) => Outcome::Deferred,
+        Err(ComposeFailure::Deadline) => Outcome::Deadline,
+        Err(_) => Outcome::Failed,
+    }
+}
+
+fn detect_outcome<T>(result: &Result<T, DetectFailure>) -> Outcome {
+    match result {
+        Ok(_) => Outcome::Success,
+        Err(DetectFailure::Deferred) => Outcome::Deferred,
+        Err(DetectFailure::Deadline) => Outcome::Deadline,
+        Err(_) => Outcome::Failed,
+    }
+}
+
 type AttemptOutput = (
     StageOutput<DetectedSpans>,
     Result<StageOutput<ComposedAssertions>, ComposeWindowsError>,
@@ -88,6 +113,18 @@ pub async fn extract_assertions<F: Future<Output = ()>>(
     settings: ExtractionPlan,
     sleep: impl Fn(Duration) -> F,
 ) -> Result<AttemptOutput, DetectFailure> {
+    extract_assertions_observed(detector, detect, composer, source, settings, sleep, None).await
+}
+
+pub async fn extract_assertions_observed<F: Future<Output = ()>>(
+    detector: Option<&dyn DetectPort>,
+    detect: DetectInput<'_>,
+    composer: &dyn ComposePort,
+    source: Option<&SourceContext>,
+    settings: ExtractionPlan,
+    sleep: impl Fn(Duration) -> F,
+    observation: Option<ExtractionObservation<'_>>,
+) -> Result<AttemptOutput, DetectFailure> {
     let schema = detect.schema;
     let text = detect.text;
     let deadline = detect.deadline;
@@ -99,7 +136,12 @@ pub async fn extract_assertions<F: Future<Output = ()>>(
         limits: detect.limits,
     }
     .complete(Vec::new())?;
-    let windows = match plan(text, settings.windows) {
+    let timer = observation.map(|obs| obs.timing.start(Stage::Segment));
+    let planned = plan(text, settings.windows);
+    if let Some(timer) = timer {
+        timer.finish(compose_outcome(&planned));
+    }
+    let windows = match planned {
         Ok(windows) => windows,
         Err(reason) => {
             return Ok((
@@ -110,10 +152,20 @@ pub async fn extract_assertions<F: Future<Output = ()>>(
     };
     let settled = OnceCell::new();
     let mut detection = detector.map(|detector| {
-        Box::pin(or(detect_windows(detector, detect, &windows), async {
-            sleep(deadline.saturating_duration_since(Instant::now())).await;
-            Err(DetectFailure::Deadline)
-        }))
+        let windows = &windows;
+        let sleep = &sleep;
+        Box::pin(async move {
+            let timer = observation.map(|obs| obs.timing.start(Stage::Detect));
+            let result = or(detect_windows(detector, detect, windows), async {
+                sleep(deadline.saturating_duration_since(Instant::now())).await;
+                Err(DetectFailure::Deadline)
+            })
+            .await;
+            if let Some(timer) = timer {
+                timer.finish(detect_outcome(&result));
+            }
+            result
+        })
     });
     if detection.is_none() {
         let _ = settled.set(Err(DetectFailure::Provider));
@@ -126,6 +178,7 @@ pub async fn extract_assertions<F: Future<Output = ()>>(
             ComposeInput {
                 detection: Some(&settled),
                 planned: Some(&windows),
+                observation,
                 ..input
             },
             settings.windows,
@@ -227,6 +280,11 @@ pub async fn compose_windows<F: Future<Output = ()>>(
             .map_err(|_| ComposeFailure::LimitExceeded)?,
     )
     .map_err(|_| ComposeFailure::InvalidOutput)?;
+    // Composition consumes the detector snapshot without waiting on it.
+    if let Some(obs) = input.observation {
+        obs.timing
+            .add(Stage::HintWait, Duration::ZERO, Outcome::Success);
+    }
     let window_count = windows.len().max(1);
     let mut merged = Merged::new(input.limits.candidates);
     let mut completed = 0;
@@ -268,6 +326,9 @@ pub async fn compose_windows<F: Future<Output = ()>>(
             &merged.rows,
         );
         if !targets.is_empty() {
+            if input.observation.is_some() {
+                derivation_timing::safety_net_run();
+            }
             let followup = ComposeInput {
                 followup: Some(Followup {
                     targets: &targets,
@@ -339,13 +400,17 @@ pub async fn compose_windows<F: Future<Output = ()>>(
         }
     }
     let findings = input.findings();
+    let grounding = input.observation.map(|obs| obs.timing.start(Stage::Ground));
     ground::bind(&input, findings, &mut merged.rows, merged.limits.max_roles);
+    let grounded = ComposedAssertions::new(merged.rows, input.limits.candidates)
+        .and_then(|value| value.with_window_failures(merged.failures.into_boxed_slice()))
+        .map_err(|_| ComposeFailure::InvalidOutput);
+    if let Some(grounding) = grounding {
+        grounding.finish(compose_outcome(&grounded));
+    }
     Ok(StageOutput {
         schema_generation_id: input.schema.schema_generation_id(),
-        value: ComposedAssertions::new(merged.rows, input.limits.candidates)
-            .and_then(|value| value.with_window_failures(merged.failures.into_boxed_slice()))
-            .map_err(|_| ComposeFailure::InvalidOutput)?
-            .with_diagnostics(merged.diagnostics.into_boxed_slice()),
+        value: grounded?.with_diagnostics(merged.diagnostics.into_boxed_slice()),
     })
 }
 
@@ -403,16 +468,34 @@ async fn request<F: Future<Output = ()>>(
     window: usize,
     window_count: usize,
 ) -> Result<StageOutput<ComposedAssertions>, ComposeFailure> {
+    let stage = if input.followup.is_some() {
+        Stage::SafetyNet
+    } else {
+        Stage::Compose
+    };
+    let timer = input.observation.map(|obs| obs.timing.start(stage));
+    let located_before = input
+        .observation
+        .map(|obs| obs.timing.sample(Stage::LocateValidate).elapsed);
+    let _compose = input.observation.map(|_| InFlight::Compose.reserve(1));
     let started = Instant::now();
-    let deadline = started
-        .checked_add(timeout)
-        .ok_or(ComposeFailure::LimitExceeded)?;
+    let Some(deadline) = started.checked_add(timeout) else {
+        if let Some(timer) = timer {
+            timer.finish(Outcome::Failed);
+        }
+        return Err(ComposeFailure::LimitExceeded);
+    };
     let diagnostics = input
         .failure_observer
         .map(|_| ProviderCallDiagnostics::new(input.memory_text()));
     let observed_input = ComposeInput {
         deadline,
-        provider_diagnostics: diagnostics.as_ref(),
+        provider_diagnostics: diagnostics.as_ref().or_else(|| {
+            input
+                .observation
+                .filter(|_| input.followup.is_none())
+                .map(|obs| obs.provider)
+        }),
         ..input
     };
     let generation = input.schema.schema_generation_id();
@@ -430,6 +513,16 @@ async fn request<F: Future<Output = ()>>(
         }
         Ok(output)
     });
+    if let (Some(timer), Some(observation), Some(located_before)) =
+        (timer, input.observation, located_before)
+    {
+        let located = observation
+            .timing
+            .sample(Stage::LocateValidate)
+            .elapsed
+            .saturating_sub(located_before);
+        timer.finish_excluding(compose_outcome(&result), located);
+    }
     if let (Some(observer), Some(diagnostics), Err(reason)) =
         (input.failure_observer, diagnostics, &result)
     {

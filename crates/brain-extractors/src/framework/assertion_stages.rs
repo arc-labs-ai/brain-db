@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::time::Instant;
 
+use brain_core::derivation_timing::{Attempt, Outcome, Stage};
 use brain_core::nodes::assertion_derivation::{
     AssertionCandidate, AssertionPredicateDef, AssertionSchema, CandidateAttributionAgent,
     CandidateEntityRef, CandidateOutcome, CandidatePredicate, CandidateQuantity,
@@ -21,7 +22,10 @@ use brain_llm::client::{ProviderCallDetail, ProviderCallDiagnostics};
 
 mod pipeline;
 mod windows;
-pub use pipeline::{compose_windows, extract_assertions, ComposeWindowsError, ExtractionPlan};
+pub use pipeline::{
+    compose_windows, extract_assertions, extract_assertions_observed, ComposeWindowsError,
+    ExtractionObservation, ExtractionPlan,
+};
 pub use windows::{sentence_spans, CodePoints, ComposeWindowLimits, DEFAULT_COMPOSE_WINDOW_TOKENS};
 
 pub type StageFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
@@ -120,6 +124,7 @@ pub struct ComposeInput<'a> {
     planned: Option<&'a [Span]>,
     failure_observer: Option<&'a dyn Fn(ComposeCallFailure)>,
     provider_diagnostics: Option<&'a ProviderCallDiagnostics>,
+    observation: Option<ExtractionObservation<'a>>,
 }
 
 /// A failed compose window's diagnostic receipt for the caller running the stage.
@@ -163,6 +168,7 @@ impl<'a> ComposeInput<'a> {
             planned: None,
             failure_observer: None,
             provider_diagnostics: None,
+            observation: None,
         })
     }
 
@@ -170,6 +176,20 @@ impl<'a> ComposeInput<'a> {
     pub fn with_failure_observer(mut self, observer: &'a dyn Fn(ComposeCallFailure)) -> Self {
         self.failure_observer = Some(observer);
         self
+    }
+
+    pub fn locate_and_validate<T>(
+        &self,
+        decode: impl FnOnce() -> Result<T, ComposeFailure>,
+    ) -> Result<T, ComposeFailure> {
+        let timer = self
+            .observation
+            .map(|observation| observation.timing.start(Stage::LocateValidate));
+        let result = decode();
+        if let Some(timer) = timer {
+            timer.finish(pipeline::compose_outcome(&result));
+        }
+        result
     }
 
     #[must_use]

@@ -16,7 +16,7 @@
 //! Nothing is refused. The durable extraction queue is the buffer, so pressure
 //! here defers work rather than losing it.
 //!
-//! ## One budget, two shapes of occupancy
+//! ## The shared provider and namespace-sweep budget
 //!
 //! A provider payload is not the only thing derivation keeps alive. Before any
 //! call, a batch assembles a working set — neighbour texts, a rolling summary,
@@ -24,18 +24,11 @@
 //! the whole preparation stage. That set is frequently larger than the request
 //! it feeds.
 //!
-//! Both are charged against the SAME budget, through the same semaphore.
-//! Giving preparation a second, independent budget would be the obvious shape
-//! and the wrong one: two budgets each sized against the machine can be full
-//! at the same time, so their sum exceeds the machine and the bound stops
-//! meaning anything. Worse, it would move unbounded growth out of a governed
-//! place into an ungoverned one the moment concurrency widened. One budget,
-//! drawn on by both, is the only arrangement where the number the machine
-//! handed us still describes the machine.
-//!
-//! The two shapes are metered apart — see [`crate::inflight`] — because the
-//! remedies differ. They are *admitted* together, because the memory does not
-//! care which of them spent it.
+//! Provider payloads and the namespace sweep's batch context draw on the same
+//! semaphore and have separate occupancy meters. Exact-space extraction
+//! reserves its preparation slots from the machine derivation budget before
+//! the remaining bytes are made available to this semaphore. This leaves
+//! payload capacity for attempts that hold preparation through settlement.
 
 use std::sync::OnceLock;
 
@@ -56,7 +49,9 @@ static ADMISSION: OnceLock<Admission> = OnceLock::new();
 /// because a bound that changed underneath its callers would make the same
 /// request admissible and then not.
 pub fn global() -> &'static Admission {
-    ADMISSION.get_or_init(|| Admission::new(brain_core::bounds::active().derivation_budget_bytes))
+    ADMISSION.get_or_init(|| {
+        Admission::new(brain_core::bounds::active().derivation_provider_budget_bytes())
+    })
 }
 
 /// Admit `request` when its payload fits the budget, accounting for it until
@@ -78,7 +73,7 @@ pub async fn reserve_prep(workload: &PrepWorkload) -> Reservation {
         .await
 }
 
-/// A byte budget for everything derivation holds at once.
+/// The byte pool shared by provider payloads and namespace-sweep preparation.
 #[derive(Debug)]
 pub struct Admission {
     permits: Semaphore,
@@ -198,10 +193,14 @@ mod tests {
     /// A budget the table does not carry is one no operator reading
     /// `GET /v1/bounds` could account for.
     #[test]
-    fn the_global_budget_is_the_one_the_resolved_table_carries() {
+    fn the_global_budget_reserves_exact_space_preparation_bytes() {
+        let bounds = brain_core::bounds::active();
+        let preparation_bytes = bounds.derivation_preparation_slots() as u64
+            * bounds.shards as u64
+            * brain_core::bounds::PER_MEMORY_PREP_BYTES;
         assert_eq!(
-            global().budget_bytes(),
-            brain_core::bounds::active().derivation_budget_bytes
+            global().budget_bytes() + preparation_bytes,
+            bounds.derivation_budget_bytes,
         );
     }
 

@@ -57,6 +57,7 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_up(&mut s);
     emit_shards_total(&mut s, snap.shards);
     emit_derivation_admission(&mut s);
+    emit_derivation_timing(&mut s);
     emit_connection_basic(&mut s, snap.connections);
     emit_process_uptime(&mut s, snap.started_at, snap.started_at_unix_secs);
     emit_process_resource(&mut s);
@@ -180,6 +181,67 @@ fn emit_shards_total(out: &mut String, shards: &[ShardHandle]) {
         "gauge",
     );
     let _ = writeln!(out, "brain_shards_total {}", shards.len());
+}
+
+fn emit_derivation_timing(out: &mut String) {
+    use brain_core::derivation_timing::{self, InFlight, Outcome, Stage, BUCKETS_MS};
+
+    const LATENCY: &str = "brain_derivation_stage_duration_seconds";
+    emit_header(
+        out,
+        LATENCY,
+        "Write-time derivation stage latency in seconds.",
+        "histogram",
+    );
+    for stage in Stage::ALL {
+        let stage_label = stage.label();
+        for outcome in Outcome::ALL {
+            let outcome_label = outcome.label();
+            let (bins, sum) = derivation_timing::histogram(stage, outcome);
+            let mut count = 0;
+            for (bound, bin) in BUCKETS_MS.into_iter().zip(bins) {
+                count += bin;
+                let seconds = bound as f64 / 1_000.0;
+                let _ = writeln!(out, "{LATENCY}_bucket{{stage=\"{stage_label}\",outcome=\"{outcome_label}\",le=\"{seconds}\"}} {count}");
+            }
+            count += bins[BUCKETS_MS.len()];
+            let _ = writeln!(out, "{LATENCY}_bucket{{stage=\"{stage_label}\",outcome=\"{outcome_label}\",le=\"+Inf\"}} {count}");
+            let _ = writeln!(
+                out,
+                "{LATENCY}_count{{stage=\"{stage_label}\",outcome=\"{outcome_label}\"}} {count}"
+            );
+            let _ = writeln!(
+                out,
+                "{LATENCY}_sum{{stage=\"{stage_label}\",outcome=\"{outcome_label}\"}} {sum}"
+            );
+        }
+    }
+    const IN_FLIGHT: &str = "brain_derivation_in_flight";
+    emit_header(
+        out,
+        IN_FLIGHT,
+        "Active compose calls and occupied extraction window slots.",
+        "gauge",
+    );
+    for (label, value) in [("compose", InFlight::Compose), ("window", InFlight::Window)] {
+        let _ = writeln!(out, "{IN_FLIGHT}{{kind=\"{label}\"}} {}", value.count());
+    }
+    let (safety_net, throttles) = derivation_timing::counters();
+    for (name, help, count) in [
+        (
+            "brain_derivation_safety_net_runs_total",
+            "Targeted follow-up compose calls.",
+            safety_net,
+        ),
+        (
+            "brain_llm_provider_throttles_total",
+            "Rate-limit responses from completion providers.",
+            throttles,
+        ),
+    ] {
+        emit_header(out, name, help, "counter");
+        emit_scalar(out, name, count);
+    }
 }
 
 /// What provider calls are holding right now, and the most they ever held.
@@ -2494,6 +2556,33 @@ mod tests {
             let needle = format!("brain_read_degraded_rows_total{{reason=\"{reason}\"}} ");
             assert!(out.contains(&needle), "missing {needle} in:\n{out}");
         }
+    }
+
+    #[test]
+    fn derivation_metrics_expose_only_bounded_stage_and_outcome_labels() {
+        use brain_core::derivation_timing::{Outcome, Stage};
+        let mut out = String::new();
+        emit_derivation_timing(&mut out);
+        let counts: Vec<_> = out
+            .lines()
+            .filter(|line| line.starts_with("brain_derivation_stage_duration_seconds_count{"))
+            .collect();
+        assert_eq!(counts.len(), Stage::ALL.len() * Outcome::ALL.len());
+        for stage in Stage::ALL {
+            for outcome in Outcome::ALL {
+                let series = format!(
+                    "{{stage=\"{}\",outcome=\"{}\"}}",
+                    stage.label(),
+                    outcome.label()
+                );
+                assert_eq!(
+                    counts.iter().filter(|line| line.contains(&series)).count(),
+                    1
+                );
+            }
+        }
+        assert!(out.contains("stage=\"compose\",outcome=\"deadline\",le=\"0.001\""));
+        assert!(out.contains("stage=\"compose\",outcome=\"deadline\",le=\"300\""));
     }
 
     #[test]
