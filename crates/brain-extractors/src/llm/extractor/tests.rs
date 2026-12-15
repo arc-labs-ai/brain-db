@@ -2280,3 +2280,164 @@ fn words_resembling_json_literals_are_still_types() {
         }
     }
 }
+
+#[test]
+fn compose_provider_outcomes_take_precedence_over_invalid_output() {
+    use super::compose_provider_failure;
+    use brain_core::nodes::assertion_derivation::ComposeFailure;
+
+    let mut billed = ok_response("", 8192);
+    billed.truncated = true;
+    assert_eq!(
+        compose_provider_failure(LlmError::BudgetExhausted {
+            output_tokens: 4096,
+            thinking_tokens: 4096,
+            billed: Box::new(billed.clone()),
+        }),
+        ComposeFailure::LimitExceeded
+    );
+    assert_eq!(
+        compose_provider_failure(LlmError::EmptyContent {
+            reason: "finish_reason=length".into(),
+            billed: billed.clone(),
+        }),
+        ComposeFailure::LimitExceeded
+    );
+    assert_eq!(
+        compose_provider_failure(LlmError::QuotaExhausted),
+        ComposeFailure::Provider
+    );
+    assert_eq!(
+        compose_provider_failure(LlmError::Refused {
+            category: None,
+            billed: Box::new(billed.clone()),
+        }),
+        ComposeFailure::Provider
+    );
+    assert_eq!(
+        compose_provider_failure(LlmError::SchemaTooLarge {
+            schema: "assertions".into()
+        }),
+        ComposeFailure::Provider
+    );
+    billed.truncated = false;
+    assert_eq!(
+        compose_provider_failure(LlmError::EmptyContent {
+            reason: "empty completion".into(),
+            billed: billed.clone(),
+        }),
+        ComposeFailure::InvalidOutput
+    );
+    assert_eq!(
+        compose_provider_failure(LlmError::ValidationFailed {
+            path: "/assertions".into(),
+            reason: "schema violation",
+            billed: Box::new(billed),
+        }),
+        ComposeFailure::InvalidOutput
+    );
+}
+
+#[tokio::test]
+async fn compose_real_anthropic_adapter_sends_the_cached_compose_schema_and_receipts_budget() {
+    use brain_core::nodes::assertion_derivation::ComposeFailure;
+    use brain_llm::{AnthropicClient, FixedResolver, TenantGate};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    use super::LlmComposer;
+    use crate::framework::assertion_stages::ComposePort;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut request_line = String::new();
+        socket.read_line(&mut request_line).await.unwrap();
+        assert_eq!(request_line, "POST /v1/messages HTTP/1.1\r\n");
+        let mut body_len = 0;
+        loop {
+            let mut line = String::new();
+            let count = socket.read_line(&mut line).await.unwrap();
+            if count == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                body_len = length.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; body_len];
+        socket.read_exact(&mut body).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let reply = r#"{"model":"claude-sonnet-5-5","content":[],"stop_reason":"max_tokens","usage":{"input_tokens":50,"output_tokens":4096,"output_tokens_details":{"thinking_tokens":4096}}}"#;
+        let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+        socket
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+        body
+    });
+
+    let schema = AssertionSchema::new(
+        SchemaGenerationId::from_bytes([1; 32]),
+        Box::new([]),
+        Box::new([]),
+        SchemaViewLimits {
+            max_entries: 16,
+            max_text_bytes: 1024,
+        },
+    )
+    .unwrap();
+    let text = "I walked to the beach.";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let findings = DetectInput {
+        memory_id: memory(text).id,
+        text,
+        schema: &schema,
+        deadline,
+        limits: DetectLimits {
+            max_group_windows: 1,
+            max_findings: 1,
+        },
+    }
+    .complete(Vec::new())
+    .unwrap();
+    let input = ComposeInput::new(
+        text,
+        None,
+        &findings,
+        &schema,
+        deadline,
+        ComposeStageLimits {
+            max_document_bytes: 1024,
+            candidates: ComposeLimits {
+                max_candidates: 4,
+                max_roles: 4,
+            },
+        },
+    )
+    .unwrap();
+    let resolver = FixedResolver::new(Arc::new(AnthropicClient::with_endpoint(
+        Arc::new(TenantGate::new(1, 1 << 20)),
+        "claude-sonnet-5-5",
+        "fake-key",
+        endpoint,
+    )));
+    let composer = LlmComposer::new(&resolver, "test", Some(4096));
+    assert!(matches!(
+        composer.compose(input).await,
+        Err(ComposeFailure::LimitExceeded)
+    ));
+    let body = server.await.unwrap();
+    assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+    assert_eq!(
+        body["output_config"]["format"]["schema"]["additionalProperties"],
+        false
+    );
+    assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+    let user = &body["messages"][0]["content"];
+    assert!(user[0]["text"].as_str().unwrap().ends_with(text));
+    assert_eq!(user[0]["cache_control"]["type"], "ephemeral");
+    assert!(user[1].get("cache_control").is_none());
+}

@@ -24,6 +24,28 @@ pub struct ProviderCallDetail {
     provider_error_message: Option<String>,
     request_body_bytes: Option<usize>,
     response_format_schema_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attempts: Vec<ProviderAttempt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    repairs: Vec<ProviderRepair>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct ProviderRepair {
+    path: String,
+    kind: &'static str,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct ProviderAttempt {
+    kind: &'static str,
+    http_status: Option<u16>,
+    outcome: Option<&'static str>,
+    retry_in_ms: Option<u64>,
 }
 
 /// A caller-owned observation of one completion, including cancelled calls.
@@ -59,6 +81,50 @@ impl ProviderCallDiagnostics {
 
     pub fn response_status(&self, status: u16) {
         self.0.detail.lock().unwrap().http_status = Some(status);
+    }
+
+    pub fn start_provider_attempt(&self, kind: &'static str, bytes: usize, schema_bytes: usize) {
+        let mut detail = self.0.detail.lock().unwrap();
+        detail.request_body_bytes = Some(bytes);
+        detail.response_format_schema_bytes = Some(schema_bytes);
+        detail.http_status = None;
+        detail.provider_error_code = None;
+        detail.provider_error_type = None;
+        detail.provider_error_message = None;
+        detail.attempts.push(ProviderAttempt {
+            kind,
+            http_status: None,
+            outcome: None,
+            retry_in_ms: None,
+        });
+    }
+
+    pub fn provider_attempt_status(&self, status: u16) {
+        let mut detail = self.0.detail.lock().unwrap();
+        detail.http_status = Some(status);
+        if let Some(attempt) = detail.attempts.last_mut() {
+            attempt.http_status = Some(status);
+        }
+    }
+
+    pub fn finish_provider_attempt(&self, outcome: &'static str, wait_ms: Option<u64>) {
+        if let Some(attempt) = self.0.detail.lock().unwrap().attempts.last_mut() {
+            attempt.outcome = Some(outcome);
+            attempt.retry_in_ms = wait_ms;
+        }
+    }
+
+    pub fn provider_usage(&self, stop_reason: Option<&'static str>, thinking_tokens: Option<u64>) {
+        let mut detail = self.0.detail.lock().unwrap();
+        detail.stop_reason = stop_reason;
+        detail.thinking_tokens = thinking_tokens;
+    }
+
+    pub fn record_repairs(&self, receipts: Vec<(String, &'static str)>) {
+        self.0.detail.lock().unwrap().repairs = receipts
+            .into_iter()
+            .map(|(path, kind)| ProviderRepair { path, kind })
+            .collect();
     }
 
     pub fn provider_error(
@@ -111,6 +177,11 @@ pub trait LlmClient: Send + Sync {
     /// 64-bit BLAKE3-low of [`Self::model`]. Cache key component
     /// 4.
     fn model_id_hash(&self) -> u64;
+
+    /// Provider dialect used by completion requests.
+    fn provider(&self) -> crate::router::Provider {
+        crate::router::Provider::classify(self.model())
+    }
 }
 
 /// Compute the cache-key model_id hash from a model identifier.

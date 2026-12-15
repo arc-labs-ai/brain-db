@@ -1,82 +1,102 @@
-//! Anthropic Messages API client.
-//!
-//! POST `<base_url>/messages`, with the credential the caller's namespace
-//! registered. `base_url` is the prefix every request path is appended to and
-//! carries the version segment — `https://api.anthropic.com/v1` for the
-//! public endpoint. Deployments without the key produce a `None` client that
-//! the registry materializer routes through degraded extractors.
-//!
-//! ## Wire shape
-//!
-//! Request body (with prompt caching):
-//! ```json
-//! {
-//!   "model": "claude-haiku-4-5",
-//!   "max_tokens": 1024,
-//!   "system": [
-//!     {"type": "text", "text": "...role block...",   "cache_control": {"type": "ephemeral"}},
-//!     {"type": "text", "text": "...schema block...", "cache_control": {"type": "ephemeral"}}
-//!   ],
-//!   "messages": [{"role": "user", "content": "...per-call body..."}]
-//! }
-//! ```
-//!
-//! A single uncached system block goes out in the string-style
-//! `"system": "..."` shape instead of the array; no system blocks at all
-//! omits the field. `temperature` is omitted when it is zero, which is
-//! the default.
-//!
-//! A request carrying a `response_schema` is sent as a FORCED TOOL CALL —
-//! a one-entry `tools` array holding the schema plus a `tool_choice`
-//! naming it — because that is Anthropic's structured-output mechanism.
-//! The reply then arrives in a `tool_use` block rather than as text.
-//!
-//! Not every model takes a forced choice, and not every model takes an
-//! explicit `temperature`. Either refusal arrives as a 400 naming the field;
-//! [`crate::providers::negotiation`] drops that one field and sends the call
-//! again, and remembers the refusal so the model is not asked twice.
-//!
-//! Response body:
-//! ```json
-//! {
-//!   "id": "msg_...",
-//!   "model": "claude-haiku-4-5-<snapshot>",
-//!   "content": [{"type": "text", "text": "..."}],
-//!   "usage": {
-//!     "input_tokens": 100,
-//!     "cache_creation_input_tokens": 1500,
-//!     "cache_read_input_tokens": 0,
-//!     "output_tokens": 50
-//!   },
-//!   "stop_reason": "end_turn"
-//! }
-//! ```
+//! Anthropic Messages and Models API adapter.
 
-use std::sync::Arc;
+mod schema;
+mod stream;
+#[cfg(test)]
+mod tests;
 
+use std::collections::{hash_map::RandomState, HashMap};
+use std::num::NonZeroU32;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
+use tokio::sync::OnceCell;
 
-use crate::client::{model_id_hash, LlmClient, LlmFuture};
+use crate::client::{model_id_hash, LlmClient, LlmFuture, ProviderCallDiagnostics};
 use crate::error::LlmError;
 use crate::pricing::ModelPricing;
-use crate::provider_http::{parse_retry_after, run_on_provider_runtime};
-use crate::providers::negotiation::{self, Feature, Features, Negotiable, Negotiator, SendFuture};
-use crate::providers::pool::TenantGate;
-use crate::types::{LlmRequest, LlmResponse, LlmRole, SystemBlock};
+use crate::provider_http::{
+    parse_retry_after, retry_delay, run_on_provider_runtime, run_schema_work,
+    transient_http_status, ReadIdle,
+};
+use crate::providers::{negotiation, pool::TenantGate};
+use crate::router::PROVIDER_ANTHROPIC;
+use crate::types::{LlmRequest, LlmResponse, LlmRole};
 
 const API_VERSION: &str = "2023-06-01";
+const STREAM_THRESHOLD: u32 = 16_000;
+const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
+const ERROR_LIMIT: usize = 64 * 1024;
+const CACHE_BREAKPOINTS: usize = 4;
+const READ_IDLE: ReadIdle = ReadIdle::new(Duration::from_secs(150));
+const TOOL_NAME: &str = "emit_result";
 
-/// Anthropic client. Built over a pooled transport by
-/// [`crate::providers::pool`]; [`Self::with_endpoint`] builds one against a
-/// mock server.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnthropicEffort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+/// Settings resolved for a model when the provider client is constructed.
+///
+/// Extraction defaults to `High`. Use `None` for models without configurable
+/// effort. When `max_tokens` is omitted, the Models API supplies the default
+/// budget. An explicit request budget takes precedence over the config value.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnthropicConfig {
+    pub effort: Option<AnthropicEffort>,
+    pub max_tokens: Option<NonZeroU32>,
+}
+
+impl Default for AnthropicConfig {
+    fn default() -> Self {
+        Self {
+            effort: Some(AnthropicEffort::High),
+            max_tokens: None,
+        }
+    }
+}
+
+impl AnthropicConfig {
+    fn for_model(model: &str) -> Self {
+        // These model families predate configurable effort.
+        let model = model.strip_prefix("anthropic/").unwrap_or(model);
+        if [
+            "claude-haiku-4",
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-0",
+            "claude-3",
+            "claude-2",
+        ]
+        .iter()
+        .any(|family| model.starts_with(family))
+        {
+            return Self {
+                effort: None,
+                ..Self::default()
+            };
+        }
+        Self::default()
+    }
+}
+
+/// Tenant credentials and gate over a shared provider transport.
 pub struct AnthropicClient {
     http: reqwest::Client,
-    base_url: String,
-    api_key: String,
+    base_url: Arc<str>,
+    api_key: Arc<str>,
     model: String,
     model_id_hash: u64,
     tenant_gate: Arc<TenantGate>,
+    config: AnthropicConfig,
 }
 
 impl std::fmt::Debug for AnthropicClient {
@@ -85,15 +105,11 @@ impl std::fmt::Debug for AnthropicClient {
             .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("api_key_present", &!self.api_key.is_empty())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl AnthropicClient {
-    /// Build over a transport the caller owns, so every tenant reaching this
-    /// endpoint sends on one connection pool, holding every call to the
-    /// tenant's `gate`. Returns `None` for an empty key: a key that cannot sign
-    /// a request is not a credential.
     pub fn over(
         http: reqwest::Client,
         gate: Arc<TenantGate>,
@@ -101,195 +117,116 @@ impl AnthropicClient {
         api_key: impl Into<String>,
         base_url: impl Into<String>,
     ) -> Option<Self> {
-        let key: String = api_key.into();
-        if key.is_empty() {
-            return None;
-        }
-        let model_s = model.into();
-        let hash = model_id_hash(&model_s);
-        Some(Self {
-            http,
-            base_url: base_url.into(),
-            api_key: key,
-            model_id_hash: hash,
-            model: model_s,
-            tenant_gate: gate,
-        })
+        let model = model.into();
+        let config = AnthropicConfig::for_model(&model);
+        Self::over_with_config(http, gate, model, api_key, base_url, config)
     }
 
-    /// Construct with an explicit endpoint (for tests against
-    /// mock servers), holding every call to `gate`.
+    pub fn over_with_config(
+        http: reqwest::Client,
+        gate: Arc<TenantGate>,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        base_url: impl Into<String>,
+        config: AnthropicConfig,
+    ) -> Option<Self> {
+        let api_key = api_key.into();
+        if api_key.is_empty() {
+            return None;
+        }
+        Some(Self::new(
+            http,
+            gate,
+            model.into(),
+            api_key,
+            base_url.into(),
+            config,
+        ))
+    }
+
     pub fn with_endpoint(
         gate: Arc<TenantGate>,
         model: impl Into<String>,
         api_key: impl Into<String>,
         base_url: impl Into<String>,
     ) -> Self {
-        let model_s = model.into();
-        let hash = model_id_hash(&model_s);
+        let model = model.into();
+        let config = AnthropicConfig::for_model(&model);
+        Self::new(
+            crate::egress::client(),
+            gate,
+            model,
+            api_key.into(),
+            base_url.into(),
+            config,
+        )
+    }
+
+    fn new(
+        http: reqwest::Client,
+        tenant_gate: Arc<TenantGate>,
+        model: String,
+        api_key: String,
+        base_url: String,
+        config: AnthropicConfig,
+    ) -> Self {
         Self {
-            http: crate::egress::client(),
+            http,
             base_url: base_url.into(),
             api_key: api_key.into(),
-            model_id_hash: hash,
-            model: model_s,
-            tenant_gate: gate,
+            model_id_hash: model_id_hash(&model),
+            model,
+            tenant_gate,
+            config,
         }
     }
 
-    /// The endpoint one completion is sent to.
-    ///
-    /// `base_url` carries the version segment the registered row named, so
-    /// only the request path is appended here.
-    fn messages_url(&self) -> String {
-        format!("{}/messages", self.base_url)
-    }
-}
-
-/// One POST to the messages endpoint, with the credential and the endpoint
-/// every attempt of one completion shares.
-struct MessagesCall {
-    http: reqwest::Client,
-    url: String,
-    api_key: String,
-}
-
-impl Negotiator for MessagesCall {
-    type Body = AnthropicRequestBody;
-
-    fn provider(&self) -> &'static str {
-        crate::router::PROVIDER_ANTHROPIC
-    }
-
-    fn endpoint(&self) -> &str {
-        &self.url
-    }
-
-    fn send<'a>(&'a self, body: &'a AnthropicRequestBody) -> SendFuture<'a> {
-        Box::pin(async move {
-            self.http
-                .post(&self.url)
-                .header("x-api-key", &self.api_key)
-                .header("anthropic-version", API_VERSION)
-                .header("content-type", "application/json")
-                .json(body)
-                .send()
-                .await
-                .map_err(LlmError::from)
-        })
-    }
-
-    fn refusals(&self, body: &str) -> Features {
-        refused_features(body)
-    }
-}
-
-/// Which request features this 400 says the model refuses.
-///
-/// Anthropic reports a refusal as an `invalid_request_error` naming the field
-/// in prose; there is no machine-readable parameter code to key on, so the
-/// message is matched. Narrow on purpose: a 400 naming no field Brain can
-/// drop must stay an error rather than silently losing part of the call.
-fn refused_features(body: &str) -> Features {
-    let Ok(payload) = serde_json::from_str::<Value>(body) else {
-        return Features::none();
-    };
-    let error = &payload["error"];
-    if error["type"] != "invalid_request_error" {
-        return Features::none();
-    }
-    let Some(message) = error["message"].as_str() else {
-        return Features::none();
-    };
-    // A fault in the tool's own schema is never a refusal of a request
-    // feature, even when a property of that schema is named `temperature`.
-    if message.contains("input_schema") {
-        return Features::none();
-    }
-    let mut features = Features::none();
-    if message.contains("temperature") {
-        features = features.with(Feature::ExplicitTemperature);
-    }
-    if message.contains("tool_choice") {
-        features = features.with(Feature::SchemaEnforcement);
-    }
-    features
-}
-
-impl LlmClient for AnthropicClient {
-    fn complete<'a>(&'a self, request: LlmRequest) -> LlmFuture<'a> {
-        // Owned clones so the task is `'static`. `reqwest::Client` is an Arc
-        // inside, so this shares one connection pool rather than building one
-        // per completion.
-        let http = self.http.clone();
-        let api_key = self.api_key.clone();
-        let model = self.model.clone();
-        let url = self.messages_url();
-        let tenant_gate = self.tenant_gate.clone();
-
+    fn run(
+        &self,
+        request: LlmRequest,
+        diagnostics: Option<ProviderCallDiagnostics>,
+    ) -> LlmFuture<'_> {
+        let call = Call {
+            http: self.http.clone(),
+            base_url: Arc::clone(&self.base_url),
+            api_key: Arc::clone(&self.api_key),
+            diagnostics,
+            read: READ_IDLE,
+        };
+        let gate = Arc::clone(&self.tenant_gate);
+        let config = self.config;
         Box::pin(run_on_provider_runtime(
             request.timeout,
             async move {
-                if api_key.is_empty() {
+                if call.api_key.is_empty() {
                     return Err(LlmError::Auth {
-                        provider: crate::router::PROVIDER_ANTHROPIC,
+                        provider: PROVIDER_ANTHROPIC,
                     });
                 }
-                // Literal addresses bypass the resolver, so the URL check is
-                // the only opportunity to refuse them.
-                if let Err(denied) = crate::egress::global().check_url(&url) {
-                    return Err(LlmError::EgressRefused {
-                        provider: crate::router::PROVIDER_ANTHROPIC,
+                let mut url =
+                    reqwest::Url::parse(&call.base_url).map_err(|_| LlmError::InvalidRequest {
+                        reason: "invalid Anthropic base URL".into(),
+                    })?;
+                crate::egress::global()
+                    .check_url(url.as_str())
+                    .map_err(|denied| LlmError::EgressRefused {
+                        provider: PROVIDER_ANTHROPIC,
                         detail: denied.to_string(),
-                    });
-                }
-
+                    })?;
                 let weight = crate::inflight::request_bytes(&request);
-                // Take the tenant ceiling first. A call waiting for its
-                // tenant's capacity holds none of the process-wide budget.
-                let _tenant_slot = tenant_gate.enter_call(weight).await;
-                // Admission charges bytes against the machine's budget
-                // independently of call count. Parking applies backpressure:
-                // the durable queue retains deferred work. The request
-                // deadline bounds both the tenant wait and the byte wait.
+                let _tenant_slot = gate.enter_call(weight).await;
                 let _admitted = crate::admission::global().admit_bytes(weight).await;
-                let call = MessagesCall { http, url, api_key };
-                let mut body = build_request_body(&request);
-                // Ask for every feature the model has yet to refuse and drop
-                // only the features it refuses on this call. Pass any other
-                // 400 response through unchanged.
-                let negotiated =
-                    negotiation::negotiate(negotiation::memo(), &call, &mut body).await?;
-                let resp = negotiated.response;
-
-                let status = resp.status();
-                if status == 401 || status == 403 {
-                    return Err(LlmError::Auth {
-                        provider: crate::router::PROVIDER_ANTHROPIC,
-                    });
-                }
-                if status == 429 {
-                    let retry_after_ms = parse_retry_after(resp.headers());
-                    return Err(LlmError::RateLimit { retry_after_ms });
-                }
-                if !status.is_success() {
-                    let message = resp.text().await.unwrap_or_default();
-                    return Err(LlmError::ProviderError {
-                        status: status.as_u16(),
-                        message,
-                    });
-                }
-
-                let payload: AnthropicResponseBody =
-                    resp.json()
-                        .await
-                        .map_err(|e| LlmError::OutputDecodeFailed {
-                            reason: format!("anthropic response JSON decode: {e}"),
-                        })?;
-
-                let response = decode_anthropic_response(payload, &request, negotiated.relaxed)?;
-                log_call(&model, &response);
-                Ok(response)
+                let mut retries = Retries::new();
+                let max_tokens = match NonZeroU32::new(request.max_tokens).or(config.max_tokens) {
+                    Some(tokens) => tokens,
+                    None => {
+                        call.model_cap(&mut retries, url.clone(), &request.model)
+                            .await?
+                    }
+                };
+                append_path(&mut url, &["messages"])?;
+                call.complete(&mut retries, url, request, config.effort, max_tokens.get())
+                    .await
             },
             || LlmError::Timeout,
             || LlmError::ProviderRuntimeUnavailable,
@@ -297,6 +234,20 @@ impl LlmClient for AnthropicClient {
                 reason: format!("anthropic completion task failed: {e}"),
             },
         ))
+    }
+}
+
+impl LlmClient for AnthropicClient {
+    fn complete(&self, request: LlmRequest) -> LlmFuture<'_> {
+        self.run(request, None)
+    }
+
+    fn complete_observed(
+        &self,
+        request: LlmRequest,
+        diagnostics: ProviderCallDiagnostics,
+    ) -> LlmFuture<'_> {
+        self.run(request, Some(diagnostics))
     }
 
     fn model(&self) -> &str {
@@ -306,1348 +257,932 @@ impl LlmClient for AnthropicClient {
     fn model_id_hash(&self) -> u64 {
         self.model_id_hash
     }
+
+    fn provider(&self) -> crate::router::Provider {
+        crate::router::Provider::Anthropic
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Request serialisation.
-// ---------------------------------------------------------------------------
+fn append_path(url: &mut reqwest::Url, segments: &[&str]) -> Result<(), LlmError> {
+    url.path_segments_mut()
+        .map_err(|_| LlmError::InvalidRequest {
+            reason: "invalid Anthropic base URL path".into(),
+        })?
+        .pop_if_empty()
+        .extend(segments.iter().copied());
+    Ok(())
+}
 
-/// Build the wire-shape body struct for an `LlmRequest`. We
-/// serialise through a `#[derive(Serialize)]` struct so f32 values
-/// (like `temperature`) round-trip via Serde's ryu-based number
-/// formatter ("0.7", not "0.699999988079071"). Reqwest's
-/// `.json(&body)` serialises directly to bytes via the same ryu
-/// path, so the struct goes on the wire without intermediate f64
-/// quantisation through `serde_json::Value`.
-fn build_request_body(req: &LlmRequest) -> AnthropicRequestBody {
-    let messages: Vec<AnthropicMessageWire> = req
-        .messages
-        .iter()
-        .map(|m| AnthropicMessageWire {
-            role: match m.role {
-                LlmRole::User => "user",
-                LlmRole::Assistant => "assistant",
-            },
-            content: m.content.clone(),
-        })
-        .collect();
+type ModelCap = Arc<OnceCell<NonZeroU32>>;
+type ModelCaps = HashMap<reqwest::Url, ModelCap>;
 
-    // A schema'd request goes out as a FORCED TOOL CALL, which is
-    // Anthropic's structured-output mechanism: the model fills the schema
-    // instead of writing prose about it, and the provider validates those
-    // arguments before they are sent. With no schema on the wire the only
-    // thing asking for JSON is a sentence in the prompt, and a reply opening
-    // with a preamble or a fence has no JSON value at its first byte.
-    let (tools, tool_choice) = match &req.response_schema {
-        Some(schema) => (
-            Some(vec![AnthropicToolWire {
-                name: STRUCTURED_OUTPUT_TOOL,
-                description: "Return the result as arguments to this tool.",
-                input_schema: schema.clone(),
-            }]),
-            Some(AnthropicToolChoice::Tool {
-                name: STRUCTURED_OUTPUT_TOOL,
+/// The cap belongs to the endpoint and model ID, independent of the caller's
+/// credential. A failed or cancelled lookup leaves the shared cell retryable.
+fn cap_cell(url: &reqwest::Url) -> ModelCap {
+    const MAX_CACHED_MODELS: usize = 1024;
+    static CAPS: OnceLock<Mutex<ModelCaps>> = OnceLock::new();
+    let mut caps = CAPS.get_or_init(|| Mutex::new(HashMap::new())).lock();
+    if let Some(cell) = caps.get(url) {
+        return Arc::clone(cell);
+    }
+    if caps.len() == MAX_CACHED_MODELS {
+        // Failed lookups must leave room for a later credential or model.
+        caps.retain(|_, cell| cell.initialized() || Arc::strong_count(cell) > 1);
+    }
+    let cell = Arc::new(OnceCell::new());
+    if caps.len() < MAX_CACHED_MODELS {
+        caps.insert(url.clone(), Arc::clone(&cell));
+    }
+    cell
+}
+
+struct Call {
+    http: reqwest::Client,
+    base_url: Arc<str>,
+    api_key: Arc<str>,
+    diagnostics: Option<ProviderCallDiagnostics>,
+    read: ReadIdle,
+}
+
+impl Call {
+    async fn model_cap(
+        &self,
+        retries: &mut Retries,
+        mut url: reqwest::Url,
+        model: &str,
+    ) -> Result<NonZeroU32, LlmError> {
+        append_path(&mut url, &["models", model])?;
+        let cell = cap_cell(&url);
+        let tokens = cell
+            .get_or_try_init(|| async {
+                #[derive(Deserialize)]
+                struct Model {
+                    max_tokens: NonZeroU32,
+                }
+                let result = retries.send(self, &url, WireCall::Model).await?;
+                let WireResponse::Model(bytes) = result else {
+                    unreachable!("Models API lookup")
+                };
+                serde_json::from_slice::<Model>(&bytes)
+                    .map(|model| model.max_tokens)
+                    .map_err(|_| {
+                        decode_error("Models API response must contain a positive max_tokens")
+                    })
+            })
+            .await?;
+        Ok(*tokens)
+    }
+
+    async fn complete(
+        &self,
+        retries: &mut Retries,
+        url: reqwest::Url,
+        request: LlmRequest,
+        effort: Option<AnthropicEffort>,
+        max_tokens: u32,
+    ) -> Result<LlmResponse, LlmError> {
+        let (request, prepared) = if request.response_schema.is_some() {
+            run_schema_work(move || {
+                let prepared = request
+                    .response_schema
+                    .as_ref()
+                    .map(PreparedSchema::new)
+                    .transpose()?;
+                Ok((request, prepared))
+            })
+            .await?
+        } else {
+            (request, None)
+        };
+        let (schema_name, validator, format) = match prepared {
+            Some(schema) => (
+                Some(schema.name),
+                Some(schema.validator),
+                Some(schema.format),
+            ),
+            None => (None, None, None),
+        };
+        let mut body = RequestBody::new(&request, effort, max_tokens);
+        let mut mode = OutputMode::Text;
+        if let Some(format) = format {
+            body.output_config.format = Some(format);
+            mode = OutputMode::Structured;
+        }
+        let first = self
+            .messages(retries, &url, &body, mode, schema_name.as_deref())
+            .await;
+        let payload = match first {
+            Err(LlmError::SchemaTooLarge { .. }) if mode == OutputMode::Structured => {
+                body.output_config.format = None;
+                body.tools = Some([Tool {
+                    name: TOOL_NAME,
+                    description: "Submit the structured result as arguments to this tool.",
+                    input_schema: request
+                        .response_schema
+                        .as_ref()
+                        .expect("structured mode has a schema"),
+                }]);
+                body.tool_choice = Some(ToolChoice { kind: "auto" });
+                mode = OutputMode::Tool;
+                self.messages(retries, &url, &body, mode, schema_name.as_deref())
+                    .await?
+            }
+            result => result?,
+        };
+        let model = request.model;
+        let diagnostics = self.diagnostics.clone();
+        if let Some(validator) = validator {
+            run_schema_work(move || {
+                decode(
+                    payload,
+                    &model,
+                    mode,
+                    Some(&validator),
+                    diagnostics.as_ref(),
+                )
+            })
+            .await
+        } else {
+            decode(payload, &model, mode, None, diagnostics.as_ref())
+        }
+    }
+
+    async fn messages(
+        &self,
+        retries: &mut Retries,
+        url: &reqwest::Url,
+        body: &RequestBody<'_>,
+        mode: OutputMode,
+        schema: Option<&str>,
+    ) -> Result<Message, LlmError> {
+        let schema_bytes = match (&body.output_config.format, &body.tools) {
+            (Some(format), _) => format.schema.to_string().len(),
+            (_, Some([tool])) => tool.input_schema.to_string().len(),
+            _ => 0,
+        };
+        let bytes = serde_json::to_vec(body).map_err(|_| LlmError::InvalidRequest {
+            reason: "Anthropic request could not be encoded".into(),
+        })?;
+        let result = retries
+            .send(
+                self,
+                url,
+                WireCall::Messages {
+                    mode,
+                    body: bytes.into(),
+                    stream: body.stream,
+                    schema,
+                    schema_bytes,
+                },
+            )
+            .await?;
+        let WireResponse::Message(message) = result else {
+            unreachable!("Messages API response")
+        };
+        Ok(message)
+    }
+
+    async fn attempt(
+        &self,
+        url: &reqwest::Url,
+        request: &WireCall<'_>,
+    ) -> Result<WireResponse, AttemptError> {
+        let builder = match request {
+            WireCall::Model => self.http.get(url.clone()),
+            WireCall::Messages { body, .. } => self
+                .http
+                .post(url.clone())
+                .header("content-type", "application/json")
+                .body(body.clone()),
+        };
+        let response = self
+            .read
+            .read(
+                builder
+                    .header("x-api-key", &*self.api_key)
+                    .header("anthropic-version", API_VERSION)
+                    .send(),
+            )
+            .await?;
+        let status = response.status().as_u16();
+        let wait = parse_retry_after(response.headers());
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.provider_attempt_status(status);
+        }
+        if !response.status().is_success() {
+            if transient_http_status(status) || matches!(status, 401 | 403) {
+                return Err(AttemptError::http(status, wait));
+            }
+            let bytes = self
+                .read
+                .body(response, ERROR_LIMIT)
+                .await
+                .map_err(|_| AttemptError::http(status, wait))?;
+            let envelope: Option<ErrorEnvelope> = serde_json::from_slice(&bytes).ok();
+            let fault = envelope.map(|envelope| envelope.error);
+            return Err(self.classify(status, fault.as_ref(), request.schema()));
+        }
+        match request {
+            WireCall::Model => Ok(WireResponse::Model(
+                self.read.body(response, ERROR_LIMIT).await?,
+            )),
+            WireCall::Messages { stream: true, .. } => {
+                match stream::read(response, self.read).await? {
+                    stream::Outcome::Message(message) => Ok(WireResponse::Message(message)),
+                    stream::Outcome::Error(fault) => {
+                        let mut failed =
+                            self.classify(fault.status(), Some(&fault), request.schema());
+                        failed.retry_after_ms = failed.retry_after_ms.map(|delay| delay.max(wait));
+                        Err(failed)
+                    }
+                }
+            }
+            WireCall::Messages { .. } => {
+                let bytes = self.read.body(response, RESPONSE_LIMIT).await?;
+                let message = serde_json::from_slice(&bytes)
+                    .map_err(|_| decode_error("invalid Anthropic message envelope"))?;
+                Ok(WireResponse::Message(message))
+            }
+        }
+    }
+
+    fn classify(
+        &self,
+        status: u16,
+        fault: Option<&ProviderFault>,
+        schema: Option<&str>,
+    ) -> AttemptError {
+        if let (Some(diagnostics), Some(fault)) = (&self.diagnostics, fault) {
+            diagnostics.provider_error(
+                None,
+                Some(fault.kind.replace(&*self.api_key, "[redacted]")),
+                Some(fault.message.replace(&*self.api_key, "[redacted]")),
+            );
+        }
+        if let Some(fault) =
+            fault.filter(|fault| status == 400 && fault.kind == "invalid_request_error")
+        {
+            if fault
+                .message
+                .contains("You have reached your specified API usage limits")
+            {
+                return LlmError::QuotaExhausted.into();
+            }
+            if let Some(schema) =
+                schema.filter(|_| fault.message.contains("compiled grammar is too large"))
+            {
+                return LlmError::SchemaTooLarge {
+                    schema: schema.into(),
+                }
+                .into();
+            }
+        }
+        AttemptError::http(status, 0)
+    }
+}
+
+enum WireCall<'a> {
+    Model,
+    Messages {
+        mode: OutputMode,
+        body: bytes::Bytes,
+        stream: bool,
+        schema: Option<&'a str>,
+        schema_bytes: usize,
+    },
+}
+
+impl WireCall<'_> {
+    fn schema(&self) -> Option<&str> {
+        match self {
+            Self::Model => None,
+            Self::Messages { schema, .. } => *schema,
+        }
+    }
+
+    fn observe(&self, diagnostics: &ProviderCallDiagnostics) {
+        match self {
+            Self::Model => diagnostics.start_provider_attempt("models_api", 0, 0),
+            Self::Messages {
+                mode,
+                body,
+                schema_bytes,
+                ..
+            } => {
+                diagnostics.start_provider_attempt(mode.name(), body.len(), *schema_bytes);
+            }
+        }
+    }
+}
+
+enum WireResponse {
+    Model(Vec<u8>),
+    Message(Message),
+}
+
+struct AttemptError {
+    error: Box<LlmError>,
+    retry_after_ms: Option<u64>,
+}
+
+impl From<LlmError> for AttemptError {
+    fn from(error: LlmError) -> Self {
+        let retryable = match &error {
+            LlmError::Timeout | LlmError::StreamInterrupted => true,
+            LlmError::Transport { source } => {
+                source.is_connect()
+                    || source.is_body()
+                    || source.is_request() && !source.is_builder()
+            }
+            _ => false,
+        };
+        Self {
+            error: Box::new(error),
+            retry_after_ms: retryable.then_some(0),
+        }
+    }
+}
+
+impl AttemptError {
+    fn http(status: u16, wait: u64) -> Self {
+        Self {
+            error: Box::new(match status {
+                401 | 403 => LlmError::Auth {
+                    provider: PROVIDER_ANTHROPIC,
+                },
+                429 => LlmError::RateLimit {
+                    retry_after_ms: wait,
+                },
+                _ => LlmError::ProviderError {
+                    status,
+                    message: "Anthropic API request failed".into(),
+                },
             }),
-        ),
-        None => (None, None),
-    };
+            retry_after_ms: transient_http_status(status).then_some(wait),
+        }
+    }
 
-    AnthropicRequestBody {
-        model: req.model.clone(),
-        max_tokens: req.max_tokens,
-        system: build_system_field(&req.system_blocks),
-        messages,
-        temperature: req.temperature,
-        tools,
-        tool_choice,
+    fn outcome(&self) -> &'static str {
+        match self.error.as_ref() {
+            LlmError::QuotaExhausted => "quota_exhausted",
+            LlmError::SchemaTooLarge { .. } => "schema_too_large",
+            LlmError::Timeout => "read_timeout",
+            LlmError::StreamInterrupted => "stream_interrupted",
+            LlmError::Transport { .. } => "transport_error",
+            LlmError::OutputDecodeFailed { .. } => "invalid_envelope",
+            _ => "provider_error",
+        }
     }
 }
 
-/// The tool name a schema'd request is forced into. Arbitrary, but it
-/// has to be stable: the response is matched on `type == "tool_use"`,
-/// not on this, so it only ever shows up in the request.
-const STRUCTURED_OUTPUT_TOOL: &str = "emit_result";
+struct Retries {
+    used: usize,
+    jitter: RandomState,
+}
 
-#[derive(Serialize, Debug)]
-struct AnthropicRequestBody {
-    model: String,
+impl Retries {
+    fn new() -> Self {
+        Self {
+            used: 0,
+            jitter: RandomState::new(),
+        }
+    }
+
+    async fn send(
+        &mut self,
+        call: &Call,
+        url: &reqwest::Url,
+        request: WireCall<'_>,
+    ) -> Result<WireResponse, LlmError> {
+        loop {
+            if let Some(diagnostics) = &call.diagnostics {
+                request.observe(diagnostics);
+            }
+            match call.attempt(url, &request).await {
+                Ok(response) => {
+                    if let Some(diagnostics) = &call.diagnostics {
+                        diagnostics.finish_provider_attempt("completed", None);
+                    }
+                    return Ok(response);
+                }
+                Err(failed) => {
+                    let wait = failed
+                        .retry_after_ms
+                        .and_then(|delay| retry_delay(self.used, delay, &self.jitter));
+                    if let Some(diagnostics) = &call.diagnostics {
+                        diagnostics.finish_provider_attempt(
+                            failed.outcome(),
+                            wait.map(|duration| duration.as_millis() as u64),
+                        );
+                    }
+                    let Some(wait) = wait else {
+                        return Err(*failed.error);
+                    };
+                    self.used += 1;
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    Text,
+    Structured,
+    Tool,
+}
+
+impl OutputMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Structured => "json_schema",
+            Self::Tool => "tool_auto",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RequestBody<'a> {
+    model: &'a str,
     max_tokens: u32,
+    stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<Value>,
-    messages: Vec<AnthropicMessageWire>,
-    #[serde(skip_serializing_if = "is_zero_f32")]
+    system: Option<MessageContent<'a>>,
+    messages: Vec<MessageWire<'a>>,
+    #[serde(skip_serializing_if = "is_zero")]
     temperature: f32,
+    #[serde(skip_serializing_if = "OutputConfig::is_empty")]
+    output_config: OutputConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<Vec<AnthropicToolWire>>,
+    tools: Option<[Tool<'a>; 1]>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tool_choice: Option<AnthropicToolChoice>,
+    tool_choice: Option<ToolChoice>,
 }
 
-/// How hard the request presses for the structured-output tool.
-#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "lowercase")]
-enum AnthropicToolChoice {
-    /// The model must answer by calling the named tool, so the reply is the
-    /// schema and nothing else.
-    Tool { name: &'static str },
-    /// The tool and its schema stay on the request and the model decides
-    /// whether to call it. A model that refuses a forced choice accepts this,
-    /// and may answer in prose instead.
-    Auto,
+fn is_zero(temperature: &f32) -> bool {
+    *temperature == 0.0
 }
 
-impl Negotiable for AnthropicRequestBody {
-    fn model(&self) -> &str {
-        &self.model
-    }
-
-    fn requested(&self) -> Features {
-        let mut features = Features::none();
-        if self.temperature != 0.0 {
-            features = features.with(Feature::ExplicitTemperature);
+impl<'a> RequestBody<'a> {
+    fn new(request: &'a LlmRequest, effort: Option<AnthropicEffort>, max_tokens: u32) -> Self {
+        let mut breakpoints = 0;
+        let cached_user = request
+            .messages
+            .iter()
+            .any(|message| message.role == LlmRole::CachedUserContext);
+        let system_limit = CACHE_BREAKPOINTS - usize::from(cached_user);
+        let system = match request.system_blocks.as_slice() {
+            [] => None,
+            [block] if !block.cache => Some(MessageContent::Text(&block.text)),
+            blocks => Some(MessageContent::Blocks(
+                blocks
+                    .iter()
+                    .map(|block| {
+                        TextBlock::new(&block.text, block.cache, &mut breakpoints, system_limit)
+                    })
+                    .collect(),
+            )),
+        };
+        let mut messages = Vec::with_capacity(request.messages.len());
+        let mut context = Vec::new();
+        for message in &request.messages {
+            match message.role {
+                LlmRole::CachedUserContext => {
+                    context.push(TextBlock::new(
+                        &message.content,
+                        true,
+                        &mut breakpoints,
+                        CACHE_BREAKPOINTS,
+                    ));
+                }
+                LlmRole::User if !context.is_empty() => {
+                    context.push(TextBlock::new(
+                        &message.content,
+                        false,
+                        &mut breakpoints,
+                        CACHE_BREAKPOINTS,
+                    ));
+                    messages.push(MessageWire {
+                        role: LlmRole::User,
+                        content: MessageContent::Blocks(std::mem::take(&mut context)),
+                    });
+                }
+                role => {
+                    if !context.is_empty() {
+                        messages.push(MessageWire {
+                            role: LlmRole::User,
+                            content: MessageContent::Blocks(std::mem::take(&mut context)),
+                        });
+                    }
+                    messages.push(MessageWire {
+                        role,
+                        content: MessageContent::Text(&message.content),
+                    });
+                }
+            }
         }
-        if matches!(self.tool_choice, Some(AnthropicToolChoice::Tool { .. })) {
-            features = features.with(Feature::SchemaEnforcement);
+        if !context.is_empty() {
+            messages.push(MessageWire {
+                role: LlmRole::User,
+                content: MessageContent::Blocks(context),
+            });
         }
-        features
-    }
-
-    fn relax(&mut self, features: Features) {
-        if features.contains(Feature::ExplicitTemperature) {
-            // Omitted when zero, so the model's own default applies.
-            self.temperature = 0.0;
-        }
-        if features.contains(Feature::SchemaEnforcement) {
-            // The tool and its schema stay on the request; only the
-            // requirement to call it is dropped.
-            self.tool_choice = Some(AnthropicToolChoice::Auto);
+        Self {
+            model: &request.model,
+            max_tokens,
+            stream: max_tokens > STREAM_THRESHOLD,
+            system,
+            messages,
+            temperature: request.temperature,
+            output_config: OutputConfig {
+                effort,
+                format: None,
+            },
+            tools: None,
+            tool_choice: None,
         }
     }
 }
 
-#[derive(Serialize, Debug)]
-struct AnthropicToolWire {
+#[derive(Serialize)]
+struct TextBlock<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
+}
+
+impl<'a> TextBlock<'a> {
+    fn new(text: &'a str, cache: bool, breakpoints: &mut usize, limit: usize) -> Self {
+        let cache = cache && *breakpoints < limit;
+        *breakpoints += usize::from(cache);
+        Self {
+            kind: "text",
+            text,
+            cache_control: cache.then_some(CacheControl { kind: "ephemeral" }),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct MessageWire<'a> {
+    role: LlmRole,
+    content: MessageContent<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum MessageContent<'a> {
+    Text(&'a str),
+    Blocks(Vec<TextBlock<'a>>),
+}
+
+#[derive(Serialize)]
+struct OutputConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<AnthropicEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<JsonFormat>,
+}
+
+impl OutputConfig {
+    fn is_empty(&self) -> bool {
+        self.effort.is_none() && self.format.is_none()
+    }
+}
+
+#[derive(Serialize)]
+struct JsonFormat {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    schema: Value,
+}
+
+struct PreparedSchema {
+    name: String,
+    format: JsonFormat,
+    validator: jsonschema::JSONSchema,
+}
+
+impl PreparedSchema {
+    fn new(schema: &Value) -> Result<Self, LlmError> {
+        let sanitized = schema::sanitize(schema)?;
+        let validator = schema::compile(schema)?;
+        let name = schema
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map_or_else(
+                || format!("schema-{}", model_id_hash(&schema.to_string())),
+                |name| name.chars().take(96).collect(),
+            );
+        Ok(Self {
+            name,
+            format: JsonFormat {
+                kind: "json_schema",
+                schema: sanitized,
+            },
+            validator,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct Tool<'a> {
     name: &'static str,
     description: &'static str,
-    input_schema: Value,
+    input_schema: &'a Value,
 }
 
-#[derive(Serialize, Debug)]
-struct AnthropicMessageWire {
-    role: &'static str,
-    content: String,
-}
-
-fn is_zero_f32(v: &f32) -> bool {
-    *v == 0.0
-}
-
-/// Build the `system` field. Returns `None` when there are no
-/// system blocks (omit the field entirely). Returns a JSON string
-/// when there is exactly one block and it isn't marked for caching
-/// — that's the simple shape and keeps non-extractor callers off
-/// the array path. Otherwise returns a JSON array of typed text
-/// blocks with `cache_control: ephemeral` set on the cached ones.
-fn build_system_field(blocks: &[SystemBlock]) -> Option<Value> {
-    match blocks {
-        [] => None,
-        [single] if !single.cache => Some(Value::String(single.text.clone())),
-        _ => Some(build_system_array(blocks)),
-    }
-}
-
-/// Serialise `blocks` to the Anthropic system-array shape. Each
-/// block becomes `{"type": "text", "text": ...}`; cached blocks
-/// additionally carry `"cache_control": {"type": "ephemeral"}`.
-/// Anthropic permits up to 4 cache breakpoints per request — the
-/// caller is responsible for staying under that limit (debug
-/// assertion in dev builds).
-fn build_system_array(blocks: &[SystemBlock]) -> Value {
-    debug_assert!(
-        blocks.iter().filter(|b| b.cache).count() <= 4,
-        "anthropic prompt caching allows at most 4 cache_control breakpoints per request",
-    );
-    let arr: Vec<Value> = blocks
-        .iter()
-        .map(|b| {
-            let mut obj = serde_json::Map::new();
-            obj.insert("type".into(), Value::String("text".into()));
-            obj.insert("text".into(), Value::String(b.text.clone()));
-            if b.cache {
-                obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
-            }
-            Value::Object(obj)
-        })
-        .collect();
-    Value::Array(arr)
-}
-
-// ---------------------------------------------------------------------------
-// Response deserialisation.
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize, Debug)]
-struct AnthropicResponseBody {
-    model: String,
-    content: Vec<AnthropicContent>,
-    usage: AnthropicUsage,
-    /// `"end_turn"` on a clean finish, `"max_tokens"` when the output
-    /// hit the ceiling. Optional so an unexpected/absent value reads as
-    /// NOT truncated rather than masking a real schema failure.
-    #[serde(default)]
-    stop_reason: Option<String>,
-}
-
-#[derive(Deserialize, Debug)]
-struct AnthropicContent {
+#[derive(Serialize)]
+struct ToolChoice {
     #[serde(rename = "type")]
-    kind: String,
+    kind: &'static str,
+}
+
+#[derive(Deserialize)]
+struct Message {
+    model: String,
+    content: Vec<Content>,
+    usage: Usage,
+    stop_reason: Option<StopReason>,
+    stop_details: Option<StopDetails>,
+}
+
+#[derive(Deserialize)]
+struct Content {
+    #[serde(rename = "type")]
+    kind: BlockKind,
     #[serde(default)]
     text: String,
-    /// The arguments of a `tool_use` block, which is how a schema'd
-    /// request comes back. Anthropic has already parsed and validated
-    /// this against `input_schema`, so it is a JSON value rather than a
-    /// string that might not be one.
-    #[serde(default)]
+    name: Option<String>,
     input: Option<Value>,
 }
 
-#[derive(Deserialize, Debug, Default)]
-struct AnthropicUsage {
-    #[serde(default)]
-    input_tokens: u64,
-    #[serde(default)]
-    output_tokens: u64,
-    /// Tokens billed at the cache-write rate. Present when a
-    /// cache_control breakpoint was newly populated on this call.
-    #[serde(default)]
-    cache_creation_input_tokens: u64,
-    /// Tokens served from a previously-populated cache breakpoint.
-    /// Present on subsequent calls that hit the cache within its
-    /// 5-minute TTL.
-    #[serde(default)]
-    cache_read_input_tokens: u64,
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum BlockKind {
+    Text,
+    ToolUse,
+    #[serde(other)]
+    Other,
 }
 
-/// `relaxed` names what the model refused, so this reply was not produced
-/// under those features.
-fn decode_anthropic_response(
-    payload: AnthropicResponseBody,
-    request: &LlmRequest,
-    relaxed: Features,
-) -> Result<LlmResponse, LlmError> {
-    // A SCHEMA'D REQUEST ANSWERS IN A `tool_use` BLOCK, and that block
-    // wins over any prose beside it. Anthropic validated those arguments
-    // against `input_schema` before sending them, so re-serialising the
-    // value is the one path that cannot hand the caller a non-JSON first
-    // byte.
-    //
-    // Thinking blocks stay ignored either way.
-    let tool_payload = payload
-        .content
-        .iter()
-        .find(|b| b.kind == "tool_use")
-        .and_then(|b| b.input.as_ref())
-        .map(|v| v.to_string());
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum StopReason {
+    EndTurn,
+    MaxTokens,
+    ToolUse,
+    Refusal,
+    PauseTurn,
+    StopSequence,
+    #[serde(other)]
+    Other,
+}
 
-    let mut content = String::new();
-    if let Some(json_text) = tool_payload {
-        content = json_text;
-    } else {
-        for block in &payload.content {
-            if block.kind == "text" {
-                if !content.is_empty() {
-                    content.push('\n');
-                }
-                content.push_str(&block.text);
-            }
-        }
-        // A model that refused the forced call was free to answer in text,
-        // and the tool it declined to use is what would have stripped the
-        // packaging. A reply that is one fenced JSON document is unwrapped
-        // here; anything else is passed on byte for byte, so whatever the
-        // model actually wrote reaches the caller's schema validation.
-        if relaxed.contains(Feature::SchemaEnforcement) && request.response_schema.is_some() {
-            let unfenced = negotiation::unfence_json(&content).map(str::to_owned);
-            if let Some(json_text) = unfenced {
-                content = json_text;
-            } else if serde_json::from_str::<Value>(&content).is_err() {
-                tracing::warn!(
-                    target: "brain_llm::anthropic",
-                    model = %request.model,
-                    "this model refuses a forced tool call and answered outside the response schema",
-                );
-            }
+impl StopReason {
+    fn name(self) -> &'static str {
+        match self {
+            Self::EndTurn => "end_turn",
+            Self::MaxTokens => "max_tokens",
+            Self::ToolUse => "tool_use",
+            Self::Refusal => "refusal",
+            Self::PauseTurn => "pause_turn",
+            Self::StopSequence => "stop_sequence",
+            Self::Other => "other",
         }
     }
-    let truncated = payload.stop_reason.as_deref() == Some("max_tokens");
-    let model = if payload.model.is_empty() {
-        request.model.clone()
-    } else {
-        payload.model.clone()
-    };
-    let resp = LlmResponse {
-        content,
-        tokens_in: payload.usage.input_tokens,
-        tokens_out: payload.usage.output_tokens,
-        cache_creation_input_tokens: payload.usage.cache_creation_input_tokens,
-        cache_read_input_tokens: payload.usage.cache_read_input_tokens,
-        cost_micro_usd: match ModelPricing::for_model(&model) {
-            Some(pricing) => pricing.cost_micro_usd(
-                payload.usage.input_tokens,
-                payload.usage.output_tokens,
-                payload.usage.cache_creation_input_tokens,
-                payload.usage.cache_read_input_tokens,
-            ),
-            None => {
-                tracing::warn!(target: "brain_llm::pricing", model = %model, tokens_in = payload.usage.input_tokens, tokens_out = payload.usage.output_tokens, "no published pricing for this model; token counts are recorded but its cost is reported as zero — add it to brain_llm::pricing::ModelPricing");
-                0
-            }
-        },
+}
+
+#[derive(Deserialize)]
+struct StopDetails {
+    category: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ErrorEnvelope {
+    error: ProviderFault,
+}
+
+#[derive(Deserialize)]
+struct ProviderFault {
+    #[serde(rename = "type")]
+    kind: String,
+    message: String,
+}
+
+impl ProviderFault {
+    fn status(&self) -> u16 {
+        match self.kind.as_str() {
+            "invalid_request_error" => 400,
+            "authentication_error" => 401,
+            "permission_error" => 403,
+            "rate_limit_error" => 429,
+            "api_error" => 500,
+            "overloaded_error" => 529,
+            _ => 520,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct Usage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    output_tokens_details: Option<OutputTokens>,
+}
+
+#[derive(Deserialize)]
+struct OutputTokens {
+    thinking_tokens: Option<u64>,
+}
+
+impl Usage {
+    fn update(&mut self, delta: Self) {
+        self.input_tokens = delta.input_tokens.or(self.input_tokens);
+        self.output_tokens = delta.output_tokens.or(self.output_tokens);
+        self.cache_creation_input_tokens = delta
+            .cache_creation_input_tokens
+            .or(self.cache_creation_input_tokens);
+        self.cache_read_input_tokens = delta
+            .cache_read_input_tokens
+            .or(self.cache_read_input_tokens);
+        if let Some(thinking_tokens) = delta.thinking_tokens() {
+            self.output_tokens_details = Some(OutputTokens {
+                thinking_tokens: Some(thinking_tokens),
+            });
+        }
+    }
+
+    fn thinking_tokens(&self) -> Option<u64> {
+        self.output_tokens_details.as_ref()?.thinking_tokens
+    }
+}
+
+fn decode_error(reason: &'static str) -> LlmError {
+    LlmError::OutputDecodeFailed {
+        reason: reason.into(),
+    }
+}
+
+fn decode(
+    payload: Message,
+    model: &str,
+    mode: OutputMode,
+    validator: Option<&jsonschema::JSONSchema>,
+    diagnostics: Option<&ProviderCallDiagnostics>,
+) -> Result<LlmResponse, LlmError> {
+    let mut response = LlmResponse {
+        content: String::new(),
+        tokens_in: payload.usage.input_tokens.unwrap_or_default(),
+        tokens_out: payload.usage.output_tokens.unwrap_or_default(),
+        cache_creation_input_tokens: payload
+            .usage
+            .cache_creation_input_tokens
+            .unwrap_or_default(),
+        cache_read_input_tokens: payload.usage.cache_read_input_tokens.unwrap_or_default(),
+        cost_micro_usd: 0,
         model_version: payload.model,
-        truncated,
+        truncated: payload.stop_reason == Some(StopReason::MaxTokens),
     };
-    if resp.content.is_empty() {
+    let billing_model = if response.model_version.is_empty() {
+        model
+    } else {
+        &response.model_version
+    };
+    if let Some(pricing) = ModelPricing::for_model(billing_model) {
+        response.cost_micro_usd = pricing.cost_micro_usd(
+            response.tokens_in,
+            response.tokens_out,
+            response.cache_creation_input_tokens,
+            response.cache_read_input_tokens,
+        );
+    }
+    let thinking = payload.usage.thinking_tokens();
+    let stop = payload.stop_reason.map(StopReason::name);
+    if let Some(diagnostics) = diagnostics {
+        diagnostics.provider_usage(stop, thinking);
+    }
+    tracing::debug!(
+        target: "brain_llm::anthropic",
+        model,
+        stop_reason = stop.unwrap_or(""),
+        input_tokens = response.tokens_in,
+        output_tokens = response.tokens_out,
+        thinking_tokens = thinking,
+        cache_creation = response.cache_creation_input_tokens,
+        cache_read = response.cache_read_input_tokens,
+        cache_hit_ratio = cache_hit_ratio(&response),
+        "anthropic call completed",
+    );
+    match payload.stop_reason {
+        Some(StopReason::MaxTokens) => {
+            return Err(LlmError::BudgetExhausted {
+                output_tokens: response.tokens_out,
+                thinking_tokens: thinking.unwrap_or_default(),
+                billed: Box::new(response),
+            });
+        }
+        Some(StopReason::Refusal) => {
+            return Err(LlmError::Refused {
+                category: payload.stop_details.and_then(|details| details.category),
+                billed: Box::new(response),
+            });
+        }
+        Some(StopReason::PauseTurn) => {
+            return Err(LlmError::PausedTurn {
+                billed: Box::new(response),
+            });
+        }
+        _ => {}
+    }
+    let content = decode_content(payload.content, mode, validator, diagnostics);
+    response.content = match content {
+        Ok(content) => content,
+        Err(error) => {
+            return Err(LlmError::ValidationFailed {
+                path: error.path,
+                reason: error.reason,
+                billed: Box::new(response),
+            })
+        }
+    };
+    if response.content.trim().is_empty() {
         return Err(LlmError::EmptyContent {
-            reason: "anthropic response had no tool_use arguments and no text-kind content blocks"
-                .into(),
-            billed: resp,
+            reason: "Anthropic returned no usable content".into(),
+            billed: response,
         });
     }
-    Ok(resp)
+    Ok(response)
 }
 
-/// Cache hit ratio of an Anthropic response: cached reads divided by
-/// total input tokens routed through the call (live + write + read).
-/// Returns 0.0 when no input was billed at all (degenerate empty call).
-/// Reported on every call's `log_call` line.
+fn decode_content(
+    blocks: Vec<Content>,
+    mode: OutputMode,
+    validator: Option<&jsonschema::JSONSchema>,
+    diagnostics: Option<&ProviderCallDiagnostics>,
+) -> Result<String, schema::Violation> {
+    let mut text = String::new();
+    let mut result = None;
+    for block in blocks {
+        if block.kind == BlockKind::Text {
+            text.push_str(&block.text);
+        } else if block.kind == BlockKind::ToolUse && mode == OutputMode::Tool {
+            if block.name.as_deref() != Some(TOOL_NAME) {
+                return Err(schema::Violation::root("unexpected tool name"));
+            }
+            let input = block.input.ok_or_else(|| {
+                schema::Violation::root("tool arguments are missing or malformed")
+            })?;
+            match &mut result {
+                Some(result) => schema::merge(result, input, &mut String::new())?,
+                None => result = Some(input),
+            }
+        }
+    }
+    let Some(validator) = validator else {
+        return Ok(text);
+    };
+    let mut document = match result {
+        Some(result) => result,
+        None => {
+            let json_text = if mode == OutputMode::Tool {
+                negotiation::unfence_json(&text).unwrap_or(&text)
+            } else {
+                &text
+            };
+            serde_json::from_str(json_text)
+                .map_err(|_| schema::Violation::root("response is not a JSON document"))?
+        }
+    };
+    schema::validate(
+        validator,
+        &mut document,
+        mode == OutputMode::Structured,
+        diagnostics,
+    )?;
+    Ok(document.to_string())
+}
+
 #[must_use]
 pub fn cache_hit_ratio(resp: &LlmResponse) -> f64 {
-    let total = resp.tokens_in + resp.cache_creation_input_tokens + resp.cache_read_input_tokens;
-    if total == 0 {
+    let total = resp.tokens_in as f64
+        + resp.cache_creation_input_tokens as f64
+        + resp.cache_read_input_tokens as f64;
+    if total == 0.0 {
         return 0.0;
     }
-    resp.cache_read_input_tokens as f64 / total as f64
-}
-
-fn log_call(model: &str, resp: &LlmResponse) {
-    tracing::info!(
-        target: "brain_llm::anthropic",
-        model = %model,
-        input_tokens = resp.tokens_in,
-        output_tokens = resp.tokens_out,
-        cache_creation = resp.cache_creation_input_tokens,
-        cache_read = resp.cache_read_input_tokens,
-        cache_hit_ratio = cache_hit_ratio(resp),
-        "anthropic call",
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Tests.
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-
-    /// A request with no schema must look exactly as it always did —
-    /// no `tools`, no `tool_choice`. Most calls (judging, synthesis,
-    /// free-form extraction) are schemaless and a stray tool field
-    /// would change every one of them.
-    #[test]
-    fn a_schemaless_request_carries_no_tool_fields() {
-        let req = LlmRequest::new("claude-haiku-4-5", "hello");
-        let body = build_request_body(&req);
-        assert!(body.tools.is_none());
-        assert!(body.tool_choice.is_none());
-        let wire = serde_json::to_value(&body).unwrap();
-        assert!(
-            wire.get("tools").is_none(),
-            "tools must be omitted, got {wire}"
-        );
-        assert!(wire.get("tool_choice").is_none());
-    }
-
-    /// The whole point: a schema'd request must FORCE the tool, which
-    /// is Anthropic's structured-output mechanism. Dropping the schema
-    /// here is what left extraction relying on a sentence in the prompt.
-    #[test]
-    fn a_schema_is_sent_as_a_forced_tool() {
-        let mut req = LlmRequest::new("claude-haiku-4-5", "hello");
-        req.response_schema = Some(json!({
-            "type": "object",
-            "properties": { "entities": { "type": "array" } },
-            "required": ["entities"],
-        }));
-        let wire = serde_json::to_value(build_request_body(&req)).unwrap();
-
-        let tools = wire["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["name"], STRUCTURED_OUTPUT_TOOL);
-        // The schema goes through verbatim; a rewritten schema would
-        // validate something other than what the caller asked for.
-        assert_eq!(
-            tools[0]["input_schema"],
-            *req.response_schema.as_ref().unwrap()
-        );
-        // `auto` would let the model answer in prose instead.
-        assert_eq!(wire["tool_choice"]["type"], "tool");
-        assert_eq!(wire["tool_choice"]["name"], STRUCTURED_OUTPUT_TOOL);
-    }
-
-    /// Anthropic validated the arguments against `input_schema` before
-    /// sending them, so re-serialising that value is the only reading
-    /// that cannot produce a non-JSON first byte.
-    #[test]
-    fn tool_use_arguments_become_the_response_content() {
-        let payload = AnthropicResponseBody {
-            model: "claude-haiku-4-5".into(),
-            content: vec![AnthropicContent {
-                kind: "tool_use".into(),
-                text: String::new(),
-                input: Some(json!({ "entities": ["Caroline"] })),
-            }],
-            usage: AnthropicUsage::default(),
-            stop_reason: None,
-        };
-        let req = LlmRequest::new("claude-haiku-4-5", "x");
-        let resp = decode_anthropic_response(payload, &req, Features::none()).expect("decodes");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&resp.content).expect("content must be valid JSON");
-        assert_eq!(parsed["entities"][0], "Caroline");
-    }
-
-    /// The failure this whole change exists to stop: a model that
-    /// narrates around its answer. With a forced tool the prose arrives
-    /// as a separate text block, and taking the text would hand serde a
-    /// `H` at offset 0 — `expected value at line 1 column 1`.
-    #[test]
-    fn tool_arguments_win_over_prose_in_the_same_reply() {
-        let payload = AnthropicResponseBody {
-            model: "claude-haiku-4-5".into(),
-            content: vec![
-                AnthropicContent {
-                    kind: "text".into(),
-                    text: "Here is the extracted graph:".into(),
-                    input: None,
-                },
-                AnthropicContent {
-                    kind: "tool_use".into(),
-                    text: String::new(),
-                    input: Some(json!({ "entities": [] })),
-                },
-            ],
-            usage: AnthropicUsage::default(),
-            stop_reason: None,
-        };
-        let req = LlmRequest::new("claude-haiku-4-5", "x");
-        let resp = decode_anthropic_response(payload, &req, Features::none()).expect("decodes");
-        assert!(
-            !resp.content.starts_with("Here is"),
-            "prose must not win over tool arguments, got {}",
-            resp.content
-        );
-        serde_json::from_str::<serde_json::Value>(&resp.content).expect("valid JSON");
-    }
-    use super::*;
-    use crate::types::{LlmMessage, LlmRole};
-
-    #[test]
-    fn request_body_minimal_shape_no_system() {
-        let req = LlmRequest::new("claude-haiku-4-5", "hello");
-        let body = build_request_body(&req);
-        let json = serde_json::to_string(&body).unwrap();
-        assert!(json.contains("\"model\":\"claude-haiku-4-5\""));
-        assert!(json.contains("\"max_tokens\":1024"));
-        assert!(json.contains("\"role\":\"user\""));
-        // No system blocks => field omitted entirely.
-        assert!(!json.contains("\"system\""));
-        // temperature 0.0 is skipped.
-        assert!(!json.contains("\"temperature\""));
-    }
-
-    /// A 400 naming `temperature` is the one the retry exists for. Claude 5
-    /// models answer exactly this when an explicit value is sent, and HyPE
-    /// sends 0.3, so without the retry every HyPE generation on those models
-    /// is lost and the memory is stored with no hypothetical questions.
-    #[test]
-    fn a_temperature_rejection_is_recognised() {
-        let body = r#"{"type":"error","error":{"type":"invalid_request_error",
-            "message":"`temperature` is deprecated for this model."}}"#;
-        assert!(refused_features(body).contains(Feature::ExplicitTemperature));
-        assert!(!refused_features(body).contains(Feature::SchemaEnforcement));
-    }
-
-    /// The refusal a reasoning model answers a forced tool call with, word for
-    /// word. Without it the LLM extraction tier fails on every write, so a
-    /// tenant on such a model gets entities and no statements or relations at
-    /// all.
-    #[test]
-    fn a_forced_tool_choice_refusal_is_recognised() {
-        let body = r#"{"type":"error","error":{"type":"invalid_request_error",
-            "message":"tool_choice: type \"tool\" and \"any\" are not supported for this model."}}"#;
-        assert!(refused_features(body).contains(Feature::SchemaEnforcement));
-        assert!(!refused_features(body).contains(Feature::ExplicitTemperature));
-    }
-
-    /// Narrow on purpose: any other 400 must stay an error. Treating every
-    /// invalid_request_error as a refusal would silently drop part of the
-    /// caller's request and retry one that was wrong for another reason.
-    #[test]
-    fn an_unrelated_400_is_not_a_temperature_rejection() {
-        for body in [
-            r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: must be >= 1"}}"#,
-            r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-nope"}}"#,
-            // A fault in the tool's own schema that names a property
-            // `temperature` is about the schema, not about the model.
-            r#"{"type":"error","error":{"type":"invalid_request_error","message":"tools.0.custom.input_schema.properties.temperature: invalid type"}}"#,
-            r#"not json at all"#,
-            r#"{}"#,
-        ] {
-            assert!(refused_features(body).is_empty(), "wrongly matched: {body}");
-        }
-    }
-
-    #[test]
-    fn request_body_includes_temperature_when_nonzero() {
-        let mut req = LlmRequest::new("m", "u");
-        req.temperature = 0.7;
-        let body = build_request_body(&req);
-        let json = serde_json::to_string(&body).unwrap();
-        assert!(json.contains("\"temperature\":0.7"));
-    }
-
-    #[test]
-    fn request_body_translates_message_roles() {
-        let req = LlmRequest {
-            model: "m".into(),
-            system_blocks: Vec::new(),
-            messages: vec![
-                LlmMessage {
-                    role: LlmRole::User,
-                    content: "u1".into(),
-                },
-                LlmMessage {
-                    role: LlmRole::Assistant,
-                    content: "a1".into(),
-                },
-                LlmMessage {
-                    role: LlmRole::User,
-                    content: "u2".into(),
-                },
-            ],
-            response_schema: None,
-            temperature: 0.0,
-            max_tokens: 256,
-            timeout: std::time::Duration::from_secs(5),
-        };
-        let body = build_request_body(&req);
-        let json = serde_json::to_string(&body).unwrap();
-        assert!(json.matches("\"role\":\"user\"").count() == 2);
-        assert!(json.matches("\"role\":\"assistant\"").count() == 1);
-    }
-
-    #[test]
-    fn build_system_array_marks_cached_blocks() {
-        let blocks = vec![
-            SystemBlock::cached("ROLE BLOCK"),
-            SystemBlock::cached("SCHEMA BLOCK"),
-            SystemBlock::live("PER-CALL BLOCK"),
-        ];
-        let arr = build_system_array(&blocks);
-        let arr = arr.as_array().expect("array shape");
-        assert_eq!(arr.len(), 3);
-        // First two cached.
-        for (i, expected_text) in [(0, "ROLE BLOCK"), (1, "SCHEMA BLOCK")] {
-            assert_eq!(arr[i]["type"], "text");
-            assert_eq!(arr[i]["text"], expected_text);
-            assert_eq!(
-                arr[i]["cache_control"]["type"], "ephemeral",
-                "block {i} must declare ephemeral cache_control",
-            );
-        }
-        // Third is live — no cache_control key at all.
-        assert_eq!(arr[2]["type"], "text");
-        assert_eq!(arr[2]["text"], "PER-CALL BLOCK");
-        assert!(
-            arr[2].get("cache_control").is_none(),
-            "live block must not carry cache_control",
-        );
-    }
-
-    #[test]
-    fn build_system_array_single_block_uncached_falls_back_to_string() {
-        let blocks = vec![SystemBlock::live("just a string")];
-        let v = build_system_field(&blocks).expect("Some");
-        // Single uncached block uses the clean string shape.
-        assert_eq!(v, Value::String("just a string".into()));
-    }
-
-    #[test]
-    fn build_system_field_returns_none_for_empty_blocks() {
-        assert!(build_system_field(&[]).is_none());
-    }
-
-    #[test]
-    fn build_system_field_single_cached_block_uses_array_form() {
-        // A single block that wants caching MUST go through the array
-        // form, otherwise the cache_control directive is unreachable.
-        let v = build_system_field(&[SystemBlock::cached("role")]).expect("Some");
-        let arr = v.as_array().expect("array");
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["cache_control"]["type"], "ephemeral");
-    }
-
-    #[test]
-    fn request_body_emits_system_array_for_cached_blocks() {
-        let req = LlmRequest {
-            model: "claude-haiku-4-5".into(),
-            system_blocks: vec![SystemBlock::cached("role"), SystemBlock::cached("schema")],
-            messages: vec![LlmMessage {
-                role: LlmRole::User,
-                content: "u".into(),
-            }],
-            response_schema: None,
-            temperature: 0.0,
-            max_tokens: 256,
-            timeout: std::time::Duration::from_secs(5),
-        };
-        let body = build_request_body(&req);
-        // Serialise + reparse so we can inspect the system field
-        // structurally (round-tripping via serde_json::Value here is
-        // fine — there are no floats in this scope to lose precision
-        // on).
-        let v: Value = serde_json::from_str(&serde_json::to_string(&body).unwrap()).unwrap();
-        let system = &v["system"];
-        assert!(system.is_array(), "cached blocks => system must be array");
-        assert_eq!(system.as_array().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn decode_response_joins_text_blocks_and_computes_cost() {
-        let payload = AnthropicResponseBody {
-            stop_reason: None,
-            model: "claude-haiku-4-5-20240307".into(),
-            content: vec![
-                AnthropicContent {
-                    kind: "text".into(),
-                    text: "first line".into(),
-                    input: None,
-                },
-                AnthropicContent {
-                    kind: "text".into(),
-                    text: "second line".into(),
-                    input: None,
-                },
-            ],
-            usage: AnthropicUsage {
-                input_tokens: 100,
-                output_tokens: 50,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-            },
-        };
-        let req = LlmRequest::new("claude-haiku-4-5", "x");
-        let resp = decode_anthropic_response(payload, &req, Features::none()).unwrap();
-        assert_eq!(resp.content, "first line\nsecond line");
-        assert_eq!(resp.tokens_in, 100);
-        assert_eq!(resp.tokens_out, 50);
-        assert_eq!(resp.cache_creation_input_tokens, 0);
-        assert_eq!(resp.cache_read_input_tokens, 0);
-        // (100 * 1000 + 50 * 5000) nano / 1000 = 350 micro-USD.
-        assert_eq!(resp.cost_micro_usd, 350);
-        assert_eq!(resp.model_version, "claude-haiku-4-5-20240307");
-    }
-
-    #[test]
-    fn parse_response_extracts_cache_token_counts() {
-        // First-call shape: cache_creation populated, cache_read zero.
-        let raw = r#"{
-            "model": "claude-haiku-4-5-20240307",
-            "content": [{"type": "text", "text": "ok"}],
-            "usage": {
-                "input_tokens": 100,
-                "output_tokens": 50,
-                "cache_creation_input_tokens": 1500,
-                "cache_read_input_tokens": 0
-            }
-        }"#;
-        let payload: AnthropicResponseBody = serde_json::from_str(raw).unwrap();
-        let req = LlmRequest::new("claude-haiku-4-5", "x");
-        let resp = decode_anthropic_response(payload, &req, Features::none()).unwrap();
-        assert_eq!(resp.cache_creation_input_tokens, 1500);
-        assert_eq!(resp.cache_read_input_tokens, 0);
-        // (100*1000 + 50*5000 + 1500*1250) nano
-        //  = 100_000 + 250_000 + 1_875_000 = 2_225_000 nano = 2225 micro-USD.
-        assert_eq!(resp.cost_micro_usd, 2225);
-
-        // Subsequent-call shape: cache_read populated, no creation.
-        let raw2 = r#"{
-            "model": "claude-haiku-4-5-20240307",
-            "content": [{"type": "text", "text": "ok"}],
-            "usage": {
-                "input_tokens": 100,
-                "output_tokens": 50,
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 1500
-            }
-        }"#;
-        let payload2: AnthropicResponseBody = serde_json::from_str(raw2).unwrap();
-        let resp2 = decode_anthropic_response(payload2, &req, Features::none()).unwrap();
-        assert_eq!(resp2.cache_creation_input_tokens, 0);
-        assert_eq!(resp2.cache_read_input_tokens, 1500);
-        // (100*1000 + 50*5000 + 1500*100) nano
-        //  = 100_000 + 250_000 + 150_000 = 500_000 nano = 500 micro-USD. A cache
-        //  read costs a tenth of the live input rate, so the same 1500 tokens
-        //  that cost 1875 micro-USD to write cost 150 to read back.
-        assert_eq!(resp2.cost_micro_usd, 500);
-    }
-
-    #[test]
-    fn parse_response_defaults_cache_counts_when_field_missing() {
-        // Older models / non-cached calls omit the cache fields.
-        let raw = r#"{
-            "model": "m",
-            "content": [{"type": "text", "text": "hi"}],
-            "usage": {"input_tokens": 1, "output_tokens": 1}
-        }"#;
-        let payload: AnthropicResponseBody = serde_json::from_str(raw).unwrap();
-        let req = LlmRequest::new("m", "x");
-        let resp = decode_anthropic_response(payload, &req, Features::none()).unwrap();
-        assert_eq!(resp.cache_creation_input_tokens, 0);
-        assert_eq!(resp.cache_read_input_tokens, 0);
-    }
-
-    #[test]
-    fn decode_response_skips_non_text_blocks() {
-        let payload = AnthropicResponseBody {
-            stop_reason: None,
-            model: "m".into(),
-            content: vec![
-                AnthropicContent {
-                    kind: "tool_use".into(),
-                    text: String::new(),
-                    input: None,
-                },
-                AnthropicContent {
-                    kind: "text".into(),
-                    text: "real content".into(),
-                    input: None,
-                },
-            ],
-            usage: AnthropicUsage {
-                input_tokens: 1,
-                output_tokens: 1,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-            },
-        };
-        let req = LlmRequest::new("m", "x");
-        let resp = decode_anthropic_response(payload, &req, Features::none()).unwrap();
-        assert_eq!(resp.content, "real content");
-    }
-
-    #[test]
-    fn decode_response_errors_when_no_text_blocks() {
-        let payload = AnthropicResponseBody {
-            stop_reason: None,
-            model: "m".into(),
-            content: vec![AnthropicContent {
-                kind: "tool_use".into(),
-                text: String::new(),
-                input: None,
-            }],
-            usage: AnthropicUsage::default(),
-        };
-        let req = LlmRequest::new("m", "x");
-        let err = decode_anthropic_response(payload, &req, Features::none()).unwrap_err();
-        match err {
-            LlmError::EmptyContent { billed, .. } => {
-                assert_eq!(billed.cost_micro_usd, 0);
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    /// A non-text-only response carries the provider usage for spend recording.
-    #[test]
-    fn non_text_only_response_carries_billed_cost() {
-        let payload = AnthropicResponseBody {
-            stop_reason: None,
-            model: "claude-haiku-4-5".into(),
-            content: vec![AnthropicContent {
-                kind: "thinking".into(),
-                text: String::new(),
-                input: None,
-            }],
-            usage: AnthropicUsage {
-                input_tokens: 100,
-                output_tokens: 10,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-            },
-        };
-        let err = decode_anthropic_response(
-            payload,
-            &LlmRequest::new("claude-haiku-4-5", "x"),
-            Features::none(),
-        )
-        .unwrap_err();
-        match err {
-            LlmError::EmptyContent { billed, .. } => assert_eq!(billed.cost_micro_usd, 150), // (100*1000 + 10*5000) / 1000 = 150 micro-USD.
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn cache_hit_ratio_handles_zero_total() {
-        let mut r = LlmResponse {
-            truncated: false,
-            content: "x".into(),
-            tokens_in: 0,
-            tokens_out: 0,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
-            cost_micro_usd: 0,
-            model_version: "m".into(),
-        };
-        assert_eq!(cache_hit_ratio(&r), 0.0);
-
-        r.cache_read_input_tokens = 700;
-        r.cache_creation_input_tokens = 200;
-        r.tokens_in = 100;
-        // 700 / (100 + 200 + 700) = 0.7
-        assert!((cache_hit_ratio(&r) - 0.7).abs() < 1e-9);
-    }
-
-    /// A namespace whose registered endpoint names the cloud metadata address
-    /// is refused before a connection is attempted, and the call is terminal:
-    /// the same endpoint is named on every retry.
-    #[tokio::test]
-    async fn an_endpoint_naming_cloud_metadata_is_refused() {
-        let client = AnthropicClient::with_endpoint(
-            Arc::new(TenantGate::new(1, 1 << 20)),
-            "claude-haiku-4-5",
-            "sk-supersecret-value",
-            "http://169.254.169.254",
-        );
-        let request = LlmRequest {
-            model: "claude-haiku-4-5".into(),
-            system_blocks: Vec::new(),
-            messages: vec![LlmMessage {
-                role: LlmRole::User,
-                content: "u".into(),
-            }],
-            response_schema: None,
-            temperature: 0.0,
-            max_tokens: 256,
-            timeout: std::time::Duration::from_secs(5),
-        };
-        let refused = client
-            .complete(request)
-            .await
-            .expect_err("the cloud metadata address is refused");
-        assert!(
-            matches!(refused, LlmError::EgressRefused { .. }),
-            "{refused}"
-        );
-        assert_eq!(
-            refused.failure_class(),
-            crate::error::FailureClass::Permanent
-        );
-        let reported = refused.to_string();
-        assert!(reported.contains("cloud metadata"), "{reported}");
-        assert!(
-            !reported.contains("sk-supersecret-value"),
-            "the credential must not reach an error: {reported}"
-        );
-    }
-    /// A schemaless request at the default temperature asks for nothing a
-    /// model can refuse, so a 400 on one is never negotiated away.
-    #[test]
-    fn a_schemaless_default_request_asks_for_nothing_negotiable() {
-        let body = build_request_body(&LlmRequest::new("claude-haiku-4-5", "hello"));
-        assert!(body.requested().is_empty());
-    }
-
-    /// Dropping a forced tool choice leaves the tool and its schema on the
-    /// request and removes only the requirement to call it, so the model is
-    /// still shown exactly what to fill in.
-    #[test]
-    fn relaxing_schema_enforcement_keeps_the_tool_and_its_schema() {
-        let mut req = LlmRequest::new("claude-haiku-4-5", "hello");
-        req.response_schema = Some(json!({"type": "object"}));
-        let mut body = build_request_body(&req);
-        assert!(body.requested().contains(Feature::SchemaEnforcement));
-
-        body.relax(Features::of(Feature::SchemaEnforcement));
-
-        assert!(
-            !body.requested().contains(Feature::SchemaEnforcement),
-            "a relaxed body must not ask for the feature again",
-        );
-        let wire = serde_json::to_value(&body).unwrap();
-        assert_eq!(wire["tool_choice"]["type"], "auto");
-        assert!(wire["tool_choice"].get("name").is_none());
-        assert_eq!(
-            wire["tools"][0]["input_schema"],
-            *req.response_schema.as_ref().unwrap(),
-            "the schema must survive the degradation",
-        );
-    }
-
-    /// Dropping an explicit temperature omits the field, which is what makes
-    /// the model's own default apply.
-    #[test]
-    fn relaxing_the_temperature_omits_the_field() {
-        let mut req = LlmRequest::new("claude-haiku-4-5", "hello");
-        req.temperature = 0.3;
-        let mut body = build_request_body(&req);
-        assert!(body.requested().contains(Feature::ExplicitTemperature));
-
-        body.relax(Features::of(Feature::ExplicitTemperature));
-
-        assert!(!body.requested().contains(Feature::ExplicitTemperature));
-        let wire = serde_json::to_value(&body).unwrap();
-        assert!(wire.get("temperature").is_none(), "got {wire}");
-    }
-
-    fn text_reply(text: &str) -> AnthropicResponseBody {
-        AnthropicResponseBody {
-            model: "claude-haiku-4-5".into(),
-            content: vec![AnthropicContent {
-                kind: "text".into(),
-                text: text.into(),
-                input: None,
-            }],
-            usage: AnthropicUsage::default(),
-            stop_reason: None,
-        }
-    }
-
-    fn schema_request() -> LlmRequest {
-        let mut req = LlmRequest::new("claude-haiku-4-5", "x");
-        req.response_schema = Some(json!({"type": "object"}));
-        req
-    }
-
-    /// A model that was not required to call the tool answers in text, and a
-    /// fenced JSON document is the packaging the tool itself would have taken
-    /// off.
-    #[test]
-    fn a_degraded_reply_that_is_fenced_json_is_unwrapped() {
-        let resp = decode_anthropic_response(
-            text_reply("```json\n{\"entities\":[\"Caroline\"]}\n```"),
-            &schema_request(),
-            Features::of(Feature::SchemaEnforcement),
-        )
-        .expect("decodes");
-        let parsed: Value =
-            serde_json::from_str(&resp.content).expect("content must be valid JSON");
-        assert_eq!(parsed["entities"][0], "Caroline");
-    }
-
-    /// Prose on the degraded path reaches the caller exactly as the model
-    /// wrote it. Every schema'd reply is validated by its caller, so an
-    /// unusable answer fails there against the real bytes rather than being
-    /// turned into an empty extraction here.
-    #[test]
-    fn a_degraded_reply_that_is_prose_is_passed_through_unchanged() {
-        let resp = decode_anthropic_response(
-            text_reply("I'm sorry, I can't help with that."),
-            &schema_request(),
-            Features::of(Feature::SchemaEnforcement),
-        )
-        .expect("decodes");
-        assert_eq!(resp.content, "I'm sorry, I can't help with that.");
-    }
-
-    /// A reply holding neither tool arguments nor text is empty whether or not
-    /// the forced call was dropped, and an empty billed call stays an error
-    /// carrying its cost.
-    #[test]
-    fn a_degraded_reply_with_nothing_in_it_is_still_an_error() {
-        let payload = AnthropicResponseBody {
-            model: "claude-haiku-4-5".into(),
-            content: vec![AnthropicContent {
-                kind: "thinking".into(),
-                text: String::new(),
-                input: None,
-            }],
-            usage: AnthropicUsage::default(),
-            stop_reason: None,
-        };
-        let err = decode_anthropic_response(
-            payload,
-            &schema_request(),
-            Features::of(Feature::SchemaEnforcement),
-        )
-        .unwrap_err();
-        assert!(matches!(err, LlmError::EmptyContent { .. }), "{err:?}");
-    }
-
-    /// The tool stays on a degraded request, so a model that calls it anyway
-    /// is answered from its arguments.
-    #[test]
-    fn a_degraded_reply_that_still_calls_the_tool_uses_its_arguments() {
-        let payload = AnthropicResponseBody {
-            model: "claude-haiku-4-5".into(),
-            content: vec![AnthropicContent {
-                kind: "tool_use".into(),
-                text: String::new(),
-                input: Some(json!({ "entities": [] })),
-            }],
-            usage: AnthropicUsage::default(),
-            stop_reason: None,
-        };
-        let resp = decode_anthropic_response(
-            payload,
-            &schema_request(),
-            Features::of(Feature::SchemaEnforcement),
-        )
-        .expect("decodes");
-        assert_eq!(resp.content, "{\"entities\":[]}");
-    }
-
-    /// A fence in a reply the provider DID hold to the schema is content, not
-    /// packaging: nothing was given up, so nothing is rewritten.
-    #[test]
-    fn an_undegraded_text_reply_is_never_rewritten() {
-        let resp = decode_anthropic_response(
-            text_reply("```json\n{\"a\":1}\n```"),
-            &schema_request(),
-            Features::none(),
-        )
-        .expect("decodes");
-        assert_eq!(resp.content, "```json\n{\"a\":1}\n```");
-    }
-
-    /// A client built over a caller-owned transport carries that transport, so
-    /// the sockets it keeps warm are the pool's and not its own.
-    #[test]
-    fn a_client_built_over_a_transport_refuses_an_empty_key() {
-        let http = crate::egress::pooled_client(4);
-        assert!(
-            AnthropicClient::over(
-                http.clone(),
-                Arc::new(TenantGate::new(1, 1 << 20)),
-                "claude-haiku-4-5",
-                "",
-                "https://llm.acme.example/v1"
-            )
-            .is_none(),
-            "an empty key is not a credential"
-        );
-        let gate = Arc::new(TenantGate::new(1, 1 << 20));
-        let built = AnthropicClient::over(
-            http,
-            Arc::clone(&gate),
-            "claude-haiku-4-5",
-            "sk-tenant",
-            "https://llm.acme.example/v1",
-        )
-        .expect("a non-empty key builds");
-        assert_eq!(built.model(), "claude-haiku-4-5");
-        assert!(
-            Arc::ptr_eq(&built.tenant_gate, &gate),
-            "a pooled client holds every call to the tenant's gate"
-        );
-    }
-}
-
-/// Negotiation driven end to end against a messages endpoint on the loopback
-/// that refuses a forced tool choice the way the provider does. Nothing here
-/// leaves the machine and no provider is contacted.
-#[cfg(test)]
-mod negotiation_over_the_wire {
-    use super::*;
-    use std::convert::Infallible;
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
-
-    use http_body_util::{BodyExt, Full, StreamBody};
-    use hyper::body::{Bytes, Frame, Incoming};
-    use hyper::service::service_fn;
-    use hyper::{Request, Response};
-    use hyper_util::rt::TokioIo;
-
-    /// Word for word what a reasoning model answers a forced tool choice with.
-    const REFUSAL: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"tool_choice: type \"tool\" and \"any\" are not supported for this model."}}"#;
-
-    /// The degraded answer: a text block holding the schema in a fence, which
-    /// is what a model free to answer in prose typically sends.
-    const ANSWER: &str = r#"{"model":"m","content":[{"type":"text","text":"```json\n{\"entities\":[]}\n```"}],"usage":{"input_tokens":1,"output_tokens":1},"stop_reason":"end_turn"}"#;
-
-    /// Refuses any request that forces the tool and answers everything else,
-    /// recording each request body it was sent.
-    async fn a_model_that_refuses_forced_tool_calls(
-        attempt_delay: Duration,
-        body_delay: Duration,
-    ) -> (String, Arc<Mutex<Vec<Value>>>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("a loopback port");
-        let addr = listener.local_addr().expect("the bound address");
-        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let server_seen = Arc::clone(&seen);
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let conn_seen = Arc::clone(&server_seen);
-                tokio::spawn(async move {
-                    let service = service_fn(move |request: Request<Incoming>| {
-                        let request_seen = Arc::clone(&conn_seen);
-                        async move {
-                            let bytes = request
-                                .into_body()
-                                .collect()
-                                .await
-                                .expect("a request body")
-                                .to_bytes();
-                            let body: Value =
-                                serde_json::from_slice(&bytes).expect("a JSON request body");
-                            let forced = body["tool_choice"]["type"] == "tool";
-                            request_seen.lock().expect("the request log").push(body);
-                            if !attempt_delay.is_zero() {
-                                tokio::time::sleep(attempt_delay).await;
-                            }
-                            let response = if forced {
-                                let body = Full::new(Bytes::from_static(REFUSAL.as_bytes()));
-                                Response::builder().status(400).body(body.boxed_unsync())
-                            } else if body_delay.is_zero() {
-                                let body = Full::new(Bytes::from_static(ANSWER.as_bytes()));
-                                Response::builder().status(200).body(body.boxed_unsync())
-                            } else {
-                                let chunks =
-                                    futures_lite::stream::unfold(0, move |chunk| async move {
-                                        let bytes = match chunk {
-                                            0 => &ANSWER.as_bytes()[..1],
-                                            1 => {
-                                                tokio::time::sleep(body_delay).await;
-                                                &ANSWER.as_bytes()[1..]
-                                            }
-                                            _ => return None,
-                                        };
-                                        let frame = Frame::data(Bytes::from_static(bytes));
-                                        Some((Ok::<_, Infallible>(frame), chunk + 1))
-                                    });
-                                Response::builder()
-                                    .status(200)
-                                    .body(StreamBody::new(chunks).boxed_unsync())
-                            };
-                            Ok::<_, Infallible>(response.expect("a response"))
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                });
-            }
-        });
-        (format!("http://{addr}"), seen)
-    }
-
-    fn extraction_request(model: &str) -> LlmRequest {
-        let mut request = LlmRequest::new(model, "extract this");
-        request.response_schema = Some(json!({
-            "type": "object",
-            "properties": { "entities": { "type": "array" } },
-            "required": ["entities"],
-        }));
-        request
-    }
-
-    #[tokio::test]
-    async fn a_stalled_response_body_times_out() {
-        let (base, seen) =
-            a_model_that_refuses_forced_tool_calls(Duration::ZERO, Duration::from_secs(3)).await;
-        let model = "claude-stalls-body";
-        let client = AnthropicClient::with_endpoint(
-            Arc::new(TenantGate::new(1, 1 << 20)),
-            model,
-            "sk-test",
-            base,
-        );
-        let mut request = LlmRequest::new(model, "hello");
-        let budget = Duration::from_millis(500);
-        request.timeout = budget;
-
-        let started = Instant::now();
-        let result = client.complete(request).await;
-
-        assert!(matches!(result, Err(LlmError::Timeout)), "{result:?}");
-        assert!(started.elapsed() < budget + Duration::from_millis(500));
-        assert_eq!(seen.lock().expect("the request log").len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_negotiation_resend_shares_the_original_deadline() {
-        let (base, seen) =
-            a_model_that_refuses_forced_tool_calls(Duration::from_millis(400), Duration::ZERO)
-                .await;
-        let model = "claude-slow-negotiation";
-        let client = AnthropicClient::with_endpoint(
-            Arc::new(TenantGate::new(1, 1 << 20)),
-            model,
-            "sk-test",
-            base,
-        );
-        let mut request = extraction_request(model);
-        let budget = Duration::from_millis(700);
-        request.timeout = budget;
-
-        let started = Instant::now();
-        let result = client.complete(request).await;
-
-        assert!(matches!(result, Err(LlmError::Timeout)), "{result:?}");
-        assert!(started.elapsed() < budget + Duration::from_millis(500));
-        let requests = seen.lock().expect("the request log");
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0]["tool_choice"]["type"], "tool");
-        assert_eq!(requests[1]["tool_choice"]["type"], "auto");
-    }
-
-    /// The failure this exists to end: a model that refuses a forced tool call
-    /// used to fail every schema'd write outright, leaving a tenant with
-    /// entities and no statements or relations at all.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_model_refusing_a_forced_tool_call_still_answers_the_schema() {
-        let (base, seen) =
-            a_model_that_refuses_forced_tool_calls(Duration::ZERO, Duration::ZERO).await;
-        let model = "claude-refuses-forced-tools-a";
-        let client = AnthropicClient::with_endpoint(
-            Arc::new(TenantGate::new(1, 1 << 20)),
-            model,
-            "sk-test",
-            base,
-        );
-
-        let resp = client
-            .complete(extraction_request(model))
-            .await
-            .expect("the degraded call answered");
-
-        assert_eq!(resp.content, "{\"entities\":[]}");
-        let requests = seen.lock().expect("the request log").clone();
-        assert_eq!(requests.len(), 2, "one refusal, one answer: {requests:?}");
-        assert_eq!(requests[0]["tool_choice"]["type"], "tool");
-        assert_eq!(requests[1]["tool_choice"]["type"], "auto");
-        assert_eq!(
-            requests[1]["tools"][0]["name"], STRUCTURED_OUTPUT_TOOL,
-            "the schema must still be on the degraded request",
-        );
-    }
-
-    /// Extraction is the heaviest LLM caller here, so a refusal that cost a
-    /// round trip on every write would double the write path's provider
-    /// traffic. It is bought once for the life of the process.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_remembered_refusal_costs_the_next_write_nothing() {
-        let (base, seen) =
-            a_model_that_refuses_forced_tool_calls(Duration::ZERO, Duration::ZERO).await;
-        let model = "claude-refuses-forced-tools-b";
-        let client = AnthropicClient::with_endpoint(
-            Arc::new(TenantGate::new(1, 1 << 20)),
-            model,
-            "sk-test",
-            base,
-        );
-
-        client
-            .complete(extraction_request(model))
-            .await
-            .expect("the first write answered");
-        client
-            .complete(extraction_request(model))
-            .await
-            .expect("the second write answered");
-
-        let requests = seen.lock().expect("the request log").clone();
-        assert_eq!(
-            requests.len(),
-            3,
-            "the refusal is paid once, not per call: {requests:?}",
-        );
-        assert_eq!(
-            requests[2]["tool_choice"]["type"], "auto",
-            "the second write must not re-ask for what the model refused",
-        );
-    }
-}
-
-#[cfg(test)]
-mod endpoint_tests {
-    use super::*;
-
-    /// A tenant's row names the host. This build holds no default one, so a
-    /// registered credential is reached at exactly the endpoint it carries.
-    #[test]
-    fn a_registered_credential_is_reached_at_the_host_it_names() {
-        let client = AnthropicClient::over(
-            crate::egress::pooled_client(4),
-            Arc::new(TenantGate::new(1, 1 << 20)),
-            "claude-haiku-4-5",
-            "sk-tenant",
-            "https://llm.acme.example/v1",
-        )
-        .expect("a non-empty key");
-        assert_eq!(client.base_url, "https://llm.acme.example/v1");
-        assert!(
-            !client.base_url.contains("api.anthropic.com"),
-            "no vendor host may be substituted for the one the row names"
-        );
-    }
-
-    #[test]
-    fn an_empty_key_yields_no_client_whatever_host_it_names() {
-        assert!(AnthropicClient::over(
-            crate::egress::pooled_client(4),
-            Arc::new(TenantGate::new(1, 1 << 20)),
-            "claude-haiku-4-5",
-            "",
-            "https://llm.acme.example/v1",
-        )
-        .is_none());
-    }
-
-    /// A row naming the public endpoint is reached one version segment deep.
-    /// The registered `base_url` already carries `/v1`, so a second one would
-    /// be a 404 reported back to the tenant as a model problem.
-    #[test]
-    fn a_versioned_base_is_reached_one_version_deep() {
-        let client = AnthropicClient::over(
-            crate::egress::pooled_client(4),
-            Arc::new(TenantGate::new(1, 1 << 20)),
-            "claude-haiku-4-5",
-            "sk-tenant",
-            "https://api.anthropic.com/v1",
-        )
-        .expect("a non-empty key");
-        assert_eq!(
-            client.messages_url(),
-            "https://api.anthropic.com/v1/messages"
-        );
-        assert_eq!(
-            client.messages_url().matches("/v1").count(),
-            1,
-            "the version segment belongs to the row, not to this client"
-        );
-    }
-
-    /// A deployment prefix is appended to whole: the row names every path
-    /// component before the request path, and no vendor layout is assumed.
-    #[test]
-    fn a_deployment_prefix_is_kept_whole() {
-        let client = AnthropicClient::over(
-            crate::egress::pooled_client(4),
-            Arc::new(TenantGate::new(1, 1 << 20)),
-            "claude-haiku-4-5",
-            "sk-tenant",
-            "https://gateway.acme.example/anthropic/v1",
-        )
-        .expect("a non-empty key");
-        assert_eq!(
-            client.messages_url(),
-            "https://gateway.acme.example/anthropic/v1/messages"
-        );
-    }
+    resp.cache_read_input_tokens as f64 / total
 }

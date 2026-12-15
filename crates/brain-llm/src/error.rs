@@ -35,6 +35,33 @@ pub enum LlmError {
         reason: String,
         billed: crate::types::LlmResponse,
     },
+    #[error("output budget exhausted after {output_tokens} tokens ({thinking_tokens} thinking)")]
+    BudgetExhausted {
+        output_tokens: u64,
+        thinking_tokens: u64,
+        billed: Box<crate::types::LlmResponse>,
+    },
+    #[error("provider refused the completion (category {category:?})")]
+    Refused {
+        category: Option<String>,
+        billed: Box<crate::types::LlmResponse>,
+    },
+    #[error("provider paused the turn")]
+    PausedTurn {
+        billed: Box<crate::types::LlmResponse>,
+    },
+    #[error("provider API quota exhausted")]
+    QuotaExhausted,
+    #[error("schema {schema} exceeds the provider's grammar limit")]
+    SchemaTooLarge { schema: String },
+    #[error("response validation failed at {path}: {reason}")]
+    ValidationFailed {
+        path: String,
+        reason: &'static str,
+        billed: Box<crate::types::LlmResponse>,
+    },
+    #[error("provider stream ended before message_stop")]
+    StreamInterrupted,
     #[error("transport error: {source}")]
     Transport {
         #[from]
@@ -128,7 +155,10 @@ impl LlmError {
     #[must_use]
     pub fn failure_class(&self) -> FailureClass {
         match self {
-            Self::Transport { .. } | Self::RateLimit { .. } | Self::Timeout => {
+            Self::Transport { .. }
+            | Self::RateLimit { .. }
+            | Self::StreamInterrupted
+            | Self::Timeout => {
                 FailureClass::Transient
             }
             // An empty billed completion is permanent for the same reason a
@@ -139,6 +169,12 @@ impl LlmError {
             Self::Auth { .. }
             | Self::EgressRefused { .. }
             | Self::InvalidRequest { .. }
+            | Self::QuotaExhausted
+            | Self::SchemaTooLarge { .. }
+            | Self::BudgetExhausted { .. }
+            | Self::Refused { .. }
+            | Self::PausedTurn { .. }
+            | Self::ValidationFailed { .. }
             | Self::OutputDecodeFailed { .. }
             | Self::EmptyContent { .. }
             // A failure that never reached the provider is not an unknown
@@ -162,6 +198,10 @@ impl LlmError {
     pub fn billed_usage(&self) -> Option<&crate::types::LlmResponse> {
         match self {
             Self::EmptyContent { billed, .. } => Some(billed),
+            Self::BudgetExhausted { billed, .. }
+            | Self::Refused { billed, .. }
+            | Self::PausedTurn { billed }
+            | Self::ValidationFailed { billed, .. } => Some(billed),
             _ => None,
         }
     }

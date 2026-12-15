@@ -27,7 +27,7 @@ use brain_core::{ExtractorKind, Statement, StatementObject, StatementValue, Subj
 use brain_llm::types::SystemBlock;
 use brain_llm::{
     CredentialOutcome, LlmCredentialResolver, LlmError, LlmMessage, LlmRequest, LlmRole,
-    ModelPricing,
+    ModelPricing, Provider,
 };
 use brain_metadata::entity::ops::entity_get;
 use brain_metadata::schema::predicate::predicate_get;
@@ -151,7 +151,7 @@ pub const DEFAULT_LLM_MAX_TOKENS: u32 = 4096;
 pub struct LlmComposer<'a> {
     resolver: &'a dyn LlmCredentialResolver,
     namespace: &'a str,
-    max_tokens: u32,
+    max_tokens: Option<u32>,
 }
 
 impl<'a> LlmComposer<'a> {
@@ -163,7 +163,7 @@ impl<'a> LlmComposer<'a> {
         Self {
             resolver,
             namespace,
-            max_tokens: max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS),
+            max_tokens,
         }
     }
 }
@@ -192,23 +192,33 @@ impl ComposePort for LlmComposer<'_> {
                 CredentialOutcome::Missing => return Err(ComposeFailure::Provider),
                 CredentialOutcome::Unavailable => return Err(ComposeFailure::Deferred),
             };
-            let mut request = LlmRequest::new(client.model(), message).with_system(system);
+            let mut request = LlmRequest::new(client.model(), message);
+            let default_budget = if client.provider() == Provider::Anthropic {
+                request.system_blocks.push(SystemBlock::cached(system));
+                request.messages.insert(
+                    0,
+                    LlmMessage {
+                        role: LlmRole::CachedUserContext,
+                        content: format!(
+                            "Memory context (cite only the current task's utterance):\n{}",
+                            input.memory_text()
+                        ),
+                    },
+                );
+                0
+            } else {
+                request.system_blocks.push(SystemBlock::live(system));
+                DEFAULT_LLM_MAX_TOKENS
+            };
             request.response_schema = Some(schema);
-            request.max_tokens = self.max_tokens;
+            request.max_tokens = self.max_tokens.unwrap_or(default_budget);
             request.timeout = request.timeout.min(timeout);
 
             let call = match input.provider_diagnostics() {
                 Some(diagnostics) => client.complete_observed(request, diagnostics.clone()),
                 None => client.complete(request),
             };
-            let response = call.await.map_err(|error| match error {
-                LlmError::Timeout => ComposeFailure::Deadline,
-                LlmError::RateLimit { .. } => ComposeFailure::Deferred,
-                LlmError::EmptyContent { .. } | LlmError::OutputDecodeFailed { .. } => {
-                    ComposeFailure::InvalidOutput
-                }
-                _ => ComposeFailure::Provider,
-            })?;
+            let response = call.await.map_err(compose_provider_failure)?;
             remaining(deadline)?;
             if response.truncated {
                 return Err(ComposeFailure::LimitExceeded);
@@ -217,6 +227,23 @@ impl ComposePort for LlmComposer<'_> {
             remaining(deadline)?;
             Ok(output)
         })
+    }
+}
+
+fn compose_provider_failure(error: LlmError) -> ComposeFailure {
+    match error {
+        LlmError::BudgetExhausted { .. } => ComposeFailure::LimitExceeded,
+        LlmError::EmptyContent { billed, .. } if billed.truncated => ComposeFailure::LimitExceeded,
+        LlmError::Timeout => ComposeFailure::Deadline,
+        LlmError::RateLimit { .. } => ComposeFailure::Deferred,
+        LlmError::QuotaExhausted
+        | LlmError::Refused { .. }
+        | LlmError::PausedTurn { .. }
+        | LlmError::SchemaTooLarge { .. } => ComposeFailure::Provider,
+        LlmError::EmptyContent { .. }
+        | LlmError::OutputDecodeFailed { .. }
+        | LlmError::ValidationFailed { .. } => ComposeFailure::InvalidOutput,
+        _ => ComposeFailure::Provider,
     }
 }
 

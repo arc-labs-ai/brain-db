@@ -42,7 +42,7 @@ pub enum Feature {
     /// field omitted.
     ExplicitTemperature,
     /// The provider holding the reply to the request's response schema —
-    /// Anthropic's forced tool call, OpenAI's `json_schema` response format.
+    /// OpenAI's `json_schema` response format.
     /// A model that refuses it still answers, and is still shown the schema
     /// where the provider carries one, but is free to answer in prose: the
     /// caller's own validation is then the only thing holding the reply to

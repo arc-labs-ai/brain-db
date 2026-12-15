@@ -327,6 +327,10 @@ impl LlmClient for OpenAIClient {
         self.complete_inner(request, Some(diagnostics), None)
     }
 
+    fn provider(&self) -> crate::router::Provider {
+        crate::router::Provider::OpenAi
+    }
+
     fn model(&self) -> &str {
         &self.model
     }
@@ -618,7 +622,7 @@ impl From<&LlmRequest> for OpenAIRequestBody {
         for m in &req.messages {
             messages.push(OpenAIMessage {
                 role: match m.role {
-                    LlmRole::User => "user",
+                    LlmRole::User | LlmRole::CachedUserContext => "user",
                     LlmRole::Assistant => "assistant",
                 },
                 content: m.content.clone(),
@@ -641,7 +645,7 @@ impl From<&LlmRequest> for OpenAIRequestBody {
             messages,
             temperature: req.temperature,
             reasoning_effort: (req.model == "gpt-6-luna").then_some("none"),
-            max_completion_tokens: req.max_tokens,
+            max_completion_tokens: req.output_budget(1024),
             response_format,
         }
     }
@@ -694,6 +698,13 @@ struct OpenAIUsage {
     completion_tokens: u64,
     #[serde(default)]
     prompt_tokens_details: OpenAIPromptTokensDetails,
+    completion_tokens_details: Option<OpenAICompletionTokensDetails>,
+}
+
+#[derive(Deserialize, Debug)]
+struct OpenAICompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: u64,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -782,13 +793,17 @@ fn decode_openai_response(
         // is the only record of that spend. The finish reasons stay distinct because their
         // remedies differ: a spent completion budget, provider-side filtering, a tool-call-only
         // reply and a response carrying no choices each call for a different operator action.
-        let reason = if truncated {
-            "openai returned no content: the completion budget was spent \
-                 before any output (finish_reason=length). On a reasoning \
-                 model the budget must cover the reasoning tokens too — raise \
-                 max_tokens for this call, or configure a non-reasoning model"
-                .into()
-        } else if choice_was_absent {
+        if truncated {
+            return Err(LlmError::BudgetExhausted {
+                output_tokens: resp.tokens_out,
+                thinking_tokens: payload
+                    .usage
+                    .completion_tokens_details
+                    .map_or(0, |details| details.reasoning_tokens),
+                billed: Box::new(resp),
+            });
+        }
+        let reason = if choice_was_absent {
             "openai response carried no choices".into()
         } else if content_was_null {
             match finish_reason {
@@ -1120,6 +1135,7 @@ mod tests {
                 prompt_tokens: 100,
                 completion_tokens: 50,
                 prompt_tokens_details: OpenAIPromptTokensDetails::default(),
+                completion_tokens_details: None,
             },
         };
         let resp =
@@ -1143,6 +1159,7 @@ mod tests {
                 prompt_tokens: 1000,
                 completion_tokens: 0,
                 prompt_tokens_details: OpenAIPromptTokensDetails::default(),
+                completion_tokens_details: None,
             },
         };
         let err =
@@ -1170,6 +1187,7 @@ mod tests {
                 prompt_tokens: 1000,
                 completion_tokens: 0,
                 prompt_tokens_details: OpenAIPromptTokensDetails::default(),
+                completion_tokens_details: None,
             },
         };
         let err =
@@ -1196,6 +1214,7 @@ mod tests {
                     prompt_tokens: 1000,
                     completion_tokens: 0,
                     prompt_tokens_details: OpenAIPromptTokensDetails::default(),
+                    completion_tokens_details: None,
                 },
             },
             &LlmRequest::new("gpt-4.1-mini", "x"),
@@ -1233,9 +1252,9 @@ mod tests {
 
     /// Truncated null replies retain the actionable reasoning-budget diagnostic.
     #[test]
-    fn null_content_length_keeps_budget_reason() {
+    fn null_content_length_is_budget_exhausted() {
         match null_content_error(Some("length")) {
-            LlmError::EmptyContent { reason, .. } => assert!(reason.contains("max_tokens")),
+            LlmError::BudgetExhausted { billed, .. } => assert!(billed.truncated),
             other => panic!("unexpected error: {other:?}"),
         }
     }
@@ -1263,6 +1282,7 @@ mod tests {
                 prompt_tokens: 1000,
                 completion_tokens: 0,
                 prompt_tokens_details: OpenAIPromptTokensDetails::default(),
+                completion_tokens_details: None,
             },
         };
         match decode_openai_response_at_defaults(payload, &LlmRequest::new("gpt-4.1-mini", "x"))
@@ -1287,6 +1307,7 @@ mod tests {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 prompt_tokens_details: OpenAIPromptTokensDetails::default(),
+                completion_tokens_details: None,
             },
         };
         let err =
@@ -1312,6 +1333,7 @@ mod tests {
                 prompt_tokens: 1000,
                 completion_tokens: 0,
                 prompt_tokens_details: OpenAIPromptTokensDetails::default(),
+                completion_tokens_details: None,
             },
         };
         let err =
@@ -1346,6 +1368,7 @@ mod tests {
                     cached_tokens: 800,
                     ..Default::default()
                 },
+                completion_tokens_details: None,
             },
         };
         let resp =
@@ -1392,6 +1415,7 @@ mod tests {
                 prompt_tokens: 10,
                 completion_tokens: 20,
                 prompt_tokens_details: OpenAIPromptTokensDetails::default(),
+                completion_tokens_details: None,
             },
         }
     }
@@ -1410,29 +1434,27 @@ mod tests {
         assert!(r.truncated);
     }
 
-    /// A reasoning model with too small a budget answers 200 with empty
-    /// content and `finish_reason = length`. Reported as a bare "content was
-    /// empty" it reads as a transient hiccup, so the caller retries it — and
-    /// retries it, billed every time, because nothing about the request has
-    /// changed. The error has to name the budget for anyone to fix it.
     #[test]
-    fn an_empty_truncated_reply_blames_the_budget_not_the_model() {
+    fn an_empty_truncated_reply_reports_the_exhausted_budget_and_reasoning_usage() {
         let mut body = body_with_finish(Some("length"));
         body.choices[0].message.content = Some(String::new());
-
-        let err = decode_openai_response_at_defaults(body, &LlmRequest::new("gpt-4o-mini", "x"))
-            .expect_err("empty content is an error");
-        let msg = err.to_string();
-        assert!(msg.contains("finish_reason=length"), "{msg}");
-        assert!(msg.contains("max_tokens"), "{msg}");
-        if let LlmError::EmptyContent { billed, reason } = err {
-            // A billed empty completion still records what it cost.
-            assert!(billed.cost_micro_usd > 0);
-            assert!(billed.truncated);
-            assert!(reason.contains("finish_reason=length"));
-        } else {
-            panic!("expected billed empty content");
-        }
+        body.usage.completion_tokens = 4096;
+        body.usage.completion_tokens_details = Some(OpenAICompletionTokensDetails {
+            reasoning_tokens: 4096,
+        });
+        let error = decode_openai_response_at_defaults(body, &LlmRequest::new("gpt-4o-mini", "x"))
+            .expect_err("empty output at the budget is an error");
+        let LlmError::BudgetExhausted {
+            output_tokens,
+            thinking_tokens,
+            billed,
+        } = error
+        else {
+            panic!("expected budget exhaustion, got {error}");
+        };
+        assert_eq!((output_tokens, thinking_tokens), (4096, 4096));
+        assert!(billed.cost_micro_usd > 0);
+        assert!(billed.truncated);
     }
 
     /// An empty reply that was NOT truncated is a different fault and must
@@ -1668,6 +1690,7 @@ mod tests {
                 prompt_tokens: 10,
                 completion_tokens: 10,
                 prompt_tokens_details: OpenAIPromptTokensDetails::default(),
+                completion_tokens_details: None,
             },
         }
     }

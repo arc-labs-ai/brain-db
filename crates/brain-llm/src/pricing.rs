@@ -321,7 +321,8 @@ impl ModelPricing {
             .approx_input_tokens()
             .saturating_mul(input_rate)
             .saturating_add(
-                u64::from(request.max_tokens).saturating_mul(self.output_nano_usd_per_token),
+                u64::from(request.output_budget(1024))
+                    .saturating_mul(self.output_nano_usd_per_token),
             );
         nano.saturating_add(500) / 1_000
     }

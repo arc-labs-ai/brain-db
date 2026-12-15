@@ -28,11 +28,103 @@
 //! refuses to start a process whose tiers together exceed its cores while any
 //! tier is above its floor.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
+
+use crate::error::LlmError;
+
+/// Bounds one transport read while the caller's deadline bounds the call.
+#[derive(Clone, Copy)]
+pub struct ReadIdle(Duration);
+
+impl ReadIdle {
+    pub const fn new(timeout: Duration) -> Self {
+        Self(timeout)
+    }
+
+    pub const fn duration(self) -> Duration {
+        self.0
+    }
+
+    pub async fn read<T>(
+        self,
+        future: impl std::future::Future<Output = Result<T, reqwest::Error>>,
+    ) -> Result<T, LlmError> {
+        time::timeout(self.0, future)
+            .await
+            .map_err(|_| LlmError::Timeout)?
+            .map_err(|error| {
+                if error.is_timeout() {
+                    LlmError::Timeout
+                } else {
+                    error.into()
+                }
+            })
+    }
+
+    pub async fn body(
+        self,
+        mut response: reqwest::Response,
+        limit: usize,
+    ) -> Result<Vec<u8>, LlmError> {
+        let mut body = Vec::new();
+        while let Some(chunk) = self.read(response.chunk()).await? {
+            if chunk.len() > limit - body.len() {
+                return Err(LlmError::OutputDecodeFailed {
+                    reason: "provider response exceeded the body limit".into(),
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+}
+
+pub fn transient_http_status(status: u16) -> bool {
+    matches!(status, 408 | 409 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+pub fn retry_delay(
+    retry: usize,
+    retry_after_ms: u64,
+    jitter: &std::collections::hash_map::RandomState,
+) -> Option<Duration> {
+    use std::hash::BuildHasher;
+
+    let base_ms = *[1000, 2000, 4000].get(retry)?;
+    let jitter_ms = jitter.hash_one(retry) % (base_ms / 4 + 1);
+    Some(Duration::from_millis(
+        (base_ms + jitter_ms).max(retry_after_ms),
+    ))
+}
+
+/// Run schema compilation and validation off the network workers. Running
+/// work holds its permit until it exits, even when the call is cancelled.
+pub async fn run_schema_work<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, LlmError> + Send + 'static,
+) -> Result<T, LlmError> {
+    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    let slots = SLOTS.get_or_init(|| {
+        Arc::new(tokio::sync::Semaphore::new(
+            brain_core::bounds::active().provider_worker_threads,
+        ))
+    });
+    let permit = Arc::clone(slots)
+        .acquire_owned()
+        .await
+        .map_err(|_| LlmError::ProviderRuntimeUnavailable)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|error| LlmError::RequestTaskFailed {
+        reason: format!("provider schema task failed: {error}"),
+    })?
+}
 
 /// The process-wide runtime for provider HTTP, or `None` when it could not be
 /// built. The outcome is cached for the process lifetime, failure included:

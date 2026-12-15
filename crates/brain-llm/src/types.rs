@@ -14,6 +14,8 @@ pub struct LlmMessage {
 pub enum LlmRole {
     User,
     Assistant,
+    /// Stable user data immediately preceding a user task.
+    CachedUserContext,
 }
 
 /// A system content block that may be marked for server-side prompt
@@ -24,9 +26,7 @@ pub enum LlmRole {
 /// `cache_read_input_tokens` on the response.
 ///
 /// Anthropic permits at most 4 cache breakpoints per request; the
-/// Anthropic client debug-asserts that bound when it builds the system
-/// array. The extractor marks two — a stable role block and a stable
-/// schema block — leaving the per-call user message uncached.
+/// Anthropic client enforces that bound when it builds the system array.
 ///
 /// OpenAI ignores the flag: its client flattens every system block into
 /// one system message.
@@ -78,14 +78,14 @@ pub struct LlmRequest {
     pub response_schema: Option<serde_json::Value>,
     /// Sampling temperature. Defaults to 0.0 for determinism.
     pub temperature: f32,
-    /// Hard cap on response tokens.
+    /// Hard cap on response tokens. Zero selects the provider default.
     pub max_tokens: u32,
     /// Per-call HTTP timeout.
     pub timeout: std::time::Duration,
 }
 
 impl LlmRequest {
-    /// New request with `temperature = 0.0`, `max_tokens = 1024`,
+    /// New request with the provider's default output budget and temperature,
     /// 30-second timeout. Override fields with field assignment.
     pub fn new(model: impl Into<String>, user_text: impl Into<String>) -> Self {
         Self {
@@ -97,8 +97,18 @@ impl LlmRequest {
             }],
             response_schema: None,
             temperature: 0.0,
-            max_tokens: 1024,
+            max_tokens: 0,
             timeout: std::time::Duration::from_secs(30),
+        }
+    }
+
+    /// Use a provider-specific budget when the request leaves it implicit.
+    #[must_use]
+    pub fn output_budget(&self, default: u32) -> u32 {
+        if self.max_tokens == 0 {
+            default
+        } else {
+            self.max_tokens
         }
     }
 

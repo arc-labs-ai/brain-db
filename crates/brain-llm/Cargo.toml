@@ -19,6 +19,8 @@ brain-core = { path = "../brain-core" }
 brain-embed = { path = "../brain-embed" }
 base64 = { workspace = true }
 blake3 = { workspace = true }
+bytes = { workspace = true }
+jsonschema = { workspace = true }
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
