@@ -5472,7 +5472,10 @@ fn trace_sample<T>(observed: u64, rows: Vec<T>) -> TraceSection<T> {
 
 #[test]
 fn compose_field_path_roundtrips_with_stable_reason() {
-    use brain_core::nodes::assertion_derivation::{ComposeReason, ComposeRefusal};
+    use brain_core::nodes::assertion_derivation::{
+        AdmissionDiagnostic, AdmissionDiagnosticKind, ComposeReason, ComposeRefusal,
+    };
+    use brain_protocol::ops::assertion_read::AdmissionDiagnosticView;
 
     let row = ComposeReceiptRowView {
         ordinal: 2,
@@ -5499,6 +5502,37 @@ fn compose_field_path_roundtrips_with_stable_reason() {
     bytes.clear();
     ciborium::into_writer(&invalid, &mut bytes).unwrap();
     assert!(ciborium::from_reader::<ComposeReceiptRowView, _>(bytes.as_slice()).is_err());
+
+    let path = "facts[1].roles[4].quote";
+    for (kind, wire_reason) in [
+        (
+            AdmissionDiagnosticKind::SlotQuoteNotFound,
+            "slot_quote_not_found",
+        ),
+        (
+            AdmissionDiagnosticKind::SlotQuoteAmbiguous,
+            "slot_quote_ambiguous",
+        ),
+    ] {
+        let diagnostic = AdmissionDiagnosticView(AdmissionDiagnostic {
+            ordinal: 2,
+            kind,
+            path: Some(path.parse().unwrap()),
+        });
+        bytes.clear();
+        ciborium::into_writer(&diagnostic, &mut bytes).unwrap();
+        let wire = wire_map(&bytes);
+        assert_wire_text(&wire, &["kind"], wire_reason);
+        assert_wire_text(&wire, &["path"], path);
+        assert_eq!(
+            ciborium::from_reader::<AdmissionDiagnosticView, _>(bytes.as_slice()).unwrap(),
+            diagnostic
+        );
+        let invalid = with_wire_field(wire, "path", Cbor::Null);
+        bytes.clear();
+        ciborium::into_writer(&invalid, &mut bytes).unwrap();
+        assert!(ciborium::from_reader::<AdmissionDiagnosticView, _>(bytes.as_slice()).is_err());
+    }
 }
 
 #[cfg(test)]

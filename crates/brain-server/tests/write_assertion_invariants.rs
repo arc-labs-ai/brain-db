@@ -535,12 +535,11 @@ async fn every_candidate_is_admitted_or_receipted() {
     assert_eq!(used.rows(), &[finding("awning")]);
     assert_eq!(unused.rows(), &[finding("yesterday")]);
     let actual = outcomes.rows();
-    assert_eq!(actual.len(), 5);
+    assert_eq!(actual.len(), 4);
     assert_eq!(actual[0].outcome, ComposeDisposition::Decoded);
     let refused = [
         (ComposeReason::InvalidEdtf, "facts[1].time.value"),
         (ComposeReason::QuoteNotFound, "facts[2].quote"),
-        (ComposeReason::QuoteNotFound, "facts[3].roles[0].quote"),
         (ComposeReason::InvalidSchema, "facts[4]"),
     ];
     for (row, (reason, path)) in actual[1..].iter().zip(refused) {
@@ -551,7 +550,7 @@ async fn every_candidate_is_admitted_or_receipted() {
     let AdmitReceiptView::Completed {
         outcomes,
         downgrades,
-        ..
+        diagnostics,
     } = &receipt.admit
     else {
         panic!("{receipt:?}");
@@ -573,6 +572,11 @@ async fn every_candidate_is_admitted_or_receipted() {
         );
     }
     assert!(downgrades.rows().is_empty());
+    assert!(diagnostics.rows().iter().any(|row| {
+        row.0.ordinal == actual[0].ordinal
+            && row.0.kind == AdmissionDiagnosticKind::SlotQuoteNotFound
+            && row.0.path == Some("facts[3].roles[0].quote".parse().unwrap())
+    }));
     server.stop().await;
 }
 

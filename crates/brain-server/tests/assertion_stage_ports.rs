@@ -850,6 +850,51 @@ fn quote_compose_grounds_ordered_roles_and_receipts_invalid_time() {
     }));
 }
 
+#[test]
+fn bad_role_quotes_keep_a_valid_fact_and_refuse_one_that_loses_a_required_role() {
+    let owner = OwnerFixture::with_uploaded_schema();
+    owner.seed_source();
+    let findings = owner.detect_input().complete(owner.matches()).unwrap();
+    let mut kept = wire_fact(TURN);
+    kept["roles"] = json!([
+        {"role": "subject", "quote": "Lúna"},
+        {"role": "object", "quote": "R7"},
+        {"role": "manner", "quote": "0"},
+        {"role": "origin", "quote": "absent"}
+    ]);
+    let mut refused = kept.clone();
+    refused["roles"][1]["quote"] = json!("0");
+    let output = compose_fixture(&owner, &findings, vec![kept, refused]);
+    let prepared = owner
+        .prepare(1, SOURCE_REVISION, TURN, findings.value(), output.value())
+        .unwrap();
+    assert_eq!(prepared.rows().assertions().len(), 1);
+    assert_eq!(prepared.rows().assertions()[0].roles().len(), 2);
+    let StageState::Completed(admit) = prepared.rows().receipt().admit() else {
+        panic!("expected admission outcomes");
+    };
+    assert!(matches!(
+        admit.outcomes()[1].disposition,
+        AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+            ComposeReason::QuoteAmbiguous
+        ))
+    ));
+    for (kind, path) in [
+        (
+            AdmissionDiagnosticKind::SlotQuoteAmbiguous,
+            "facts[0].roles[2].quote",
+        ),
+        (
+            AdmissionDiagnosticKind::SlotQuoteNotFound,
+            "facts[0].roles[3].quote",
+        ),
+    ] {
+        assert!(admit.diagnostics().iter().any(|row| {
+            row.ordinal == 1 && row.kind == kind && row.path == Some(path.parse().unwrap())
+        }));
+    }
+}
+
 const RESOLVED_SUPPLIER: &str = "Alúna Trading";
 
 fn publish_supplier_alias(

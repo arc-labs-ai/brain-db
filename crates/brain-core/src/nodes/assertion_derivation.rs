@@ -620,6 +620,8 @@ pub enum AdmissionDiagnosticKind {
     DeclaredValueMismatch,
     MissingTimeAnchor,
     UnresolvedTimeAnchor,
+    SlotQuoteNotFound,
+    SlotQuoteAmbiguous,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -631,7 +633,13 @@ pub struct AdmissionDiagnostic {
 
 impl AdmissionDiagnosticKind {
     pub const fn is_repair(self) -> bool {
-        matches!(self, Self::StringifiedFieldRepaired | Self::QuoteNormalized)
+        matches!(
+            self,
+            Self::StringifiedFieldRepaired
+                | Self::QuoteNormalized
+                | Self::SlotQuoteNotFound
+                | Self::SlotQuoteAmbiguous
+        )
     }
 }
 

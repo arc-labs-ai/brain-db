@@ -10,7 +10,8 @@ use brain_core::nodes::assertion_derivation::{
     CandidateOutcome, CandidatePredicate, CandidateRef, CandidateRole, CandidateSlot,
     CandidateSourceRole, CitationRef, ComposeFailure, ComposeReason, ComposeRefusal,
     ComposedAssertions, ComposedCandidate, FactField, FactFieldPath, FactLinkKind, ProposedTime,
-    ProposedTimeUse, RoleValueKind, MAX_DERIVATION_CANDIDATES, MAX_SLOT_DOWNGRADES,
+    ProposedTimeUse, RoleMultiplicity, RoleValueKind, MAX_DERIVATION_CANDIDATES,
+    MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AttributionBasis, Modality, Polarity, PredicateResolution,
@@ -105,7 +106,7 @@ fn decode_document(
         .map(|(ordinal, row)| {
             let id = ordinal + 1;
             let path = fact_path(ordinal);
-            let mut normalized = Vec::new();
+            let mut citations = Vec::new();
             let mut repaired = Vec::new();
             let result = (|| {
                 let fact_schema = &response_schema()["$defs"]["assertion"];
@@ -124,7 +125,7 @@ fn decode_document(
                     candidate,
                     local_id,
                     links,
-                } = fact.bind(input, &locator, full.zip(scope), path, id, &mut normalized)?;
+                } = fact.bind(input, &locator, full.zip(scope), path, id, &mut citations)?;
                 if let Some(local_id) = local_id {
                     identities
                         .entry(local_id)
@@ -145,10 +146,10 @@ fn decode_document(
                     path: Some(path),
                 });
             }
-            for path in normalized {
+            for (kind, path) in citations {
                 diagnostics.push(AdmissionDiagnostic {
                     ordinal: id,
-                    kind: AdmissionDiagnosticKind::QuoteNormalized,
+                    kind,
                     path: Some(path),
                 });
             }
@@ -336,12 +337,6 @@ enum Surface {
 }
 
 impl Surface {
-    fn text(&self) -> &str {
-        match self {
-            Self::Quote(text) | Self::Value(text) => text,
-        }
-    }
-
     fn bind(
         self,
         evidence: &mut Evidence<'_, '_>,
@@ -374,7 +369,7 @@ struct Evidence<'a, 'b> {
     text: &'a str,
     locator: &'b QuoteLocator<'a>,
     scopes: [Span; 3],
-    normalized: &'b mut Vec<FactFieldPath>,
+    diagnostics: &'b mut Vec<(AdmissionDiagnosticKind, FactFieldPath)>,
 }
 
 impl Evidence<'_, '_> {
@@ -384,9 +379,29 @@ impl Evidence<'_, '_> {
             .locate(text, &self.scopes)
             .map_err(|reason| path.refuse(reason))?;
         if found.normalized() {
-            self.normalized.push(path);
+            self.diagnostics
+                .push((AdmissionDiagnosticKind::QuoteNormalized, path));
         }
         Ok(found.span())
+    }
+
+    fn bind_slot(
+        &mut self,
+        surface: Surface,
+        path: FactFieldPath,
+    ) -> Result<Result<CandidateSlot, ComposeRefusal>, ComposeRefusal> {
+        match surface.bind(self, path) {
+            Ok(slot) => Ok(Ok(slot)),
+            Err(refusal) => {
+                let kind = match refusal.reason() {
+                    ComposeReason::QuoteNotFound => AdmissionDiagnosticKind::SlotQuoteNotFound,
+                    ComposeReason::QuoteAmbiguous => AdmissionDiagnosticKind::SlotQuoteAmbiguous,
+                    _ => return Err(refusal),
+                };
+                self.diagnostics.push((kind, refusal.path()));
+                Ok(Err(refusal))
+            }
+        }
     }
 }
 
@@ -404,7 +419,7 @@ impl Fact {
         scopes: Option<(Span, Span)>,
         path: FactFieldPath,
         id: u32,
-        normalized: &mut Vec<FactFieldPath>,
+        diagnostics: &mut Vec<(AdmissionDiagnosticKind, FactFieldPath)>,
     ) -> Result<BoundFact, ComposeRefusal> {
         let quote = path.field(Quote);
         let (full, scope) = scopes.ok_or_else(|| quote.refuse(ComposeReason::QuoteNotFound))?;
@@ -413,7 +428,7 @@ impl Fact {
             .map_err(|reason| quote.refuse(reason))?;
         let span = found.span();
         if found.normalized() {
-            normalized.push(quote);
+            diagnostics.push((AdmissionDiagnosticKind::QuoteNormalized, quote));
         }
         let text = span
             .slice(input.memory_text())
@@ -422,7 +437,7 @@ impl Fact {
             text: input.memory_text(),
             locator,
             scopes: [span, scope, full],
-            normalized,
+            diagnostics,
         };
 
         let surface = locator
@@ -515,6 +530,23 @@ impl Fact {
         } else {
             ValueField
         };
+        let circumstances_path = path.field(Circumstances);
+        let mut bound_circumstances = Vec::with_capacity(self.circumstances.len());
+        let mut dropped = Vec::new();
+        for (index, Circumstance { kind, surface }) in self.circumstances.into_iter().enumerate() {
+            let slot_path = circumstances_path.item(index)?;
+            match evidence.bind_slot(surface, slot_path)? {
+                Ok(value) => bound_circumstances.push((kind, slot_path, value)),
+                Err(refusal) => {
+                    let slot = if is_quantity(&kind) {
+                        StructuralSlot::Quantity
+                    } else {
+                        circumstance_slot(&kind)
+                    };
+                    dropped.push((kind, slot, refusal));
+                }
+            }
+        }
         let time = FactTime::new(
             self.time.value,
             self.time.precision,
@@ -522,9 +554,14 @@ impl Fact {
             time_quote,
             created,
             modality,
-            self.circumstances
+            bound_circumstances
                 .iter()
-                .filter_map(|slot| fact_quantity::duration_nanos(&slot.kind, slot.surface.text())),
+                .filter_map(|(kind, _, value)| match value {
+                    CandidateSlot::Literal { text, .. } => {
+                        fact_quantity::duration_nanos(kind, text)
+                    }
+                    _ => None,
+                }),
         )
         .map_err(|reason| {
             time_path
@@ -537,14 +574,24 @@ impl Fact {
         })?
         .into_value();
         let mut roles = Vec::with_capacity(self.roles.len() + 2);
-        let mut circumstances = Vec::with_capacity(self.circumstances.len() + 1);
+        let mut circumstances = Vec::with_capacity(bound_circumstances.len() + 1);
         let mut occupied = HashSet::new();
         let (mut alternates, paired_values) = resolved_role_spellings(declared, &self.roles);
         for (index, Role { role, surface }) in self.roles.into_iter().enumerate() {
             if paired_values.contains(&index) {
                 continue;
             }
-            let mut value = surface.bind(&mut evidence, path.field(Roles).item(index)?)?;
+            let declared_slot = declared
+                .and_then(|definition| definition.roles.iter().find(|binding| binding.name == role))
+                .map(|role| role.structural_slot());
+            let slot = role_slot(&role, declared_slot);
+            let mut value = match evidence.bind_slot(surface, path.field(Roles).item(index)?)? {
+                Ok(value) => value,
+                Err(refusal) => {
+                    dropped.push((role, slot, refusal));
+                    continue;
+                }
+            };
             if let (Some(alternate), CandidateSlot::Literal { text, citation }) =
                 (alternates.remove(&index), &mut value)
             {
@@ -553,10 +600,7 @@ impl Fact {
                     *text = alternate;
                 }
             }
-            let declared_slot = declared
-                .and_then(|definition| definition.roles.iter().find(|binding| binding.name == role))
-                .map(|role| role.structural_slot());
-            let field = bind_role(role, value, &mut occupied, declared_slot);
+            let field = bind_role(role, value, &mut occupied, slot);
             if matches!(
                 field.slot(),
                 StructuralSlot::Location
@@ -569,44 +613,30 @@ impl Fact {
                 roles.push(field);
             }
         }
-        let mut quantities = self
-            .circumstances
+        let mut quantities = bound_circumstances
             .iter()
-            .filter(|slot| is_quantity(&slot.kind));
+            .filter(|(kind, _, _)| is_quantity(kind));
         let target = if quantities.next().is_some() && quantities.next().is_none() {
-            self.circumstances
+            bound_circumstances
                 .iter()
-                .find(|slot| slot.kind.as_ref() == "quantity_of")
-                .and_then(|slot| match &slot.surface {
-                    Surface::Value(role) if !role.trim().is_empty() => Some(role.clone()),
+                .find_map(|(kind, _, value)| match value {
+                    CandidateSlot::Literal {
+                        text,
+                        citation: CandidateCitation::Inferred,
+                    } if kind.as_ref() == "quantity_of" && !text.trim().is_empty() => {
+                        Some(text.clone())
+                    }
                     _ => None,
                 })
         } else {
             None
         };
-        let circumstances_path = path.field(Circumstances);
-        let target_span = self
-            .circumstances
+        let target_span = bound_circumstances
             .iter()
-            .enumerate()
-            .find(|(_, slot)| slot.kind.as_ref() == "quantity_referent")
-            .and_then(|(index, slot)| match &slot.surface {
-                Surface::Quote(quote) => Some((index, quote.as_ref())),
-                Surface::Value(_) => None,
-            })
-            .map(|(index, quote)| {
-                let path = circumstances_path.item(index)?.field(Quote);
-                evidence
-                    .locator
-                    .locate(quote, &evidence.scopes)
-                    .map(|found| CitationRef::Text(found.span()))
-                    .map_err(|reason| path.refuse(reason))
-            })
-            .transpose()?;
+            .find(|(kind, _, _)| kind.as_ref() == "quantity_referent")
+            .and_then(|(_, _, value)| value.citation());
         let mut bound_quantity = false;
-        for (index, Circumstance { kind, surface }) in self.circumstances.into_iter().enumerate() {
-            let slot_path = circumstances_path.item(index)?;
-            let value = surface.bind(&mut evidence, slot_path)?;
+        for (kind, slot_path, value) in bound_circumstances {
             if is_quantity(&kind) {
                 if let Some(quantity) = fact_quantity::bind(
                     &kind,
@@ -623,21 +653,15 @@ impl Fact {
                     continue;
                 }
             }
-            let field = match kind.as_ref() {
-                "location" | "place" => Some(StructuralSlot::Location),
-                "manner" => Some(StructuralSlot::Manner),
-                "condition" => Some(StructuralSlot::Condition),
-                _ => None,
-            };
-            if let Some(slot) = field {
-                circumstances.push(CandidateRole::Slot { slot, value });
-            } else if matches!(kind.as_ref(), "reason" | "cause" | "purpose") {
-                circumstances.push(CandidateRole::Reason {
+            match circumstance_slot(&kind) {
+                StructuralSlot::Qualifiers => {
+                    roles.push(CandidateRole::Qualifier { label: kind, value })
+                }
+                StructuralSlot::Reason => circumstances.push(CandidateRole::Reason {
                     value,
                     purpose: Some(kind.as_ref() == "purpose"),
-                });
-            } else {
-                roles.push(CandidateRole::Qualifier { label: kind, value });
+                }),
+                slot => circumstances.push(CandidateRole::Slot { slot, value }),
             }
         }
         if bound_quantity && target.is_some() {
@@ -654,6 +678,27 @@ impl Fact {
                 .map_err(|reason| time_path.refuse(reason))?,
             )),
         });
+        for (label, slot, refusal) in dropped {
+            let required = declared.and_then(|definition| {
+                definition.roles.iter().find(|role| {
+                    role.multiplicity == RoleMultiplicity::Required
+                        && (role.name == label
+                            || slot != StructuralSlot::Qualifiers && slot == role.structural_slot())
+                })
+            });
+            if let Some(required) = required {
+                let has_filler = roles.iter().chain(&circumstances).any(|field| match field {
+                    CandidateRole::Qualifier { label, .. } => {
+                        required.structural_slot() == StructuralSlot::Qualifiers
+                            && required.name == *label
+                    }
+                    field => field.slot() == required.structural_slot(),
+                });
+                if !has_filler {
+                    return Err(refusal);
+                }
+            }
+        }
         let candidate = AssertionCandidate::new(AssertionCandidateParts {
             id,
             text: text.into(),
@@ -753,34 +798,29 @@ fn is_quantity(kind: &str) -> bool {
     matches!(kind, "quantity" | "measurement" | "derived_quantity") || kind.contains("duration")
 }
 
-fn bind_role(
-    label: Box<str>,
-    value: CandidateSlot,
-    occupied: &mut HashSet<StructuralSlot>,
-    declared: Option<StructuralSlot>,
-) -> CandidateRole {
-    let slot = match label.as_ref() {
+fn circumstance_slot(kind: &str) -> StructuralSlot {
+    match kind {
+        "location" | "place" => StructuralSlot::Location,
+        "manner" => StructuralSlot::Manner,
+        "condition" => StructuralSlot::Condition,
+        "reason" | "cause" | "purpose" => StructuralSlot::Reason,
+        _ => StructuralSlot::Qualifiers,
+    }
+}
+
+fn role_slot(label: &str, declared: Option<StructuralSlot>) -> StructuralSlot {
+    match label {
         "subject" => StructuralSlot::Subject,
         "object" => StructuralSlot::Object,
         "recipient" => StructuralSlot::Recipient,
         "participant" | "co_participant" => StructuralSlot::Participant,
         "origin" | "from" => StructuralSlot::Origin,
         "destination" | "to" => StructuralSlot::Destination,
-        "content" if occupied.insert(StructuralSlot::Content) => {
-            return CandidateRole::Content {
-                value,
-                question: None,
-            }
-        }
+        "content" => StructuralSlot::Content,
         _ => match declared {
-            Some(StructuralSlot::Reason) => {
-                return CandidateRole::Reason {
-                    value,
-                    purpose: None,
-                }
-            }
             Some(
-                slot @ (StructuralSlot::Subject
+                slot @ (StructuralSlot::Reason
+                | StructuralSlot::Subject
                 | StructuralSlot::Object
                 | StructuralSlot::Recipient
                 | StructuralSlot::Participant
@@ -790,13 +830,33 @@ fn bind_role(
                 | StructuralSlot::Manner
                 | StructuralSlot::Condition),
             ) => slot,
-            _ => return CandidateRole::Qualifier { label, value },
+            _ => StructuralSlot::Qualifiers,
         },
-    };
-    if slot.is_single() && !occupied.insert(slot) {
-        CandidateRole::Qualifier { label, value }
-    } else {
-        CandidateRole::Slot { slot, value }
+    }
+}
+
+fn bind_role(
+    label: Box<str>,
+    value: CandidateSlot,
+    occupied: &mut HashSet<StructuralSlot>,
+    slot: StructuralSlot,
+) -> CandidateRole {
+    match slot {
+        StructuralSlot::Content if occupied.insert(slot) => CandidateRole::Content {
+            value,
+            question: None,
+        },
+        StructuralSlot::Reason => CandidateRole::Reason {
+            value,
+            purpose: None,
+        },
+        StructuralSlot::Content | StructuralSlot::Qualifiers => {
+            CandidateRole::Qualifier { label, value }
+        }
+        slot if slot.is_single() && !occupied.insert(slot) => {
+            CandidateRole::Qualifier { label, value }
+        }
+        slot => CandidateRole::Slot { slot, value },
     }
 }
 

@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::nodes::assertion_derivation::{
-    AssertionSchema, CandidateEntityRef, CandidateOutcome, CandidateSlot, CandidateSourceRole,
-    ComposeLimits, ComposeReason, ComposedAssertions, DetectedMatch, DetectionLabel,
+    AdmissionDiagnosticKind, AssertionSchema, CandidateEntityRef, CandidateOutcome, CandidateSlot,
+    CandidateSourceRole, ComposeLimits, ComposedAssertions, DetectedMatch, DetectionLabel,
     DetectionLabelGroup, DetectionLabelId, LabelGroupKind, SchemaGenerationId, SchemaViewLimits,
 };
 use brain_core::nodes::{
@@ -210,7 +210,7 @@ fn quote_evidence_preserves_actor_reporter_and_event_time() {
 }
 
 #[test]
-fn missing_role_quote_gets_a_receipt_while_other_facts_survive() {
+fn missing_role_quote_preserves_its_receipt_when_duplicate_facts_merge() {
     let text = "Alice catalogued amber.";
     let valid = fact(text, "Zoë");
     let mut invalid = valid.clone();
@@ -220,10 +220,12 @@ fn missing_role_quote_gets_a_receipt_while_other_facts_survive() {
         records.as_slice()[0].outcome,
         CandidateOutcome::Decoded(_)
     ));
-    assert!(matches!(
-        records.as_slice()[1].outcome,
-        CandidateOutcome::Rejected(refusal) if refusal.reason() == ComposeReason::QuoteNotFound
-    ));
+    assert_eq!(records.as_slice().len(), 1);
+    assert_eq!(records.diagnostics().len(), 1);
+    let receipt = records.diagnostics()[0];
+    assert_eq!(receipt.ordinal, records.as_slice()[0].ordinal);
+    assert_eq!(receipt.kind, AdmissionDiagnosticKind::SlotQuoteNotFound);
+    assert_eq!(receipt.path.unwrap().to_string(), "facts[1].roles[0].quote");
 }
 
 #[test]

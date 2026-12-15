@@ -1197,6 +1197,8 @@ enum AdmissionDiagnosticKindCodec {
     DeclaredValueMismatch,
     MissingTimeAnchor,
     UnresolvedTimeAnchor,
+    SlotQuoteNotFound,
+    SlotQuoteAmbiguous,
 }
 
 /// Native provenance and creation time carried separately from memory text.

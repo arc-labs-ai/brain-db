@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
 use brain_core::nodes::assertion_derivation::{
-    AssertionSchema, ComposeLimits, SchemaGenerationId, SchemaViewLimits,
+    AssertionRole, AssertionRoleBinding, AssertionSchema, ComposeLimits, SchemaGenerationId,
+    SchemaViewLimits,
 };
 use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts, Zone};
 use brain_core::time::{TimePoint, TimePrecision, ZoneOffset};
@@ -21,13 +22,35 @@ fn fact(quote: &str) -> Value {
 }
 
 fn fixture(text: &str, document: Value) -> ComposedAssertions {
+    fixture_with_roles(text, document, Box::default())
+}
+
+fn fixture_with_roles(
+    text: &str,
+    document: Value,
+    roles: Box<[AssertionRole]>,
+) -> ComposedAssertions {
+    let predicates = if roles.is_empty() {
+        Box::default()
+    } else {
+        vec![AssertionPredicateDef {
+            id: brain_core::PredicateId::from(1),
+            key: "arrive".into(),
+            description: Some("reach a place".into()),
+            aliases: Box::default(),
+            roles,
+            kinds: vec![AssertionKind::Event].into_boxed_slice(),
+            relation: None,
+        }]
+        .into_boxed_slice()
+    };
     let schema = AssertionSchema::new(
         SchemaGenerationId::from_bytes([9; 32]),
         Box::default(),
-        Box::default(),
+        predicates,
         SchemaViewLimits {
-            max_entries: 0,
-            max_text_bytes: 0,
+            max_entries: 8,
+            max_text_bytes: 512,
         },
     )
     .unwrap();
@@ -364,15 +387,138 @@ fn a_bad_time_value_names_the_value_field() {
 }
 
 #[test]
-fn an_unfound_role_quote_names_the_original_role_index() {
-    let mut row = fact("Ana arrived");
-    row["roles"] = json!([{"role": "subject", "quote": "Ana"}, {"role": "object", "quote": "Pat"}]);
-    let output = fixture("Ana arrived", json!({"assertions": [row]}));
-    assert_refusal(
-        &output,
-        0,
-        ComposeReason::QuoteNotFound,
-        "facts[0].roles[1].quote",
+fn bad_optional_role_quotes_keep_the_fact_with_typed_downgrades() {
+    for (quote, kind) in [
+        ("Ana", AdmissionDiagnosticKind::SlotQuoteAmbiguous),
+        ("Pat", AdmissionDiagnosticKind::SlotQuoteNotFound),
+    ] {
+        let output = role_quote_fixture(quote, RoleMultiplicity::Optional);
+        let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+            panic!("a valid fact survives a bad optional filler");
+        };
+        assert_eq!(candidate.parts().roles.len(), 1);
+        assert_eq!(candidate.parts().roles[0].slot(), StructuralSlot::Subject);
+        assert_eq!(output.diagnostics().len(), 1);
+        let diagnostic = output.diagnostics()[0];
+        assert_eq!(diagnostic.kind, kind);
+        assert_eq!(diagnostic.ordinal, 1);
+        assert_eq!(
+            diagnostic.path.unwrap().to_string(),
+            "facts[0].roles[1].quote"
+        );
+    }
+}
+
+#[test]
+fn bad_required_role_quotes_refuse_the_fact() {
+    for (quote, reason) in [
+        ("Ana", ComposeReason::QuoteAmbiguous),
+        ("Pat", ComposeReason::QuoteNotFound),
+    ] {
+        let output = role_quote_fixture(quote, RoleMultiplicity::Required);
+        assert_refusal(&output, 0, reason, "facts[0].roles[1].quote");
+    }
+}
+
+#[test]
+fn aliases_for_required_slots_cannot_lose_their_only_filler() {
+    let text = "Ana arrived.";
+    for (field, label_field, label, name, slot) in [
+        ("roles", "role", "from", "origin", StructuralSlot::Origin),
+        (
+            "circumstances",
+            "kind",
+            "place",
+            "location",
+            StructuralSlot::Location,
+        ),
+    ] {
+        let mut row = fact(text);
+        row[field] = json!([{(label_field): label, "quote": "elsewhere"}]);
+        let output = fixture_with_roles(
+            text,
+            json!({"assertions": [row]}),
+            Box::new([AssertionRole {
+                name: name.into(),
+                multiplicity: RoleMultiplicity::Required,
+                value_kinds: Box::new([RoleValueKind::Scalar(
+                    brain_core::nodes::assertion_derivation::ScalarKind::Text,
+                )]),
+                binding: Some(AssertionRoleBinding {
+                    slot,
+                    quantity_of: None,
+                }),
+            }]),
+        );
+        assert_refusal(
+            &output,
+            0,
+            ComposeReason::QuoteNotFound,
+            &format!("facts[0].{field}[0].quote"),
+        );
+    }
+}
+
+fn role_quote_fixture(quote: &str, multiplicity: RoleMultiplicity) -> ComposedAssertions {
+    let mut row = fact("Ana and Ana waited.");
+    row["roles"] = json!([
+        {"role": "subject", "value": "Ana"},
+        {"role": "object", "quote": quote}
+    ]);
+    fixture_with_roles(
+        "Ana and Ana waited.",
+        json!({"assertions": [row]}),
+        Box::new([AssertionRole {
+            name: "object".into(),
+            multiplicity,
+            value_kinds: Box::new([RoleValueKind::Scalar(
+                brain_core::nodes::assertion_derivation::ScalarKind::Text,
+            )]),
+            binding: Some(AssertionRoleBinding {
+                slot: StructuralSlot::Object,
+                quantity_of: None,
+            }),
+        }]),
+    )
+}
+
+#[test]
+fn bad_circumstance_quotes_keep_the_fact_with_the_original_path() {
+    let mut row = fact("Ana waited there and then stood there.");
+    row["circumstances"] = json!([
+        {"kind": "location", "quote": "there"},
+        {"kind": "duration", "quote": "two minutes"},
+    ]);
+    let output = fixture(
+        "Ana waited there and then stood there.",
+        json!({"assertions": [row]}),
+    );
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+        panic!("a valid fact survives bad circumstance quotes");
+    };
+    assert!(candidate.parts().roles.is_empty());
+    assert_eq!(candidate.parts().circumstances.len(), 1);
+    assert_eq!(
+        candidate.parts().circumstances[0].slot(),
+        StructuralSlot::Time
+    );
+    let receipts: Vec<_> = output
+        .diagnostics()
+        .iter()
+        .map(|row| (row.kind, row.path.unwrap().to_string()))
+        .collect();
+    assert_eq!(
+        receipts,
+        [
+            (
+                AdmissionDiagnosticKind::SlotQuoteAmbiguous,
+                "facts[0].circumstances[0].quote".into()
+            ),
+            (
+                AdmissionDiagnosticKind::SlotQuoteNotFound,
+                "facts[0].circumstances[1].quote".into()
+            ),
+        ]
     );
 }
 
@@ -573,11 +719,15 @@ fn compose_repeated_role_quote_outside_fact_scope_is_ambiguous() {
         let mut row = fact("the motor stopped");
         row["roles"] = json!([{"role": "subject", "quote": "Élan Rao"}]);
         let output = fixture(text, json!({"assertions": [row]}));
-        assert_refusal(
-            &output,
-            0,
-            ComposeReason::QuoteAmbiguous,
-            "facts[0].roles[0].quote",
+        let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+            panic!("a bad optional quote cannot refuse the fact");
+        };
+        assert!(candidate.parts().roles.is_empty());
+        let diagnostic = output.diagnostics()[0];
+        assert_eq!(diagnostic.kind, AdmissionDiagnosticKind::SlotQuoteAmbiguous);
+        assert_eq!(
+            diagnostic.path.unwrap().to_string(),
+            "facts[0].roles[0].quote"
         );
     }
 }

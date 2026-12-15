@@ -713,6 +713,7 @@ reason_tags!(diagnostic_tag, read_diagnostic, AdmissionDiagnosticKind, "admissio
     3 => UnresolvedTimeAnchor,
     4 => StringifiedFieldRepaired, 5 => QuoteNormalized, 6 => MissingFactLink,
     7 => AmbiguousFactLink, 8 => SelfFactLink, 9 => InvalidFactLink,
+    10 => SlotQuoteNotFound, 11 => SlotQuoteAmbiguous,
 );
 
 fn write_compose_reason(out: &mut Writer, reason: ComposeReason) -> CodecResult<()> {
@@ -1532,7 +1533,20 @@ mod tests {
                 )),
             }],
             vec![],
-            vec![diagnostic, diagnostic],
+            vec![
+                diagnostic,
+                diagnostic,
+                AdmissionDiagnostic {
+                    ordinal: 1,
+                    kind: AdmissionDiagnosticKind::SlotQuoteAmbiguous,
+                    path: Some("facts[0].roles[0].quote".parse().unwrap()),
+                },
+                AdmissionDiagnostic {
+                    ordinal: 1,
+                    kind: AdmissionDiagnosticKind::SlotQuoteNotFound,
+                    path: Some("facts[0].roles[1].quote".parse().unwrap()),
+                },
+            ],
         )
         .unwrap();
         let receipt = DerivationReceipt::new(

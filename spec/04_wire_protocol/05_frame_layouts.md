@@ -990,6 +990,12 @@ can be unavailable while compose and admission complete.
 | `compose` | `used` and `unused` finding IDs, and `outcomes` by candidate `ordinal` with a decoded or typed rejected outcome. |
 | `admit` | `outcomes` by candidate `ordinal` with an admitted scoped assertion ID or typed drop reason, `downgrades` by candidate ordinal, structural `slot` and `filler` ordinal with a typed reason, and `diagnostics` for admission findings. |
 
+When a role or circumstance quote cannot be located, the admission diagnostics
+carry `slot_quote_not_found` or `slot_quote_ambiguous` and the original quote
+field path. A surviving fact omits that filler. Losing a required filler
+refuses the fact with the corresponding compose reason and path.
+
+
 The ENCODE receipt uses maps with `rows` (at most 64), `total` and
 `returned` (u32). `returned` equals the array length. Inspect uses the same
 stage and row variants with [page maps](#63-memory_inspect_resp-0xa8).

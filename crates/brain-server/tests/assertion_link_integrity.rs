@@ -884,9 +884,8 @@ async fn a_rejected_fact_does_not_drop_its_reporting_chain_or_hide_its_orphan() 
             {"relation": "content_of", "target": "report"},
             {"relation": "supports", "target": "rejected"}
         ]);
-        let mut rejected = clause("The vendor changed the seal", "changed");
+        let mut rejected = clause("The vendor changed the missing valve", "changed");
         rejected["id"] = json!("rejected");
-        rejected["roles"] = json!([{"role": "subject", "quote": "no such vendor"}]);
         let mut orphan = clause("Sam suspected a leak", "suspected");
         orphan["links"] = json!([{"relation": "content_of", "target": "rejected"}]);
         vec![report, stoppage, rejected, orphan]

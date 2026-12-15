@@ -305,10 +305,7 @@ async fn quantity_rejects_bad_subset_reference() {
         ("first member of cycle", admitted(8)),
         ("second member of cycle", admitted(9)),
         ("reversed range", rejected(ComposeReason::MalformedQuantity)),
-        (
-            "missing Unicode value quote",
-            rejected(ComposeReason::QuoteNotFound),
-        ),
+        ("missing optional Unicode value quote", admitted(11)),
         ("ordinary fact without an amount", admitted(12)),
     ];
     for count in [
@@ -345,7 +342,18 @@ async fn quantity_rejects_bad_subset_reference() {
     for row in &view.assertions()[1..9] {
         assert!(inspected_quantity(row).0.subset_of.is_none());
     }
-    assert_eq!(view.assertions.total(), 10);
+    assert!(diagnostics.rows().iter().any(|row| {
+        row.0.ordinal == 11
+            && row.0.kind == AdmissionDiagnosticKind::SlotQuoteNotFound
+            && row.0.path == Some("facts[10].circumstances[0].quote".parse().unwrap())
+    }));
+    let missing_quantity = &view.assertions()[9];
+    assert_eq!(missing_quantity.assertion_id.ordinal(), 11);
+    assert!(missing_quantity
+        .circumstances()
+        .iter()
+        .all(|filler| filler.slot != StructuralSlot::Quantity));
+    assert_eq!(view.assertions.total(), 11);
     assert!(view.assertions.next().is_none());
     server.stop().await;
 }
