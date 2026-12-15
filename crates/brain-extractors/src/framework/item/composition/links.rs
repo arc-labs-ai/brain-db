@@ -7,6 +7,8 @@ use brain_core::nodes::assertion_derivation::{AssertionCandidate, CandidateLink,
 use brain_core::nodes::{LinkKind, Question, StructuralSlot};
 use std::collections::HashMap;
 
+pub const QUANTITY_SUBSET: &str = "subset_of";
+
 pub fn bind(
     input: ComposeInput<'_>,
     candidates: &mut [ComposedCandidate],
@@ -18,9 +20,6 @@ pub fn bind(
         let mut bound = Vec::new();
         let path = fact_path(index as u32).field(Links);
         for (link_index, link) in links.into_iter().enumerate() {
-            if link.relation.as_ref() == "subset_of" {
-                continue;
-            }
             let CandidateOutcome::Decoded(source) = &candidates[index].outcome else {
                 break;
             };
@@ -43,6 +42,7 @@ pub fn bind(
                 path: Some(path),
             };
             match (relation, target) {
+                (Some(Relation::QuantitySubset), _) => continue,
                 (None, _) => diagnostics.push(diagnostic(
                     AdmissionDiagnosticKind::InvalidFactLink,
                     field.field(FactField::Relation),
@@ -171,6 +171,7 @@ fn resolve<'a>(
 
 enum Relation {
     Link(LinkKind),
+    QuantitySubset,
     Proposition {
         slot: StructuralSlot,
         question: Option<Question>,
@@ -178,49 +179,102 @@ enum Relation {
     },
 }
 
-impl Relation {
-    fn parse(label: &str) -> Option<Self> {
-        use StructuralSlot::*;
-        let link = match label {
-            "corrects" => LinkKind::Corrects,
-            "exception_to" => LinkKind::ExceptionTo,
-            "instead_of" => LinkKind::InsteadOf,
-            "part_of" => LinkKind::PartOf,
-            "supports" => LinkKind::Supports,
-            _ => {
-                let (slot, question, inverse) = match label {
-                    "content" => (Content, None, false),
-                    "content_of" | "within_content_of" => (Content, None, true),
-                    "condition" => (Condition, None, false),
-                    "reason" => (Reason, None, false),
-                    "whether" => (Content, Some(Question::Whether), false),
-                    _ => {
-                        let asked = match label.strip_prefix("which_")? {
-                            "subject" => Subject,
-                            "object" => Object,
-                            "recipient" => Recipient,
-                            "participant" => Participant,
-                            "content" => Content,
-                            "origin" => Origin,
-                            "destination" => Destination,
-                            "location" => Location,
-                            "time" => Time,
-                            "reason" => Reason,
-                            "manner" => Manner,
-                            "condition" => Condition,
-                            "quantity" => Quantity,
-                            _ => return None,
-                        };
-                        (Content, Some(Question::Which(asked)), false)
-                    }
-                };
-                return Some(Self::Proposition {
-                    slot,
-                    question,
-                    inverse,
-                });
+macro_rules! offered_relations {
+    ($($label:tt => $relation:expr),+ $(,)?) => {
+        fn parse(label: &str) -> Option<Self> {
+            match label {
+                $($label => Some($relation),)+
+                "within_content_of" => Self::parse("content_of"),
+                _ => None,
             }
-        };
-        Some(Self::Link(link))
+        }
+
+        #[cfg(test)]
+        const OFFERED: &[&str] = &[$($label,)+];
+    };
+}
+
+impl Relation {
+    offered_relations! {
+        "corrects" => Self::Link(LinkKind::Corrects),
+        "exception_to" => Self::Link(LinkKind::ExceptionTo),
+        "instead_of" => Self::Link(LinkKind::InsteadOf),
+        "part_of" => Self::Link(LinkKind::PartOf),
+        "supports" => Self::Link(LinkKind::Supports),
+        QUANTITY_SUBSET => Self::QuantitySubset,
+        "content" => Self::proposition(StructuralSlot::Content, None, false),
+        "content_of" => Self::proposition(StructuralSlot::Content, None, true),
+        "condition" => Self::proposition(StructuralSlot::Condition, None, false),
+        "reason" => Self::proposition(StructuralSlot::Reason, None, false),
+        "whether" => Self::proposition(StructuralSlot::Content, Some(Question::Whether), false),
+        "which_subject" => Self::which(StructuralSlot::Subject),
+        "which_object" => Self::which(StructuralSlot::Object),
+        "which_recipient" => Self::which(StructuralSlot::Recipient),
+        "which_participant" => Self::which(StructuralSlot::Participant),
+        "which_content" => Self::which(StructuralSlot::Content),
+        "which_origin" => Self::which(StructuralSlot::Origin),
+        "which_destination" => Self::which(StructuralSlot::Destination),
+        "which_location" => Self::which(StructuralSlot::Location),
+        "which_time" => Self::which(StructuralSlot::Time),
+        "which_reason" => Self::which(StructuralSlot::Reason),
+        "which_manner" => Self::which(StructuralSlot::Manner),
+        "which_condition" => Self::which(StructuralSlot::Condition),
+        "which_quantity" => Self::which(StructuralSlot::Quantity),
+    }
+
+    fn proposition(slot: StructuralSlot, question: Option<Question>, inverse: bool) -> Self {
+        Self::Proposition {
+            slot,
+            question,
+            inverse,
+        }
+    }
+
+    fn which(slot: StructuralSlot) -> Self {
+        Self::proposition(StructuralSlot::Content, Some(Question::Which(slot)), false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framework::item::composition::{response_schema, schema_validation};
+    use serde_json::json;
+
+    #[test]
+    fn compose_link_schema_exposes_each_decodable_relation_once() {
+        let relation_schema = &response_schema()["$defs"]["link"]["properties"]["relation"];
+        let mut labels: Vec<_> = relation_schema["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| label.as_str().unwrap())
+            .collect();
+        let mut offered = Relation::OFFERED.to_vec();
+        labels.sort_unstable();
+        offered.sort_unstable();
+        assert_eq!(labels, offered);
+        for label in labels {
+            assert!(Relation::parse(label).is_some(), "{label}");
+        }
+    }
+
+    #[test]
+    fn compose_link_shape_leaves_relation_labels_to_the_binder() {
+        let schema = &response_schema()["$defs"]["link"];
+        let path = fact_path(0).field(Links).item(0).unwrap();
+        for label in ["within_content_of", "correction"] {
+            let mut value = json!({"relation": label, "target": "parent"});
+            schema_validation::check(schema, &mut value, path, false, &mut None).unwrap();
+        }
+        assert!(matches!(
+            Relation::parse("within_content_of"),
+            Some(Relation::Proposition {
+                slot: StructuralSlot::Content,
+                question: None,
+                inverse: true,
+            })
+        ));
+        assert!(Relation::parse("correction").is_none());
     }
 }

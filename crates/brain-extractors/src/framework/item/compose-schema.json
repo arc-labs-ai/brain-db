@@ -267,7 +267,33 @@
       "properties": {
         "relation": {
           "type": "string",
-          "description": "Use content, condition, or reason for a nested proposition. For a nested question use whether, or which_ followed by the structural slot it asks for (for example which_subject). The target is the local id of the nested proposition."
+          "enum": [
+            "corrects",
+            "exception_to",
+            "instead_of",
+            "part_of",
+            "supports",
+            "subset_of",
+            "content",
+            "content_of",
+            "condition",
+            "reason",
+            "whether",
+            "which_subject",
+            "which_object",
+            "which_recipient",
+            "which_participant",
+            "which_content",
+            "which_origin",
+            "which_destination",
+            "which_location",
+            "which_time",
+            "which_reason",
+            "which_manner",
+            "which_condition",
+            "which_quantity"
+          ],
+          "description": "Point to the linked fact's id. This fact corrects the target, is an exception to it, replaces it, is part of it, or supplies evidence for it (corrects, exception_to, instead_of, part_of, supports). Use subset_of from a measured subset to its total. For nested propositions use content for what is conveyed, condition for when the fact applies, or reason for why it holds. Use content_of from the nested content to its parent. Use whether for a yes/no question or which_<slot> for a question asking for that slot's value in the target proposition."
         },
         "target": {
           "type": "string"

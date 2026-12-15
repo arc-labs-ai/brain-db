@@ -86,6 +86,10 @@ pub fn check(
         for (name, value) in fields.iter_mut() {
             if let Some(child) = properties.get(name) {
                 let field = FactField::from_name(name).expect("embedded compose property");
+                // The link binder owns relation aliases and invalid-link diagnostics.
+                if field == FactField::Relation && value.is_string() {
+                    continue;
+                }
                 check(child, value, path.field(field), true, repairs)?;
             }
         }

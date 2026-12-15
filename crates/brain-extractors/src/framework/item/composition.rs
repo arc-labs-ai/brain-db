@@ -160,7 +160,7 @@ pub fn decode(
         let mut subsets = links
             .iter()
             .enumerate()
-            .filter(|(_, link)| link.relation.as_ref() == "subset_of");
+            .filter(|(_, link)| link.relation.as_ref() == links::QUANTITY_SUBSET);
         let subset = subsets.next();
         if let Some((link_index, link)) = subset {
             let path = fact_path(index as u32)
