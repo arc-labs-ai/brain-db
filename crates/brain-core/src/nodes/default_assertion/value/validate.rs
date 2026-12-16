@@ -16,6 +16,14 @@ use super::{
     QuantityUnit, QuantityValue, Value,
 };
 
+/// The base form of the association sense: the name of the system schema's generic
+/// association relation type.
+const ASSOCIATION_BASE_FORM: &str = "related_to";
+/// The definition of the association sense.
+const ASSOCIATION_DEFINITION: &str = "be associated in a way the source does not state";
+/// The association sense cites no wording, so it has no language.
+const ASSOCIATION_LANG: &str = "und";
+
 const MAX_ENTITY_ALIASES: usize = 32;
 const MAX_LANGUAGE_BYTES: usize = 256;
 const MAX_DECIMAL_BYTES: usize = 64;
@@ -88,6 +96,37 @@ impl Predicate {
         };
         predicate.validate_for_text(memory_text)?;
         Ok(predicate)
+    }
+
+    /// The sense of an association the source states without a predicate: two named
+    /// referents joined inside one noun phrase (a possessive, compound, modifier or
+    /// appositive). It asserts only that the participants are related, never how; it cites
+    /// no predicate wording and belongs to no language.
+    ///
+    /// - Chat "Leah's bakery Rise and Crumb opened" → `Leah related_to Rise and Crumb`, not
+    ///   `Leah owns Rise and Crumb`.
+    /// - Flight log "Acme flight 12 landed" → `Acme related_to flight 12`, not
+    ///   `Acme operates flight 12`.
+    /// - Legal filing "the Northwind Holdings Vega lease expired" → `Northwind Holdings
+    ///   related_to Vega lease`.
+    #[must_use]
+    pub fn association() -> Self {
+        Self {
+            base_form: ASSOCIATION_BASE_FORM.into(),
+            definition: ASSOCIATION_DEFINITION.into(),
+            text: None,
+            span: None,
+            lang: ASSOCIATION_LANG.into(),
+            resolution: PredicateResolution::Open,
+        }
+    }
+
+    /// Whether this is the [`Predicate::association`] sense.
+    #[must_use]
+    pub fn is_association(&self) -> bool {
+        self.span.is_none()
+            && &*self.base_form == ASSOCIATION_BASE_FORM
+            && &*self.definition == ASSOCIATION_DEFINITION
     }
 
     pub fn validate_for_text(&self, memory_text: &str) -> Result<(), ValueError> {

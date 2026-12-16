@@ -383,22 +383,29 @@ pub async fn compose_windows<F: Future<Output = ()>>(
             CandidateOutcome::Rejected(_) => None,
         })
     };
+    let modality = |ordinal: u32| {
+        decoded()
+            .find(|&(row, _)| row == ordinal)
+            .map(|(_, candidate)| candidate.parts().modality)
+    };
     let nested = nested_ordinals(
         decoded()
             .filter(|(_, candidate)| candidate.parts().nested)
             .map(|(ordinal, _)| ordinal),
         decoded().flat_map(|(parent, candidate)| {
+            let parts = candidate.parts();
+            let parent = (parent, parts.polarity, parts.modality);
             candidate
                 .fields()
                 .filter_map(move |field| match field.value() {
                     CandidateSlot::Assertion {
                         target: CandidateRef::Local(child),
                         ..
-                    } if field.slot().embeds_proposition() => Some(PropositionLink {
+                    } if field.slot().embeds_proposition() => Some(PropositionLink::new(
                         parent,
-                        slot: field.slot(),
-                        child: *child,
-                    }),
+                        field.slot(),
+                        (*child, modality(*child)?),
+                    )),
                     _ => None,
                 })
         }),

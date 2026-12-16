@@ -91,7 +91,7 @@ level.
 | Level | Stored assertion and retrieval |
 |---|---|
 | `declared` | Stores a matching active predicate ID, its sense and the bound role names and slots. A compatible declared relation projection takes precedence and uses the declared `from_role` and `to_role` in that order. Every other entity link of the subject projects a `brain:related_to` relation labelled with the predicate surface, definition and the link's role. The assertion remains available without an eligible typed edge. |
-| `open` | Stores the sense, text and citation, and all supported structural fillers. When a declaration fails to match the role or value shape, the receipt carries the mismatch. A non-nested assertion links its entity `subject` to every entity filler of a participant slot (`object`, `recipient`, `participant`, `origin`, `destination`, a labelled qualifier naming a role such as `organization`, and `location`); a known entity merely named inside the quote (a `referent` qualifier) is a mention and links nothing. Each link projects a `brain:related_to` relation and a generic edge, both labelled with the predicate sense and the link's role. An entity `subject` with an entity, literal or quantity `object` also projects a statement under the space's open predicate for its sense (or under its property predicate when the assertion sets `property`). Without an `object`, the statement's value is the time the assertion cites: its normalized value when resolved (`2026-03-02`), otherwise the cited words (`9:30`); an assertion citing no time projects no statement. |
+| `open` | Stores the sense, text and citation, and all supported structural fillers. When a declaration fails to match the role or value shape, the receipt carries the mismatch. A non-nested assertion links its entity `subject` to every entity filler of a participant slot (`object`, `recipient`, `participant`, `origin`, `destination`, a labelled qualifier naming a role such as `organization`, and `location`); a known entity merely named inside the quote (a `referent` qualifier) is a mention and links nothing. Each link projects a `brain:related_to` relation and a generic edge, both labelled with the predicate sense and the link's role. An entity `subject` also projects a statement under the space's open predicate for its sense (or under its property predicate when the assertion sets `property`) whose value is the value the assertion states: its `destination`, else its `object`, else its `recipient` or `participant`, else its first stated quantity, else a qualifier time it fills as a value. Only when it states none of these is the value the time the assertion cites: its normalized value when resolved (`2026-03-02`), otherwise the cited words (`9:30`); an assertion citing no time projects no statement. An `origin` is never the value. |
 | `unstructured` | Stores the cited fragment with literal content, grounded `about` entities and the source's `created_at` when present. It remains searchable by text, entity and available source time. |
 
 Native graph and relation reads represent generic labels by structural slot
@@ -115,12 +115,13 @@ whatever verb stated it. The registry row is `brain:<stem>--<digest>` bound
 only in that space, with the digest over the normalized property name in a
 digest domain no sense shares, and the property name as its description. The
 first use declares the cardinality: a `one` property is stateful and
-volatile, a `many` property is neither. The statement's value is typed so
-that one value compares equal however the source wrote it: the assertion's
-object (an entity, a literal, or a quantity as its canonical amount — no `+`
-sign, no trailing fractional zeros — and its unit, `36.1 C`), else its first
-stated quantity in the same form, else the time the fact cites as its
-normalized value (`T09:30` for "the standup is at 9:30"). It is a standing claim (statement kind `Fact`, even for an
+volatile, a `many` property is neither. The statement's value is the value
+the assertion states (its destination, object, recipient or participant, first
+stated quantity, or a qualifier time, in that order), else the time the fact
+cites as its normalized value (`T09:30` for "the standup is at 9:30"). The
+value is typed so that one value compares equal however the source wrote it: a
+quantity reads as its canonical amount — no `+` sign, no trailing fractional
+zeros — and its unit (`36.1 C`). It is a standing claim (statement kind `Fact`, even for an
 event assertion) whose `valid_from` is the assertion's resolved start, or the
 memory's said-at when the resolved time is the said-at's own period at a
 coarser precision or when no time resolved; it carries no `valid_to` until a

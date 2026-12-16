@@ -715,11 +715,12 @@ pub struct AssertionCandidate {
 /// evidence (a detected referent, a listed name or a role the composer named)
 /// already names a referent inside it.
 ///
-/// The fact stands only when two non-overlapping arguments each name a
-/// referent; admission confirms the remaining arguments against the names the
-/// space already knows.
+/// The text states no predicate for such a fact, so it is only an association
+/// of its arguments. It stands only when two non-overlapping arguments each
+/// name a referent; admission confirms the remaining arguments against the
+/// names the space already knows.
 ///
-/// - Flight log "Acme flight 12 landed", both names known → `Acme operates flight 12` stands.
+/// - Flight log "Acme flight 12 landed", both names known → `Acme related_to flight 12` stands.
 /// - Clinical note "The patient's left knee is swollen" → `patient has left knee` is refused.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NounPhraseArguments(Box<[(Span, bool)]>);
@@ -889,13 +890,25 @@ impl AssertionCandidate {
         Ok(())
     }
 
-    /// Leaves a noun-phrase internal fact for admission to confirm its named
+    /// Records a noun-phrase internal fact as an association of its arguments:
+    /// the text states no predicate for it, so its composed predicate and
+    /// property give way to [`AssertionPredicate::association`], citing no
+    /// wording. Admission keeps it only when its arguments join two named
     /// referents.
-    pub fn defer_noun_phrase(&mut self, arguments: NounPhraseArguments) {
+    ///
+    /// - Chat "Leah's bakery Rise and Crumb opened", composed as `Leah owns Rise and Crumb`
+    ///   with property `business owned` → `Leah related_to Rise and Crumb`, no property.
+    pub fn associate_noun_phrase(&mut self, arguments: NounPhraseArguments) {
+        if let Some(predicate) = &mut self.parts.predicate {
+            predicate.sense = AssertionPredicate::association();
+            predicate.citation = None;
+        }
+        self.parts.property = None;
         self.noun_phrase = Some(arguments);
     }
 
-    /// The arguments of a noun-phrase internal fact compose could not confirm.
+    /// The arguments of a noun-phrase internal fact: an association admission
+    /// keeps only when they join two named referents.
     #[must_use]
     pub fn noun_phrase(&self) -> Option<&NounPhraseArguments> {
         self.noun_phrase.as_ref()

@@ -183,7 +183,7 @@ fn decode_document(
         .map(|finding| finding.span)
         .chain(names.iter().map(|name| name.span))
         .collect();
-    predication::defer_noun_phrase_decompositions(
+    predication::associate_noun_phrase_decompositions(
         input.memory_text(),
         &mut candidates,
         input.followup().map_or(&[], |followup| followup.prior),
