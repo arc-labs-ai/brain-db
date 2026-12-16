@@ -93,6 +93,7 @@ mod stats_rebuild;
 mod tests;
 mod transaction;
 mod usage;
+mod write_group;
 mod writes;
 #[cfg(test)]
 pub use tests::published_encode_fixture;
@@ -128,6 +129,7 @@ pub use statement_vectors::{
 #[cfg(test)]
 use transaction::transaction_authority;
 pub use usage::usage_batch_of_record;
+use write_group::WriteGroup;
 use writes::{Effect, LaneCtx, LaneReply, PendingWrite, SlotJob, SlotWrite, Staged, WriteEnv};
 
 /// Query admits a reader for a query and counts one read.
@@ -926,7 +928,8 @@ impl SpaceOperations {
         deadline: Option<Instant>,
     ) -> Result<J::Output, OpError> {
         let (reply, answer) = LaneReply::channel();
-        self.enqueue(key, LaneJob::Write(job.into_write(reply)), class, deadline)
+        let write = WriteGroup::of(job.into_write(reply));
+        self.enqueue(key, LaneJob::Write(write), class, deadline)
             .await?
             .answer(answer)
             .await
@@ -957,7 +960,7 @@ impl SpaceOperations {
 
     async fn run_lane_job(self: Arc<Self>, key: SlotKey, slot: Arc<Slot<LaneJob>>, job: LaneJob) {
         match job {
-            LaneJob::Write(write) => self.run_write(key, slot, write).await,
+            LaneJob::Write(group) => self.run_write(key, slot, group).await,
             LaneJob::Retire(retire) => self.run_retire(key, slot, retire).await,
             LaneJob::Stats(step) => step.run(slot).await,
         }
@@ -992,67 +995,190 @@ impl SpaceOperations {
         SlotKey::new(namespace, caller.space_id)
     }
 
-    /// One job on `slot`'s lane: stage it under the space's writer, append
-    /// its record, apply it, publish its effect, then answer it. A faulted
-    /// slot refuses the job.
-    async fn run_write(self: Arc<Self>, key: SlotKey, slot: Arc<Slot<LaneJob>>, write: SlotWrite) {
+    /// One group on `slot`'s lane: stage each of its writes in admission
+    /// order under the space's writer, log every record they yield in one
+    /// append that syncs once, apply them in LSN order, then publish each
+    /// write's effect and answer it. No write is answered before its record
+    /// is durable. A faulted slot refuses the group.
+    ///
+    /// A write that faults the space while staging ends the group: the
+    /// writes staged ahead of it are still logged and applied, then it is
+    /// answered with the fault and the writes behind it are refused. A write
+    /// whose apply fails faults the space; the writes logged behind it are
+    /// answered faulted without being applied, and replay applies them in
+    /// LSN order.
+    async fn run_write(self: Arc<Self>, key: SlotKey, slot: Arc<Slot<LaneJob>>, group: WriteGroup) {
         let Some(published) = slot.published() else {
-            write.refuse(lane_refusal(&slot));
+            group.refuse_each(|| lane_refusal(&slot));
             return;
         };
         let Some(custody) = slot.with_ready(|ready| ready.custody().clone()) else {
-            write.refuse(lane_refusal(&slot));
+            group.refuse_each(|| lane_refusal(&slot));
             return;
         };
         let operations = Arc::clone(&self);
-        let staging = Arc::clone(&slot);
         let span = tracing::Span::current();
         let staged = glommio::executor()
             .spawn_blocking(move || {
-                span.in_scope(|| operations.stage_write(key, &staging, published, custody, write))
+                span.in_scope(|| operations.stage_group(key, published, custody, group))
             })
             .await;
-        let Some((held, record, pending, notifications)) = staged else {
-            return;
-        };
-        let is_encode = matches!(&pending, PendingWrite::Encode(..));
-        let can_project_memory =
-            !matches!(&pending, PendingWrite::Graph(..) | PendingWrite::Edit(..));
-        let derivation_record = matches!(&pending, PendingWrite::Derivations(..))
-            .then(|| SpaceDerivationPayload::decode(&record.payload));
-        let started = Instant::now();
-        let outcome = self.wal.append(record).await;
-        slot.lane().record_append(started.elapsed());
-        let mut stages = is_encode.then(encode::EncodeStages::wal_finished);
-        let appended = outcome.is_ok();
-        self.hold_after_sync(&outcome).await;
-        let operations = Arc::clone(&self);
-        let span = tracing::Span::current();
-        let ((held, effect, answer), observations, committed_at) = glommio::executor()
-            .spawn_blocking(move || {
-                let (result, observations) = capture(|| {
-                    span.in_scope(|| match pending {
-                        PendingWrite::Derivations(pending, reply) => {
-                            let ctx = held.ctx(key, operations.write_env());
-                            let (effect, result) = pending.finish(&ctx, outcome);
-                            (held, effect, AppliedReply::Derivations(reply, result))
-                        }
-                        pending => {
-                            let (held, effect, answer) =
-                                operations.finish_write(key, held, pending, outcome);
-                            (held, effect, AppliedReply::Ordinary(answer))
-                        }
-                    })
-                });
-                (result, observations, Instant::now())
-            })
-            .await;
-        let published = Arc::clone(&held.published);
-        let identity = published.identity();
-        drop(held);
-        if let Some(stages) = stages.as_mut().filter(|_| appended) {
-            stages.apply_finished();
+        let StagedGroup {
+            held,
+            writes,
+            stopped,
+        } = staged;
+        if let Some(held) = held {
+            if writes.is_empty() {
+                drop(held);
+            } else {
+                self.log_and_apply(key, &slot, held, writes).await;
+            }
         }
+        if let Some(stopped) = stopped {
+            stopped.settle(&self.registry, key, &slot);
+        }
+    }
+
+    /// Log `writes`' records in one append, apply them in LSN order, then
+    /// publish and answer each.
+    async fn log_and_apply(
+        self: &Arc<Self>,
+        key: SlotKey,
+        slot: &Arc<Slot<LaneJob>>,
+        held: LaneHold,
+        writes: Vec<StagedWrite>,
+    ) {
+        let mut records = Vec::with_capacity(writes.len());
+        let mut members = Vec::with_capacity(writes.len());
+        for StagedWrite {
+            record,
+            pending,
+            notifications,
+        } in writes
+        {
+            let derivation_record = matches!(&pending, PendingWrite::Derivations(..))
+                .then(|| SpaceDerivationPayload::decode(&record.payload));
+            records.push(record);
+            members.push(LoggedWrite {
+                pending,
+                notifications,
+                derivation_record,
+                outcome: Err(WalSinkError::Disconnected),
+            });
+        }
+        let started = Instant::now();
+        let logged = self.wal.append_many(records).await;
+        slot.lane().record_append(started.elapsed());
+        let count = members.len();
+        for (member, outcome) in members.iter_mut().zip(member_outcomes(logged, count)) {
+            member.outcome = outcome;
+        }
+        if let Some(first) = members.first() {
+            self.hold_after_sync(&first.outcome).await;
+        }
+        let stages: Vec<_> = members
+            .iter()
+            .map(|member| {
+                (matches!(&member.pending, PendingWrite::Encode(..)) && member.outcome.is_ok())
+                    .then(encode::EncodeStages::wal_finished)
+            })
+            .collect();
+        let operations = Arc::clone(self);
+        let span = tracing::Span::current();
+        let (published, applied) = glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| {
+                    let applied = operations.apply_group(key, &held, members);
+                    (Arc::clone(&held.published), applied)
+                })
+            })
+            .await;
+        let mut published = published;
+        for (applied, mut stages) in applied.into_iter().zip(stages) {
+            if let Some(stages) = stages.as_mut() {
+                stages.apply_finished();
+            }
+            self.publish_applied(key, slot, Arc::clone(&published), applied, stages)
+                .await;
+            if let Some(current) = slot.published() {
+                published = current;
+            }
+        }
+    }
+
+    /// Apply each logged write at its LSN, in LSN order. Once one faults the
+    /// space, every later write is answered faulted without being applied.
+    /// Blocking pool only.
+    fn apply_group(
+        &self,
+        key: SlotKey,
+        held: &LaneHold,
+        members: Vec<LoggedWrite>,
+    ) -> Vec<AppliedWrite> {
+        let mut applied = Vec::with_capacity(members.len());
+        let mut faulted = false;
+        for member in members {
+            let LoggedWrite {
+                pending,
+                notifications,
+                derivation_record,
+                outcome,
+            } = member;
+            let outcome = if faulted {
+                Err(WalSinkError::Internal(
+                    "a write logged ahead of this one in its group failed to apply".into(),
+                ))
+            } else {
+                outcome
+            };
+            let can_project_memory =
+                !matches!(&pending, PendingWrite::Graph(..) | PendingWrite::Edit(..));
+            let ((effect, answer), observations) = capture(|| match pending {
+                PendingWrite::Derivations(pending, reply) => {
+                    let ctx = held.ctx(key, self.write_env());
+                    let (effect, result) = pending.finish(&ctx, outcome);
+                    (effect, AppliedReply::Derivations(reply, result))
+                }
+                pending => {
+                    let (effect, answer) = self.finish_write(key, held, pending, outcome);
+                    (effect, AppliedReply::Ordinary(answer))
+                }
+            });
+            faulted |= matches!(&effect, Effect::Faulted { .. });
+            applied.push(AppliedWrite {
+                effect,
+                answer,
+                observations,
+                committed_at: Instant::now(),
+                notifications,
+                derivation_record,
+                can_project_memory,
+            });
+        }
+        applied
+    }
+
+    /// Publish one applied write's effect against `published`, the space as
+    /// it stood before the write, then answer it.
+    async fn publish_applied(
+        &self,
+        key: SlotKey,
+        slot: &Arc<Slot<LaneJob>>,
+        published: Arc<PublishedRead>,
+        applied: AppliedWrite,
+        mut stages: Option<encode::EncodeStages>,
+    ) {
+        let AppliedWrite {
+            effect,
+            answer,
+            observations,
+            committed_at,
+            notifications,
+            derivation_record,
+            can_project_memory,
+        } = applied;
+        let identity = published.identity();
         self.derivation_timing.measured(key, &observations);
         let applied = matches!(&effect, Effect::Applied { .. });
         match effect {
@@ -1147,7 +1273,7 @@ impl SpaceOperations {
                     self.watermark.commit(lsn.raw(), lsn.raw());
                 }
                 let fault = SlotFault::new(identity, fault.request_id(), fault.lsn());
-                self.registry.fault_slot(key, &slot, fault);
+                self.registry.fault_slot(key, slot, fault);
             }
         }
         if applied {
@@ -1414,51 +1540,67 @@ impl SpaceOperations {
             .await
     }
 
-    /// Stage `write` under the space's single writer. A write that yields a
-    /// WAL record returns it with what the lane holds until it finishes;
-    /// every other write is answered here, and one that faults the space
-    /// faults its slot. Blocking pool only.
-    fn stage_write(
+    /// Stage `group`'s writes in admission order under the space's single
+    /// writer. A write that yields a WAL record is kept, with what the lane
+    /// holds until it is applied; every other write is answered here. A
+    /// write that faults the space stops the group: it and the writes behind
+    /// it are settled once the writes staged ahead of it are applied. A
+    /// write refused the writer is answered, and the next write tries to take
+    /// it. Blocking pool only.
+    fn stage_group(
         &self,
         key: SlotKey,
-        slot: &Slot<LaneJob>,
         published: Arc<PublishedRead>,
         custody: custody::NamespaceCustody,
-        write: SlotWrite,
-    ) -> Option<(
-        LaneHold,
-        brain_storage::wal::WalRecord,
-        PendingWrite,
-        writes::LaneNotifications,
-    )> {
-        let held = match LaneHold::take(published, custody) {
-            Ok(held) => held,
-            Err(refusal) => {
-                write.refuse(refusal);
-                return None;
+        group: WriteGroup,
+    ) -> StagedGroup {
+        let mut held = None;
+        let mut staged = Vec::new();
+        let mut writes = group.into_writes().into_iter();
+        while let Some(write) = writes.next() {
+            let hold = match held.take() {
+                Some(hold) => hold,
+                None => match LaneHold::take(Arc::clone(&published), custody.clone()) {
+                    Ok(hold) => hold,
+                    Err(refusal) => {
+                        write.refuse(refusal);
+                        continue;
+                    }
+                },
+            };
+            let (outcome, notifications) = {
+                let mut ctx = hold.ctx(key, self.write_env());
+                let (outcome, observations) = capture(|| writes::stage(&mut ctx, write));
+                self.derivation_timing.measured(key, &observations);
+                (outcome, ctx.notifications())
+            };
+            match outcome {
+                Staged::Answered(answer) => answer.send(),
+                Staged::Faulted { fault, answer } => {
+                    let fault =
+                        SlotFault::new(hold.published.identity(), fault.request_id(), fault.lsn());
+                    return StagedGroup {
+                        held: Some(hold),
+                        writes: staged,
+                        stopped: Some(StoppedGroup {
+                            fault,
+                            answer,
+                            rest: writes.collect(),
+                        }),
+                    };
+                }
+                Staged::Append { record, pending } => staged.push(StagedWrite {
+                    record,
+                    pending,
+                    notifications,
+                }),
             }
-        };
-        let (staged, notifications) = {
-            let mut ctx = held.ctx(key, self.write_env());
-            let (staged, observations) = capture(|| writes::stage(&mut ctx, write));
-            self.derivation_timing.measured(key, &observations);
-            (staged, ctx.notifications())
-        };
-        match staged {
-            Staged::Answered(answer) => {
-                drop(held);
-                answer.send();
-                None
-            }
-            Staged::Faulted { fault, answer } => {
-                let identity = held.published.identity();
-                drop(held);
-                let fault = SlotFault::new(identity, fault.request_id(), fault.lsn());
-                self.registry.fault_slot(key, slot, fault);
-                answer.send();
-                None
-            }
-            Staged::Append { record, pending } => Some((held, record, pending, notifications)),
+            held = Some(hold);
+        }
+        StagedGroup {
+            held,
+            writes: staged,
+            stopped: None,
         }
     }
 
@@ -1467,15 +1609,12 @@ impl SpaceOperations {
     fn finish_write(
         &self,
         key: SlotKey,
-        held: LaneHold,
+        held: &LaneHold,
         pending: PendingWrite,
         outcome: Result<Lsn, WalSinkError>,
-    ) -> (LaneHold, Effect, writes::Answer) {
-        let (effect, answer) = {
-            let ctx = held.ctx(key, self.write_env());
-            writes::finish(&ctx, pending, outcome).into_parts()
-        };
-        (held, effect, answer)
+    ) -> (Effect, writes::Answer) {
+        let ctx = held.ctx(key, self.write_env());
+        writes::finish(&ctx, pending, outcome).into_parts()
     }
 
     fn write_env(&self) -> WriteEnv<'_> {
@@ -1503,11 +1642,11 @@ impl SpaceOperations {
     }
 }
 
-/// A foreground write, generation retirement, or stats continuation.
-/// The lane serialises these jobs for one resident generation.
+/// A group of foreground writes, a generation retirement, or a stats
+/// continuation. The lane orders these jobs for one resident generation.
 #[allow(clippy::large_enum_variant)]
 pub enum LaneJob {
-    Write(SlotWrite),
+    Write(WriteGroup),
     Retire(RetireJob),
     Stats(stats_rebuild::StatsStep),
 }
@@ -1515,10 +1654,105 @@ pub enum LaneJob {
 impl LaneWork for LaneJob {
     fn refuse(self, refusal: OpError) {
         match self {
-            Self::Write(write) => write.refuse(refusal),
+            Self::Write(group) => group.refuse(refusal),
             Self::Retire(retire) => retire.refuse(refusal),
             Self::Stats(step) => step.refuse(refusal),
         }
+    }
+
+    fn admission_bytes(&self) -> u64 {
+        match self {
+            Self::Write(group) => group.admission_bytes(),
+            Self::Retire(_) | Self::Stats(_) => {
+                u64::try_from(brain_core::bounds::WAL_RECORD_BUDGET_BYTES).unwrap_or(u64::MAX)
+            }
+        }
+    }
+
+    fn joins(&self, next: &Self) -> bool {
+        matches!((self, next), (Self::Write(group), Self::Write(next)) if group.admits(next))
+    }
+
+    fn join(&mut self, next: Self) {
+        if let (Self::Write(group), Self::Write(next)) = (self, next) {
+            group.absorb(next);
+        }
+    }
+}
+
+/// A write staged for the log: its record, what applies it, and the work it
+/// signals once applied.
+struct StagedWrite {
+    record: brain_storage::wal::WalRecord,
+    pending: PendingWrite,
+    notifications: writes::LaneNotifications,
+}
+
+/// A group's writes as staging left them: the writer they were staged
+/// under, the writes to log, and where the group stopped on a fault.
+struct StagedGroup {
+    held: Option<LaneHold>,
+    writes: Vec<StagedWrite>,
+    stopped: Option<StoppedGroup>,
+}
+
+/// The write that faulted its space while staging, and the writes behind
+/// it, never staged.
+struct StoppedGroup {
+    fault: SlotFault,
+    answer: writes::Answer,
+    rest: Vec<SlotWrite>,
+}
+
+impl StoppedGroup {
+    /// Fault the slot, answer the faulting write, then refuse the rest.
+    fn settle(self, registry: &SpaceRegistry<LaneJob>, key: SlotKey, slot: &Arc<Slot<LaneJob>>) {
+        registry.fault_slot(key, slot, self.fault);
+        self.answer.send();
+        for write in self.rest {
+            write.refuse(lane_refusal(slot));
+        }
+    }
+}
+
+/// A logged write and its record's disposition.
+struct LoggedWrite {
+    pending: PendingWrite,
+    notifications: writes::LaneNotifications,
+    derivation_record: Option<DerivationRecord>,
+    outcome: Result<Lsn, WalSinkError>,
+}
+
+type DerivationRecord =
+    Result<SpaceDerivationPayload, brain_storage::wal::payload::SpaceDerivationPayloadError>;
+
+/// A write applied, or answered faulted, waiting to be published.
+struct AppliedWrite {
+    effect: Effect,
+    answer: AppliedReply,
+    observations: brain_metadata::settlement_observations::Observations,
+    committed_at: Instant,
+    notifications: writes::LaneNotifications,
+    derivation_record: Option<DerivationRecord>,
+    can_project_memory: bool,
+}
+
+/// Each logged write's disposition: its own LSN, or the append's failure.
+fn member_outcomes(
+    logged: Result<Vec<Lsn>, WalSinkError>,
+    members: usize,
+) -> Vec<Result<Lsn, WalSinkError>> {
+    match logged {
+        Ok(lsns) if lsns.len() == members => lsns.into_iter().map(Ok).collect(),
+        Ok(lsns) => (0..members)
+            .map(|_| {
+                Err(WalSinkError::Internal(format!(
+                    "the log assigned {} LSNs to {members} records",
+                    lsns.len()
+                )))
+            })
+            .collect(),
+        Err(error) => (0..members).map(|_| Err(error.clone())).collect(),
     }
 }
 

@@ -729,7 +729,6 @@ impl SlotRead {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
     use std::thread;
     use std::time::Duration;
 
@@ -753,7 +752,7 @@ mod tests {
     }
 
     fn slot() -> Arc<SpaceSlot<Fake>> {
-        let lane = WriteLane::new(NonZeroUsize::new(4).unwrap(), Arc::default());
+        let lane = WriteLane::new(Arc::default());
         Arc::new(SpaceSlot::new(lane))
     }
 

@@ -242,6 +242,7 @@ fn hold_write(registry: &SpaceRegistry<HeldWrite>, key: SlotKey) {
             HeldWrite,
             JobClass::Foreground,
             within(Duration::from_secs(60)),
+            None,
         )
         .unwrap();
     assert_eq!(admitted, LaneAdmission::StartDriver);
@@ -476,7 +477,7 @@ fn a_background_job_waits_for_the_background_seat() {
         let slot = registry.slot(a).unwrap();
         let (admitted, _queued) = slot
             .lane()
-            .try_submit(HeldWrite, JobClass::Background, within(long))
+            .try_submit(HeldWrite, JobClass::Background, within(long), None)
             .unwrap();
         assert_eq!(admitted, LaneAdmission::StartDriver);
         drop(slot);
@@ -513,7 +514,7 @@ fn a_background_seat_held_past_the_deadline_is_refused_queue_full() {
         let slot = registry.slot(a).unwrap();
         let (admitted, _queued) = slot
             .lane()
-            .try_submit(HeldWrite, JobClass::Background, within(long))
+            .try_submit(HeldWrite, JobClass::Background, within(long), None)
             .unwrap();
         assert_eq!(admitted, LaneAdmission::StartDriver);
         drop(slot);
@@ -1203,7 +1204,8 @@ fn stats_generation_hooks_continuation_lane_full() {
                 .try_submit(
                     HeldWrite,
                     JobClass::Background,
-                    within(Duration::from_secs(10))
+                    within(Duration::from_secs(10)),
+                    None,
                 )
                 .unwrap()
                 .0,

@@ -15,9 +15,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-#[cfg(test)]
-use std::num::NonZeroU64;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,12 +32,14 @@ use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
 
 use super::slot::{SlotKind, SlotPhase, SpaceSlot};
+use super::write_budget::WriteBudget;
 
 /// What one shard's registry may hold, queue and charge, from the shard's
 /// request lane and its slice of the space record cache share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegistryBounds {
     limits: SpaceRegistryBounds,
+    write_budget_bytes: NonZeroU64,
 }
 
 impl RegistryBounds {
@@ -48,6 +48,22 @@ impl RegistryBounds {
     pub fn for_shard(machine: &MachineBounds, requests_in_flight: usize) -> Self {
         Self {
             limits: space_registry_bounds(machine, requests_in_flight),
+            write_budget_bytes: WriteBudget::capacity_for(machine),
+        }
+    }
+
+    /// Bytes this shard's admitted foreground writes may hold in memory at
+    /// once, across every space it serves.
+    pub fn write_budget_bytes(&self) -> NonZeroU64 {
+        self.write_budget_bytes
+    }
+
+    /// These bounds with a write budget of `bytes`.
+    #[cfg(test)]
+    pub fn with_write_budget(self, bytes: NonZeroU64) -> Self {
+        Self {
+            write_budget_bytes: bytes,
+            ..self
         }
     }
 
@@ -89,11 +105,6 @@ impl RegistryBounds {
     /// Returns the maximum number of spaces the shard keeps resident at once.
     pub fn max_resident(&self) -> NonZeroUsize {
         at_least_one(self.limits.max_resident())
-    }
-
-    /// Foreground jobs one space's write lane queues.
-    pub fn lane_depth(&self) -> NonZeroUsize {
-        at_least_one(self.limits.lane_depth())
     }
 
     /// How long a foreground write may wait in a lane before it is answered
@@ -546,7 +557,10 @@ mod tests {
         let bounds = RegistryBounds::for_shard(&machine, 15);
         assert_eq!(bounds.slot_cache_bytes().get(), limits.slot_cache_bytes());
         assert_eq!(bounds.max_resident().get(), limits.max_resident());
-        assert_eq!(bounds.lane_depth().get(), 7);
+        assert_eq!(
+            bounds.write_budget_bytes(),
+            WriteBudget::capacity_for(&machine)
+        );
         assert_eq!(bounds.open_waiters().get(), 7);
         assert_eq!(bounds.lane_max_wait(), Duration::from_millis(2_000));
         assert_eq!(bounds.read_capacity().unwrap().get(), 19);
@@ -890,10 +904,9 @@ mod tests {
     }
 
     fn slot() -> Arc<SpaceSlot<TestKind>> {
-        Arc::new(SpaceSlot::new(WriteLane::new(
-            NonZeroUsize::new(2).unwrap(),
-            Arc::new(RegistryMetrics::default()),
-        )))
+        Arc::new(SpaceSlot::new(WriteLane::new(Arc::new(
+            RegistryMetrics::default(),
+        ))))
     }
 
     fn ready(slot: &Arc<SpaceSlot<TestKind>>) {
@@ -919,7 +932,7 @@ mod tests {
 
         let (admitted, _queued) = slot
             .lane()
-            .try_submit(TestJob, JobClass::Foreground, Instant::now())
+            .try_submit(TestJob, JobClass::Foreground, Instant::now(), None)
             .unwrap();
         assert!(matches!(admitted, LaneAdmission::StartDriver));
         assert!(!slot.idle(), "the lane holds a job");

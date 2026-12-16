@@ -30,6 +30,7 @@ mod residency;
 mod slot;
 #[cfg(test)]
 mod tests;
+mod write_budget;
 mod write_lane;
 
 use std::collections::HashMap;
@@ -70,6 +71,7 @@ pub use slot::{
     OpenTicket, OpenTurn, OpenWait, PublishedRead, ReadySlot, SlotFault, SlotKind, SlotRead,
     SlotRetirement, SpaceSlot,
 };
+pub use write_budget::WriteBudget;
 pub use write_lane::{Backpressure, JobClass, LaneAdmission, LaneWork, QueuedJob, WriteLane};
 
 /// How long closing waits for the writes still running on lanes.
@@ -325,6 +327,8 @@ pub struct SpaceRegistry<J: LaneWork> {
     open_ewma_us: AtomicU64,
     /// Wakes opens waiting for residency to free.
     signal: Arc<ResidencySignal>,
+    /// The bytes every admitted foreground write holds until it is answered.
+    write_budget: Arc<WriteBudget>,
     /// Set once the shard closes the registry: nothing new is admitted.
     closing: AtomicBool,
     #[cfg(test)]
@@ -363,6 +367,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
             open_waiters: AtomicUsize::new(0),
             open_ewma_us: AtomicU64::new(0),
             signal: Arc::default(),
+            write_budget: WriteBudget::new(bounds.write_budget_bytes()),
             closing: AtomicBool::new(false),
             #[cfg(test)]
             next_read_refusal: Mutex::default(),
@@ -498,10 +503,13 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// admitted, the job runs even when its caller stops waiting.
     ///
     /// A background job waits for the lane's background seat until its
-    /// deadline. A full foreground lane is refused at once.
-    /// The job waits in the lane at most until `deadline` or the lane's own
-    /// limit, whichever comes first; the caller awaits its answer through
-    /// the returned [`LaneWait`].
+    /// deadline. A foreground job first reserves its
+    /// [bytes](LaneWork::admission_bytes) against the shard's write budget,
+    /// waiting for room until its deadline; it is refused
+    /// [`BackpressureCause::QueueFull`] only when the budget stays exhausted
+    /// past it. The job waits in the lane at most until `deadline` or the
+    /// lane's own limit, whichever comes first; the caller awaits its answer
+    /// through the returned [`LaneWait`].
     pub async fn submit<F, Fut>(
         self: &Arc<Self>,
         key: SlotKey,
@@ -515,6 +523,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         Fut: Future<Output = ()> + 'static,
     {
         let waits_until = deadline.min(Instant::now() + self.bounds.lane_max_wait());
+        let mut reservation = None;
         let (slot, admission, queued) = loop {
             let (slot, _published, _) = self.resolve(key, deadline, None).await?;
             if class == JobClass::Background && Instant::now() < waits_until {
@@ -524,7 +533,23 @@ impl<J: LaneWork> SpaceRegistry<J> {
                     continue;
                 }
             }
-            let (admission, queued) = slot.lane().try_submit(work, class, waits_until)?;
+            if class == JobClass::Foreground && reservation.is_none() {
+                let seen = self.write_budget.epoch();
+                reservation = self.write_budget.try_reserve(work.admission_bytes());
+                if reservation.is_none() {
+                    if Instant::now() >= waits_until {
+                        return Err(slot.lane().budget_refusal().into());
+                    }
+                    if let Some(released) = self.write_budget.released_after(seen) {
+                        drop(slot);
+                        wait_for_seat(released, waits_until).await;
+                    }
+                    continue;
+                }
+            }
+            let (admission, queued) =
+                slot.lane()
+                    .try_submit(work, class, waits_until, reservation.take())?;
             break (slot, admission, queued);
         };
         let wait = LaneWait {
@@ -573,6 +598,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
                             job,
                             JobClass::Background,
                             Instant::now() + self.bounds.lane_max_wait(),
+                            None,
                         )
                     })
                 })
@@ -974,7 +1000,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         if slots.len() >= self.bounds.map_entries() {
             return Err(self.residency_full());
         }
-        let lane = WriteLane::new(self.bounds.lane_depth(), Arc::clone(&self.metrics));
+        let lane = WriteLane::new(Arc::clone(&self.metrics));
         let slot = Arc::new(SpaceSlot::new(lane));
         let turn = slot.begin_open();
         slots.insert(key, Arc::clone(&slot));
