@@ -3318,16 +3318,32 @@ fn apply_prepared_assertion_set(
             .filter(|row| matches!(row.disposition, AdmissionDisposition::Dropped(_)))
             .count() as u32;
     }
+    // An entity this derivation creates is named by its creation spelling:
+    // that spelling is its first sighting, and every other spelling the
+    // memory cites for it is seen one instant later, so it renders as an alias.
+    let mut created_here = HashSet::new();
     let mut write_mention = |rows: &mut GraphRows, mention: &MentionEffect<'_>| {
         ownership.before_mention(txn, mention.entity)?;
-        let mention_write = |spelling: &str| MentionWrite {
+        let mention_at = |spelling: &str, recorded_at_unix_nanos| MentionWrite {
             subject: derivation.subject,
             session: derivation.session,
             memory_id: memory,
-            recorded_at_unix_nanos: at,
+            recorded_at_unix_nanos,
             payload: MentionPayload::named(spelling.to_owned()),
         };
+        let mention_write = |spelling: &str| mention_at(spelling, at);
+        let other_spelling = |entity: EntityId, spelling: &str, created: &HashSet<EntityId>| {
+            mention_at(
+                spelling,
+                if created.contains(&entity) {
+                    at.saturating_add(1)
+                } else {
+                    at
+                },
+            )
+        };
         if let Some(creation) = &mention.creation {
+            created_here.insert(mention.entity);
             match put_assertion_entity(
                 txn,
                 keys,
@@ -3346,13 +3362,23 @@ fn apply_prepared_assertion_set(
                 Err(error) => return Err(error.into()),
             }
             if creation.spelling != mention.text {
-                entity_mention_record(txn, keys, mention.entity, &mention_write(&mention.text))?;
+                entity_mention_record(
+                    txn,
+                    keys,
+                    mention.entity,
+                    &other_spelling(mention.entity, &mention.text, &created_here),
+                )?;
             }
         } else {
             if !live_entity_in(txn, scope, mention.entity)? {
                 return Err(SpaceDerivationError::EntityNotFound(mention.entity));
             }
-            entity_mention_record(txn, keys, mention.entity, &mention_write(&mention.text))?;
+            entity_mention_record(
+                txn,
+                keys,
+                mention.entity,
+                &other_spelling(mention.entity, &mention.text, &created_here),
+            )?;
         }
         if entities.insert(mention.entity) {
             ownership.link_mention(txn, mention.entity, at)?;
@@ -8091,5 +8117,6 @@ mod tests {
     mod batch;
     mod corrections;
     mod liveness;
+    mod naming;
     mod supersession;
 }

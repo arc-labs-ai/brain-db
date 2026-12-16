@@ -284,7 +284,7 @@
             },
             "name": {
               "type": "string",
-              "description": "The one identifiable referent the quoted words denote, written as its own name without the words around it, in the source language. Omit it for descriptions, abstractions and values. Examples: chat “Our team standup is at 9:30” → quote “Our team standup”, name “team standup”; clinical note “Patient's lisinopril was stopped” → quote “Patient's lisinopril”, name “lisinopril”; log “service auth-gateway restarted” → quote “service auth-gateway”, name “auth-gateway”; legal filing “Defendant Northwind Holdings filed” → quote “Defendant Northwind Holdings”, name “Northwind Holdings”."
+              "description": "The one identifiable referent the quoted words denote, written as its own name without the words around it, in the source language: the most specific proper name the memory gives that referent anywhere, otherwise its shortest description. Omit it for descriptions, abstractions and values. Examples: chat “Our team standup is at 9:30” → quote “Our team standup”, name “team standup”; clinical note “Patient's lisinopril was stopped” → quote “Patient's lisinopril”, name “lisinopril”; log “service auth-gateway restarted” → quote “service auth-gateway”, name “auth-gateway”; legal filing “Defendant Northwind Holdings filed” → quote “Defendant Northwind Holdings”, name “Northwind Holdings”."
             }
           },
           "required": [

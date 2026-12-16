@@ -24,7 +24,8 @@ struct Referent {
 /// its quote that spells the name (taking that referent's label), else the
 /// source identity of that name, else stays the named referent. Every other
 /// referent inside the fact's evidence is kept as a `referent` qualifier,
-/// within the composed role budget `limit`.
+/// within the composed role budget `limit`. Every spelling of one referent
+/// then takes that referent's canonical name and kind ([`super::identity`]).
 pub fn bind(
     input: &ComposeInput<'_>,
     findings: &DetectedSpans,
@@ -101,7 +102,7 @@ pub fn bind(
             })
             .sum::<usize>(),
     );
-    for row in rows {
+    for row in rows.iter_mut() {
         let CandidateOutcome::Decoded(candidate) = &mut row.outcome else {
             continue;
         };
@@ -350,6 +351,7 @@ pub fn bind(
             remaining -= added;
         }
     }
+    super::identity::unify(input, findings, names, rows);
 }
 
 /// Indices of the referents wholly inside `span`; `referents` is sorted by span.
