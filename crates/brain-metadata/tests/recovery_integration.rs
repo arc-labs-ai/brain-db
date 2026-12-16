@@ -124,7 +124,6 @@ impl Env {
                     WalConfig {
                         max_segment_bytes,
                         max_total_bytes: usize::MAX,
-                        ..WalConfig::default()
                     },
                 )
                 .await

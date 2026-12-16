@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use brain_core::NamespaceId;
 use brain_storage::{
     wal::{
-        payload::{SpaceDerivationOrigin, SpaceDerivationPayload},
+        payload::{SpaceDerivationBody, SpaceDerivationOrigin, SpaceDerivationPayload},
         Lsn,
     },
     SpaceIdentity,
@@ -20,9 +20,9 @@ use brain_storage::{
 use crate::{StatementWriteTransaction, WriteKey};
 
 use super::{
-    advance_next_lsn, apply_space_derivation_member, DerivationHistory, DerivationOrigin,
-    DerivationSeal, SpaceDerivation, SpaceDerivationApplied, SpaceDerivationError,
-    SpaceDerivationInvalid,
+    advance_next_lsn, apply_space_derivation_member, open_source_text, source_str,
+    DerivationHistory, DerivationOrigin, DerivationSeal, SpaceDerivation, SpaceDerivationApplied,
+    SpaceDerivationError, SpaceDerivationInvalid,
 };
 use crate::entity::ops::EntityOpError;
 use crate::extraction::queue::ExtractionQueueError;
@@ -160,6 +160,16 @@ pub fn commit_space_derivations<'a>(
                 };
                 register_member(&mut seen, index, batch_owner, batch_owner, origin.key())?;
                 let subject = entry.subject().map(SubjectId::from_bytes);
+                // An assertion set cites its source text, read from the
+                // memory it was derived from.
+                let text = match (origin, entry.body()) {
+                    (
+                        DerivationOrigin::Extraction { memory_id },
+                        SpaceDerivationBody::AssertionSet(_),
+                    ) => open_source_text(&txn, keys, memory_id)?,
+                    _ => None,
+                };
+                let source_text = text.as_deref().map(|bytes| source_str(bytes)).transpose()?;
                 match SpaceDerivation::open(
                     record.identity(),
                     record.local_namespace(),
@@ -168,7 +178,7 @@ pub fn commit_space_derivations<'a>(
                     record.derived_at_unix_nanos(),
                     DerivationSeal {
                         bytes: entry.body().as_bytes(),
-                        source_text: None,
+                        source_text,
                     },
                     keys,
                 ) {

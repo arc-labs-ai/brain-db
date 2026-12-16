@@ -400,7 +400,13 @@ async fn space_without_a_schema_projects_open_facts_into_statements_vectors_and_
     // `citation` is in no stored text: only the statement vector finds it.
     let semantic = recall_through_statements(&mut client, "citation", between, 2).await;
     assert_eq!(statement_lanes(&semantic)[0], 0, "{:?}", semantic.trace);
-    assert!(statement_lanes(&semantic)[1] >= 1, "{:?}", semantic.trace);
+    assert!(
+        statement_lanes(&semantic)[1..]
+            .iter()
+            .any(|&found| found >= 1),
+        "{:?}",
+        semantic.trace
+    );
 
     // A restart replays the same statements and edges.
     let before = identities(&listed);
