@@ -23,13 +23,17 @@ different labels can connect the same endpoints.
 An assertion links its grounded entity subject (its first entity `subject`
 filler; a role the composer named holds that named referent) to every grounded
 entity filler of a participant slot: `object`, `recipient`, `participant`,
-`origin`, `destination`, a labelled qualifier, and the `location` circumstance.
-Each link has a role: its participant slot and, when one names it, the
-qualifier's label or the bound schema role. Links are distinct per role and
-entity, and the subject is never its own link. `content` (a proposition),
+`origin`, `destination`, a labelled qualifier that names a role the entity
+plays (such as `organization` or `affiliation`), and the `location`
+circumstance. Each link has a role: its participant slot and, when one names
+it, the qualifier's label or the bound schema role. Links are distinct per role
+and entity, and the subject is never its own link. `content` (a proposition),
 `about` (unstructured topics), time, reason, manner, condition and quantity
-link nothing. Literal and unresolved fillers, times and quantities remain in
-the assertion.
+link nothing. A known entity merely named inside the fact's quote (a
+`referent` qualifier admission adds for it) is recorded as an entity mention
+of the memory and links nothing: "The CEO of Fabrikam resigned" mentions
+Fabrikam without relating the CEO to it. Literal and unresolved fillers, times
+and quantities remain in the assertion.
 
 Every link of a non-nested assertion projects one typed relation from the
 subject. A declared predicate's relation type governs the pair its ordered

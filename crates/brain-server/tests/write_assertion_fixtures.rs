@@ -1304,8 +1304,8 @@ async fn verify_relations(
     let memory = view.memory_id.to_be_bytes();
     // A declared relation the script names keeps its type and pair; every
     // other entity link of a fact's entity subject (an entity filler of a
-    // participant slot, a labelled qualifier or the location, named by its
-    // label or bound schema role) projects one `brain:related_to` relation
+    // participant slot, a labelled qualifier naming a role or the location,
+    // named by its label or bound schema role) projects one `brain:related_to` relation
     // labelled with that role. `brain:related_to` is symmetric, so listing
     // from both endpoints meets one relation twice: relations are a set.
     let mut expected: BTreeSet<ProjectedRelation> = case
@@ -1335,7 +1335,9 @@ async fn verify_relations(
             ) else {
                 continue;
             };
-            if *to == from {
+            // A known name merely mentioned inside the quote is a mention,
+            // never a link.
+            if *to == from || filler.label.as_deref() == Some("referent") {
                 continue;
             }
             let name = filler

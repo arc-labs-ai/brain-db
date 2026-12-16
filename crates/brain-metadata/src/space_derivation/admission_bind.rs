@@ -16,6 +16,7 @@ use brain_core::time::{CivilDateTime, Span};
 use brain_core::{EntityId, EntityTypeId, PredicateId};
 
 use crate::assertion_ports::AdmissionInput;
+use crate::space_assertion::REFERENT_QUALIFIER;
 
 pub enum EntityEvidence<'a> {
     Finding(&'a DetectedSpan),
@@ -340,7 +341,7 @@ impl<'a> AdmissionBindings<'a> {
             }
             linked.push((known.id, Some(span)));
             roles.push(Role::Qualifier {
-                label: "referent".into(),
+                label: REFERENT_QUALIFIER.into(),
                 value: cited(
                     Value::Entity {
                         id: known.id,

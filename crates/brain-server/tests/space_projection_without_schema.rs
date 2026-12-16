@@ -1424,6 +1424,11 @@ const PRESCRIPTION: &str = "Dr. Ruiz prescribed amlodipine to J. Wu.";
 /// A ticket handed to an assignee in a service (ticket log).
 const ASSIGNMENT: &str = "K. Lee assigned INC-7 to M. Diaz in the billing service.";
 
+/// A later clinical note whose quote only names the medication.
+const FOLLOW_UP: &str = "J. Wu felt better after the amlodipine dose.";
+/// A later visit note whose quote only names the organization.
+const VISIT: &str = "K. Lee left the Vantage Corp offices.";
+
 /// The surfaces the fixture detector finds in the four memories above.
 const ROLE_SURFACES: &[&str] = &[
     "R. Okafor",
@@ -1532,6 +1537,21 @@ fn role_facts(memory: &str) -> Vec<Value> {
                 quote("recipient", "M. Diaz")
             ]),
             json!([{"kind": "location", "quote": "billing service"}]),
+        ),
+        FOLLOW_UP => role_fact(
+            memory,
+            ("feel", "experience a physical state"),
+            json!([quote("subject", "J. Wu"), quote("object", "better")]),
+            json!([]),
+        ),
+        VISIT => role_fact(
+            memory,
+            ("leave", "go away from a place"),
+            json!([
+                quote("subject", "K. Lee"),
+                quote("object", "the Vantage Corp offices")
+            ]),
+            json!([]),
         ),
         _ => return Vec::new(),
     };
@@ -1872,4 +1892,85 @@ async fn withdrawing_a_fact_withdraws_the_role_relations_and_search_document_it_
         withdrawn_records(data.path(), PEOPLE, scratch.path(), memories[2]),
         (1, Vec::new())
     );
+}
+
+/// Whether any edge in `edges` has `entity` as an endpoint.
+fn touches(edges: &[RelationView], entity: [u8; 16]) -> bool {
+    edges.iter().any(|edge| match edge {
+        RelationView::Typed(edge) => edge.from_entity == entity || edge.to_entity == entity,
+        RelationView::Generic(edge) => edge.from_entity == entity || edge.to_entity == entity,
+    })
+}
+
+async fn mention_count(client: &mut Client, entity: [u8; 16]) -> u32 {
+    let request = RequestBody::EntityGet(brain_protocol::EntityGetRequest {
+        entity_id: entity,
+        act_as: PEOPLE.act_as(SUBJECT),
+    });
+    match client.call(request).await {
+        (_, ResponseBody::EntityGet(got)) => got.entity.mention_count,
+        (opcode, body) => panic!("ENTITY_GET failed: opcode={opcode} {body:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_only_mentioned_in_a_fact_is_a_mention_and_never_a_relation() {
+    let _harness = HARNESS.lock().await;
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let provider = role_composer().await;
+    let server = role_boot(data.path(), &provider).await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(PEOPLE, SUBJECT).await;
+    // A clinical note and an employment record make the medication and the
+    // organization known; a later note in each domain only names them.
+    write(&server, &mut client, PEOPLE, &[PRESCRIPTION, POSITION]).await;
+    write(&server, &mut client, PEOPLE, &[FOLLOW_UP, VISIT]).await;
+    let mut entity = std::collections::BTreeMap::new();
+    for surface in [
+        "Dr. Ruiz",
+        "amlodipine",
+        "J. Wu",
+        "D. Park",
+        "Vantage Corp",
+        "K. Lee",
+    ] {
+        entity.insert(surface, client.extracted_entity(PEOPLE, surface).await.0);
+    }
+
+    // Each later note mentions the name its quote holds, and its subject is
+    // related to nothing through it.
+    for (subject, named) in [("J. Wu", "amlodipine"), ("K. Lee", "Vantage Corp")] {
+        assert_eq!(
+            mention_count(&mut client, entity[named]).await,
+            2,
+            "{named} is mentioned by its role memory and by the later note"
+        );
+        let edges = relations_from(&mut client, PEOPLE, entity[subject]).await;
+        assert!(!touches(&edges, entity[named]), "{subject}: {edges:?}");
+    }
+    assert!(relations_from(&mut client, PEOPLE, entity["K. Lee"])
+        .await
+        .is_empty());
+
+    // The recipient and organization roles still link their subjects.
+    use GenericRelationSlot::{Object, Qualifier, Recipient};
+    let mut prescribed = vec![
+        (entity["amlodipine"], Object, None),
+        (entity["J. Wu"], Recipient, None),
+    ];
+    prescribed.sort_by_key(|(to, slot, name)| (*to, *slot as u8, name.clone()));
+    assert_eq!(
+        role_links(&typed_relations(&mut client, PEOPLE, entity["Dr. Ruiz"]).await),
+        prescribed
+    );
+    assert_eq!(
+        role_links(&typed_relations(&mut client, PEOPLE, entity["D. Park"]).await),
+        vec![(
+            entity["Vantage Corp"],
+            Qualifier,
+            Some("organization".to_owned())
+        )]
+    );
+    drop(client);
+    server.stop().await;
 }

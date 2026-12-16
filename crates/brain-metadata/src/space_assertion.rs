@@ -325,11 +325,17 @@ pub fn subject_entity(assertion: &Assertion) -> Option<EntityId> {
     })
 }
 
+/// The qualifier label of a known entity merely named inside a fact's quote,
+/// which fills no participant role of the fact.
+pub const REFERENT_QUALIFIER: &str = "referent";
+
 /// Every distinct (role, entity) pair the assertion links to `subject`, in
 /// slot order: each entity filler of a participant slot (see
 /// [`GenericRelationSlot`]), named by its qualifier label or bound schema
-/// role. The subject itself is never its own link. This is the one rule for
-/// which roles link entities; generic edges and typed projections both read it.
+/// role. A [`REFERENT_QUALIFIER`] names an entity the quote only mentions: it
+/// stays a mention and links nothing. The subject itself is never its own
+/// link. This is the one rule for which roles link entities; generic edges and
+/// typed projections both read it.
 pub fn entity_links(
     assertion: &Assertion,
     subject: EntityId,
@@ -347,6 +353,9 @@ pub fn entity_links(
         .map(|circumstance| (circumstance.slot(), None, circumstance.filler()));
     let mut links: Vec<EntityLink> = Vec::new();
     for (ordinal, (slot, label, filler)) in roles.chain(circumstances).enumerate() {
+        if label.is_some_and(|label| &**label == REFERENT_QUALIFIER) {
+            continue;
+        }
         let (Some(slot), Some(to)) = (
             GenericRelationSlot::from_structural_slot(slot),
             entity(filler),
