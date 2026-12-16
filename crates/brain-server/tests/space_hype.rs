@@ -92,6 +92,42 @@ fn is_question(text: &str) -> bool {
     QUESTIONS.iter().any(|(_, question, _)| *question == text)
 }
 
+/// The memories that share the cues' question words without their meaning:
+/// each answers three questions worded like every cue below.
+const LEDGER: &str = "Ledger entry";
+
+fn ledger(entry: usize) -> String {
+    format!("{LEDGER} {entry} lists crate {entry} for the depot clerk.")
+}
+
+/// The questions a ledger memory answers: each shares the words `which`,
+/// `what`, `did` and `the` with the cues, and no keyword axis.
+fn ledger_questions(text: &str) -> Vec<Value> {
+    let Some(entry) = text
+        .strip_prefix(LEDGER)
+        .and_then(|rest| rest.split_whitespace().next())
+    else {
+        return Vec::new();
+    };
+    [
+        (
+            format!("Which crate did the ledger entry {entry} list?"),
+            format!("crate {entry}"),
+        ),
+        (
+            format!("What did the ledger entry {entry} list for the depot?"),
+            format!("crate {entry}"),
+        ),
+        (
+            format!("Which clerk did the ledger entry {entry} list the crate for?"),
+            "the depot clerk".to_owned(),
+        ),
+    ]
+    .into_iter()
+    .map(|(question, answer)| json!({"question": question, "answer": answer}))
+    .collect()
+}
+
 /// The fixture composer of `support_compose`, also proposing the questions
 /// its memory answers.
 async fn composer() -> Provider {
@@ -110,11 +146,12 @@ async fn composer() -> Provider {
             .flatten()
             .filter_map(|mention| mention["text"].as_str())
             .collect();
-        let questions: Vec<Value> = QUESTIONS
+        let mut questions: Vec<Value> = QUESTIONS
             .iter()
             .filter(|(memory, _, _)| text.contains(memory))
             .map(|(_, question, answer)| json!({"question": question, "answer": answer}))
             .collect();
+        questions.extend(ledger_questions(text));
         Some(json!({
             "assertions": support_compose::facts(text, &names),
             "questions": questions,
@@ -361,8 +398,10 @@ async fn forgetting_a_memory_withdraws_its_answered_questions() {
 }
 
 /// A hard FORGET takes the memory's questions out of the resident set in the
-/// same commit, without a restart: the lane no longer reads them, and the
-/// next-best question takes the first rank.
+/// same commit, without a restart: the lane no longer reads them. While both
+/// memories' questions are resident, the one the cue does not paraphrase is
+/// no candidate; once it is the only one left there is nothing to compare it
+/// with, and it takes the first rank.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hard_forgotten_memory_frees_its_answered_question_slots_at_once() {
     support_harness::install_multi_namespace_bounds();
@@ -382,9 +421,9 @@ async fn a_hard_forgotten_memory_frees_its_answered_question_slots_at_once() {
     let journal = encode(&mut client, &mut events, SPACE, JOURNAL).await;
     drop(events);
     let before = recall_by_question(&mut client, SPACE, "fiddle", notebook).await;
-    assert_eq!(hype_candidates(&before), 2, "trace={:?}", before.trace);
+    assert_eq!(hype_candidates(&before), 1, "trace={:?}", before.trace);
     assert_eq!(hype_rank(&before, notebook), Some(1));
-    assert_eq!(hype_rank(&before, journal), Some(2));
+    assert_eq!(hype_rank(&before, journal), None);
 
     hard_forget(&mut client, SPACE, notebook).await;
     let after = recall(&mut client, SPACE, "fiddle").await;
@@ -559,6 +598,103 @@ async fn a_recalled_memory_names_the_stored_question_its_cue_paraphrased_in_any_
         hit.matched_question, None,
         "a memory with no stored question names none"
     );
+
+    drop(client);
+    server.stop().await;
+}
+
+/// After a restart, a cue that paraphrases one stored question recalls its
+/// memory through the answered-question lane first, in every domain, although
+/// many other memories' questions share the cue's words and fill the lexical
+/// lane; and a cue whose meaning no stored question shares promotes no memory
+/// through the lane, however its words overlap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paraphrase_reaches_its_memory_through_the_question_lane_after_restart_in_any_domain() {
+    support_harness::install_multi_namespace_bounds();
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let provider = composer().await;
+    let server = start(
+        data.path(),
+        &provider,
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+    )
+    .await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(SPACE, SUBJECT).await;
+    let mut events = Subscription::open(&server, SPACE).await;
+    for entry in 1..=24 {
+        encode(&mut client, &mut events, SPACE, &ledger(entry)).await;
+    }
+    let notebook = encode(&mut client, &mut events, SPACE, NOTEBOOK).await;
+    let clinic = encode(&mut client, &mut events, SPACE, CLINIC).await;
+    let standup = encode(&mut client, &mut events, SPACE, STANDUP).await;
+    let flight = encode(&mut client, &mut events, SPACE, FLIGHT).await;
+    drop(events);
+    drop(client);
+    server.stop().await;
+
+    let server = start(
+        data.path(),
+        &provider,
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+    )
+    .await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    for (cue, memory, text, question, answer) in [
+        (
+            "Which fiddle did the owner keep?",
+            notebook,
+            NOTEBOOK,
+            "Who keeps the violin notebook?",
+            "A. Johnson",
+        ),
+        (
+            "Which medication did the patient get?",
+            clinic,
+            CLINIC,
+            "Which antibiotic did D. Patel receive?",
+            "amoxicillin",
+        ),
+        (
+            "What kickoff time did the team list?",
+            standup,
+            STANDUP,
+            "What time does the weekly standup begin?",
+            "9:30",
+        ),
+        (
+            "What boarding gate did the crew list?",
+            flight,
+            FLIGHT,
+            "Which gate does the plane leave from?",
+            "gate B7",
+        ),
+    ] {
+        let frame = recall_by_question(&mut client, SPACE, cue, memory).await;
+        assert_eq!(
+            hype_rank(&frame, memory),
+            Some(1),
+            "{cue:?} ranks its paraphrased question first: {:?}",
+            frame.trace
+        );
+        assert_matched_question(&frame, memory, text, question, answer);
+    }
+
+    let unrelated = recall(
+        &mut client,
+        SPACE,
+        "Which pedaling route did the clerk list?",
+    )
+    .await;
+    assert_eq!(
+        hype_candidates(&unrelated),
+        0,
+        "no stored question shares the cue's meaning: {:?}",
+        unrelated.trace
+    );
+    for memory in [notebook, clinic, standup, flight] {
+        assert_eq!(hype_rank(&unrelated, memory), None);
+    }
 
     drop(client);
     server.stop().await;

@@ -2861,70 +2861,68 @@ impl ResidentSpaceUse {
                     {
                         graph_elapsed = start.elapsed();
                         metrics.diagnostics.graph_seed_ids = graph_seeds;
-                        if slots.has_structured_match() {
-                            metrics.record(
-                                ObservedOperator::GraphExpand,
-                                observation(
-                                    occurrence.visited as u64,
-                                    occurrence.admissions as u64,
-                                    0,
-                                    0,
-                                    graph_elapsed,
-                                ),
+                        metrics.record(
+                            ObservedOperator::GraphExpand,
+                            observation(
+                                occurrence.visited as u64,
+                                occurrence.admissions as u64,
+                                0,
+                                0,
+                                graph_elapsed,
+                            ),
+                        );
+                        let mut graph = ranks
+                            .iter()
+                            .filter_map(|item| {
+                                let [contribution] = item.contributing.as_slice() else {
+                                    return None;
+                                };
+                                (contribution.retriever == Retriever::Graph).then_some(
+                                    RankedItem {
+                                        id: item.id,
+                                        rank: contribution.rank,
+                                        score: contribution.raw_score,
+                                        snippet: None,
+                                    },
+                                )
+                            })
+                            .take(TRACE_SAMPLE)
+                            .collect::<Vec<_>>();
+                        graph.sort_unstable_by_key(|item| item.rank);
+                        if let Some(trace) = trace.as_mut() {
+                            record_raw_ranks(
+                                trace,
+                                RecallTraceLane::OccurrenceWalk,
+                                &graph,
+                                None,
                             );
-                            let mut graph = ranks
-                                .iter()
-                                .filter_map(|item| {
-                                    let [contribution] = item.contributing.as_slice() else {
-                                        return None;
-                                    };
-                                    (contribution.retriever == Retriever::Graph).then_some(
-                                        RankedItem {
-                                            id: item.id,
-                                            rank: contribution.rank,
-                                            score: contribution.raw_score,
-                                            snippet: None,
-                                        },
-                                    )
-                                })
-                                .take(TRACE_SAMPLE)
-                                .collect::<Vec<_>>();
-                            graph.sort_unstable_by_key(|item| item.rank);
-                            if let Some(trace) = trace.as_mut() {
-                                record_raw_ranks(
-                                    trace,
-                                    RecallTraceLane::OccurrenceWalk,
-                                    &graph,
-                                    None,
-                                );
-                            }
-                            metrics.graph_only.extend(graph.iter().map(|item| item.id));
-                            metrics.diagnostics.graph_peer_ids = graph
-                                .iter()
-                                .filter_map(|item| match item.id {
-                                    RankedItemId::Memory(id) => Some(id.raw()),
-                                    _ => None,
-                                })
-                                .collect();
-                            metrics.diagnostics.graph_truncations =
-                                u64::from(occurrence.cap.is_some());
-                            metrics.graph = Some(RecallLaneMetrics {
-                                operator: observation(
-                                    occurrence.visited as u64,
-                                    occurrence.admissions as u64,
-                                    0,
-                                    0,
-                                    graph_elapsed,
-                                ),
-                                limit: budget,
-                                candidates: graph,
-                                work: LaneWork {
-                                    rows_visited: occurrence.visited as u64,
-                                    ..LaneWork::default()
-                                },
-                                statement_exhaustion: None,
-                            });
                         }
+                        metrics.graph_only.extend(graph.iter().map(|item| item.id));
+                        metrics.diagnostics.graph_peer_ids = graph
+                            .iter()
+                            .filter_map(|item| match item.id {
+                                RankedItemId::Memory(id) => Some(id.raw()),
+                                _ => None,
+                            })
+                            .collect();
+                        metrics.diagnostics.graph_truncations =
+                            u64::from(occurrence.cap.is_some());
+                        metrics.graph = Some(RecallLaneMetrics {
+                            operator: observation(
+                                occurrence.visited as u64,
+                                occurrence.admissions as u64,
+                                0,
+                                0,
+                                graph_elapsed,
+                            ),
+                            limit: budget,
+                            candidates: graph,
+                            work: LaneWork {
+                                rows_visited: occurrence.visited as u64,
+                                ..LaneWork::default()
+                            },
+                            statement_exhaustion: None,
+                        });
                         metrics.occurrence = occurrence;
                     }
                     let mut score_sample = metrics.as_ref().map(|_| HashMap::new());

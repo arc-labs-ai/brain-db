@@ -2,7 +2,7 @@ use brain_core::nodes::EventId;
 use brain_core::time::TimePoint;
 use brain_metadata::{
     event_postings, AssertionProjection, EventLookup, EventPosting, EventPostingStart,
-    EventProjection, OccurrenceProjection, SpaceAssertionTable,
+    EventProjection, EventWitness, OccurrenceProjection, SpaceAssertionTable,
 };
 use brain_protocol::ops::memory::{
     RecallTraceLane, RecallTraceLaneBudget, RecallTraceOccurrence as OccurrenceRecallTrace,
@@ -32,6 +32,10 @@ const DEADLINE_RESERVE: Duration = Duration::from_millis(1);
 const EXCHANGE_MEMBER_BYTES: usize = 96;
 
 const LANE: RecallTraceLane = RecallTraceLane::OccurrenceWalk;
+
+/// One posting a seed's walk has judged: its event, fact, witness and
+/// promoted assertion.
+type JudgedPosting = (EventId, StatementId, EventWitness, Option<AssertionId>);
 
 fn storage(error: impl std::fmt::Display) -> ResidentSpaceRecordsError {
     ResidentSpaceRecordsError::SearchIndex(error.to_string())
@@ -197,21 +201,35 @@ impl OccurrenceWalk {
 
 #[derive(Clone, Copy)]
 enum WalkSeed {
-    Entity { operand: usize, entity: EntityId },
-    Memory { source: MemoryId, event: EventId },
+    Entity {
+        operand: usize,
+        entity: EntityId,
+    },
+    Memory {
+        source: MemoryId,
+        event: EventId,
+    },
+    /// A participant of a strong hit's events that the cue does not name:
+    /// the hop from that hit to the other memories about the participant.
+    Bridge {
+        source: MemoryId,
+        entity: EntityId,
+    },
 }
 
 impl WalkSeed {
     fn lookup(self) -> EventLookup {
         match self {
-            Self::Entity { entity, .. } => EventLookup::Participant(entity, None),
+            Self::Entity { entity, .. } | Self::Bridge { entity, .. } => {
+                EventLookup::Participant(entity, None)
+            }
             Self::Memory { event, .. } => EventLookup::Event(event),
         }
     }
 
     fn check(self, posting: &EventPosting) -> Result<(), VoteRefusal> {
         match self {
-            Self::Entity { entity, .. }
+            Self::Entity { entity, .. } | Self::Bridge { entity, .. }
                 if !posting.participants().iter().any(|&(id, _)| id == entity) =>
             {
                 Err(VoteRefusal::SubjectMismatch)
@@ -219,7 +237,9 @@ impl WalkSeed {
             Self::Memory { event, .. } if event != posting.event_id() => {
                 Err(VoteRefusal::MissingEvidence)
             }
-            Self::Memory { source, .. } if source == posting.witness().memory() => {
+            Self::Memory { source, .. } | Self::Bridge { source, .. }
+                if source == posting.witness().memory() =>
+            {
                 Err(VoteRefusal::Duplicate)
             }
             _ => Ok(()),
@@ -229,8 +249,14 @@ impl WalkSeed {
     fn admits(self, operands: MatchedOperands) -> bool {
         match self {
             Self::Entity { operand, .. } => operands.contains(operand),
-            Self::Memory { .. } => true,
+            Self::Memory { .. } | Self::Bridge { .. } => true,
         }
+    }
+
+    /// A bridge admits a neighbour on the shared participant alone: the
+    /// neighbour is the next hop, so it need not restate the cue.
+    fn bridges(self) -> bool {
+        matches!(self, Self::Bridge { .. })
     }
 }
 
@@ -245,6 +271,7 @@ enum PostingAdmission {
         operands: MatchedOperands,
     },
     RelevanceOnly(MemoryId),
+    Bridged(MemoryId),
 }
 
 impl PostingAdmission {
@@ -254,9 +281,18 @@ impl PostingAdmission {
                 Ok(PassageVote::Structured(path))
             }
             Self::Structured { .. } => Err(VoteRefusal::SubjectMismatch),
-            Self::RelevanceOnly(source) => Ok(PassageVote::RelevanceOnly(source)),
+            Self::RelevanceOnly(source) | Self::Bridged(source) => {
+                Ok(PassageVote::RelevanceOnly(source))
+            }
         }
     }
+}
+
+/// A posting whose evidence path is live and visible to this recall.
+struct LivePosting {
+    path: LiveEvidencePath,
+    source: MemoryMetadata,
+    names_cue_term: bool,
 }
 
 struct Walker<'a, 'snapshot, 'trace> {
@@ -305,9 +341,33 @@ impl Walker<'_, '_, '_> {
     fn check_posting<K, F>(
         &mut self,
         posting: &EventPosting,
+        bridged: bool,
         keys: &mut RecallKeys<'_, K, F>,
         weigher: &RecallWeigher,
     ) -> RecallResult<Result<(PostingAdmission, MemoryMetadata), VoteRefusal>>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        let live = match self.live_posting(posting, keys, weigher)? {
+            Ok(live) => live,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if bridged {
+            let source = live.path.witness().memory_id();
+            return Ok(Ok((PostingAdmission::Bridged(source), live.source)));
+        }
+        Ok(self.cue_admission(live))
+    }
+
+    /// Reads the posting's live, visible evidence path within the walk's
+    /// time and visit bounds.
+    fn live_posting<K, F>(
+        &mut self,
+        posting: &EventPosting,
+        keys: &mut RecallKeys<'_, K, F>,
+        weigher: &RecallWeigher,
+    ) -> RecallResult<Result<LivePosting, VoteRefusal>>
     where
         K: SubjectDataKeys,
         F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
@@ -363,32 +423,51 @@ impl Walker<'_, '_, '_> {
         )?;
         self.charge(citation_visits);
         match path {
-            Ok(path) => match &self.mode {
-                WalkMode::Structured => match match_evidence_path(self.slots, &path) {
-                    VoteAdmission::Admitted(operands) => Ok(Ok((
-                        PostingAdmission::Structured { path, operands },
-                        source,
-                    ))),
-                    VoteAdmission::Refused(reason) => Ok(Err(reason)),
-                },
-                WalkMode::RelevanceOnly(terms) => {
-                    let witness = path.witness();
-                    if terms.matches(&text[witness.start() as usize..witness.end() as usize]) {
-                        Ok(Ok((
-                            PostingAdmission::RelevanceOnly(witness.memory_id()),
-                            source,
-                        )))
-                    } else {
-                        Ok(Err(VoteRefusal::MissingEvidence))
+            Ok(path) => {
+                let names_cue_term = match &self.mode {
+                    WalkMode::Structured => false,
+                    WalkMode::RelevanceOnly(terms) => {
+                        let witness = path.witness();
+                        terms.matches(&text[witness.start() as usize..witness.end() as usize])
                     }
-                }
-            },
+                };
+                Ok(Ok(LivePosting {
+                    path,
+                    source,
+                    names_cue_term,
+                }))
+            }
             Err(reason) => {
                 if reason == VoteRefusal::WorkLimit {
                     self.walk.stop(OccurrenceRecallCap::Visited);
                 }
                 Ok(Err(reason))
             }
+        }
+    }
+
+    /// Admits a live posting only on the cue's own evidence: the cue's slots
+    /// when they resolve, otherwise a cue term in the posting's witness.
+    fn cue_admission(
+        &self,
+        live: LivePosting,
+    ) -> Result<(PostingAdmission, MemoryMetadata), VoteRefusal> {
+        match &self.mode {
+            WalkMode::Structured => match match_evidence_path(self.slots, &live.path) {
+                VoteAdmission::Admitted(operands) => Ok((
+                    PostingAdmission::Structured {
+                        path: live.path,
+                        operands,
+                    },
+                    live.source,
+                )),
+                VoteAdmission::Refused(reason) => Err(reason),
+            },
+            WalkMode::RelevanceOnly(_) if live.names_cue_term => Ok((
+                PostingAdmission::RelevanceOnly(live.path.witness().memory_id()),
+                live.source,
+            )),
+            WalkMode::RelevanceOnly(_) => Err(VoteRefusal::MissingEvidence),
         }
     }
 
@@ -525,44 +604,102 @@ impl Walker<'_, '_, '_> {
                 return Ok(false);
             }
             entries += 1;
-            if !default_graph_vote(posting.qualifications()) {
-                record_vote(
-                    walk.diagnostics.as_deref_mut(),
-                    LANE,
-                    Err(VoteRefusal::NotLive),
-                );
-                return Ok(true);
-            }
-            let promotion = AssertionPromotion::from_posting(&posting)?;
-            let assertion = promotion.map(|promotion| promotion.assertion.id());
-            let key = (
-                posting.event_id(),
-                posting.fact_id(),
-                posting.witness(),
-                assertion,
-            );
-            let outcome = match seed.check(&posting) {
-                Err(reason) => Err(reason),
-                Ok(()) if !seen.insert(key) => Err(VoteRefusal::Duplicate),
-                Ok(()) => walk.check_posting(&posting, keys, weigher)?,
-            };
-            match outcome
-                .and_then(|(admission, row)| admission.into_vote(seed).map(|vote| (vote, row)))
-            {
-                Ok((passage, row)) => {
-                    if !walk.stage(passage, &row, score, promotion)? {
-                        record_vote(
-                            walk.diagnostics.as_deref_mut(),
-                            LANE,
-                            Err(VoteRefusal::WorkLimit),
-                        );
-                    }
-                }
-                Err(reason) => record_vote(walk.diagnostics.as_deref_mut(), LANE, Err(reason)),
-            }
-            Ok(walk.walk.first_stop.is_none())
+            walk.visit(seed, posting, score, &mut seen, keys, weigher)
         })?;
         Ok(entries)
+    }
+
+    /// Follows a bridge participant to the other memories about it. A
+    /// participant with more postings than the walk's fanout cannot single
+    /// out a neighbour, so it is passed over and the walk goes on.
+    fn follow_bridge<K, F>(
+        &mut self,
+        seed: WalkSeed,
+        score: f64,
+        keys: &mut RecallKeys<'_, K, F>,
+        weigher: &RecallWeigher,
+    ) -> RecallResult<()>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        let mut postings = Vec::with_capacity(self.fanout);
+        let mut selective = true;
+        self.scan(seed.lookup(), |walk, posting| {
+            if postings.len() == walk.fanout {
+                selective = false;
+                return Ok(false);
+            }
+            postings.push(posting);
+            Ok(true)
+        })?;
+        if !selective {
+            record_vote(
+                self.diagnostics.as_deref_mut(),
+                LANE,
+                Err(VoteRefusal::WorkLimit),
+            );
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        for posting in postings {
+            if !self.ready()? || !self.visit(seed, posting, score, &mut seen, keys, weigher)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Judges one posting reached from `seed` and stages its vote; reports
+    /// whether the walk may go on.
+    fn visit<K, F>(
+        &mut self,
+        seed: WalkSeed,
+        posting: EventPosting,
+        score: f64,
+        seen: &mut HashSet<JudgedPosting>,
+        keys: &mut RecallKeys<'_, K, F>,
+        weigher: &RecallWeigher,
+    ) -> RecallResult<bool>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        if !default_graph_vote(posting.qualifications()) {
+            record_vote(
+                self.diagnostics.as_deref_mut(),
+                LANE,
+                Err(VoteRefusal::NotLive),
+            );
+            return Ok(true);
+        }
+        let promotion = AssertionPromotion::from_posting(&posting)?;
+        let assertion = promotion.map(|promotion| promotion.assertion.id());
+        let key = (
+            posting.event_id(),
+            posting.fact_id(),
+            posting.witness(),
+            assertion,
+        );
+        let outcome = match seed.check(&posting) {
+            Err(reason) => Err(reason),
+            Ok(()) if !seen.insert(key) => Err(VoteRefusal::Duplicate),
+            Ok(()) => self.check_posting(&posting, seed.bridges(), keys, weigher)?,
+        };
+        match outcome.and_then(|(admission, row)| admission.into_vote(seed).map(|vote| (vote, row)))
+        {
+            Ok((passage, row)) => {
+                if !self.stage(passage, &row, score, promotion)? {
+                    record_vote(
+                        self.diagnostics.as_deref_mut(),
+                        LANE,
+                        Err(VoteRefusal::WorkLimit),
+                    );
+                }
+            }
+            Err(reason) => record_vote(self.diagnostics.as_deref_mut(), LANE, Err(reason)),
+        }
+        Ok(self.walk.first_stop.is_none())
     }
 
     fn follow_generic<K, F>(
@@ -657,12 +794,13 @@ impl Walker<'_, '_, '_> {
         expand: bool,
         keys: &mut RecallKeys<'_, K, F>,
         weigher: &RecallWeigher,
-    ) -> RecallResult<Vec<EventId>>
+    ) -> RecallResult<SeedReach>
     where
         K: SubjectDataKeys,
         F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
     {
         let memory = memory_id_for_hydration(item.id)?;
+        let named = self.cue_entities();
         let select_posting =
             !matched_facts.is_empty() || lexical::selects_assertion_posting(item, self.slots);
         let lower = self
@@ -671,10 +809,10 @@ impl Walker<'_, '_, '_> {
             .resolved()
             .and_then(|time| time.event_from_unix_nanos)
             .map(|from| TimePoint::Instant(i128::from(from)));
-        let mut events = Vec::new();
+        let mut reach = SeedReach::default();
         for &fact in matched_facts {
             if !self.ready()? || !self.charge(1) {
-                return Ok(events);
+                return Ok(reach);
             }
             let Some((id, time)) = AssertionProjection::Statement(fact)
                 .time_for_source(self.read.snapshot.txn, memory, |bounds| {
@@ -695,7 +833,7 @@ impl Walker<'_, '_, '_> {
                     fact: Some(fact),
                 });
             if !expand {
-                return Ok(events);
+                return Ok(reach);
             }
             break;
         }
@@ -705,7 +843,18 @@ impl Walker<'_, '_, '_> {
                 return Ok(false);
             }
             walk.walk.trace.seeds += 1;
-            match walk.check_posting(&posting, keys, weigher)? {
+            let live = walk.live_posting(&posting, keys, weigher)?;
+            if let (true, Ok(_)) = (
+                expand && default_graph_vote(posting.qualifications()),
+                &live,
+            ) {
+                for &(entity, _) in posting.participants() {
+                    if !named.contains(&entity) && !reach.bridges.contains(&entity) {
+                        reach.bridges.push(entity);
+                    }
+                }
+            }
+            match live.and_then(|live| walk.cue_admission(live)) {
                 Ok(_) => {
                     if select_posting
                         && (matched_facts.is_empty() || matched_facts.contains(&posting.fact_id()))
@@ -722,17 +871,34 @@ impl Walker<'_, '_, '_> {
                     }
                     if expand
                         && default_graph_vote(posting.qualifications())
-                        && !events.contains(&posting.event_id())
+                        && !reach.events.contains(&posting.event_id())
                     {
-                        events.push(posting.event_id());
+                        reach.events.push(posting.event_id());
                     }
                 }
                 Err(reason) => record_vote(walk.diagnostics.as_deref_mut(), LANE, Err(reason)),
             }
             Ok(walk.walk.first_stop.is_none())
         })?;
-        Ok(events)
+        Ok(reach)
     }
+
+    /// The entities the cue's subjects resolve to.
+    fn cue_entities(&self) -> Vec<EntityId> {
+        self.slots
+            .subjects()
+            .iter()
+            .filter_map(|operand| operand.entity().resolved().copied())
+            .collect()
+    }
+}
+
+/// What a seed memory's own postings reach: the events it witnesses, and the
+/// participants of those events the cue does not name, in posting order.
+#[derive(Default)]
+struct SeedReach {
+    events: Vec<EventId>,
+    bridges: Vec<EntityId>,
 }
 
 /// Whether `memory` is the source of an event assertion. An event-time bound
@@ -922,11 +1088,26 @@ where
         let memory = memory_id_for_hydration(item.id)?;
         walker.walk.seed_memories.push(memory);
         let facts = matched_facts.get(&memory).map_or(&[][..], Vec::as_slice);
-        for event in walker.seed_events(item, facts, true, keys, weigher)? {
+        let reach = walker.seed_events(item, facts, true, keys, weigher)?;
+        for event in reach.events {
             walker.follow(
                 WalkSeed::Memory {
                     source: memory,
                     event,
+                },
+                item.fused_score * 0.5,
+                keys,
+                weigher,
+            )?;
+        }
+        for entity in reach.bridges {
+            if !walker.ready()? {
+                break;
+            }
+            walker.follow_bridge(
+                WalkSeed::Bridge {
+                    source: memory,
+                    entity,
                 },
                 item.fused_score * 0.5,
                 keys,

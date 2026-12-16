@@ -11,7 +11,7 @@
 //! admission.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::mem::size_of;
 use std::num::NonZeroUsize;
 
@@ -293,7 +293,16 @@ impl ResidentHypeVectors {
         }
     }
 
-    /// The `k` best questions by cosine, best first, and the rows scanned.
+    /// The `k` best questions by cosine that the cue matches more closely
+    /// than it matches the centroid of every other memory's questions, best
+    /// first, and the rows scanned.
+    ///
+    /// Questions share their interrogative form, so an unrelated question is
+    /// already close to any question-shaped cue; the centroid of the other
+    /// memories' questions measures that shared form for this cue, and only a
+    /// question closer than it carries content the cue asks about. A memory
+    /// whose questions are the only ones resident has no such baseline and is
+    /// ranked by cosine alone.
     pub fn top_k(
         &self,
         cue: &QuantizedVector,
@@ -309,12 +318,14 @@ impl ResidentHypeVectors {
             return (Vec::new(), 0);
         }
         let mut best = BinaryHeap::with_capacity(k.min(rows.keys.len()));
+        let mut total = QuestionSum::new(width);
         for ((&(source, id), &scale), values) in rows
             .keys
             .iter()
             .zip(&rows.scales)
             .zip(rows.values.chunks_exact(width))
         {
+            total.add(values, scale);
             let candidate = Scored(HypeHit {
                 source,
                 id,
@@ -328,15 +339,38 @@ impl ResidentHypeVectors {
                 }
             }
         }
+        let hits: Vec<HypeHit> = best
+            .into_sorted_vec()
+            .into_iter()
+            .map(|hit| hit.0)
+            .collect();
+        let mut own: HashMap<MemoryId, QuestionSum> = HashMap::with_capacity(hits.len());
+        for hit in &hits {
+            own.entry(hit.source)
+                .or_insert_with(|| QuestionSum::new(width));
+        }
+        for ((source, &scale), values) in rows
+            .keys
+            .iter()
+            .map(|(source, _)| source)
+            .zip(&rows.scales)
+            .zip(rows.values.chunks_exact(width))
+        {
+            if let Some(sum) = own.get_mut(source) {
+                sum.add(values, scale);
+            }
+        }
         let scanned = rows.keys.len() as u64;
         drop(set);
-        (
-            best.into_sorted_vec()
-                .into_iter()
-                .map(|hit| hit.0)
-                .collect(),
-            scanned,
-        )
+        let admitted = hits
+            .into_iter()
+            .filter(|hit| {
+                own.get(&hit.source)
+                    .and_then(|own| total.without(own))
+                    .is_none_or(|others| hit.score > others.cosine(cue))
+            })
+            .collect();
+        (admitted, scanned)
     }
 
     #[allow(clippy::len_without_is_empty)]
@@ -352,6 +386,56 @@ impl ResidentHypeVectors {
             HypeSet::Warm(rows) | HypeSet::Warming { rows, .. } => rows.bytes(),
             _ => 0,
         }
+    }
+}
+
+/// The dequantized sum of a set of question vectors and how many it holds.
+struct QuestionSum {
+    vector: Vec<f32>,
+    count: usize,
+}
+
+impl QuestionSum {
+    fn new(width: usize) -> Self {
+        Self {
+            vector: vec![0.0; width],
+            count: 0,
+        }
+    }
+
+    fn add(&mut self, values: &[i8], scale: f32) {
+        for (sum, &value) in self.vector.iter_mut().zip(values) {
+            *sum += f32::from(value) * scale;
+        }
+        self.count += 1;
+    }
+
+    /// This set minus `part`, a subset of it; `None` when nothing remains.
+    fn without(&self, part: &Self) -> Option<Self> {
+        (self.count > part.count).then(|| Self {
+            vector: self
+                .vector
+                .iter()
+                .zip(&part.vector)
+                .map(|(whole, part)| whole - part)
+                .collect(),
+            count: self.count - part.count,
+        })
+    }
+
+    /// The cosine between the cue and this set's centroid; zero when the
+    /// vectors cancel out.
+    fn cosine(&self, cue: &QuantizedVector) -> f32 {
+        let mut dot = 0.0_f64;
+        let mut squared = 0.0_f64;
+        for (&sum, &value) in self.vector.iter().zip(cue.values()) {
+            dot += f64::from(sum) * f64::from(value);
+            squared += f64::from(sum).powi(2);
+        }
+        if squared == 0.0 {
+            return 0.0;
+        }
+        (dot * f64::from(cue.scale()) / squared.sqrt()) as f32
     }
 }
 
@@ -490,6 +574,67 @@ mod tests {
             HypeAdmission::NotWarm { warm_wanted: false }
         );
         assert!(set.top_k(&axis(0), MODEL, 1).0.is_empty());
+    }
+
+    /// A question-shaped vector: the form every question shares plus the
+    /// content axis of what it asks.
+    fn question(content: usize) -> QuantizedVector {
+        let mut full = [0.0; VECTOR_DIM];
+        full[0] = 0.7;
+        full[content] = 0.71;
+        quantize(&reduce(&full, width()).unwrap())
+    }
+
+    fn asked(source: u64, id: u8, content: usize) -> HypeRow {
+        HypeRow::new(
+            memory(source),
+            StatementId::from_bytes([id; 16]),
+            MODEL,
+            question(content),
+        )
+    }
+
+    #[test]
+    fn a_cue_paraphrasing_one_stored_question_admits_only_that_memory() {
+        let set = ResidentHypeVectors::cold();
+        warm(
+            &set,
+            vec![
+                asked(1, 1, 1),
+                asked(1, 2, 2),
+                asked(2, 3, 3),
+                asked(3, 4, 4),
+            ],
+        );
+        let (hits, scanned) = set.top_k(&question(3), MODEL, 8);
+        assert_eq!(scanned, 4);
+        assert_eq!(
+            hits.iter().map(|hit| hit.source).collect::<Vec<_>>(),
+            [memory(2)],
+            "{hits:?}"
+        );
+    }
+
+    #[test]
+    fn an_unrelated_question_shaped_cue_promotes_no_memory() {
+        let set = ResidentHypeVectors::cold();
+        warm(&set, vec![asked(1, 1, 1), asked(2, 2, 2), asked(3, 3, 3)]);
+        let cue = question(9);
+        let (hits, _) = set.top_k(&cue, MODEL, 8);
+        assert!(hits.is_empty(), "{hits:?}");
+        assert!(
+            score(question(1).values(), question(1).scale(), &cue) > 0.4,
+            "the shared question form alone makes the cosine high"
+        );
+    }
+
+    #[test]
+    fn a_memory_whose_questions_are_the_only_ones_resident_ranks_by_cosine() {
+        let set = ResidentHypeVectors::cold();
+        warm(&set, vec![asked(1, 1, 1), asked(1, 2, 2)]);
+        let (hits, _) = set.top_k(&question(9), MODEL, 8);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits.iter().all(|hit| hit.source == memory(1)));
     }
 
     #[test]

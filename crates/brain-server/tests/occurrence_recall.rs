@@ -81,22 +81,41 @@ async fn occurrence_walk_admits_only_cue_evidence_within_its_visit_bound() {
     }
     let model_calls = provider.calls();
 
-    for name in ["", "A. Alice"] {
-        let answer = named_recall(&mut client, "inventory", name).await;
-        let mut hits: Vec<_> = answer.memories.iter().map(|hit| hit.memory_id).collect();
-        hits.sort_unstable();
-        let mut expected = vec![sources[0], sources[1], sources[4]];
-        expected.sort_unstable();
-        assert_eq!(
-            hits, expected,
-            "a named participant's occurrences without cue evidence stay out ({name:?})"
+    let mut expected = vec![sources[0], sources[1], sources[4]];
+    expected.sort_unstable();
+    let answer = named_recall(&mut client, "inventory", "A. Alice").await;
+    let mut hits: Vec<_> = answer.memories.iter().map(|hit| hit.memory_id).collect();
+    hits.sort_unstable();
+    assert_eq!(
+        hits, expected,
+        "a named participant's occurrences without cue evidence stay out"
+    );
+    let walk = answer.trace.expect("requested trace").occurrence;
+    assert_eq!(walk.admissions, 0, "{walk:?}");
+    assert!(walk.seeds >= 1, "{walk:?}");
+    assert!(walk.visited <= VISITS, "{walk:?}");
+    assert_eq!(walk.cap, None, "{walk:?}");
+
+    // Unnamed, the participant is the hop from the strong hits: the walk
+    // admits that participant's other occurrences, and only those.
+    let answer = named_recall(&mut client, "inventory", "").await;
+    let hits: Vec<_> = answer.memories.iter().map(|hit| hit.memory_id).collect();
+    let trace = answer.trace.expect("requested trace");
+    assert!(
+        expected.iter().all(|cue_hit| hits.contains(cue_hit)),
+        "{hits:?}"
+    );
+    let hops: Vec<_> = hits.iter().filter(|hit| !expected.contains(hit)).collect();
+    assert!(!hops.is_empty(), "{hits:?}");
+    for hop in &hops {
+        assert!([sources[2], sources[3]].contains(hop), "{hits:?}");
+        assert!(
+            trace.diagnostics.graph_peer_ids.contains(hop),
+            "{:?}",
+            trace.diagnostics
         );
-        let walk = answer.trace.expect("requested trace").occurrence;
-        assert_eq!(walk.admissions, 0, "{walk:?}");
-        assert!(walk.seeds >= 1, "{walk:?}");
-        assert!(walk.visited <= VISITS, "{walk:?}");
-        assert_eq!(walk.cap, None, "{walk:?}");
     }
+    assert!(trace.occurrence.visited <= VISITS, "{:?}", trace.occurrence);
     assert_eq!(
         provider.calls(),
         model_calls,
@@ -138,5 +157,110 @@ async fn occurrence_walk_admits_only_cue_evidence_within_its_visit_bound() {
     let answer = named_recall(&mut client, "inventory", "A. Alice").await;
     let ids: Vec<_> = answer.memories.iter().map(|hit| hit.memory_id).collect();
     assert_eq!(ids, [fresh], "only the active generation serves evidence");
+    server.stop().await;
+}
+
+/// A cue that reaches one memory strongly also reaches, through the graph,
+/// the other memories about a participant of that memory the cue never names
+/// — the second hop of a two-memory question — in every domain, while a
+/// memory sharing no participant with the hit is not reached by the walk.
+#[tokio::test]
+async fn a_strong_hit_admits_the_memories_its_unnamed_participant_bridges_to() {
+    let data = tempfile::tempdir().expect("isolated storage");
+    let (provider, script) = provider().await;
+    let (server, mut client) = boot(data.path(), &provider).await;
+    create(&server, &mut client, SPACE).await;
+    let mut events = Subscription::open(&server, SPACE).await;
+    let domains = [
+        (
+            "warehouse north manager",
+            (
+                "K. Priya manages warehouse north.",
+                "K. Priya",
+                "warehouse north",
+            ),
+            (
+                "K. Priya fixed the payments leak.",
+                "K. Priya",
+                "the payments leak",
+            ),
+        ),
+        (
+            "amlodipine prescriber",
+            (
+                "R. Okafor prescribed amlodipine.",
+                "R. Okafor",
+                "amlodipine",
+            ),
+            ("R. Okafor trained in Lagos.", "R. Okafor", "Lagos"),
+        ),
+        (
+            "apartment twelve tenant",
+            (
+                "M. Ruiz rents apartment twelve.",
+                "M. Ruiz",
+                "apartment twelve",
+            ),
+            ("M. Ruiz paid the deposit.", "M. Ruiz", "the deposit"),
+        ),
+    ];
+    let mut written = Vec::new();
+    for (cue, hit, hop) in domains {
+        let mut ids = Vec::new();
+        for (text, subject, object) in [hit, hop] {
+            ids.push(u128::from(
+                write(
+                    &mut client,
+                    &mut events,
+                    &script,
+                    SPACE,
+                    text,
+                    vec![fact(text, subject, object)],
+                )
+                .await,
+            ));
+        }
+        written.push((cue, ids[0], ids[1]));
+    }
+    let unrelated_text = "T. Osei audited the vault.";
+    let unrelated = u128::from(
+        write(
+            &mut client,
+            &mut events,
+            &script,
+            SPACE,
+            unrelated_text,
+            vec![fact(unrelated_text, "T. Osei", "the vault")],
+        )
+        .await,
+    );
+
+    for (cue, hit, hop) in written {
+        let answer = named_recall(&mut client, cue, "").await;
+        let returned: Vec<_> = answer.memories.iter().map(|m| m.memory_id).collect();
+        assert!(
+            returned.contains(&hit),
+            "{cue:?} reaches its hit: {returned:?}"
+        );
+        assert!(
+            returned.contains(&hop),
+            "{cue:?} reaches the hit's neighbour: {returned:?}"
+        );
+        let trace = answer.trace.expect("requested trace");
+        assert!(
+            trace.diagnostics.graph_seed_ids.contains(&hit),
+            "{:?}",
+            trace.diagnostics
+        );
+        assert!(
+            trace.diagnostics.graph_peer_ids.contains(&hop),
+            "the neighbour is reached by the walk alone: {:?}",
+            trace.diagnostics
+        );
+        assert!(!trace.diagnostics.graph_peer_ids.contains(&unrelated));
+        assert!(trace.occurrence.admissions >= 1, "{:?}", trace.occurrence);
+        assert!(trace.occurrence.visited <= VISITS, "{:?}", trace.occurrence);
+    }
+    drop(events);
     server.stop().await;
 }

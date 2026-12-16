@@ -1153,6 +1153,9 @@ where
     if runs.iter().all(|run| run.pending.is_empty()) {
         return Ok(results);
     }
+    for run in &mut runs {
+        interleave_lanes(&mut run.pending);
+    }
     let rows = view.open()?;
     let mut rankings = vec![Vec::new(); admitted.len()];
     let mut spare = EvidenceAllowance::default();
@@ -1315,6 +1318,16 @@ where
         }
     }
     Ok(results)
+}
+
+/// Orders a bucket's candidates by rank across its lanes: every lane's first
+/// candidate is checked before any lane's second, so the bucket's shared
+/// evidence allowance reaches each lane's best candidates however many
+/// candidates another lane returned.
+fn interleave_lanes(pending: &mut VecDeque<PendingCandidate>) {
+    pending
+        .make_contiguous()
+        .sort_by_key(|candidate| (candidate.rank, candidate.lane));
 }
 
 fn trace_bucket(kind: StatementBucket) -> RecallTraceStatementBucket {
@@ -1981,6 +1994,43 @@ mod tests {
         }
         assert!(!facts.charge_citation());
         assert_eq!(facts.first_stop, Some(StatementExhaustion::EvidenceLookups));
+    }
+
+    /// Lexical question documents match any shared word, so the lexical lane
+    /// can return far more question candidates than the bucket may check;
+    /// the answered-question vector lane's best candidates are still checked.
+    #[test]
+    fn a_long_lane_cannot_starve_another_lanes_best_question_candidates() {
+        let budgets = StatementKindBudgets::new(STATEMENT_CANDIDATES);
+        let allowance = budgets.allowance(StatementBucket::GeneratedQuestions);
+        let mut run = BucketRun::new(allowance);
+        let lexical = allowance.evidence_lookups() * 4;
+        let pending = |lane: usize, rank: u32| PendingCandidate {
+            address: Candidate::Fact(StatementId::from([lane as u8 * 100 + rank as u8; 16])),
+            lane,
+            rank,
+            score: 1.0,
+        };
+        for rank in 1..=lexical as u32 {
+            run.pending.push_back(pending(0, rank));
+        }
+        for rank in 1..=3 {
+            run.pending.push_back(pending(1, rank));
+        }
+        interleave_lanes(&mut run.pending);
+        let mut checked = [0_u64; 2];
+        run.run(|candidate, allowance, _, _| {
+            assert!(allowance.charge_lookup());
+            checked[candidate.lane] += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(checked[1], 3, "every vector-lane candidate is checked");
+        assert_eq!(checked[0], allowance.evidence_lookups() - 3);
+        assert_eq!(
+            run.remaining.first_stop,
+            Some(StatementExhaustion::EvidenceLookups)
+        );
     }
 
     #[test]
