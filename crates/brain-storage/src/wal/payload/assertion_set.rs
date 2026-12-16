@@ -738,6 +738,7 @@ fn write_compose_reason(out: &mut Writer, reason: ComposeReason) -> CodecResult<
         ComposeReason::ActualAfterCreatedAt => 17,
         ComposeReason::UnsplitTimeRange => 18,
         ComposeReason::InvalidSchema => 19,
+        ComposeReason::NounPhraseDecomposition => 20,
     };
     out.byte(tag)
 }
@@ -763,6 +764,7 @@ fn read_compose_reason(r: &mut Reader<'_>) -> CodecResult<ComposeReason> {
         17 => ComposeReason::ActualAfterCreatedAt,
         18 => ComposeReason::UnsplitTimeRange,
         19 => ComposeReason::InvalidSchema,
+        20 => ComposeReason::NounPhraseDecomposition,
         tag => {
             return Err(AssertionSetCodecError::Tag {
                 section: "compose reason",

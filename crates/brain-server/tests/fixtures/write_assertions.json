@@ -1829,7 +1829,7 @@
         {
           "surface": "in",
           "evidence": "cabin in Tahoe",
-          "outcome": "admitted",
+          "outcome": "noun_phrase_decomposition",
           "kind": "state",
           "polarity": "positive",
           "modality": "actual",

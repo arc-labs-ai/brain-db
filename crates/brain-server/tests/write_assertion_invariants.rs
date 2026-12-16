@@ -1186,3 +1186,76 @@ fn assert_unresolved_time(row: &AssertionInspectRow) {
         AssertionTimeBound::Unresolved
     );
 }
+
+fn wire_fact(quote: &str, base_form: &str, roles: &[(&str, &str)]) -> Value {
+    json!({
+        "id": null, "quote": quote, "predicate": {"base_form": base_form, "definition": base_form},
+        "roles": roles.iter().map(|(role, quote)| json!({"role": role, "quote": quote})).collect::<Vec<_>>(),
+        "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "source": {"who": "unknown creator", "relayed_by": null}, "basis": "stated", "links": []
+    })
+}
+
+#[tokio::test]
+async fn noun_phrase_decompositions_are_dropped_with_a_typed_receipt() {
+    const TEXT: &str = "The patient's left knee is swollen after the fall.";
+    let script = Script::new().await;
+    script.set(TEXT, &[], |_| {
+        let subject = ("subject", "The patient's left knee");
+        vec![
+            wire_fact(
+                "The patient's left knee is swollen",
+                "be swollen",
+                &[subject],
+            ),
+            wire_fact(
+                "swollen after the fall",
+                "follow",
+                &[subject, ("object", "the fall")],
+            ),
+            wire_fact(
+                "patient's left knee",
+                "have",
+                &[("subject", "patient"), ("object", "left knee")],
+            ),
+            wire_fact(
+                "left knee",
+                "be part of",
+                &[("subject", "left"), ("object", "knee")],
+            ),
+        ]
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut client, mut events) = script.start(dir.path()).await;
+    let memory = encode(&mut client, TEXT, None).await;
+    let inspected = settled(&mut client, &mut events, memory).await;
+    let view = assertions(&inspected);
+    assert_eq!(view.assertions.total(), 2, "{view:?}");
+    let receipt = view.receipt.as_ref().unwrap();
+    let ComposeReceiptView::Completed { outcomes, .. } = &receipt.compose else {
+        panic!("{receipt:?}")
+    };
+    let composed = outcomes.rows();
+    assert_eq!(composed.len(), 4);
+    for row in &composed[..2] {
+        assert_eq!(row.outcome, ComposeDisposition::Decoded);
+    }
+    for (index, row) in composed.iter().enumerate().skip(2) {
+        let refusal = row.outcome.refusal().unwrap();
+        assert_eq!(refusal.reason(), ComposeReason::NounPhraseDecomposition);
+        assert_eq!(refusal.path().to_string(), format!("facts[{index}].quote"));
+    }
+    let AdmitReceiptView::Completed { outcomes, .. } = &receipt.admit else {
+        panic!("{receipt:?}")
+    };
+    for row in &outcomes.rows()[2..] {
+        assert_eq!(
+            row.disposition,
+            AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                ComposeReason::NounPhraseDecomposition
+            ))
+        );
+    }
+    server.stop().await;
+}

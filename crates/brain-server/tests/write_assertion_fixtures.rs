@@ -964,6 +964,20 @@ async fn check_view(
                     ))
                 );
             }
+            "noun_phrase_decomposition" => {
+                let refusal = compose.outcome.refusal().unwrap();
+                assert_eq!(refusal.reason(), ComposeReason::NounPhraseDecomposition);
+                assert_eq!(
+                    refusal.path().to_string(),
+                    format!("facts[{ordinal}].quote")
+                );
+                assert_eq!(
+                    admit.disposition,
+                    AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                        ComposeReason::NounPhraseDecomposition
+                    ))
+                );
+            }
             "quote_not_found" => {
                 let refusal = compose.outcome.refusal().unwrap();
                 assert_eq!(refusal.reason(), ComposeReason::QuoteNotFound);

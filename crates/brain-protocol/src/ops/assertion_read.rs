@@ -929,6 +929,7 @@ enum ComposeReasonCodec {
     InvalidSlot,
     InvalidReference,
     DuplicateIdentity,
+    NounPhraseDecomposition,
 }
 
 #[derive(Serialize, Deserialize)]

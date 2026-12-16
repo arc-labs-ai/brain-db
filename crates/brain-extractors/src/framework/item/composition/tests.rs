@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use brain_core::nodes::assertion_derivation::{
-    AssertionRole, AssertionRoleBinding, AssertionSchema, ComposeLimits, SchemaGenerationId,
-    SchemaViewLimits,
+    AssertionRole, AssertionRoleBinding, AssertionSchema, ComposeLimits, DetectedMatch,
+    DetectionLabel, DetectionLabelGroup, DetectionLabelId, SchemaGenerationId, SchemaViewLimits,
 };
 use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts, Zone};
 use brain_core::time::{TimePoint, TimePrecision, ZoneOffset};
@@ -30,6 +30,36 @@ fn fixture_with_roles(
     document: Value,
     roles: Box<[AssertionRole]>,
 ) -> ComposedAssertions {
+    fixture_detected(text, document, roles, &[])
+}
+
+/// Composes with `named` surfaces detected in an entity label group.
+fn fixture_named(text: &str, document: Value, named: &[&str]) -> ComposedAssertions {
+    fixture_detected(text, document, Box::default(), named)
+}
+
+fn fixture_detected(
+    text: &str,
+    document: Value,
+    roles: Box<[AssertionRole]>,
+    named: &[&str],
+) -> ComposedAssertions {
+    let groups = if named.is_empty() {
+        Box::default()
+    } else {
+        vec![DetectionLabelGroup {
+            key: "referents".into(),
+            kind: LabelGroupKind::Entity,
+            labels: vec![DetectionLabel {
+                id: DetectionLabelId(0),
+                key: "thing".into(),
+                prompt: "named thing".into(),
+                entity_type: None,
+            }]
+            .into_boxed_slice(),
+        }]
+        .into_boxed_slice()
+    };
     let predicates = if roles.is_empty() {
         Box::default()
     } else {
@@ -46,7 +76,7 @@ fn fixture_with_roles(
     };
     let schema = AssertionSchema::new(
         SchemaGenerationId::from_bytes([9; 32]),
-        Box::default(),
+        groups,
         predicates,
         SchemaViewLimits {
             max_entries: 8,
@@ -86,10 +116,22 @@ fn fixture_with_roles(
         deadline,
         limits: DetectLimits {
             max_group_windows: 1,
-            max_findings: 1,
+            max_findings: named.len().max(1),
         },
     }
-    .complete(Vec::new())
+    .complete(
+        named
+            .iter()
+            .map(|surface| {
+                let start = text.find(surface).unwrap();
+                DetectedMatch {
+                    label: DetectionLabelId(0),
+                    span: Span::new(start as u32, (start + surface.len()) as u32).unwrap(),
+                    score: 0.9,
+                }
+            })
+            .collect(),
+    )
     .unwrap();
     let input = ComposeInput::new(
         text,
@@ -825,4 +867,188 @@ fn compose_keeps_the_questions_a_memory_answers_with_located_answers() {
     assert_eq!(questions[0].answer().slice(text).unwrap(), "Paris");
     let without = fixture(text, json!({"assertions": [fact("Ana arrived in Paris.")]}));
     assert!(without.questions().is_empty());
+}
+
+fn predication(quote: &str, base_form: &str, roles: &[(&str, &str)]) -> Value {
+    let mut row = fact(quote);
+    row["predicate"] = json!({"base_form": base_form, "definition": base_form});
+    row["roles"] = roles
+        .iter()
+        .map(|(role, quote)| json!({"role": role, "quote": quote}))
+        .collect();
+    row
+}
+
+fn decoded_count(output: &ComposedAssertions) -> usize {
+    output
+        .as_slice()
+        .iter()
+        .filter(|row| matches!(row.outcome, CandidateOutcome::Decoded(_)))
+        .count()
+}
+
+/// A clause over `argument` plus a noun-phrase internal fact `part` joining `holder` and `held`.
+fn inner_relation(
+    text: &str,
+    clause: &str,
+    argument: &str,
+    (part, holder, held): (&str, &str, &str),
+    named: &[&str],
+) -> ComposedAssertions {
+    fixture_named(
+        text,
+        json!({"assertions": [
+            predication(clause, "change", &[("subject", argument)]),
+            predication(part, "relate", &[("subject", holder), ("object", held)]),
+        ]}),
+        named,
+    )
+}
+
+#[test]
+fn chat_possessive_with_a_pronoun_side_or_a_restated_phrase_is_refused() {
+    let text = "Our team standup is at 9:30, not 9:00.";
+    let subject = ("subject", "Our team standup");
+    let output = fixture_named(
+        text,
+        json!({"assertions": [
+            predication("Our team standup is at 9:30", "be", &[subject, ("object", "9:30")]),
+            predication("not 9:00", "be", &[subject, ("object", "9:00")]),
+            predication("Our team standup", "have", &[("subject", "Our team"), ("object", "Our team standup")]),
+            predication("Our team", "belong to", &[("subject", "Our"), ("object", "Our team")]),
+        ]}),
+        &["team standup"],
+    );
+    assert_eq!(decoded_count(&output), 2);
+    for row in &output.as_slice()[..2] {
+        assert!(matches!(row.outcome, CandidateOutcome::Decoded(_)));
+    }
+    for index in [2, 3] {
+        assert_refusal(
+            &output,
+            index,
+            ComposeReason::NounPhraseDecomposition,
+            &format!("facts[{index}].quote"),
+        );
+    }
+}
+
+#[test]
+fn a_noun_phrase_relation_between_two_named_referents_stays_a_fact() {
+    let cases = [
+        (
+            "Acme flight 12 landed in Oslo.",
+            "Acme flight 12 landed in Oslo",
+            "Acme flight 12",
+            ("Acme flight 12", "Acme", "flight 12"),
+            ["Acme", "flight 12"],
+        ),
+        (
+            "Leah's bakery Rise and Crumb opened today.",
+            "Leah's bakery Rise and Crumb opened",
+            "Leah's bakery Rise and Crumb",
+            ("Leah's bakery Rise and Crumb", "Leah", "Rise and Crumb"),
+            ["Leah", "Rise and Crumb"],
+        ),
+        (
+            "Das Siemens-Werk Erlangen schließt im Mai.",
+            "Das Siemens-Werk Erlangen schließt im Mai",
+            "Das Siemens-Werk Erlangen",
+            ("Siemens-Werk Erlangen", "Siemens", "Erlangen"),
+            ["Siemens", "Erlangen"],
+        ),
+    ];
+    for (text, clause, argument, part, named) in cases {
+        let output = inner_relation(text, clause, argument, part, &named);
+        assert_eq!(decoded_count(&output), 2, "{text}");
+    }
+}
+
+#[test]
+fn a_noun_phrase_relation_with_a_generic_or_measured_side_is_refused() {
+    let cases = [
+        (
+            "The checkout service's p99 latency rose to 900 ms.",
+            "The checkout service's p99 latency rose to 900 ms",
+            "The checkout service's p99 latency",
+            (
+                "checkout service's p99 latency",
+                "checkout service",
+                "p99 latency",
+            ),
+            &["checkout service"][..],
+        ),
+        (
+            "The patient's left knee is swollen.",
+            "The patient's left knee is swollen",
+            "The patient's left knee",
+            ("patient's left knee", "patient", "left knee"),
+            &[][..],
+        ),
+        (
+            "Der Server-Lüfter fiel um 03:14 aus.",
+            "Der Server-Lüfter fiel um 03:14 aus",
+            "Der Server-Lüfter",
+            ("Server-Lüfter", "Server", "Lüfter"),
+            &[][..],
+        ),
+        (
+            "Acme flight 12 landed in Oslo.",
+            "Acme flight 12 landed in Oslo",
+            "Acme flight 12",
+            ("Acme flight 12", "Acme flight 12", "flight 12"),
+            &["Acme", "flight 12"][..],
+        ),
+    ];
+    for (text, clause, argument, part, named) in cases {
+        let output = inner_relation(text, clause, argument, part, named);
+        assert!(
+            matches!(output.as_slice()[0].outcome, CandidateOutcome::Decoded(_)),
+            "{text}"
+        );
+        assert_refusal(
+            &output,
+            1,
+            ComposeReason::NounPhraseDecomposition,
+            "facts[1].quote",
+        );
+    }
+}
+
+#[test]
+fn possession_the_text_states_with_its_own_predicate_stays_a_fact() {
+    let stated = fixture(
+        "Our team owns the standup.",
+        json!({"assertions": [
+            predication("Our team owns the standup", "own", &[("subject", "Our team"), ("object", "the standup")]),
+        ]}),
+    );
+    assert_eq!(decoded_count(&stated), 1);
+    let relative = fixture(
+        "The standup our team owns moved to 9:30.",
+        json!({"assertions": [
+            predication("The standup our team owns moved to 9:30", "move", &[("subject", "The standup our team owns"), ("object", "9:30")]),
+            predication("standup our team owns", "own", &[("subject", "our team"), ("object", "standup")]),
+        ]}),
+    );
+    assert_eq!(decoded_count(&relative), 2);
+    let japanese = fixture(
+        "昨日買った本は面白い。",
+        json!({"assertions": [
+            predication("昨日買った本は面白い", "面白い", &[("subject", "昨日買った本")]),
+            predication("昨日買った本", "買う", &[("object", "本")]),
+        ]}),
+    );
+    assert_eq!(decoded_count(&japanese), 2);
+}
+
+#[test]
+fn a_verbless_fact_that_is_no_other_facts_argument_stays_a_fact() {
+    let output = fixture(
+        "Standup: 9:30.",
+        json!({"assertions": [
+            predication("Standup: 9:30", "be scheduled", &[("subject", "Standup"), ("object", "9:30")]),
+        ]}),
+    );
+    assert_eq!(decoded_count(&output), 1);
 }
