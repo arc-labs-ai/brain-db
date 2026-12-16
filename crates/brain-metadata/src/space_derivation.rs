@@ -20,7 +20,7 @@ use brain_core::nodes::{
     AssertionEntityType, AssertionKind, AssertionTimeBound, AssertionTimeBounds, AttributionAgent,
     EntityKind, EventContribution, EventId, EventIdentity, EventParticipant, EventRecord,
     EventRole, EventSourceKey, EventTime, EventTimes, Polarity as AssertionPolarity,
-    UnresolvedEventTimeReason, Value,
+    PredicateResolution, UnresolvedEventTimeReason, Value,
 };
 use brain_core::truth::{Polarity, WriterChannel};
 #[cfg(test)]
@@ -3413,16 +3413,23 @@ fn apply_prepared_assertion_set(
         AssertionProjection::Occurrence(id).record(txn, memory, posting_time, at)?;
         let (time_start, time_end) = instant_bounds(resolved_time);
         let kind = assertion.kind();
-        // A state holds from the start of the period its time places it in;
-        // the period's end closes it only when the time states an end ("until
-        // Friday", "2024-01-01/2024-12-31"), never because the time names a
-        // day ("as of today").
-        let (valid_from, valid_until) = match kind {
-            AssertionKind::State => (
-                time_start,
-                time_end.filter(|_| assertion.time().is_some_and(|time| time.states_end())),
-            ),
-            AssertionKind::Event => (None, None),
+        let property = assertion.property().is_some()
+            && assertion
+                .predicate()
+                .is_some_and(|sense| sense.resolution() == PredicateResolution::Open);
+        let validity = FactValidity::of(
+            assertion,
+            kind,
+            property,
+            (time_start, time_end),
+            effects.reference_unix_nanos,
+        );
+        // The canonical predicate the fact states, the one identity its
+        // statement is filed under and its edges are keyed by.
+        let canonical = if effects.statement.is_some() || !effects.edges.is_empty() {
+            open_vocabulary.canonical(txn, derivation, assertion, lsn, at)?
+        } else {
+            None
         };
 
         let mut fact_id = None;
@@ -3433,20 +3440,26 @@ fn apply_prepared_assertion_set(
             };
             let statement_id =
                 StatementId::from_bytes(projection_id(id, "brain:assertion-statement"));
-            let (predicate_id, predicate_name) = match effect.predicate {
-                ProjectedPredicate::Declared(id) => (id, None),
-                ProjectedPredicate::Open => {
-                    let sense = assertion.predicate().ok_or(OwnerRefusal::EffectsMismatch)?;
-                    let id = open_vocabulary.predicate(txn, derivation, sense, lsn, at)?;
-                    (id, Some(sense.base_form().to_owned()))
-                }
-                ProjectedPredicate::Property => {
-                    let property = assertion.property().ok_or(OwnerRefusal::EffectsMismatch)?;
-                    let id = open_vocabulary.property(txn, derivation, property, lsn, at)?;
-                    (id, Some(property.name().to_owned()))
+            let predicate_id = match effect.predicate {
+                ProjectedPredicate::Declared(id) => id,
+                ProjectedPredicate::Open | ProjectedPredicate::Property => {
+                    canonical.ok_or(OwnerRefusal::EffectsMismatch)?
                 }
             };
-            let property = effect.predicate == ProjectedPredicate::Property;
+            if canonical != Some(predicate_id)
+                || property != (effect.predicate == ProjectedPredicate::Property)
+            {
+                return Err(OwnerRefusal::EffectsMismatch.into());
+            }
+            let predicate_name = match effect.predicate {
+                ProjectedPredicate::Declared(_) => None,
+                ProjectedPredicate::Open => assertion
+                    .predicate()
+                    .map(|sense| sense.base_form().to_owned()),
+                ProjectedPredicate::Property => assertion
+                    .property()
+                    .map(|property| property.name().to_owned()),
+            };
             let predicate = {
                 let predicates = txn.open_table(PREDICATES_TABLE)?;
                 let row = predicates
@@ -3499,25 +3512,9 @@ fn apply_prepared_assertion_set(
                 1,
             );
             statement.asserted_by = derivation.subject;
-            if property {
-                // A time the fact only inherits from its memory, citing no
-                // words, does not date the value; the reference instant does.
-                let (cited_start, cited_end) =
-                    if assertion.time().is_some_and(|time| time.span().is_some()) {
-                        (time_start, time_end)
-                    } else {
-                        (None, None)
-                    };
-                statement.valid_from_unix_nanos =
-                    property_valid_from(cited_start, cited_end, effect.reference_unix_nanos);
-            } else {
-                statement.valid_from_unix_nanos = valid_from;
-                statement.valid_to_unix_nanos = valid_until;
-                statement.event_at_unix_nanos = match kind {
-                    AssertionKind::Event if time_end.is_some() => time_start,
-                    _ => None,
-                };
-            }
+            statement.valid_from_unix_nanos = validity.from;
+            statement.valid_to_unix_nanos = validity.to;
+            statement.event_at_unix_nanos = validity.event_at;
             let ending = match &source_claims {
                 None => txn.create_canonical_statement(
                     scope,
@@ -3617,6 +3614,7 @@ fn apply_prepared_assertion_set(
                         sense.text().unwrap_or(sense.base_form()).to_owned(),
                         sense.definition().to_owned(),
                         role,
+                        canonical.ok_or(OwnerRefusal::EffectsMismatch)?,
                     )
                     .map_err(|_| OwnerRefusal::EffectsMismatch)?;
                     (open_vocabulary.related_to(txn)?, Some(label), is_primary)
@@ -3640,7 +3638,7 @@ fn apply_prepared_assertion_set(
             });
             relation.open_label = open_label;
             (relation.valid_from_unix_nanos, relation.valid_to_unix_nanos) =
-                (valid_from, valid_until);
+                (validity.from, validity.to);
             if source_claims
                 .as_ref()
                 .is_some_and(|claims| !claims.restates(&relation))
@@ -3741,6 +3739,64 @@ fn apply_prepared_assertion_set(
         .map_err(schema_rebuild_error)?;
     }
     Ok(rows)
+}
+
+/// When one projected fact holds and happened. Its statement and every edge
+/// it projects carry this one validity, so a relation reads the same time as
+/// the statement of the assertion that projected it.
+///
+/// - A state holds over its resolved time ("the lab was closed on Monday").
+/// - An event happened at its resolved start and is no standing claim, so it
+///   has no validity ("Mia moved to Quito last month" → event_at only).
+/// - A stated property value holds from when it was stated (see
+///   [`property_valid_from`]) until a later value of the property replaces it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FactValidity {
+    from: Option<u64>,
+    to: Option<u64>,
+    event_at: Option<u64>,
+}
+
+impl FactValidity {
+    fn of(
+        assertion: &brain_core::nodes::Assertion,
+        kind: AssertionKind,
+        property: bool,
+        (start, end): (Option<u64>, Option<u64>),
+        reference: Option<u64>,
+    ) -> Self {
+        if property {
+            // A time the fact only inherits from its memory, citing no words,
+            // does not date the value; the reference instant does.
+            let (cited_start, cited_end) =
+                if assertion.time().is_some_and(|time| time.span().is_some()) {
+                    (start, end)
+                } else {
+                    (None, None)
+                };
+            return Self {
+                from: property_valid_from(cited_start, cited_end, reference),
+                to: None,
+                event_at: None,
+            };
+        }
+        match kind {
+            // A state holds from the start of the period its time places it
+            // in; the period's end closes it only when the time states an end
+            // ("until Friday", "2024-01-01/2024-12-31"), never because the
+            // time names a day ("as of today").
+            AssertionKind::State => Self {
+                from: start,
+                to: end.filter(|_| assertion.time().is_some_and(|time| time.states_end())),
+                event_at: None,
+            },
+            AssertionKind::Event => Self {
+                from: None,
+                to: None,
+                event_at: end.and(start),
+            },
+        }
+    }
 }
 
 /// When a stated property value starts to hold: the assertion's resolved
@@ -3869,6 +3925,29 @@ impl OpenVocabulary {
             lsn.raw(),
             at,
         )?)
+    }
+
+    /// The canonical predicate an assertion states: its declared predicate,
+    /// else the space's predicate for the property it states a value of, else
+    /// the space's open predicate for its sense; none without a predicate.
+    fn canonical(
+        &self,
+        txn: &WriteTransaction,
+        derivation: &SpaceDerivation,
+        assertion: &brain_core::nodes::Assertion,
+        lsn: Lsn,
+        at: u64,
+    ) -> Result<Option<PredicateId>, SpaceDerivationError> {
+        let Some(sense) = assertion.predicate() else {
+            return Ok(None);
+        };
+        Ok(Some(match sense.resolution() {
+            PredicateResolution::Declared(id) => id,
+            PredicateResolution::Open => match assertion.property() {
+                Some(property) => self.property(txn, derivation, property, lsn, at)?,
+                None => self.predicate(txn, derivation, sense, lsn, at)?,
+            },
+        }))
     }
 
     /// The system `related_to` relation type.

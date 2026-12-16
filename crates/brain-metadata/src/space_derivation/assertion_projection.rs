@@ -72,10 +72,6 @@ pub struct StatementEffect {
     pub subject: EntityId,
     pub predicate: ProjectedPredicate,
     pub object: StatementObject,
-    /// The instant the fact's relative times resolve against (its covering
-    /// said-at, else the memory's recorded ingestion time), when it is one.
-    /// A property value whose fact cites no time holds from this instant.
-    pub reference_unix_nanos: Option<u64>,
 }
 
 /// The relation type a projected edge carries.
@@ -98,10 +94,16 @@ pub struct EdgeEffect {
     pub to: EntityId,
 }
 
-/// Every effect in the row inherits the assertion's evidence, time and qualifications.
+/// Every effect in the row inherits the assertion's evidence, time and
+/// qualifications: its statement and its edges are dated by the one validity
+/// the owner derives from the assertion and its reference instant.
 #[derive(Serialize, Deserialize)]
 pub struct AssertionEffects<'a> {
     ordinal: u32,
+    /// The instant the fact's relative times resolve against (its covering
+    /// said-at, else the memory's recorded ingestion time), when it is one.
+    /// A property value whose fact cites no time holds from this instant.
+    pub reference_unix_nanos: Option<u64>,
     pub mentions: Vec<MentionEffect<'a>>,
     pub aliases: Cow<'a, [ResolvedAlias]>,
     pub statement: Option<StatementEffect>,
@@ -243,17 +245,15 @@ fn project_row<'a>(
         Some(PredicateResolution::Open) => project_open(assertion, input.text())?,
         None => (None, Vec::new()),
     };
-    let statement = statement.map(|statement| StatementEffect {
-        reference_unix_nanos: input
-            .reference_time_for(assertion.span())
-            .and_then(|reference| match reference.at().value() {
-                TimePoint::Instant(nanos) => u64::try_from(nanos).ok(),
-                TimePoint::Civil(_) => None,
-            }),
-        ..statement
-    });
+    let reference_unix_nanos = input
+        .reference_time_for(assertion.span())
+        .and_then(|reference| match reference.at().value() {
+            TimePoint::Instant(nanos) => u64::try_from(nanos).ok(),
+            TimePoint::Civil(_) => None,
+        });
     Ok(AssertionEffects {
         ordinal: assertion.id(),
+        reference_unix_nanos,
         mentions,
         aliases: Cow::Borrowed(candidate.aliases()),
         statement,
@@ -313,7 +313,6 @@ fn project_predicate(
             subject,
             predicate: ProjectedPredicate::Declared(predicate.id),
             object,
-            reference_unix_nanos: None,
         });
     Ok((statement, edges))
 }
@@ -353,7 +352,6 @@ fn project_open(
             subject,
             predicate,
             object,
-            reference_unix_nanos: None,
         });
     Ok((statement, edges))
 }

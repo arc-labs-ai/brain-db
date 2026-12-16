@@ -29,25 +29,21 @@
 
 use crate::space_history::HistoryRelation;
 use crate::space_stats::GraphRowTable;
-use brain_core::nodes::assertion_derivation::{AssertionId, DerivationGeneration, DerivationKey};
-use brain_core::nodes::relation::{
-    GenericRelation, GenericRelationLabel, GenericRelationSlot, RelationQualification, RelationRole,
-};
-use brain_core::nodes::{Modality, Polarity, Recurrence};
+use brain_core::nodes::relation::OpenRelationLabel;
 use brain_core::{canonical_pair, Relation};
 use brain_core::{
     Cardinality, EdgeKindRef, EntityId, EntityTypeId, MemoryId, NodeRef, RelationId, RelationTypeId,
 };
-use redb::{ReadTransaction, ReadableTable, TableDefinition, TableError, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::entity::ops::EntityOpError;
 use crate::relation::types::RelationTypeOpError;
 use crate::tables::edge::{
     self, derived_by, origin, EdgeData, EdgeKeyError, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
-use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
+use crate::tables::entity::EntityMetadata;
 use crate::tables::entity_mention::{MentionKeyError, SubjectDataKeys};
-use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use crate::tables::memory::MemoryMetadata;
 use crate::tables::relation::{
     metadata_from_relation, relation_from_metadata, relation_with_properties, RelationAttribution,
     RelationMetadata, RelationPropertyError, CURRENT_RELATIONS_BY_MEMORY,
@@ -161,274 +157,6 @@ pub struct RelationListFilter {
 pub const DEFAULT_LIST_LIMIT: usize = 1_000;
 
 type Id = [u8; 16];
-type ScopeKey = (u32, Id);
-type OriginKey = (Id, u64, u32);
-type EdgeKey = (ScopeKey, OriginKey, u32);
-type EndpointKey = (ScopeKey, Id, bool, OriginKey, u32);
-type EdgeValue<'a> = (
-    Id,
-    Id,
-    (u8, Option<&'a str>),
-    (u8, u8, u8),
-    (&'a str, &'a str, &'a str),
-);
-
-const GENERIC_RELATIONS: TableDefinition<EdgeKey, EdgeValue<'_>> =
-    TableDefinition::new("generic_relations");
-const GENERIC_RELATIONS_BY_ENDPOINT: TableDefinition<EndpointKey, ()> =
-    TableDefinition::new("generic_relations_by_endpoint");
-const FIRST_ORIGIN: OriginKey = ([0; 16], 0, 0);
-const LAST_ORIGIN: OriginKey = ([255; 16], u64::MAX, u32::MAX);
-
-/// Graph reads retain qualifiers. Traversal follows the default qualification rule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GenericGraphRead {
-    Graph,
-    Traversal,
-}
-
-/// Assertion edges are published and withdrawn in their exact-space owner transaction.
-pub struct SpaceRelation {
-    scope: RowScope,
-}
-
-impl SpaceRelation {
-    pub const fn new(scope: RowScope) -> Self {
-        Self { scope }
-    }
-
-    pub fn publish_generic(
-        &self,
-        txn: &WriteTransaction,
-        row: &GenericRelation,
-    ) -> Result<(), RelationOpError> {
-        let memories = txn.open_table(MEMORIES_TABLE)?;
-        if !assertion_source_is_live(&memories, self.scope, row.origin.memory_id())? {
-            return Err(RelationOpError::InvalidArgument(
-                "generic relation source is not live in this space",
-            ));
-        }
-        let entities = txn.open_table(ENTITIES_TABLE)?;
-        for id in [row.from, row.to] {
-            if !relation_endpoint_is_live(&entities, self.scope, id)? {
-                return Err(RelationOpError::UnknownEntity(id));
-            }
-        }
-
-        let (from, to) = (row.from.to_bytes(), row.to.to_bytes());
-        let scope = self.scope_key();
-        let origin = origin_key(row.origin);
-        let key = (scope, origin, row.ordinal);
-        let qualification = row.qualification;
-        let value = (
-            from,
-            to,
-            (row.label.slot().tag(), row.label.role().name()),
-            (
-                qualification.polarity as u8,
-                qualification.modality as u8,
-                qualification.recurrence as u8,
-            ),
-            (
-                row.label.base_form(),
-                row.label.definition(),
-                row.label.lang(),
-            ),
-        );
-        let mut relations = txn.open_table(GENERIC_RELATIONS)?;
-        if let Some(existing) = relations.get(key)? {
-            return if existing.value() == value {
-                Ok(())
-            } else {
-                Err(RelationOpError::InvalidArgument(
-                    "generic relation origin already has a different edge at this ordinal",
-                ))
-            };
-        }
-        relations.insert(key, value)?;
-        let mut endpoints = txn.open_table(GENERIC_RELATIONS_BY_ENDPOINT)?;
-        endpoints.insert((scope, from, true, origin, row.ordinal), ())?;
-        endpoints.insert((scope, to, false, origin, row.ordinal), ())?;
-        Ok(())
-    }
-
-    /// Withdraw all generic projections of one assertion.
-    pub fn withdraw_generic(
-        &self,
-        txn: &WriteTransaction,
-        origin: AssertionId,
-    ) -> Result<(), RelationOpError> {
-        let origin = origin_key(origin);
-        self.withdraw_generic_range(txn, origin, origin)
-    }
-
-    /// Withdraw every generation of generic projections owned by one memory.
-    pub fn withdraw_generic_source(
-        &self,
-        txn: &WriteTransaction,
-        memory: MemoryId,
-    ) -> Result<(), RelationOpError> {
-        let memory = memory.to_be_bytes();
-        self.withdraw_generic_range(txn, (memory, 0, 0), (memory, u64::MAX, u32::MAX))
-    }
-
-    fn withdraw_generic_range(
-        &self,
-        txn: &WriteTransaction,
-        first: OriginKey,
-        last: OriginKey,
-    ) -> Result<(), RelationOpError> {
-        let scope = self.scope_key();
-        let mut relations = txn.open_table(GENERIC_RELATIONS)?;
-        let mut endpoints = txn.open_table(GENERIC_RELATIONS_BY_ENDPOINT)?;
-        for entry in
-            relations.extract_if((scope, first, 0)..=(scope, last, u32::MAX), |_, _| true)?
-        {
-            let (key, value) = entry?;
-            let (_, origin, ordinal) = key.value();
-            let (from, to, ..) = value.value();
-            endpoints.remove((scope, from, true, origin, ordinal))?;
-            endpoints.remove((scope, to, false, origin, ordinal))?;
-        }
-        Ok(())
-    }
-
-    /// Visit live generic edges in stored direction, regardless of qualification.
-    pub fn visit_generic(
-        &self,
-        txn: &ReadTransaction,
-        entity: EntityId,
-        outgoing: bool,
-        include: impl FnMut(GenericRelation) -> bool,
-    ) -> Result<(), RelationOpError> {
-        self.visit_generic_after(txn, entity, outgoing, None, include)
-    }
-
-    /// Seek past the last returned assertion edge in the endpoint index.
-    pub fn visit_generic_after(
-        &self,
-        txn: &ReadTransaction,
-        entity: EntityId,
-        outgoing: bool,
-        after: Option<(AssertionId, u32)>,
-        mut include: impl FnMut(GenericRelation) -> bool,
-    ) -> Result<(), RelationOpError> {
-        use std::ops::Bound::{Excluded, Included};
-
-        let endpoints = match txn.open_table(GENERIC_RELATIONS_BY_ENDPOINT) {
-            Ok(table) => table,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let relations = txn.open_table(GENERIC_RELATIONS)?;
-        let memories = txn.open_table(MEMORIES_TABLE)?;
-        let entities = txn.open_table(ENTITIES_TABLE)?;
-        if !relation_endpoint_is_live(&entities, self.scope, entity)? {
-            return Ok(());
-        }
-        let scope = self.scope_key();
-        let endpoint = entity.to_bytes();
-        let first = match after {
-            Some((origin, ordinal)) => {
-                Excluded((scope, endpoint, outgoing, origin_key(origin), ordinal))
-            }
-            None => Included((scope, endpoint, outgoing, FIRST_ORIGIN, 0)),
-        };
-        let last = Included((scope, endpoint, outgoing, LAST_ORIGIN, u32::MAX));
-        for entry in endpoints.range((first, last))? {
-            let (key, _) = entry?;
-            let (_, _, _, origin, ordinal) = key.value();
-            let value = relations
-                .get((scope, origin, ordinal))?
-                .ok_or_else(generic_corruption)?;
-            let (from, to, ..) = value.value();
-            let (anchor, other) = if outgoing { (from, to) } else { (to, from) };
-            if anchor != endpoint {
-                return Err(generic_corruption());
-            }
-            if !assertion_source_is_live(&memories, self.scope, MemoryId::from_be_bytes(origin.0))?
-                || !relation_endpoint_is_live(&entities, self.scope, EntityId::from(other))?
-            {
-                continue;
-            }
-            if !include(decode_generic_relation(origin, ordinal, value.value())?) {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    const fn scope_key(&self) -> ScopeKey {
-        (self.scope.namespace_id, self.scope.space_id_bytes)
-    }
-}
-
-fn generic_corruption() -> RelationOpError {
-    redb::StorageError::Corrupted("invalid generic relation row".into()).into()
-}
-
-fn origin_key(id: AssertionId) -> OriginKey {
-    (
-        id.memory_id().to_be_bytes(),
-        id.generation().get(),
-        id.ordinal(),
-    )
-}
-
-fn decode_generic_relation(
-    (memory, generation, assertion): OriginKey,
-    ordinal: u32,
-    (from, to, (slot, role), (polarity, modality, recurrence), (base_form, definition, lang)): EdgeValue<
-        '_,
-    >,
-) -> Result<GenericRelation, RelationOpError> {
-    let origin = DerivationGeneration::new(generation)
-        .and_then(|generation| DerivationKey::new(MemoryId::from_be_bytes(memory), generation))
-        .map_err(|_| generic_corruption())?
-        .assertion_id(assertion);
-    let role = GenericRelationSlot::from_tag(slot)
-        .and_then(|slot| RelationRole::new(slot, role.map(Into::into)).ok())
-        .ok_or_else(generic_corruption)?;
-    let polarity = decode_generic_tag([Polarity::Positive, Polarity::Negative], polarity)?;
-    let modality = decode_generic_tag(
-        [
-            Modality::Actual,
-            Modality::Possible,
-            Modality::Expected,
-            Modality::Intended,
-            Modality::Scheduled,
-            Modality::Desired,
-            Modality::Required,
-            Modality::Permitted,
-            Modality::Counterfactual,
-        ],
-        modality,
-    )?;
-    let recurrence = decode_generic_tag([Recurrence::Single, Recurrence::Recurring], recurrence)?;
-    let label = GenericRelationLabel::new(role, base_form.into(), definition.into(), lang.into())
-        .map_err(|_| generic_corruption())?;
-    Ok(GenericRelation {
-        origin,
-        ordinal,
-        from: EntityId::from(from),
-        to: EntityId::from(to),
-        label,
-        qualification: RelationQualification {
-            polarity,
-            modality,
-            recurrence,
-        },
-    })
-}
-
-fn decode_generic_tag<T: Copy, const N: usize>(
-    tags: [T; N],
-    tag: u8,
-) -> Result<T, RelationOpError> {
-    tags.get(usize::from(tag))
-        .copied()
-        .ok_or_else(generic_corruption)
-}
 
 pub fn assertion_source_is_live(
     memories: &impl ReadableTable<Id, MemoryMetadata>,
@@ -1085,7 +813,12 @@ pub fn relation_create_with_supersession(
     let to_entity_type = require_entity_exists(wtxn, scope, r.to_entity)?;
     let declared = lookup_type(wtxn, r.relation_type)?;
     let cardinality = declared.cardinality;
-    let is_symmetric = declared.is_symmetric;
+    // A labelled edge has a direction unless its label says otherwise; the
+    // type's symmetry governs an unlabelled association.
+    let is_symmetric = declared.is_symmetric
+        && r.open_label
+            .as_ref()
+            .is_none_or(OpenRelationLabel::is_symmetric);
 
     // Declared endpoint types are enforced on write, exactly like the
     // declared cardinality below. Checked before the symmetric
@@ -1645,10 +1378,10 @@ fn find_identical_active_relation(
         if meta.namespace_id != scope.namespace_id || meta.space_id_bytes != scope.space_id_bytes {
             continue;
         }
-        if meta.is_current()
-            && meta.entity_endpoints() == Some((r.from_entity, r.to_entity))
-            && has_same_qualification(&meta, r)
-        {
+        let endpoints = meta.entity_endpoints();
+        let same_pair = endpoints == Some((r.from_entity, r.to_entity))
+            || (r.is_symmetric && endpoints == Some((r.to_entity, r.from_entity)));
+        if meta.is_current() && same_pair && has_same_qualification(&meta, r) {
             return Ok(Some(candidate));
         }
     }
@@ -3234,89 +2967,189 @@ mod tests {
         assert_eq!(got.to_entity, person_b, "Any/Any must not swap");
     }
 
-    #[test]
-    fn a_labelled_related_to_edge_is_symmetric_and_keeps_its_direction() {
-        use brain_core::nodes::relation::{GenericRelationSlot, OpenRelationLabel, RelationRole};
-
-        let (_dir, mut db) = open_db();
-        let patient = make_entity(&mut db, "fixture-patient");
-        let prescriber = make_entity(&mut db, "fixture-prescriber");
-        let related_to = {
-            let rtxn = db.read_txn().unwrap();
-            crate::relation::types::relation_type_lookup_by_qname(
-                &rtxn,
-                crate::tables::scope::DeclScope::base("brain"),
-                "related_to",
-            )
-            .unwrap()
-            .expect("brain:related_to is seeded at open")
-        };
-        assert!(
-            related_to.is_symmetric,
-            "the system declaration is symmetric"
-        );
-        let label = |name: &str| {
-            OpenRelationLabel::projected(
-                "prescribed".into(),
-                "ordered a medication for a patient".into(),
-                RelationRole::new(GenericRelationSlot::Recipient, Some(name.into())).unwrap(),
-            )
-            .unwrap()
-        };
-        // The source and target are given in the order the label reads,
-        // whichever endpoint id sorts first.
-        let (from, to) = if prescriber.to_bytes() > patient.to_bytes() {
-            (prescriber, patient)
-        } else {
-            (patient, prescriber)
-        };
-        let forward = Relation {
-            open_label: Some(label("patient")),
-            ..fresh_rel(related_to.id, from, to, false)
-        };
-        let reverse = Relation {
-            open_label: Some(label("patient")),
-            ..fresh_rel(related_to.id, to, from, false)
-        };
-        let wtxn = db.write_txn().unwrap();
-        for relation in [&forward, &reverse] {
-            relation_create(
-                &wtxn,
-                test_scope(),
-                &RelationAttribution::Unattributed,
-                brain_core::SessionId::DEFAULT,
-                relation,
-                1,
-            )
-            .unwrap();
-        }
-        wtxn.commit().unwrap();
-
+    fn related_to_type(db: &crate::MetadataDb) -> brain_core::RelationType {
         let rtxn = db.read_txn().unwrap();
-        let stored = relation_get(&rtxn, forward.id).unwrap().unwrap();
-        assert!(stored.is_symmetric);
-        assert_eq!((stored.from_entity, stored.to_entity), (from, to));
-        assert_eq!(stored.open_label, Some(label("patient")));
-        let reversed = relation_get(&rtxn, reverse.id).unwrap().unwrap();
-        assert_eq!(
-            (reversed.from_entity, reversed.to_entity),
-            (to, from),
-            "the same label in the other direction is another fact"
-        );
+        crate::relation::types::relation_type_lookup_by_qname(
+            &rtxn,
+            crate::tables::scope::DeclScope::base("brain"),
+            "related_to",
+        )
+        .unwrap()
+        .expect("brain:related_to is seeded at open")
+    }
 
+    fn projected_label(
+        surface: &str,
+        slot: brain_core::nodes::relation::GenericRelationSlot,
+        predicate: u32,
+    ) -> brain_core::nodes::relation::OpenRelationLabel {
+        brain_core::nodes::relation::OpenRelationLabel::projected(
+            surface.into(),
+            format!("the sense of {surface}"),
+            brain_core::nodes::relation::RelationRole::new(slot, None).unwrap(),
+            brain_core::PredicateId::from(predicate),
+        )
+        .unwrap()
+    }
+
+    fn create_all(db: &mut crate::MetadataDb, relations: &[&Relation]) -> Vec<RelationId> {
+        let wtxn = db.write_txn().unwrap();
+        let ids = relations
+            .iter()
+            .map(|relation| {
+                relation_create(
+                    &wtxn,
+                    test_scope(),
+                    &RelationAttribution::Unattributed,
+                    brain_core::SessionId::DEFAULT,
+                    relation,
+                    1,
+                )
+                .unwrap()
+            })
+            .collect();
+        wtxn.commit().unwrap();
+        ids
+    }
+
+    fn listed(db: &crate::MetadataDb, entity: EntityId, outgoing: bool) -> Vec<RelationId> {
+        let rtxn = db.read_txn().unwrap();
         let filter = RelationListFilter {
-            relation_type: Some(related_to.id),
+            relation_type: None,
             current_only: true,
             limit: 0,
         };
-        let from_target: Vec<_> = relation_list_from(&rtxn, test_scope(), to, &filter)
-            .unwrap()
+        let rows = if outgoing {
+            relation_list_from(&rtxn, test_scope(), entity, &filter)
+        } else {
+            relation_list_to(&rtxn, test_scope(), entity, &filter)
+        };
+        rows.unwrap()
             .into_iter()
             .map(|relation| relation.id)
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn a_projected_role_edge_keeps_its_direction_in_every_domain() {
+        use brain_core::nodes::relation::GenericRelationSlot::{Destination, Object, Recipient};
+
+        let (_dir, mut db) = open_db();
+        let related_to = related_to_type(&db);
+        // Org chart "Maria reports to David", clinical "Dr. Ruiz prescribed
+        // amlodipine to J. Wu", logistics "pallet P-9 shipped to depot D2".
+        for (index, (surface, slot)) in [
+            ("report to", Object),
+            ("prescribe", Recipient),
+            ("ship", Destination),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = make_entity(&mut db, &format!("source-{index}"));
+            let target = make_entity(&mut db, &format!("target-{index}"));
+            let relation = Relation {
+                open_label: Some(projected_label(surface, slot, index as u32 + 1)),
+                ..fresh_rel(related_to.id, source, target, false)
+            };
+            let [id] = create_all(&mut db, &[&relation])[..] else {
+                panic!("one relation");
+            };
+            let stored = {
+                let rtxn = db.read_txn().unwrap();
+                relation_get(&rtxn, id).unwrap().unwrap()
+            };
+            assert!(!stored.is_symmetric, "{surface}: a role edge is directed");
+            assert_eq!((stored.from_entity, stored.to_entity), (source, target));
+            assert_eq!(
+                listed(&db, source, true),
+                vec![id],
+                "{surface}: from the subject"
+            );
+            assert_eq!(
+                listed(&db, target, false),
+                vec![id],
+                "{surface}: into the filler"
+            );
+            assert!(
+                listed(&db, target, true).is_empty(),
+                "{surface}: the filler does not lead back to the subject"
+            );
+            assert!(listed(&db, source, false).is_empty(), "{surface}");
+        }
+    }
+
+    #[test]
+    fn a_co_participant_edge_reads_the_same_from_either_side_and_is_stored_once() {
+        use brain_core::nodes::relation::GenericRelationSlot::Participant;
+
+        let (_dir, mut db) = open_db();
+        let related_to = related_to_type(&db);
+        let leah = make_entity(&mut db, "leah");
+        let tom = make_entity(&mut db, "tom");
+        // Bakery note "Leah works there with Tom", and later "Tom works there
+        // with Leah": one fact, stated from either side.
+        let forward = Relation {
+            open_label: Some(projected_label("work with", Participant, 7)),
+            ..fresh_rel(related_to.id, leah, tom, false)
+        };
+        let reverse = Relation {
+            open_label: Some(projected_label("work alongside", Participant, 7)),
+            ..fresh_rel(related_to.id, tom, leah, false)
+        };
+        let ids = create_all(&mut db, &[&forward, &reverse]);
+        assert_eq!(ids, vec![forward.id, forward.id], "one relation");
+        let rtxn = db.read_txn().unwrap();
+        let stored = relation_get(&rtxn, forward.id).unwrap().unwrap();
+        assert!(stored.is_symmetric);
+        assert_eq!((stored.from_entity, stored.to_entity), (leah, tom));
+        drop(rtxn);
+        for entity in [leah, tom] {
+            assert_eq!(listed(&db, entity, true), vec![forward.id]);
+        }
+    }
+
+    #[test]
+    fn one_predicate_in_one_role_is_one_relation_whatever_the_surface() {
+        use brain_core::nodes::relation::GenericRelationSlot::{Location, Object};
+
+        let (_dir, mut db) = open_db();
+        let related_to = related_to_type(&db);
+        let sensor = make_entity(&mut db, "t-4");
+        let hall = make_entity(&mut db, "hall c");
+        let edge = |surface: &str, slot, predicate| Relation {
+            open_label: Some(projected_label(surface, slot, predicate)),
+            ..fresh_rel(related_to.id, sensor, hall, false)
+        };
+        // Three sensor logs state the property `location` (predicate 11) with
+        // different words; a fourth reads the sensor *in* the hall (predicate
+        // 12, location role); a fifth states another predicate entirely.
+        let first = edge("be in", Object, 11);
+        let ids = create_all(
+            &mut db,
+            &[
+                &first,
+                &edge("sit in", Object, 11),
+                &edge("be located in", Object, 11),
+                &edge("read", Location, 12),
+                &edge("belong to", Object, 13),
+            ],
+        );
+        assert_eq!(
+            &ids[..3],
+            &[first.id; 3],
+            "same predicate and role: one relation"
+        );
         assert!(
-            from_target.contains(&forward.id),
-            "the target reaches the source: {from_target:?}"
+            ids[3] != first.id && ids[4] != first.id && ids[3] != ids[4],
+            "another predicate or role is another relation: {ids:?}"
+        );
+        let rtxn = db.read_txn().unwrap();
+        let stored = relation_get(&rtxn, first.id).unwrap().unwrap();
+        assert_eq!(
+            stored.open_label.as_ref().map(|label| label.text.as_str()),
+            Some("be in"),
+            "the relation keeps the first surface"
         );
     }
 

@@ -1,11 +1,10 @@
 //! Exact-space relation reads and relation-create request validation.
 
-use brain_core::nodes::assertion_derivation::{AssertionId, DerivationGeneration, DerivationKey};
 use brain_core::nodes::relation::ValidityInterval;
-use brain_core::{Cardinality, EntityId, MemoryId, Relation, RelationId, RelationTypeId};
+use brain_core::{Cardinality, EntityId, Relation, RelationId, RelationTypeId};
 use brain_metadata::relation::ops::{
     relation_get, relation_get_with_properties, relation_list_from_page, relation_list_to_page,
-    RelationListFilter, RelationOpError, SpaceRelation,
+    RelationListFilter, RelationOpError,
 };
 use brain_metadata::relation::qnames::RelationTypeQnames;
 use brain_metadata::relation::traversal::{
@@ -14,9 +13,9 @@ use brain_metadata::relation::traversal::{
 use brain_metadata::relation::types::relation_type_lookup_by_qname;
 use brain_metadata::schema::store::schema_active;
 use brain_metadata::tables::entity_mention::EntityKeys;
-use brain_metadata::DeclScope;
+use brain_metadata::{AssertionProjection, DeclScope};
 use brain_protocol::ops::relation::{
-    typed_relation_qualification, RelationIdentity, TypedRelationIdentity, TypedRelationView,
+    typed_relation_qualification, RelationEvidence, RelationIdentity, MAX_RELATION_EVIDENCE_SOURCES,
 };
 use brain_protocol::{
     RelationCreateRequest, RelationGetRequest, RelationGetResponse, RelationListFromRequest,
@@ -95,10 +94,10 @@ pub fn relation_get_in(
         })?
         .ok_or_else(|| map_relation_op_error(RelationOpError::NotFound(id)))?;
     let properties = std::mem::take(&mut current.properties_blob);
-    let mut view = project_view(rtxn, &mut RelationTypeQnames::new(), &current);
+    let mut view = project_view(rtxn, &mut RelationTypeQnames::new(), &current)?;
     view.properties_blob = properties;
     Ok(RelationGetResponse {
-        relation: RelationView::Typed(view),
+        relation: view,
         returned_via_supersession,
     })
 }
@@ -212,10 +211,7 @@ fn run_list(
         include_tombstoned,
         from_side,
     );
-    let resume = decode_relation_cursor(cursor, scope, &filter_sig, entity)?;
-    if !matches!(resume, RelationCursor::Typed(_)) && !type_filter.is_empty() {
-        return Err(OpError::InvalidRequest("malformed cursor".into()));
-    }
+    let resume_key = decode_relation_cursor(cursor, scope, &filter_sig, entity)?;
     let caller_space = scope.space_id_bytes;
 
     let relation_type = if type_filter.is_empty() {
@@ -253,60 +249,37 @@ fn run_list(
         limit: 0,
     };
 
-    let mut out = Vec::new();
-    if let RelationCursor::Typed(resume_key) = resume {
-        let page = if from_side {
-            relation_list_from_page(
-                rtxn,
-                scope,
-                entity,
-                &filter,
-                include_tombstoned,
-                resume_key,
-                limit as usize,
-            )
-        } else {
-            relation_list_to_page(
-                rtxn,
-                scope,
-                entity,
-                &filter,
-                include_tombstoned,
-                resume_key,
-                limit as usize,
-            )
-        }
-        .map_err(map_relation_op_error)?;
-        out.reserve(page.rows.len());
-        let mut qnames = RelationTypeQnames::new();
-        for row in &page.rows {
-            out.push(RelationView::Typed(project_view(rtxn, &mut qnames, row)));
-        }
-        if let (true, Some(key)) = (page.has_more, page.last_key) {
-            let count = out.len() as u32;
-            return Ok((out, count, encode_relation_cursor(scope, &filter_sig, &key)));
-        }
+    let page = if from_side {
+        relation_list_from_page(
+            rtxn,
+            scope,
+            entity,
+            &filter,
+            include_tombstoned,
+            resume_key,
+            limit as usize,
+        )
+    } else {
+        relation_list_to_page(
+            rtxn,
+            scope,
+            entity,
+            &filter,
+            include_tombstoned,
+            resume_key,
+            limit as usize,
+        )
     }
-
-    let mut next_cursor = Vec::new();
-    if relation_type.is_none() {
-        let after = match resume {
-            RelationCursor::Typed(_) => None,
-            RelationCursor::Generic(after) => after,
-        };
-        let mut last = after;
-        SpaceRelation::new(scope)
-            .visit_generic_after(rtxn, entity, from_side, after, |row| {
-                if out.len() == limit as usize {
-                    next_cursor = encode_generic_cursor(scope, &filter_sig, entity, last);
-                    return false;
-                }
-                last = Some((row.origin, row.ordinal));
-                out.push(RelationView::from(&row));
-                true
-            })
-            .map_err(map_relation_op_error)?;
+    .map_err(map_relation_op_error)?;
+    let mut out = Vec::with_capacity(page.rows.len());
+    let mut qnames = RelationTypeQnames::new();
+    for row in &page.rows {
+        out.push(project_view(rtxn, &mut qnames, row)?);
     }
+    let next_cursor = match (page.has_more, page.last_key) {
+        (true, Some(key)) => encode_relation_cursor(scope, &filter_sig, &key),
+        _ => Vec::new(),
+    };
     let count = out.len() as u32;
     Ok((out, count, next_cursor))
 }
@@ -324,15 +297,6 @@ fn run_list(
 /// `namespace_id(4) + space_id(16) + filter_sig(8)` then the
 /// variable-length raw edge key.
 const RELATION_CURSOR_HEADER: usize = 4 + 16 + 8;
-const GENERIC_CURSOR: u8 = 0xff;
-const GENERIC_POSITION_BYTES: usize = 32;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RelationCursor<'a> {
-    Typed(Option<&'a [u8]>),
-    Generic(Option<(AssertionId, u32)>),
-}
-
 fn relation_list_filter_signature(
     type_filter: &str,
     include_superseded: bool,
@@ -362,54 +326,14 @@ fn encode_relation_cursor(scope: brain_metadata::RowScope, sig: &[u8; 8], key: &
     out
 }
 
-fn encode_generic_cursor(
-    scope: brain_metadata::RowScope,
-    sig: &[u8; 8],
-    anchor: EntityId,
-    after: Option<(AssertionId, u32)>,
-) -> Vec<u8> {
-    let mut key = [0u8; 17 + GENERIC_POSITION_BYTES];
-    key[0] = GENERIC_CURSOR;
-    key[1..17].copy_from_slice(&anchor.to_bytes());
-    let Some((origin, ordinal)) = after else {
-        return encode_relation_cursor(scope, sig, &key[..17]);
-    };
-    key[17..33].copy_from_slice(&origin.memory_id().to_be_bytes());
-    key[33..41].copy_from_slice(&origin.generation().get().to_be_bytes());
-    key[41..45].copy_from_slice(&origin.ordinal().to_be_bytes());
-    key[45..49].copy_from_slice(&ordinal.to_be_bytes());
-    encode_relation_cursor(scope, sig, &key)
-}
-
-fn decode_generic_position(raw: &[u8], anchor: EntityId) -> Option<Option<(AssertionId, u32)>> {
-    let (_, payload) = raw.split_first()?;
-    let (endpoint, position) = payload.split_at_checked(16)?;
-    if endpoint != anchor.to_bytes() {
-        return None;
-    }
-    if position.is_empty() {
-        return Some(None);
-    }
-    if position.len() != GENERIC_POSITION_BYTES {
-        return None;
-    }
-    let memory = MemoryId::from_be_bytes(position[..16].try_into().ok()?);
-    let generation =
-        DerivationGeneration::new(u64::from_be_bytes(position[16..24].try_into().ok()?)).ok()?;
-    let key = DerivationKey::new(memory, generation).ok()?;
-    let assertion = key.assertion_id(u32::from_be_bytes(position[24..28].try_into().ok()?));
-    let ordinal = u32::from_be_bytes(position[28..32].try_into().ok()?);
-    Some(Some((assertion, ordinal)))
-}
-
 fn decode_relation_cursor<'a>(
     cursor: &'a [u8],
     scope: brain_metadata::RowScope,
     sig: &[u8; 8],
     anchor: EntityId,
-) -> Result<RelationCursor<'a>, OpError> {
+) -> Result<Option<&'a [u8]>, OpError> {
     if cursor.is_empty() {
-        return Ok(RelationCursor::Typed(None));
+        return Ok(None);
     }
     if cursor.len() <= RELATION_CURSOR_HEADER {
         return Err(OpError::InvalidRequest("malformed cursor".into()));
@@ -427,11 +351,6 @@ fn decode_relation_cursor<'a>(
         ));
     }
     let raw = &cursor[RELATION_CURSOR_HEADER..];
-    if raw.first() == Some(&GENERIC_CURSOR) {
-        return decode_generic_position(raw, anchor)
-            .map(RelationCursor::Generic)
-            .ok_or_else(|| OpError::InvalidRequest("malformed cursor".into()));
-    }
     let key = brain_metadata::tables::edge::EdgeKey::decode(raw)
         .map_err(|_| OpError::InvalidRequest("malformed cursor".into()))?;
     if key.from != brain_core::NodeRef::Entity(anchor)
@@ -440,12 +359,12 @@ fn decode_relation_cursor<'a>(
     {
         return Err(OpError::InvalidRequest("malformed cursor".into()));
     }
-    Ok(RelationCursor::Typed(Some(raw)))
+    Ok(Some(raw))
 }
 
 #[cfg(test)]
 mod cursor_tests {
-    use super::{decode_relation_cursor, encode_relation_cursor, RelationCursor};
+    use super::{decode_relation_cursor, encode_relation_cursor};
     use brain_core::{EdgeKindRef, EntityId, NodeRef};
     use brain_metadata::{tables::edge::EdgeKey, RowScope};
 
@@ -464,7 +383,7 @@ mod cursor_tests {
         let cursor = encode_relation_cursor(scope, &sig, &key);
         assert_eq!(
             decode_relation_cursor(&cursor, scope, &sig, anchor).unwrap(),
-            RelationCursor::Typed(Some(key.as_slice()))
+            Some(key.as_slice())
         );
         assert!(decode_relation_cursor(&cursor[..cursor.len() - 1], scope, &sig, anchor).is_err());
     }
@@ -567,6 +486,7 @@ fn relation_traverse(
     // few distinct types, and a step whose type row has gone must not
     // sink the paths around it.
     let mut qnames = RelationTypeQnames::new();
+    let mut identities = std::collections::HashMap::new();
     let mut path_wires = Vec::with_capacity(paths.len());
     let total_paths = paths.len();
     let mut total_steps = 0;
@@ -578,15 +498,22 @@ fn relation_traverse(
         }
         let mut steps = Vec::with_capacity(p.steps.len());
         for s in p.steps {
-            let qname = qnames.resolve(rtxn, s.relation_type);
+            let identity = match identities.get(&s.relation_id) {
+                Some(identity) => Clone::clone(identity),
+                None => {
+                    let relation = relation_get(rtxn, s.relation_id)
+                        .map_err(map_relation_op_error)?
+                        .ok_or_else(|| {
+                            map_relation_op_error(RelationOpError::NotFound(s.relation_id))
+                        })?;
+                    let identity = relation_identity(rtxn, &mut qnames, &relation)?;
+                    identities.insert(s.relation_id, identity.clone());
+                    identity
+                }
+            };
             let qualification = typed_relation_qualification(s.polarity, s.modality);
             steps.push(TraversalStepWire {
-                identity: RelationIdentity::Typed(TypedRelationIdentity {
-                    relation_id: s.relation_id.to_bytes(),
-                    relation_type: qname,
-                    assertion_id: None,
-                    open_label: s.open_label.map(Box::new),
-                }),
+                identity,
                 from: s.from.to_bytes(),
                 to: s.to.to_bytes(),
                 polarity: qualification.polarity,
@@ -771,7 +698,7 @@ fn project_view(
     rtxn: &redb::ReadTransaction,
     qnames: &mut RelationTypeQnames,
     r: &Relation,
-) -> TypedRelationView {
+) -> Result<RelationView, OpError> {
     let qname = qnames.resolve(rtxn, r.relation_type);
     // The resolver blanks a type it cannot name and memoises the answer, so
     // the row-level count lives here: an operator needs the rate of edges
@@ -780,7 +707,35 @@ fn project_view(
     if qname.is_empty() {
         read_degrade_metrics().inc(ReadDegradeReason::RelationTypeQnameMissing);
     }
-    TypedRelationView::from_relation(r, qname, None)
+    Ok(RelationView::from_relation(
+        r,
+        qname,
+        relation_evidence(rtxn, r)?,
+    ))
+}
+
+/// The identity every relation read names `r` by: its type qname, direction
+/// rule and evidence.
+pub fn relation_identity(
+    rtxn: &redb::ReadTransaction,
+    qnames: &mut RelationTypeQnames,
+    r: &Relation,
+) -> Result<RelationIdentity, OpError> {
+    let qname = qnames.resolve(rtxn, r.relation_type);
+    Ok(RelationIdentity::of(r, qname, relation_evidence(rtxn, r)?))
+}
+
+/// The memories behind `r` and the assertions of them that projected it,
+/// bounded by [`MAX_RELATION_EVIDENCE_SOURCES`].
+pub fn relation_evidence(
+    rtxn: &redb::ReadTransaction,
+    r: &Relation,
+) -> Result<RelationEvidence, OpError> {
+    let listed = &r.evidence[..r.evidence.len().min(MAX_RELATION_EVIDENCE_SOURCES)];
+    let assertions = AssertionProjection::Relation(r.id)
+        .sources(rtxn, listed, MAX_RELATION_EVIDENCE_SOURCES)
+        .map_err(|error| OpError::Internal(format!("relation evidence: {error}")))?;
+    Ok(RelationEvidence::new(&r.evidence, &assertions))
 }
 
 /// BLAKE3 over the canonical RELATION_CREATE request fields. Excludes
@@ -1051,7 +1006,7 @@ mod project_view_tests {
         let db = fresh_db(&dir);
         let rt = intern(&db, "works_at");
         let rtxn = db.read_txn().expect("read txn");
-        let view = project_view(&rtxn, &mut RelationTypeQnames::new(), &relation(rt));
+        let view = project_view(&rtxn, &mut RelationTypeQnames::new(), &relation(rt)).unwrap();
         assert_eq!(view.identity.relation_type, "acme:works_at");
     }
 
@@ -1072,7 +1027,8 @@ mod project_view_tests {
             &rtxn,
             &mut RelationTypeQnames::new(),
             &relation(RelationTypeId::from(4242)),
-        );
+        )
+        .unwrap();
         assert_eq!(view.identity.relation_type, "");
         let after = read_degrade_metrics()
             .snapshot()
@@ -1096,7 +1052,7 @@ mod project_view_tests {
         let before = read_degrade_metrics()
             .snapshot()
             .rows(ReadDegradeReason::RelationTypeQnameMissing);
-        let view = project_view(&rtxn, &mut RelationTypeQnames::new(), &relation(rt));
+        let view = project_view(&rtxn, &mut RelationTypeQnames::new(), &relation(rt)).unwrap();
         assert_eq!(view.identity.relation_type, "acme:works_at");
         let after = read_degrade_metrics()
             .snapshot()
@@ -1120,7 +1076,7 @@ mod project_view_tests {
         let db = fresh_db(&dir);
         let rtxn = db.read_txn().expect("read txn");
         let orphan = relation(RelationTypeId::from(4242));
-        let view = project_view(&rtxn, &mut RelationTypeQnames::new(), &orphan);
+        let view = project_view(&rtxn, &mut RelationTypeQnames::new(), &orphan).unwrap();
         assert_eq!(view.identity.relation_type, "");
         assert_eq!(view.identity.relation_id, orphan.id.to_bytes());
     }
@@ -1145,7 +1101,12 @@ mod project_view_tests {
         let mut qnames = RelationTypeQnames::new();
         let names: Vec<String> = page
             .iter()
-            .map(|r| project_view(&rtxn, &mut qnames, r).identity.relation_type)
+            .map(|r| {
+                project_view(&rtxn, &mut qnames, r)
+                    .unwrap()
+                    .identity
+                    .relation_type
+            })
             .collect();
         assert_eq!(names, vec!["acme:works_at", "", "acme:works_at"]);
     }

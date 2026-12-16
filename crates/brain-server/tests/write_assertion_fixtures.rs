@@ -13,11 +13,12 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use brain_core::nodes::assertion_derivation::AssertionId;
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason, ComposeDisposition,
     ComposeReason,
 };
-use brain_core::nodes::relation::{GenericRelation, GenericRelationSlot};
+use brain_core::nodes::relation::GenericRelationSlot;
 use brain_core::nodes::source_context::Locale;
 use brain_core::nodes::{
     Attachment, AttributionAgent, AttributionBasis, AudienceMember, Citation, CreatedAt,
@@ -25,22 +26,23 @@ use brain_core::nodes::{
     Zone,
 };
 use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision, ZoneOffset};
-use brain_core::{EntityId, MemoryId, PredicateId};
+use brain_core::{EntityId, MemoryId, PredicateId, Relation};
 use brain_extractors::classifier::model::ClassifiedSpan;
 use brain_extractors::{ClassifierConfig, ClassifierModel, ExtractorError};
 use brain_metadata::api_keys::bits;
-use brain_metadata::relation::ops::SpaceRelation;
-use brain_metadata::{MetadataDb, RowScope};
+use brain_metadata::relation::ops::{relation_list_from, RelationListFilter};
+use brain_metadata::{AssertionProjection, MetadataDb, RowScope};
 use brain_protocol::ops::assertion_read::{
     AdmitReceiptView, AssertionFallbackView, AssertionFillerView, AssertionInspectView,
     AssertionValueView, ComposeReceiptView, DetectReceiptView, InspectPage,
 };
+use brain_protocol::ops::relation::typed_relation_qualification;
 use brain_protocol::{
     AuthMethod, EncodeRequest, EntityCreateRequest, EntityGetRequest, EntityResolveRequest,
-    ErrorCodeWire, EvidenceRefWire, LlmCredentialPutRequest, MemoryInspectRequest,
-    MemoryInspectResponse, RelationListFromRequest, RelationView, RequestBody,
-    ResolutionOutcomeWire, ResponseBody, SchemaScope, SchemaUploadRequest, ServerCapabilities,
-    SpaceStatusRequest, SpaceStatusResponse, WaitMode,
+    ErrorCodeWire, LlmCredentialPutRequest, MemoryInspectRequest, MemoryInspectResponse,
+    RelationListFromRequest, RelationView, RequestBody, ResolutionOutcomeWire, ResponseBody,
+    SchemaScope, SchemaUploadRequest, ServerCapabilities, SpaceStatusRequest, SpaceStatusResponse,
+    WaitMode,
 };
 use brain_server::config;
 use brain_server::machine::{reserve_boot_memory, SchemaExtractorLimits};
@@ -1379,11 +1381,13 @@ async fn verify_relations(
         };
         assert!(page.is_final && page.next_cursor.is_empty());
         for edge in page.items {
-            let brain_protocol::RelationView::Typed(edge) = edge else {
-                continue;
-            };
-            let EvidenceRefWire::Inline(evidence) = &edge.evidence;
-            if !evidence.contains(&memory) {
+            if !edge
+                .identity
+                .evidence
+                .sources
+                .iter()
+                .any(|source| source.memory_id == memory)
+            {
                 continue;
             }
             let role = if edge.identity.relation_type == OPEN_RELATION {
@@ -1618,24 +1622,38 @@ fn entity_role(
     *id
 }
 
-fn generic_projections(
+/// The labelled `related_to` relations `memory` projected from `from`, with
+/// the assertions of `memory` behind each.
+fn open_projections(
     path: &Path,
     scope: Space,
     memory: u128,
     from: EntityId,
-) -> Vec<GenericRelation> {
+) -> Vec<(Relation, Vec<AssertionId>)> {
     let (identity, records) = active_records(path, scope, None);
     let db = MetadataDb::open(records).unwrap();
     let txn = db.read_txn().unwrap();
-    let scope = RowScope::new(MemoryId::from_raw(memory).namespace(), identity.space());
-    let mut edges = Vec::new();
-    SpaceRelation::new(scope)
-        .visit_generic(&txn, from, true, |row| {
-            edges.push(row);
-            true
+    let memory = MemoryId::from_raw(memory);
+    let scope = RowScope::new(memory.namespace(), identity.space());
+    let filter = RelationListFilter {
+        relation_type: None,
+        current_only: true,
+        limit: 0,
+    };
+    relation_list_from(&txn, scope, from, &filter)
+        .unwrap()
+        .into_iter()
+        .filter(|edge| edge.open_label.is_some())
+        .filter_map(|edge| {
+            let assertions: Vec<_> = AssertionProjection::Relation(edge.id)
+                .sources(&txn, &[memory], 32)
+                .unwrap()
+                .into_iter()
+                .map(|(_, assertion)| assertion)
+                .collect();
+            (!assertions.is_empty()).then_some((edge, assertions))
         })
-        .unwrap();
-    edges
+        .collect()
 }
 
 fn assert_open_projections(path: &Path, scope: Space, view: &MemoryInspectResponse) -> EntityId {
@@ -1645,34 +1663,40 @@ fn assert_open_projections(path: &Path, scope: Space, view: &MemoryInspectRespon
     let from = entity_role(row, StructuralSlot::Subject);
     let predicate = row.predicate.as_ref().unwrap();
     assert_eq!(predicate.resolution, PredicateResolution::Open);
-    let edges = generic_projections(path, scope, view.memory_id, from);
+    let edges = open_projections(path, scope, view.memory_id, from);
     assert_eq!(edges.len(), 2);
     for (slot, label) in [
         (StructuralSlot::Object, GenericRelationSlot::Object),
         (StructuralSlot::Recipient, GenericRelationSlot::Recipient),
     ] {
         let target = entity_role(row, slot);
-        let edge = edges
+        let (edge, assertions) = edges
             .iter()
-            .find(|edge| edge.label.slot() == label)
-            .expect("generic projection by structural slot");
-        assert_eq!(edge.origin, row.assertion_id);
+            .find(|(edge, _)| {
+                edge.open_label
+                    .as_ref()
+                    .and_then(|open| open.role.as_ref())
+                    .is_some_and(|role| role.slot() == label)
+            })
+            .expect("labelled projection by structural slot");
+        assert_eq!(assertions, &vec![row.assertion_id]);
+        let open = edge.open_label.as_ref().unwrap();
         assert_eq!(
-            edge.ordinal as usize,
-            row.roles()
-                .iter()
-                .position(|filler| filler.slot == slot)
-                .unwrap()
+            open.text,
+            predicate
+                .text
+                .as_deref()
+                .unwrap_or(predicate.base_form.as_ref())
         );
-        assert_eq!(edge.label.base_form(), predicate.base_form.as_ref());
-        assert_eq!(edge.label.definition(), predicate.definition.as_ref());
-        assert_eq!(edge.label.lang(), predicate.lang.as_ref());
-        assert_eq!((edge.from, edge.to), (from, target));
+        assert_eq!(open.definition, predicate.definition.as_ref());
+        assert!(open.predicate.is_some(), "the canonical predicate");
+        assert_eq!((edge.from_entity, edge.to_entity), (from, target));
+        let qualification = typed_relation_qualification(edge.polarity, edge.modality);
         assert_eq!(
             (
-                edge.qualification.polarity,
-                edge.qualification.modality,
-                edge.qualification.recurrence
+                qualification.polarity,
+                qualification.modality,
+                qualification.recurrence
             ),
             (row.polarity, row.modality, row.recurrence)
         );
@@ -1809,14 +1833,20 @@ async fn user_schema_preserves_declared_clinical_assertions() {
     let edges = relations_from(&mut client, PRIMARY, from).await;
     let declared: Vec<_> = edges
         .iter()
-        .filter(|edge| matches!(edge, RelationView::Typed(typed) if typed.identity.relation_type != OPEN_RELATION))
+        .filter(|edge| edge.identity.relation_type != OPEN_RELATION)
         .collect();
-    let [RelationView::Typed(edge)] = declared.as_slice() else {
+    let [edge] = declared.as_slice() else {
         panic!("declared projection: {edges:?}");
     };
+    assert_eq!(edge.identity.evidence.count, 1);
     assert_eq!(
-        edge.evidence,
-        EvidenceRefWire::Inline(vec![before.memory_id.to_be_bytes()])
+        edge.identity
+            .evidence
+            .sources
+            .iter()
+            .map(|source| source.memory_id)
+            .collect::<Vec<_>>(),
+        vec![before.memory_id.to_be_bytes()]
     );
     assert_eq!(edge.identity.relation_type, key);
     assert_eq!(
@@ -1829,7 +1859,7 @@ async fn user_schema_preserves_declared_clinical_assertions() {
     assert_eq!(status(&mut client, SIBLING).await, sibling_status);
     drop(client);
     server.stop().await;
-    assert!(generic_projections(dir.path(), PRIMARY, before.memory_id, original_from).is_empty());
+    assert!(open_projections(dir.path(), PRIMARY, before.memory_id, original_from).is_empty());
     assert_eq!(
         assert_open_projections(dir.path(), SIBLING, &sibling_after),
         sibling_from

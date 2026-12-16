@@ -22,7 +22,6 @@ use brain_protocol::envelope::request::{
     EncodeRequest, ForgetMode, ForgetRequest, RequestBody, SpaceCreateRequest,
 };
 use brain_protocol::envelope::response::ResponseBody;
-use brain_protocol::ops::relation::{RelationIdentity, TypedRelationView};
 use brain_protocol::{
     ActAs, EntityCreateRequest, EntityGetRequest, EntityListRequest, EntityMergeRequest,
     EntityRenameRequest, EntityResolveRequest, EntityTombstoneRequest, EntityTypeListRequest,
@@ -669,21 +668,14 @@ async fn resolve(
     }
 }
 
-async fn get_relation(
-    client: &mut Client,
-    space: &str,
-    relation_id: [u8; 16],
-) -> TypedRelationView {
+async fn get_relation(client: &mut Client, space: &str, relation_id: [u8; 16]) -> RelationView {
     match client
         .call(relation_get_request(act_as(space), relation_id))
         .await
     {
         (opcode, ResponseBody::RelationGet(got)) if opcode == Opcode::RelationGetResp.as_u16() => {
             assert!(!got.returned_via_supersession);
-            let RelationView::Typed(relation) = got.relation else {
-                panic!("expected typed relation, got {:?}", got.relation);
-            };
-            relation
+            got.relation
         }
         (opcode, body) => panic!("RELATION_GET in {space}: opcode={opcode:#06x} body={body:?}"),
     }
@@ -760,22 +752,22 @@ fn ids_of(entities: &[EntityView]) -> Vec<[u8; 16]> {
 fn relation_ids(relations: &[RelationView]) -> Vec<[u8; 16]> {
     let mut ids: Vec<_> = relations
         .iter()
-        .map(|row| match row {
-            RelationView::Typed(typed) => typed.identity.relation_id,
-            other => panic!("expected typed relation, got {other:?}"),
-        })
+        .map(|row| row.identity.relation_id)
         .collect();
     ids.sort_unstable();
     ids
 }
 
-fn evidence_ids(relation: &TypedRelationView) -> Vec<u128> {
-    let EvidenceRefWire::Inline(ids) = &relation.evidence;
-    let mut ids: Vec<u128> = ids
+fn evidence_ids(relation: &RelationView) -> Vec<u128> {
+    let mut ids: Vec<u128> = relation
+        .identity
+        .evidence
+        .sources
         .iter()
-        .map(|bytes| u128::from_be_bytes(*bytes))
+        .map(|source| u128::from_be_bytes(source.memory_id))
         .collect();
     ids.sort_unstable();
+    ids.dedup();
     ids
 }
 
@@ -1224,9 +1216,7 @@ async fn relation_create_cites_evidence_and_every_graph_read_shows_it() {
         .iter()
         .flat_map(|path| path.steps.iter())
         .map(|step| {
-            let RelationIdentity::Typed(identity) = &step.identity else {
-                panic!("expected typed step, got {step:?}");
-            };
+            let identity = &step.identity;
             (
                 identity.relation_id,
                 step.from,
@@ -1465,7 +1455,7 @@ struct GraphState {
     alice: EntityView,
     bob: EntityView,
     entities: Vec<EntityView>,
-    relation: TypedRelationView,
+    relation: RelationView,
     outgoing: Vec<RelationView>,
     graph: GraphFetchResponseFrame,
     statement: StatementGetResponse,
@@ -1746,7 +1736,7 @@ struct Written {
     alice: EntityView,
     bob: EntityView,
     entities: Vec<EntityView>,
-    relation: TypedRelationView,
+    relation: RelationView,
     outgoing: Vec<RelationView>,
     incoming: Vec<RelationView>,
     traversal: RelationTraverseResponseFrame,

@@ -182,14 +182,10 @@ pub struct RelationTraverseRequest {
 
 use brain_core::nodes::assertion::{Modality as StoredModality, Polarity as StoredPolarity};
 use brain_core::nodes::assertion_derivation::AssertionId;
-use brain_core::nodes::relation::{
-    GenericRelation, GenericRelationLabel, GenericRelationSlot, RelationQualification, RelationRole,
-};
+use brain_core::nodes::relation::{OpenRelationLabel, RelationQualification};
 use brain_core::nodes::{Modality, Polarity, Recurrence};
-use brain_core::{
-    EntityId, ExtractorId, MemoryId, Relation, RelationId, RelationType, RelationTypeId,
-};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use brain_core::{MemoryId, Relation, RelationId, RelationType};
+use serde::{Deserialize, Serialize};
 
 use crate::ops::assertion_read::{assertion_id, ModalityCodec, PolarityCodec, RecurrenceCodec};
 
@@ -197,136 +193,108 @@ use crate::ops::assertion_read::{assertion_id, ModalityCodec, PolarityCodec, Rec
 // RelationView — read-side projection.
 // ---------------------------------------------------------------------------
 
-/// A directed entity edge with the identity of its owning projection.
+/// Upper bound on the sources one relation read lists; `evidence.count`
+/// still counts every memory behind the relation.
+pub const MAX_RELATION_EVIDENCE_SOURCES: usize = 32;
+
+/// What every relation read names a relation by: list rows, RELATION_GET,
+/// traversal steps and graph exports carry the same identity, direction rule
+/// and evidence.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RelationView {
-    Typed(TypedRelationView),
-    Generic(GenericRelationView),
-}
-
-/// The identity carried by traversal and graph exports.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RelationIdentity {
-    Typed(TypedRelationIdentity),
-    Generic(GenericRelationIdentity),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TypedRelationIdentity {
+pub struct RelationIdentity {
     #[serde(with = "crate::cbor::byte_array16")]
     pub relation_id: WireUuid,
     /// Canonical relation type, qualified by its schema namespace.
     pub relation_type: String,
+    /// The predicate surface, sense, target role and canonical predicate of
+    /// a `brain:related_to` edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_label: Option<Box<OpenRelationLabel>>,
+    /// Whether the relation reads the same from either endpoint. A symmetric
+    /// relation is listed from both endpoints and traversed in either
+    /// direction; a directed one only from `from` to `to`.
+    pub symmetric: bool,
+    pub evidence: RelationEvidence,
+}
+
+/// The memories and assertions behind a relation.
+///
+/// - Sensor logs "T-4 is in hall C" in three memories → `count=3`, one source
+///   per memory, each naming the assertion that stated it.
+/// - A relation written directly with RELATION_CREATE → its evidence memories,
+///   without assertions.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelationEvidence {
+    /// Every distinct memory evidencing the relation.
+    pub count: u32,
+    /// The first [`MAX_RELATION_EVIDENCE_SOURCES`] sources in evidence order:
+    /// each assertion that projected the relation, or the memory alone when
+    /// no assertion did.
+    pub sources: Vec<RelationSource>,
+}
+
+/// One memory, and the assertion of it when one projected the relation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelationSource {
+    #[serde(with = "crate::cbor::byte_array16")]
+    pub memory_id: WireUuid,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "assertion_id::optional"
     )]
     pub assertion_id: Option<AssertionId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open_label: Option<Box<brain_core::nodes::relation::OpenRelationLabel>>,
 }
 
-/// An open edge is identified by its source assertion and projection ordinal.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GenericRelationIdentity {
-    pub assertion_id: AssertionId,
-    pub ordinal: u32,
-    pub label: GenericRelationLabel,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GenericRelationIdentityFields<T> {
-    #[serde(with = "assertion_id")]
-    assertion_id: AssertionId,
-    ordinal: u32,
-    slot: GenericRelationSlot,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    role: Option<T>,
-    base_form: T,
-    definition: T,
-    lang: T,
-}
-
-impl Serialize for GenericRelationIdentity {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        GenericRelationIdentityFields {
-            assertion_id: self.assertion_id,
-            ordinal: self.ordinal,
-            slot: self.label.slot(),
-            role: self.label.role().name(),
-            base_form: self.label.base_form(),
-            definition: self.label.definition(),
-            lang: self.label.lang(),
+impl RelationEvidence {
+    /// The evidence of a relation whose row names `memories`, given the
+    /// assertions of those memories that projected it. A memory with no
+    /// projecting assertion is listed on its own.
+    #[must_use]
+    pub fn new(memories: &[MemoryId], assertions: &[(MemoryId, AssertionId)]) -> Self {
+        let mut sources = Vec::new();
+        for &memory in memories {
+            if sources.len() == MAX_RELATION_EVIDENCE_SOURCES {
+                break;
+            }
+            let mut projected = assertions
+                .iter()
+                .filter(|(source, _)| *source == memory)
+                .map(|&(_, assertion)| Some(assertion))
+                .peekable();
+            let listed: Vec<Option<AssertionId>> = if projected.peek().is_some() {
+                projected.collect()
+            } else {
+                vec![None]
+            };
+            for assertion_id in listed {
+                if sources.len() == MAX_RELATION_EVIDENCE_SOURCES {
+                    break;
+                }
+                sources.push(RelationSource {
+                    memory_id: memory.to_be_bytes(),
+                    assertion_id,
+                });
+            }
         }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for GenericRelationIdentity {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let fields = GenericRelationIdentityFields::<Box<str>>::deserialize(deserializer)?;
-        let role = RelationRole::new(fields.slot, fields.role).map_err(serde::de::Error::custom)?;
-        let label =
-            GenericRelationLabel::new(role, fields.base_form, fields.definition, fields.lang)
-                .map_err(serde::de::Error::custom)?;
-        Ok(Self {
-            assertion_id: fields.assertion_id,
-            ordinal: fields.ordinal,
-            label,
-        })
-    }
-}
-
-impl From<&GenericRelation> for GenericRelationIdentity {
-    fn from(relation: &GenericRelation) -> Self {
         Self {
-            assertion_id: relation.origin,
-            ordinal: relation.ordinal,
-            label: relation.label.clone(),
+            count: u32::try_from(memories.len()).unwrap_or(u32::MAX),
+            sources,
         }
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GenericRelationView {
-    pub identity: GenericRelationIdentity,
-    #[serde(with = "crate::cbor::byte_array16")]
-    pub from_entity: WireUuid,
-    #[serde(with = "crate::cbor::byte_array16")]
-    pub to_entity: WireUuid,
-    #[serde(with = "PolarityCodec")]
-    pub polarity: Polarity,
-    #[serde(with = "ModalityCodec")]
-    pub modality: Modality,
-    #[serde(with = "RecurrenceCodec")]
-    pub recurrence: Recurrence,
-}
-
-impl From<&GenericRelation> for RelationView {
-    fn from(relation: &GenericRelation) -> Self {
-        Self::Generic(GenericRelationView {
-            identity: GenericRelationIdentity::from(relation),
-            from_entity: relation.from.to_bytes(),
-            to_entity: relation.to.to_bytes(),
-            polarity: relation.qualification.polarity,
-            modality: relation.qualification.modality,
-            recurrence: relation.qualification.recurrence,
-        })
-    }
-}
-
+/// An entity edge: its identity, qualification, endpoints in the direction
+/// the fact reads, validity and history.
+///
 /// Optional supersession and validity fields use zero sentinels.
-/// Bit 0 of `flags` records whether the relation is symmetric.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TypedRelationView {
-    pub identity: TypedRelationIdentity,
+pub struct RelationView {
+    pub identity: RelationIdentity,
     #[serde(with = "crate::cbor::byte_array16")]
     pub chain_root: WireUuid,
     #[serde(with = "PolarityCodec")]
@@ -340,7 +308,6 @@ pub struct TypedRelationView {
     #[serde(with = "crate::cbor::byte_array16")]
     pub to_entity: WireUuid,
     pub properties_blob: Vec<u8>,
-    pub evidence: EvidenceRefWire,
     pub extractor_id: u32,
     pub extracted_at_unix_nanos: u64,
     pub confidence: f32,
@@ -353,22 +320,6 @@ pub struct TypedRelationView {
     pub supersedes: WireUuid,
     pub tombstoned: bool,
     pub tombstoned_at_unix_nanos: u64,
-    pub flags: u32,
-}
-
-impl RelationView {
-    #[must_use]
-    pub fn from_relation(
-        relation: &Relation,
-        relation_type: String,
-        assertion: Option<(AssertionId, RelationQualification)>,
-    ) -> Self {
-        Self::Typed(TypedRelationView::from_relation(
-            relation,
-            relation_type,
-            assertion,
-        ))
-    }
 }
 
 /// Project the qualification retained in the typed relation store.
@@ -401,26 +352,26 @@ pub const fn typed_relation_qualification(
     }
 }
 
-impl TypedRelationView {
+impl RelationIdentity {
+    /// The identity of `r` under its resolved type qname and its evidence.
     #[must_use]
-    pub fn from_relation(
-        r: &Relation,
-        relation_type: String,
-        assertion: Option<(AssertionId, RelationQualification)>,
-    ) -> Self {
-        let memory_ids: Vec<[u8; 16]> = r.evidence.iter().map(|m| m.to_be_bytes()).collect();
-        let flags = if r.is_symmetric { 1u32 } else { 0u32 };
-        let (assertion_id, qualification) = match assertion {
-            Some((id, qualification)) => (Some(id), qualification),
-            None => (None, typed_relation_qualification(r.polarity, r.modality)),
-        };
+    pub fn of(r: &Relation, relation_type: String, evidence: RelationEvidence) -> Self {
         Self {
-            identity: TypedRelationIdentity {
-                relation_id: r.id.to_bytes(),
-                relation_type,
-                open_label: r.open_label.clone().map(Box::new),
-                assertion_id,
-            },
+            relation_id: r.id.to_bytes(),
+            relation_type,
+            open_label: r.open_label.clone().map(Box::new),
+            symmetric: r.is_symmetric,
+            evidence,
+        }
+    }
+}
+
+impl RelationView {
+    #[must_use]
+    pub fn from_relation(r: &Relation, relation_type: String, evidence: RelationEvidence) -> Self {
+        let qualification = typed_relation_qualification(r.polarity, r.modality);
+        Self {
+            identity: RelationIdentity::of(r, relation_type, evidence),
             chain_root: r.chain_root.to_bytes(),
             polarity: qualification.polarity,
             modality: qualification.modality,
@@ -428,7 +379,6 @@ impl TypedRelationView {
             from_entity: r.from_entity.to_bytes(),
             to_entity: r.to_entity.to_bytes(),
             properties_blob: r.properties_blob.clone(),
-            evidence: EvidenceRefWire::Inline(memory_ids),
             extractor_id: r.extractor_id.raw(),
             extracted_at_unix_nanos: r.extracted_at_unix_nanos,
             confidence: r.confidence,
@@ -442,57 +392,7 @@ impl TypedRelationView {
             supersedes: r.supersedes.map(RelationId::to_bytes).unwrap_or([0u8; 16]),
             tombstoned: r.tombstoned,
             tombstoned_at_unix_nanos: r.tombstoned_at_unix_nanos.unwrap_or(0),
-            flags,
         }
-    }
-
-    /// Reconstruct the typed relation with a registry-resolved type ID.
-    #[must_use]
-    pub fn to_relation(&self, relation_type: RelationTypeId) -> Relation {
-        let EvidenceRefWire::Inline(memory_ids) = &self.evidence;
-        let evidence = memory_ids
-            .iter()
-            .map(|b| MemoryId::from_be_bytes(*b))
-            .collect::<Vec<_>>();
-
-        let opt_id = |b: [u8; 16]| {
-            if b == [0u8; 16] {
-                None
-            } else {
-                Some(RelationId::from_bytes(b))
-            }
-        };
-        let opt_nz = |v: u64| if v == 0 { None } else { Some(v) };
-
-        Relation {
-            id: RelationId::from_bytes(self.identity.relation_id),
-            relation_type,
-            polarity: StoredPolarity::Affirmed,
-            modality: StoredModality::Actual,
-            from_entity: EntityId::from_bytes(self.from_entity),
-            to_entity: EntityId::from_bytes(self.to_entity),
-            open_label: self.identity.open_label.as_deref().cloned(),
-            properties_blob: self.properties_blob.clone(),
-            confidence: self.confidence,
-            evidence,
-            extractor_id: ExtractorId::from(self.extractor_id),
-            extracted_at_unix_nanos: self.extracted_at_unix_nanos,
-            asserted_by: None,
-            valid_from_unix_nanos: opt_nz(self.valid_from_unix_nanos),
-            valid_to_unix_nanos: opt_nz(self.valid_to_unix_nanos),
-            version: self.version,
-            superseded_by: opt_id(self.superseded_by),
-            supersedes: opt_id(self.supersedes),
-            chain_root: RelationId::from_bytes(self.chain_root),
-            tombstoned: self.tombstoned,
-            tombstoned_at_unix_nanos: opt_nz(self.tombstoned_at_unix_nanos),
-            is_symmetric: self.flags & 1 != 0,
-        }
-        .with_assertion_qualification(RelationQualification {
-            polarity: self.polarity,
-            modality: self.modality,
-            recurrence: self.recurrence,
-        })
     }
 }
 
@@ -624,64 +524,28 @@ pub fn relation_type_canonical(rt: &RelationType) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::nodes::assertion_derivation::{DerivationGeneration, DerivationKey};
+    use brain_core::nodes::relation::{GenericRelationSlot, RelationRole};
+    use brain_core::{EntityId, ExtractorId, PredicateId, RelationTypeId};
 
-    fn sample_uuid(seed: u8) -> WireUuid {
-        let mut u = [0u8; 16];
-        for (i, b) in u.iter_mut().enumerate() {
-            *b = seed.wrapping_add(i as u8);
-        }
-        u
+    fn assertion(memory: MemoryId, ordinal: u32) -> AssertionId {
+        DerivationKey::new(memory, DerivationGeneration::new(1).unwrap())
+            .unwrap()
+            .assertion_id(ordinal)
     }
 
-    fn sample_view() -> TypedRelationView {
-        TypedRelationView {
-            identity: TypedRelationIdentity {
-                relation_id: sample_uuid(10),
-                relation_type: "test:knows".into(),
-                open_label: None,
-                assertion_id: None,
-            },
-            chain_root: sample_uuid(10),
-            polarity: Polarity::Positive,
-            modality: Modality::Actual,
-            recurrence: Recurrence::Single,
-            from_entity: sample_uuid(11),
-            to_entity: sample_uuid(12),
-            properties_blob: Vec::new(),
-            // A well-formed MemoryId: the reserved low-32-bits (bytes
-            // 12..16) must be zero, since decode normalizes them.
-            evidence: EvidenceRefWire::Inline(vec![[
-                5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 0, 0, 0, 0,
-            ]]),
-            extractor_id: 0,
-            extracted_at_unix_nanos: 1_700_000_000_000_000_000,
-            confidence: 0.9,
-            valid_from_unix_nanos: 0,
-            valid_to_unix_nanos: 0,
-            version: 1,
-            superseded_by: [0u8; 16],
-            supersedes: [0u8; 16],
-            tombstoned: false,
-            tombstoned_at_unix_nanos: 0,
-            flags: 0,
-        }
-    }
-
-    // ----- View conversion -----
-
-    #[test]
-    fn view_round_trip() {
-        let mut view = sample_view();
-        view.identity.open_label = Some(Box::new(
-            brain_core::nodes::relation::OpenRelationLabel::new(
-                "knows".into(),
-                "is acquainted with".into(),
-            )
-            .unwrap(),
-        ));
-        let r = view.to_relation(RelationTypeId::from(7));
-        let view2 = TypedRelationView::from_relation(&r, "test:knows".into(), None);
-        assert_eq!(view, view2);
+    fn sample_relation() -> Relation {
+        Relation::new_root(
+            RelationId::from_bytes([10; 16]),
+            RelationTypeId::from(7),
+            EntityId::from_bytes([11; 16]),
+            EntityId::from_bytes([12; 16]),
+            0.9,
+            vec![MemoryId::pack(7, 42, 3), MemoryId::pack(7, 43, 3)],
+            ExtractorId::from(0),
+            1_700_000_000_000_000_000,
+            false,
+        )
     }
 
     fn cbor_round_trip<T: Serialize + for<'de> Deserialize<'de>>(value: &T) -> T {
@@ -691,42 +555,60 @@ mod tests {
     }
 
     #[test]
-    fn a_projected_edge_carries_its_target_role_on_the_wire() {
-        let role =
-            RelationRole::new(GenericRelationSlot::Qualifier, Some("organization".into())).unwrap();
-        let mut view = sample_view();
-        view.identity.open_label = Some(Box::new(
-            brain_core::nodes::relation::OpenRelationLabel::projected(
+    fn a_projected_relation_names_its_role_predicate_direction_and_sources_on_the_wire() {
+        let mut relation = sample_relation();
+        relation.open_label = Some(
+            OpenRelationLabel::projected(
                 "is the lead at".into(),
                 "holds a leading position in an organization".into(),
-                role.clone(),
+                RelationRole::new(GenericRelationSlot::Qualifier, Some("organization".into()))
+                    .unwrap(),
+                PredicateId::from(9),
             )
             .unwrap(),
-        ));
+        );
+        let [first, second] = relation.evidence[..] else {
+            panic!("two memories");
+        };
+        let evidence = RelationEvidence::new(
+            &relation.evidence,
+            &[(first, assertion(first, 0)), (first, assertion(first, 2))],
+        );
+        let view = RelationView::from_relation(&relation, "brain:related_to".into(), evidence);
         assert_eq!(cbor_round_trip(&view), view);
+        assert!(!view.identity.symmetric);
+        assert_eq!(view.identity.evidence.count, 2, "two memories");
+        assert_eq!(
+            view.identity
+                .evidence
+                .sources
+                .iter()
+                .map(|source| (source.memory_id, source.assertion_id))
+                .collect::<Vec<_>>(),
+            vec![
+                (first.to_be_bytes(), Some(assertion(first, 0))),
+                (first.to_be_bytes(), Some(assertion(first, 2))),
+                (second.to_be_bytes(), None),
+            ],
+            "each projecting assertion, else the memory alone"
+        );
         let json = serde_json::to_value(&view.identity.open_label).unwrap();
         assert_eq!(
             json["role"],
             serde_json::json!({"slot": "qualifier", "name": "organization"})
         );
+        assert_eq!(json["predicate"], 9);
+    }
 
-        let generic = GenericRelationIdentity {
-            assertion_id: brain_core::nodes::assertion_derivation::DerivationKey::new(
-                MemoryId::pack(7, 42, 3),
-                brain_core::nodes::assertion_derivation::DerivationGeneration::new(1).unwrap(),
-            )
-            .unwrap()
-            .assertion_id(2),
-            ordinal: 3,
-            label: GenericRelationLabel::new(
-                RelationRole::new(GenericRelationSlot::Origin, None).unwrap(),
-                "move".into(),
-                "change residence".into(),
-                "en".into(),
-            )
-            .unwrap(),
-        };
-        assert_eq!(cbor_round_trip(&generic), generic);
+    #[test]
+    fn listed_sources_are_bounded_and_the_count_is_not() {
+        let memories: Vec<MemoryId> = (0..u64::try_from(MAX_RELATION_EVIDENCE_SOURCES).unwrap()
+            + 5)
+            .map(|seq| MemoryId::pack(7, seq, 3))
+            .collect();
+        let evidence = RelationEvidence::new(&memories, &[]);
+        assert_eq!(evidence.count as usize, memories.len());
+        assert_eq!(evidence.sources.len(), MAX_RELATION_EVIDENCE_SOURCES);
     }
 
     #[test]
@@ -736,12 +618,14 @@ mod tests {
     }
 
     #[test]
-    fn view_symmetric_flag() {
-        let mut view = sample_view();
-        view.flags = 1;
-        let r = view.to_relation(RelationTypeId::from(7));
-        assert!(r.is_symmetric);
-        let view2 = TypedRelationView::from_relation(&r, "test:knows".into(), None);
-        assert_eq!(view2.flags & 1, 1);
+    fn a_symmetric_relation_says_so_on_the_wire() {
+        let mut relation = sample_relation();
+        relation.is_symmetric = true;
+        let view = RelationView::from_relation(
+            &relation,
+            "test:knows".into(),
+            RelationEvidence::new(&relation.evidence, &[]),
+        );
+        assert!(cbor_round_trip(&view).identity.symmetric);
     }
 }

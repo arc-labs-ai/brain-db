@@ -17,8 +17,8 @@
 //! statement reads the resolved referent. Every entity the fact links to its
 //! subject — in any participant role, such as a greeting's recipient, a move's
 //! origin and destination, an employment's organization qualifier or a
-//! ticket's location — gives a `related_to` relation and a generic edge, both
-//! labelled with that role.
+//! ticket's location — gives a `related_to` relation labelled with that role,
+//! directed from the subject.
 //!
 //! A role whose quoted words the composer names ("Our team standup" →
 //! "team standup") holds that named referent, in any domain or language and
@@ -41,10 +41,10 @@ use brain_metadata::tables::scope::RowScope;
 use brain_metadata::SpaceWork;
 use brain_metadata::{OccurrenceProjection, MAX_OCCURRENCE_LOOKUP};
 use brain_protocol::{
-    EncodeRequest, GenericRelationView, RecallRequest, RecallResponseFrame, RecallScopeWire,
-    RelationListFromRequest, RelationView, RequestBody, ResponseBody, RetrieverNameWire,
-    StatementKindWire, StatementListRequest, StatementObjectWire, StatementRetractRequest,
-    StatementTombstoneRequest, StatementValueWire, StatementView, TypedRelationView, WaitMode,
+    EncodeRequest, RecallRequest, RecallResponseFrame, RecallScopeWire, RelationListFromRequest,
+    RelationView, RequestBody, ResponseBody, RetrieverNameWire, StatementKindWire,
+    StatementListRequest, StatementObjectWire, StatementRetractRequest, StatementTombstoneRequest,
+    StatementValueWire, StatementView, WaitMode,
 };
 use redb::ReadableTable;
 use serde_json::{json, Value};
@@ -173,7 +173,8 @@ async fn statements(client: &mut Client, space: Space) -> Vec<StatementView> {
     }
 }
 
-/// Every relation leaving `from`: typed relations and open generic edges.
+/// Every relation listed from `from`: the relations it is the source of and
+/// the symmetric relations it takes part in.
 async fn relations_from(client: &mut Client, space: Space, from: [u8; 16]) -> Vec<RelationView> {
     let request = RequestBody::RelationListFrom(RelationListFromRequest {
         from_entity: from,
@@ -191,22 +192,6 @@ async fn relations_from(client: &mut Client, space: Space, from: [u8; 16]) -> Ve
         panic!("RELATION_LIST_FROM failed: {body:?}");
     };
     page.items
-}
-
-/// The typed relations leaving `from`; open generic edges are left out.
-async fn typed_relations(
-    client: &mut Client,
-    space: Space,
-    from: [u8; 16],
-) -> Vec<TypedRelationView> {
-    relations_from(client, space, from)
-        .await
-        .into_iter()
-        .filter_map(|edge| match edge {
-            RelationView::Typed(edge) => Some(edge),
-            RelationView::Generic(_) => None,
-        })
-        .collect()
 }
 
 async fn recall(client: &mut Client, cue: &str) -> RecallResponseFrame {
@@ -429,7 +414,7 @@ async fn space_without_a_schema_projects_open_facts_into_statements_vectors_and_
 
     // The fact between two entities is a related_to edge carrying the sense;
     // the literal-object fact adds no relation.
-    let edges = typed_relations(&mut client, PEOPLE, johnson).await;
+    let edges = relations_from(&mut client, PEOPLE, johnson).await;
     assert_eq!(edges.len(), 1, "{edges:?}");
     assert_eq!(edges[0].identity.relation_type, "brain:related_to");
     assert_eq!(edges[0].to_entity, smith);
@@ -442,9 +427,7 @@ async fn space_without_a_schema_projects_open_facts_into_statements_vectors_and_
         (label.text.as_str(), label.definition.as_str()),
         (BASE_FORM, DEFINITION)
     );
-    assert!(typed_relations(&mut client, PEOPLE, martin)
-        .await
-        .is_empty());
+    assert!(relations_from(&mut client, PEOPLE, martin).await.is_empty());
 
     // Statement text and statement vectors reach both statement lanes.
     wait_hint_cleared(
@@ -483,7 +466,7 @@ async fn space_without_a_schema_projects_open_facts_into_statements_vectors_and_
     let mut client = Client::connect(&server, &[NAMESPACE]).await;
     assert_eq!(identities(&statements(&mut client, PEOPLE).await), before);
     assert_eq!(
-        typed_relations(&mut client, PEOPLE, johnson).await,
+        relations_from(&mut client, PEOPLE, johnson).await,
         edges_before
     );
     assert_eq!(statement_vectors(data.path(), PEOPLE, scratch.path()), 2);
@@ -498,7 +481,7 @@ async fn space_without_a_schema_projects_open_facts_into_statements_vectors_and_
     client.forget(PEOPLE, SUBJECT, between).await;
     let remaining = wait_until_forgotten(&mut client, martin).await;
     assert_eq!(identities(&remaining).len(), 1);
-    assert!(typed_relations(&mut client, PEOPLE, johnson)
+    assert!(relations_from(&mut client, PEOPLE, johnson)
         .await
         .is_empty());
     let after = recall(&mut client, "citation").await;
@@ -765,24 +748,10 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_a_label
         ]
     );
 
-    // The greeting links Nate to Joanna through its recipient role, as a
-    // generic edge and a labelled `related_to` relation.
-    let edges = relations_from(&mut client, PEOPLE, nate).await;
-    let generic: Vec<&GenericRelationView> = edges
-        .iter()
-        .filter_map(|edge| match edge {
-            RelationView::Generic(edge) => Some(edge),
-            RelationView::Typed(_) => None,
-        })
-        .collect();
-    assert_eq!(generic.len(), 1, "{edges:?}");
-    let label = &generic[0].identity.label;
+    // The greeting links Nate to Joanna through its recipient role, as one
+    // labelled `related_to` relation.
     assert_eq!(
-        (generic[0].to_entity, label.slot(), label.base_form()),
-        (joanna, GenericRelationSlot::Recipient, "greet")
-    );
-    assert_eq!(
-        role_links(&typed_relations(&mut client, PEOPLE, nate).await),
+        role_links(&relations_from(&mut client, PEOPLE, nate).await),
         vec![(joanna, GenericRelationSlot::Recipient, None)]
     );
     drop(client);
@@ -1380,7 +1349,7 @@ async fn clock_times_and_amounts_are_stored_as_values_and_never_become_entities(
 
 /// Each typed edge's target with the participant slot and role name its
 /// `related_to` label carries, sorted.
-fn role_links(edges: &[TypedRelationView]) -> Vec<([u8; 16], GenericRelationSlot, Option<String>)> {
+fn role_links(edges: &[RelationView]) -> Vec<([u8; 16], GenericRelationSlot, Option<String>)> {
     let mut links: Vec<_> = edges
         .iter()
         .map(|edge| {
@@ -1392,23 +1361,6 @@ fn role_links(edges: &[TypedRelationView]) -> Vec<([u8; 16], GenericRelationSlot
                 .and_then(|label| label.role.as_ref())
                 .unwrap_or_else(|| panic!("a projected edge names its role: {edge:?}"));
             (edge.to_entity, role.slot(), role.name().map(str::to_owned))
-        })
-        .collect();
-    links.sort_by_key(|(to, slot, name)| (*to, *slot as u8, name.clone()));
-    links
-}
-
-/// The generic edges leaving `from` as target, slot and role name, sorted.
-fn generic_links(edges: &[RelationView]) -> Vec<([u8; 16], GenericRelationSlot, Option<String>)> {
-    let mut links: Vec<_> = edges
-        .iter()
-        .filter_map(|edge| match edge {
-            RelationView::Generic(edge) => Some((
-                edge.to_entity,
-                edge.identity.label.slot(),
-                edge.identity.label.role().name().map(str::to_owned),
-            )),
-            RelationView::Typed(_) => None,
         })
         .collect();
     links.sort_by_key(|(to, slot, name)| (*to, *slot as u8, name.clone()));
@@ -1595,7 +1547,7 @@ async fn role_boot(data: &Path, provider: &Provider) -> Server {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn every_entity_role_projects_a_labelled_symmetric_related_to_edge() {
+async fn every_entity_role_projects_a_labelled_directed_related_to_edge() {
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated real-keystore data");
     let provider = role_composer().await;
@@ -1650,31 +1602,21 @@ async fn every_entity_role_projects_a_labelled_symmetric_related_to_edge() {
     ];
 
     // Each subject reaches every entity in its fact through a `related_to`
-    // edge labelled with the role, and the generic edges name the same links.
+    // edge labelled with the role, directed from the subject.
     let mut before = Vec::new();
     for (subject, links) in &expected {
-        let edges = typed_relations(&mut client, PEOPLE, entity[subject]).await;
+        let edges = relations_from(&mut client, PEOPLE, entity[subject]).await;
         assert_eq!(&role_links(&edges), links, "{subject}: {edges:?}");
         assert!(
-            edges.iter().all(|edge| edge.flags & 1 == 1),
-            "related_to is symmetric: {edges:?}"
-        );
-        assert_eq!(
-            &generic_links(&relations_from(&mut client, PEOPLE, entity[subject]).await),
-            links,
-            "{subject}: generic edges and relations agree"
+            edges.iter().all(|edge| !edge.identity.symmetric),
+            "a role edge is directed: {edges:?}"
         );
         before.push(edges);
     }
 
-    // A symmetric edge is found from its target and keeps the fact's direction.
-    let from_destination = typed_relations(&mut client, PEOPLE, entity["Accra"]).await;
-    assert!(
-        from_destination.iter().any(|edge| {
-            (edge.from_entity, edge.to_entity) == (entity["R. Okafor"], entity["Accra"])
-        }),
-        "{from_destination:?}"
-    );
+    // A directed edge is not listed from its target.
+    let from_destination = relations_from(&mut client, PEOPLE, entity["Accra"]).await;
+    assert!(from_destination.is_empty(), "{from_destination:?}");
 
     // The literal object keeps its statement beside the organization edge.
     let position = statements(&mut client, PEOPLE)
@@ -1694,7 +1636,7 @@ async fn every_entity_role_projects_a_labelled_symmetric_related_to_edge() {
     let mut client = Client::connect(&server, &[NAMESPACE]).await;
     for ((subject, _), edges) in expected.iter().zip(&before) {
         assert_eq!(
-            &typed_relations(&mut client, PEOPLE, entity[subject]).await,
+            &relations_from(&mut client, PEOPLE, entity[subject]).await,
             edges,
             "{subject} after replay"
         );
@@ -1786,7 +1728,7 @@ fn withdrawn_records(
     (documents, tombstoned)
 }
 
-/// Each withdrawn fact's subject has no relation or generic edge left, and a
+/// Each withdrawn fact's subject has no relation left, and a
 /// cue naming the fact no longer reaches its memory through the statement
 /// lanes; the control subject keeps `control`.
 async fn assert_withdrawn(
@@ -1837,7 +1779,7 @@ async fn withdrawing_a_fact_withdraws_the_role_relations_and_search_document_it_
             .unwrap_or_else(|| panic!("a statement about {subject}: {listed:?}"))
             .statement_id
     };
-    let mut prescribed: Vec<[u8; 16]> = typed_relations(&mut client, PEOPLE, entity["Dr. Ruiz"])
+    let mut prescribed: Vec<[u8; 16]> = relations_from(&mut client, PEOPLE, entity["Dr. Ruiz"])
         .await
         .iter()
         .map(|edge| edge.identity.relation_id)
@@ -1845,7 +1787,7 @@ async fn withdrawing_a_fact_withdraws_the_role_relations_and_search_document_it_
     prescribed.sort_unstable();
     assert_eq!(prescribed.len(), 2, "object and recipient links");
     assert_eq!(
-        typed_relations(&mut client, PEOPLE, entity["D. Park"])
+        relations_from(&mut client, PEOPLE, entity["D. Park"])
             .await
             .len(),
         1,
@@ -1857,7 +1799,7 @@ async fn withdrawing_a_fact_withdraws_the_role_relations_and_search_document_it_
     recall_through_statements(&mut client, "procurement", position, 1).await;
 
     // Retracting one fact and tombstoning the other withdraws the relations
-    // and generic edges each projected; the untouched fact keeps its own.
+    // each projected; the untouched fact keeps its own.
     let mut editor = claim_editor(&server, PEOPLE).await;
     withdraw_fact(&mut editor, fact("Dr. Ruiz"), true).await;
     withdraw_fact(&mut editor, fact("D. Park"), false).await;
@@ -1896,10 +1838,9 @@ async fn withdrawing_a_fact_withdraws_the_role_relations_and_search_document_it_
 
 /// Whether any edge in `edges` has `entity` as an endpoint.
 fn touches(edges: &[RelationView], entity: [u8; 16]) -> bool {
-    edges.iter().any(|edge| match edge {
-        RelationView::Typed(edge) => edge.from_entity == entity || edge.to_entity == entity,
-        RelationView::Generic(edge) => edge.from_entity == entity || edge.to_entity == entity,
-    })
+    edges
+        .iter()
+        .any(|edge| edge.from_entity == entity || edge.to_entity == entity)
 }
 
 async fn mention_count(client: &mut Client, entity: [u8; 16]) -> u32 {
@@ -1960,11 +1901,11 @@ async fn a_name_only_mentioned_in_a_fact_is_a_mention_and_never_a_relation() {
     ];
     prescribed.sort_by_key(|(to, slot, name)| (*to, *slot as u8, name.clone()));
     assert_eq!(
-        role_links(&typed_relations(&mut client, PEOPLE, entity["Dr. Ruiz"]).await),
+        role_links(&relations_from(&mut client, PEOPLE, entity["Dr. Ruiz"]).await),
         prescribed
     );
     assert_eq!(
-        role_links(&typed_relations(&mut client, PEOPLE, entity["D. Park"]).await),
+        role_links(&relations_from(&mut client, PEOPLE, entity["D. Park"]).await),
         vec![(
             entity["Vantage Corp"],
             Qualifier,

@@ -14,8 +14,8 @@ use brain_core::nodes::{
 use brain_core::{EntityId, MemoryId, PredicateId};
 use brain_extractors::{ClassifiedSpan, ClassifierModel, ExtractorError};
 use brain_metadata::api_keys::bits;
-use brain_metadata::relation::ops::SpaceRelation;
-use brain_metadata::RowScope;
+use brain_metadata::relation::ops::{relation_list_from, RelationListFilter};
+use brain_metadata::{AssertionProjection, RowScope};
 use brain_protocol::connection::handshake::{AuthMethod, ServerCapabilities};
 use brain_protocol::ops::assertion_read::{
     AdmissionDiagnosticView, AdmitReceiptView, AssertionFallbackView, AssertionInspectRow,
@@ -373,6 +373,9 @@ fn entity_at(row: &AssertionInspectRow, slot: StructuralSlot) -> EntityId {
     id
 }
 
+/// The labelled `related_to` relations `row` projected from its entity
+/// subject are exactly `expected`, each naming its role and the predicate
+/// sense.
 fn assert_generic_edges(
     data_dir: &Path,
     copy_dir: Option<&Path>,
@@ -383,25 +386,28 @@ fn assert_generic_edges(
     let (identity, records) = active_records(data_dir, space, copy_dir);
     let db = open_store(&records, copy_dir);
     let txn = db.read_txn().unwrap();
-    let scope = RowScope::new(
-        row.assertion_id.key().memory_id().namespace(),
-        identity.space(),
-    );
+    let memory = row.assertion_id.key().memory_id();
+    let scope = RowScope::new(memory.namespace(), identity.space());
     let from = entity_at(row, StructuralSlot::Subject);
+    let filter = RelationListFilter {
+        relation_type: None,
+        current_only: true,
+        limit: 0,
+    };
     let mut endpoints = Vec::new();
-    SpaceRelation::new(scope)
-        .visit_generic(&txn, from, true, |edge| {
-            assert_eq!(edge.origin, row.assertion_id);
-            assert_eq!(edge.from, from);
-            assert_eq!(
-                edge.label.base_form(),
-                row.predicate.as_ref().unwrap().base_form.as_ref()
-            );
-            assert_eq!(edge.label.definition(), DEFINITION);
-            endpoints.push((edge.label.slot(), edge.to));
-            true
-        })
-        .unwrap();
+    for edge in relation_list_from(&txn, scope, from, &filter).unwrap() {
+        let projected_here = AssertionProjection::Relation(edge.id)
+            .sources(&txn, &edge.evidence, 32)
+            .unwrap()
+            .contains(&(memory, row.assertion_id));
+        if !projected_here {
+            continue;
+        }
+        let label = edge.open_label.as_ref().expect("a labelled edge");
+        assert_eq!(edge.from_entity, from);
+        assert_eq!(label.definition, DEFINITION);
+        endpoints.push((label.role.as_ref().unwrap().slot(), edge.to_entity));
+    }
     assert_eq!(endpoints.len(), expected.len(), "{endpoints:?}");
     assert!(
         expected.iter().all(|endpoint| endpoints.contains(endpoint)),

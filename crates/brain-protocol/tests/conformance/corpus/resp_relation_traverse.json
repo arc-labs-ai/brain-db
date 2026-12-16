@@ -70,26 +70,50 @@
         "steps": [
           {
             "identity": {
-              "typed": {
-                "relation_id": [
-                  96,
-                  97,
-                  98,
-                  99,
-                  100,
-                  101,
-                  102,
-                  103,
-                  104,
-                  105,
-                  106,
-                  107,
-                  108,
-                  109,
-                  110,
-                  111
-                ],
-                "relation_type": "org:mentors"
+              "relation_id": [
+                96,
+                97,
+                98,
+                99,
+                100,
+                101,
+                102,
+                103,
+                104,
+                105,
+                106,
+                107,
+                108,
+                109,
+                110,
+                111
+              ],
+              "relation_type": "org:mentors",
+              "symmetric": false,
+              "evidence": {
+                "count": 1,
+                "sources": [
+                  {
+                    "memory_id": [
+                      0,
+                      0,
+                      0,
+                      0,
+                      0,
+                      0,
+                      7,
+                      0,
+                      42,
+                      0,
+                      0,
+                      0,
+                      0,
+                      18,
+                      52,
+                      86
+                    ]
+                  }
+                ]
               }
             },
             "from": [
@@ -135,31 +159,55 @@
           },
           {
             "identity": {
-              "typed": {
-                "relation_id": [
-                  114,
-                  114,
-                  114,
-                  114,
-                  114,
-                  114,
-                  114,
-                  114,
-                  114,
-                  114,
-                  114,
-                  114,
-                  114,
-                  114,
-                  114,
-                  114
-                ],
-                "relation_type": "org:managed_by",
-                "assertion_id": {
-                  "memory_id": 554597137599862185103829696512,
-                  "generation": 3,
-                  "ordinal": 1
-                }
+              "relation_id": [
+                114,
+                114,
+                114,
+                114,
+                114,
+                114,
+                114,
+                114,
+                114,
+                114,
+                114,
+                114,
+                114,
+                114,
+                114,
+                114
+              ],
+              "relation_type": "org:managed_by",
+              "symmetric": false,
+              "evidence": {
+                "count": 1,
+                "sources": [
+                  {
+                    "memory_id": [
+                      0,
+                      0,
+                      0,
+                      7,
+                      0,
+                      0,
+                      0,
+                      0,
+                      0,
+                      42,
+                      0,
+                      0,
+                      0,
+                      3,
+                      0,
+                      0
+                    ],
+                    "assertion_id": {
+                      "memory_id": 554597137599862185103829696512,
+                      "generation": 3,
+                      "ordinal": 1
+                    }
+                  }
+                ]
               }
             },
             "from": [
@@ -209,18 +257,84 @@
         "steps": [
           {
             "identity": {
-              "generic": {
-                "assertion_id": {
-                  "memory_id": 554597137599862185103829696512,
-                  "generation": 3,
-                  "ordinal": 1
-                },
-                "ordinal": 2,
-                "slot": "qualifier",
-                "role": "project",
-                "base_form": "collaborate",
+              "relation_id": [
+                107,
+                107,
+                107,
+                107,
+                107,
+                107,
+                107,
+                107,
+                107,
+                107,
+                107,
+                107,
+                107,
+                107,
+                107,
+                107
+              ],
+              "relation_type": "brain:related_to",
+              "open_label": {
+                "text": "collaborate",
                 "definition": "work together on a shared effort",
-                "lang": "en"
+                "role": {
+                  "slot": "qualifier",
+                  "name": "project"
+                },
+                "predicate": 17
+              },
+              "symmetric": false,
+              "evidence": {
+                "count": 3,
+                "sources": [
+                  {
+                    "memory_id": [
+                      0,
+                      0,
+                      0,
+                      7,
+                      0,
+                      0,
+                      0,
+                      0,
+                      0,
+                      42,
+                      0,
+                      0,
+                      0,
+                      3,
+                      0,
+                      0
+                    ],
+                    "assertion_id": {
+                      "memory_id": 554597137599862185103829696512,
+                      "generation": 3,
+                      "ordinal": 1
+                    }
+                  },
+                  {
+                    "memory_id": [
+                      0,
+                      0,
+                      0,
+                      0,
+                      0,
+                      0,
+                      7,
+                      0,
+                      42,
+                      0,
+                      0,
+                      0,
+                      0,
+                      18,
+                      52,
+                      86
+                    ]
+                  }
+                ]
               }
             },
             "from": [

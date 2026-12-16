@@ -17,7 +17,6 @@ use brain_protocol::connection::handshake::{
 };
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
-use brain_protocol::ops::relation::TypedRelationView;
 use brain_protocol::shared::enums::ErrorCategoryWire;
 use brain_protocol::EvidenceRefWire;
 use brain_protocol::Frame;
@@ -288,18 +287,11 @@ async fn create_relation(
     }
 }
 
-fn typed_relation(row: RelationView) -> TypedRelationView {
-    match row {
-        RelationView::Typed(typed) => typed,
-        other => panic!("expected typed relation, got {other:?}"),
-    }
-}
-
 async fn get_relation(
     client: &mut TcpStream,
     stream_id: u32,
     relation_id: [u8; 16],
-) -> TypedRelationView {
+) -> RelationView {
     let (_, body) = round_trip(
         client,
         stream_id,
@@ -311,7 +303,7 @@ async fn get_relation(
     )
     .await;
     match body {
-        ResponseBody::RelationGet(r) => typed_relation(r.relation),
+        ResponseBody::RelationGet(r) => r.relation,
         other => panic!("expected RelationGetResp, got {other:?}"),
     }
 }
@@ -669,7 +661,10 @@ async fn create_symmetric_canonicalises() {
     let relation = get_relation(&mut client, 7, rel_id).await;
     assert_eq!(relation.from_entity, canonical_from);
     assert_eq!(relation.to_entity, canonical_to);
-    assert_eq!(relation.flags & 1, 1, "is_symmetric flag set");
+    assert!(
+        relation.identity.symmetric,
+        "the relation reads the same both ways"
+    );
     assert!(relation.properties_blob.is_empty());
     server.stop().await;
 }
@@ -722,7 +717,7 @@ async fn create_many_to_one_auto_supersedes() {
     match body {
         ResponseBody::RelationListFrom(r) => {
             assert_eq!(r.items.len(), 1, "current_only sees one: {r:?}");
-            let item = typed_relation(r.items.into_iter().next().unwrap());
+            let item = r.items.into_iter().next().unwrap();
             assert_eq!(item.to_entity, bob);
             assert_eq!(item.version, 2, "version bumped via auto-supersede");
         }
@@ -826,10 +821,7 @@ async fn supersede_replaces_the_relation_and_extends_its_chain() {
             let mut ids: Vec<_> = r
                 .items
                 .iter()
-                .map(|item| match item {
-                    RelationView::Typed(typed) => typed.identity.relation_id,
-                    other => panic!("expected typed relation, got {other:?}"),
-                })
+                .map(|item| item.identity.relation_id)
                 .collect();
             ids.sort();
             let mut expected = vec![superseded_id, replacement_id];
@@ -917,7 +909,7 @@ async fn list_to_filters_by_type() {
     match body {
         ResponseBody::RelationListTo(r) => {
             assert_eq!(r.items.len(), 1, "{r:?}");
-            let item = typed_relation(r.items.into_iter().next().unwrap());
+            let item = r.items.into_iter().next().unwrap();
             assert_eq!(item.from_entity, c);
             assert!(item.properties_blob.is_empty());
         }

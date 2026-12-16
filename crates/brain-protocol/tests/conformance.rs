@@ -46,7 +46,7 @@ use brain_core::nodes::assertion_derivation::{
     ComposeDisposition, ComposeReceiptRow, ComposeRows, DerivationGeneration, DerivationKey,
     DerivationReceipt, DetectFindings, SchemaGenerationId, StageState,
 };
-use brain_core::nodes::relation::{GenericRelationLabel, GenericRelationSlot, RelationRole};
+use brain_core::nodes::relation::{GenericRelationSlot, OpenRelationLabel, RelationRole};
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
     Assertion, AssertionKind, AssertionParts, AssertionPredicate, AssertionTimeBound,
@@ -116,10 +116,7 @@ use brain_protocol::ops::query::{
 use brain_protocol::ops::receipt_lookup::{
     ReceiptLookupBy, ReceiptLookupRequest, ReceiptLookupResponse,
 };
-use brain_protocol::ops::relation::{
-    GenericRelationIdentity, GenericRelationView, RelationIdentity, TypedRelationIdentity,
-    TypedRelationView,
-};
+use brain_protocol::ops::relation::{RelationEvidence, RelationIdentity, RelationSource};
 use brain_protocol::ops::space_state::{
     Count, Known, MemoryKindCounts, SchemaRederivationStatus, SpaceCounts, SpaceStateRequest,
     SpaceStateResponse, SpaceStatusRequest, SpaceStatusResponse, StoreClassBytes, UnknownReason,
@@ -883,16 +880,29 @@ fn sample_statement_list() -> StatementListResponseFrame {
     }
 }
 
+/// A relation's identity; with an assertion, the assertion of
+/// `INSPECT_MEMORY` that projected it, else one directly written memory.
 fn sample_typed_relation_identity(
     relation_id: [u8; 16],
     relation_type: &str,
     assertion_id: Option<AssertionId>,
-) -> TypedRelationIdentity {
-    TypedRelationIdentity {
+) -> RelationIdentity {
+    let memory_id = match assertion_id {
+        Some(_) => INSPECT_MEMORY.to_be_bytes(),
+        None => mid().to_be_bytes(),
+    };
+    RelationIdentity {
         relation_id,
         relation_type: relation_type.into(),
-        assertion_id,
         open_label: None,
+        symmetric: false,
+        evidence: RelationEvidence {
+            count: 1,
+            sources: vec![RelationSource {
+                memory_id,
+                assertion_id,
+            }],
+        },
     }
 }
 
@@ -902,22 +912,41 @@ fn sample_relation_origin() -> AssertionId {
         .assertion_id(1)
 }
 
-fn sample_generic_relation_identity() -> GenericRelationIdentity {
-    GenericRelationIdentity {
-        assertion_id: sample_relation_origin(),
-        ordinal: 2,
-        label: GenericRelationLabel::new(
-            RelationRole::new(GenericRelationSlot::Qualifier, Some("project".into())).unwrap(),
-            "collaborate".into(),
-            "work together on a shared effort".into(),
-            "en".into(),
-        )
-        .unwrap(),
+/// A `brain:related_to` edge projected by two assertions of two memories: a
+/// qualifier role, its canonical predicate, and a third memory beyond the
+/// listed sources.
+fn sample_projected_relation_identity() -> RelationIdentity {
+    RelationIdentity {
+        relation_id: [0x6b; 16],
+        relation_type: "brain:related_to".into(),
+        open_label: Some(Box::new(
+            OpenRelationLabel::projected(
+                "collaborate".into(),
+                "work together on a shared effort".into(),
+                RelationRole::new(GenericRelationSlot::Qualifier, Some("project".into())).unwrap(),
+                brain_core::PredicateId::from(17),
+            )
+            .unwrap(),
+        )),
+        symmetric: false,
+        evidence: RelationEvidence {
+            count: 3,
+            sources: vec![
+                RelationSource {
+                    memory_id: INSPECT_MEMORY.to_be_bytes(),
+                    assertion_id: Some(sample_relation_origin()),
+                },
+                RelationSource {
+                    memory_id: mid().to_be_bytes(),
+                    assertion_id: None,
+                },
+            ],
+        },
     }
 }
 
 fn sample_relation_view() -> RelationView {
-    RelationView::Typed(TypedRelationView {
+    RelationView {
         identity: sample_typed_relation_identity(RID, "org:mentors", None),
         chain_root: RID,
         polarity: AssertionPolarity::Positive,
@@ -926,7 +955,6 @@ fn sample_relation_view() -> RelationView {
         from_entity: EID,
         to_entity: SPACE,
         properties_blob: Vec::new(),
-        evidence: EvidenceRefWire::Inline(vec![mid().to_be_bytes()]),
         extractor_id: 0,
         extracted_at_unix_nanos: 1_700_000_000_000_000_000,
         confidence: 0.9,
@@ -937,22 +965,20 @@ fn sample_relation_view() -> RelationView {
         supersedes: [0u8; 16],
         tombstoned: false,
         tombstoned_at_unix_nanos: 0,
-        flags: 0,
-    })
+    }
 }
 
 fn sample_relation_list() -> RelationListFromResponseFrame {
     RelationListFromResponseFrame {
         items: vec![
             sample_relation_view(),
-            RelationView::Generic(GenericRelationView {
-                identity: sample_generic_relation_identity(),
-                from_entity: EID,
-                to_entity: SPACE,
+            RelationView {
+                identity: sample_projected_relation_identity(),
                 polarity: AssertionPolarity::Negative,
                 modality: AssertionModality::Scheduled,
                 recurrence: Recurrence::Recurring,
-            }),
+                ..sample_relation_view()
+            },
         ],
         next_cursor: Vec::new(),
         cumulative_count: 2,
@@ -1528,11 +1554,11 @@ fn sample_graph_fetch_response() -> GraphFetchResponseFrame {
                 to_id: RID,
                 kind: 0,
                 label: "brain:works_at".into(),
-                relation: Some(RelationIdentity::Typed(sample_typed_relation_identity(
+                relation: Some(sample_typed_relation_identity(
                     [0x5a; 16],
                     "brain:works_at",
                     Some(sample_relation_origin()),
-                ))),
+                )),
                 polarity: Some(AssertionPolarity::Negative),
                 modality: Some(AssertionModality::Scheduled),
                 recurrence: Some(Recurrence::Single),
@@ -1542,7 +1568,7 @@ fn sample_graph_fetch_response() -> GraphFetchResponseFrame {
                 to_id: RID,
                 kind: 0,
                 label: "collaborate".into(),
-                relation: Some(RelationIdentity::Generic(sample_generic_relation_identity())),
+                relation: Some(sample_projected_relation_identity()),
                 polarity: Some(AssertionPolarity::Positive),
                 modality: Some(AssertionModality::Actual),
                 recurrence: Some(Recurrence::Recurring),
@@ -4494,20 +4520,31 @@ define predicate calibrated {
 
     // Two contrasting `RelationView`s. The existing `sample_relation_view()`
     // leaves `properties_blob`, `extractor_id`, `valid_to`, `superseded_by`,
-    // `supersedes`, `tombstoned*` and `flags` all at their sentinels, so those
-    // seven fields are pinned nowhere in the corpus today. Between these two
-    // every one of them carries a non-sentinel value in at least one view, and
-    // the two views disagree on `tombstoned` / `flags` / `evidence` variant so
-    // the fields are proven to be per-item rather than frame-level.
+    // `supersedes`, `tombstoned*` and `symmetric` all at their sentinels.
+    // Between these two every one of them carries a non-sentinel value in at
+    // least one view, and the two views disagree on `tombstoned` / `symmetric`
+    // / `evidence` so the fields are proven to be per-item rather than
+    // frame-level.
     //
     // `rel_view_tip` is a chain tip that was later tombstoned by a FORGET
     // cascade; `rel_view_prior` is the superseded predecessor.
-    let rel_view_tip = RelationView::Typed(TypedRelationView {
-        identity: sample_typed_relation_identity(
-            REL_NEW_ID,
-            "org:managed_by",
-            Some(sample_relation_origin()),
-        ),
+    let rel_view_tip = RelationView {
+        // Only place in the corpus that pins an EMPTY evidence list on a
+        // relation view: a client that treats the list as non-optional, or
+        // that elides an empty array, round-trips every populated case fine
+        // and fails here. It is also the one symmetric relation.
+        identity: RelationIdentity {
+            symmetric: true,
+            evidence: RelationEvidence {
+                count: 0,
+                sources: Vec::new(),
+            },
+            ..sample_typed_relation_identity(
+                REL_NEW_ID,
+                "org:managed_by",
+                Some(sample_relation_origin()),
+            )
+        },
         chain_root: REL_ID,
         polarity: AssertionPolarity::Positive,
         modality: AssertionModality::Actual,
@@ -4515,13 +4552,6 @@ define predicate calibrated {
         from_entity: EID,
         to_entity: REL_TO_EID,
         properties_blob: b"since=2024-03-01;weight=0.80".to_vec(),
-        // Only place in the corpus that pins an EMPTY evidence list on a
-        // relation view. An SDK that treats the list as non-optional, or that
-        // elides an empty array, round-trips every populated case fine and
-        // fails here. `Inline` is the only variant: an overflow pointer is an
-        // engine id space with no wire form (**I1**), so there is no second
-        // tag for a client to encounter.
-        evidence: EvidenceRefWire::Inline(Vec::new()),
         extractor_id: 3,
         extracted_at_unix_nanos: EVENT_AT,
         confidence: 0.72,
@@ -4532,10 +4562,8 @@ define predicate calibrated {
         supersedes: REL_OLD_ID,
         tombstoned: true,
         tombstoned_at_unix_nanos: EVENT_AT + 172_800_000_000_000,
-        // bit 0 = is_symmetric.
-        flags: 1,
-    });
-    let rel_view_prior = RelationView::Typed(TypedRelationView {
+    };
+    let rel_view_prior = RelationView {
         identity: sample_typed_relation_identity(REL_OLD_ID, "org:mentors", None),
         chain_root: REL_ID,
         polarity: AssertionPolarity::Positive,
@@ -4546,7 +4574,6 @@ define predicate calibrated {
         from_entity: REL_TO_EID,
         to_entity: EID,
         properties_blob: b"since=2023-11-14".to_vec(),
-        evidence: EvidenceRefWire::Inline(vec![mid().to_be_bytes(), REL_ID]),
         extractor_id: 7,
         extracted_at_unix_nanos: EVENT_AT - 3_600_000_000_000,
         confidence: 0.55,
@@ -4557,8 +4584,7 @@ define predicate calibrated {
         supersedes: REL_ID,
         tombstoned: false,
         tombstoned_at_unix_nanos: 0,
-        flags: 0,
-    });
+    };
 
     // RELATION_GET reply (0x01D1). Pins the `{relation, returned_via_supersession}`
     // wrapper — an SDK that returns the bare `RelationView` for GET (easy to do,
@@ -4574,21 +4600,20 @@ define predicate calibrated {
         &relation_get_resp,
     ));
 
-    let RelationView::Typed(mut open_relation) = rel_view_prior.clone() else {
-        unreachable!("fixture is a directly authored relation");
-    };
+    let mut open_relation = rel_view_prior.clone();
     open_relation.identity.relation_type = "brain:related_to".into();
     open_relation.identity.open_label = Some(Box::new(
-        brain_core::nodes::relation::OpenRelationLabel::projected(
+        OpenRelationLabel::projected(
             "makes room for".into(),
             "reserves space for another person".into(),
             RelationRole::new(GenericRelationSlot::Recipient, None).unwrap(),
+            brain_core::PredicateId::from(23),
         )
         .unwrap(),
     ));
     open_relation.properties_blob.clear();
     let open_relation_get = RelationGetResponse {
-        relation: RelationView::Typed(open_relation),
+        relation: open_relation,
         returned_via_supersession: false,
     };
     cases.push(resp_case(
@@ -4649,11 +4674,7 @@ define predicate calibrated {
             TraversalPathWire {
                 steps: vec![
                     TraversalStepWire {
-                        identity: RelationIdentity::Typed(sample_typed_relation_identity(
-                            REL_ID,
-                            "org:mentors",
-                            None,
-                        )),
+                        identity: sample_typed_relation_identity(REL_ID, "org:mentors", None),
                         from: EID,
                         to: REL_TO_EID,
                         polarity: AssertionPolarity::Positive,
@@ -4662,11 +4683,11 @@ define predicate calibrated {
                         depth: 1,
                     },
                     TraversalStepWire {
-                        identity: RelationIdentity::Typed(sample_typed_relation_identity(
+                        identity: sample_typed_relation_identity(
                             REL_NEW_ID,
                             "org:managed_by",
                             Some(sample_relation_origin()),
-                        )),
+                        ),
                         from: REL_TO_EID,
                         to: SID,
                         polarity: AssertionPolarity::Positive,
@@ -4678,7 +4699,7 @@ define predicate calibrated {
             },
             TraversalPathWire {
                 steps: vec![TraversalStepWire {
-                    identity: RelationIdentity::Generic(sample_generic_relation_identity()),
+                    identity: sample_projected_relation_identity(),
                     from: EID,
                     to: SID,
                     polarity: AssertionPolarity::Positive,

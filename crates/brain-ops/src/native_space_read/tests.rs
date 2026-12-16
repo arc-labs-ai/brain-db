@@ -596,10 +596,7 @@ fn graph_reads_answer_from_the_generation() {
     let listed: Vec<_> = page
         .items
         .iter()
-        .map(|row| match row {
-            brain_protocol::RelationView::Typed(typed) => typed.identity.relation_id,
-            other => panic!("expected typed relation, got {other:?}"),
-        })
+        .map(|row| row.identity.relation_id)
         .collect();
     assert_eq!(listed, vec![fixture.relation.to_bytes()]);
 }

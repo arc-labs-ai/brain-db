@@ -1,22 +1,22 @@
 # 02.08 Relation
 
-A **relation** is an edge between two entities. An assertion can project a generic edge labelled by a structural slot and an open predicate sense, or a typed edge through an active schema declaration. Typed edges carry the relation type, properties and validity bounds described below. Both forms retain the assertion's qualification.
+A **relation** is an edge between two entities. An assertion projects a declared relation through an active schema declaration, or a `brain:related_to` relation labelled with the role its target fills and the canonical predicate it states. Every relation carries its relation type, properties, validity bounds, the assertion's qualification and the evidence behind it.
 
 Relations express the graph structure of the data model. They are distinct in meaning from the Memory-to-Memory episodic edges (CAUSED, FOLLOWED_BY, …) defined in [`./05_edges.md`](./05_edges.md).
 
 | Memory-to-Memory edges ([`05_edges.md`](05_edges.md)) | Entity-to-Entity relations |
 |---|---|
 | Connect Memory ↔ Memory | Connect Entity ↔ Entity |
-| Eight fixed built-in kinds | Generic slot and sense labels or typed relation identities |
+| Eight fixed built-in kinds | Declared relation types, or `brain:related_to` labelled with role and predicate |
 | No per-edge validity or supersession | Typed edges can carry validity, supersession and cardinality |
 | Used for episodic chaining | Directly readable and used for graph traversal when eligible |
 
-A typed relation's `(from, type, to)` triple is a row in the shared edge table pair under `EdgeKindRef::Typed(RelationTypeId)`. Typed relation metadata lives in its sidecar. Generic projections are keyed by exact space, assertion ID and edge ordinal, with outgoing and incoming endpoint indexes.
+A relation's `(from, type, to)` triple is a row in the shared edge table pair under `EdgeKindRef::Typed(RelationTypeId)`, mirrored for a symmetric relation. Relation metadata lives in its sidecar.
 
 Direct relation writes can also carry an open label on `brain:related_to`.
-The label retains the author's text and definition. These rows keep the
-caller's endpoint order, evidence and relation ID. Two such edges with
-different labels can connect the same endpoints.
+The label retains the author's text and definition and is directed: the row
+keeps the caller's endpoint order, evidence and relation ID. Two such edges
+with different labels can connect the same endpoints.
 
 ## Assertion projections
 
@@ -48,10 +48,9 @@ value the time it cites (its normalized value when resolved, otherwise the
 cited words), and an assertion citing no time projects no statement. An
 `origin` is where a transition started and is never the value (a quantity reads as its cited text); an assertion that sets a
 `property` files its statement under the space's property predicate (see
-[statement](07_statement.md)). An open assertion also projects one generic
-edge per link, labelled with the link's role and the predicate sense
-(`base_form`, `definition` and `lang`); the sense has no relation-type
-identity.
+[statement](07_statement.md)). The label's `predicate` is that canonical
+predicate: the declared predicate, else the property predicate when the
+assertion sets `property`, else the space's open predicate for the sense.
 
 - Chat "Mia moved from Lima to Quito" → `related_to` Mia→Lima (`origin`) and
   Mia→Quito (`destination`).
@@ -61,9 +60,34 @@ identity.
   Kai→INC-7 (`object`), Kai→Lee (`recipient`), Kai→billing service
   (`location`).
 
-`brain:related_to` is symmetric: a labelled edge keeps the direction the
-label reads and is traversable from either endpoint. The same label in the
-other direction is a separate relation.
+**Direction.** A role link is directed from the fact's subject to the role's
+filler: it is listed from the subject and arrives at the filler, and traversal
+follows it only that way. A `participant` link (a co-participant: "Leah works
+there with Tom") reads the same from either side and is symmetric: listed from
+both endpoints, traversed either way, stored in the direction the fact was
+stated. A `brain:related_to` relation without a label is a generic
+association and is symmetric; an authored label is directed.
+
+**One relation per fact.** Two projected edges with the same endpoints, the
+same canonical predicate, the same role and the same qualification are one
+relation whatever surface words stated them; a symmetric edge also matches
+with its endpoints exchanged. A later memory that asserts it adds its evidence
+to the existing relation. Sensor logs "T-4 is in hall C", "T-4 sits in hall C"
+and "T-4 is located in hall C", each stating the property `location`, give one
+relation evidenced by three memories. A different predicate or role between
+the same endpoints is a different relation.
+
+**One owner.** A projected relation carries the validity of the statement its
+assertion projects: a state holds over its resolved time, a stated property
+value holds from when it was stated (its cited time or reference instant)
+until replaced, and an event has no validity window.
+
+**Evidence.** Every relation read — list rows, RELATION_GET, traversal steps
+and graph exports — names the memories behind the relation (`count`) and the
+first sources, each memory with the assertion of it that projected the
+relation. Withdrawing a fact drops its memory's evidence from each relation no
+other assertion of that memory still projects; a relation left without
+evidence is tombstoned.
 
 An invalid declared binding can fall back to an open assertion with an
 admission diagnostic, then project using its grounded structural slots.
@@ -448,9 +472,12 @@ canonical_to   = max(caller_from, caller_to)
 
 `relation_create` for a symmetric relation:
 
-1. Reads `relation_type.is_symmetric`.
-2. If symmetric and `caller_from > caller_to`: swap before insert.
-3. Persists `(canonical_from, canonical_to)` in the primary row + both directional indexes.
+1. Reads `relation_type.is_symmetric`. A labelled `brain:related_to` edge is
+   symmetric only when its label is (a `participant` role); every other label
+   is directed and stored as written.
+2. If symmetric, unlabelled and `caller_from > caller_to`: swap before insert.
+   A symmetric labelled edge keeps the direction its fact was stated in.
+3. Persists the endpoints in the primary row + both directional indexes.
 
 The original caller-supplied direction is lost. Wire responses report the canonical direction (clients aware of symmetry don't care about which side was "from").
 

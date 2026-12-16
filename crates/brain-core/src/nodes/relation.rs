@@ -1,4 +1,4 @@
-//! Declared and generic edges between entities.
+//! Declared and projected edges between entities.
 //!
 //! Pure value types — no I/O, no async, no rkyv. The rkyv-archived
 //! storage shape lives in `brain-metadata::tables::relation`;
@@ -7,9 +7,10 @@
 use crate::truth::claim::TrustTier;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{EntityId, EntityTypeId, ExtractorId, RelationId, RelationTypeId, SubjectId};
+use crate::ids::{
+    EntityId, EntityTypeId, ExtractorId, PredicateId, RelationId, RelationTypeId, SubjectId,
+};
 use crate::nodes::assertion::{Modality, Polarity};
-use crate::nodes::assertion_derivation::AssertionId;
 use crate::nodes::kinds::Cardinality;
 use crate::nodes::{
     AssertionPredicate, Modality as AssertionModality, Polarity as AssertionPolarity,
@@ -81,6 +82,16 @@ pub struct OpenRelationLabel {
     /// Email “Ana is the lead at Vega” → `role={slot: qualifier, name: organization}` on the edge to Vega.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<RelationRole>,
+    /// The canonical predicate the edge states: the predicate its
+    /// assertion's statement is filed under (the declared predicate, the
+    /// stated property, or the space's open predicate for the sense). Two
+    /// projected edges between the same endpoints that state the same
+    /// predicate in the same role are one relation whatever words stated
+    /// them. An authored edge has none.
+    /// Sensor log "T-4 is in hall C" and "T-4 sits in hall C", both stating
+    /// the property `location` → one relation, evidenced by both memories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<PredicateId>,
 }
 
 impl OpenRelationLabel {
@@ -99,20 +110,49 @@ impl OpenRelationLabel {
             text,
             definition,
             role: None,
+            predicate: None,
         })
     }
 
     /// An edge projected from an assertion: its predicate surface and sense,
-    /// and the role its target entity fills.
+    /// the role its target entity fills and the canonical predicate it states.
     pub fn projected(
         text: String,
         definition: String,
         role: RelationRole,
+        predicate: PredicateId,
     ) -> Result<Self, ValueError> {
         Ok(Self {
             role: Some(role),
+            predicate: Some(predicate),
             ..Self::new(text, definition)?
         })
+    }
+
+    /// Whether the edge reads the same from either endpoint. Only a
+    /// co-participant link has no direction: the subject and the participant
+    /// take part in the fact alike. Every other role (object, recipient,
+    /// origin, destination, location, a named qualifier) is directed from the
+    /// fact's subject to the role's filler, and an authored label is directed
+    /// from its source to its target.
+    /// - Bakery note "Leah works there with Tom" → `participant`: symmetric.
+    /// - Org chart "Maria reports to David" → `object`: directed Maria→David.
+    #[must_use]
+    pub fn is_symmetric(&self) -> bool {
+        self.role
+            .as_ref()
+            .is_some_and(|role| role.slot() == GenericRelationSlot::Participant)
+    }
+
+    /// Whether two labels name the same relation: projected labels by their
+    /// canonical predicate and role, whatever surface or sense words each
+    /// assertion used; authored labels by every field.
+    #[must_use]
+    pub fn same_relation(&self, other: &Self) -> bool {
+        match (self.predicate, other.predicate) {
+            (Some(left), Some(right)) => left == right && self.role == other.role,
+            _ => self == other,
+        }
     }
 }
 
@@ -337,58 +377,6 @@ impl RelationRole {
     }
 }
 
-/// The label of a generic edge: its target's role and the predicate sense.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GenericRelationLabel {
-    role: RelationRole,
-    sense: AssertionPredicate,
-}
-
-impl GenericRelationLabel {
-    pub fn new(
-        role: RelationRole,
-        base_form: Box<str>,
-        definition: Box<str>,
-        lang: Box<str>,
-    ) -> Result<Self, ValueError> {
-        let sense = AssertionPredicate::new(
-            base_form,
-            definition,
-            None,
-            None,
-            lang,
-            PredicateResolution::Open,
-            "",
-        )?;
-        Ok(Self { role, sense })
-    }
-
-    #[must_use]
-    pub const fn role(&self) -> &RelationRole {
-        &self.role
-    }
-
-    #[must_use]
-    pub const fn slot(&self) -> GenericRelationSlot {
-        self.role.slot
-    }
-
-    #[must_use]
-    pub fn base_form(&self) -> &str {
-        self.sense.base_form()
-    }
-
-    #[must_use]
-    pub fn definition(&self) -> &str {
-        self.sense.definition()
-    }
-
-    #[must_use]
-    pub fn lang(&self) -> &str {
-        self.sense.lang()
-    }
-}
-
 /// Assertion qualifiers remain visible on graph reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RelationQualification {
@@ -404,17 +392,6 @@ impl RelationQualification {
         matches!(self.polarity, AssertionPolarity::Positive)
             && matches!(self.modality, AssertionModality::Actual)
     }
-}
-
-/// The directed projection of an open assertion into the entity graph.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GenericRelation {
-    pub origin: AssertionId,
-    pub ordinal: u32,
-    pub from: EntityId,
-    pub to: EntityId,
-    pub label: GenericRelationLabel,
-    pub qualification: RelationQualification,
 }
 
 /// Optional bounds of a relation's validity window.
