@@ -475,17 +475,18 @@ impl<'a> MemoryLifecycleRead<'a> {
         Ok(counted(questions, total))
     }
 
+    /// Every readable statement the memory evidences, recorded by `as_of`,
+    /// each with its state at `as_of`; the total equals the list count.
     fn statements(
         &self,
         memory: MemoryId,
         as_of: u64,
         limit: usize,
     ) -> Result<MemoryInspectSection<InspectStatementWire>, OpError> {
-        let (statements, total) =
-            brain_metadata::statement::evidence::read_statement_evidence_page(
-                self.txn, self.scope, memory, as_of, limit,
-            )
-            .map_err(lifecycle_storage)?;
+        let (statements, total) = brain_metadata::statement::evidence::read_memory_statements_page(
+            self.txn, self.scope, memory, as_of, limit,
+        )
+        .map_err(lifecycle_storage)?;
         let mut qnames = PredicateQnames::new();
         let rows = statements
             .into_iter()
