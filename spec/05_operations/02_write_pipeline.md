@@ -1347,7 +1347,10 @@ Each stage uses that snapshot.
    and response schema form the stable prefix, followed by the source envelope and
    full memory. The task, window and optional hints follow the memory. Facts carry
    source quotes, predicate senses, roles, circumstances, time, attribution, basis
-   and links. The same reply proposes up to three questions the memory
+   and links. A role filler quoting words that denote one identifiable referent
+   also carries the composer's `name` for that referent, without the
+   surrounding words ("Our team standup" → `team standup`, "Patient's
+   lisinopril" → `lisinopril`), in any language. The same reply proposes up to three questions the memory
    answers, each with a verbatim answer quote (HyPE).
 4. **Locate and validate** resolves exact quotes first and Unicode-normalized
    equivalents second. Missing or ambiguous quotes produce typed rejections.
@@ -1357,7 +1360,12 @@ Each stage uses that snapshot.
    remain outside the evidence of the accepted facts. Results use the same
    validation and merge by evidence, predicate sense and fact fields.
 6. **Ground entities** links quoted and resolved participant values to referent
-   findings. The owner resolves grounded names and types against the space.
+   findings. A named role links to the finding inside its quote that spells the
+   name, or to the source identity of that name; otherwise it stays a named
+   referent cited by its quote, which the owner resolves by name in the space
+   and creates when the name is new. Findings inside a quote that do not spell
+   its referent stay the fact's referent qualifiers and never replace it.
+   The owner resolves grounded names and types against the space.
    It records a distinct resolved spelling as a bounded alias mention with
    the source memory and cited span. A conflicting spelling enters the
    existing entity merge review.

@@ -7,11 +7,11 @@ use std::sync::LazyLock;
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AnsweredQuestion, AnsweredQuestions,
     AssertionCandidate, AssertionCandidateParts, AssertionPredicateDef, CandidateAttribution,
-    CandidateAttributionAgent, CandidateCitation, CandidateOutcome, CandidatePredicate,
-    CandidateRef, CandidateRole, CandidateSlot, CandidateSourceRole, CitationRef, ComposeFailure,
-    ComposeReason, ComposeRefusal, ComposedAssertions, ComposedCandidate, FactField, FactFieldPath,
-    FactLinkKind, ProposedTime, ProposedTimeUse, RoleMultiplicity, RoleValueKind,
-    MAX_DERIVATION_CANDIDATES, MAX_SLOT_DOWNGRADES,
+    CandidateAttributionAgent, CandidateCitation, CandidateEntity, CandidateOutcome,
+    CandidatePredicate, CandidateRef, CandidateRole, CandidateSlot, CandidateSourceRole,
+    CitationRef, ComposeFailure, ComposeReason, ComposeRefusal, ComposedAssertions,
+    ComposedCandidate, FactField, FactFieldPath, FactLinkKind, ProposedTime, ProposedTimeUse,
+    RoleMultiplicity, RoleValueKind, MAX_DERIVATION_CANDIDATES, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AttributionBasis, Modality, Polarity, PredicateResolution,
@@ -27,8 +27,9 @@ use crate::framework::{
     fact_validation::{fact_path, ValidationPath},
 };
 use FactField::{
-    Anchor, BaseForm, Circumstances, Definition, Links, Precision, Predicate as PredicateField,
-    Quote, RelayedBy, Roles, Source, Target, Time, Value as ValueField, Who,
+    Anchor, BaseForm, Circumstances, Definition, Links, Name, Precision,
+    Predicate as PredicateField, Quote, RelayedBy, Roles, Source, Target, Time,
+    Value as ValueField, Who,
 };
 
 pub fn response_schema() -> &'static Value {
@@ -364,6 +365,9 @@ struct Role {
     role: Box<str>,
     #[serde(flatten)]
     surface: Surface,
+    /// The one identifiable referent the quoted words denote, as the composer names it.
+    #[serde(default)]
+    name: Option<Box<str>>,
 }
 
 #[derive(Deserialize)]
@@ -621,7 +625,15 @@ impl Fact {
         let mut circumstances = Vec::with_capacity(bound_circumstances.len() + 1);
         let mut occupied = HashSet::new();
         let (mut alternates, paired_values) = resolved_role_spellings(declared, &self.roles);
-        for (index, Role { role, surface }) in self.roles.into_iter().enumerate() {
+        for (
+            index,
+            Role {
+                role,
+                surface,
+                name,
+            },
+        ) in self.roles.into_iter().enumerate()
+        {
             if paired_values.contains(&index) {
                 continue;
             }
@@ -643,6 +655,20 @@ impl Fact {
                     *citation = CandidateCitation::ResolvedQuote(*quote);
                     *text = alternate;
                 }
+            }
+            if let Some(name) = name {
+                let name_path = path.field(Roles).item(index)?.field(Name);
+                let CandidateSlot::Literal {
+                    citation: CandidateCitation::Quote(quote),
+                    ..
+                } = value
+                else {
+                    return Err(name_path.refuse(ComposeReason::MalformedCandidate));
+                };
+                value = CandidateSlot::Entity(
+                    CandidateEntity::named(quote, &name, None)
+                        .map_err(|reason| name_path.refuse(reason))?,
+                );
             }
             let field = bind_role(role, value, &mut occupied, slot);
             if matches!(
@@ -798,6 +824,7 @@ fn resolved_role_spellings(
                         quote,
                         Role {
                             surface: Surface::Quote(_),
+                            name: None,
                             ..
                         },
                     ),
@@ -821,6 +848,7 @@ fn resolved_role_spellings(
                         quote,
                         Role {
                             surface: Surface::Quote(_),
+                            name: None,
                             ..
                         },
                     ),

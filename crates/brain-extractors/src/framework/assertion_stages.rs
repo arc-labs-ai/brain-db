@@ -421,9 +421,13 @@ impl<'a> ComposeInput<'a> {
                 let slot_path = path.field(group).item(index)?;
                 let value = field.value();
                 match value {
-                    CandidateSlot::Entity(entity) => self
-                        .check_entity(entity.reference)
-                        .map_err(|reason| slot_path.field(FactField::Quote).refuse(reason))?,
+                    CandidateSlot::Entity(entity) => match entity.reference {
+                        CandidateEntityRef::Named(quote) if entity.resolved_name().is_some() => {
+                            self.verify_citation(quote).map(drop)
+                        }
+                        reference => self.check_entity(reference),
+                    }
+                    .map_err(|reason| slot_path.field(FactField::Quote).refuse(reason))?,
                     CandidateSlot::Time(time) => {
                         let malformed = || {
                             path.field(FactField::Time)
@@ -497,16 +501,22 @@ impl<'a> ComposeInput<'a> {
         Ok(())
     }
 
+    /// A named quote is an entity only as a role filler carrying its name.
     fn check_entity(&self, entity: CandidateEntityRef) -> Result<(), ComposeReason> {
-        if let CandidateEntityRef::Finding(id) = entity {
-            let citation = self.verify_citation(CitationRef::Finding(id))?;
-            if !citation.finding().is_some_and(|finding| {
-                self.schema.detection_labels().kind(finding.label) == Some(LabelGroupKind::Entity)
-            }) {
-                return Err(ComposeReason::MalformedCitation);
+        match entity {
+            CandidateEntityRef::Finding(id) => {
+                let citation = self.verify_citation(CitationRef::Finding(id))?;
+                if !citation.finding().is_some_and(|finding| {
+                    self.schema.detection_labels().kind(finding.label)
+                        == Some(LabelGroupKind::Entity)
+                }) {
+                    return Err(ComposeReason::MalformedCitation);
+                }
+                Ok(())
             }
+            CandidateEntityRef::Source(_) => Ok(()),
+            CandidateEntityRef::Named(_) => Err(ComposeReason::MalformedCandidate),
         }
-        Ok(())
     }
 
     fn check_predicate(&self, predicate: &CandidatePredicate) -> Result<(), ComposeReason> {

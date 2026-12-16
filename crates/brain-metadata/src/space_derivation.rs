@@ -3801,7 +3801,18 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                     })
                     .or_else(proposed_declaration)
                     .or_else(|| proposed_type.map(|_| OPEN_ASSERTION_ENTITY_TYPE))?;
-                (self.resolve_source(entity_type, identity), entity_type)
+                (self.resolve_spelling(entity_type, identity), entity_type)
+            }
+            EntityEvidence::Named(spelling) => {
+                let entity_type = match proposed_type.map(AssertionEntityType::resolution) {
+                    Some(brain_core::nodes::EntityTypeResolution::Declared(id))
+                        if self.vocabulary.declares_entity_type(id) =>
+                    {
+                        id
+                    }
+                    _ => proposed_declaration().unwrap_or(OPEN_ASSERTION_ENTITY_TYPE),
+                };
+                (self.resolve_spelling(entity_type, spelling), entity_type)
             }
         };
         Some(ResolvedEntity {
@@ -3812,7 +3823,9 @@ impl AdmissionResolver for OwnerAdmission<'_> {
 }
 
 impl OwnerAdmission<'_> {
-    fn resolve_source(&self, entity_type: EntityTypeId, spelling: &str) -> Option<EntityId> {
+    /// The space's entity of `entity_type` holding `spelling` as its name, or a
+    /// new one staged under it.
+    fn resolve_spelling(&self, entity_type: EntityTypeId, spelling: &str) -> Option<EntityId> {
         self.subject?;
         let scope = self.input.scope();
         let resolved =

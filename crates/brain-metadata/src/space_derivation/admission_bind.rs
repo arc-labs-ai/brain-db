@@ -1,7 +1,7 @@
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionReason, AssertionCandidate, AssertionId,
     AssertionPredicateDef, AssertionRole, CandidateAttribution, CandidateAttributionAgent,
-    CandidateCitation, CandidateEntityRef, CandidatePredicate, CandidateQuantity,
+    CandidateCitation, CandidateEntity, CandidateEntityRef, CandidatePredicate, CandidateQuantity,
     CandidateQuantityOf, CandidateRef, CandidateRole, CandidateSlot, CandidateSourceRole,
     CitationRef, DetectedSpan, DowngradeReason, ProposedTime, ProposedTimeUse, RoleMultiplicity,
     RoleValueKind, ScalarKind, SlotDowngrade,
@@ -23,6 +23,8 @@ pub enum EntityEvidence<'a> {
         role: CandidateSourceRole,
         identity: &'a str,
     },
+    /// The composer's name for the referent a role's quoted words denote.
+    Named(&'a str),
 }
 
 pub struct ResolvedEntity {
@@ -156,7 +158,12 @@ impl<'a> AdmissionBindings<'a> {
                 }
             }
             if let (
-                CandidateSlot::Entity(reference),
+                CandidateSlot::Entity(
+                    reference @ CandidateEntity {
+                        reference: CandidateEntityRef::Finding(_),
+                        ..
+                    },
+                ),
                 CitedValue {
                     value: Value::Entity { id, .. },
                     citation: Citation::Span(span),
@@ -350,8 +357,12 @@ impl<'a> AdmissionBindings<'a> {
         let mut diagnostic = None;
         let value = match field.value() {
             CandidateSlot::Entity(reference) => {
-                let bound =
-                    self.bind_entity(reference.reference, span, reference.proposed_type.as_ref())?;
+                let bound = self.bind_entity(
+                    reference.reference,
+                    reference.resolved_name(),
+                    span,
+                    reference.proposed_type.as_ref(),
+                )?;
                 entity_type = bound.entity_type;
                 downgrade = bound.downgrade;
                 bound.value
@@ -397,6 +408,7 @@ impl<'a> AdmissionBindings<'a> {
     fn bind_entity(
         &self,
         reference: CandidateEntityRef,
+        name: Option<&str>,
         span: Span,
         proposed_type: Option<&AssertionEntityType>,
     ) -> Result<BoundEntity, AdmissionReason> {
@@ -415,6 +427,16 @@ impl<'a> AdmissionBindings<'a> {
                     EntityEvidence::Finding(finding),
                     quote.text(),
                     citation,
+                    Some(quote.text()),
+                )
+            }
+            CandidateEntityRef::Named(quote) => {
+                let quote = self.input.citation(quote)?;
+                let name = name.ok_or(AdmissionReason::InvalidReference)?;
+                (
+                    EntityEvidence::Named(name),
+                    name,
+                    Citation::Span(quote.span()),
                     Some(quote.text()),
                 )
             }
@@ -498,7 +520,11 @@ impl<'a> AdmissionBindings<'a> {
         let agent_span = citation.map_or(span, |quote| quote.span());
         let agent = match &step.agent {
             CandidateAttributionAgent::Entity(reference) => {
-                match self.bind_entity(*reference, agent_span, None)?.value.value {
+                match self
+                    .bind_entity(*reference, None, agent_span, None)?
+                    .value
+                    .value
+                {
                     Value::Entity { id, .. } => AttributionAgent::Entity(id),
                     Value::Literal(text) => AttributionAgent::Literal(text),
                     _ => return Err(AdmissionReason::IncompatibleValue),
@@ -540,7 +566,7 @@ impl<'a> AdmissionBindings<'a> {
         let parts = quantity.parts();
         let (of, entity_span) = match &parts.of {
             Some(CandidateQuantityOf::Entity(reference)) => {
-                let entity = self.bind_entity(*reference, span, None)?.value;
+                let entity = self.bind_entity(*reference, None, span, None)?.value;
                 match entity.value {
                     Value::Entity { id, .. } => (
                         Some(QuantityOf::Entity(id)),
