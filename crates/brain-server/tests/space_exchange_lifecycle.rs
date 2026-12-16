@@ -243,9 +243,18 @@ async fn exchange_hydration_preserves_rank_count_and_lookup_budget() {
                 MAX_EXCHANGE_TEXT_BYTES
             );
         }
+        // Selection reads candidates in rank order only until the answer is
+        // full, so an anchor it skipped as a repeated window ranks between
+        // returned hits.
+        let slots = hydrated
+            .iter()
+            .map(|h| brain_core::MemoryId::from_raw(h.memory_id).slot());
+        let ranked = slots.clone().min().expect("hits")..=slots.max().expect("hits");
         assert!(
-            lookups.is_empty(),
-            "lookups were issued for unranked anchors"
+            lookups
+                .iter()
+                .all(|(slot, count)| *count <= 2 && ranked.contains(slot)),
+            "lookups were issued past the returned hits {ranked:?}: {lookups:?}"
         );
         drop(client);
         server.stop().await;

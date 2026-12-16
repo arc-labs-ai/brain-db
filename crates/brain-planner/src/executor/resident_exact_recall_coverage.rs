@@ -116,9 +116,12 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
         }
     }
 
+    /// Read a row's text and creator, charging the expansion budget for the
+    /// `returned` text bytes the caller places in the answer.
     fn payload<K, F>(
         &mut self,
         row: &MemoryMetadata,
+        returned: u64,
         keys: &mut RecallKeys<'_, K, F>,
         source_time_filter: Option<&SourceTimeFilter<'_>>,
     ) -> RecallResult<Result<CoveragePayload, HydrationOutcome>>
@@ -132,7 +135,7 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             .as_ref()
             .and_then(|overlay| overlay.pending(row.memory_id()));
         if self.inputs.include_text {
-            let Some(left) = self.expansion_bytes.checked_sub(u64::from(row.text_size)) else {
+            let Some(left) = self.expansion_bytes.checked_sub(returned) else {
                 return Ok(Err(HydrationOutcome::TrimmedForBudget));
             };
             self.expansion_bytes = left;
@@ -226,13 +229,16 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             trimmed_anchor(trace, id);
             return Ok(None);
         }
-        let Ok(CoveragePayload { text, speaker }) = self.payload(&row, keys, None)? else {
+        let Ok(CoveragePayload { text, speaker }) =
+            self.payload(&row, u64::from(row.text_size), keys, None)?
+        else {
             trimmed_anchor(trace, id);
             return Ok(None);
         };
         let anchor_len = text.floor_char_boundary(text.len().min(MAX_EXCHANGE_TEXT_BYTES));
         let mut exchange_bytes = MAX_EXCHANGE_TEXT_BYTES - anchor_len;
         let mut neighbours = [None, None];
+        let mut context_only = [false; 2];
         if let Some(exchange) = row.exchange() {
             let linked = exchange.neighbours();
             let mut outcomes = [None, None];
@@ -273,19 +279,16 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
                     note_hydration(trace.as_deref_mut(), id, HydrationOutcome::NotVisible, 0);
                     continue;
                 }
-                if self.inputs.include_text && exchange_bytes == 0 && neighbour.text_size != 0 {
-                    note_hydration(
-                        trace.as_deref_mut(),
-                        id,
-                        HydrationOutcome::TrimmedForBudget,
-                        0,
-                    );
-                    continue;
-                }
+                let returned = u64::from(neighbour.text_size).min(exchange_bytes as u64);
                 let CoveragePayload {
                     text: body,
                     speaker: name,
-                } = match self.payload(&neighbour, keys, self.inputs.source_time_filter)? {
+                } = match self.payload(
+                    &neighbour,
+                    returned,
+                    keys,
+                    self.inputs.source_time_filter,
+                )? {
                     Ok(payload) => payload,
                     Err(outcome) => {
                         note_hydration(trace.as_deref_mut(), id, outcome, 0);
@@ -301,9 +304,8 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
                         0,
                     );
                 }
-                if body.is_empty() || !member.text.is_empty() {
-                    neighbours[index] = Some(member);
-                }
+                context_only[index] = member.text.len() < body.len();
+                neighbours[index] = Some(member);
             }
         }
         let facts = self.project_facts(&row, &text, keys, trace)?;
@@ -314,6 +316,7 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             speaker,
             anchor_len,
             neighbours,
+            context_only,
             facts,
         }))
     }
@@ -534,6 +537,9 @@ struct Candidate {
     speaker: Option<String>,
     anchor_len: usize,
     neighbours: [Option<ExchangeMember>; 2],
+    /// A member whose text the allowance cuts short, down to metadata only,
+    /// is context of its window, not renderable evidence.
+    context_only: [bool; 2],
     facts: Vec<ProjectedFact>,
 }
 
@@ -607,7 +613,7 @@ impl Candidate {
         self.row.exchange_coverage_key(std::array::from_fn(|index| {
             self.neighbours[index]
                 .as_ref()
-                .filter(|_| fit.neighbours[index])
+                .filter(|_| fit.neighbours[index] && !self.context_only[index])
                 .map(ExchangeMember::memory_id)
         }))
     }
@@ -760,25 +766,31 @@ where
         {
             tied.sort_unstable_by(|left, right| ranked_id_order(left.id, right.id));
         }
-        for ranking in ranks.into_iter().take(pool_limit) {
-            if let Some(candidate) = reader.resolve(
+    }
+    let pool_limit = if limit == 0 { 0 } else { pool_limit };
+    let mut pending = ranks.into_iter().take(pool_limit);
+    let context = reader.read.context;
+    // Candidates are resolved in rank order only as far as selection reads
+    // them; a traced read resolves the rest of the pool to explain omissions.
+    let mut index = 0;
+    while state.hits.len() < limit {
+        if index == candidates.len() {
+            let Some(ranking) = pending.next() else { break };
+            match reader.resolve(
                 ranking,
                 hydration_budget.bytes(),
                 keys,
                 trace.as_deref_mut(),
             )? {
-                candidates.push(Some(candidate));
+                Some(candidate) => candidates.push(Some(candidate)),
+                None => continue,
             }
-        }
-    }
-    let context = reader.read.context;
-    for (index, slot) in candidates.iter_mut().enumerate() {
-        if state.hits.len() == limit {
-            break;
         }
         if index.is_multiple_of(CHECKPOINT_INTERVAL) {
             context.check()?;
         }
+        let slot = &mut candidates[index];
+        index += 1;
         let Some(candidate) = slot.as_ref() else {
             continue;
         };
@@ -795,6 +807,18 @@ where
             CoverageDecision::AddsEvidence,
             trace.as_deref_mut(),
         );
+    }
+    if trace.is_some() {
+        for ranking in pending {
+            if let Some(candidate) = reader.resolve(
+                ranking,
+                hydration_budget.bytes(),
+                keys,
+                trace.as_deref_mut(),
+            )? {
+                candidates.push(Some(candidate));
+            }
+        }
     }
     for (index, candidate) in candidates.into_iter().enumerate() {
         if index.is_multiple_of(CHECKPOINT_INTERVAL) {

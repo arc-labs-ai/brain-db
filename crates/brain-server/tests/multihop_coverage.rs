@@ -292,7 +292,14 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
                 .iter()
                 .filter(|hit| [first, repeat].contains(&hit.memory_id))
             {
-                exchange(shared_hit, &[first, repeat]);
+                // The repeat's reply has no text allowance left and carries
+                // only its metadata, unless the record-time bound hides it.
+                if shared_hit.memory_id == repeat && as_of.is_none() {
+                    exchange(shared_hit, &[first, repeat, neighbour]);
+                    assert_eq!(shared_hit.exchange[2].text, "");
+                } else {
+                    exchange(shared_hit, &[first, repeat]);
+                }
                 assert_eq!(shared_hit.session_id, SHARED_SESSION);
                 assert_eq!(shared_hit.exchange[0].text, first_text);
                 assert_eq!(shared_hit.exchange[1].text, repeat_text);
