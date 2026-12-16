@@ -1116,7 +1116,12 @@ stage and row variants with [page maps](#63-memory_inspect_resp-0xa8).
 `total` counts the complete collection in both operations. Each candidate has a recorded admission disposition, including
 typed drops for compose rejections such as `quote_not_found`,
 `quote_ambiguous`, `invalid_schema`, `invalid_edtf`, `duration_range_mismatch`,
-`actual_after_created_at` and `unsplit_time_range`. A rejected compose outcome
+`actual_after_created_at`, `unsplit_time_range` and `noun_phrase_decomposition`.
+`noun_phrase_decomposition` refuses a fact whose whole quote lies inside one quoted
+argument of another fact of the same memory and has no wording outside its own quoted
+arguments, so the text gives it no predicate of its own, unless two of its quoted
+arguments do not overlap and each contains a span detected in an entity label group
+(two distinct named referents); its path is the fact's `quote`. A rejected compose outcome
 has the shape `{"rejected": {"reason": "invalid_edtf", "path": "facts[1].time.value"}}`.
 The fact index and any array indexes are zero-based within the compose
 response. Paths use schema field names, including forms such as

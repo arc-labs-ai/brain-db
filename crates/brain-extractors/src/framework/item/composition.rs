@@ -1,4 +1,5 @@
 mod links;
+mod predication;
 mod schema_validation;
 
 use std::collections::{HashMap, HashSet};
@@ -11,8 +12,9 @@ use brain_core::nodes::assertion_derivation::{
     CandidateAttributionAgent, CandidateCitation, CandidateEntity, CandidateOutcome,
     CandidatePredicate, CandidateRef, CandidateRole, CandidateSlot, CandidateSourceRole,
     CitationRef, ComposeFailure, ComposeReason, ComposeRefusal, ComposedAssertions,
-    ComposedCandidate, FactField, FactFieldPath, FactLinkKind, ProposedTime, ProposedTimeUse,
-    RoleMultiplicity, RoleValueKind, MAX_DERIVATION_CANDIDATES, MAX_SLOT_DOWNGRADES,
+    ComposedCandidate, FactField, FactFieldPath, FactLinkKind, LabelGroupKind, ProposedTime,
+    ProposedTimeUse, RoleMultiplicity, RoleValueKind, MAX_DERIVATION_CANDIDATES,
+    MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, Modality, Polarity,
@@ -169,6 +171,19 @@ fn decode_document(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let labels = input.schema().detection_labels();
+    let named: Vec<Span> = input
+        .window_findings()
+        .iter()
+        .filter(|finding| labels.kind(finding.label) == Some(LabelGroupKind::Entity))
+        .map(|finding| finding.span)
+        .collect();
+    predication::refuse_noun_phrase_decompositions(
+        input.memory_text(),
+        &mut candidates,
+        input.followup().map_or(&[], |followup| followup.prior),
+        &named,
+    );
 
     for (index, links) in &pending_links {
         let index = *index;

@@ -681,6 +681,8 @@ pub enum ComposeReason {
     InvalidReference,
     #[error("candidate identity is duplicated in this window")]
     DuplicateIdentity,
+    #[error("fact restates part of another fact's argument without a predicate of its own")]
+    NounPhraseDecomposition,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
