@@ -1341,7 +1341,10 @@ Each stage uses that snapshot.
    as context.
 2. **Detect** runs the classifier off the owner executor alongside compose.
    Referent, temporal and measurement findings have checked spans, labels and
-   scores. Ready findings can be supplied as optional hints. A classifier
+   scores. A span lying wholly inside a temporal or measurement finding is a
+   value: a referent finding it covers is discarded, whatever the scores, so
+   a clock time, date, duration, amount or reading never becomes an entity.
+   Ready findings can be supplied as optional hints. A classifier
    failure, capacity refusal or unfinished job is recorded in the detect receipt.
 3. **Compose** streams one schema-constrained reply per unit. The system prompt
    and response schema form the stable prefix, followed by the source envelope and
@@ -1358,6 +1361,9 @@ Each stage uses that snapshot.
    validation and merge by evidence, predicate sense and fact fields.
 6. **Ground entities** links quoted and resolved participant values to referent
    findings. The owner resolves grounded names and types against the space.
+   A role or qualifier that repeats the fact's own time expression is stored
+   as that typed time, and one whose text is an amount with a unit, in a slot
+   that holds quantities, is stored as a typed quantity; neither is grounded.
    It records a distinct resolved spelling as a bounded alias mention with
    the source memory and cited span. A conflicting spelling enters the
    existing entity merge review.

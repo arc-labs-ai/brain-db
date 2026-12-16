@@ -496,7 +496,10 @@ is an independent `u64` Unix-nanosecond integer assigned by Brain.
 The full assertion time is `{text, span, value, precision, zone,
 approximate, anchor}`. `text` and `span` carry the same cited expression
 when supplied. `value` is EDTF text or null when no value is established.
-An EDTF interval can retain open or unknown bounds. `zone` uses the
+A clock time stated without a date is an ISO 8601 time of day
+(`Thh:mm[:ss[.f]]` with an optional `Z` or offset, or an interval of two),
+whose bounds stay unresolved because it names no single position on the
+timeline. An EDTF interval can retain open or unknown bounds. `zone` uses the
 discriminants above. `anchor` is null or `{target, relation, offset}` with
 `target` a scoped assertion ID, `relation` one of `before`, `after`,
 `during`, `starts`, `ends`, `until`, and `offset` null, `{exact: duration}`

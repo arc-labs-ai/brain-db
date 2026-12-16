@@ -216,9 +216,9 @@ fn project_row<'a>(
                 .schema()
                 .predicate(id)
                 .ok_or(AdmissionReason::InvalidRoleShape)?;
-            project_predicate(predicate, assertion)
+            project_predicate(predicate, assertion, input.text())
         }
-        Some(PredicateResolution::Open) => project_open(assertion),
+        Some(PredicateResolution::Open) => project_open(assertion, input.text()),
         None => (None, None),
     };
     Ok(AssertionEffects {
@@ -233,6 +233,7 @@ fn project_row<'a>(
 fn project_predicate(
     predicate: &AssertionPredicateDef,
     assertion: &Assertion,
+    text: &str,
 ) -> (Option<StatementEffect>, Option<EdgeEffect>) {
     let bound_role = |ordinal: usize| {
         let role = predicate.roles.get(ordinal)?;
@@ -263,7 +264,7 @@ fn project_predicate(
             from: subject,
             to,
         });
-    let statement = statement_object(object).map(|object| StatementEffect {
+    let statement = statement_object(object, text).map(|object| StatementEffect {
         subject,
         predicate: ProjectedPredicate::Declared(predicate.id),
         object,
@@ -276,7 +277,10 @@ fn project_predicate(
 /// object also gives a `related_to` edge from subject to object. Entities in
 /// other slots (recipient, participant, destination, location) reach the graph
 /// only as the assertion's generic edges.
-fn project_open(assertion: &Assertion) -> (Option<StatementEffect>, Option<EdgeEffect>) {
+fn project_open(
+    assertion: &Assertion,
+    text: &str,
+) -> (Option<StatementEffect>, Option<EdgeEffect>) {
     let (Some(subject), Some(object)) = (
         slot_filler(assertion, StructuralSlot::Subject).and_then(entity),
         slot_filler(assertion, StructuralSlot::Object),
@@ -288,7 +292,7 @@ fn project_open(assertion: &Assertion) -> (Option<StatementEffect>, Option<EdgeE
         from: subject,
         to,
     });
-    let statement = statement_object(object).map(|object| StatementEffect {
+    let statement = statement_object(object, text).map(|object| StatementEffect {
         subject,
         predicate: ProjectedPredicate::Open,
         object,
@@ -317,12 +321,17 @@ fn projected_filler<'a>(slot: impl Iterator<Item = &'a CitedValue>) -> Option<&'
     })
 }
 
-fn statement_object(object: &CitedValue) -> Option<StatementObject> {
-    match &object.value {
-        Value::Entity { id, .. } => Some(StatementObject::Entity(*id)),
-        Value::Literal(text) => Some(StatementObject::Value(StatementValue::Text(
+/// A quantity object reads as its cited source text ("420 EUR", "37.5 C").
+fn statement_object(object: &CitedValue, text: &str) -> Option<StatementObject> {
+    match (&object.value, object.citation) {
+        (Value::Entity { id, .. }, _) => Some(StatementObject::Entity(*id)),
+        (Value::Literal(text), _) => Some(StatementObject::Value(StatementValue::Text(
             text.to_string(),
         ))),
+        (Value::Quantity(_), Citation::Span(span)) => span
+            .slice(text)
+            .ok()
+            .map(|cited| StatementObject::Value(StatementValue::Text(cited.to_owned()))),
         _ => None,
     }
 }

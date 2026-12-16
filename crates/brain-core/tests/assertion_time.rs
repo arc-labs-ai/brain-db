@@ -6,10 +6,11 @@ use brain_core::nodes::assertion_derivation::{
 };
 use brain_core::nodes::{
     Assertion, AssertionError, AssertionKind, AssertionParts, AssertionPredicate, AssertionTime,
-    AssertionTimeBound, Attribution, AttributionAgent, AttributionBasis, Circumstance, Citation,
-    CitedValue, CreatedAt, Fallback, IngestedAt, Link, LinkKind, Modality, Polarity,
-    PredicateResolution, Quantity, QuantityParts, QuantitySpans, QuantityUnit, QuantityValue,
-    Recurrence, Role, SourceContext, SourceContextParts, StructuralSlot, Value, ValueError, Zone,
+    AssertionTimeBound, AssertionTimeError, Attribution, AttributionAgent, AttributionBasis,
+    Circumstance, Citation, CitedValue, CreatedAt, Fallback, IngestedAt, Link, LinkKind, Modality,
+    Polarity, PredicateResolution, Quantity, QuantityParts, QuantitySpans, QuantityUnit,
+    QuantityValue, Recurrence, Role, SourceContext, SourceContextParts, StructuralSlot, Value,
+    ValueError, Zone,
 };
 use brain_core::time::{
     resolve, resolve_absolute, resolve_in_calendar, Alignment, AnchorFailure, Bound, CivilDateTime,
@@ -1577,4 +1578,95 @@ fn assertion_kind_modality_and_recurrence_are_independent() {
             }
         }
     }
+}
+
+/// A clock time stated without a date keeps its time of day as the value; it
+/// has no single position on the timeline, so its bounds stay unresolved.
+#[test]
+fn undated_clock_times_keep_a_time_of_day_value_in_any_domain() {
+    let undated = |text: &str, quote: &str, value: &str, precision, zone: Zone| {
+        let time = AssertionTime::new(
+            Some(quote.into()),
+            Some(citation(text, quote)),
+            Some(value.into()),
+            precision,
+            zone,
+            false,
+            None,
+        )
+        .unwrap_or_else(|error| panic!("{text}: {error}"));
+        assert_eq!(time.value(), Some(value), "{text}");
+        assert_eq!(time.precision(), precision, "{text}");
+        let bounds = time.resolve(|_| None);
+        assert_eq!(
+            (bounds.start(), bounds.end()),
+            (
+                AssertionTimeBound::Unresolved,
+                AssertionTimeBound::Unresolved
+            ),
+            "{text}"
+        );
+    };
+    // Chat, clinical note, system log and sensor reading.
+    undated(
+        "Our team standup is at 9:30.",
+        "9:30",
+        "T09:30",
+        TimePrecision::Minute,
+        Zone::Floating,
+    );
+    undated(
+        "Insulin is given at 07:30 each morning.",
+        "07:30",
+        "T07:30",
+        TimePrecision::Minute,
+        Zone::Floating,
+    );
+    undated(
+        "cron: backup runs nightly 02:00-03:00 UTC",
+        "02:00-03:00 UTC",
+        "T02:00Z/T03:00Z",
+        TimePrecision::Minute,
+        Zone::Offset(ZoneOffset::UTC),
+    );
+    undated(
+        "Probe T2 samples at 06:15:30.",
+        "06:15:30",
+        "T06:15:30",
+        TimePrecision::Second,
+        Zone::Floating,
+    );
+
+    let refused = |value: &str, zone: Zone| {
+        AssertionTime::new(
+            None,
+            None,
+            Some(value.into()),
+            TimePrecision::Minute,
+            zone,
+            false,
+            None,
+        )
+        .err()
+    };
+    assert_eq!(
+        refused("T24:30", Zone::Floating),
+        Some(AssertionTimeError::Value)
+    );
+    assert_eq!(
+        refused("T9:30", Zone::Floating),
+        Some(AssertionTimeError::Value)
+    );
+    assert_eq!(
+        refused("T09:30+02:00", Zone::Floating),
+        Some(AssertionTimeError::Zone),
+        "a written offset needs matching zone evidence"
+    );
+    assert_eq!(
+        refused(
+            "T09:30+02:00",
+            Zone::Offset(ZoneOffset::from_seconds(7200).unwrap())
+        ),
+        None
+    );
 }

@@ -551,15 +551,21 @@ struct CalendarPeriod {
     offset: Option<ZoneOffset>,
 }
 
+/// A written UTC offset must agree with the time's zone evidence.
+fn check_embedded_offset(
+    embedded: Option<ZoneOffset>,
+    zone: &Zone,
+) -> Result<(), AssertionTimeError> {
+    match (embedded, zone) {
+        (None, _) | (Some(_), Zone::Iana(_)) => Ok(()),
+        (Some(embedded), Zone::Offset(offset)) if *offset == embedded => Ok(()),
+        (Some(_), Zone::Offset(_) | Zone::Floating) => Err(AssertionTimeError::Zone),
+    }
+}
+
 impl CalendarPeriod {
     fn bound(self, zone: &Zone, upper: bool) -> Result<Option<TimePoint>, AssertionTimeError> {
-        if let Some(embedded) = self.offset {
-            match zone {
-                Zone::Offset(offset) if *offset == embedded => {}
-                Zone::Iana(_) => {}
-                Zone::Offset(_) | Zone::Floating => return Err(AssertionTimeError::Zone),
-            }
-        }
+        check_embedded_offset(self.offset, zone)?;
         let start = TimePoint::Civil(self.start);
         let point = if upper {
             self.width.shift(start, 1, None)
@@ -641,9 +647,24 @@ impl DateValue {
     }
 }
 
+/// Where a parsed value sits on the timeline.
+#[derive(Clone, Copy)]
+enum Placement {
+    /// A calendar period: a date, a date and clock time, a month or a year.
+    Period(CalendarPeriod),
+    /// A clock time stated without a date (ISO 8601 `Thh:mm[:ss[.f]]`, with an
+    /// optional UTC designator or offset). It names a time of day, which has
+    /// no single position on the timeline, so its bounds stay unresolved.
+    /// - Chat "Our standup is at 9:30" → `T09:30`, precision minute.
+    /// - System event "The backup runs daily at 02:00 UTC" → `T02:00Z`.
+    TimeOfDay(Option<ZoneOffset>),
+    /// A date whose year is not stated.
+    Unplaced,
+}
+
 #[derive(Clone, Copy)]
 struct ParsedDate {
-    period: Option<CalendarPeriod>,
+    placement: Placement,
     uncertain: bool,
     approximate: bool,
 }
@@ -652,8 +673,13 @@ impl ParsedDate {
     fn bound(self, zone: &Zone, upper: bool) -> Result<AssertionTimeBound, AssertionTimeError> {
         use AssertionTimeBound::{Known, Uncertain, Unresolved};
 
-        let Some(period) = self.period else {
-            return Ok(Unresolved);
+        let period = match self.placement {
+            Placement::Period(period) => period,
+            Placement::TimeOfDay(offset) => {
+                check_embedded_offset(offset, zone)?;
+                return Ok(Unresolved);
+            }
+            Placement::Unplaced => return Ok(Unresolved),
         };
         Ok(match period.bound(zone, upper)? {
             Some(point) if self.uncertain => Uncertain(point),
@@ -669,6 +695,24 @@ impl ParsedDate {
             Some(b'%') => (value.strip_suffix('%')?, true, true),
             _ => (value, false, false),
         };
+        if let Some(clock) = value.strip_prefix('T') {
+            let clock = parse_clock(clock)?;
+            CivilDateTime::new(
+                2000,
+                1,
+                1,
+                clock.hour,
+                clock.minute,
+                clock.second,
+                clock.fraction,
+            )
+            .ok()?;
+            return Some(Self {
+                placement: Placement::TimeOfDay(clock.offset),
+                uncertain,
+                approximate,
+            });
+        }
         let (period, unspecified) = if let Some((date, clock)) = value.split_once('T') {
             let date = DateComponents::parse(date)?;
             if date.width != Some(Duration::nanos(DAY)) || date.unspecified {
@@ -706,7 +750,7 @@ impl ParsedDate {
             (period, date.unspecified)
         };
         Some(Self {
-            period,
+            placement: period.map_or(Placement::Unplaced, Placement::Period),
             uncertain: uncertain || unspecified,
             approximate,
         })

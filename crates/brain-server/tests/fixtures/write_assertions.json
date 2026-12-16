@@ -1992,6 +1992,17 @@
               "amount": "−80",
               "decimal": "-80",
               "unit": "°C",
+              "property": "quantity",
+              "role": [
+                "destination",
+                null
+              ]
+            },
+            {
+              "quote": "−80 °C",
+              "amount": "−80",
+              "decimal": "-80",
+              "unit": "°C",
               "property": "quantity"
             }
           ],
@@ -2019,13 +2030,6 @@
               "value": [
                 "entity",
                 "batch 8"
-              ]
-            },
-            {
-              "slot": "destination",
-              "value": [
-                "literal",
-                "−80 °C"
               ]
             }
           ],
@@ -2342,6 +2346,17 @@
           "evidence": "Dr. Ana Torres prescribes cetirizine 5 mg to Luis Vega for hives",
           "quantities": [
             {
+              "quote": "5 mg",
+              "amount": "5",
+              "decimal": "5",
+              "unit": "mg",
+              "property": "dose",
+              "role": [
+                "qualifiers",
+                "dose"
+              ]
+            },
+            {
               "quote": "cetirizine 5 mg",
               "amount": "5",
               "decimal": "5",
@@ -2377,14 +2392,6 @@
                 "entity",
                 "cetirizine"
               ]
-            },
-            {
-              "slot": "qualifiers",
-              "value": [
-                "literal",
-                "5 mg"
-              ],
-              "label": "dose"
             }
           ],
           "circumstances": []

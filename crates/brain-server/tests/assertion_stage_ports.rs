@@ -468,8 +468,10 @@ fn classifier(model: Arc<ClassifierScript>, offload: DispatchScript) -> Classifi
     )
 }
 
+/// Uploaded groups each run once. A span scored both as a declared referent
+/// and as a date expression is a date: the referent finding is not kept.
 #[test]
-fn detect_runs_uploaded_prompt_groups_and_preserves_overlapping_typed_spans() {
+fn detect_runs_uploaded_prompt_groups_and_a_date_span_is_never_a_referent() {
     let owner = OwnerFixture::with_uploaded_schema();
     let model = Arc::new(ClassifierScript {
         outputs: vec![
@@ -512,11 +514,7 @@ fn detect_runs_uploaded_prompt_groups_and_preserves_overlapping_typed_spans() {
         .iter()
         .any(|prompts| prompts == &["supplier reference", "component reference"]));
 
-    let mut expected = [
-        (owner.group(REFERENTS).labels[0].id, 0.95),
-        (owner.group(DATES).labels[0].id, 0.9),
-    ];
-    expected.sort_unstable_by_key(|(label, _)| *label);
+    let date = owner.group(DATES).labels[0].id;
     let actual: Vec<_> = result
         .value()
         .as_slice()
@@ -530,13 +528,7 @@ fn detect_runs_uploaded_prompt_groups_and_preserves_overlapping_typed_spans() {
             )
         })
         .collect();
-    assert_eq!(
-        actual,
-        [
-            (SpanId(0), expected[0].0, "Lúna", expected[0].1),
-            (SpanId(1), expected[1].0, "Lúna", expected[1].1),
-        ]
-    );
+    assert_eq!(actual, [(SpanId(0), date, "Lúna", 0.9)]);
 }
 
 #[test]
@@ -700,7 +692,7 @@ impl LlmClient for ProviderScript {
             assert!(memory["sentences"].is_array());
             assert!(request.system_blocks[0]
                 .text
-                .contains("15. Emit only propositions"));
+                .contains("17. Emit only propositions"));
             let schema = request.response_schema.as_ref().unwrap();
             assert_eq!(
                 schema["$defs"]["assertion"]["properties"]["quote"]["type"],
