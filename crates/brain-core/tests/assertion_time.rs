@@ -1905,3 +1905,77 @@ fn a_yearless_date_takes_the_nearest_year_on_the_side_its_modality_allows() {
     );
     assert_eq!(YearSide::for_modality(Modality::Possible), None);
 }
+
+/// A state dated only by a calendar period ("as of today", "in March") holds
+/// from that period on; its validity ends only where the expression states an
+/// end: an interval with a dated end, or an anchor that bounds it from above.
+#[test]
+fn a_period_alone_never_states_when_a_state_ends() {
+    let value = |value: &str| {
+        AssertionTime::new(
+            None,
+            None,
+            Some(value.into()),
+            TimePrecision::Day,
+            Zone::Offset(ZoneOffset::UTC),
+            false,
+            None,
+        )
+        .unwrap()
+    };
+    // Sensor log "As of today T-12 reads 36.1 C", clinical note "In March the
+    // patient took 5 mg", contract "As of 2024-01-01 the rent is $1,920".
+    for period in [
+        "2026-12-16",
+        "2025-03",
+        "2024-01-01T09:00:00Z",
+        "2024-01-01/..",
+    ] {
+        assert!(!value(period).states_end(), "{period}");
+    }
+    // Lease "from 2024-01-01 to 2024-12-31", shift "until 2024-03-05".
+    for interval in ["2024-01-01/2024-12-31", "../2024-03-05"] {
+        assert!(value(interval).states_end(), "{interval}");
+    }
+
+    let key = DerivationKey::new(
+        MemoryId::pack(0, 1, 0),
+        DerivationGeneration::new(1).unwrap(),
+    )
+    .unwrap();
+    let anchored = |relation, offset: Option<&str>| {
+        let anchor = brain_core::nodes::TimeAnchor::new(
+            key.assertion_id(1),
+            relation,
+            offset.map(|offset| brain_core::nodes::AnchorOffset::Exact(offset.into())),
+        )
+        .unwrap();
+        AssertionTime::new(
+            None,
+            None,
+            None,
+            TimePrecision::Day,
+            Zone::Offset(ZoneOffset::UTC),
+            false,
+            Some(anchor),
+        )
+        .unwrap()
+        .states_end()
+    };
+    use brain_core::nodes::AnchorRelation::{After, Before, During, Ends, Starts, Until};
+    // "On warfarin until surgery", "the lease ends with the sale", "lived in
+    // Rome before the move", "acting manager during the leave".
+    for relation in [Until, Ends, Before, During] {
+        assert!(anchored(relation, None), "{relation:?}");
+    }
+    // "Read-only since the migration", "on call from the release", "two days
+    // before the trip", "three weeks into the leave" place, never end.
+    for (relation, offset) in [
+        (After, None),
+        (Starts, None),
+        (Before, Some("P2D")),
+        (During, Some("P3W")),
+    ] {
+        assert!(!anchored(relation, offset), "{relation:?} {offset:?}");
+    }
+}

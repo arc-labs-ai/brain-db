@@ -70,6 +70,10 @@ captions stay outside the utterance and its lexical input.
 precision, with the zone when known. A zone-free wall clock stays civil and
 missing said-at stays absent. The server's recorded-at clock is for auditing.
 Assertion event time and validity come from structured, cited evidence.
+A state holds from the start of the period its time places it in. The
+period's end closes the state only when the time states an end (an interval
+with a dated end, or an anchor that bounds it from above such as "until" or
+"before"); a state dated to a day ("as of today") stays open past that day.
 The active schema can bind typed source identities for the reporter or an
 assertion role. The reporter and the actors described by the utterance are
 separate roles.

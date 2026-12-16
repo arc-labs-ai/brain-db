@@ -112,6 +112,7 @@ mod hype;
 mod hype_graph;
 mod receipts;
 mod requeue;
+mod restatement;
 pub use batch::{
     check_space_derivations, check_space_derivations_restarting, commit_space_derivations,
     SpaceDerivationBatchCheck, MAX_DERIVATIONS_PER_RECORD,
@@ -3268,6 +3269,7 @@ fn apply_prepared_assertion_set(
     let mut rows = GraphRows::default();
     let projections = AssertionProjectionSource::new(scope, memory);
     AssertionProjection::remove_for_source(txn, memory)?;
+    let source_claims = restatement::SourceClaims::load(txn, scope, memory, &source)?;
     if let Some(previous) = previous {
         let mut facts = HashSet::new();
         for row in previous.rows() {
@@ -3385,14 +3387,24 @@ fn apply_prepared_assertion_set(
         AssertionProjection::Occurrence(id).record(txn, memory, posting_time, at)?;
         let (time_start, time_end) = instant_bounds(resolved_time);
         let kind = assertion.kind();
+        // A state holds from the start of the period its time places it in;
+        // the period's end closes it only when the time states an end ("until
+        // Friday", "2024-01-01/2024-12-31"), never because the time names a
+        // day ("as of today").
         let (valid_from, valid_until) = match kind {
-            AssertionKind::State => (time_start, time_end),
+            AssertionKind::State => (
+                time_start,
+                time_end.filter(|_| assertion.time().is_some_and(|time| time.states_end())),
+            ),
             AssertionKind::Event => (None, None),
         };
 
         let mut fact_id = None;
         let mut event_id = None;
-        if let Some(effect) = effects.statement {
+        'statement: {
+            let Some(effect) = effects.statement else {
+                break 'statement;
+            };
             let statement_id =
                 StatementId::from_bytes(projection_id(id, "brain:assertion-statement"));
             let (predicate_id, predicate_name) = match effect.predicate {
@@ -3480,14 +3492,22 @@ fn apply_prepared_assertion_set(
                     _ => None,
                 };
             }
-            let ending = txn.create_canonical_statement(
-                scope,
-                derivation.session,
-                &statement,
-                &fact,
-                keys,
-                at,
-            )?;
+            let ending = match &source_claims {
+                None => txn.create_canonical_statement(
+                    scope,
+                    derivation.session,
+                    &statement,
+                    &fact,
+                    keys,
+                    at,
+                )?,
+                Some(claims) => {
+                    let Some(restated) = claims.restated(&statement) else {
+                        break 'statement;
+                    };
+                    txn.restate_canonical_statement(scope, restated, &statement, &fact, keys, at)?
+                }
+            };
             let stored = ending.stored_id(statement.id);
             record_cell_ending(txn, scope, memory, stored, &ending, &mut rows.history)?;
             fact_id = Some(stored);
@@ -3595,6 +3615,12 @@ fn apply_prepared_assertion_set(
             relation.open_label = open_label;
             (relation.valid_from_unix_nanos, relation.valid_to_unix_nanos) =
                 (valid_from, valid_until);
+            if source_claims
+                .as_ref()
+                .is_some_and(|claims| !claims.restates(&relation))
+            {
+                continue;
+            }
             let attribution = match derivation.subject {
                 Some(subject) => RelationAttribution::Subject { subject, keys },
                 None => RelationAttribution::Unattributed,
@@ -8089,6 +8115,7 @@ mod tests {
     }
 
     mod batch;
+    mod consolidation_time;
     mod corrections;
     mod liveness;
     mod supersession;

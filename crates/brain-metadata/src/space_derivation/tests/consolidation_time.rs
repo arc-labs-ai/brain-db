@@ -1,0 +1,581 @@
+//! A consolidated memory restates its sources' claims at their times and
+//! never decides a cell against them; a state dated to a period ("as of
+//! today") holds from that period on instead of ending with it.
+
+use super::liveness::{vocabulary, FixtureExtraction};
+use super::*;
+use crate::statement::{contest_claims, read_evidence_ids_w, statement_get};
+use crate::tables::edge::{
+    derived_by, origin as edge_origin, zero_disambiguator, EdgeData, ScopedEdgeWriter,
+};
+use crate::tables::relation::relation_from_metadata;
+use crate::tables::statement::statement_from_metadata;
+use brain_core::nodes::{PropertyValues, StateProperty};
+use brain_core::truth::Currency;
+
+/// One stated value: the memory text, the predicate surface, the subject and
+/// value quotes, and the timestamp quote dating it.
+struct Stated {
+    text: &'static str,
+    surface: &'static str,
+    value: &'static str,
+    at: &'static str,
+}
+
+/// A summary's restatement of a value: its predicate surface and value quote.
+struct Restated {
+    surface: &'static str,
+    value: &'static str,
+}
+
+/// One domain's update pair for one property of one subject, and a summary
+/// of both written later in its own words.
+struct Domain {
+    label: &'static str,
+    subject: &'static str,
+    property: &'static str,
+    earlier: Stated,
+    later: Stated,
+    summary: &'static str,
+    restated: [Restated; 2],
+}
+
+const DOMAINS: [Domain; 3] = [
+    Domain {
+        label: "thing",
+        subject: "Sensor T-12",
+        property: "temperature reading",
+        earlier: Stated {
+            text: "At 2023-03-01T14:02:00Z Sensor T-12 read 37.5 C.",
+            surface: "read",
+            value: "37.5 C",
+            at: "2023-03-01T14:02:00Z",
+        },
+        later: Stated {
+            text: "Recalibrated; at 2023-03-06T09:00:00Z Sensor T-12 now shows 36.1 C.",
+            surface: "shows",
+            value: "36.1 C",
+            at: "2023-03-06T09:00:00Z",
+        },
+        summary: "Sensor T-12 recorded 37.5 °C and, after recalibration, displays 36.1 °C.",
+        restated: [
+            Restated {
+                surface: "recorded",
+                value: "37.5 °C",
+            },
+            Restated {
+                surface: "displays",
+                value: "36.1 °C",
+            },
+        ],
+    },
+    Domain {
+        label: "organization",
+        subject: "Acme Corp",
+        property: "annual price",
+        earlier: Stated {
+            text: "On 2023-03-03T00:00:00Z Acme Corp renewed at $48,000 per year.",
+            surface: "renewed",
+            value: "$48,000 per year",
+            at: "2023-03-03T00:00:00Z",
+        },
+        later: Stated {
+            text: "On 2023-04-10T00:00:00Z Acme Corp cut the price to $45,000 per year.",
+            surface: "cut",
+            value: "$45,000 per year",
+            at: "2023-04-10T00:00:00Z",
+        },
+        summary: "Acme Corp signed for 48,000 per year, later lowered to 45,000 per year.",
+        restated: [
+            Restated {
+                surface: "signed",
+                value: "48,000 per year",
+            },
+            Restated {
+                surface: "lowered",
+                value: "45,000 per year",
+            },
+        ],
+    },
+    Domain {
+        label: "person",
+        subject: "Ravi Kumar",
+        property: "blood pressure",
+        earlier: Stated {
+            text: "At 2023-02-01T08:00:00Z Ravi Kumar measured 150/95.",
+            surface: "measured",
+            value: "150/95",
+            at: "2023-02-01T08:00:00Z",
+        },
+        later: Stated {
+            text: "At 2023-02-15T08:00:00Z Ravi Kumar dropped to 130/85.",
+            surface: "dropped",
+            value: "130/85",
+            at: "2023-02-15T08:00:00Z",
+        },
+        summary: "Ravi Kumar had 150 / 95 at first and improved to 130 / 85.",
+        restated: [
+            Restated {
+                surface: "had",
+                value: "150 / 95",
+            },
+            Restated {
+                surface: "improved",
+                value: "130 / 85",
+            },
+        ],
+    },
+];
+
+/// When the summary was ingested: after every source.
+const SUMMARY_INGESTED: &str = "2023-06-01T00:00:00Z";
+
+fn one(domain: &Domain) -> StateProperty {
+    StateProperty::new(domain.property, PropertyValues::One).unwrap()
+}
+
+fn nanos(timestamp: &str) -> u64 {
+    let field = |range: std::ops::Range<usize>| timestamp[range].parse::<i64>().unwrap();
+    let (year, month, day) = (field(0..4), field(5..7), field(8..10));
+    let (year, month) = if month <= 2 {
+        (year - 1, month + 9)
+    } else {
+        (year, month - 3)
+    };
+    let era = year.div_euclid(400);
+    let of_era = year - era * 400;
+    let of_year = (153 * month + 2) / 5 + day - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    let (hour, minute, second) = if timestamp.len() > 10 {
+        (field(11..13), field(14..16), field(17..19))
+    } else {
+        (0, 0, 0)
+    };
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    u64::try_from(seconds).unwrap() * 1_000_000_000
+}
+
+/// Publishes one source's stated value and returns its statement's id.
+fn publish_source(
+    db: &crate::MetadataDb,
+    vocabulary: &ActiveVocabulary,
+    memory_id: MemoryId,
+    lsn: u64,
+    domain: &Domain,
+    stated: &Stated,
+) -> StatementId {
+    if memory_id != memory(1) {
+        seed_memory(db, memory_id, Some(SUBJECT));
+    }
+    let mut input =
+        FixtureExtraction::new(vocabulary, stated.text, &[(domain.subject, domain.label)]);
+    input.stated_value(
+        stated.surface,
+        &[domain.subject, stated.value],
+        Some(stated.at),
+        one(domain),
+    );
+    let (applied, _) = input.publish(db, memory_id, lsn);
+    applied.into_documents()[0].id
+}
+
+/// Writes `memory` as a `Consolidated` memory derived from `sources`.
+fn seed_consolidated(db: &crate::MetadataDb, memory_id: MemoryId, sources: &[MemoryId]) {
+    let txn = db.write_txn().unwrap();
+    {
+        let row = MemoryMetadata::new_active(
+            memory_id,
+            NAMESPACE,
+            identity().space(),
+            SessionId(4),
+            memory_id.slot(),
+            memory_id.version(),
+            Some(MemorySubject::new(SUBJECT).unwrap()),
+            TrustTier::Observed,
+            MemoryKind::Consolidated,
+            [0; 16],
+            0.5,
+            0,
+            AT,
+        );
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(&memory_id.to_be_bytes(), row)
+            .unwrap();
+    }
+    memory_scope_index_put(
+        &txn,
+        scope().namespace_id,
+        scope().space_id_bytes,
+        memory_id.to_be_bytes(),
+    )
+    .unwrap();
+    crate::extraction_queue_enqueue(&txn, memory_id, AT).unwrap();
+    let writer = ScopedEdgeWriter::new(&txn, scope(), identity()).unwrap();
+    let data = EdgeData::new(
+        1.0,
+        edge_origin::AUTO_DERIVED,
+        derived_by::CONSOLIDATION_WORKER,
+        AT,
+    );
+    for source in sources {
+        writer
+            .link(
+                NodeRef::Memory(memory_id),
+                EdgeKindRef::Builtin(brain_core::EdgeKind::DerivedFrom),
+                NodeRef::Memory(*source),
+                zero_disambiguator(),
+                &data,
+            )
+            .unwrap();
+    }
+    txn.commit().unwrap();
+}
+
+/// The summary's derivation: each value it restates, citing no time, with
+/// its reference time its ingestion after every source.
+fn summary_derivation<'a>(
+    db: &crate::MetadataDb,
+    vocabulary: &'a ActiveVocabulary,
+    domain: &'a Domain,
+    restated: &[Restated],
+) -> SpaceDerivation {
+    seed_consolidated(db, memory(3), &[memory(1), memory(2)]);
+    let mut input = FixtureExtraction::new(
+        vocabulary,
+        domain.summary,
+        &[(domain.subject, domain.label)],
+    );
+    input.ingested_at(nanos(SUMMARY_INGESTED));
+    for value in restated {
+        input.stated_value(
+            value.surface,
+            &[domain.subject, value.value],
+            None,
+            one(domain),
+        );
+    }
+    input.prepare(db, memory(3), AT)
+}
+
+fn row(db: &crate::MetadataDb, id: StatementId) -> Statement {
+    statement_get(&db.read_txn().unwrap(), id).unwrap().unwrap()
+}
+
+fn evidence(db: &crate::MetadataDb, id: StatementId) -> Vec<MemoryId> {
+    let txn = db.write_txn().unwrap();
+    read_evidence_ids_w(&txn, scope(), &row(db, id).evidence).unwrap()
+}
+
+fn subject_of(statement: &Statement) -> EntityId {
+    match statement.subject {
+        SubjectRef::Entity(entity) => entity,
+        other => panic!("entity subject expected: {other:?}"),
+    }
+}
+
+/// Every statement on record, in id order.
+fn statements(db: &crate::MetadataDb) -> Vec<Statement> {
+    let read = db.read_txn().unwrap();
+    let table = crate::space_stats::statement_snapshot(&read).unwrap();
+    table
+        .iter()
+        .unwrap()
+        .map(|entry| statement_from_metadata(&entry.unwrap().1.value()).unwrap())
+        .collect()
+}
+
+/// Every relation on record, in id order.
+fn relations(db: &crate::MetadataDb) -> Vec<brain_core::Relation> {
+    let read = db.read_txn().unwrap();
+    let table = read.open_table(RELATION_METADATA_TABLE).unwrap();
+    table
+        .iter()
+        .unwrap()
+        .map(|entry| {
+            let (id, row) = entry.unwrap();
+            relation_from_metadata(RelationId::from_bytes(id.value()), &row.value())
+        })
+        .collect()
+}
+
+/// The update pair settled, then the summary of both applied.
+struct Consolidated {
+    _dir: tempfile::TempDir,
+    db: crate::MetadataDb,
+    earlier: StatementId,
+    later: StatementId,
+    before: Vec<Statement>,
+}
+
+fn consolidate(domain: &Domain, restated: &[Restated]) -> Consolidated {
+    let (dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    let earlier = publish_source(&db, &vocabulary, first, 10, domain, &domain.earlier);
+    let later = publish_source(&db, &vocabulary, memory(2), 11, domain, &domain.later);
+    let before = statements(&db);
+    let derivation = summary_derivation(&db, &vocabulary, domain, restated);
+    commit(&db, &derivation, 12).unwrap();
+    Consolidated {
+        _dir: dir,
+        db,
+        earlier,
+        later,
+        before,
+    }
+}
+
+#[test]
+fn a_summary_of_an_update_keeps_the_newer_source_value_current_and_uncontested() {
+    for domain in &DOMAINS {
+        let settled = consolidate(domain, &domain.restated);
+        let db = &settled.db;
+        let (earlier, later) = (row(db, settled.earlier), row(db, settled.later));
+
+        assert_eq!(later.currency, Currency::Current, "{}", domain.property);
+        assert_eq!(later.superseded_by, None, "{}", domain.property);
+        assert_eq!(later.valid_from_unix_nanos, Some(nanos(domain.later.at)));
+        assert_eq!(later.valid_to_unix_nanos, None);
+        assert_eq!(
+            earlier.currency,
+            Currency::Superseded,
+            "{}",
+            domain.property
+        );
+        assert_eq!(earlier.superseded_by, Some(settled.later));
+        assert_eq!(
+            earlier.valid_from_unix_nanos,
+            Some(nanos(domain.earlier.at))
+        );
+        assert_eq!(earlier.valid_to_unix_nanos, Some(nanos(domain.later.at)));
+
+        // The summary is evidence for each value it restates, at the
+        // source's time, and adds no claim of its own.
+        assert_eq!(evidence(db, settled.earlier), vec![memory(1), memory(3)]);
+        assert_eq!(evidence(db, settled.later), vec![memory(2), memory(3)]);
+        let after = statements(db);
+        assert_eq!(after.len(), settled.before.len(), "{}", domain.property);
+        assert!(after.iter().all(|s| s.currency != Currency::Contested));
+        let txn = db.write_txn().unwrap();
+        assert!(
+            contest_claims(&txn, scope(), subject_of(&later), later.predicate)
+                .unwrap()
+                .is_empty(),
+            "{}",
+            domain.property
+        );
+    }
+}
+
+/// A summary derived from the earlier memory alone that states the later
+/// value: none of its sources stated that value, so it is no claim, and the
+/// cell keeps the standing its source claims decided.
+#[test]
+fn a_summary_value_no_source_states_is_not_a_claim() {
+    for domain in &DOMAINS {
+        let (_dir, db, first) = fixture();
+        let vocabulary = vocabulary(&db);
+        let earlier = publish_source(&db, &vocabulary, first, 10, domain, &domain.earlier);
+        let later = publish_source(&db, &vocabulary, memory(2), 11, domain, &domain.later);
+        let before = statements(&db);
+        seed_consolidated(&db, memory(3), &[memory(1)]);
+        let mut input = FixtureExtraction::new(
+            &vocabulary,
+            domain.summary,
+            &[(domain.subject, domain.label)],
+        );
+        input.ingested_at(nanos(SUMMARY_INGESTED));
+        let unstated = &domain.restated[1];
+        input.stated_value(
+            unstated.surface,
+            &[domain.subject, unstated.value],
+            None,
+            one(domain),
+        );
+        let derivation = input.prepare(&db, memory(3), AT);
+        let applied = commit(&db, &derivation, 12).unwrap();
+        assert!(applied.into_documents().is_empty(), "{}", domain.property);
+        assert_eq!(statements(&db), before, "{}", domain.property);
+        assert_eq!(row(&db, later).currency, Currency::Current);
+        assert_eq!(row(&db, earlier).currency, Currency::Superseded);
+    }
+}
+
+/// The rows a consolidation leaves, in a form two databases can compare.
+fn settle(domain: &Domain) -> Vec<Statement> {
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    publish_source(&db, &vocabulary, first, 10, domain, &domain.earlier);
+    publish_source(&db, &vocabulary, memory(2), 11, domain, &domain.later);
+    let derivation = summary_derivation(&db, &vocabulary, domain, &domain.restated);
+    commit(&db, &derivation, 12).unwrap();
+    let applied = statements(&db);
+    let replayed = commit(&db, &derivation, 12).unwrap();
+    assert!(
+        replayed.into_documents().is_empty(),
+        "a replay writes nothing"
+    );
+    assert_eq!(
+        statements(&db),
+        applied,
+        "a replay leaves the cell as it was"
+    );
+    applied
+}
+
+#[test]
+fn a_consolidation_replays_identically() {
+    for domain in &DOMAINS {
+        assert_eq!(settle(domain), settle(domain), "{}", domain.property);
+    }
+}
+
+/// A state dated to a day, stated in three domains: its validity starts at
+/// the day's start and stays open past the next midnight.
+#[test]
+fn a_state_as_of_a_day_holds_past_that_day() {
+    const DAY: &str = "2023-03-06";
+    let start = nanos(DAY);
+
+    // Employment: a declared relation between two named referents.
+    let (_dir, db, first) = fixture();
+    let schema = vocabulary(&db);
+    let text = "As of 2023-03-06 Alice Johnson works_at Acme Corporation.";
+    let mut input = FixtureExtraction::new(
+        &schema,
+        text,
+        &[
+            ("Alice Johnson", "individual"),
+            ("Acme Corporation", "employer"),
+        ],
+    );
+    input.candidate_with_timestamp(
+        AssertionKind::State,
+        "works_at",
+        &["Alice Johnson", "Acme Corporation"],
+        Some(DAY),
+    );
+    input.publish(&db, first, 10);
+    let [relation] = relations(&db).try_into().unwrap();
+    assert_eq!(relation.valid_from_unix_nanos, Some(start));
+    assert_eq!(relation.valid_to_unix_nanos, None, "employment");
+
+    // Equipment: an open relation between a named thing and a named place.
+    let (_dir, db, first) = fixture();
+    let schema = vocabulary(&db);
+    let text = "As of 2023-03-06 Sensor T-12 sits in Warehouse B.";
+    let mut input = FixtureExtraction::new(
+        &schema,
+        text,
+        &[("Sensor T-12", "thing"), ("Warehouse B", "place")],
+    );
+    input.candidate_with_timestamp(
+        AssertionKind::State,
+        "sits",
+        &["Sensor T-12", "Warehouse B"],
+        Some(DAY),
+    );
+    input.publish(&db, first, 10);
+    let edges = relations(&db);
+    assert!(!edges.is_empty(), "equipment projects a relation");
+    for edge in edges {
+        assert_eq!(edge.valid_from_unix_nanos, Some(start));
+        assert_eq!(edge.valid_to_unix_nanos, None, "equipment");
+    }
+
+    // Patient record: a declared state with a text value.
+    let (_dir, db, first) = fixture();
+    let schema = vocabulary(&db);
+    let text = "As of 2023-03-06 Ravi Kumar home_city Pune.";
+    let mut input = FixtureExtraction::new(&schema, text, &[("Ravi Kumar", "individual")]);
+    input.candidate_with_timestamp(
+        AssertionKind::State,
+        "home_city",
+        &["Ravi Kumar", "Pune"],
+        Some(DAY),
+    );
+    input.publish(&db, first, 10);
+    let [statement] = statements(&db).try_into().unwrap();
+    assert_eq!(statement.valid_from_unix_nanos, Some(start));
+    assert_eq!(statement.valid_to_unix_nanos, None, "patient record");
+}
+
+#[test]
+fn a_state_with_a_stated_end_ends_there() {
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    let span = "2023-03-06/2023-03-10";
+    let text = "From 2023-03-06/2023-03-10 Alice Johnson works_at Acme Corporation.";
+    let mut input = FixtureExtraction::new(
+        &vocabulary,
+        text,
+        &[
+            ("Alice Johnson", "individual"),
+            ("Acme Corporation", "employer"),
+        ],
+    );
+    input.candidate_with_timestamp(
+        AssertionKind::State,
+        "works_at",
+        &["Alice Johnson", "Acme Corporation"],
+        Some(span),
+    );
+    input.publish(&db, first, 10);
+    let [relation] = relations(&db).try_into().unwrap();
+    assert_eq!(relation.valid_from_unix_nanos, Some(nanos("2023-03-06")));
+    assert_eq!(relation.valid_to_unix_nanos, Some(nanos("2023-03-11")));
+}
+
+/// A summary's relation between the endpoints of a current source relation
+/// joins that relation and holds over its validity, not from the time the
+/// summary cites; a summary relation no source states is not projected.
+#[test]
+fn a_summary_relation_holds_from_its_source_relation() {
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    let names = [
+        ("Alice Johnson", "individual"),
+        ("Acme Corporation", "employer"),
+    ];
+    let text = "As of 2023-03-06 Alice Johnson works_at Acme Corporation.";
+    let mut input = FixtureExtraction::new(&vocabulary, text, &names);
+    input.candidate_with_timestamp(
+        AssertionKind::State,
+        "works_at",
+        &["Alice Johnson", "Acme Corporation"],
+        Some("2023-03-06"),
+    );
+    input.publish(&db, first, 10);
+    seed_memory(&db, memory(2), Some(SUBJECT));
+    seed_consolidated(&db, memory(3), &[memory(1), memory(2)]);
+    let summary = "Since 2023-05-20 Alice Johnson works_at Acme Corporation.";
+    let mut input = FixtureExtraction::new(&vocabulary, summary, &names);
+    input.candidate_with_timestamp(
+        AssertionKind::State,
+        "works_at",
+        &["Alice Johnson", "Acme Corporation"],
+        Some("2023-05-20"),
+    );
+    let derivation = input.prepare(&db, memory(3), AT);
+    commit(&db, &derivation, 12).unwrap();
+    // The restatement carries the source's validity, so it is the source's
+    // edge with the summary as one more contributor.
+    let [edge] = relations(&db).try_into().unwrap();
+    assert_eq!(edge.valid_from_unix_nanos, Some(nanos("2023-03-06")));
+    assert_eq!(edge.valid_to_unix_nanos, None);
+    assert_eq!(edge.evidence, vec![memory(1), memory(3)]);
+
+    // Derived only from a memory that states no relation: none is projected.
+    seed_consolidated(&db, memory(4), &[memory(2)]);
+    let mut input = FixtureExtraction::new(&vocabulary, summary, &names);
+    input.candidate_with_timestamp(
+        AssertionKind::State,
+        "works_at",
+        &["Alice Johnson", "Acme Corporation"],
+        Some("2023-05-20"),
+    );
+    let derivation = input.prepare(&db, memory(4), AT);
+    commit(&db, &derivation, 13).unwrap();
+    let [kept] = relations(&db).try_into().unwrap();
+    assert_eq!(kept.evidence, vec![memory(1), memory(3)]);
+}
