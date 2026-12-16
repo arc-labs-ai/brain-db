@@ -24,18 +24,18 @@ use brain_protocol::{LifecycleStage, StageKind};
 
 use brain_server::config;
 
+mod support_compose;
 mod support_derived;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
 use support_derived::{
-    active_records, all_memory_edges, edges_from, embed_queue_len, extraction_queue_len,
-    link_queue_len, memory_bytes, only_event, open_copy, Client, Space, Subscription,
-    POLL_DEADLINE, POLL_INTERVAL,
+    active_records, all_memory_edges, declare_schema, edges_from, embed_queue_len,
+    extraction_queue_len, link_queue_len, memory_bytes, only_event, open_copy, Client, Space,
+    Subscription, POLL_DEADLINE, POLL_INTERVAL,
 };
-use support_harness::{
-    start_with_real_keystore_from_config, start_with_real_keystore_with_dispatcher,
-    KeywordDispatcher,
-};
+use support_harness::{start_with_real_keystore_from_config, KeywordDispatcher, Server};
 
 const NAMESPACE: &str = "tenant_space_links";
 const OTHER_NAMESPACE: &str = "tenant_space_links_other";
@@ -61,6 +61,18 @@ fn keyword_dispatcher() -> Arc<KeywordDispatcher> {
     KeywordDispatcher::new(KEYWORDS, MODEL)
 }
 
+/// Declare the initials-form name label in `space`, so its memories derive
+/// their named people.
+async fn declare_extraction(server: &Server, space: Space) {
+    declare_schema(
+        server,
+        space,
+        SUBJECT,
+        &support_compose::names_schema(space.namespace),
+    )
+    .await;
+}
+
 /// The memory-to-memory edges of `space`'s GRAPH_FETCH page: `(from, kind,
 /// to)` over memory ids.
 async fn wire_memory_edges(client: &mut Client, space: Space) -> Vec<([u8; 16], u8, [u8; 16])> {
@@ -79,12 +91,20 @@ async fn wire_memory_edges(client: &mut Client, space: Space) -> Vec<([u8; 16], 
 async fn link_stages_settle_in_their_space_and_edges_stay_there() {
     support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
-    let server =
-        start_with_real_keystore_with_dispatcher(data_dir.path(), keyword_dispatcher()).await;
+    let provider = support_compose::composer().await;
+    let server = support_compose::start_with_statement_vectors(
+        data_dir.path(),
+        &[NAMESPACE, OTHER_NAMESPACE],
+        &provider,
+        keyword_dispatcher(),
+        |_| {},
+    )
+    .await;
     let mut svc = Client::connect(&server, &[NAMESPACE, OTHER_NAMESPACE]).await;
     for space in [TARGET, SIBLING, NAMESAKE] {
         svc.create_space(space, SUBJECT).await;
     }
+    declare_extraction(&server, TARGET).await;
     let mut target_events = Subscription::open(&server, TARGET).await;
     let mut extraction_events = Subscription::open(&server, TARGET).await;
     let mut sibling_events = Subscription::open(&server, SIBLING).await;
@@ -326,10 +346,18 @@ async fn derived_writes_sharing_one_background_seat_lose_no_work() {
     support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let scratch = tempfile::tempdir().expect("scratch for store copies");
-    let server =
-        start_with_real_keystore_with_dispatcher(data_dir.path(), keyword_dispatcher()).await;
+    let provider = support_compose::composer().await;
+    let server = support_compose::start(
+        data_dir.path(),
+        NAMESPACE,
+        &provider,
+        keyword_dispatcher(),
+        |spawn| spawn,
+    )
+    .await;
     let mut svc = Client::connect(&server, &[NAMESPACE]).await;
     svc.create_space(TARGET, SUBJECT).await;
+    declare_extraction(&server, TARGET).await;
     let mut events = Subscription::open(&server, TARGET).await;
 
     // Each memory queues a link, an extraction that names a person, and so

@@ -24,14 +24,18 @@ use brain_protocol::ResolutionOutcomeWire;
 
 use brain_server::config;
 
+mod support_compose;
 mod support_derived;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
 use support_derived::{
-    active_records, control_store, declare_fixture_vocabulary, embed_queue_len, entity_vectors,
-    hint_pending, open_copy, Client, Space, Subscription, POLL_DEADLINE, POLL_INTERVAL,
+    active_records, control_store, declare_fixture_vocabulary, declare_schema, embed_queue_len,
+    entity_vectors, hint_pending, open_copy, Client, Space, Subscription, POLL_DEADLINE,
+    POLL_INTERVAL,
 };
-use support_harness::{start_with_real_keystore_with_dispatcher, KeywordDispatcher};
+use support_harness::{start_with_real_keystore_with_dispatcher, KeywordDispatcher, Server};
 
 const NAMESPACE: &str = "tenant_space_entity_vectors";
 const OTHER_NAMESPACE: &str = "tenant_space_entity_vectors_other";
@@ -64,6 +68,30 @@ fn assert_not_found(answer: &brain_protocol::EntityResolveResponse) {
     );
 }
 
+/// Boot with the extraction fixtures answering for [`NAMESPACE`]; the
+/// provider answers for as long as the returned handle lives.
+async fn start_extracting(
+    data_dir: &std::path::Path,
+    dispatcher: Arc<KeywordDispatcher>,
+) -> (Server, support_extraction_provider::Provider) {
+    let provider = support_compose::composer().await;
+    let server =
+        support_compose::start(data_dir, NAMESPACE, &provider, dispatcher, |spawn| spawn).await;
+    (server, provider)
+}
+
+/// Declare the initials-form name label in `space`, so its memories derive
+/// their named people.
+async fn declare_extraction(server: &Server, space: Space) {
+    declare_schema(
+        server,
+        space,
+        SUBJECT,
+        &support_compose::names_schema(space.namespace),
+    )
+    .await;
+}
+
 fn embedded_any(dispatcher: &KeywordDispatcher, candidate: &str) -> bool {
     dispatcher
         .embedded()
@@ -75,14 +103,14 @@ fn embedded_any(dispatcher: &KeywordDispatcher, candidate: &str) -> bool {
 async fn entities_resolve_by_vector_only_in_their_own_space() {
     support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
-    let server =
-        start_with_real_keystore_with_dispatcher(data_dir.path(), keyword_dispatcher()).await;
+    let (server, _provider) = start_extracting(data_dir.path(), keyword_dispatcher()).await;
     let mut svc = Client::connect(&server, &[NAMESPACE, OTHER_NAMESPACE]).await;
     let mut declared = Vec::new();
     for space in [TARGET, SIBLING, NAMESAKE] {
         svc.create_space(space, SUBJECT).await;
         declared.push(declare_fixture_vocabulary(&server, space, SUBJECT).await);
     }
+    declare_extraction(&server, TARGET).await;
     let (target, sibling, namesake) = (declared[0], declared[1], declared[2]);
 
     // Extraction names A. Johnson; ENTITY_CREATE names Acme. Both reach a
@@ -294,10 +322,10 @@ async fn an_entity_that_loses_its_name_settles_and_its_hint_clears() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let scratch = tempfile::tempdir().expect("scratch for store copies");
     let dispatcher = keyword_dispatcher();
-    let server =
-        start_with_real_keystore_with_dispatcher(data_dir.path(), dispatcher.clone()).await;
+    let (server, _provider) = start_extracting(data_dir.path(), dispatcher.clone()).await;
     let mut svc = Client::connect(&server, &[NAMESPACE]).await;
     svc.create_space(TARGET, SUBJECT).await;
+    declare_extraction(&server, TARGET).await;
     let records = active_records(data_dir.path(), TARGET, Some(scratch.path())).1;
     let control = control_store(data_dir.path(), NAMESPACE, Some(scratch.path()));
 

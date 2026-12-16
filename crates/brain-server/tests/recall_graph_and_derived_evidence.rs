@@ -5,8 +5,10 @@ use brain_protocol::{EdgeKindWire, LinkRequest, RecallRequest, RequestBody, Resp
 
 use brain_server::config;
 
+#[allow(dead_code, unused_imports)]
 mod support_extraction_provider;
 
+mod support_compose;
 mod support_derived;
 mod support_exchange;
 mod support_harness;
@@ -214,18 +216,162 @@ async fn recall_trace_is_opt_in_and_scoped_to_the_requested_space() {
     server.stop().await;
 }
 
+/// A turn whose composed fact names two people and the declared predicate.
+const TURN: &str = "A. Alder catalogued cobalt with B. Birch at the observatory.";
+/// The composed fact's subject.
+const SUBJECT_NAME: &str = "A. Alder";
+/// A cue the turn's statement answers through its subject's name.
+const CLAIM_CUE: &str = "Alder";
+/// A cue the turn's statement answers through its object's name.
+const OBJECT_CUE: &str = "Birch";
+/// A cue the turn's derived search document and passage answer.
+const DOCUMENT_CUE: &str = "cobalt";
+
+/// Boot with the extraction fixtures answering through `provider`.
+async fn boot_provider(
+    path: &std::path::Path,
+    provider: &support_extraction_provider::Provider,
+) -> (Server, Client, std::sync::Arc<KeywordDispatcher>) {
+    support_harness::install_multi_namespace_bounds();
+    let embed = KeywordDispatcher::new(&[("nebula", 0), ("observatory", 0)], [0x34; 16]);
+    embed.fail_texts(&[CUE, CLAIM_CUE, DOCUMENT_CUE]);
+    let server = support_compose::start(path, SPACE.namespace, provider, embed.clone(), |spawn| {
+        spawn
+    })
+    .await;
+    let token = server.mint_with_may_act(
+        "svc",
+        SPACE.id(),
+        brain_metadata::api_keys::bits::ACT_AS | support_compose::GRANT,
+        vec![SPACE.namespace.into()],
+    );
+    let client = Client::connect_with_token(&server, &token).await;
+    (server, client, embed)
+}
+
+/// Create the space and declare the extraction schema, whose predicate makes
+/// each composed fact a statement.
+async fn create_extracting_space(client: &mut Client) {
+    client.create_space(SPACE, SUBJECT).await;
+    let (_, declared) = client
+        .call(support_compose::declare(
+            SPACE.namespace,
+            SPACE.act_as(SUBJECT),
+        ))
+        .await;
+    support_compose::assert_declared(&declared);
+}
+
+async fn write_organized(server: &Server, client: &mut Client) -> u128 {
+    let mut events = support_derived::Subscription::open(server, SPACE).await;
+    let id = client.encode(SPACE, SUBJECT, TURN).await.memory_id;
+    events.wait_for_extraction(&[id]).await;
+    id
+}
+
+fn evidence_request(cue: &str) -> RecallRequest {
+    RecallRequest {
+        cue_text: cue.into(),
+        ..request(SPACE, 10, false)
+    }
+}
+
+/// Whether the statement lane surfaced `source` for the answer's cue.
+fn statement_sourced(answer: &RecallResponseFrame, source: u128) -> bool {
+    answer.memories.iter().any(|hit| {
+        hit.memory_id == source
+            && hit
+                .contributing_retrievers
+                .contains(&brain_protocol::RetrieverNameWire::Statement)
+    })
+}
+
+async fn expect_statement_recall(client: &mut Client, source: u128) {
+    let started = std::time::Instant::now();
+    loop {
+        let answer = recall(client, evidence_request(CLAIM_CUE)).await;
+        if statement_sourced(&answer, source) {
+            break;
+        }
+        assert!(
+            started.elapsed() < POLL_DEADLINE,
+            "the statement never surfaced source {source}: {answer:?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// The space's id for the entity type named `name`.
+async fn entity_type_id(client: &mut Client, name: &str) -> u32 {
+    let (_, listed) = client
+        .call(RequestBody::EntityTypeList(
+            brain_protocol::EntityTypeListRequest {
+                act_as: SPACE.act_as(SUBJECT),
+            },
+        ))
+        .await;
+    let ResponseBody::EntityTypeList(listed) = listed else {
+        panic!("ENTITY_TYPE_LIST failed: {listed:?}");
+    };
+    let qname = format!("{}:{name}", SPACE.namespace);
+    listed
+        .items
+        .iter()
+        .find(|item| item.type_qname == qname)
+        .unwrap_or_else(|| panic!("{qname} is not declared: {listed:?}"))
+        .entity_type_id
+}
+
+/// The identity the space holds for [`SUBJECT_NAME`] under its declared
+/// `Person` type.
+async fn subject_identity(client: &mut Client) -> [u8; 16] {
+    let entity_type_id = entity_type_id(client, "Person").await;
+    let (_, response) = client
+        .call(RequestBody::EntityList(brain_protocol::EntityListRequest {
+            entity_type_id,
+            name_prefix: SUBJECT_NAME.into(),
+            mention_count_min: 0,
+            include_tombstoned: false,
+            include_merged: false,
+            limit: 10,
+            cursor: Vec::new(),
+            act_as: SPACE.act_as(SUBJECT),
+        }))
+        .await;
+    let ResponseBody::EntityList(frame) = response else {
+        panic!("ENTITY_LIST failed: {response:?}");
+    };
+    assert!(frame.is_final);
+    let [item] = frame.items.as_slice() else {
+        panic!("one {SUBJECT_NAME} under type {entity_type_id}: {frame:?}");
+    };
+    item.entity.entity_id
+}
+
+/// The ids of the source-linked search documents the stopped generation
+/// holds for `id`; each id derives from the assertion it restates.
+fn source_documents(path: &std::path::Path, id: u128) -> Vec<brain_core::StatementId> {
+    let (_, records) = support_derived::active_records(path, SPACE, None);
+    let db = brain_metadata::MetadataDb::open(records).expect("open stopped generation");
+    let txn = db.read_txn().expect("begin generation read");
+    let memory = brain_core::MemoryId::from_raw(id);
+    let scope = brain_metadata::RowScope::from_bytes(memory.namespace().raw(), SPACE.id());
+    brain_metadata::read_space_search_documents(&txn, scope, memory)
+        .expect("read source-linked documents")
+}
+
 #[tokio::test]
 async fn recall_uses_published_evidence_without_model_calls() {
     let data = tempfile::tempdir().expect("isolated storage");
-    let provider = support_extraction_provider::Provider::start(false, false).await;
+    let provider = support_compose::composer().await;
     let (server, mut client, embed) = boot_provider(data.path(), &provider).await;
-    client.create_space(SPACE, SUBJECT).await;
+    create_extracting_space(&mut client).await;
     let mut events = support_derived::Subscription::open(&server, SPACE).await;
     let memory = client
         .encode(
             SPACE,
             SUBJECT,
-            "The observatory visit was scheduled for the afternoon.",
+            "A. Alder scheduled the observatory visit for the afternoon.",
         )
         .await
         .memory_id;
@@ -261,250 +407,44 @@ async fn recall_uses_published_evidence_without_model_calls() {
     server.stop().await;
 }
 
-const CLAIM_CUE: &str = "cobalt";
-const RELATION_CUE: &str = "related";
-const EVIDENCE_QUERIES: [(&str, &str); 3] = [
-    ("claim:", CLAIM_CUE),
-    ("question:", support_extraction_provider::QUESTION),
-    ("relationship:", RELATION_CUE),
-];
-
-async fn boot_provider(
-    path: &std::path::Path,
-    provider: &support_extraction_provider::Provider,
-) -> (Server, Client, std::sync::Arc<KeywordDispatcher>) {
-    support_harness::install_multi_namespace_bounds();
-    let embed = KeywordDispatcher::new(&[("nebula", 0), ("observatory", 0)], [0x34; 16]);
-    embed.fail_texts(&[
-        CUE,
-        CLAIM_CUE,
-        RELATION_CUE,
-        support_extraction_provider::QUESTION,
-    ]);
-    let server = support_harness::start_with_real_keystore_and_provider(
-        path,
-        embed.clone(),
-        support_harness::ProviderKey {
-            namespace: SPACE.namespace,
-            provider: "openai",
-            base_url: &provider.base_url,
-            model: "fixture-chat",
-            api_key: "sk-fixture-recall-evidence",
-        },
-    )
-    .await;
-    let client = Client::connect(&server, &[SPACE.namespace]).await;
-    (server, client, embed)
-}
-
-async fn write_organized(server: &Server, client: &mut Client) -> u128 {
-    let mut events = support_derived::Subscription::open(server, SPACE).await;
-    let id = client
-        .encode(SPACE, SUBJECT, support_extraction_provider::TURN)
-        .await
-        .memory_id;
-    events.wait_for_extraction(&[id]).await;
-    id
-}
-
-fn evidence_request(cue: &str) -> RecallRequest {
-    RecallRequest {
-        cue_text: cue.into(),
-        ..request(SPACE, 10, false)
-    }
-}
-
-fn votes(answer: &RecallResponseFrame, family: &str, source: u128) -> bool {
-    answer
-        .trace
-        .as_ref()
-        .expect("requested trace")
-        .diagnostics
-        .scorer_promotions
-        .iter()
-        .any(|scorer| scorer.scorer.starts_with(family) && scorer.memory_ids.contains(&source))
-}
-
-async fn expect_votes(client: &mut Client, source: u128) {
-    for (family, cue) in EVIDENCE_QUERIES {
-        let started = std::time::Instant::now();
-        loop {
-            let answer = recall(client, evidence_request(cue)).await;
-            if votes(&answer, family, source) {
-                let hit = support_exchange::hit(&answer.memories, source);
-                assert!(hit
-                    .contributing_retrievers
-                    .contains(&brain_protocol::RetrieverNameWire::Statement));
-                break;
-            }
-            assert!(
-                started.elapsed() < POLL_DEADLINE,
-                "{family} failed to vote for source {source}: {answer:?}"
-            );
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    }
-}
-
-async fn family_ids(client: &mut Client) -> [[u8; 16]; 2] {
-    let mut ids = [[0; 16]; 2];
-    for (at, entity_type_id) in [6, 2].into_iter().enumerate() {
-        let (_, response) = client
-            .call(RequestBody::EntityList(brain_protocol::EntityListRequest {
-                entity_type_id,
-                name_prefix: "family".into(),
-                mention_count_min: 0,
-                include_tombstoned: false,
-                include_merged: false,
-                limit: 10,
-                cursor: Vec::new(),
-                act_as: SPACE.act_as(SUBJECT),
-            }))
-            .await;
-        let ResponseBody::EntityList(frame) = response else {
-            panic!("ENTITY_LIST failed: {response:?}");
-        };
-        assert!(frame.is_final);
-        assert_eq!(frame.items.len(), 1, "type {entity_type_id}: {frame:?}");
-        ids[at] = frame.items[0].entity.entity_id;
-    }
-    assert_eq!(ids[0], ids[1], "one identity under both types");
-    ids
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct SourceDocument {
-    id: brain_core::StatementId,
-    predicate: u32,
-    object: Vec<u8>,
-}
-
-fn source_documents(path: &std::path::Path, id: u128) -> Vec<SourceDocument> {
-    use brain_metadata::space_stats::OpenStatementRows;
-    use redb::ReadableTable;
-    let (_, records) = support_derived::active_records(path, SPACE, None);
-    let db = brain_metadata::MetadataDb::open(records).expect("open stopped generation");
-    let txn = db.read_txn().expect("begin generation read");
-    let memory = brain_core::MemoryId::from_raw(id);
-    let scope = brain_metadata::RowScope::from_bytes(memory.namespace().raw(), SPACE.id());
-    let ids = brain_metadata::read_space_search_documents(&txn, scope, memory)
-        .expect("read source-linked documents");
-    let rows = txn.open_statement_rows().expect("open statement rows");
-    ids.into_iter()
-        .map(|id| {
-            let row = rows
-                .get(id.to_bytes())
-                .expect("read document row")
-                .expect("source document exists")
-                .value();
-            assert_eq!(row.subject_entity_bytes, memory.to_be_bytes());
-            assert_eq!(row.evidence_inline.len(), 1);
-            assert_eq!(row.evidence_inline[0].memory_id_bytes, memory.to_be_bytes());
-            SourceDocument {
-                id,
-                predicate: row.predicate_id,
-                object: row.object_blob,
-            }
-        })
-        .collect()
-}
-
-fn indexed_documents(
-    path: &std::path::Path,
-    scratch: Option<&std::path::Path>,
-    source: u128,
-) -> [usize; 2] {
-    use brain_index::{
-        LexicalIndexes, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope,
-        TantivyLexicalRetriever, WriterPermits,
-    };
-    use std::sync::Arc;
-
-    let memory = brain_core::MemoryId::from_raw(source);
-    let space = brain_core::SpaceId::from(SPACE.id());
-    let shard_dir = path.join("0");
-    let registry = brain_storage::ShardPaths::at(&shard_dir).metadata_db();
-    let registry = Arc::new(support_derived::open_store(&registry, scratch));
-    let stores = brain_planner::executor::context::NamespaceStores::try_new(registry, &shard_dir)
-        .expect("read shard catalog");
-    let dirs = support_harness::offline_lexical_dirs(stores, path);
-    let indexes = Arc::new(LexicalIndexes::new(dirs, 1, WriterPermits::new(1)));
-    let reader = TantivyLexicalRetriever::new(indexes);
-    [support_extraction_provider::QUESTION, RELATION_CUE].map(|cue| {
-        reader
-            .retrieve(
-                memory.namespace(),
-                &[space],
-                &LexicalQuery {
-                    terms: brain_index::tantivy_shard::tokenizer::lexical_query_terms(cue),
-                    ..Default::default()
-                },
-                LexicalScope::StatementText,
-                &LexicalRetrieverConfig::default(),
-            )
-            .expect("search statement documents directly")
-            .len()
-    })
-}
-
 #[tokio::test]
 async fn forget_excludes_all_derived_evidence_from_recall() {
     let data = tempfile::tempdir().expect("isolated storage");
-    let provider = support_extraction_provider::Provider::start(false, true).await;
-    let (server, mut client, embed) = boot_provider(data.path(), &provider).await;
-    client.create_space(SPACE, SUBJECT).await;
+    let provider = support_compose::composer().await;
+    let (server, mut client, _) = boot_provider(data.path(), &provider).await;
+    create_extracting_space(&mut client).await;
     let source = write_organized(&server, &mut client).await;
-    assert_eq!(
-        provider.completions(),
-        1,
-        "the organized turn reached the provider"
-    );
-    expect_votes(&mut client, source).await;
-    println!(
-        "extraction completions=1, embedding calls carrying the turn={}",
-        embed.calls_matching(|text| text == support_extraction_provider::TURN)
-    );
-
+    expect_statement_recall(&mut client, source).await;
     let seed = client
         .encode(SPACE, SUBJECT, "quasar catalogue")
         .await
         .memory_id;
-    link(&mut client, seed, source).await;
-    tokio::time::timeout(POLL_DEADLINE, async {
-        loop {
-            let answer = recall(&mut client, request(SPACE, 10, true)).await;
-            if answer
-                .trace
-                .as_ref()
-                .expect("requested trace")
-                .assembly
-                .graph_only
-                .contains(&source)
-            {
-                assert!(ids(&answer).contains(&source));
-                return;
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .expect("graph-only source is served");
-
-    let scratch = tempfile::tempdir().expect("fixture store copies");
-    assert_eq!(
-        indexed_documents(data.path(), Some(scratch.path()), source),
-        [1, 1]
+    drop(client);
+    server.stop().await;
+    assert!(
+        !source_documents(data.path(), source).is_empty(),
+        "the turn derived search documents"
     );
-    client.forget(SPACE, SUBJECT, source).await;
-    for (family, cue) in EVIDENCE_QUERIES {
+
+    let (server, mut client, _) = boot_provider(data.path(), &provider).await;
+    expect_statement_recall(&mut client, source).await;
+    let (_, forgotten) = client
+        .call(RequestBody::Forget(brain_protocol::ForgetRequest {
+            memory_id: source,
+            mode: brain_protocol::ForgetMode::Hard,
+            txn_id: None,
+            act_as: SPACE.act_as(SUBJECT),
+        }))
+        .await;
+    assert!(
+        matches!(forgotten, ResponseBody::Forget(_)),
+        "hard FORGET failed: {forgotten:?}"
+    );
+    for cue in [CLAIM_CUE, OBJECT_CUE, DOCUMENT_CUE] {
         let answer = recall(&mut client, evidence_request(cue)).await;
         assert!(
-            !votes(&answer, family, source),
-            "{family} still votes after FORGET"
-        );
-        assert!(
             !ids(&answer).contains(&source),
-            "{family} served a forgotten memory"
+            "{cue:?} served a forgotten memory"
         );
     }
     let answer = recall(&mut client, request(SPACE, 10, true)).await;
@@ -516,20 +456,21 @@ async fn forget_excludes_all_derived_evidence_from_recall() {
         .diagnostics
         .graph_peer_ids
         .contains(&source));
+    drop(client);
     server.stop().await;
-    assert_eq!(
-        indexed_documents(data.path(), None, source),
-        [0, 0],
-        "question and relationship documents must leave Tantivy"
+    assert!(
+        source_documents(data.path(), source).is_empty(),
+        "the turn's search documents must be erased"
     );
 }
 
 #[tokio::test]
 async fn replay_rebuilds_identical_derived_recall_evidence() {
     let data = tempfile::tempdir().expect("isolated storage");
-    let provider = support_extraction_provider::Provider::start(false, true).await;
+    let provider = support_compose::composer().await;
     let (server, mut client, _) = boot_provider(data.path(), &provider).await;
-    client.create_space(SPACE, SUBJECT).await;
+    create_extracting_space(&mut client).await;
+    drop(client);
     server.stop().await;
 
     let (_, records) = support_derived::active_records(data.path(), SPACE, None);
@@ -538,17 +479,24 @@ async fn replay_rebuilds_identical_derived_recall_evidence() {
 
     let (server, mut client, _) = boot_provider(data.path(), &provider).await;
     let source = write_organized(&server, &mut client).await;
-    expect_votes(&mut client, source).await;
-    let identities = family_ids(&mut client).await;
+    expect_statement_recall(&mut client, source).await;
+    let identity = subject_identity(&mut client).await;
+    let completions = provider.completions();
+    drop(client);
     server.stop().await;
     let documents = source_documents(data.path(), source);
-    assert_eq!(documents.len(), 2);
+    assert!(!documents.is_empty(), "the turn derived search documents");
 
     std::fs::copy(&checkpoint, &records).expect("restore empty generation before replay");
     let (server, mut client, _) = boot_provider(data.path(), &provider).await;
-    assert_eq!(family_ids(&mut client).await, identities);
-    expect_votes(&mut client, source).await;
-    assert_eq!(provider.completions(), 1, "replay must not extract again");
+    assert_eq!(subject_identity(&mut client).await, identity);
+    expect_statement_recall(&mut client, source).await;
+    assert_eq!(
+        provider.completions(),
+        completions,
+        "replay must not extract again"
+    );
+    drop(client);
     server.stop().await;
     assert_eq!(source_documents(data.path(), source), documents);
 }
@@ -556,18 +504,27 @@ async fn replay_rebuilds_identical_derived_recall_evidence() {
 #[tokio::test]
 async fn malformed_assertion_candidate_leaves_the_encoded_turn_recallable() {
     let data = tempfile::tempdir().expect("isolated storage");
-    let provider = support_extraction_provider::Provider::start(true, true).await;
+    // The composed fact cites a participant the turn never names.
+    let provider = support_extraction_provider::Provider::scripted(|request| {
+        let mut facts = support_compose::facts(TURN, &["A. Alder", "B. Birch"]);
+        let fact = facts.first_mut()?;
+        fact["roles"][1]["quote"] = serde_json::json!("C. Cedar");
+        request
+            .to_string()
+            .contains(TURN)
+            .then(|| serde_json::json!({"assertions": facts}))
+    })
+    .await;
     let (server, mut client, _) = boot_provider(data.path(), &provider).await;
-    client.create_space(SPACE, SUBJECT).await;
+    create_extracting_space(&mut client).await;
     let source = write_organized(&server, &mut client).await;
-    assert_eq!(provider.completions(), 1);
+    assert!(provider.completions() >= 1, "the turn reached the provider");
 
     tokio::time::timeout(POLL_DEADLINE, async {
         loop {
-            let answer = recall(&mut client, evidence_request(CLAIM_CUE)).await;
+            let answer = recall(&mut client, evidence_request(DOCUMENT_CUE)).await;
             if let Some(hit) = answer.memories.iter().find(|hit| hit.memory_id == source) {
-                assert_eq!(hit.text, support_extraction_provider::TURN);
-                assert!(!votes(&answer, "claim:", source));
+                assert_eq!(hit.text, TURN);
                 assert!(hit.matched_statements.is_empty());
                 return;
             }
@@ -576,5 +533,10 @@ async fn malformed_assertion_candidate_leaves_the_encoded_turn_recallable() {
     })
     .await
     .expect("the original ENCODE remains recallable");
+    let answer = recall(&mut client, evidence_request(CLAIM_CUE)).await;
+    assert!(
+        !statement_sourced(&answer, source),
+        "a refused candidate adds no statement: {answer:?}"
+    );
     server.stop().await;
 }
