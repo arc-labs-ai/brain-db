@@ -353,7 +353,7 @@ pub use space_settlement::{
     apply_transition, initialize_settlement, read_events, read_pipeline, read_status, EventPage,
     Failure, FailureCause, JournalItem, MemoryPipeline, MissedEvents, Obligation, PipelineStage,
     PipelineStageState, PipelineSummary, ProgressChange, ReportedStage, SettlementError,
-    SpaceSettlement, Stage, StageCounts, Transition, WriteEvent, WriteKey,
+    SpaceSettlement, Stage, StageCounts, StatusFailure, Transition, WriteEvent, WriteKey,
 };
 pub use space_statement_vectors::{
     materialize_space_statement_vector_tables, statement_embed_queue, statement_embed_queue_len,

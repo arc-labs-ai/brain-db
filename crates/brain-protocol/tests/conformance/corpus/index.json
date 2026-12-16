@@ -429,7 +429,7 @@
     "name": "resp_space_status",
     "opcode": "0x00E0",
     "kind": "response",
-    "payload_len": 466
+    "payload_len": 578
   },
   {
     "name": "req_space_state",

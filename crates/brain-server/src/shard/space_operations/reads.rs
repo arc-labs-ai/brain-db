@@ -11,7 +11,7 @@ use std::time::Instant;
 use brain_core::SubjectId;
 use brain_crypto::SealedSecret;
 use brain_metadata::{
-    Failure, FailureCause, GenerationPayloadKey, MentionKeyError, ReportedStage, RowAad,
+    FailureCause, GenerationPayloadKey, MentionKeyError, ReportedStage, RowAad, StatusFailure,
     SubjectDataKeys,
 };
 use brain_ops::dispatch::blocking_storage;
@@ -101,7 +101,8 @@ impl SubjectDataKeys for ReadPayloadKey {
     }
 }
 
-fn status_failure(failure: Failure) -> SpaceStatusFailure {
+fn status_failure(detail: StatusFailure) -> SpaceStatusFailure {
+    let failure = detail.failure();
     let write = failure.write();
     let stage = match failure.stage() {
         ReportedStage::Extraction => LifecycleStage::Extraction,
@@ -123,6 +124,8 @@ fn status_failure(failure: Failure) -> SpaceStatusFailure {
         member: write.member(),
         stage,
         cause,
+        at_unix_nanos: detail.at_unix_nanos(),
+        memory_id: detail.memory_id().map(u128::from),
     }
 }
 
@@ -291,6 +294,8 @@ impl SpaceOperations {
         blocking_storage(move || {
             read.records().with_scoped_snapshot(unavailable, |txn, _| {
                 let status = brain_metadata::read_status(txn).map_err(unavailable)?;
+                let (first_failure, latest_failure) =
+                    status.failure_details(txn).map_err(unavailable)?;
                 let vectors = status.counts(ReportedStage::StatementVectors);
                 Ok(SpaceStatusResponse {
                     accepted_write_lsn: status.accepted_write_lsn(),
@@ -311,8 +316,8 @@ impl SpaceOperations {
                     auto_edges_pending: status.counts(ReportedStage::AutoEdges).pending(),
                     temporal_edges_pending: status.counts(ReportedStage::TemporalEdges).pending(),
                     failed_writes: status.failed_writes(),
-                    first_failure: status.first_failure().map(status_failure),
-                    latest_failure: status.latest_failure().map(status_failure),
+                    first_failure: first_failure.map(status_failure),
+                    latest_failure: latest_failure.map(status_failure),
                 })
             })
         })
