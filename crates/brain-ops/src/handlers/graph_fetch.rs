@@ -50,7 +50,7 @@ use redb::ReadableTable;
 use std::collections::HashSet;
 
 use brain_core::{
-    EdgeKind, EdgeKindRef, EntityId, MemoryId, NodeRef, StatementId, StatementObject,
+    EdgeKind, EdgeKindRef, EntityId, MemoryId, NodeRef, RelationId, StatementId, StatementObject,
     StatementValue, SubjectRef,
 };
 use brain_metadata::relation::types::relation_type_get;
@@ -61,13 +61,12 @@ use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::entity::{ByTypeKey, ENTITY_BY_TYPE_TABLE};
 use brain_metadata::tables::entity_mention::EntityKeys;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::relation::relation_from_metadata;
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
 use brain_metadata::tables::statement::STATEMENTS_BY_SUBJECT_TABLE;
 use brain_metadata::RowScope;
 use brain_metadata::TextReader;
-use brain_protocol::ops::relation::{
-    typed_relation_qualification, RelationIdentity, TypedRelationIdentity,
-};
+use brain_protocol::ops::relation::{typed_relation_qualification, RelationIdentity};
 use brain_protocol::{
     GraphEdge, GraphEdgeKindWire, GraphFetchRequest, GraphFetchResponseFrame, GraphNode,
     GraphNodeKindWire,
@@ -416,7 +415,7 @@ struct GraphBuilder<'k> {
     edges: Vec<GraphEdge>,
     seen_nodes: HashSet<[u8; 16]>,
     seen_edges: HashSet<([u8; 16], [u8; 16], u8)>,
-    seen_relations: HashSet<([u8; 16], EntityId)>,
+    seen_relations: HashSet<[u8; 16]>,
     /// Entities emitted from the statement spine — the seeds for the
     /// relation/mention walk.
     entities_this_page: Vec<EntityId>,
@@ -618,11 +617,6 @@ impl<'k> GraphBuilder<'k> {
                 else {
                     continue;
                 };
-                let (from_id, to_id) = if outgoing {
-                    (eid, other_id)
-                } else {
-                    (other_id, eid)
-                };
                 // The far endpoint may be an entity we haven't emitted yet.
                 // An endpoint absent from the page carries no edge and
                 // consumes no budget.
@@ -630,21 +624,20 @@ impl<'k> GraphBuilder<'k> {
                     continue;
                 }
                 walked += 1;
-                if self.seen_relations.insert((disamb, from_id)) {
+                // One edge per relation, in the direction the relation reads:
+                // a symmetric relation is reached from both endpoints.
+                if self.seen_relations.insert(disamb) {
                     let qname = rt.canonical();
                     let qualification =
                         typed_relation_qualification(meta.polarity(), meta.modality());
+                    let relation = relation_from_metadata(RelationId::from(disamb), &meta);
+                    let evidence = super::relation::relation_evidence(rtxn, &relation)?;
                     self.edges.push(GraphEdge {
-                        from_id: from_id.to_bytes(),
-                        to_id: to_id.to_bytes(),
+                        from_id: relation.from_entity.to_bytes(),
+                        to_id: relation.to_entity.to_bytes(),
                         kind: EDGE_RELATION,
                         label: qname.clone(),
-                        relation: Some(RelationIdentity::Typed(TypedRelationIdentity {
-                            relation_id: disamb,
-                            relation_type: qname,
-                            assertion_id: None,
-                            open_label: meta.open_label().map(Box::new),
-                        })),
+                        relation: Some(RelationIdentity::of(&relation, qname, evidence)),
                         polarity: Some(qualification.polarity),
                         modality: Some(qualification.modality),
                         recurrence: Some(qualification.recurrence),

@@ -933,7 +933,8 @@ sixteen bytes, because an endpoint is a `NodeRef`, not necessarily an entity;
 `relation_type_id`; the supersession chain (`chain_root_bytes`, `version`,
 `supersedes_bytes`, `superseded_by_bytes`); `confidence`, `extractor_id` and
 `extracted_at_unix_nanos`; the validity window (`valid_from_unix_nanos`,
-`valid_to_unix_nanos`); `polarity`, `modality`, `evidence_inline`; `tombstoned` with
+`valid_to_unix_nanos`); `polarity`, `modality`, `evidence_inline`; the optional open
+label (text, definition, projected role, canonical predicate id); `tombstoned` with
 `tombstoned_at_unix_nanos`; the derived `is_current` and `is_symmetric` bytes;
 a `properties_blob`; and a `flags` word for relation status.
 

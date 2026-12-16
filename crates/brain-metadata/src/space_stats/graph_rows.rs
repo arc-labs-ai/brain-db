@@ -1,11 +1,10 @@
 use std::collections::BTreeSet;
 
-use brain_core::{nodes::relation::GenericRelation, EntityId, MemoryId, SpaceId};
+use brain_core::{MemoryId, SpaceId};
 use brain_storage::SpaceIdentity;
-use redb::{ReadTransaction, ReadableTable, StorageError, Table, Value, WriteTransaction};
+use redb::{ReadableTable, StorageError, Table, Value, WriteTransaction};
 
 use super::{record_graph_transition, GraphCensus, SpaceStatsError};
-use crate::relation::ops::{GenericGraphRead, RelationOpError, SpaceRelation, DEFAULT_LIST_LIMIT};
 use crate::tables::relation::{RelationMetadata, CURRENT_RELATIONS_BY_MEMORY};
 use crate::tables::space::{space_key, SPACES_TABLE};
 use crate::tables::{
@@ -133,31 +132,6 @@ fn records_identity(txn: &WriteTransaction) -> Result<Option<SpaceIdentity>, Sto
     })
 }
 
-impl SpaceRelation {
-    /// Return directed, sense-labelled edges in the requested exact-space read scope.
-    pub fn generic_graph_rows(
-        &self,
-        txn: &ReadTransaction,
-        entity: EntityId,
-        outgoing: bool,
-        read: GenericGraphRead,
-        limit: usize,
-    ) -> Result<Vec<GenericRelation>, RelationOpError> {
-        let cap = limit.min(DEFAULT_LIST_LIMIT);
-        let mut rows = Vec::new();
-        if cap == 0 {
-            return Ok(rows);
-        }
-        self.visit_generic(txn, entity, outgoing, |row| {
-            if read == GenericGraphRead::Graph || row.qualification.is_default_traversable() {
-                rows.push(row);
-            }
-            rows.len() < cap
-        })?;
-        Ok(rows)
-    }
-}
-
 pub trait GraphRowTable<Row> {
     fn put_graph_row(
         &mut self,
@@ -255,6 +229,7 @@ pub use statement_transaction::{
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use brain_core::EntityId;
     use brain_core::{MemoryKind, NamespaceId, SessionId, TrustTier};
     use brain_storage::NamespaceUuid;
     use redb::{Database, ReadableDatabase, TableHandle};

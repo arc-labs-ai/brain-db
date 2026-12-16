@@ -801,7 +801,7 @@ The optional `subject` filter narrows the scan within that space.
 
 ## Relation frames
 
-Request/response body schemas for opcodes `0x0150–0x0156` (relation operations). Relation reads describe entity-to-entity edges with either a generic slot and sense label or a typed relation identity. See [Relation](../02_data_model/08_relation.md#assertion-projections) for the projection rules.
+Request/response body schemas for opcodes `0x0150–0x0156` (relation operations). Relation reads describe entity-to-entity edges by one relation identity carrying the relation type, the optional open label, the direction rule and the evidence. See [Relation](../02_data_model/08_relation.md#assertion-projections) for the projection rules.
 
 ### Relation opcode index
 
@@ -843,35 +843,55 @@ Opaque rkyv-encoded `BTreeMap<String, StatementValueWire>`. Schema enforces the 
 
 #### `RelationView` — read-side projection
 
-The generic form identifies a directed edge by the source assertion ID and
-edge ordinal. It carries the target's participant `slot` (`object`,
-`recipient`, `participant`, `origin`, `destination`, `location` or
-`qualifier`), an optional `role` naming it (a qualifier's label, always
-present for `qualifier`, or the bound schema role), and the open predicate
-sense (`base_form`, `definition`, `lang`). The typed form identifies the edge
-by its relation ID and carries the canonical relation type qname. For a typed
-assertion projection, this qname comes from the active declaration and the
-view retains the originating assertion ID. An authored typed edge without an
-assertion has no assertion origin. A direct open edge uses the typed identity
-with `relation_type: "brain:related_to"` and `open_label: {text, definition}`.
-An assertion-projected `related_to` edge adds `role: {slot, name?}` to its
-`open_label`, with the generic form's slot values; `name` is required for
-`qualifier`.
+Every relation read — RELATION_LIST_FROM/TO rows, RELATION_GET, traversal
+steps and GRAPH_FETCH edges — names a relation by one `RelationIdentity`: its
+relation ID, canonical relation type qname, optional `open_label`, whether it
+is `symmetric`, and its `evidence`.
 
-The typed form's relation fields are as follows.
+A direct open edge has `relation_type: "brain:related_to"` and
+`open_label: {text, definition}`. An assertion-projected `related_to` edge
+adds `role: {slot, name?}` — the target's participant slot (`object`,
+`recipient`, `participant`, `origin`, `destination`, `location` or
+`qualifier`) and its name (a qualifier's label, always present for
+`qualifier`, or the bound schema role) — and `predicate`, the id of the
+canonical predicate the edge states (the predicate its assertion's statement
+is filed under).
+
+A `symmetric` relation reads the same from either endpoint: it is listed from
+both and traversed either way. A directed relation is listed from
+`from_entity` and arrives at `to_entity`. `evidence.count` is the number of
+distinct memories behind the relation; `evidence.sources` lists at most 32 of
+them in evidence order, each with the assertion of it that projected the
+relation when one did.
 
 ```rust
-pub struct RelationView {
+pub struct RelationIdentity {
     pub relation_id: WireUuid,
+    pub relation_type: String,          // canonical "namespace:name"
+    pub open_label: Option<OpenRelationLabel>, // {text, definition, role?, predicate?}
+    pub symmetric: bool,
+    pub evidence: RelationEvidence,
+}
+
+pub struct RelationEvidence {
+    pub count: u32,                     // distinct evidencing memories
+    pub sources: Vec<RelationSource>,   // ≤ 32
+}
+
+pub struct RelationSource {
+    pub memory_id: WireUuid,
+    pub assertion_id: Option<AssertionId>, // absent for a directly written relation
+}
+
+pub struct RelationView {
+    pub identity: RelationIdentity,
     pub chain_root: WireUuid,          // the first version in this relation's supersession chain
-    pub relation_type: String,         // canonical "namespace:name"
     pub polarity: Polarity,
     pub modality: Modality,
     pub recurrence: Recurrence,
     pub from_entity: WireUuid,
     pub to_entity: WireUuid,
     pub properties_blob: RelationPropertiesBlob,
-    pub evidence: EvidenceRefWire,     // shared with statements
     pub extractor_id: u32,
     pub extracted_at_unix_nanos: u64,
     pub confidence: f32,
@@ -882,7 +902,6 @@ pub struct RelationView {
     pub supersedes: WireUuid,          // [0;16] if root of chain
     pub tombstoned: bool,
     pub tombstoned_at_unix_nanos: u64,
-    pub flags: u32,
 }
 ```
 
@@ -915,10 +934,10 @@ Semantics:
    `definition` and uses `brain:related_to` without interning a type. The
    relation identity includes an `open_label` map containing `text` (the
    supplied surface) and `definition`. Each field accepts up to 256 UTF-8
-   bytes. `brain:related_to` is symmetric: an open edge keeps the supplied
-   endpoint order and is traversable from either endpoint, and the same label
-   in the other direction is a separate relation. An explicit
-   `brain:related_to` without a definition is stored in canonical order.
+   bytes. An open edge is directed: it keeps the supplied endpoint order, is
+   listed from `from_entity` and traversed from it, and the same label in the
+   other direction is a separate relation. An explicit `brain:related_to`
+   without a definition is a symmetric association stored in canonical order.
 2. Validate `from_entity` / `to_entity` exist. → `ENTITY_NOT_FOUND`.
 3. Validate **type-signature** (schema-declared types only): `from_entity.entity_type` and `to_entity.entity_type` match the relation's declared `from_type` / `to_type`. → `ENTITY_TYPE_MISMATCH`. The generic type accepts either endpoint type.
 4. Validate **cardinality**. Only schema-declared types carry an enforceable cardinality contract. For declared `one_to_one` / `one_to_many` / `many_to_one`, the server checks existing edges before inserting; violation → `CardinalityViolation` (0x0065). `brain:related_to` is many-to-many.
@@ -964,7 +983,6 @@ pub struct RelationGetResponse {
 The returned relation carries its qualification, including when
 `follow_supersession` selects a different typed row. Read visibility follows
 the effective exact-space scope and lifecycle rules for all qualifications.
-Generic detail uses the assertion ID and edge ordinal as its identity.
 
 Errors: substrate `NotFound` (no typed-graph-specific "relation_not_found" code currently — re-uses `MemoryNotFound` per [`./07_error_handling.md`](./07_error_handling.md) Strategy B until that strategy lands).
 
@@ -1025,8 +1043,9 @@ pub struct RelationListFromRequest {
 
 The response page carries `items: Vec<RelationView>`, `next_cursor`,
 `cumulative_count`, and `is_final`. Each matching row keeps its qualification.
-An unfiltered directional list includes matching generic and typed edges of
-every qualification. A relation-type filter selects typed edges.
+An unfiltered directional list includes matching relations of every
+qualification: those the entity is the source of, and the symmetric relations
+it takes part in. A relation-type filter selects that type.
 
 #### Errors
 
@@ -1076,10 +1095,9 @@ pub struct TraversalPathWire {
 }
 
 pub struct TraversalStepWire {
-    pub relation_id: WireUuid,
+    pub identity: RelationIdentity,    // id, type, label, symmetric, evidence
     pub from: WireUuid,
     pub to: WireUuid,
-    pub relation_type: String,
     pub polarity: Polarity,
     pub modality: Modality,
     pub recurrence: Recurrence,
@@ -1089,9 +1107,10 @@ pub struct TraversalStepWire {
 
 The server returns a bounded breadth-first snapshot in one frame. Each step
 reports the stored endpoints and qualification, including on an incoming
-walk. Generic steps carry the target's slot, role name and open predicate sense with
-their assertion origin and edge ordinal. A relation-type filter selects typed
-steps.
+walk. A directed relation is followed only from its source on an outgoing
+walk and only from its target on an incoming one; a symmetric relation either
+way. Each step's `identity` is the relation's `RelationIdentity`, with its
+evidence. A relation-type filter selects that type.
 
 #### Errors
 
@@ -1110,8 +1129,7 @@ default graph expansion.
 
 | Relation label | Identity and origin |
 |---|---|
-| Generic | The target's participant `slot`, its optional `role` name, and the open predicate sense (`base_form`, `definition`, `lang`). The assertion origin identifies the source memory, generation and assertion ordinal. The edge ordinal distinguishes its projections. |
-| Typed | The canonical relation type qname. An assertion-derived typed edge retains the assertion origin. An explicitly authored edge may have no assertion origin. |
+| `RelationIdentity` | The canonical relation type qname, the open label (with role and canonical predicate for a projected edge), `symmetric`, and the evidence: each memory behind the relation with the assertion that projected it, or none for an explicitly authored edge. Each relation is one edge in the direction it reads, also when it is symmetric. |
 
 All relation graph edges carry `polarity`, `modality` and `recurrence`.
 Other `GraphEdge` kinds omit the relation label data, origin and qualifiers.

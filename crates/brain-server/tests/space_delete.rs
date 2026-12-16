@@ -540,9 +540,7 @@ async fn contents(client: &mut Client, space: Space, seeded: &Seeded) -> Content
         (_, ResponseBody::RelationGet(got)) => got.relation,
         (opcode, body) => panic!("RELATION_GET in {space:?}: opcode={opcode:#06x} {body:?}"),
     };
-    let RelationView::Typed(row) = &relation else {
-        panic!("expected typed relation, got {relation:?}");
-    };
+    let row = &relation;
     assert_eq!(
         (row.polarity, row.modality, row.recurrence),
         (Polarity::Positive, Modality::Actual, Recurrence::Single)

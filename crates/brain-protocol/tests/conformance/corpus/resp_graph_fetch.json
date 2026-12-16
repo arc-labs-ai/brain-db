@@ -200,31 +200,55 @@
         "kind": 0,
         "label": "brain:works_at",
         "relation": {
-          "typed": {
-            "relation_id": [
-              90,
-              90,
-              90,
-              90,
-              90,
-              90,
-              90,
-              90,
-              90,
-              90,
-              90,
-              90,
-              90,
-              90,
-              90,
-              90
-            ],
-            "relation_type": "brain:works_at",
-            "assertion_id": {
-              "memory_id": 554597137599862185103829696512,
-              "generation": 3,
-              "ordinal": 1
-            }
+          "relation_id": [
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90
+          ],
+          "relation_type": "brain:works_at",
+          "symmetric": false,
+          "evidence": {
+            "count": 1,
+            "sources": [
+              {
+                "memory_id": [
+                  0,
+                  0,
+                  0,
+                  7,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  42,
+                  0,
+                  0,
+                  0,
+                  3,
+                  0,
+                  0
+                ],
+                "assertion_id": {
+                  "memory_id": 554597137599862185103829696512,
+                  "generation": 3,
+                  "ordinal": 1
+                }
+              }
+            ]
           }
         },
         "polarity": "negative",
@@ -271,18 +295,84 @@
         "kind": 0,
         "label": "collaborate",
         "relation": {
-          "generic": {
-            "assertion_id": {
-              "memory_id": 554597137599862185103829696512,
-              "generation": 3,
-              "ordinal": 1
-            },
-            "ordinal": 2,
-            "slot": "qualifier",
-            "role": "project",
-            "base_form": "collaborate",
+          "relation_id": [
+            107,
+            107,
+            107,
+            107,
+            107,
+            107,
+            107,
+            107,
+            107,
+            107,
+            107,
+            107,
+            107,
+            107,
+            107,
+            107
+          ],
+          "relation_type": "brain:related_to",
+          "open_label": {
+            "text": "collaborate",
             "definition": "work together on a shared effort",
-            "lang": "en"
+            "role": {
+              "slot": "qualifier",
+              "name": "project"
+            },
+            "predicate": 17
+          },
+          "symmetric": false,
+          "evidence": {
+            "count": 3,
+            "sources": [
+              {
+                "memory_id": [
+                  0,
+                  0,
+                  0,
+                  7,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  42,
+                  0,
+                  0,
+                  0,
+                  3,
+                  0,
+                  0
+                ],
+                "assertion_id": {
+                  "memory_id": 554597137599862185103829696512,
+                  "generation": 3,
+                  "ordinal": 1
+                }
+              },
+              {
+                "memory_id": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  7,
+                  0,
+                  42,
+                  0,
+                  0,
+                  0,
+                  0,
+                  18,
+                  52,
+                  86
+                ]
+              }
+            ]
           }
         },
         "polarity": "positive",

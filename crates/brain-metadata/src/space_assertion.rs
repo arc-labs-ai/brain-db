@@ -1,12 +1,9 @@
 //! An exact-space records generation holds one active assertion set per memory.
 
-use brain_core::nodes::assertion_derivation::{AssertionRowRef, AssertionSetRows, StageState};
-use brain_core::nodes::relation::{
-    GenericRelation, GenericRelationLabel, GenericRelationSlot, RelationQualification, RelationRole,
-};
+use brain_core::nodes::assertion_derivation::{AssertionSetRows, StageState};
+use brain_core::nodes::relation::{GenericRelationSlot, RelationRole};
 use brain_core::nodes::{
-    Assertion, AssertionTimeError, CitedValue, PredicateResolution, Role, StructuralSlot, Value,
-    ValueError,
+    Assertion, AssertionTimeError, CitedValue, Role, StructuralSlot, Value, ValueError,
 };
 use brain_core::time::{Span, SpanError};
 use brain_core::{EntityId, MemoryId, NamespaceId, SubjectId};
@@ -20,11 +17,10 @@ use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableMultimapTable, ReadableTable, WriteTransaction};
 use zeroize::Zeroizing;
 
-use crate::relation::ops::SpaceRelation;
 use crate::space_occurrence::OccurrenceProjection;
 use crate::tables::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys};
 use crate::tables::{scope::RowScope, SPACE_ASSERTION_SETS_TABLE};
-use crate::{OwnerRefusal, SpaceDerivationError, StatementWriteTransaction};
+use crate::{SpaceDerivationError, StatementWriteTransaction};
 
 use brain_core::nodes::assertion_derivation::AssertionId;
 use brain_core::nodes::AssertionTimeBounds;
@@ -164,14 +160,12 @@ impl<'a> SpaceAssertionTable<'a> {
         check_stored_size(&sealed)?;
 
         let scope = RowScope::new(self.namespace, self.identity.space());
-        let relations = SpaceRelation::new(scope);
         let mut table = txn.open_table(SPACE_ASSERTION_SETS_TABLE)?;
         if table.get(key)?.is_some() {
-            withdraw_entity_projections(txn, scope, memory)?;
+            OccurrenceProjection::withdraw(txn, scope, memory)?;
         }
         for row in rows.rows().filter(|row| !row.assertion().nested()) {
             OccurrenceProjection::new(row.assertion()).publish(txn, scope, row.id())?;
-            publish_generic_edges(txn, &relations, row)?;
         }
         table.insert(key, (lsn.raw(), sealed.as_slice()))?;
         Ok(())
@@ -184,7 +178,7 @@ impl<'a> SpaceAssertionTable<'a> {
     ) -> Result<(), SpaceDerivationError> {
         let key = self.active_key(memory)?;
         let scope = RowScope::new(self.namespace, self.identity.space());
-        withdraw_entity_projections(txn, scope, memory)?;
+        OccurrenceProjection::withdraw(txn, scope, memory)?;
         AssertionProjection::remove_for_source(txn, memory)?;
         txn.open_table(SPACE_ASSERTION_SETS_TABLE)?.remove(key)?;
         Ok(())
@@ -249,16 +243,6 @@ impl<'a> SpaceAssertionTable<'a> {
             PURPOSE,
         ))
     }
-}
-
-fn withdraw_entity_projections(
-    txn: &StatementWriteTransaction,
-    scope: RowScope,
-    memory: MemoryId,
-) -> Result<(), SpaceDerivationError> {
-    OccurrenceProjection::withdraw(txn, scope, memory)?;
-    SpaceRelation::new(scope).withdraw_generic_source(txn, memory)?;
-    Ok(())
 }
 
 pub fn validate_assertion_citations(
@@ -334,8 +318,8 @@ pub const REFERENT_QUALIFIER: &str = "referent";
 /// [`GenericRelationSlot`]), named by its qualifier label or bound schema
 /// role. A [`REFERENT_QUALIFIER`] names an entity the quote only mentions: it
 /// stays a mention and links nothing. The subject itself is never its own
-/// link. This is the one rule for which roles link entities; generic edges and
-/// typed projections both read it.
+/// link. This is the one rule for which roles link entities; every projected
+/// relation reads it.
 pub fn entity_links(
     assertion: &Assertion,
     subject: EntityId,
@@ -379,52 +363,6 @@ pub fn entity_links(
         }
     }
     Ok(links)
-}
-
-/// An open assertion emits one generic edge per entity link of its entity subject.
-fn publish_generic_edges(
-    txn: &WriteTransaction,
-    relations: &SpaceRelation,
-    row: AssertionRowRef<'_>,
-) -> Result<(), SpaceDerivationError> {
-    let assertion = row.assertion();
-    let Some(predicate) = assertion
-        .predicate()
-        .filter(|predicate| predicate.resolution() == PredicateResolution::Open)
-    else {
-        return Ok(());
-    };
-    let Some(from) = subject_entity(assertion) else {
-        return Ok(());
-    };
-
-    let qualification = RelationQualification {
-        polarity: assertion.polarity(),
-        modality: assertion.modality(),
-        recurrence: assertion.recurrence(),
-    };
-    let links = entity_links(assertion, from).map_err(|_| OwnerRefusal::EffectsMismatch)?;
-    for link in links {
-        let label = GenericRelationLabel::new(
-            link.role,
-            predicate.base_form().into(),
-            predicate.definition().into(),
-            predicate.lang().into(),
-        )
-        .map_err(|_| OwnerRefusal::EffectsMismatch)?;
-        relations.publish_generic(
-            txn,
-            &GenericRelation {
-                origin: row.id(),
-                ordinal: link.ordinal,
-                from,
-                to: link.entity,
-                label,
-                qualification,
-            },
-        )?;
-    }
-    Ok(())
 }
 
 fn check_stored_size(bytes: &[u8]) -> Result<(), AssertionTableError> {
@@ -523,6 +461,40 @@ impl AssertionProjection {
             origins.push((source, assertion));
         }
         Ok(origins)
+    }
+
+    /// The assertions of each of `sources`, in that order, that projected
+    /// this, at most `limit` in all. A store that never projected anything
+    /// has none.
+    pub fn sources(
+        self,
+        txn: &ReadTransaction,
+        sources: &[MemoryId],
+        limit: usize,
+    ) -> Result<Vec<(MemoryId, AssertionId)>, AssertionTableError> {
+        let (kind, id) = self.key();
+        let table = match txn.open_table(TIMES) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut found = Vec::new();
+        for &source in sources {
+            let address = source.to_be_bytes();
+            for entry in table.range((kind, id, address, 0)..=(kind, id, address, u32::MAX))? {
+                if found.len() == limit {
+                    return Ok(found);
+                }
+                let (_, value) = entry?;
+                let time = EventPostingTime::from_bytes(value.value().0)
+                    .map_err(AssertionTableError::projection)?;
+                let assertion = time
+                    .assertion_id(source)
+                    .map_err(AssertionTableError::projection)?;
+                found.push((source, assertion));
+            }
+        }
+        Ok(found)
     }
 
     /// Removes the statement, document and relation projections of one

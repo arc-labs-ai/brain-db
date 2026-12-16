@@ -12,7 +12,7 @@ use brain_core::nodes::assertion_derivation::{
     DerivationGeneration, DerivationKey, DerivationReceipt, DetectFindings, DetectedSpan,
     DetectionLabelId, DowngradeReason, SchemaGenerationId, SlotDowngrade, SpanId, StageState,
 };
-use brain_core::nodes::relation::{GenericRelationSlot, RelationQualification};
+use brain_core::nodes::relation::RelationQualification;
 use brain_core::nodes::statement::EvidenceSpan;
 use brain_core::nodes::{
     AnchorRelation, Assertion, AssertionKind, AssertionParts, AssertionPredicate, AssertionTime,
@@ -30,7 +30,6 @@ use brain_core::{
     StatementId,
 };
 use brain_metadata::api_keys::bits;
-use brain_metadata::relation::ops::SpaceRelation;
 use brain_metadata::relation::types::relation_type_lookup_by_qname_wtxn;
 use brain_metadata::space_stats::statement_snapshot;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
@@ -50,7 +49,6 @@ use brain_protocol::ops::graph::GraphEdgeKindWire;
 use brain_protocol::ops::memory::{
     MemoryListDirWire, MemoryListSortWire, RecallTraceAdmission, RecallTraceLane,
 };
-use brain_protocol::ops::relation::RelationIdentity;
 use brain_protocol::{
     EncodeRequest, EncodeResponse, EntityTypeListRequest, ErrorCodeWire, EvidenceRefWire, Frame,
     GraphFetchRequest, MemoryInspectRequest, MemoryListRequest, Opcode, RelationGetRequest,
@@ -342,9 +340,6 @@ fn seed_relations(
 }
 
 fn assert_relation(row: &RelationView, edge: &QualifiedEdge, from: [u8; 16]) {
-    let RelationView::Typed(row) = row else {
-        panic!("expected typed relation, got {row:?}");
-    };
     assert_eq!(row.identity.relation_id, edge.id);
     assert_eq!(row.identity.relation_type, DISPATCHES);
     assert_eq!((row.from_entity, row.to_entity), (from, edge.to));
@@ -438,7 +433,7 @@ async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
         for edge in expected {
             let row = rows
                 .iter()
-                .find(|row| matches!(row, RelationView::Typed(typed) if typed.identity.relation_id == edge.id))
+                .find(|row| row.identity.relation_id == edge.id)
                 .expect("qualified list row");
             assert_relation(row, edge, from);
         }
@@ -503,7 +498,7 @@ async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
     for edge in eligible {
         let step = steps
             .iter()
-            .find(|step| matches!(&step.identity, RelationIdentity::Typed(typed) if typed.relation_id == edge.id))
+            .find(|step| step.identity.relation_id == edge.id)
             .expect("eligible traversal step");
         assert_eq!((step.from, step.to), (from, edge.to));
         assert_eq!(step.polarity, edge.qualifiers.polarity);
@@ -828,14 +823,6 @@ fn seed_event_assertions(
     txn.commit().expect("commit assertion fixture");
 
     let read = db.read_txn().expect("persisted posting snapshot");
-    let mut projected = Vec::new();
-    SpaceRelation::new(scope)
-        .visit_generic(&read, actor, true, |edge| {
-            projected.push((edge.origin, edge.ordinal, edge.to));
-            true
-        })
-        .unwrap();
-    assert_eq!(projected, [(ids[0], 1, objects[0])]);
     let page = event_postings(
         &read,
         &EventLookup::Source(memory),
@@ -1265,7 +1252,10 @@ async fn native_assertion_read_contract() {
     let typed = seed_relations(
         data.path(),
         actor,
-        &[(source.memory_id, heron, POSITIVE_ACTUAL)],
+        &[
+            (source.memory_id, heron, POSITIVE_ACTUAL),
+            (source.memory_id, raven, POSITIVE_ACTUAL),
+        ],
     );
     let truncated_ids = seed_inspection_pages(data.path(), &neighbour, schema, 7);
     let (server, mut client) = boot(data.path()).await;
@@ -1572,47 +1562,31 @@ async fn native_assertion_read_contract() {
         panic!("{answer:?}");
     };
     assert!(relations.is_final && relations.next_cursor.is_empty());
-    let typed_relation = relations
-        .items
-        .iter()
-        .find(|row| matches!(row, RelationView::Typed(_)))
-        .expect("typed native projection");
-    assert_relation(typed_relation, &typed[0], actor);
-    let generic_relation = relations
-        .items
-        .iter()
-        .find_map(|row| match row {
-            RelationView::Generic(edge) => Some(edge),
-            RelationView::Typed(_) => None,
-        })
-        .expect("native relation list must include the persisted generic assertion projection");
-    let edge = generic_relation;
-
-    assert_eq!((edge.from_entity, edge.to_entity), (actor, raven));
-    assert_eq!(edge.identity.assertion_id, ids[0]);
-    assert_eq!(edge.identity.ordinal, 1);
-    assert_eq!(edge.identity.label.slot(), GenericRelationSlot::Object);
-    assert_eq!(edge.identity.label.base_form(), "commission");
-    assert_eq!(edge.identity.label.definition(), "put into service");
-    assert_eq!(edge.identity.label.lang(), "en");
     assert_eq!(relations.items.len(), 2);
-    let relations = field(&raw, "items").unwrap().as_array().unwrap();
-    let generic = relations
+    for edge in &typed {
+        let row = relations
+            .items
+            .iter()
+            .find(|row| row.identity.relation_id == edge.id)
+            .expect("typed native projection");
+        assert_relation(row, edge, actor);
+    }
+    let rows = field(&raw, "items").unwrap().as_array().unwrap();
+    let identity = field(&rows[0], "identity").expect("a relation row is a STRUCT");
+    let id = field(identity, "relation_id").unwrap();
+    assert!(typed
         .iter()
-        .find_map(|item| field(item, "generic"))
-        .expect("generic STRUCT");
-    wire_assertion_id(
-        field(field(generic, "identity").unwrap(), "assertion_id").unwrap(),
-        ids[0],
-    );
-    let typed_row = relations
-        .iter()
-        .find_map(|item| field(item, "typed"))
-        .expect("typed STRUCT");
-    let id = field(field(typed_row, "identity").unwrap(), "relation_id").unwrap();
+        .any(|edge| id.as_bytes().map(Vec::as_slice) == Some(edge.id.as_slice())));
+    let sources = field(field(identity, "evidence").unwrap(), "sources")
+        .unwrap()
+        .as_array()
+        .unwrap();
     assert_eq!(
-        id.as_bytes().map(Vec::as_slice),
-        Some(typed[0].id.as_slice())
+        field(&sources[0], "memory_id")
+            .unwrap()
+            .as_bytes()
+            .map(Vec::as_slice),
+        Some(source.memory_id.to_be_bytes().as_slice())
     );
 
     let query = RelationListFromRequest {
@@ -1635,7 +1609,7 @@ async fn native_assertion_read_contract() {
     let ResponseBody::RelationListFrom(first) = first else {
         panic!("{first:?}");
     };
-    assert!(matches!(first.items.as_slice(), [RelationView::Typed(_)]));
+    assert_eq!(first.items.len(), 1);
     assert_eq!(first.cumulative_count, 1);
     assert!(!first.next_cursor.is_empty());
     let (_, second) = native_read(
@@ -1650,9 +1624,10 @@ async fn native_assertion_read_contract() {
     let ResponseBody::RelationListFrom(second) = second else {
         panic!("{second:?}");
     };
-    assert_eq!(
-        second.items.as_slice(),
-        &[RelationView::Generic(edge.clone())]
+    assert_eq!(second.items.len(), 1);
+    assert_ne!(
+        second.items[0].identity.relation_id,
+        first.items[0].identity.relation_id
     );
     assert_eq!(second.cumulative_count, 1);
     assert!(second.next_cursor.is_empty());

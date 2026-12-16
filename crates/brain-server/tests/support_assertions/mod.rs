@@ -14,7 +14,7 @@ use brain_protocol::ops::assertion_read::AssertionInspectView;
 use brain_protocol::ops::memory::{
     EncodeRequest, EncodeResponse, ForgetRequest, MemoryInspectRequest, MemoryInspectResponse,
 };
-use brain_protocol::ops::relation::{RelationListFromRequest, RelationView, TypedRelationView};
+use brain_protocol::ops::relation::{RelationListFromRequest, RelationView};
 use brain_protocol::schema::SchemaItem;
 use brain_protocol::{ErrorCodeWire, ForgetMode, RequestBody, ResponseBody, WaitMode};
 use brain_protocol::{SchemaScope, SchemaUploadRequest};
@@ -390,7 +390,7 @@ pub async fn relations_from(
     client: &mut Client,
     from: [u8; 16],
     predicate: &str,
-) -> Vec<TypedRelationView> {
+) -> Vec<RelationView> {
     let (_, response) = client
         .call(RequestBody::RelationListFrom(RelationListFromRequest {
             from_entity: from,
@@ -410,12 +410,6 @@ pub async fn relations_from(
     assert!(page.is_final);
     assert!(page.next_cursor.is_empty());
     page.items
-        .into_iter()
-        .map(|row| match row {
-            RelationView::Typed(typed) => typed,
-            other => panic!("expected typed relation for {predicate}, got {other:?}"),
-        })
-        .collect()
 }
 
 pub async fn forget_hard(client: &mut Client, memory: MemoryId) {

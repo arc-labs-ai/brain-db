@@ -48,7 +48,7 @@ use crate::entity::lifecycle::{entity_archive_memory, entity_forget_revert};
 use crate::entity::ops::EntityOpError;
 use crate::evidence_reclaim::{read_statement_evidence_entries_w, rescore_after_evidence_removal};
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
-use crate::relation::ops::{relation_before_image, relation_tombstone, SpaceRelation};
+use crate::relation::ops::{relation_before_image, relation_tombstone};
 use crate::space_assertion::AssertionProjection;
 use crate::space_derivation::{
     discard_document, outstanding_extraction_write, related_error, SpaceDerivationCorruption,
@@ -380,8 +380,8 @@ impl AssertionProjectionSource {
 }
 
 /// Withdraws everything the assertions that projected `fact` projected
-/// besides the fact itself: each assertion's search document and generic
-/// edges, and its source's evidence on every relation no other assertion of
+/// besides the fact itself: each assertion's search document, and its
+/// source's evidence on every relation no other assertion of
 /// that source still projects. A relation left without evidence is
 /// tombstoned and unlinked from the graph, and a source that no longer
 /// evidences a relation leaves its related group. Returns each relation a
@@ -394,7 +394,6 @@ pub fn withdraw_fact_projections(
     at: u64,
 ) -> Result<Vec<(MemoryId, RelationWithdrawal)>, SpaceDerivationError> {
     let mut relations = Vec::new();
-    let generic = SpaceRelation::new(scope);
     for (memory, assertion) in AssertionProjection::Statement(fact).origins(txn)? {
         let source = AssertionProjectionSource::new(scope, memory);
         for projection in
@@ -425,7 +424,6 @@ pub fn withdraw_fact_projections(
                 AssertionProjection::Statement(_) | AssertionProjection::Occurrence(_) => {}
             }
         }
-        generic.withdraw_generic(txn, assertion)?;
     }
     Ok(relations)
 }

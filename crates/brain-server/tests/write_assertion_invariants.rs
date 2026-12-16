@@ -702,9 +702,9 @@ const LEXICAL_CASES: &[(&str, &str, &str, AssertionKind)] = &[
 
 #[tokio::test]
 async fn predicates_resolve_to_declared_vocabulary() {
-    use brain_metadata::relation::ops::SpaceRelation;
+    use brain_metadata::relation::ops::{relation_list_from, RelationListFilter};
     use brain_metadata::relation::types::relation_type_lookup_by_qname;
-    use brain_metadata::{DeclScope, MetadataDb, RowScope};
+    use brain_metadata::{AssertionProjection, DeclScope, MetadataDb, RowScope};
 
     const OPEN_SOURCE: &str = "Pump P7 backs up Pump P8; shift notes pending.";
     const OPEN_EVIDENCE: &str = "Pump P7 backs up Pump P8";
@@ -866,20 +866,35 @@ async fn predicates_resolve_to_declared_vocabulary() {
     let db = MetadataDb::open(records).unwrap();
     let txn = db.read_txn().unwrap();
     let scope = RowScope::new(open_memory.namespace(), identity.space());
-    let mut generic = Vec::new();
-    SpaceRelation::new(scope)
-        .visit_generic(&txn, from, true, |edge| {
-            generic.push(edge);
-            true
-        })
-        .unwrap();
-    let [edge] = generic.as_slice() else {
-        panic!("{generic:?}");
+    let filter = RelationListFilter {
+        relation_type: None,
+        current_only: true,
+        limit: 0,
     };
-    assert_eq!(edge.origin, open.assertion_id);
-    assert_eq!((edge.from, edge.to), (from, to));
-    assert_eq!(edge.label.slot(), GenericRelationSlot::Object);
-    assert_eq!(edge.label.base_form(), OPEN_BASE_FORM);
+    let projected = relation_list_from(&txn, scope, from, &filter).unwrap();
+    let [edge] = projected.as_slice() else {
+        panic!("{projected:?}");
+    };
+    assert_eq!((edge.from_entity, edge.to_entity), (from, to));
+    let label = edge
+        .open_label
+        .as_ref()
+        .expect("an open predicate labels its edge");
+    assert_eq!(
+        label.role.as_ref().map(|role| role.slot()),
+        Some(GenericRelationSlot::Object)
+    );
+    assert!(
+        label.predicate.is_some(),
+        "the edge names its canonical predicate"
+    );
+    assert_eq!(
+        AssertionProjection::Relation(edge.id)
+            .sources(&txn, &edge.evidence, 8)
+            .unwrap(),
+        vec![(open_memory, open.assertion_id)],
+        "the assertion that projected the edge"
+    );
     let declarations = DeclScope::space(SPACE.namespace, SPACE.id());
     assert!(
         relation_type_lookup_by_qname(&txn, declarations, OPEN_BASE_FORM)

@@ -14,7 +14,9 @@ use brain_core::nodes::{
 use brain_core::time::{CivilDateTime, TimePoint, TimePrecision};
 use brain_core::{EntityId, MemoryId};
 use brain_metadata::entity::ops::OPEN_ASSERTION_ENTITY_TYPE;
-use brain_metadata::relation::ops::{relations_with_evidence, SpaceRelation};
+use brain_metadata::relation::ops::{
+    relation_get, relation_list_from, relations_with_evidence, RelationListFilter,
+};
 use brain_metadata::statement::list::statements_citing_memory;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::{
@@ -257,27 +259,38 @@ async fn admission_preserves_three_fallback_levels() {
     let db = MetadataDb::open(records).unwrap();
     let txn = db.read_txn().unwrap();
     let scope = RowScope::new(memory.namespace(), identity.space());
-    let relations = SpaceRelation::new(scope);
-    let mut generic = Vec::new();
-    relations
-        .visit_generic(&txn, endpoints[0], true, |edge| {
-            assert_eq!(edge.origin, open.assertion_id);
-            assert_eq!(edge.from, endpoints[0]);
-            assert_eq!(edge.label.base_form(), predicate.base_form.as_ref());
-            assert_eq!(edge.label.definition(), predicate.definition.as_ref());
-            assert_eq!(edge.label.lang(), predicate.lang.as_ref());
-            generic.push((edge.label.slot(), edge.to));
-            true
-        })
-        .unwrap();
-    assert_eq!(generic.len(), 2);
-    assert!(generic.contains(&(GenericRelationSlot::Object, endpoints[1])));
-    assert!(generic.contains(&(GenericRelationSlot::Recipient, endpoints[2])));
+    let filter = RelationListFilter {
+        relation_type: None,
+        current_only: true,
+        limit: 0,
+    };
+    let mut linked = Vec::new();
+    for edge in relation_list_from(&txn, scope, endpoints[0], &filter).unwrap() {
+        let label = edge
+            .open_label
+            .as_ref()
+            .expect("an open sense labels its edges");
+        assert_eq!(edge.from_entity, endpoints[0]);
+        assert_eq!(label.text, predicate.base_form.as_ref());
+        assert_eq!(label.definition, predicate.definition.as_ref());
+        assert_eq!(
+            AssertionProjection::Relation(edge.id)
+                .sources(&txn, &edge.evidence, 8)
+                .unwrap(),
+            vec![(memory, open.assertion_id)]
+        );
+        linked.push((label.role.as_ref().unwrap().slot(), edge.to_entity));
+    }
+    assert_eq!(linked.len(), 2);
+    assert!(linked.contains(&(GenericRelationSlot::Object, endpoints[1])));
+    assert!(linked.contains(&(GenericRelationSlot::Recipient, endpoints[2])));
+    // The declared edge and the open assertion's two labelled relations.
     assert_eq!(
         relations_with_evidence(&txn, scope, memory).unwrap().len(),
-        1
+        3
     );
-    assert_eq!(statements_citing_memory(&txn, memory).unwrap().len(), 1);
+    // The declared fact and the open fact each project a statement.
+    assert_eq!(statements_citing_memory(&txn, memory).unwrap().len(), 2);
     assert_search_document(dir.path(), identity, &txn, memory, TEXT, residual);
 }
 
@@ -496,8 +509,10 @@ async fn fallback_uses_typed_diagnostics() {
     let db = MetadataDb::open(records).unwrap();
     let txn = db.read_txn().unwrap();
     let scope = RowScope::new(memory.namespace(), identity.space());
-    assert!(relations_with_evidence(&txn, scope, memory)
-        .unwrap()
-        .is_empty());
-    assert!(statements_citing_memory(&txn, memory).unwrap().is_empty());
+    // A declaration that does not fit projects nothing under its type: every
+    // relation the open fallbacks project is a labelled `related_to`.
+    for id in relations_with_evidence(&txn, scope, memory).unwrap() {
+        let relation = relation_get(&txn, id).unwrap().unwrap();
+        assert!(relation.open_label.is_some(), "{relation:?}");
+    }
 }

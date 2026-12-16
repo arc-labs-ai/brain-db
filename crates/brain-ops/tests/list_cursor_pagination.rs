@@ -325,10 +325,7 @@ fn relation_to_page(
 fn typed_relation_ids(items: Vec<brain_protocol::RelationView>) -> Vec<[u8; 16]> {
     items
         .into_iter()
-        .map(|row| match row {
-            brain_protocol::RelationView::Typed(typed) => typed.identity.relation_id,
-            other => panic!("expected typed relation, got {other:?}"),
-        })
+        .map(|row| row.identity.relation_id)
         .collect()
 }
 

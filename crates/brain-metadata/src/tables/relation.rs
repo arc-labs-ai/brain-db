@@ -69,7 +69,8 @@ use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::nodes::relation::{GenericRelationSlot, OpenRelationLabel, RelationRole};
 use brain_core::Relation;
 use brain_core::{
-    EntityId, ExtractorId, MemoryId, NamespaceId, NodeRef, RelationId, RelationTypeId, SpaceId,
+    EntityId, ExtractorId, MemoryId, NamespaceId, NodeRef, PredicateId, RelationId, RelationTypeId,
+    SpaceId,
 };
 use redb::TableDefinition;
 use zeroize::Zeroizing;
@@ -498,9 +499,9 @@ pub struct RelationMetadata {
     pub flags: u32,
 }
 
-/// An open label as stored: text, definition and the projected role's slot
-/// tag and name.
-type StoredOpenLabel = (String, String, Option<(u8, Option<String>)>);
+/// An open label as stored: text, definition, the projected role's slot tag
+/// and name, and the canonical predicate the edge states.
+type StoredOpenLabel = (String, String, Option<(u8, Option<String>)>, Option<u32>);
 
 fn stored_open_label(label: &OpenRelationLabel) -> StoredOpenLabel {
     (
@@ -510,6 +511,7 @@ fn stored_open_label(label: &OpenRelationLabel) -> StoredOpenLabel {
             .role
             .as_ref()
             .map(|role| (role.slot().tag(), role.name().map(str::to_owned))),
+        label.predicate.map(PredicateId::raw),
     )
 }
 
@@ -517,7 +519,7 @@ impl RelationMetadata {
     pub fn open_label(&self) -> Option<OpenRelationLabel> {
         self.open_label
             .as_ref()
-            .map(|(text, definition, role)| OpenRelationLabel {
+            .map(|(text, definition, role, predicate)| OpenRelationLabel {
                 text: text.clone(),
                 definition: definition.clone(),
                 role: role.as_ref().and_then(|(tag, name)| {
@@ -527,15 +529,22 @@ impl RelationMetadata {
                     )
                     .ok()
                 }),
+                predicate: predicate.map(PredicateId::from),
             })
     }
 
+    /// Whether the row's label names the same relation as `label`: projected
+    /// labels by canonical predicate and role, authored labels by every field.
     pub fn matches_open_label(&self, label: Option<&OpenRelationLabel>) -> bool {
-        self.open_label == label.map(stored_open_label)
+        match (self.open_label(), label) {
+            (None, None) => true,
+            (Some(stored), Some(label)) => stored.same_relation(label),
+            _ => false,
+        }
     }
 
     pub fn same_open_label(&self, other: &Self) -> bool {
-        self.open_label == other.open_label
+        self.matches_open_label(other.open_label().as_ref())
     }
 
     /// Decode the source endpoint of this relation row.

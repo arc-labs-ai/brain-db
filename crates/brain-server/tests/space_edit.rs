@@ -868,10 +868,7 @@ async fn entity_view(client: &mut TcpStream, id: [u8; 16]) -> EntityView {
     }
 }
 
-async fn relation(
-    client: &mut TcpStream,
-    id: [u8; 16],
-) -> brain_protocol::ops::relation::TypedRelationView {
+async fn relation(client: &mut TcpStream, id: [u8; 16]) -> RelationView {
     let request = RequestBody::RelationGet(RelationGetRequest {
         relation_id: id,
         follow_supersession: false,
@@ -879,9 +876,7 @@ async fn relation(
     });
     match call(client, request).await {
         (_, ResponseBody::RelationGet(got)) => {
-            let RelationView::Typed(row) = got.relation else {
-                panic!("expected typed relation, got {:?}", got.relation);
-            };
+            let row = got.relation;
             assert_eq!(
                 (row.polarity, row.modality, row.recurrence),
                 (Polarity::Positive, Modality::Actual, Recurrence::Single)

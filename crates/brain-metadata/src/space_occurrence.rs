@@ -15,7 +15,7 @@ use brain_core::time::Span;
 use brain_core::{EntityId, MemoryId};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, TableError};
 
-use crate::relation::ops::{assertion_source_is_live, relation_endpoint_is_live, SpaceRelation};
+use crate::relation::ops::{assertion_source_is_live, relation_endpoint_is_live};
 use crate::tables::entity::ENTITIES_TABLE;
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::RowScope;
@@ -258,14 +258,13 @@ fn corruption() -> crate::SpaceDerivationError {
     crate::SpaceDerivationCorruption::BodyEncoding.into()
 }
 
-/// Withdraw every occurrence, event witness and generic edge a source contributes.
+/// Withdraw every occurrence and event witness a source contributes.
 pub fn forget(txn: &StatementWriteTransaction, source: MemoryId, hard: bool) -> StorageResult<()> {
     withdraw_event_source(txn, source, hard)?;
     if let Some(memory) = txn.open_table(MEMORIES_TABLE)?.get(source.to_be_bytes())? {
         let memory = memory.value();
         let scope = RowScope::from_bytes(memory.namespace_id, memory.space_id_bytes);
         OccurrenceProjection::withdraw(txn, scope, source)?;
-        SpaceRelation::new(scope).withdraw_generic_source(txn, source)?;
     }
     Ok(())
 }
