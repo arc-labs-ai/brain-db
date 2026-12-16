@@ -616,20 +616,45 @@ fn require_encode_source_match(
     Ok(())
 }
 
+/// How a replayed ENCODE meets the memory row it names.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum EncodeSourceReplay {
+    /// The row is new: the record's attribution is written.
+    New,
+    /// The row was applied before: its stored attribution equals the record's.
+    Repeat,
+    /// The row was applied and hard-forgotten since: its attribution is purged.
+    Erased,
+}
+
+#[cfg(target_os = "linux")]
+impl EncodeSourceReplay {
+    fn of_existing(row: &MemoryMetadata) -> Self {
+        if row.is_hard_forgotten() {
+            Self::Erased
+        } else {
+            Self::Repeat
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn write_encode_source(
     txn: &redb::WriteTransaction,
     body: &EncodePayload,
     sealed_source: &[u8],
     keys: &dyn SubjectDataKeys,
-    repeat: bool,
+    replay: EncodeSourceReplay,
 ) -> Result<(), MetadataSinkError> {
     let source = decode_encode_source(body, sealed_source)?;
     let id = body.memory_id.to_be_bytes();
     let mut table = txn.open_table(MEMORY_SOURCE_TABLE).map_err(transient)?;
     let stored = table.get(id).map_err(transient)?.map(|row| row.value());
-    if repeat {
-        return require_encode_source_match(stored, source);
+    match replay {
+        EncodeSourceReplay::Repeat => return require_encode_source_match(stored, source),
+        EncodeSourceReplay::Erased => return require_encode_source_match(stored, None),
+        EncodeSourceReplay::New => {}
     }
     if stored.is_some() {
         return Err(MetadataSinkError::Corruption(
@@ -1968,7 +1993,7 @@ impl PublishedSpaceRecords {
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
         let status = insert_space_encode_receipt(txn, identity, namespace, &receipt)
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-        let row_exists = {
+        let existing = {
             let rows = txn.open_table(MEMORIES_TABLE).map_err(transient)?;
             let existing = rows.get(body.memory_id.to_be_bytes()).map_err(transient)?;
             if let Some(row) = existing {
@@ -1983,24 +2008,30 @@ impl PublishedSpaceRecords {
                         "scoped ENCODE found a conflicting memory row".into(),
                     ));
                 }
-                true
+                Some(EncodeSourceReplay::of_existing(&row))
             } else {
-                false
+                None
             }
         };
-        match (status, row_exists) {
-            (SpaceEncodeReceiptInsert::ExactRepeat, true) => {
-                write_encode_source(txn, body, record.sealed_source(), keys, true)?;
+        match (status, existing) {
+            (SpaceEncodeReceiptInsert::ExactRepeat, Some(replay)) => {
+                write_encode_source(txn, body, record.sealed_source(), keys, replay)?;
                 return Ok(receipt);
             }
-            (SpaceEncodeReceiptInsert::Inserted, false) => {}
+            (SpaceEncodeReceiptInsert::Inserted, None) => {}
             _ => {
                 return Err(MetadataSinkError::Corruption(
                     "scoped ENCODE memory row and committed receipt disagree".into(),
                 ))
             }
         }
-        write_encode_source(txn, body, record.sealed_source(), keys, false)?;
+        write_encode_source(
+            txn,
+            body,
+            record.sealed_source(),
+            keys,
+            EncodeSourceReplay::New,
+        )?;
         admit_memory_write(txn, body.memory_id, lsn, 0, body.created_at_unix_nanos)
             .map_err(transient)?;
         db.apply_new_encode(
@@ -2117,7 +2148,7 @@ impl PublishedSpaceRecords {
                                 .map_err(|error| {
                                     MetadataSinkError::Corruption(error.to_string())
                                 })?;
-                        let row_exists = {
+                        let existing = {
                             let rows = txn.open_table(MEMORIES_TABLE).map_err(transient)?;
                             let existing =
                                 rows.get(body.memory_id.to_be_bytes()).map_err(transient)?;
@@ -2142,29 +2173,29 @@ impl PublishedSpaceRecords {
                                         body.memory_id,
                                     )?;
                                 }
-                                true
+                                Some(EncodeSourceReplay::of_existing(&row))
                             } else {
-                                false
+                                None
                             }
                         };
-                        match (status, row_exists) {
-                            (SpaceEncodeReceiptInsert::ExactRepeat, true) => {
+                        match (status, existing) {
+                            (SpaceEncodeReceiptInsert::ExactRepeat, Some(replay)) => {
                                 write_encode_source(
                                     &txn,
                                     body,
                                     record.sealed_source(),
                                     keys,
-                                    true,
+                                    replay,
                                 )?;
                                 receipts.push(receipt);
                             }
-                            (SpaceEncodeReceiptInsert::Inserted, false) => {
+                            (SpaceEncodeReceiptInsert::Inserted, None) => {
                                 write_encode_source(
                                     &txn,
                                     body,
                                     record.sealed_source(),
                                     keys,
-                                    false,
+                                    EncodeSourceReplay::New,
                                 )?;
                                 admit_memory_write(
                                     &txn,

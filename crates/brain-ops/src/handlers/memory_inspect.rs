@@ -5,9 +5,9 @@
 //! Read-only. It resolves the memory under the caller's `(namespace, space)`
 //! scope, then returns the memory text plus the stored artifact bundle.
 //!
-//! An id that does not exist — or belongs to another `(namespace, space)`,
-//! which is deliberately indistinguishable to this caller — is
-//! `MemoryNotFound`, the same `NotFound` category every sibling read
+//! An id that does not exist, is forgotten (soft or hard) — or belongs to
+//! another `(namespace, space)`, which is deliberately indistinguishable to
+//! this caller — is `MemoryNotFound`, the same `NotFound` category every sibling read
 //! answers with.
 //!
 //! The bundle is populated incrementally by the write path + async workers; a
@@ -58,8 +58,9 @@ use brain_protocol::ops::memory::{
     ExchangeMember, InspectEntityWire, InspectIndexNameWire, InspectIndexWire, InspectKeywordWire,
     InspectQuestionWire, InspectRelationStateWire, InspectRelationWire, InspectStatementWire,
     InspectTextRangeWire, MatchedQuestionSourceWire, MemoryHistoryEntry, MemoryHistoryKind,
-    MemoryHistoryRequest, MemoryHistoryResponse, MemoryPipelineWire, MemoryRelatedGroup,
-    MemoryRelatedGroupKind, MemoryRelatedItem, MemoryRelatedRequest, MemoryRelatedResponse,
+    MemoryHistoryRequest, MemoryHistoryResponse, MemoryLifecycleWire, MemoryPipelineWire,
+    MemoryRelatedGroup, MemoryRelatedGroupKind, MemoryRelatedItem, MemoryRelatedRequest,
+    MemoryRelatedResponse,
 };
 use brain_protocol::ops::space_state::{Known, UnknownReason};
 use brain_protocol::ops::statement::StatementView;
@@ -121,6 +122,10 @@ pub fn inspect_resident(
         let memory = MemoryId::from_raw(request.memory_id);
         let snapshot = MemoryLifecycleRead::new(txn, scope, resident.identity(), keys, now, grace);
         let visible = visible_memory_in(txn, scope, memory, now, grace, keys)
+            .and_then(|visible| match visible.lifecycle() {
+                MemoryLifecycleWire::Forgotten { .. } => Err(MemoryDetailError::NotFound),
+                _ => Ok(visible),
+            })
             .map_err(|error| visibility_error(memory, error))?;
         let row = visible.row();
         let mut response = snapshot.inspect_requested(row, request.as_of, limit, retention)?;
@@ -964,7 +969,6 @@ impl<'a> MemoryLifecycleRead<'a> {
         (kind, peer): (EdgeKind, MemoryId),
     ) -> Result<bool, OpError> {
         use brain_core::NodeRef;
-        use brain_protocol::ops::memory::MemoryLifecycleWire;
 
         match visible_memory_in(self.txn, self.scope, peer, self.now, self.grace, self.keys) {
             Ok(peer) if !matches!(peer.lifecycle(), MemoryLifecycleWire::Forgotten { .. }) => {}
@@ -992,8 +996,6 @@ impl<'a> MemoryLifecycleRead<'a> {
         memory: MemoryId,
         as_of: u64,
     ) -> Result<bool, OpError> {
-        use brain_protocol::ops::memory::MemoryLifecycleWire;
-
         match visible_memory_in(
             self.txn, self.scope, memory, self.now, self.grace, self.keys,
         ) {

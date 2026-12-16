@@ -75,8 +75,11 @@ The question-subject lane walks the answered-question graph from the cue's
 resolved subject entities: each entity reaches the questions that ask about it
 through the question-entity index (at most the lane's candidate share per
 entity), and each question reaches the memory that answers it. A question that
-asks about more of the cue's entities ranks first. Like the answered-question
-lane, it shares the statement allowance over the generated-question bucket and
+asks about more of the cue's entities ranks first. The recall admits the lane
+only when an entity the cue resolves to is asked about by a question of the
+generation; otherwise it takes no share and reports no trace lane. Like the
+answered-question lane, it shares the statement allowance over the
+generated-question bucket and
 promotes only a live, visible source. Its trace rows name the `hype` lane with
 the generated-question bucket, so every answered-question contribution reports
 in one trace lane.

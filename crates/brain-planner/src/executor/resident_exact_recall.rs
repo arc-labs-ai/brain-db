@@ -99,8 +99,8 @@ use occurrences::OccurrenceRead;
 use reverse::{reverse_candidates, ReverseSource};
 use statements::{
     statement_matches, statement_trace_lane, AdmittedStatementLane, ClaimEvidenceRanking,
-    StatementEvidencePair, StatementExhaustion, StatementLane, StatementLanes, StatementMatchRead,
-    StatementProjection,
+    StatementEvidencePair, StatementExhaustion, StatementLane, StatementLaneProbe, StatementLanes,
+    StatementMatchRead, StatementProjection,
 };
 use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads};
 
@@ -1809,7 +1809,10 @@ impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
         plan: &PhysicalPlan,
         inputs: &'a ExactRecallInputs<'inputs>,
         envelope: QueryBudget,
-        work: Option<&'a RankedRecallWork>,
+        (work, admitted): (
+            Option<&'a RankedRecallWork>,
+            Option<&ResidentRecallRead<'_>>,
+        ),
     ) -> RecallResult<Self> {
         let invalid = QueryExecutionError::InvalidRecallPlan;
         let PhysicalPlan::Unary(hydrate) = plan else {
@@ -1914,7 +1917,12 @@ impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
                         RankedRecallWork::statements,
                     );
                     enforce_ceiling(kinds.total().candidates(), candidates)?;
-                    statements = Some(inputs.statements.admit(kinds)?);
+                    let unbound = RecallSlots::unbound(RowPredicateSummary::Unfiltered);
+                    let probe = StatementLaneProbe::new(
+                        work.map_or(&unbound, RankedRecallWork::slots),
+                        admitted.map(|read| (read.transaction(), read.scope())),
+                    );
+                    statements = Some(inputs.statements.admit(kinds, &probe)?);
                 }
                 AccessStrategy::Graph if graph_budget.is_none() => {
                     envelope.admit(&[budget])?;
@@ -2263,7 +2271,8 @@ impl ResidentSpaceUse {
             metrics.register(claim.leaf());
         }
         if let Some(plan) = plan.pipeline() {
-            let pipeline = RecallPipeline::validate(plan, inputs, context.budget(), work)?;
+            let pipeline =
+                RecallPipeline::validate(plan, inputs, context.budget(), (work, admitted))?;
             let unbound = RecallSlots::unbound(RowPredicateSummary::Unfiltered);
             let slots = pipeline.work.map_or(&unbound, RankedRecallWork::slots);
             if let Some(trace) = trace.as_mut() {
@@ -4310,9 +4319,13 @@ mod tests {
         };
         let envelope = || QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000));
         let inputs = recall_inputs();
-        let accepted =
-            RecallPipeline::validate(&plan(GRAPH_FANOUT as u64), &inputs, envelope(), None)
-                .expect("fanout at the ceiling validates");
+        let accepted = RecallPipeline::validate(
+            &plan(GRAPH_FANOUT as u64),
+            &inputs,
+            envelope(),
+            (None, None),
+        )
+        .expect("fanout at the ceiling validates");
         assert_eq!(
             accepted.graph_budget.map(|budget| budget.fanout()),
             Some(GRAPH_FANOUT as u64)
@@ -4321,11 +4334,11 @@ mod tests {
             &plan(GRAPH_FANOUT as u64 + 1),
             &recall_inputs(),
             envelope(),
-            None
+            (None, None)
         )
         .is_err());
         assert!(matches!(
-            RecallPipeline::validate(&plan(0), &recall_inputs(), envelope(), None),
+            RecallPipeline::validate(&plan(0), &recall_inputs(), envelope(), (None, None)),
             Err(QueryExecutionError::InvalidRecallPlan)
         ));
     }
@@ -4376,14 +4389,19 @@ mod tests {
         ));
 
         let committed_inputs = recall_inputs();
-        let committed =
-            RecallPipeline::validate(&committed_plan, &committed_inputs, query_budget(), None)
-                .expect("committed plan validates");
+        let committed = RecallPipeline::validate(
+            &committed_plan,
+            &committed_inputs,
+            query_budget(),
+            (None, None),
+        )
+        .expect("committed plan validates");
         let mut inputs = recall_inputs();
         inputs.attach_txn_overlay();
         assert!(inputs.overlay.as_ref().is_some_and(|o| o.entries == 0));
-        let overlaid = RecallPipeline::validate(&overlaid_plan, &inputs, query_budget(), None)
-            .expect("empty overlay validates against the overlay plan");
+        let overlaid =
+            RecallPipeline::validate(&overlaid_plan, &inputs, query_budget(), (None, None))
+                .expect("empty overlay validates against the overlay plan");
 
         let lanes = |pipeline: &RecallPipeline<'_, '_>| {
             (pipeline.semantic.is_some(), pipeline.lexical.is_some())
@@ -4408,7 +4426,7 @@ mod tests {
                 &production_shape(graph_only),
                 &recall_inputs(),
                 QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000)),
-                None
+                (None, None)
             ),
             Err(QueryExecutionError::InvalidRecallPlan)
         ));
@@ -4427,7 +4445,7 @@ mod tests {
             &production_shape(graph),
             &recall_inputs(),
             QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000)),
-            None
+            (None, None)
         )
         .is_ok());
 
@@ -4447,7 +4465,7 @@ mod tests {
                 &plan,
                 &recall_inputs(),
                 QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000)),
-                None
+                (None, None)
             ),
             Err(QueryExecutionError::InvalidRecallPlan)
         ));
@@ -4472,7 +4490,7 @@ mod tests {
                 &plan,
                 &recall_inputs(),
                 QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000)),
-                None
+                (None, None)
             ),
             Err(QueryExecutionError::InvalidRecallPlan)
         ));
@@ -4496,7 +4514,7 @@ mod tests {
             &plan,
             &inputs,
             QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000)),
-            None,
+            (None, None),
         )
         .expect("reversed lane plan validates");
         let id = MemoryId::from_raw(1);

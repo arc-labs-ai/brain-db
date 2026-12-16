@@ -10,9 +10,11 @@ use brain_core::{EntityId, MemoryId, StatementId};
 use brain_index::RankedItem;
 use brain_metadata::{entity_questions, DerivedDocumentKind};
 
-use super::statement_lanes::{DerivedStatementHit, StatementScoreQuery, StatementScorer};
+use super::statement_lanes::{
+    DerivedStatementHit, StatementLaneProbe, StatementScoreQuery, StatementScorer,
+};
 use super::{QueryExecutionError, ResidentSpaceRecordsError};
-use crate::plan::recall::{SlotResolution, StatementBucket};
+use crate::plan::recall::{RecallSlots, SlotResolution, StatementBucket};
 
 /// The tag of the lane that reaches answered questions from the cue's subject
 /// entities. Its trace rows use the `hype` lane with the generated-question
@@ -28,6 +30,22 @@ impl StatementScorer for QuestionSubjectScorer {
         _query: &mut StatementScoreQuery<'_, '_>,
     ) -> Result<Vec<RankedItem>, QueryExecutionError> {
         Ok(Vec::new())
+    }
+
+    /// Admitted only when an entity the cue's subjects resolve to is asked
+    /// about by an answered question of the generation.
+    fn admits(&self, probe: &StatementLaneProbe<'_>) -> Result<bool, QueryExecutionError> {
+        let Some((snapshot, scope)) = probe.generation() else {
+            return Ok(false);
+        };
+        for entity in cue_entities(probe.slots()) {
+            let asked = entity_questions(snapshot, scope, entity, 1)
+                .map_err(|error| ResidentSpaceRecordsError::SearchIndex(error.to_string()))?;
+            if !asked.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn supports_facts(&self) -> bool {
@@ -46,7 +64,7 @@ impl StatementScorer for QuestionSubjectScorer {
         if bucket != StatementBucket::GeneratedQuestions {
             return Ok(Vec::new());
         }
-        let entities = cue_entities(query);
+        let entities = cue_entities(query.slots());
         if entities.is_empty() {
             return Ok(Vec::new());
         }
@@ -83,9 +101,9 @@ impl StatementScorer for QuestionSubjectScorer {
 }
 
 /// The distinct entities the cue's subjects resolved to.
-fn cue_entities(query: &StatementScoreQuery<'_, '_>) -> Vec<EntityId> {
+fn cue_entities(slots: &RecallSlots) -> Vec<EntityId> {
     let mut entities = Vec::new();
-    for subject in query.slots().subjects() {
+    for subject in slots.subjects() {
         if let SlotResolution::Resolved(entity) = subject.entity() {
             if !entities.contains(entity) {
                 entities.push(*entity);

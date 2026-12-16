@@ -411,11 +411,44 @@ impl DerivedStatementHit {
     }
 }
 
+/// What a statement lane sees when a recall decides whether to admit it:
+/// the cue's resolved slots and, when the recall reads a generation, that
+/// generation's snapshot.
+pub struct StatementLaneProbe<'a> {
+    slots: &'a RecallSlots,
+    generation: Option<(&'a redb::ReadTransaction, RowScope)>,
+}
+
+impl<'a> StatementLaneProbe<'a> {
+    pub fn new(
+        slots: &'a RecallSlots,
+        generation: Option<(&'a redb::ReadTransaction, RowScope)>,
+    ) -> Self {
+        Self { slots, generation }
+    }
+
+    /// The cue's slots, with the entities its subjects resolved to.
+    pub fn slots(&self) -> &RecallSlots {
+        self.slots
+    }
+
+    /// The snapshot and scope of the generation the recall reads.
+    pub fn generation(&self) -> Option<(&'a redb::ReadTransaction, RowScope)> {
+        self.generation
+    }
+}
+
 pub trait StatementScorer: Send + Sync {
     fn score(
         &self,
         query: &mut StatementScoreQuery<'_, '_>,
     ) -> Result<Vec<RankedItem>, QueryExecutionError>;
+
+    /// Whether the lane can contribute candidates to this recall. A lane that
+    /// cannot takes no share of the statement allowance and runs no work.
+    fn admits(&self, _probe: &StatementLaneProbe<'_>) -> Result<bool, QueryExecutionError> {
+        Ok(true)
+    }
 
     fn supports_facts(&self) -> bool {
         true
@@ -628,20 +661,25 @@ impl<'a> StatementLanes<'a> {
         Ok(())
     }
 
+    /// Shares the statement allowance among the lanes `probe` shows can
+    /// contribute; every other lane is left out of the recall.
     pub fn admit(
         &self,
         budgets: StatementKindBudgets,
+        probe: &StatementLaneProbe<'_>,
     ) -> RecallResult<Vec<AdmittedStatementLane<'_, 'a>>> {
         if self.lanes.is_empty() {
             return Err(QueryExecutionError::InvalidRecallPlan);
         }
         enforce_ceiling(self.lanes.len() as u64, STATEMENT_CANDIDATES)?;
-        let counts = BUCKETS.map(|bucket| {
-            self.lanes
-                .iter()
-                .filter(|lane| lane.supports(bucket))
-                .count() as u64
-        });
+        let mut eligible = Vec::with_capacity(self.lanes.len());
+        for lane in &self.lanes {
+            if lane.scorer.scorer().admits(probe)? {
+                eligible.push(lane);
+            }
+        }
+        let counts = BUCKETS
+            .map(|bucket| eligible.iter().filter(|lane| lane.supports(bucket)).count() as u64);
         let demand = counts.map(|count| {
             if count == 0 {
                 StatementWork::default()
@@ -651,9 +689,8 @@ impl<'a> StatementLanes<'a> {
         });
         let budgets = budgets.redistribute(demand[0], demand[1], demand[2]);
         let mut assigned = [0; BUCKETS.len()];
-        Ok(self
-            .lanes
-            .iter()
+        Ok(eligible
+            .into_iter()
             .filter_map(|lane| {
                 let shares = std::array::from_fn(|index| {
                     let kind = BUCKETS[index];
@@ -1941,13 +1978,17 @@ mod tests {
     #[test]
     fn statement_lane_budget_is_shared_and_bounded() {
         let mut lanes = StatementLanes::default();
+        let slots = RecallSlots::unbound(RowPredicateSummary::Unfiltered);
+        let probe = StatementLaneProbe::new(&slots, None);
         for (index, tag) in ["first", "second", "third"].into_iter().enumerate() {
             lanes
                 .add(StatementLane::new(&UnusedScorer, tag, None))
                 .unwrap();
             let count = index as u64 + 1;
             for total in [0, 1, 2, 7, STATEMENT_CANDIDATES] {
-                let admitted = lanes.admit(StatementKindBudgets::new(total)).unwrap();
+                let admitted = lanes
+                    .admit(StatementKindBudgets::new(total), &probe)
+                    .unwrap();
                 assert_eq!(admitted.len() as u64, count.min(total));
                 assert_eq!(
                     admitted

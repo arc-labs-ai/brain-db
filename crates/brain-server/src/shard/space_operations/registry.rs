@@ -1014,8 +1014,10 @@ impl<J: LaneWork> SpaceRegistry<J> {
                     return Err(owner_faulted());
                 }
                 OpenTurn::RepairFaulted(detail) => {
+                    // Every caller of a repair-faulted space gets the answer
+                    // the open that latched the fault gave.
                     tracing::debug!(detail = %detail, "space refused: its repair faulted");
-                    return Err(owner_faulted());
+                    return Err(unavailable(detail));
                 }
                 OpenTurn::Closing => {
                     return Err(OpError::Internal(
