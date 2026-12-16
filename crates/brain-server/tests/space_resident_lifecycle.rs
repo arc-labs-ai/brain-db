@@ -2062,7 +2062,7 @@ fn assert_symbolic_speaker_recall(fixture: &Fixture, published: &Published) {
                     identity.space(),
                     authored,
                     text,
-                    Some(author),
+                    context.creator(),
                 )
                 .unwrap();
         }
