@@ -156,7 +156,7 @@ impl PropositionLink {
         } else {
             parent.cite_fact_link(FactLinkKind::Proposition, reference, path);
         }
-        if let Some(child) = child {
+        if let Some(child) = child.filter(|_| slot.suspends_assertion()) {
             if let CandidateOutcome::Decoded(child) = &mut candidates[child].outcome {
                 child.mark_nested();
             }

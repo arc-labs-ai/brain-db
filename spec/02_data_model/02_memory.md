@@ -148,8 +148,12 @@ value kinds and cardinality within the fixed structural constraints.
 `modality` is one of `actual`, `possible`, `expected`, `intended`,
 `scheduled`, `recommended`, `desired`, `required`, `permitted` and `counterfactual`.
 Conditions and recurrence are independent. `recurrence` is `single` or
-`recurring`. `nested` marks embedded content and keeps it distinguishable
-from the assertion reporting it.
+`recurring`. `nested` marks a proposition the source does not assert on its
+own and keeps it distinguishable from the assertion framing it: another
+assertion's content (what is said, believed, wanted or asked) or condition,
+and a reason given inside nested content. Being a link target does not nest
+an assertion; a fact the source states keeps its own assertion when another
+assertion gives it as a reason.
 
 The attribution chain runs from the claim's origin toward the source
 creator. Each step has an `agent` (entity, literal, creator, audience,

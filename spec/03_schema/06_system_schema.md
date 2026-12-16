@@ -51,7 +51,8 @@ Fillers carry supported values and their provenance. Structured time can carry
 precision, zone and an anchor to another assertion. A structured quantity
 preserves its value or range, unit, property, `of` target, `subset_of` link,
 approximation and source spans. A nested assertion contributes to its parent's
-meaning through content, reason or condition.
+meaning as its content or condition, or as a reason within one. An assertion
+given as the reason for a fact the speaker states is not nested.
 
 ## 3. User extension and precedence
 

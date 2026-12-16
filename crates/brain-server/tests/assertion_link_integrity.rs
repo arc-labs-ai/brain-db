@@ -172,20 +172,30 @@ fn assert_links(view: &AssertionInspectView, memory: MemoryId) {
     ) else {
         panic!("{parent:?}")
     };
-    for (filler, slot, target, text) in [
+    // Reported content and a condition are not asserted on their own; the reason
+    // given for the report is.
+    for (filler, slot, target, text, nested) in [
         (
             content_role,
             StructuralSlot::Content,
             content,
             "pressure rose",
+            true,
         ),
         (
             condition_role,
             StructuralSlot::Condition,
             condition,
             "the valve shut",
+            true,
         ),
-        (reason_role, StructuralSlot::Reason, reason, "airflow fell"),
+        (
+            reason_role,
+            StructuralSlot::Reason,
+            reason,
+            "airflow fell",
+            false,
+        ),
     ] {
         assert_eq!(filler.slot, slot);
         assert_eq!(
@@ -194,7 +204,7 @@ fn assert_links(view: &AssertionInspectView, memory: MemoryId) {
         );
         assert_eq!(filler.citation, Citation::Span(quote(VALID, text)));
         assert_eq!(target.text.as_ref(), text);
-        assert!(target.nested);
+        assert_eq!(target.nested, nested, "{text}");
     }
     assert_eq!(reason_role.purpose, Some(false));
     assert_admission(

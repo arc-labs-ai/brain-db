@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionReason, AssertionId, DerivationError, DerivationKey, FactLinkKind, SchemaGenerationId,
-    MAX_DERIVATION_CANDIDATES,
+    AdmissionReason, AssertionId, DerivationError, DerivationKey, FactLinkKind, PropositionLink,
+    SchemaGenerationId, MAX_DERIVATION_CANDIDATES,
 };
 use brain_core::nodes::{
     Assertion, AssertionTimeBounds, CitedValue, Quantity, QuantityUnit, QuantityValue,
@@ -162,9 +162,16 @@ fn slotted_fillers(row: &Assertion) -> impl Iterator<Item = (StructuralSlot, &Ci
         )
 }
 
-pub fn proposition_targets(row: &Assertion) -> impl Iterator<Item = u32> + '_ {
-    slotted_fillers(row).filter_map(|(slot, filler)| match filler.value {
-        Value::Assertion(target) if slot.embeds_proposition() => Some(target.ordinal()),
+pub fn proposition_links(
+    parent: u32,
+    row: &Assertion,
+) -> impl Iterator<Item = PropositionLink> + '_ {
+    slotted_fillers(row).filter_map(move |(slot, filler)| match filler.value {
+        Value::Assertion(target) if slot.embeds_proposition() => Some(PropositionLink {
+            parent,
+            slot,
+            child: target.ordinal(),
+        }),
         _ => None,
     })
 }

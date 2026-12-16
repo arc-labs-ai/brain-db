@@ -317,7 +317,7 @@
             "which_condition",
             "which_quantity"
           ],
-          "description": "Point to the linked fact's id. This fact corrects the target, is an exception to it, replaces it, is part of it, or supplies evidence for it (corrects, exception_to, instead_of, part_of, supports). Use subset_of from a measured subset to its total. For nested propositions use content for what is conveyed, condition for when the fact applies, or reason for why it holds. Use content_of from the nested content to its parent. Use whether for a yes/no question or which_<slot> for a question asking for that slot's value in the target proposition."
+          "description": "Point to the linked fact's id. This fact corrects the target, is an exception to it, replaces it, is part of it, or supplies evidence for it (corrects, exception_to, instead_of, part_of, supports). Use subset_of from a measured subset to its total. Use content for a proposition this fact conveys, believes, wants or asks and condition for when this fact applies; those propositions are nested under this fact. Use reason for why this fact holds; a reason the speaker states remains its own fact. Use content_of from the nested content to its parent. Use whether for a yes/no question or which_<slot> for a question asking for that slot's value in the target proposition."
         },
         "target": {
           "type": "string"

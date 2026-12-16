@@ -117,7 +117,8 @@ pub struct AssertionParts {
     /// - Legal filing "The affidavit supports the claim" → `links=[supports(claim)]`.
     pub links: Vec<Link>,
 
-    /// Whether this assertion only supplies content, reason, or condition and cannot stand alone.
+    /// Whether this assertion is not asserted on its own: it is another assertion's content or
+    /// condition, or a reason inside one.
     ///
     /// - Email "Mia says the gate failed" → `nested=true for gate failure`.
     /// - System event "Gate failed" → `nested=false for gate failure`.

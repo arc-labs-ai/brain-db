@@ -466,10 +466,14 @@ Admission evaluates a fact on its own evidence and required fields. If a fact
 link has a missing, rejected or invalid target, Brain keeps an independently
 valid fact and discards the link. The admission receipt records
 `invalid_fact_link` at the authored link field. The same rule applies when
-proposition links are authored child-to-parent with `content_of`. Brain stores
-successfully linked propositions as nested under their parent. When the last
-embedding link is lost, an independently valid composed proposition is
-published on its own. Explicitly nested native candidates retain their nesting.
+proposition links are authored child-to-parent with `content_of`. Admission
+nests a successfully linked proposition that fills its parent's content or
+condition, and a proposition that fills the reason of a nested parent. A
+proposition that fills the reason of an asserted parent stays asserted, with
+its own statement and occurrence. When the last nesting link is lost, an
+independently valid composed proposition is published on its own. Explicitly
+nested native candidates retain their nesting, and their reasons are nested
+with them.
 Multiple cited propositions may fill content alongside a literal content
 filler. A required reference, such as an assertion time anchor, still has to
 resolve for its fact to be admitted.

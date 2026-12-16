@@ -6,10 +6,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition, AdmitReceiptRow,
-    AssertionCandidate, AssertionId, AssertionSetRows, CandidateOutcome, CandidateRef,
-    CandidateSourceRole, DerivationAttemptContext, DerivationError, DerivationGeneration,
-    DerivationKey, DerivationReceipt, FactLinkKind, SchemaGenerationId, StageState,
+    nested_ordinals, AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition,
+    AdmitReceiptRow, AssertionCandidate, AssertionId, AssertionSetRows, CandidateOutcome,
+    CandidateRef, CandidateSourceRole, DerivationAttemptContext, DerivationError,
+    DerivationGeneration, DerivationKey, DerivationReceipt, FactLinkKind, SchemaGenerationId,
+    StageState,
 };
 use brain_core::nodes::relation::{OpenRelationLabel, RelationQualification};
 use brain_core::nodes::{
@@ -4012,17 +4013,24 @@ impl SpaceDerivation {
         if let Some(error) = resolver.error.take() {
             return Err(error);
         }
-        let mut nested: std::collections::BTreeSet<_> = bound
-            .values()
-            .flat_map(|row| admission_graph::proposition_targets(row.assertion()))
-            .collect();
+        let mut nested = nested_ordinals(
+            candidates
+                .iter()
+                .filter(|row| {
+                    matches!(&row.outcome, CandidateOutcome::Decoded(candidate) if candidate.explicitly_nested())
+                })
+                .map(|row| row.ordinal),
+            bound.iter().flat_map(|(&ordinal, row)| {
+                admission_graph::proposition_links(ordinal, row.assertion())
+            }),
+        );
         for row in candidates {
             let CandidateOutcome::Decoded(candidate) = &row.outcome else {
                 continue;
             };
             if let Some(admitted) = bound.get_mut(&row.ordinal) {
                 // An independently supported fact is published on its own when its embedding link is lost.
-                admitted.set_nested(nested.remove(&row.ordinal) || candidate.explicitly_nested());
+                admitted.set_nested(nested.remove(&row.ordinal));
             } else {
                 // An inverse link belongs to the child that authored it.
                 for (kind, target) in candidate.fact_link_targets() {

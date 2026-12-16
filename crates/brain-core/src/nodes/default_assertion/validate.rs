@@ -261,6 +261,15 @@ impl StructuralSlot {
         matches!(self, Self::Content | Self::Condition | Self::Reason)
     }
 
+    /// Whether a proposition filling this slot is asserted only through its parent.
+    ///
+    /// Content is what someone says, believes, wants or asks, and a condition is when the
+    /// parent applies; neither is stated as fact. A reason the speaker gives is.
+    #[must_use]
+    pub const fn suspends_assertion(self) -> bool {
+        matches!(self, Self::Content | Self::Condition)
+    }
+
     #[must_use]
     pub const fn allows(self, value: &Value) -> bool {
         use Value::{Assertion, Entity, Literal, Quantity, Time};

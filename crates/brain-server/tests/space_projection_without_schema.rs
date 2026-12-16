@@ -29,7 +29,9 @@ use brain_core::nodes::{AudienceMember, CreatedAt, SourceContext, SourceContextP
 use brain_core::time::{CivilDateTime, TimePoint, TimePrecision};
 use brain_metadata::statement_vector_count;
 use brain_metadata::tables::predicate::PREDICATES_BY_SCOPE_TABLE;
+use brain_metadata::tables::scope::RowScope;
 use brain_metadata::SpaceWork;
+use brain_metadata::{OccurrenceProjection, MAX_OCCURRENCE_LOOKUP};
 use brain_protocol::{
     EncodeRequest, GenericRelationView, RecallRequest, RecallResponseFrame, RecallScopeWire,
     RelationListFromRequest, RelationView, RequestBody, ResponseBody, RetrieverNameWire,
@@ -295,6 +297,33 @@ fn statement_vectors(data: &Path, space: Space, scratch: &Path) -> u64 {
     statement_vector_count(&txn).expect("count durable statement vectors")
 }
 
+/// The ordinals of `memory`'s assertions witnessing `entity` as an occurrence
+/// in the stopped generation of `space`.
+fn occurrence_ordinals(
+    data: &Path,
+    space: Space,
+    scratch: &Path,
+    memory: u128,
+    entity: [u8; 16],
+) -> Vec<u32> {
+    let (identity, records) = active_records(data, space, Some(scratch));
+    let db = open_copy(&records, scratch).expect("copy generation records");
+    let txn = db.read_txn().expect("read copied generation records");
+    let memory = brain_core::MemoryId::from_raw(memory);
+    let scope = RowScope::new(memory.namespace(), identity.space());
+    let entity = brain_core::EntityId::from_bytes(entity);
+    let mut ordinals: Vec<u32> =
+        OccurrenceProjection::lookup(&txn, scope, entity, MAX_OCCURRENCE_LOOKUP)
+            .expect("read occurrences")
+            .into_iter()
+            .filter(|(origin, _)| origin.key().memory_id() == memory)
+            .map(|(origin, _)| origin.ordinal())
+            .collect();
+    ordinals.sort_unstable();
+    ordinals.dedup();
+    ordinals
+}
+
 /// Each open predicate qname `space`'s records file binds, with the space
 /// it is bound in.
 fn open_predicate_bindings(data: &Path, space: Space, scratch: &Path) -> Vec<([u8; 16], String)> {
@@ -551,8 +580,8 @@ fn tournament_fact(
 }
 
 /// The five facts a model composed for [`TOURNAMENT_TURN`]: a greeting to the
-/// audience, an unresolved evaluation, the win (nested as the reason of the
-/// excitement), taking part in the tournament, and the excitement. Subject
+/// audience, an unresolved evaluation, the win (also linked as the reason of
+/// the excitement), taking part in the tournament, and the excitement. Subject
 /// and object of the win and of taking part are each given twice, as the
 /// verbatim surface and as the referent resolved from context.
 fn tournament_facts() -> Vec<Value> {
@@ -671,8 +700,9 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_only_a_
     let (nate, _) = client.extracted_entity(PEOPLE, CREATOR).await;
     let (joanna, _) = client.extracted_entity(PEOPLE, AUDIENCE).await;
 
-    // Taking part and the excitement are statements about Nate with their
-    // resolved objects; the nested win, the unresolved evaluation and the
+    // The win, taking part and the excitement are statements about Nate with
+    // their resolved objects: the win is stated by Nate even though the
+    // excitement gives it as its reason. The unresolved evaluation and the
     // object-less greeting are not.
     let mut listed: Vec<_> = statements(&mut client, PEOPLE)
         .await
@@ -709,6 +739,12 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_only_a_
                 text(RESOLVED_WIN),
                 StatementKindWire::Fact
             ),
+            (
+                "win".to_owned(),
+                nate,
+                text(RESOLVED_TOURNAMENT),
+                StatementKindWire::Event
+            ),
         ]
     );
 
@@ -730,4 +766,12 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_only_a_
     );
     drop(client);
     server.stop().await;
+
+    // The win (ordinal 3) is an occurrence of Nate alongside the greeting,
+    // taking part and the excitement.
+    let scratch = tempfile::tempdir().expect("scratch for the records copy");
+    assert_eq!(
+        occurrence_ordinals(data.path(), PEOPLE, scratch.path(), encoded.memory_id, nate),
+        [1, 3, 4, 5]
+    );
 }

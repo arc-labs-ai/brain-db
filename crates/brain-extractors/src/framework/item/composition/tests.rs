@@ -603,6 +603,74 @@ fn compose_keeps_self_supported_facts_when_link_targets_are_rejected_or_missing(
     assert!(child.parts().nested);
 }
 
+fn nested_flags(text: &str, document: Value) -> Vec<bool> {
+    let output = fixture(text, document);
+    assert!(rejections(&output).is_empty(), "{output:?}");
+    output
+        .as_slice()
+        .iter()
+        .map(|row| match &row.outcome {
+            CandidateOutcome::Decoded(candidate) => candidate.parts().nested,
+            CandidateOutcome::Rejected(_) => panic!("{output:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_stated_fact_another_fact_gives_as_its_reason_stays_asserted() {
+    let mut win = fact("I won my first video game tournament last week");
+    win["id"] = json!("win");
+    let mut excite = fact("so exciting");
+    excite["links"] = json!([{"relation": "reason", "target": "win"}]);
+    assert_eq!(
+        nested_flags(
+            "I won my first video game tournament last week - so exciting!",
+            json!({"assertions": [win, excite]}),
+        ),
+        [false, false]
+    );
+}
+
+#[test]
+fn reported_believed_and_conditional_complements_stay_nested() {
+    for (relation, text, frame, complement) in [
+        (
+            "content",
+            "Lee says the lift works",
+            "Lee says",
+            "the lift works",
+        ),
+        (
+            "content",
+            "Ana believes the lift works",
+            "Ana believes",
+            "the lift works",
+        ),
+        (
+            "condition",
+            "if the lift works we ride",
+            "we ride",
+            "the lift works",
+        ),
+        (
+            "whether",
+            "Ana asked whether the lift works",
+            "Ana asked",
+            "the lift works",
+        ),
+    ] {
+        let mut parent = fact(frame);
+        let mut child = fact(complement);
+        child["id"] = json!("child");
+        parent["links"] = json!([{"relation": relation, "target": "child"}]);
+        assert_eq!(
+            nested_flags(text, json!({"assertions": [parent, child]})),
+            [false, true],
+            "{relation}: {text}"
+        );
+    }
+}
+
 #[test]
 fn compose_admits_every_nested_relation_alongside_cited_literal_content() {
     for (relation, question, slot) in [

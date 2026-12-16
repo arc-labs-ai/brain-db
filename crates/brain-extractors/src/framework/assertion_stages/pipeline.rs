@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use brain_core::derivation_timing::{self, InFlight};
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDiagnostic, AnsweredQuestions, ComposeWindowFailure, FOLLOWUP_COMPOSE_WINDOW,
-    MAX_COMPOSE_WINDOWS,
+    nested_ordinals, AdmissionDiagnostic, AnsweredQuestions, ComposeWindowFailure, PropositionLink,
+    FOLLOWUP_COMPOSE_WINDOW, MAX_COMPOSE_WINDOWS,
 };
 use futures_lite::future::or;
 use unicode_normalization::UnicodeNormalization;
@@ -376,23 +376,32 @@ pub async fn compose_windows<F: Future<Output = ()>>(
             },
         ]));
     }
-    let nested: HashSet<_> = merged
-        .rows
-        .iter()
-        .filter_map(|row| match &row.outcome {
-            CandidateOutcome::Decoded(candidate) => Some(candidate),
+    let decoded = || {
+        merged.rows.iter().filter_map(|row| match &row.outcome {
+            CandidateOutcome::Decoded(candidate) => Some((row.ordinal, candidate)),
             CandidateOutcome::Rejected(_) => None,
         })
-        .flat_map(|candidate| {
-            candidate.fields().filter_map(|field| match field.value() {
-                CandidateSlot::Assertion {
-                    target: CandidateRef::Local(id),
-                    ..
-                } if field.slot().embeds_proposition() => Some(*id),
-                _ => None,
-            })
-        })
-        .collect();
+    };
+    let nested = nested_ordinals(
+        decoded()
+            .filter(|(_, candidate)| candidate.parts().nested)
+            .map(|(ordinal, _)| ordinal),
+        decoded().flat_map(|(parent, candidate)| {
+            candidate
+                .fields()
+                .filter_map(move |field| match field.value() {
+                    CandidateSlot::Assertion {
+                        target: CandidateRef::Local(child),
+                        ..
+                    } if field.slot().embeds_proposition() => Some(PropositionLink {
+                        parent,
+                        slot: field.slot(),
+                        child: *child,
+                    }),
+                    _ => None,
+                })
+        }),
+    );
     for row in &mut merged.rows {
         if nested.contains(&row.ordinal) {
             if let CandidateOutcome::Decoded(candidate) = &mut row.outcome {
