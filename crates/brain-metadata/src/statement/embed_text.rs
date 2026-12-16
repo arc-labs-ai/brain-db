@@ -142,7 +142,7 @@ mod tests {
     use crate::entity::ops::entity_put_named;
     use crate::schema::predicate::predicate_intern_or_get;
     use crate::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
-    use crate::{DeclScope, MetadataDb, RowScope};
+    use crate::{DeclScope, RowScope};
     use brain_core::{
         Entity, EntityId, EntityType, EvidenceRef, ExtractorId, MemoryId, NamespaceId, Polarity,
         SessionId, StatementId, StatementKind, TrustTier, WriterChannel,
