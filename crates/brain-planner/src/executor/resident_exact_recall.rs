@@ -2514,17 +2514,17 @@ impl ResidentSpaceUse {
                             occurrence_deadline,
                             pipeline.graph_budget,
                         ),
-                    let graph_seeds: Vec<_> = occurrences
-                        .seed_memories()
-                        .iter()
-                        .map(|id| id.raw())
-                        .collect();
                         &ranks,
                         &by_memory,
                         &weigher,
                         &mut payload_keys,
                         trace.as_mut(),
                     )?;
+                    let graph_seeds: Vec<_> = occurrences
+                        .seed_memories()
+                        .iter()
+                        .map(|id| id.raw())
+                        .collect();
                     let (occurrence, promotions) = occurrences.merge(
                         &mut ranks,
                         pipeline.fusion.candidates() as usize,
@@ -2575,13 +2575,13 @@ impl ResidentSpaceUse {
                             }
                         }
                         ranks = admitted_ranks;
-                        metrics.diagnostics.graph_seed_ids = graph_seeds;
                     }
                     let mut graph_elapsed = Duration::ZERO;
                     if let (Some(metrics), Some(budget), Some(start)) =
                         (&mut metrics, pipeline.graph_budget, graph_start)
                     {
                         graph_elapsed = start.elapsed();
+                        metrics.diagnostics.graph_seed_ids = graph_seeds;
                         if slots.has_structured_match() {
                             metrics.record(
                                 ObservedOperator::GraphExpand,
