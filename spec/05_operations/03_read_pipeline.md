@@ -17,9 +17,17 @@ available and whether it is `truncated`. A write still extracting can return
 available sections and `pending` section names. Vector data requires
 `include: ["vector"]`.
 
+The statements section lists every statement the memory evidences that a
+read can still return, each with its `state`: current, superseded, contested,
+stale and unsupported claims are listed, never hidden; tombstoned, voided and
+retracted claims are excluded. Its `total` is the memory's `counts.statements`
+in MEMORY_LIST, and the same claims GET `/v1/statements` reports for the
+memory.
+
 Pass `as_of` as a record-time Unix nanosecond timestamp to inspect statements,
-relations and links at that time. Brain resolves statements by record time
-and rewinds relation and link changes from the same read snapshot. Other
+relations and links at that time. The statements section then lists the
+claims recorded by `as_of`, a claim displaced after `as_of` reported
+`current`, and rewinds relation and link changes from the same read snapshot. Other
 sections report the available anatomy. A time before memory creation, after
 request time or before the retained history coverage returns
 `InvalidArgument` on `as_of`.

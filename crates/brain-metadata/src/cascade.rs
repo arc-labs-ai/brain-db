@@ -2174,6 +2174,84 @@ pub mod statement_cascade_overflow_tests {
         assert_statement_counts(&db, identity, &memories, |i| u64::from(i == 0));
     }
 
+    /// A memory's inspected statements are the same set its anatomy count
+    /// covers: displaced claims (superseded, contested, stale, unsupported)
+    /// are listed with their state, withdrawn claims are not.
+    #[test]
+    fn inspected_statements_match_the_memory_count_in_every_lifecycle_state() {
+        use crate::statement::evidence::read_memory_statements_page;
+        use crate::statement::resolve::currency_byte;
+        use crate::tables::read_memory_counts;
+
+        let (_dir, db, identity, memories, current) = count_fixture(2);
+        let memory = memories[0];
+        let base = statement_row(&db, current);
+        let recorded_at = base.extracted_at_unix_nanos;
+        let variant = |currency: u8, tombstoned: u8, invalidated: Option<u64>| {
+            let mut row = base.clone();
+            row.statement_id_bytes = StatementId::new().to_bytes();
+            row.currency = currency;
+            row.tombstoned = tombstoned;
+            row.record_invalidated_at_unix_nanos = invalidated;
+            row
+        };
+        let displaced_at = Some(recorded_at + 1);
+        let mut superseded = variant(currency_byte::SUPERSEDED, 0, displaced_at);
+        superseded.superseded_by_bytes = Some(current.to_bytes());
+        let listed = [
+            superseded,
+            variant(currency_byte::CONTESTED, 0, displaced_at),
+            variant(currency_byte::STALE, 0, None),
+            variant(currency_byte::UNSUPPORTED, 0, None),
+        ];
+        let withdrawn = [
+            variant(currency_byte::RETRACTED, 0, displaced_at),
+            variant(currency_byte::VOIDED, 0, displaced_at),
+            variant(currency_byte::CURRENT, 1, None),
+        ];
+        let txn = db.statement_write_txn().unwrap();
+        for row in listed.iter().chain(&withdrawn) {
+            txn.open_statement_rows_mut()
+                .unwrap()
+                .put_graph_row(&row.statement_id_bytes, row)
+                .unwrap();
+            txn.set_statement_evidence(row, memory.to_be_bytes(), true)
+                .unwrap();
+        }
+        txn.commit().unwrap();
+
+        let txn = db.read_txn().unwrap();
+        let counted = read_memory_counts(&txn, test_scope(), identity, identity, memory)
+            .unwrap()
+            .statements();
+        let (rows, total) =
+            read_memory_statements_page(&txn, test_scope(), memory, u64::MAX, 200).unwrap();
+        assert_eq!(total, 1 + listed.len() as u64);
+        assert_eq!(total, counted, "inspect total equals the list count");
+        let ids: std::collections::HashSet<_> = rows.iter().map(|row| row.id.to_bytes()).collect();
+        assert!(ids.contains(&current.to_bytes()));
+        for row in &listed {
+            assert!(
+                ids.contains(&row.statement_id_bytes),
+                "displaced claim listed"
+            );
+        }
+        for row in &withdrawn {
+            assert!(
+                !ids.contains(&row.statement_id_bytes),
+                "withdrawn claim hidden"
+            );
+        }
+
+        let (page, paged_total) =
+            read_memory_statements_page(&txn, test_scope(), memory, u64::MAX, 2).unwrap();
+        assert_eq!((page.len(), paged_total), (2, total));
+        let (before, none) =
+            read_memory_statements_page(&txn, test_scope(), memory, recorded_at - 1, 200).unwrap();
+        assert!(before.is_empty());
+        assert_eq!(none, 0, "nothing was recorded before the extraction");
+    }
+
     #[test]
     fn memories_count_statements_remove() {
         use crate::tables::{read_memory_counts, recount_memory_counts, MemoryCountError};

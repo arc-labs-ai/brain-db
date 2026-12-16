@@ -273,6 +273,68 @@ pub fn read_statement_evidence_page(
     Ok((rows, page.total()))
 }
 
+/// The statements a memory evidences that a read can still return, recorded
+/// by `as_of`, newest record first, with their exact count.
+///
+/// Every readable lifecycle state is included — current, superseded,
+/// contested, stale and unsupported — so a caller reports each row with its
+/// state rather than hiding displaced claims. Tombstoned, voided and
+/// retracted claims are excluded, as from every read. At the request time the
+/// count equals the memory's anatomy `statements` count.
+pub fn read_memory_statements_page(
+    txn: &ReadTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    as_of: u64,
+    limit: usize,
+) -> Result<(Vec<brain_core::Statement>, u64), StatementOpError> {
+    use crate::tables::statement::{
+        statement_from_metadata, OpenStatementRows, STATEMENTS_BY_EVIDENCE_TABLE,
+    };
+
+    let index = match txn.open_table(STATEMENTS_BY_EVIDENCE_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok((Vec::new(), 0)),
+        Err(error) => return Err(error.into()),
+    };
+    let statements = txn.open_statement_rows()?;
+    let key = |id| {
+        (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            memory.to_be_bytes(),
+            id,
+        )
+    };
+    let mut recorded = Vec::new();
+    for entry in index.range(key([0; 16])..=key([u8::MAX; 16]))? {
+        let (posting, _) = entry?;
+        let id = posting.value().3;
+        let row = statements
+            .get(id)?
+            .ok_or(StatementOpError::DecodeFailed)?
+            .value();
+        if row.scope() != scope {
+            return Err(StatementOpError::DecodeFailed);
+        }
+        if row.is_readable() && row.extracted_at_unix_nanos <= as_of {
+            recorded.push((row.extracted_at_unix_nanos, id));
+        }
+    }
+    let total = recorded.len() as u64;
+    recorded.sort_unstable_by(|left, right| right.cmp(left));
+    recorded.truncate(limit.min(200));
+    let mut rows = Vec::with_capacity(recorded.len());
+    for (_, id) in recorded {
+        let row = statements
+            .get(id)?
+            .ok_or(StatementOpError::DecodeFailed)?
+            .value();
+        rows.push(statement_from_metadata(&row).ok_or(StatementOpError::DecodeFailed)?);
+    }
+    Ok((rows, total))
+}
+
 // ---------------------------------------------------------------------------
 // Write helpers.
 //
