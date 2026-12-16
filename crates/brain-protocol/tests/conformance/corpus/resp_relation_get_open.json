@@ -89,7 +89,10 @@
           "relation_type": "brain:related_to",
           "open_label": {
             "text": "makes room for",
-            "definition": "reserves space for another person"
+            "definition": "reserves space for another person",
+            "role": {
+              "slot": "recipient"
+            }
           }
         },
         "chain_root": [

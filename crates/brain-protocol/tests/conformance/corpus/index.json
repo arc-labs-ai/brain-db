@@ -303,7 +303,7 @@
     "name": "resp_relation_list",
     "opcode": "0x01D4",
     "kind": "response",
-    "payload_len": 994
+    "payload_len": 1005
   },
   {
     "name": "resp_memory_list",
@@ -333,7 +333,7 @@
     "name": "resp_graph_fetch",
     "opcode": "0x01E3",
     "kind": "response",
-    "payload_len": 1288
+    "payload_len": 1299
   },
   {
     "name": "resp_plan",
@@ -1035,7 +1035,7 @@
     "name": "resp_relation_get_open",
     "opcode": "0x01D1",
     "kind": "response",
-    "payload_len": 796
+    "payload_len": 817
   },
   {
     "name": "resp_relation_supersede",
@@ -1059,7 +1059,7 @@
     "name": "resp_relation_traverse",
     "opcode": "0x01D6",
     "kind": "response",
-    "payload_len": 914
+    "payload_len": 925
   },
   {
     "name": "req_statement_get",

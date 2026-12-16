@@ -843,13 +843,19 @@ Opaque rkyv-encoded `BTreeMap<String, StatementValueWire>`. Schema enforces the 
 #### `RelationView` — read-side projection
 
 The generic form identifies a directed edge by the source assertion ID and
-edge ordinal. It carries a structural destination slot and the open predicate
+edge ordinal. It carries the target's participant `slot` (`object`,
+`recipient`, `participant`, `origin`, `destination`, `location` or
+`qualifier`), an optional `role` naming it (a qualifier's label, always
+present for `qualifier`, or the bound schema role), and the open predicate
 sense (`base_form`, `definition`, `lang`). The typed form identifies the edge
 by its relation ID and carries the canonical relation type qname. For a typed
 assertion projection, this qname comes from the active declaration and the
 view retains the originating assertion ID. An authored typed edge without an
 assertion has no assertion origin. A direct open edge uses the typed identity
 with `relation_type: "brain:related_to"` and `open_label: {text, definition}`.
+An assertion-projected `related_to` edge adds `role: {slot, name?}` to its
+`open_label`, with the generic form's slot values; `name` is required for
+`qualifier`.
 
 The typed form's relation fields are as follows.
 
@@ -908,8 +914,10 @@ Semantics:
    `definition` and uses `brain:related_to` without interning a type. The
    relation identity includes an `open_label` map containing `text` (the
    supplied surface) and `definition`. Each field accepts up to 256 UTF-8
-   bytes. Open edges keep the supplied endpoint order. An explicit
-   `brain:related_to` without a definition uses the symmetric declaration.
+   bytes. `brain:related_to` is symmetric: an open edge keeps the supplied
+   endpoint order and is traversable from either endpoint, and the same label
+   in the other direction is a separate relation. An explicit
+   `brain:related_to` without a definition is stored in canonical order.
 2. Validate `from_entity` / `to_entity` exist. → `ENTITY_NOT_FOUND`.
 3. Validate **type-signature** (schema-declared types only): `from_entity.entity_type` and `to_entity.entity_type` match the relation's declared `from_type` / `to_type`. → `ENTITY_TYPE_MISMATCH`. The generic type accepts either endpoint type.
 4. Validate **cardinality**. Only schema-declared types carry an enforceable cardinality contract. For declared `one_to_one` / `one_to_many` / `many_to_one`, the server checks existing edges before inserting; violation → `CardinalityViolation` (0x0065). `brain:related_to` is many-to-many.
@@ -1080,7 +1088,7 @@ pub struct TraversalStepWire {
 
 The server returns a bounded breadth-first snapshot in one frame. Each step
 reports the stored endpoints and qualification, including on an incoming
-walk. Generic steps carry the destination slot and open predicate sense with
+walk. Generic steps carry the target's slot, role name and open predicate sense with
 their assertion origin and edge ordinal. A relation-type filter selects typed
 steps.
 
@@ -1101,7 +1109,7 @@ default graph expansion.
 
 | Relation label | Identity and origin |
 |---|---|
-| Generic | The destination `slot` and open predicate sense (`base_form`, `definition`, `lang`). The assertion origin identifies the source memory, generation and assertion ordinal. The edge ordinal distinguishes its projections. |
+| Generic | The target's participant `slot`, its optional `role` name, and the open predicate sense (`base_form`, `definition`, `lang`). The assertion origin identifies the source memory, generation and assertion ordinal. The edge ordinal distinguishes its projections. |
 | Typed | The canonical relation type qname. An assertion-derived typed edge retains the assertion origin. An explicitly authored edge may have no assertion origin. |
 
 All relation graph edges carry `polarity`, `modality` and `recurrence`.

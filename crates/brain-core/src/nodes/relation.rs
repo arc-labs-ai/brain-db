@@ -26,9 +26,9 @@ use crate::MemoryId;
 /// `from_type` / `to_type` constrain the endpoints to specific
 /// entity types. `None` accepts any entity type.
 ///
-/// `is_symmetric` triggers canonical from/to ordering at write time
-/// and dual-index population so reads from either endpoint
-/// find the relation.
+/// `is_symmetric` triggers dual-index population so reads from either
+/// endpoint find the relation, and canonical from/to ordering at write
+/// time for an edge without an open label.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelationType {
     pub id: RelationTypeId,
@@ -75,9 +75,16 @@ pub struct OpenRelationLabel {
     /// Chat “I made room for Imani” → `"reserved space for another person"`.
     /// Research note “S7 was subsampled from S5” → `"is a portion sampled from a larger specimen"`.
     pub definition: String,
+    /// The part the target entity plays in the assertion that projects the
+    /// edge. An authored edge has none: its target is the surface's object.
+    /// Chat “Mia moved from Lima to Quito” → `role={slot: destination}` on the edge to Quito.
+    /// Email “Ana is the lead at Vega” → `role={slot: qualifier, name: organization}` on the edge to Vega.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<RelationRole>,
 }
 
 impl OpenRelationLabel {
+    /// An authored open edge: the caller's surface and sense, no assertion role.
     pub fn new(text: String, definition: String) -> Result<Self, ValueError> {
         AssertionPredicate::new(
             text.as_str().into(),
@@ -88,7 +95,24 @@ impl OpenRelationLabel {
             PredicateResolution::Open,
             "",
         )?;
-        Ok(Self { text, definition })
+        Ok(Self {
+            text,
+            definition,
+            role: None,
+        })
+    }
+
+    /// An edge projected from an assertion: its predicate surface and sense,
+    /// and the role its target entity fills.
+    pub fn projected(
+        text: String,
+        definition: String,
+        role: RelationRole,
+    ) -> Result<Self, ValueError> {
+        Ok(Self {
+            role: Some(role),
+            ..Self::new(text, definition)?
+        })
     }
 }
 
@@ -100,7 +124,9 @@ impl OpenRelationLabel {
 /// respective layer's responsibility.
 ///
 /// `is_symmetric` carries the type's traversal rule on the row for
-/// fast reads. An open label retains the author's direction.
+/// fast reads. An open label retains the author's direction: a symmetric
+/// open edge is traversable from either endpoint and keeps its stored
+/// `from` and `to` in the order the label reads.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Relation {
     pub id: RelationId,
@@ -153,18 +179,32 @@ pub struct Relation {
     pub is_symmetric: bool,
 }
 
-/// The structural destination of an edge projected from an open assertion.
+/// The structural slot of an edge's target in the assertion that projects it.
+///
+/// These are the participant slots: every structural role except `subject`
+/// (the edge's source), `content` (a proposition) and `about` (unstructured
+/// topics), plus the `location` circumstance. An entity in any of them is
+/// linked to the assertion's entity subject; time, reason, manner, condition
+/// and quantity qualify the whole fact and link nothing.
+///
+/// - Chat "Mia moved from Lima to Quito" → `origin` (Lima), `destination` (Quito).
+/// - Ticket "Ana assigned INC-7 to Kai in the payments service" → `object`, `recipient`, `location`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[repr(u8)]
 pub enum GenericRelationSlot {
-    Object,
-    Recipient,
-    Participant,
-    Destination,
-    Location,
+    Object = 0,
+    Recipient = 1,
+    Participant = 2,
+    Destination = 3,
+    Location = 4,
+    Origin = 5,
+    /// A labelled qualifier; its label names the role.
+    Qualifier = 6,
 }
 
 impl GenericRelationSlot {
+    /// The participant slot a structural slot fills, if it links entities.
     #[must_use]
     pub const fn from_structural_slot(slot: StructuralSlot) -> Option<Self> {
         Some(match slot {
@@ -173,7 +213,16 @@ impl GenericRelationSlot {
             StructuralSlot::Participant => Self::Participant,
             StructuralSlot::Destination => Self::Destination,
             StructuralSlot::Location => Self::Location,
-            _ => return None,
+            StructuralSlot::Origin => Self::Origin,
+            StructuralSlot::Qualifiers => Self::Qualifier,
+            StructuralSlot::Subject
+            | StructuralSlot::Content
+            | StructuralSlot::About
+            | StructuralSlot::Time
+            | StructuralSlot::Reason
+            | StructuralSlot::Manner
+            | StructuralSlot::Condition
+            | StructuralSlot::Quantity => return None,
         })
     }
 
@@ -185,20 +234,119 @@ impl GenericRelationSlot {
             Self::Participant => StructuralSlot::Participant,
             Self::Destination => StructuralSlot::Destination,
             Self::Location => StructuralSlot::Location,
+            Self::Origin => StructuralSlot::Origin,
+            Self::Qualifier => StructuralSlot::Qualifiers,
+        }
+    }
+
+    /// The stored tag of the slot.
+    #[must_use]
+    pub const fn tag(self) -> u8 {
+        self as u8
+    }
+
+    /// The slot a stored tag names.
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        Some(match tag {
+            0 => Self::Object,
+            1 => Self::Recipient,
+            2 => Self::Participant,
+            3 => Self::Destination,
+            4 => Self::Location,
+            5 => Self::Origin,
+            6 => Self::Qualifier,
+            _ => return None,
+        })
+    }
+}
+
+/// Upper bound on a role name's UTF-8 bytes, the limit of a qualifier label.
+pub const MAX_RELATION_ROLE_NAME_BYTES: usize = 256;
+
+/// The part an edge's target entity plays in the assertion the edge projects:
+/// its participant slot and, when one names it, the role's name — the
+/// qualifier's label or the active schema role the filler is bound to.
+///
+/// - Chat "Mia moved from Lima to Quito" → `slot=destination` for Quito.
+/// - Email "Ana is the lead at Vega" → `slot=qualifier, name=organization` for Vega.
+/// - Clinical note "Dr. Ruiz prescribed insulin for Kai" under a declaration → `slot=recipient, name=patient` for Kai.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RelationRoleFields", into = "RelationRoleFields")]
+pub struct RelationRole {
+    slot: GenericRelationSlot,
+    name: Option<Box<str>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelationRoleFields {
+    slot: GenericRelationSlot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<Box<str>>,
+}
+
+impl TryFrom<RelationRoleFields> for RelationRole {
+    type Error = ValueError;
+
+    fn try_from(fields: RelationRoleFields) -> Result<Self, ValueError> {
+        Self::new(fields.slot, fields.name)
+    }
+}
+
+impl From<RelationRole> for RelationRoleFields {
+    fn from(role: RelationRole) -> Self {
+        Self {
+            slot: role.slot,
+            name: role.name,
         }
     }
 }
 
-/// The label of an open edge consists of its structural slot and predicate sense.
+impl RelationRole {
+    /// A qualifier role must be named; a name is nonblank text within
+    /// [`MAX_RELATION_ROLE_NAME_BYTES`], the rule its assertion label met.
+    pub fn new(slot: GenericRelationSlot, name: Option<Box<str>>) -> Result<Self, ValueError> {
+        match name.as_deref() {
+            None if slot == GenericRelationSlot::Qualifier => {
+                return Err(ValueError::EmptyText("qualifier role name"));
+            }
+            None => {}
+            Some(name) if name.trim().is_empty() => {
+                return Err(ValueError::EmptyText("relation role name"));
+            }
+            Some(name) if name.len() > MAX_RELATION_ROLE_NAME_BYTES => {
+                return Err(ValueError::Limit {
+                    field: "relation role name",
+                    limit: MAX_RELATION_ROLE_NAME_BYTES,
+                });
+            }
+            Some(_) => {}
+        }
+        Ok(Self { slot, name })
+    }
+
+    #[must_use]
+    pub const fn slot(&self) -> GenericRelationSlot {
+        self.slot
+    }
+
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+}
+
+/// The label of a generic edge: its target's role and the predicate sense.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GenericRelationLabel {
-    slot: GenericRelationSlot,
+    role: RelationRole,
     sense: AssertionPredicate,
 }
 
 impl GenericRelationLabel {
     pub fn new(
-        slot: GenericRelationSlot,
+        role: RelationRole,
         base_form: Box<str>,
         definition: Box<str>,
         lang: Box<str>,
@@ -212,12 +360,17 @@ impl GenericRelationLabel {
             PredicateResolution::Open,
             "",
         )?;
-        Ok(Self { slot, sense })
+        Ok(Self { role, sense })
+    }
+
+    #[must_use]
+    pub const fn role(&self) -> &RelationRole {
+        &self.role
     }
 
     #[must_use]
     pub const fn slot(&self) -> GenericRelationSlot {
-        self.slot
+        self.role.slot
     }
 
     #[must_use]

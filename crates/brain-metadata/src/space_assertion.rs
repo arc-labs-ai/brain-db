@@ -1,13 +1,11 @@
 //! An exact-space records generation holds one active assertion set per memory.
 
-use std::collections::HashSet;
-
 use brain_core::nodes::assertion_derivation::{AssertionRowRef, AssertionSetRows, StageState};
 use brain_core::nodes::relation::{
-    GenericRelation, GenericRelationLabel, GenericRelationSlot, RelationQualification,
+    GenericRelation, GenericRelationLabel, GenericRelationSlot, RelationQualification, RelationRole,
 };
 use brain_core::nodes::{
-    Assertion, AssertionTimeError, CitedValue, PredicateResolution, StructuralSlot, Value,
+    Assertion, AssertionTimeError, CitedValue, PredicateResolution, Role, StructuralSlot, Value,
     ValueError,
 };
 use brain_core::time::{Span, SpanError};
@@ -309,7 +307,72 @@ pub fn entity(filler: &CitedValue) -> Option<EntityId> {
     }
 }
 
-/// Open assertions emit one labelled edge for each distinct structural entity endpoint.
+/// An entity an assertion links to its entity subject, and the role it fills.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntityLink {
+    /// The position of the linking filler among the assertion's roles and
+    /// circumstances, which keys the edges the link projects.
+    pub ordinal: u32,
+    pub role: RelationRole,
+    pub entity: EntityId,
+}
+
+/// The entity subject of an assertion: its first entity `subject` filler.
+pub fn subject_entity(assertion: &Assertion) -> Option<EntityId> {
+    assertion.roles().iter().find_map(|role| match role {
+        Role::Subject(filler) => entity(filler),
+        _ => None,
+    })
+}
+
+/// Every distinct (role, entity) pair the assertion links to `subject`, in
+/// slot order: each entity filler of a participant slot (see
+/// [`GenericRelationSlot`]), named by its qualifier label or bound schema
+/// role. The subject itself is never its own link. This is the one rule for
+/// which roles link entities; generic edges and typed projections both read it.
+pub fn entity_links(
+    assertion: &Assertion,
+    subject: EntityId,
+) -> Result<Vec<EntityLink>, ValueError> {
+    let roles = assertion.roles().iter().map(|role| {
+        let label = match role {
+            Role::Qualifier { label, .. } => Some(label),
+            _ => None,
+        };
+        (role.slot(), label, role.filler())
+    });
+    let circumstances = assertion
+        .circumstances()
+        .iter()
+        .map(|circumstance| (circumstance.slot(), None, circumstance.filler()));
+    let mut links: Vec<EntityLink> = Vec::new();
+    for (ordinal, (slot, label, filler)) in roles.chain(circumstances).enumerate() {
+        let (Some(slot), Some(to)) = (
+            GenericRelationSlot::from_structural_slot(slot),
+            entity(filler),
+        ) else {
+            continue;
+        };
+        if to == subject {
+            continue;
+        }
+        let name = label.or(filler.schema_role.as_ref()).cloned();
+        let role = RelationRole::new(slot, name)?;
+        if !links
+            .iter()
+            .any(|link| (&link.role, link.entity) == (&role, to))
+        {
+            links.push(EntityLink {
+                ordinal: ordinal as u32,
+                role,
+                entity: to,
+            });
+        }
+    }
+    Ok(links)
+}
+
+/// An open assertion emits one generic edge per entity link of its entity subject.
 fn publish_generic_edges(
     txn: &WriteTransaction,
     relations: &SpaceRelation,
@@ -322,10 +385,7 @@ fn publish_generic_edges(
     else {
         return Ok(());
     };
-    let Some(from) = assertion.roles().iter().find_map(|role| match role {
-        brain_core::nodes::Role::Subject(filler) => entity(filler),
-        _ => None,
-    }) else {
+    let Some(from) = subject_entity(assertion) else {
         return Ok(());
     };
 
@@ -334,34 +394,26 @@ fn publish_generic_edges(
         modality: assertion.modality(),
         recurrence: assertion.recurrence(),
     };
-    let mut seen = HashSet::new();
-    for (ordinal, (slot, filler)) in fillers(assertion).enumerate() {
-        let (Some(slot), Some(to)) = (
-            GenericRelationSlot::from_structural_slot(slot),
-            entity(filler),
-        ) else {
-            continue;
-        };
-        if seen.insert((slot as u8, to)) {
-            let label = GenericRelationLabel::new(
-                slot,
-                predicate.base_form().into(),
-                predicate.definition().into(),
-                predicate.lang().into(),
-            )
-            .map_err(|_| OwnerRefusal::EffectsMismatch)?;
-            relations.publish_generic(
-                txn,
-                &GenericRelation {
-                    origin: row.id(),
-                    ordinal: ordinal as u32,
-                    from,
-                    to,
-                    label,
-                    qualification,
-                },
-            )?;
-        }
+    let links = entity_links(assertion, from).map_err(|_| OwnerRefusal::EffectsMismatch)?;
+    for link in links {
+        let label = GenericRelationLabel::new(
+            link.role,
+            predicate.base_form().into(),
+            predicate.definition().into(),
+            predicate.lang().into(),
+        )
+        .map_err(|_| OwnerRefusal::EffectsMismatch)?;
+        relations.publish_generic(
+            txn,
+            &GenericRelation {
+                origin: row.id(),
+                ordinal: link.ordinal,
+                from,
+                to: link.entity,
+                label,
+                qualification,
+            },
+        )?;
     }
     Ok(())
 }

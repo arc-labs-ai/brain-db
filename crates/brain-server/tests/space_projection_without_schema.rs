@@ -14,9 +14,11 @@
 //! A composed fact may fill its subject or object twice, with the verbatim
 //! surface ("I", "my first video game tournament") and the referent resolved
 //! from context (the creator, "Nate’s first video game tournament"). The
-//! statement reads the resolved referent. An entity outside subject and object
-//! (a greeting's recipient) gives a generic edge and no statement or
-//! `related_to` relation.
+//! statement reads the resolved referent. Every entity the fact links to its
+//! subject — in any participant role, such as a greeting's recipient, a move's
+//! origin and destination, an employment's organization qualifier or a
+//! ticket's location — gives a `related_to` relation and a generic edge, both
+//! labelled with that role.
 //!
 //! A role whose quoted words the composer names ("Our team standup" →
 //! "team standup") holds that named referent, in any domain or language and
@@ -683,7 +685,7 @@ async fn tournament_composer() -> Provider {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn resolved_subject_and_object_project_a_statement_and_a_recipient_only_a_generic_edge() {
+async fn resolved_subject_and_object_project_a_statement_and_a_recipient_a_labelled_edge() {
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated real-keystore data");
     let provider = tournament_composer().await;
@@ -763,7 +765,8 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_only_a_
         ]
     );
 
-    // The greeting links Nate to Joanna only through its recipient edge.
+    // The greeting links Nate to Joanna through its recipient role, as a
+    // generic edge and a labelled `related_to` relation.
     let edges = relations_from(&mut client, PEOPLE, nate).await;
     let generic: Vec<&GenericRelationView> = edges
         .iter()
@@ -772,12 +775,15 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_only_a_
             RelationView::Typed(_) => None,
         })
         .collect();
-    assert_eq!(edges.len(), generic.len(), "no typed relation: {edges:?}");
     assert_eq!(generic.len(), 1, "{edges:?}");
     let label = &generic[0].identity.label;
     assert_eq!(
         (generic[0].to_entity, label.slot(), label.base_form()),
         (joanna, GenericRelationSlot::Recipient, "greet")
+    );
+    assert_eq!(
+        role_links(&typed_relations(&mut client, PEOPLE, nate).await),
+        vec![(joanna, GenericRelationSlot::Recipient, None)]
     );
     drop(client);
     server.stop().await;
@@ -1367,6 +1373,311 @@ async fn clock_times_and_amounts_are_stored_as_values_and_never_become_entities(
     for (memory, expected) in memories.iter().zip(&before) {
         let view = inspect_values(&mut client, *memory).await;
         assert_eq!(&stored_values(&view), expected);
+    }
+    drop(client);
+    server.stop().await;
+}
+
+/// Each typed edge's target with the participant slot and role name its
+/// `related_to` label carries, sorted.
+fn role_links(edges: &[TypedRelationView]) -> Vec<([u8; 16], GenericRelationSlot, Option<String>)> {
+    let mut links: Vec<_> = edges
+        .iter()
+        .map(|edge| {
+            assert_eq!(edge.identity.relation_type, "brain:related_to", "{edge:?}");
+            let role = edge
+                .identity
+                .open_label
+                .as_deref()
+                .and_then(|label| label.role.as_ref())
+                .unwrap_or_else(|| panic!("a projected edge names its role: {edge:?}"));
+            (edge.to_entity, role.slot(), role.name().map(str::to_owned))
+        })
+        .collect();
+    links.sort_by_key(|(to, slot, name)| (*to, *slot as u8, name.clone()));
+    links
+}
+
+/// The generic edges leaving `from` as target, slot and role name, sorted.
+fn generic_links(edges: &[RelationView]) -> Vec<([u8; 16], GenericRelationSlot, Option<String>)> {
+    let mut links: Vec<_> = edges
+        .iter()
+        .filter_map(|edge| match edge {
+            RelationView::Generic(edge) => Some((
+                edge.to_entity,
+                edge.identity.label.slot(),
+                edge.identity.label.role().name().map(str::to_owned),
+            )),
+            RelationView::Typed(_) => None,
+        })
+        .collect();
+    links.sort_by_key(|(to, slot, name)| (*to, *slot as u8, name.clone()));
+    links
+}
+
+/// A move between places (travel note).
+const MOVE: &str = "R. Okafor moved from Lagos to Accra.";
+/// A role held at an organization (employment record).
+const POSITION: &str = "D. Park is the procurement lead at Vantage Corp.";
+/// A prescription for a patient (clinical note).
+const PRESCRIPTION: &str = "Dr. Ruiz prescribed amlodipine to J. Wu.";
+/// A ticket handed to an assignee in a service (ticket log).
+const ASSIGNMENT: &str = "K. Lee assigned INC-7 to M. Diaz in the billing service.";
+
+/// The surfaces the fixture detector finds in the four memories above.
+const ROLE_SURFACES: &[&str] = &[
+    "R. Okafor",
+    "Lagos",
+    "Accra",
+    "D. Park",
+    "Vantage Corp",
+    "Dr. Ruiz",
+    "amlodipine",
+    "J. Wu",
+    "K. Lee",
+    "INC-7",
+    "M. Diaz",
+    "billing service",
+];
+
+/// Detects every fixture surface under the system schema's person prompt.
+struct SurfaceDetections;
+
+impl brain_extractors::ClassifierModel for SurfaceDetections {
+    fn predict(
+        &self,
+        text: &str,
+        labels: &[&str],
+    ) -> Result<Vec<brain_extractors::ClassifiedSpan>, brain_extractors::ExtractorError> {
+        if !labels.contains(&PERSON_PROMPT) {
+            return Ok(Vec::new());
+        }
+        Ok(ROLE_SURFACES
+            .iter()
+            .filter_map(|surface| {
+                let start = text.find(surface)?;
+                Some(brain_extractors::ClassifiedSpan {
+                    label: PERSON_PROMPT.into(),
+                    text: (*surface).into(),
+                    char_start: start,
+                    char_end: start + surface.len(),
+                    confidence: 0.99,
+                })
+            })
+            .collect())
+    }
+
+    fn version(&self) -> &str {
+        "fixture-role-surfaces"
+    }
+}
+
+/// One stated fact quoting the whole memory.
+fn role_fact(
+    memory: &str,
+    (base_form, definition): (&str, &str),
+    roles: Value,
+    circumstances: Value,
+) -> Value {
+    json!({
+        "id": null, "quote": memory.trim_end_matches('.'),
+        "predicate": {"base_form": base_form, "definition": definition},
+        "roles": roles, "circumstances": circumstances, "polarity": "positive",
+        "modality": "actual", "recurrence": "single", "basis": "stated", "links": [],
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "source": {"who": "unknown creator", "relayed_by": null}
+    })
+}
+
+/// The fact a model composes for each role memory.
+fn role_facts(memory: &str) -> Vec<Value> {
+    let quote = |role: &str, quote: &str| json!({"role": role, "quote": quote});
+    let fact = match memory {
+        MOVE => role_fact(
+            memory,
+            ("move", "change where one lives"),
+            json!([
+                quote("subject", "R. Okafor"),
+                quote("origin", "Lagos"),
+                quote("destination", "Accra")
+            ]),
+            json!([]),
+        ),
+        POSITION => role_fact(
+            memory,
+            ("be", "hold a position in an organization"),
+            json!([
+                quote("subject", "D. Park"),
+                quote("object", "the procurement lead"),
+                quote("organization", "Vantage Corp")
+            ]),
+            json!([]),
+        ),
+        PRESCRIPTION => role_fact(
+            memory,
+            ("prescribe", "order a medication for a patient"),
+            json!([
+                quote("subject", "Dr. Ruiz"),
+                quote("object", "amlodipine"),
+                quote("recipient", "J. Wu")
+            ]),
+            json!([]),
+        ),
+        ASSIGNMENT => role_fact(
+            memory,
+            ("assign", "make someone responsible for a work item"),
+            json!([
+                quote("subject", "K. Lee"),
+                quote("object", "INC-7"),
+                quote("recipient", "M. Diaz")
+            ]),
+            json!([{"kind": "location", "quote": "billing service"}]),
+        ),
+        _ => return Vec::new(),
+    };
+    vec![fact]
+}
+
+/// Answers each role memory's compose call with [`role_facts`] and a recall
+/// follow-up with no further facts.
+async fn role_composer() -> Provider {
+    Provider::scripted(|request| {
+        let parts: Vec<Value> = request["messages"]
+            .as_array()?
+            .iter()
+            .filter_map(|message| serde_json::from_str(message["content"].as_str()?).ok())
+            .collect();
+        let text = parts.iter().find(|part| part["sentences"].is_array())?["text"].as_str()?;
+        let task = parts.iter().find(|part| part["instruction"].is_string())?;
+        let facts = if task["target_mentions"].is_array() {
+            Vec::new()
+        } else {
+            role_facts(text)
+        };
+        Some(json!({"assertions": facts}))
+    })
+    .await
+}
+
+async fn role_boot(data: &Path, provider: &Provider) -> Server {
+    support_harness::install_multi_namespace_bounds();
+    support_harness::start_with_statement_vectors_and_provider(
+        data,
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+        &[support_compose::provider_key(NAMESPACE, provider)],
+        |cfg| {
+            cfg.retrieval.query_embed_hedge_ms = 0;
+            cfg.workers.extractor.interval_ms = 50;
+        },
+        |spawn| spawn.with_fixture_classifier(Arc::new(SurfaceDetections)),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_entity_role_projects_a_labelled_symmetric_related_to_edge() {
+    let _harness = HARNESS.lock().await;
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let provider = role_composer().await;
+    let server = role_boot(data.path(), &provider).await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(PEOPLE, SUBJECT).await;
+    write(
+        &server,
+        &mut client,
+        PEOPLE,
+        &[MOVE, POSITION, PRESCRIPTION, ASSIGNMENT],
+    )
+    .await;
+    let mut entity = std::collections::BTreeMap::new();
+    for surface in ROLE_SURFACES {
+        entity.insert(*surface, client.extracted_entity(PEOPLE, surface).await.0);
+    }
+    let link =
+        |surface: &str, slot, name: Option<&str>| (entity[surface], slot, name.map(str::to_owned));
+    let sorted = |mut links: Vec<([u8; 16], GenericRelationSlot, Option<String>)>| {
+        links.sort_by_key(|(to, slot, name)| (*to, *slot as u8, name.clone()));
+        links
+    };
+    use GenericRelationSlot::{Destination, Location, Object, Origin, Qualifier, Recipient};
+    let expected = [
+        (
+            "R. Okafor",
+            sorted(vec![
+                link("Lagos", Origin, None),
+                link("Accra", Destination, None),
+            ]),
+        ),
+        (
+            "D. Park",
+            vec![link("Vantage Corp", Qualifier, Some("organization"))],
+        ),
+        (
+            "Dr. Ruiz",
+            sorted(vec![
+                link("amlodipine", Object, None),
+                link("J. Wu", Recipient, None),
+            ]),
+        ),
+        (
+            "K. Lee",
+            sorted(vec![
+                link("INC-7", Object, None),
+                link("M. Diaz", Recipient, None),
+                link("billing service", Location, None),
+            ]),
+        ),
+    ];
+
+    // Each subject reaches every entity in its fact through a `related_to`
+    // edge labelled with the role, and the generic edges name the same links.
+    let mut before = Vec::new();
+    for (subject, links) in &expected {
+        let edges = typed_relations(&mut client, PEOPLE, entity[subject]).await;
+        assert_eq!(&role_links(&edges), links, "{subject}: {edges:?}");
+        assert!(
+            edges.iter().all(|edge| edge.flags & 1 == 1),
+            "related_to is symmetric: {edges:?}"
+        );
+        assert_eq!(
+            &generic_links(&relations_from(&mut client, PEOPLE, entity[subject]).await),
+            links,
+            "{subject}: generic edges and relations agree"
+        );
+        before.push(edges);
+    }
+
+    // A symmetric edge is found from its target and keeps the fact's direction.
+    let from_destination = typed_relations(&mut client, PEOPLE, entity["Accra"]).await;
+    assert!(
+        from_destination.iter().any(|edge| {
+            (edge.from_entity, edge.to_entity) == (entity["R. Okafor"], entity["Accra"])
+        }),
+        "{from_destination:?}"
+    );
+
+    // The literal object keeps its statement beside the organization edge.
+    let position = statements(&mut client, PEOPLE)
+        .await
+        .into_iter()
+        .find(|statement| statement.subject == entity["D. Park"])
+        .expect("a statement about D. Park");
+    assert_eq!(
+        position.object,
+        StatementObjectWire::Value(StatementValueWire::Text("the procurement lead".into()))
+    );
+
+    // A restart replays the same edges.
+    drop(client);
+    server.stop().await;
+    let server = role_boot(data.path(), &provider).await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    for ((subject, _), edges) in expected.iter().zip(&before) {
+        assert_eq!(
+            &typed_relations(&mut client, PEOPLE, entity[subject]).await,
+            edges,
+            "{subject} after replay"
+        );
     }
     drop(client);
     server.stop().await;

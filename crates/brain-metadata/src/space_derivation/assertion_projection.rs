@@ -4,6 +4,7 @@ use std::{
     io::{self, Cursor, Write},
 };
 
+use brain_core::nodes::relation::RelationRole;
 use brain_core::{
     nodes::{
         assertion_derivation::{
@@ -24,7 +25,9 @@ use super::admission_bind::{BoundCandidate, ResolvedAlias};
 use crate::assertion_ports::{
     prepare_effects, AdmissionInput, OwnerRefusal, PreparedAssertionEffects,
 };
-use crate::space_assertion::{entity, fillers, validate_assertion_citations};
+use crate::space_assertion::{
+    entity, entity_links, fillers, subject_entity, validate_assertion_citations,
+};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct EntityCreation {
@@ -69,17 +72,20 @@ pub struct StatementEffect {
 }
 
 /// The relation type a projected edge carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProjectedRelation {
     /// The relation type the declared predicate names.
     Declared(RelationTypeId),
     /// The system `related_to` type labelled with the assertion's predicate
-    /// surface and definition.
-    Open,
+    /// surface, definition and the role the target fills.
+    Related(RelationRole),
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct EdgeEffect {
+    /// The edge's identity among the assertion's projections: the linking
+    /// filler's position, or none for the declared relation.
+    pub ordinal: Option<u32>,
     pub relation: ProjectedRelation,
     pub from: EntityId,
     pub to: EntityId,
@@ -92,7 +98,7 @@ pub struct AssertionEffects<'a> {
     pub mentions: Vec<MentionEffect<'a>>,
     pub aliases: Cow<'a, [ResolvedAlias]>,
     pub statement: Option<StatementEffect>,
-    pub edge: Option<EdgeEffect>,
+    pub edges: Vec<EdgeEffect>,
 }
 
 /// The sealed assertion supplies roles, time and qualifications to each effect.
@@ -209,35 +215,38 @@ fn project_row<'a>(
         }
     }
 
-    let (statement, edge) = match assertion
+    let (statement, edges) = match assertion
         .predicate()
         .map(|predicate| predicate.resolution())
     {
-        _ if assertion.nested() => (None, None),
+        _ if assertion.nested() => (None, Vec::new()),
         Some(PredicateResolution::Declared(id)) => {
             let predicate = input
                 .schema()
                 .predicate(id)
                 .ok_or(AdmissionReason::InvalidRoleShape)?;
-            project_predicate(predicate, assertion, input.text())
+            project_predicate(predicate, assertion, input.text())?
         }
-        Some(PredicateResolution::Open) => project_open(assertion, input.text()),
-        None => (None, None),
+        Some(PredicateResolution::Open) => project_open(assertion, input.text())?,
+        None => (None, Vec::new()),
     };
     Ok(AssertionEffects {
         ordinal: assertion.id(),
         mentions,
         aliases: Cow::Borrowed(candidate.aliases()),
         statement,
-        edge,
+        edges,
     })
 }
 
+/// A declared predicate projects its statement and declared edge from its
+/// bound roles; every other entity link of the subject projects a labelled
+/// `related_to` edge.
 fn project_predicate(
     predicate: &AssertionPredicateDef,
     assertion: &Assertion,
     text: &str,
-) -> (Option<StatementEffect>, Option<EdgeEffect>) {
+) -> Result<(Option<StatementEffect>, Vec<EdgeEffect>), AdmissionReason> {
     let bound_role = |ordinal: usize| {
         let role = predicate.roles.get(ordinal)?;
         projected_filler(fillers(assertion).filter_map(|(slot, filler)| {
@@ -256,51 +265,56 @@ fn project_predicate(
             slot_filler(assertion, StructuralSlot::Object),
         )
     };
-    let (Some(subject), Some(object)) = (subject.and_then(entity), object) else {
-        return (None, None);
-    };
-    let edge = predicate
+    let subject = subject.and_then(entity);
+    let declared = predicate
         .relation
-        .zip(entity(object))
-        .map(|(relation, to)| EdgeEffect {
+        .zip(subject)
+        .zip(object.and_then(entity))
+        .map(|((relation, from), to)| EdgeEffect {
+            ordinal: None,
             relation: ProjectedRelation::Declared(relation.relation_type),
-            from: subject,
+            from,
             to,
         });
-    let statement = statement_object(object, text).map(|object| StatementEffect {
-        subject,
-        predicate: ProjectedPredicate::Declared(predicate.id),
-        object,
-    });
-    (statement, edge)
+    let mut edges = related_edges(assertion, |from, to| {
+        declared
+            .as_ref()
+            .is_some_and(|edge| (edge.from, edge.to) == (from, to))
+    })?;
+    edges.splice(0..0, declared);
+    let statement = subject
+        .zip(object)
+        .and_then(|(subject, object)| Some((subject, statement_object(object, text)?)))
+        .map(|(subject, object)| StatementEffect {
+            subject,
+            predicate: ProjectedPredicate::Declared(predicate.id),
+            object,
+        });
+    Ok((statement, edges))
 }
 
-/// An open sense projects from its structural subject and object: an entity
-/// subject with an entity or literal object gives a statement, and an entity
-/// object also gives a `related_to` edge from subject to object. Entities in
-/// other slots (recipient, participant, destination, location) reach the graph
-/// only as the assertion's generic edges. A fact without an object states
-/// when its subject holds or happens ("the standup is at 9:30", "Mia called
-/// yesterday"): its statement's value is the time it cites, and a fact citing
-/// no time gives no statement.
+/// An open sense projects a statement about its entity subject (the one
+/// [`subject_entity`] names) and a labelled `related_to` edge to every entity
+/// link of that subject.
 ///
-/// An assertion that states the value of a property of its subject files its
-/// statement under that property instead of its sense, so every value of one
-/// property of one subject meets in one cell whatever verb stated it. The
-/// value is the object, or the stated quantity when the object is absent.
+/// - An entity or literal object is the statement's value; a quantity object
+///   reads as its cited text.
+/// - A fact without an object states when its subject holds or happens ("the
+///   standup is at 9:30", "Mia called yesterday"): its statement's value is the
+///   time it cites, and a fact citing no time gives no statement.
+/// - An assertion that states the value of a property of its subject files its
+///   statement under that property instead of its sense, so every value of one
+///   property of one subject meets in one cell whatever verb stated it. The
+///   value is the object, or the stated quantity when the object is absent.
 fn project_open(
     assertion: &Assertion,
     text: &str,
-) -> (Option<StatementEffect>, Option<EdgeEffect>) {
-    let Some(subject) = slot_filler(assertion, StructuralSlot::Subject).and_then(entity) else {
-        return (None, None);
+) -> Result<(Option<StatementEffect>, Vec<EdgeEffect>), AdmissionReason> {
+    let edges = related_edges(assertion, |_, _| false)?;
+    let Some(subject) = subject_entity(assertion) else {
+        return Ok((None, edges));
     };
     let object = slot_filler(assertion, StructuralSlot::Object);
-    let edge = object.and_then(entity).map(|to| EdgeEffect {
-        relation: ProjectedRelation::Open,
-        from: subject,
-        to,
-    });
     let statement = if assertion.property().is_some() {
         property_value(assertion, object, text).map(|object| StatementEffect {
             subject,
@@ -318,7 +332,29 @@ fn project_open(
             object,
         })
     };
-    (statement, edge)
+    Ok((statement, edges))
+}
+
+/// One `related_to` edge from the entity subject to each entity link the
+/// caller has not already projected under a declared type.
+fn related_edges(
+    assertion: &Assertion,
+    declared: impl Fn(EntityId, EntityId) -> bool,
+) -> Result<Vec<EdgeEffect>, AdmissionReason> {
+    let Some(from) = subject_entity(assertion) else {
+        return Ok(Vec::new());
+    };
+    Ok(entity_links(assertion, from)
+        .map_err(|_| AdmissionReason::InvalidRoleShape)?
+        .into_iter()
+        .filter(|link| !declared(from, link.entity))
+        .map(|link| EdgeEffect {
+            ordinal: Some(link.ordinal),
+            relation: ProjectedRelation::Related(link.role),
+            from,
+            to: link.entity,
+        })
+        .collect())
 }
 
 /// The value a property assertion states: its object, else its first stated
@@ -428,7 +464,9 @@ impl Write for EffectsWriter {
     }
 }
 
-/// A projected statement or edge is filed the way the row's predicate resolved.
+/// A projected statement or edge is filed the way the row's predicate
+/// resolved; a declared edge needs a declared predicate, and every other
+/// edge is keyed by its link.
 fn projects_row_predicate(assertion: &Assertion, effects: &AssertionEffects<'_>) -> bool {
     let resolution = assertion
         .predicate()
@@ -447,16 +485,17 @@ fn projects_row_predicate(assertion: &Assertion, effects: &AssertionEffects<'_>)
             _ => false,
         }
     });
-    let edge = effects.edge.as_ref().is_none_or(|edge| {
+    let edges = effects.edges.iter().all(|edge| {
         matches!(
-            (edge.relation, resolution),
+            (&edge.relation, edge.ordinal, resolution),
             (
                 ProjectedRelation::Declared(_),
+                None,
                 Some(PredicateResolution::Declared(_))
-            ) | (ProjectedRelation::Open, Some(PredicateResolution::Open))
+            ) | (ProjectedRelation::Related(_), Some(_), Some(_))
         )
     });
-    statement && edge
+    statement && edges
 }
 
 /// The sealed assertion-set header supplies memory and generation for every row.
@@ -478,7 +517,7 @@ pub fn decode_assertion_effects<'a>(
             || effects.aliases.iter().any(|alias| !effects.mentions.iter().any(|mention| {
                 mention.entity == alias.entity() && matches!(mention.provenance, MentionCitation::Span(span) if span == alias.span())
             }))
-            || (row.assertion().nested() && (effects.statement.is_some() || effects.edge.is_some()))
+            || (row.assertion().nested() && (effects.statement.is_some() || !effects.edges.is_empty()))
             || !projects_row_predicate(row.assertion(), &effects)
         {
             return Err(OwnerRefusal::EffectsMismatch);
