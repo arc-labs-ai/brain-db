@@ -104,15 +104,16 @@ pub struct RelationTombstoneRequest {
 
 /// `RELATION_LIST_FROM` (`0x0154`).
 ///
-/// `relation_type_filter == ""` → any type.
-/// `time_range_*_unix_nanos == 0` → no time bound.
+/// `relation_type_filter == ""` → any type. `label_filter == ""` → any open
+/// label; otherwise only edges whose open label has the same canonical form
+/// (see [`ValidityFilterWire`] for `validity`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RelationListFromRequest {
     #[serde(with = "serde_bytes")]
     pub from_entity: WireUuid,
     pub relation_type_filter: String,
-    pub time_range_start_unix_nanos: u64,
-    pub time_range_end_unix_nanos: u64,
+    pub label_filter: String,
+    pub validity: ValidityFilterWire,
     pub include_superseded: bool,
     pub include_tombstoned: bool,
     pub limit: u32,
@@ -126,14 +127,14 @@ pub struct RelationListFromRequest {
 
 /// `RELATION_LIST_TO` (`0x0155`).
 ///
-/// Identical shape to LIST_FROM but filters on `to_entity`.
+/// Identical shape to LIST_FROM but anchors on `to_entity`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RelationListToRequest {
     #[serde(with = "serde_bytes")]
     pub to_entity: WireUuid,
     pub relation_type_filter: String,
-    pub time_range_start_unix_nanos: u64,
-    pub time_range_end_unix_nanos: u64,
+    pub label_filter: String,
+    pub validity: ValidityFilterWire,
     pub include_superseded: bool,
     pub include_tombstoned: bool,
     pub limit: u32,
@@ -148,17 +149,20 @@ pub struct RelationListToRequest {
 /// `RELATION_TRAVERSE` (`0x0156`).
 ///
 /// `direction`: `0` = Outgoing / `1` = Incoming / `2` = Both.
-/// `max_depth` clamped to `MAX_DEPTH = 5`.
-/// `max_nodes` ≤ 1000.
+/// `max_depth` in `1..=5`. `max_nodes` in `1..=1000` caps the entities the
+/// walk reaches besides the start. `relation_types` and `labels` are each
+/// empty for any; a non-empty list admits an edge matching one entry.
+/// `validity` admits only edges whose validity window passes it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RelationTraverseRequest {
     #[serde(with = "serde_bytes")]
     pub start_entity: WireUuid,
     pub relation_types: Vec<String>,
+    pub labels: Vec<String>,
     pub direction: u8,
     pub max_depth: u32,
     pub max_nodes: u32,
-    pub time_at_unix_nanos: u64,
+    pub validity: ValidityFilterWire,
     pub include_superseded: bool,
     /// Effective identity this traversal runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
@@ -167,6 +171,54 @@ pub struct RelationTraverseRequest {
     /// `(namespace, space)`, so it only follows that tenant's relations.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
+}
+
+/// The validity windows a relation or graph read admits.
+///
+/// - `any`: every window.
+/// - `as_of`: windows that hold at `at_unix_nanos`.
+/// - `window`: windows overlapping `[from_unix_nanos, to_unix_nanos)`; at
+///   least one bound, and `from < to` when both are present.
+///
+/// A fact with no recorded validity holds at every time and passes every
+/// filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ValidityFilterWire {
+    #[default]
+    Any,
+    AsOf {
+        at_unix_nanos: u64,
+    },
+    Window {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_unix_nanos: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_unix_nanos: Option<u64>,
+    },
+}
+
+impl ValidityFilterWire {
+    /// The domain filter this selection names.
+    ///
+    /// # Errors
+    /// A window with no bound, or whose `from` does not precede its `to`.
+    pub fn to_filter(
+        self,
+    ) -> Result<
+        brain_core::nodes::relation::ValidityFilter,
+        brain_core::nodes::relation::InvalidValidityFilter,
+    > {
+        use brain_core::nodes::relation::ValidityFilter;
+        match self {
+            Self::Any => Ok(ValidityFilter::Any),
+            Self::AsOf { at_unix_nanos } => Ok(ValidityFilter::AsOf(at_unix_nanos)),
+            Self::Window {
+                from_unix_nanos,
+                to_unix_nanos,
+            } => ValidityFilter::window(from_unix_nanos, to_unix_nanos),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -500,7 +552,21 @@ impl TypedRelationView {
 // Traversal wire shape.
 // ---------------------------------------------------------------------------
 
-/// One step in a `RELATION_TRAVERSE` path, in the edge's stored direction.
+/// How a traversal step walked its edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepDirectionWire {
+    /// From the edge's stored source to its stored target.
+    Forward,
+    /// From the edge's stored target back to its stored source.
+    Reverse,
+}
+
+/// One step in a `RELATION_TRAVERSE` path, in walk order: `from` is the
+/// entity the walk left and `to` the entity it reached, so each step's `to`
+/// is the next step's `from`. `direction` says whether the walk followed the
+/// edge as stored (`forward`: `from` is the edge's source) or against it
+/// (`reverse`: `from` is the edge's target).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TraversalStepWire {
@@ -509,6 +575,7 @@ pub struct TraversalStepWire {
     pub from: WireUuid,
     #[serde(with = "crate::cbor::byte_array16")]
     pub to: WireUuid,
+    pub direction: StepDirectionWire,
     #[serde(with = "PolarityCodec")]
     pub polarity: Polarity,
     #[serde(with = "ModalityCodec")]
@@ -589,12 +656,33 @@ impl RelationListToResponseFrame {
     }
 }
 
-/// Reply to `RELATION_TRAVERSE` (`0x01D6`) — single-frame snapshot
-/// carrying `Vec<TraversalPathWire>`; the per-frame streaming variant
-/// is a follow-up.
+/// One entity a traversal reached, or its start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraversalNodeWire {
+    #[serde(with = "crate::cbor::byte_array16")]
+    pub entity_id: WireUuid,
+    /// The entity's readable name; `None` when no readable mention names it.
+    pub name: Option<String>,
+    /// The entity's open kind (`person`, `organization`, `place`, `thing` or
+    /// a user detection label); `None` when no labelled evidence created it.
+    pub kind: Option<String>,
+}
+
+/// Reply to `RELATION_TRAVERSE` (`0x01D6`) — single-frame snapshot.
+///
+/// The walk is breadth-first and reaches each entity once, so every path
+/// ends at a distinct entity. `nodes` holds the start and every entity a
+/// returned path touches. `truncated` is `true` when a bound cut the walk
+/// short: `max_nodes` was reached with more entities reachable, or an entity
+/// had more edges than one expansion reads. `total_paths` counts the paths
+/// found; it equals `paths.len()` and is exact when `truncated` is `false`
+/// and a lower bound otherwise. `max_depth` is the question asked, not a
+/// bound that truncates.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RelationTraverseResponseFrame {
     pub paths: Vec<TraversalPathWire>,
+    pub nodes: Vec<TraversalNodeWire>,
     pub total_paths: u32,
     pub truncated: bool,
     pub is_final: bool,

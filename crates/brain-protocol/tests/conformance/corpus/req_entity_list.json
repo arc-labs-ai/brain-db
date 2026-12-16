@@ -3,6 +3,7 @@
   "body": {
     "entity_type_id": 4,
     "name_prefix": "Ada",
+    "kind": "person",
     "mention_count_min": 3,
     "include_tombstoned": true,
     "include_merged": false,

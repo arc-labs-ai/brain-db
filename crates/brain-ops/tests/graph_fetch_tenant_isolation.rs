@@ -204,6 +204,7 @@ fn request() -> GraphFetchRequest {
         include_memories: false,
         include_memory_edges: false,
         include_tombstoned: false,
+        validity: brain_protocol::ValidityFilterWire::Any,
         act_as: None,
     }
 }
@@ -310,9 +311,11 @@ fn graph_fetch_forged_zero_scope_cursor_rejected_and_no_leak() {
         .iter()
         .any(|node| node.label.contains("Confidential")));
     let mut req = request();
-    // Statements enabled, statement phase, and a zeroed scope and key.
-    req.cursor = vec![0; 60];
+    // Statements enabled, no validity filter, statement phase, and a zeroed
+    // scope and key: `[flags][validity(17)][phase][key(58)][part]`.
+    req.cursor = vec![0; 1 + 17 + 1 + 58 + 1];
     req.cursor[0] = 1;
+    req.cursor[18] = 2;
     let err = read(&fixture, space, RequestBody::GraphFetch(req)).unwrap_err();
     assert!(matches!(err, OpError::InvalidRequest(message)
         if message == "cursor does not belong to the caller's tenant"));

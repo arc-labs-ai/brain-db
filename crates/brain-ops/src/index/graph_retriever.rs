@@ -192,7 +192,7 @@ impl GraphRetriever for BrainGraphRetriever {
 /// Global cap on nodes popped/expanded by a single walk. Past this the
 /// walk stops expanding and ranks what it has already gathered (no error)
 /// — a dense intra-tenant subgraph can never pin the shard in an unbounded
-/// BFS. Mirrors `brain_metadata::relation::traversal::MAX_TOTAL_VISITED`.
+/// BFS.
 const MAX_TOTAL_VISITED: usize = 100_000;
 
 /// Per-node cap on edges *scanned* (examined, not merely accepted) while

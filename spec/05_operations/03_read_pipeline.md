@@ -301,19 +301,33 @@ budget omits ranked peers.
 `GRAPH_FETCH` (`0x0163`) is the enumeration analogue for the *typed graph*: a
 non-ranked, paginated export of the caller's `(namespace, space)` entities and
 the edges between them, shaped as a node/edge set a graph-explorer UI renders
-directly. Like MEMORY_LIST it does **not** run the retrieval pipeline. It
-paginates over the subject-anchored statement index — the one typed-graph index
-that is `(namespace, space)`-prefixed — and *derives* the entity set from
-traversal (statement subjects/objects, plus the relation and mention neighbours
-of those entities) rather than a dedicated per-space entity index; a
-fully-isolated entity therefore does not surface. The default layer is the
-concept map (entity nodes + `Relation`/`Fact` edges); `include_statements` adds
-value-object statement nodes and `include_memories` adds source-memory nodes
-with `Mentions` edges. The cursor is opaque and signed over the layer toggles.
-Because an entity can be reached on more than one page, the response guarantees
-**completeness, not disjointness**: every node/edge appears in at least one page,
-may repeat across pages, and carries a stable 16-byte id so the client dedups by
-id. It never crosses the `(namespace, space)` boundary.
+directly. Like MEMORY_LIST it does **not** run the retrieval pipeline.
+
+The export is one ordered sequence of rows — each row one node or one edge —
+walked over the space's own `(namespace, space)`-prefixed indexes:
+
+1. every live entity as a node, with its readable name, open `entity_kind` and
+   declared `type_qname` (absent for an open-type entity);
+2. every current relation once, from its stored source (a symmetric relation
+   once per pair), labelled with its open label or its relation type;
+3. every current or contested statement of an entity subject, with its state:
+   an entity object other than the subject is one `Fact` edge per statement,
+   so two facts between one pair are two edges; a value object, or an object
+   that is the subject itself, is a statement node plus its `HasStatement`
+   edge (with `include_statements`), so no edge joins an entity to itself.
+   Statement edges carry the readable predicate as `label` and the statement
+   id, predicate qname and state in `statement`;
+4. with `include_memories`, every memory of the space as a node followed by its
+   `Mentions` edges and, with `include_memory_edges`, its memory↔memory edges
+   (a symmetric kind once per pair).
+
+`validity` keeps only relations and statements whose validity window passes
+the filter ([relation edge filters](../04_wire_protocol/08_typed_graph_frames.md#relation-edge-filters)).
+A page holds at most `limit` rows (`1..=500`) and its cursor is the position
+of its last row, bound to the layer toggles and the validity filter, so every
+row appears on exactly one page. An edge may name a node delivered on another
+page; the client joins rows by their stable 16-byte ids. It never crosses the
+`(namespace, space)` boundary.
 
 ### MEMORY_INSPECT — one memory's write story, not search
 

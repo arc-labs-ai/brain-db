@@ -1368,8 +1368,8 @@ async fn verify_relations(
             .call(RequestBody::RelationListFrom(RelationListFromRequest {
                 from_entity: subject,
                 relation_type_filter: String::new(),
-                time_range_start_unix_nanos: 0,
-                time_range_end_unix_nanos: 0,
+                label_filter: String::new(),
+                validity: brain_protocol::ValidityFilterWire::Any,
                 include_superseded: false,
                 include_tombstoned: false,
                 limit: 32,
@@ -1589,8 +1589,8 @@ async fn relations_from(client: &mut Client, scope: Space, id: EntityId) -> Vec<
         .call(RequestBody::RelationListFrom(RelationListFromRequest {
             from_entity: id.to_bytes(),
             relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
+            label_filter: String::new(),
+            validity: brain_protocol::ValidityFilterWire::Any,
             include_superseded: false,
             include_tombstoned: false,
             limit: 32,

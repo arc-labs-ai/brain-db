@@ -4621,6 +4621,7 @@ mod derivation {
             RequestBody::EntityList(brain_protocol::EntityListRequest {
                 entity_type_id,
                 name_prefix: String::new(),
+                kind: String::new(),
                 mention_count_min: 0,
                 include_tombstoned: false,
                 include_merged: false,

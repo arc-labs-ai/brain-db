@@ -91,6 +91,7 @@ fn entity_list(entity_type_id: u32) -> RequestBody {
     RequestBody::EntityList(EntityListRequest {
         entity_type_id,
         name_prefix: String::new(),
+        kind: String::new(),
         mention_count_min: 0,
         include_tombstoned: false,
         include_merged: false,
@@ -108,6 +109,7 @@ fn graph_fetch() -> RequestBody {
         include_memories: false,
         include_memory_edges: false,
         include_tombstoned: false,
+        validity: brain_protocol::ValidityFilterWire::Any,
         act_as: None,
     })
 }
@@ -116,8 +118,8 @@ fn relation_list_from(from: EntityId) -> RequestBody {
     RequestBody::RelationListFrom(RelationListFromRequest {
         from_entity: from.to_bytes(),
         relation_type_filter: String::new(),
-        time_range_start_unix_nanos: 0,
-        time_range_end_unix_nanos: 0,
+        label_filter: String::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
         include_tombstoned: false,
         limit: 10,
@@ -436,7 +438,8 @@ fn memory_and_statement_reads_are_served_by_the_exact_generation() {
             direction: 0,
             max_depth: 2,
             max_nodes: 10,
-            time_at_unix_nanos: 0,
+            labels: Vec::new(),
+            validity: brain_protocol::ValidityFilterWire::Any,
             include_superseded: false,
             act_as: None,
         }),

@@ -1191,8 +1191,8 @@ async fn space_refusal_relation_properties() {
     let list = RequestBody::RelationListFrom(RelationListFromRequest {
         from_entity: create.from_entity,
         relation_type_filter: String::new(),
-        time_range_start_unix_nanos: 0,
-        time_range_end_unix_nanos: 0,
+        label_filter: String::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: true,
         include_tombstoned: true,
         limit: 10,

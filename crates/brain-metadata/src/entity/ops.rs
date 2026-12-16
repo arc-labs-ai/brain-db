@@ -1764,6 +1764,9 @@ pub struct EntityListFilter {
     /// Already-normalized name prefix; `None` = no prefix filter. An
     /// unnamed entity never matches a prefix.
     pub name_prefix_norm: Option<String>,
+    /// Open kind to keep; `None` = every kind. An entity without a kind
+    /// never matches a kind.
+    pub kind: Option<brain_core::EntityKind>,
 }
 
 /// The position of one row in a space's entity listing: its type, then its
@@ -1860,6 +1863,13 @@ pub fn entity_list_page(
             continue;
         }
         if !filter.include_merged && m.merged_into_bytes.is_some() {
+            continue;
+        }
+        if filter
+            .kind
+            .as_ref()
+            .is_some_and(|kind| m.kind().as_ref() != Some(kind))
+        {
             continue;
         }
         let name = entity_rendered_name(rtxn, keys, EntityId::from(k_id))?;

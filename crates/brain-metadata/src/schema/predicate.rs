@@ -1160,34 +1160,8 @@ impl OpenPredicateName {
     }
 
     fn digested(readable: &str, hash: &blake3::Hasher) -> Self {
-        let base_form = readable;
-        let mut stem = String::new();
-        let mut chars = 0;
-        let mut gap = false;
-        for c in base_form.chars().flat_map(char::to_lowercase) {
-            if chars == Self::MAX_STEM_CHARS {
-                break;
-            }
-            if c.is_alphanumeric() {
-                if gap && !stem.is_empty() {
-                    stem.push('_');
-                    chars += 1;
-                    if chars == Self::MAX_STEM_CHARS {
-                        break;
-                    }
-                }
-                gap = false;
-                stem.push(c);
-                chars += 1;
-            } else {
-                gap = true;
-            }
-        }
-        if stem.is_empty() {
-            stem.push_str("open");
-        }
         let digest = hash.finalize();
-        let mut name = stem;
+        let mut name = predicate_stem(readable);
         name.push_str(OPEN_PREDICATE_SEPARATOR);
         for byte in &digest.as_bytes()[..OPEN_PREDICATE_DIGEST_HEX / 2] {
             use std::fmt::Write;
@@ -1200,6 +1174,44 @@ impl OpenPredicateName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// The readable stem of a predicate or open relation label: the text
+/// lowercased with every run of non-alphanumerics folded to `_`, at most the
+/// characters an open predicate name keeps. Two spellings of one wording share
+/// a stem, so a filter written either way matches the stored label.
+///
+/// - `Move to` and `move-to` → `move_to`.
+/// - `works at` → `works_at`.
+/// - A text with no alphanumerics → `open`.
+#[must_use]
+pub fn predicate_stem(text: &str) -> String {
+    let mut stem = String::new();
+    let mut chars = 0;
+    let mut gap = false;
+    for c in text.chars().flat_map(char::to_lowercase) {
+        if chars == OpenPredicateName::MAX_STEM_CHARS {
+            break;
+        }
+        if c.is_alphanumeric() {
+            if gap && !stem.is_empty() {
+                stem.push('_');
+                chars += 1;
+                if chars == OpenPredicateName::MAX_STEM_CHARS {
+                    break;
+                }
+            }
+            gap = false;
+            stem.push(c);
+            chars += 1;
+        } else {
+            gap = true;
+        }
+    }
+    if stem.is_empty() {
+        stem.push_str("open");
+    }
+    stem
 }
 
 /// The readable part of a predicate name: an open predicate name without its

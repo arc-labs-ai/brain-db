@@ -460,7 +460,8 @@ proptest! {
         // through cycles (the visited set bounds it).
         let cfg = TraversalConfig { max_depth: depth, ..TraversalConfig::default() };
         let paths = traverse(&rtxn, scope(), start, &[], TraversalDirection::Outgoing, &cfg)
-            .unwrap();
+            .unwrap()
+            .paths;
 
         // Depth cap: no path or step exceeds the requested depth.
         for p in &paths {
@@ -484,7 +485,7 @@ proptest! {
         // lives in brain-ops; here the backing clamp is asserted.)
         let cfg_over = TraversalConfig { max_depth: 99, ..TraversalConfig::default() };
         let paths_over =
-            traverse(&rtxn, scope(), start, &[], TraversalDirection::Outgoing, &cfg_over).unwrap();
+            traverse(&rtxn, scope(), start, &[], TraversalDirection::Outgoing, &cfg_over).unwrap().paths;
         for p in &paths_over {
             prop_assert!(
                 p.steps.len() <= MAX_DEPTH as usize,

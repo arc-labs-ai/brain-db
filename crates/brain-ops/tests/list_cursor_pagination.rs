@@ -208,6 +208,7 @@ fn entity_page(fix: &PublishedSpace, c: RequestCaller, limit: u32, cursor: Vec<u
     let req = EntityListRequest {
         entity_type_id: 1,
         name_prefix: String::new(),
+        kind: String::new(),
         mention_count_min: 0,
         include_tombstoned: false,
         include_merged: false,
@@ -269,8 +270,8 @@ fn relation_from_page(
     let req = RelationListFromRequest {
         from_entity: from,
         relation_type_filter: String::new(),
-        time_range_start_unix_nanos: 0,
-        time_range_end_unix_nanos: 0,
+        label_filter: String::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
         include_tombstoned: false,
         limit,
@@ -302,8 +303,8 @@ fn relation_to_page(
     let req = RelationListToRequest {
         to_entity: to,
         relation_type_filter: String::new(),
-        time_range_start_unix_nanos: 0,
-        time_range_end_unix_nanos: 0,
+        label_filter: String::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
         include_tombstoned: false,
         limit,
@@ -403,6 +404,7 @@ fn entity_list_pages_cover_every_row_once() {
     let bad = EntityListRequest {
         entity_type_id: 1,
         name_prefix: String::new(),
+        kind: String::new(),
         mention_count_min: 0,
         include_tombstoned: false,
         include_merged: false,
@@ -594,8 +596,8 @@ fn relation_list_from_pages_cover_every_row_once() {
     let bad = RelationListFromRequest {
         from_entity: from,
         relation_type_filter: String::new(),
-        time_range_start_unix_nanos: 0,
-        time_range_end_unix_nanos: 0,
+        label_filter: String::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
         include_tombstoned: false,
         limit: LIMIT,
@@ -641,8 +643,8 @@ fn relation_list_to_pages_cover_every_row_once() {
     let bad = RelationListToRequest {
         to_entity: to,
         relation_type_filter: String::new(),
-        time_range_start_unix_nanos: 0,
-        time_range_end_unix_nanos: 0,
+        label_filter: String::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
         include_tombstoned: false,
         limit: LIMIT,

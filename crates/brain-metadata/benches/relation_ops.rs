@@ -273,8 +273,9 @@ fn bench_relation_traverse_depth_1(c: &mut Criterion) {
     let mut idx = 0usize;
     let config = TraversalConfig {
         max_depth: 1,
-        max_branching_factor: 1000,
+        max_nodes: 1000,
         current_only: true,
+        ..TraversalConfig::default()
     };
     c.bench_function("relation_ops::traverse_depth_1", |b| {
         b.iter(|| {

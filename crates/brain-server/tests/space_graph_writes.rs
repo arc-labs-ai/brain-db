@@ -432,6 +432,7 @@ fn entity_list_request(act_as: Option<ActAs>) -> RequestBody {
     RequestBody::EntityList(EntityListRequest {
         entity_type_id: PERSON,
         name_prefix: String::new(),
+        kind: String::new(),
         mention_count_min: 0,
         include_tombstoned: false,
         include_merged: false,
@@ -467,8 +468,8 @@ fn relation_list_from_request(act_as: Option<ActAs>, from_entity: [u8; 16]) -> R
     RequestBody::RelationListFrom(RelationListFromRequest {
         from_entity,
         relation_type_filter: String::new(),
-        time_range_start_unix_nanos: 0,
-        time_range_end_unix_nanos: 0,
+        label_filter: String::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
         include_tombstoned: false,
         limit: 100,
@@ -481,8 +482,8 @@ fn relation_list_to_request(act_as: Option<ActAs>, to_entity: [u8; 16]) -> Reque
     RequestBody::RelationListTo(RelationListToRequest {
         to_entity,
         relation_type_filter: String::new(),
-        time_range_start_unix_nanos: 0,
-        time_range_end_unix_nanos: 0,
+        label_filter: String::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
         include_tombstoned: false,
         limit: 100,
@@ -498,7 +499,8 @@ fn relation_traverse_request(act_as: Option<ActAs>, start_entity: [u8; 16]) -> R
         direction: 0,
         max_depth: 1,
         max_nodes: 100,
-        time_at_unix_nanos: 0,
+        labels: Vec::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
         act_as,
     })
@@ -512,6 +514,7 @@ fn graph_fetch_request(act_as: Option<ActAs>) -> RequestBody {
         include_memories: false,
         include_memory_edges: false,
         include_tombstoned: false,
+        validity: brain_protocol::ValidityFilterWire::Any,
         act_as,
     })
 }

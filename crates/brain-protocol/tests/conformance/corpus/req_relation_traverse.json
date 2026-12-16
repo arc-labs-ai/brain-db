@@ -23,10 +23,18 @@
       "org:mentors",
       "org:managed_by"
     ],
+    "labels": [
+      "mentor",
+      "manage"
+    ],
     "direction": 2,
     "max_depth": 4,
     "max_nodes": 500,
-    "time_at_unix_nanos": 1767225600000000000,
+    "validity": {
+      "as_of": {
+        "at_unix_nanos": 1767225600000000000
+      }
+    },
     "include_superseded": true,
     "act_as": {
       "namespace": "tenant-acme",

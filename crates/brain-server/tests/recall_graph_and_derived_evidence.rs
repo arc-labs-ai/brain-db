@@ -330,6 +330,7 @@ async fn subject_identity(client: &mut Client) -> [u8; 16] {
         .call(RequestBody::EntityList(brain_protocol::EntityListRequest {
             entity_type_id,
             name_prefix: SUBJECT_NAME.into(),
+            kind: String::new(),
             mention_count_min: 0,
             include_tombstoned: false,
             include_merged: false,

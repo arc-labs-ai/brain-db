@@ -452,7 +452,88 @@ impl ValidityInterval {
     }
 }
 
+/// Which validity windows a graph read admits.
+///
+/// A window is half-open `[from, to)`; a window whose bounds are equal is the
+/// single instant `from`. An open bound reaches without limit, so a fact with
+/// no recorded validity holds at every time and every filter admits it.
+///
+/// - Chat "Mia lived in Lima until 2019" (`to=2019`) → `AsOf(2020)` refuses it,
+///   `AsOf(2018)` admits it.
+/// - Ticket "INC-7 was open 09:00–11:00" → `Window{from: 10:00, to: 12:00}`
+///   admits it; `Window{from: 11:00, to: 12:00}` refuses it.
+/// - Lab log "S7 was split from S5" (no time) → every filter admits it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ValidityFilter {
+    /// Every window.
+    #[default]
+    Any,
+    /// Windows that hold at this instant.
+    AsOf(u64),
+    /// Windows that overlap `[from, to)`; at least one bound is present.
+    Window { from: Option<u64>, to: Option<u64> },
+}
+
+/// Refusal of a validity filter window that is empty or unbounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidValidityFilter {
+    #[error("a validity window needs a from or a to bound")]
+    Unbounded,
+    #[error("a validity window's from must precede its to")]
+    Empty,
+}
+
+impl ValidityFilter {
+    /// A window filter over `[from, to)`.
+    ///
+    /// # Errors
+    /// `Unbounded` when both bounds are absent, `Empty` when `from >= to`.
+    pub fn window(from: Option<u64>, to: Option<u64>) -> Result<Self, InvalidValidityFilter> {
+        match (from, to) {
+            (None, None) => Err(InvalidValidityFilter::Unbounded),
+            (Some(from), Some(to)) if from >= to => Err(InvalidValidityFilter::Empty),
+            _ => Ok(Self::Window { from, to }),
+        }
+    }
+
+    /// Whether a fact valid over `[valid_from, valid_to)` passes the filter.
+    #[must_use]
+    pub fn admits(self, valid_from: Option<u64>, valid_to: Option<u64>) -> bool {
+        let start = valid_from.unwrap_or(0);
+        // An instant window `[t, t]` covers `t`; widen its end by one tick so
+        // the half-open comparisons below treat it as `[t, t + 1)`.
+        let end = valid_to.map(|to| {
+            if Some(to) == valid_from {
+                to.saturating_add(1)
+            } else {
+                to
+            }
+        });
+        match self {
+            Self::Any => true,
+            Self::AsOf(at) => start <= at && end.is_none_or(|end| at < end),
+            Self::Window { from, to } => {
+                to.is_none_or(|to| start < to)
+                    && end.is_none_or(|end| from.is_none_or(|from| from < end))
+            }
+        }
+    }
+}
+
 impl Relation {
+    /// The relation's validity bounds `(valid_from, valid_to)`, each `None`
+    /// when open.
+    #[must_use]
+    pub const fn validity_bounds(&self) -> (Option<u64>, Option<u64>) {
+        (self.valid_from_unix_nanos, self.valid_to_unix_nanos)
+    }
+
+    /// The canonical open label text, when the relation carries one.
+    #[must_use]
+    pub fn open_label_text(&self) -> Option<&str> {
+        self.open_label.as_ref().map(|label| label.text.as_str())
+    }
+
     pub fn with_assertion_qualification(mut self, qualification: RelationQualification) -> Self {
         use super::{Modality as AssertionModality, Polarity as AssertionPolarity, Recurrence};
 

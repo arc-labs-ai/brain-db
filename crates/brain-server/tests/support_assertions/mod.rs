@@ -395,8 +395,8 @@ pub async fn relations_from(
         .call(RequestBody::RelationListFrom(RelationListFromRequest {
             from_entity: from,
             relation_type_filter: predicate.into(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
+            label_filter: String::new(),
+            validity: brain_protocol::ValidityFilterWire::Any,
             include_superseded: false,
             include_tombstoned: false,
             limit: 16,

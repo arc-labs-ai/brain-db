@@ -409,6 +409,7 @@ async fn list_entities(client: &mut Client, space: &str) -> Vec<[u8; 16]> {
     let request = RequestBody::EntityList(EntityListRequest {
         entity_type_id: PERSON,
         name_prefix: String::new(),
+        kind: String::new(),
         mention_count_min: 0,
         include_tombstoned: false,
         include_merged: false,
