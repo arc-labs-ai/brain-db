@@ -17,7 +17,7 @@ use brain_storage::wal::payload::{
 };
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableMultimapTable, ReadableTable, WriteTransaction};
 use zeroize::Zeroizing;
 
 use crate::relation::ops::SpaceRelation;
@@ -481,6 +481,82 @@ impl AssertionProjection {
             times.remove((kind, id, source, ordinal))?;
         }
         Ok(())
+    }
+
+    /// The statement, document or relation a stored projection key names; an
+    /// occurrence is the assertion itself, not one of its projections.
+    fn from_key(kind: u8, id: [u8; 16]) -> Option<Self> {
+        match kind {
+            1 => Some(Self::Statement(StatementId::from_bytes(id))),
+            2 => Some(Self::Document(StatementId::from_bytes(id))),
+            3 => Some(Self::Relation(RelationId::from_bytes(id))),
+            _ => None,
+        }
+    }
+
+    /// Each assertion that projected this, with the memory it was derived
+    /// from, in source order.
+    pub fn origins(
+        self,
+        txn: &WriteTransaction,
+    ) -> Result<Vec<(MemoryId, AssertionId)>, AssertionTableError> {
+        let (kind, id) = self.key();
+        let table = txn.open_table(TIMES)?;
+        let mut origins = Vec::new();
+        for entry in table.range((kind, id, [0; 16], 0)..=(kind, id, [255; 16], u32::MAX))? {
+            let (key, value) = entry?;
+            let source = MemoryId::from_be_bytes(key.value().2);
+            let time = EventPostingTime::from_bytes(value.value().0)
+                .map_err(AssertionTableError::projection)?;
+            let assertion = time
+                .assertion_id(source)
+                .map_err(AssertionTableError::projection)?;
+            origins.push((source, assertion));
+        }
+        Ok(origins)
+    }
+
+    /// Removes the statement, document and relation projections of one
+    /// assertion of `source` and returns them; the assertion's occurrence
+    /// stays. Removing an assertion that projects nothing returns nothing.
+    pub fn remove_for_assertion(
+        txn: &WriteTransaction,
+        source: MemoryId,
+        ordinal: u32,
+    ) -> Result<Vec<Self>, AssertionTableError> {
+        let address = source.to_be_bytes();
+        let mut origins = txn.open_multimap_table(TIMES_BY_SOURCE)?;
+        let mut owned = Vec::new();
+        for entry in origins.get(address)? {
+            let (kind, id, at) = entry?.value();
+            if at == ordinal && kind != 0 {
+                owned.push((kind, id));
+            }
+        }
+        let mut times = txn.open_table(TIMES)?;
+        let mut removed = Vec::with_capacity(owned.len());
+        for (kind, id) in owned {
+            origins.remove(address, (kind, id, ordinal))?;
+            times.remove((kind, id, address, ordinal))?;
+            removed.extend(Self::from_key(kind, id));
+        }
+        Ok(removed)
+    }
+
+    /// Whether any assertion of `source` still projects this.
+    pub fn projected_from(
+        self,
+        txn: &WriteTransaction,
+        source: MemoryId,
+    ) -> Result<bool, AssertionTableError> {
+        let (kind, id) = self.key();
+        let address = source.to_be_bytes();
+        Ok(txn
+            .open_table(TIMES)?
+            .range((kind, id, address, 0)..=(kind, id, address, u32::MAX))?
+            .next()
+            .transpose()?
+            .is_some())
     }
 
     pub fn time_for_source(

@@ -118,8 +118,9 @@ pub use batch::{
 };
 pub use brain_core::nodes::assertion_derivation::MAX_DERIVATION_CANDIDATES;
 pub use documents::{
-    bounded_source_documents, erase_derived_search_documents, read_derived_search_document,
-    read_space_search_documents, DerivedDocumentKind, DerivedDocumentPath, DerivedSearchDocument,
+    bounded_source_documents, discard_document, erase_derived_search_documents,
+    read_derived_search_document, read_space_search_documents, DerivedDocumentKind,
+    DerivedDocumentPath, DerivedSearchDocument,
 };
 pub use hype::{
     hype_question_count, hype_vector_page, source_hype_question, source_hype_questions, HypeCursor,
@@ -2086,7 +2087,7 @@ impl DerivationHistory {
     }
 }
 
-fn related_error(error: RelatedIndexError) -> SpaceDerivationError {
+pub fn related_error(error: RelatedIndexError) -> SpaceDerivationError {
     match error {
         RelatedIndexError::Table(error) => error.into(),
         RelatedIndexError::Storage(error) => error.into(),
@@ -3273,7 +3274,9 @@ fn apply_prepared_assertion_set(
             if row.assertion().nested() {
                 continue;
             }
-            let document = documents::withdraw_document(
+            // A retracted fact already withdrew its assertion's document
+            // with everything else the assertion projected.
+            let document = match documents::withdraw_document(
                 txn,
                 derivation.identity,
                 scope,
@@ -3281,7 +3284,13 @@ fn apply_prepared_assertion_set(
                 assertion_document_id(row.id()),
                 derivation.subject,
                 keys,
-            )?;
+            ) {
+                Ok(document) => document,
+                Err(SpaceDerivationError::Corruption(
+                    SpaceDerivationCorruption::MissingProjection,
+                )) => continue,
+                Err(error) => return Err(error),
+            };
             for &fact in document.facts() {
                 if !facts.insert(fact) {
                     continue;

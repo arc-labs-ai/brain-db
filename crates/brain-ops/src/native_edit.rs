@@ -550,9 +550,9 @@ pub fn edit_refusal(error: SpaceEditError) -> OpError {
         SpaceEditError::EntityMerge(error) => merge_refusal(error),
         SpaceEditError::MergeProposal(error) => proposal_refusal(error),
         SpaceEditError::Relation(error) => relation_refusal(error),
-        error @ (SpaceEditError::Corruption(_) | SpaceEditError::MissingLsn) => {
-            OpError::PermanentFault(format!("space edit: {error}"))
-        }
+        error @ (SpaceEditError::Corruption(_)
+        | SpaceEditError::Projection(_)
+        | SpaceEditError::MissingLsn) => OpError::PermanentFault(format!("space edit: {error}")),
         error @ (SpaceEditError::Table(_)
         | SpaceEditError::Storage(_)
         | SpaceEditError::Commit(_)) => OpError::Internal(format!("space edit: {error}")),

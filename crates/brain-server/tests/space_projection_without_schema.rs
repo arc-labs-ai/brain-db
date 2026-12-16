@@ -43,8 +43,8 @@ use brain_metadata::{OccurrenceProjection, MAX_OCCURRENCE_LOOKUP};
 use brain_protocol::{
     EncodeRequest, GenericRelationView, RecallRequest, RecallResponseFrame, RecallScopeWire,
     RelationListFromRequest, RelationView, RequestBody, ResponseBody, RetrieverNameWire,
-    StatementKindWire, StatementListRequest, StatementObjectWire, StatementValueWire,
-    StatementView, TypedRelationView, WaitMode,
+    StatementKindWire, StatementListRequest, StatementObjectWire, StatementRetractRequest,
+    StatementTombstoneRequest, StatementValueWire, StatementView, TypedRelationView, WaitMode,
 };
 use redb::ReadableTable;
 use serde_json::{json, Value};
@@ -1681,4 +1681,195 @@ async fn every_entity_role_projects_a_labelled_symmetric_related_to_edge() {
     }
     drop(client);
     server.stop().await;
+}
+
+/// A connection whose key may correct claims in `space`.
+async fn claim_editor(server: &Server, space: Space) -> Client {
+    use brain_metadata::api_keys::bits;
+    let token = server.mint(space.namespace, space.id(), bits::FULL | bits::RESOLVE);
+    Client::connect_with_token(server, &token).await
+}
+
+/// Withdraw `statement` by retraction or, when `retract` is false, by a
+/// caller's tombstone.
+async fn withdraw_fact(editor: &mut Client, statement: [u8; 16], retract: bool) {
+    const USER_REQUEST: u8 = 2;
+    let request = if retract {
+        RequestBody::StatementRetract(StatementRetractRequest {
+            statement_id: statement,
+            reason: USER_REQUEST,
+            reason_message: "entered in error".into(),
+            act_as: None,
+        })
+    } else {
+        RequestBody::StatementTombstone(StatementTombstoneRequest {
+            statement_id: statement,
+            reason: USER_REQUEST,
+            reason_message: "no longer true".into(),
+            act_as: None,
+        })
+    };
+    let (_, body) = editor.call(request).await;
+    assert!(
+        matches!(
+            body,
+            ResponseBody::StatementRetract(_) | ResponseBody::StatementTombstone(_)
+        ),
+        "{body:?}"
+    );
+}
+
+/// Whether the statement lanes still bring `memory` into the answer.
+fn promoted_through_statements(answer: &RecallResponseFrame, memory: u128) -> bool {
+    answer.memories.iter().any(|hit| {
+        hit.memory_id == memory
+            && hit
+                .contributing_retrievers
+                .contains(&RetrieverNameWire::Statement)
+    })
+}
+
+/// The derived search documents `memory` keeps in the stopped generation,
+/// and the relations its history records as tombstoned.
+fn withdrawn_records(
+    data: &Path,
+    space: Space,
+    scratch: &Path,
+    memory: u128,
+) -> (usize, Vec<[u8; 16]>) {
+    use brain_metadata::{HistoryChange, HistorySnapshot};
+    let (identity, records) = active_records(data, space, Some(scratch));
+    let db = open_copy(&records, scratch).expect("copy generation records");
+    let txn = db.read_txn().expect("read copied generation records");
+    let memory = brain_core::MemoryId::from_raw(memory);
+    let scope = RowScope::new(memory.namespace(), identity.space());
+    let documents = brain_metadata::read_space_search_documents(&txn, scope, memory)
+        .expect("read derived search documents")
+        .len();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_nanos() as u64;
+    let history = HistorySnapshot::open(&txn, db.history_retention(), now)
+        .expect("open history")
+        .page(memory, None, std::num::NonZeroUsize::new(64).unwrap())
+        .expect("read history");
+    let mut tombstoned: Vec<[u8; 16]> = history
+        .items
+        .iter()
+        .filter_map(|entry| match &entry.event.change {
+            HistoryChange::RelationTombstoned(before) => Some(before.id),
+            _ => None,
+        })
+        .collect();
+    tombstoned.sort_unstable();
+    (documents, tombstoned)
+}
+
+/// Each withdrawn fact's subject has no relation or generic edge left, and a
+/// cue naming the fact no longer reaches its memory through the statement
+/// lanes; the control subject keeps `control`.
+async fn assert_withdrawn(
+    client: &mut Client,
+    withdrawn: &[([u8; 16], &str, u128)],
+    kept: [u8; 16],
+    control: &[RelationView],
+) {
+    for &(subject, cue, memory) in withdrawn {
+        let left = relations_from(client, PEOPLE, subject).await;
+        assert!(left.is_empty(), "{cue}: {left:?}");
+        let answer = recall(client, cue).await;
+        assert!(
+            !promoted_through_statements(&answer, memory),
+            "{cue}: {answer:?}"
+        );
+    }
+    assert_eq!(relations_from(client, PEOPLE, kept).await, control);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawing_a_fact_withdraws_the_role_relations_and_search_document_it_projected() {
+    let _harness = HARNESS.lock().await;
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let provider = role_composer().await;
+    let server = role_boot(data.path(), &provider).await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(PEOPLE, SUBJECT).await;
+    // A clinical note, an employment record and a ticket log; the ticket's
+    // fact stays as the control.
+    let memories = write(
+        &server,
+        &mut client,
+        PEOPLE,
+        &[PRESCRIPTION, POSITION, ASSIGNMENT],
+    )
+    .await;
+    let (prescription, position) = (memories[0], memories[1]);
+    let mut entity = std::collections::BTreeMap::new();
+    for surface in ["Dr. Ruiz", "D. Park", "K. Lee"] {
+        entity.insert(surface, client.extracted_entity(PEOPLE, surface).await.0);
+    }
+    let listed = statements(&mut client, PEOPLE).await;
+    let fact = |subject: &str| {
+        listed
+            .iter()
+            .find(|statement| statement.subject == entity[subject])
+            .unwrap_or_else(|| panic!("a statement about {subject}: {listed:?}"))
+            .statement_id
+    };
+    let mut prescribed: Vec<[u8; 16]> = typed_relations(&mut client, PEOPLE, entity["Dr. Ruiz"])
+        .await
+        .iter()
+        .map(|edge| edge.identity.relation_id)
+        .collect();
+    prescribed.sort_unstable();
+    assert_eq!(prescribed.len(), 2, "object and recipient links");
+    assert_eq!(
+        typed_relations(&mut client, PEOPLE, entity["D. Park"])
+            .await
+            .len(),
+        1,
+        "the organization link"
+    );
+    let control = relations_from(&mut client, PEOPLE, entity["K. Lee"]).await;
+    assert!(!control.is_empty());
+    recall_through_statements(&mut client, "amlodipine", prescription, 1).await;
+    recall_through_statements(&mut client, "procurement", position, 1).await;
+
+    // Retracting one fact and tombstoning the other withdraws the relations
+    // and generic edges each projected; the untouched fact keeps its own.
+    let mut editor = claim_editor(&server, PEOPLE).await;
+    withdraw_fact(&mut editor, fact("Dr. Ruiz"), true).await;
+    withdraw_fact(&mut editor, fact("D. Park"), false).await;
+    // A repeated withdrawal changes nothing.
+    withdraw_fact(&mut editor, fact("Dr. Ruiz"), true).await;
+    let withdrawn = [
+        (entity["Dr. Ruiz"], "amlodipine", prescription),
+        (entity["D. Park"], "procurement", position),
+    ];
+    assert_withdrawn(&mut client, &withdrawn, entity["K. Lee"], &control).await;
+
+    // Replay withdraws the same projections.
+    drop(editor);
+    drop(client);
+    server.stop().await;
+    let server = role_boot(data.path(), &provider).await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    assert_withdrawn(&mut client, &withdrawn, entity["K. Lee"], &control).await;
+    drop(client);
+    server.stop().await;
+
+    // Each withdrawn fact's search document is gone and its memory's history
+    // records the relations it tombstoned; the control keeps its document.
+    let scratch = tempfile::tempdir().expect("scratch for store copies");
+    assert_eq!(
+        withdrawn_records(data.path(), PEOPLE, scratch.path(), prescription),
+        (0, prescribed)
+    );
+    let (documents, tombstoned) = withdrawn_records(data.path(), PEOPLE, scratch.path(), position);
+    assert_eq!((documents, tombstoned.len()), (0, 1));
+    assert_eq!(
+        withdrawn_records(data.path(), PEOPLE, scratch.path(), memories[2]),
+        (1, Vec::new())
+    );
 }

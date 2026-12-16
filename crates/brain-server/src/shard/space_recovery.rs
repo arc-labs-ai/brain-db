@@ -2308,6 +2308,7 @@ fn edit_refusal(
         }
         SpaceEditError::Refused(_)
         | SpaceEditError::Corruption(_)
+        | SpaceEditError::Projection(_)
         | SpaceEditError::Statement(_)
         | SpaceEditError::Entity(_)
         | SpaceEditError::EntityMerge(_)

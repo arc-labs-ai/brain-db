@@ -46,8 +46,11 @@ use crate::recovery::currency::{
     retier_statement, void_statement, RetierOutcome, VoidOutcome, RETROACTIVELY_VOIDED,
 };
 use crate::relation::ops::RelationOpError;
+use crate::space_derivation::SpaceDerivationError;
+use crate::space_forget_cascade::{withdraw_fact_projections, RelationWithdrawal};
 use crate::space_history::{
-    append_history, HistoryChange, HistoryEvent, HistoryStatement, HistoryStoreError,
+    append_history, HistoryChange, HistoryEvent, HistoryEvidence, HistoryStatement,
+    HistoryStoreError,
 };
 use crate::statement::{
     contest_claims, contest_resolve, currency_from_byte, statement_retract,
@@ -170,6 +173,8 @@ pub enum SpaceEditError {
     MergeProposal(#[from] MergeProposalError),
     #[error("relation operation: {0}")]
     Relation(#[from] RelationOpError),
+    #[error("fact projection withdrawal: {0}")]
+    Projection(#[source] Box<SpaceDerivationError>),
     #[error("redb table: {0}")]
     Table(#[from] redb::TableError),
     #[error("redb storage: {0}")]
@@ -764,6 +769,7 @@ fn apply_op(
             }
             history.fact_retracted(txn, &row)?;
             statement_tombstone(txn, *id, *reason, at)?;
+            withdraw_projections(txn, scope, *id, at, history)?;
             Ok(SpaceEditAnswer::Tombstoned {
                 id: *id,
                 reason: *reason,
@@ -776,6 +782,7 @@ fn apply_op(
             }
             history.fact_retracted(txn, &row)?;
             statement_retract(txn, *id, TombstoneReason::Retract, at)?;
+            withdraw_projections(txn, scope, *id, at, history)?;
             Ok(SpaceEditAnswer::Retracted { id: *id })
         }
         SpaceEditOp::Void {
@@ -792,10 +799,13 @@ fn apply_op(
                 match void_statement(txn, scope, *id, *caused_end_unix_nanos, &displaced, at)? {
                     VoidOutcome::Voided {
                         reverted_valid_to_count,
-                    } => SpaceEditAnswer::Voided {
-                        id: *id,
-                        reverted_valid_to_count,
-                    },
+                    } => {
+                        withdraw_projections(txn, scope, *id, at, history)?;
+                        SpaceEditAnswer::Voided {
+                            id: *id,
+                            reverted_valid_to_count,
+                        }
+                    }
                     VoidOutcome::AlreadyVoided => SpaceEditAnswer::AlreadyVoided { id: *id },
                 },
             )
@@ -860,6 +870,40 @@ fn apply_op(
         }
         SpaceEditOp::RelationTombstone { id } => relation::tombstone(txn, scope, at, *id, history),
     }
+}
+
+/// A withdrawn fact takes with it what its assertions projected: their
+/// search documents, generic edges and relation evidence. Each memory that
+/// stops evidencing a relation records the relation's tombstone, or its own
+/// dropped evidence when other evidence keeps the relation.
+fn withdraw_projections(
+    txn: &StatementWriteTransaction,
+    scope: RowScope,
+    fact: StatementId,
+    at: u64,
+    history: &mut EditHistory,
+) -> Result<(), SpaceEditError> {
+    let withdrawn =
+        withdraw_fact_projections(txn, scope, fact, at).map_err(|error| match error {
+            SpaceDerivationError::Table(error) => SpaceEditError::Table(error),
+            SpaceDerivationError::Storage(error) => SpaceEditError::Storage(error),
+            SpaceDerivationError::Statement(error) => SpaceEditError::Statement(error),
+            SpaceDerivationError::Relation(error) => SpaceEditError::Relation(error),
+            other => SpaceEditError::Projection(Box::new(other)),
+        })?;
+    for (memory, withdrawal) in withdrawn {
+        let change = match withdrawal {
+            RelationWithdrawal::Tombstoned(before) => HistoryChange::RelationTombstoned(before),
+            RelationWithdrawal::EvidenceDropped(before) => {
+                HistoryChange::EvidenceDropped(HistoryEvidence::Relation {
+                    before,
+                    evidence: memory,
+                })
+            }
+        };
+        history.record(txn, [memory.to_be_bytes()], change)?;
+    }
+    Ok(())
 }
 
 /// Writes the replacement under the edit's writer and moves the old claim to

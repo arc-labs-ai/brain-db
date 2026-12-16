@@ -175,6 +175,20 @@ pub fn withdraw_document(
     decode_document(identity, source, id, subject, keys, row.value())
 }
 
+/// Removes a document whose projecting fact was withdrawn, without opening
+/// it. A document already gone is no change.
+pub fn discard_document(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    source: MemoryId,
+    id: StatementId,
+) -> Result<bool, SpaceDerivationError> {
+    Ok(txn
+        .open_table(DOCUMENTS)?
+        .remove(key(scope, source, id.to_bytes()))?
+        .is_some())
+}
+
 /// Loads a document in an authorized source's pinned records view.
 pub fn read_derived_search_document(
     txn: &ReadTransaction,

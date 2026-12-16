@@ -48,11 +48,14 @@ use crate::entity::lifecycle::{entity_archive_memory, entity_forget_revert};
 use crate::entity::ops::EntityOpError;
 use crate::evidence_reclaim::{read_statement_evidence_entries_w, rescore_after_evidence_removal};
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
-use crate::relation::ops::{relation_before_image, relation_tombstone};
+use crate::relation::ops::{relation_before_image, relation_tombstone, SpaceRelation};
+use crate::space_assertion::AssertionProjection;
 use crate::space_derivation::{
-    outstanding_extraction_write, SpaceDerivationCorruption, SpaceDerivationError,
+    discard_document, outstanding_extraction_write, related_error, SpaceDerivationCorruption,
+    SpaceDerivationError,
 };
 use crate::space_history::{HistoryRelation, HistoryStatement};
+use crate::space_related::{set_related_membership, RelatedAnchor};
 use crate::space_schema::{SchemaRebuildError, SchemaRebuildState};
 use crate::space_settlement::SettlementError;
 use crate::space_stats::GraphRowTable;
@@ -374,6 +377,57 @@ impl AssertionProjectionSource {
             .remove_all(key)?;
         Ok(())
     }
+}
+
+/// Withdraws everything the assertions that projected `fact` projected
+/// besides the fact itself: each assertion's search document and generic
+/// edges, and its source's evidence on every relation no other assertion of
+/// that source still projects. A relation left without evidence is
+/// tombstoned and unlinked from the graph, and a source that no longer
+/// evidences a relation leaves its related group. Returns each relation a
+/// source stopped evidencing, with that source. A fact no assertion
+/// projected, or whose projections were already withdrawn, changes nothing.
+pub fn withdraw_fact_projections(
+    txn: &StatementWriteTransaction,
+    scope: RowScope,
+    fact: StatementId,
+    at: u64,
+) -> Result<Vec<(MemoryId, RelationWithdrawal)>, SpaceDerivationError> {
+    let mut relations = Vec::new();
+    let generic = SpaceRelation::new(scope);
+    for (memory, assertion) in AssertionProjection::Statement(fact).origins(txn)? {
+        let source = AssertionProjectionSource::new(scope, memory);
+        for projection in
+            AssertionProjection::remove_for_assertion(txn, memory, assertion.ordinal())?
+        {
+            match projection {
+                AssertionProjection::Document(id) => {
+                    discard_document(txn, scope, memory, id)?;
+                }
+                AssertionProjection::Relation(id) => {
+                    if projection.projected_from(txn, memory)? {
+                        continue;
+                    }
+                    txn.open_multimap_table(ASSERTION_RELATION_EVIDENCE)?
+                        .remove(source.key(), id.to_bytes())?;
+                    if let Some(withdrawal) = source.withdraw_relation(txn, id.to_bytes(), at)? {
+                        set_related_membership(
+                            txn,
+                            scope,
+                            RelatedAnchor::Relation(u128::from_be_bytes(id.to_bytes())),
+                            memory,
+                            None,
+                        )
+                        .map_err(related_error)?;
+                        relations.push((memory, withdrawal));
+                    }
+                }
+                AssertionProjection::Statement(_) | AssertionProjection::Occurrence(_) => {}
+            }
+        }
+        generic.withdraw_generic(txn, assertion)?;
+    }
+    Ok(relations)
 }
 
 pub struct AssertionMentionWrites {
