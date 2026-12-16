@@ -44,6 +44,11 @@ pub enum NamespaceOpError {
         existing_identity: String,
         requested_identity: String,
     },
+
+    /// Refuses recording a namespace whose id or name this store already
+    /// binds to a different name or id.
+    #[error("namespace {name:?} cannot take id {id:?}: the store binds it otherwise")]
+    BindingConflict { id: NamespaceId, name: String },
 }
 
 /// Reads the complete persisted namespace definition for `id`.
@@ -165,6 +170,27 @@ pub fn namespace_intern_or_get(
 
     write_namespace_row(wtxn, NamespaceId::from(next_id_raw), name, now_unix_nanos)?;
     Ok(NamespaceId::from(next_id_raw))
+}
+
+/// Record that `id` names `name` in this store, under the id the deployment
+/// allocated. Idempotent for the same binding. Refuses an id or a name the
+/// store already binds otherwise, and the reserved system namespace.
+pub fn namespace_record(
+    wtxn: &WriteTransaction,
+    id: NamespaceId,
+    name: &str,
+    now_unix_nanos: u64,
+) -> Result<(), NamespaceOpError> {
+    let by_name = namespace_lookup_by_name_wtxn(wtxn, name)?;
+    let by_id = namespace_name_wtxn(wtxn, id)?;
+    match (by_name, by_id) {
+        (Some(bound), Some(bound_name)) if bound == id && bound_name == name => Ok(()),
+        (None, None) if !id.is_system() => write_namespace_row(wtxn, id, name, now_unix_nanos),
+        _ => Err(NamespaceOpError::BindingConflict {
+            id,
+            name: name.to_owned(),
+        }),
+    }
 }
 
 fn namespace_next_id(wtxn: &WriteTransaction) -> Result<u32, NamespaceOpError> {

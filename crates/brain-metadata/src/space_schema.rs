@@ -29,7 +29,7 @@ use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::db::SPACE_RECORDS_OWNER_TABLE as OWNER_TABLE;
-use crate::schema::apply::{apply_schema_definitions, SchemaApplyError};
+use crate::schema::apply::{apply_space_schema_definitions, SchemaApplyError};
 use crate::statement::StatementOpError;
 use crate::system_schema::{system_declarations, SystemDeclarationError, SYSTEM_SCHEMA_NAMESPACE};
 use crate::tables::memory::MEMORIES_BY_SCOPE_TABLE;
@@ -1032,10 +1032,10 @@ fn publish_registry(
         let system = system_declarations()?;
         let validated = active::validate_registry_overlay(overlay, system.schema().as_schema())
             .map_err(ActiveSchemaError::Validation)?;
-        apply_schema_definitions(
+        apply_space_schema_definitions(
             txn,
             &validated,
-            scope.space_id_bytes,
+            scope,
             request.expected_version,
             request.origin.at_unix_nanos,
         )?;

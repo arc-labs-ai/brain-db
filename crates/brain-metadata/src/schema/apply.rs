@@ -169,18 +169,64 @@ pub fn apply_schema_definitions(
     schema_version: u32,
     now_unix_nanos: u64,
 ) -> Result<(), SchemaApplyError> {
-    let schema = validated.as_schema();
-    let namespace = schema.namespace.as_str();
     // Entity types are scoped by the owning tenant, so resolve the
     // schema's namespace to its id once. `namespace_intern_or_get` is the
     // same call the write path uses, so a first-ever upload for a
     // namespace registers it here rather than failing to resolve.
-    let namespace_id = crate::namespace::namespace_intern_or_get(wtxn, namespace, now_unix_nanos)
-        .map_err(|e| SchemaApplyError::ExtractorEncode(format!("namespace resolve: {e}")))?
-        .raw();
-    // Entity types are keyed on the interned namespace id, so the scope is
-    // built once here rather than reassembled at each declaration.
-    let type_scope = TypeScope::space(namespace_id, space);
+    let namespace_id = crate::namespace::namespace_intern_or_get(
+        wtxn,
+        validated.as_schema().namespace.as_str(),
+        now_unix_nanos,
+    )
+    .map_err(|e| SchemaApplyError::ExtractorEncode(format!("namespace resolve: {e}")))?
+    .raw();
+    apply_definitions_in(
+        wtxn,
+        validated,
+        TypeScope::space(namespace_id, space),
+        schema_version,
+        now_unix_nanos,
+    )
+}
+
+/// Intern a space overlay's registry projections under the space's own
+/// namespace id, recording that id for the document's namespace name in the
+/// space's records store. The id comes from the space's scope, never from
+/// interning the name, because the records store does not allocate the
+/// deployment's namespace ids.
+pub fn apply_space_schema_definitions(
+    wtxn: &WriteTransaction,
+    validated: &ValidatedSchema,
+    scope: crate::RowScope,
+    schema_version: u32,
+    now_unix_nanos: u64,
+) -> Result<(), SchemaApplyError> {
+    crate::namespace::namespace_record(
+        wtxn,
+        NamespaceId::from(scope.namespace_id),
+        validated.as_schema().namespace.as_str(),
+        now_unix_nanos,
+    )
+    .map_err(|e| SchemaApplyError::ExtractorEncode(format!("namespace record: {e}")))?;
+    apply_definitions_in(
+        wtxn,
+        validated,
+        TypeScope::space(scope.namespace_id, scope.space_id_bytes),
+        schema_version,
+        now_unix_nanos,
+    )
+}
+
+fn apply_definitions_in(
+    wtxn: &WriteTransaction,
+    validated: &ValidatedSchema,
+    type_scope: TypeScope,
+    schema_version: u32,
+    now_unix_nanos: u64,
+) -> Result<(), SchemaApplyError> {
+    let schema = validated.as_schema();
+    let namespace = schema.namespace.as_str();
+    let space = type_scope.space_id();
     intern_entity_types(wtxn, type_scope, schema, now_unix_nanos)?;
 
     for item in &schema.items {
