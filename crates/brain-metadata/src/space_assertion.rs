@@ -503,6 +503,30 @@ impl AssertionProjection {
         }
     }
 
+    /// The statements and relations the assertions of `source` project, each
+    /// once, in key order. Bounded by the memory's assertion set.
+    pub fn claims_of(
+        txn: &WriteTransaction,
+        source: MemoryId,
+    ) -> Result<Vec<Self>, AssertionTableError> {
+        let mut claims = Vec::new();
+        for entry in txn
+            .open_multimap_table(TIMES_BY_SOURCE)?
+            .get(source.to_be_bytes())?
+        {
+            let (kind, id, _) = entry?.value();
+            if matches!(kind, 1 | 3) {
+                claims.push((kind, id));
+            }
+        }
+        // A multimap yields a key's values in order, so repeats are adjacent.
+        claims.dedup();
+        Ok(claims
+            .into_iter()
+            .filter_map(|(kind, id)| Self::from_key(kind, id))
+            .collect())
+    }
+
     /// Each assertion that projected this, with the memory it was derived
     /// from, in source order.
     pub fn origins(

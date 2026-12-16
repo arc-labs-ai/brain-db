@@ -204,6 +204,33 @@ impl AssertionTime {
         anchor.resolve_interval(interval, self.precision, &self.zone)
     }
 
+    /// Whether the expression states when the period it dates ends, rather
+    /// than only placing the fact within a calendar period. A state dated by
+    /// a period alone ("as of today", "in March") holds from that period on;
+    /// only a stated end closes it.
+    ///
+    /// - Chat "As of today I live in Lisbon" → `2026-12-16`: no end.
+    /// - Contract "The lease runs from 2024-01-01 to 2024-12-31" →
+    ///   `2024-01-01/2024-12-31`: ends.
+    /// - Clinical note "On warfarin until surgery" → anchor `until`: ends.
+    /// - Ticket "Read-only since the migration" → anchor `after`: no end.
+    #[must_use]
+    pub fn states_end(&self) -> bool {
+        if let Some(value) = self.value.as_deref() {
+            return matches!(
+                DateValue::parse(value),
+                Some(DateValue::Interval(_, DateBound::Date(_)))
+            );
+        }
+        self.anchor
+            .as_ref()
+            .is_some_and(|anchor| match anchor.relation {
+                AnchorRelation::Until | AnchorRelation::Ends => true,
+                AnchorRelation::Before | AnchorRelation::During => anchor.offset.is_none(),
+                AnchorRelation::After | AnchorRelation::Starts => false,
+            })
+    }
+
     #[must_use]
     pub fn text(&self) -> Option<&str> {
         self.text.as_deref()

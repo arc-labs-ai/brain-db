@@ -18,7 +18,8 @@ use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::memory_payload::{open_text_in_write, MemoryPayloadError};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    evidence_overflow_key, EvidenceOverflow, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
+    evidence_overflow_key, EvidenceOverflow, OpenStatementRows, EVIDENCE_OVERFLOW_TABLE,
+    STATEMENTS_BY_SUBJECT_TABLE,
 };
 
 use super::crud::{cell_index_set_current, statement_create_resolved, write_statement_rows};
@@ -95,6 +96,56 @@ impl StatementWriteTransaction {
         keys: &dyn SubjectDataKeys,
         now_unix_nanos: u64,
     ) -> Result<CellEnding, StatementOpError> {
+        self.check_canonical_citations(scope, statement, fact, keys)?;
+        insert_canonical_statement(self, scope, session, statement, fact, now_unix_nanos)
+    }
+
+    /// Publish an extracted fact that restates `restated`, a claim already on
+    /// record, as evidence for that claim: its citations join the claim's,
+    /// and the claim's value, validity and standing in its cell stay as they
+    /// are. The write ends [`CellEnding::Folded`] into `restated`.
+    pub fn restate_canonical_statement(
+        &self,
+        scope: RowScope,
+        restated: StatementId,
+        statement: &Statement,
+        fact: &CanonicalFact,
+        keys: &dyn SubjectDataKeys,
+        now_unix_nanos: u64,
+    ) -> Result<CellEnding, StatementOpError> {
+        self.check_canonical_citations(scope, statement, fact, keys)?;
+        require_resident_memories(self, scope, statement)?;
+        let id_bytes = restated.to_bytes();
+        let live = self
+            .open_statement_rows()?
+            .get(&id_bytes)?
+            .is_some_and(|row| {
+                let row = row.value();
+                row.scope() == scope && !row.is_tombstoned()
+            });
+        if !live {
+            return Err(StatementOpError::NotFound(restated));
+        }
+        super::cell::fold_evidence_into(self, restated, statement, now_unix_nanos)?;
+        let mut rows = self.open_statement_rows_mut()?;
+        let mut row = rows
+            .get(id_bytes)?
+            .map(|row| row.value())
+            .ok_or(StatementOpError::NotFound(restated))?;
+        row.extend_canonical_citations(fact.evidence());
+        rows.put_graph_row(&id_bytes, &row)?;
+        Ok(CellEnding::Folded { into: restated })
+    }
+
+    /// Checks that the fact matches its statement and that every citation
+    /// cites an active evidence memory of `scope` at a valid span.
+    fn check_canonical_citations(
+        &self,
+        scope: RowScope,
+        statement: &Statement,
+        fact: &CanonicalFact,
+        keys: &dyn SubjectDataKeys,
+    ) -> Result<(), StatementOpError> {
         validate_canonical_statement_shape(statement, fact)?;
         let entries = resolve_evidence_entries(self, scope, &statement.evidence)?;
         let mut by_source = HashMap::<MemoryId, Vec<&EvidenceSpan>>::new();
@@ -125,7 +176,7 @@ impl StatementWriteTransaction {
         if !by_source.is_empty() {
             return Err(mismatched_evidence);
         }
-        insert_canonical_statement(self, scope, session, statement, fact, now_unix_nanos)
+        Ok(())
     }
 
     /// Publish an authored fact whose contributor references cite entire source memories.

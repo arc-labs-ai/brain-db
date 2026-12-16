@@ -544,6 +544,8 @@ Each captures a pattern Brain noticed across multiple episodic memories.
 
 Each `Consolidated` memory has `DERIVED_FROM` edges pointing to its source episodic memories, providing provenance. It inherits the latest said-at among its sources as its own `source_context.created_at` (no other source-context field); when no source states one, it has no said-at and its reference time is its ingestion time.
 
+**Restatement only.** A consolidated memory restates its sources' claims and never decides one. A statement it derives that matches a statement its sources projected (same subject, predicate, kind, polarity, and a value that is equal or, for text, reads the same letters and digits in order) becomes evidence for that statement, which keeps its own value, validity and standing. A relation it derives joins a current source relation with the same type, endpoints and qualification. Anything else it derives projects no statement and no relation, so a summary never supersedes or contests a source value; supersession is decided among the source claims alone. Its assertions, documents and questions are stored and searched as for any memory.
+
 **Salience treatment:**
 
 - **Initial salience** — 0.5, as for every kind.
