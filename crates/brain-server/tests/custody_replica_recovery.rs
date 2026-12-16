@@ -320,6 +320,42 @@ fn replica_path(data: &Path, paths: &NamespacePaths, replica: CustodyReplica) ->
         .join(replica.as_str())
 }
 
+/// The spaces keystore that opening `state` against the re-anchored `replica`
+/// produces: the open rule applies the attestation and keeps every key.
+fn keystore_after_attestation(fixture: &Fixture, replica: &Path, state: &[u8]) -> Vec<u8> {
+    let copy = tempfile::tempdir().unwrap();
+    for entry in fs::read_dir(fixture.data.path()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            fs::copy(entry.path(), copy.path().join(entry.file_name())).unwrap();
+        }
+    }
+    copy_tree(
+        &fixture.data.path().join("keystore"),
+        &copy.path().join("keystore"),
+    );
+    copy_tree(
+        replica,
+        &replica_path(copy.path(), &fixture.paths, CustodyReplica::Spaces),
+    );
+    let paths = NamespacePaths::at(copy.path().join("0"), fixture.paths.uuid());
+    let keystore = paths.spaces_keystore();
+    fs::create_dir_all(keystore.parent().unwrap()).unwrap();
+    fs::write(&keystore, state).unwrap();
+    let config = KeystoreConfig {
+        dir: Some(copy.path().join("keystore")),
+        replica_dir: Some(copy.path().join("destruction-log")),
+        signing_seed: None,
+    };
+    drop(
+        keys::open(&config, copy.path(), None)
+            .unwrap()
+            .open_generation_custody_existing(&paths)
+            .unwrap(),
+    );
+    fs::read(&keystore).unwrap()
+}
+
 fn file_stamp(path: &Path) -> Option<(u64, SystemTime)> {
     match fs::metadata(path) {
         Ok(metadata) => Some((metadata.len(), metadata.modified().unwrap())),
@@ -1047,7 +1083,11 @@ async fn reanchor_preserves_existing_replica_and_survives_interruption() {
         0,
     );
     assert!(!staging.try_exists().unwrap());
-    assert_eq!(fs::read(&keystore).unwrap(), state);
+    assert_eq!(
+        fs::read(&keystore).unwrap(),
+        keystore_after_attestation(&fixture, &path, &state),
+        "the lift's custody open applies the attestation and changes nothing else"
+    );
     drop(client);
     server.stop().await;
 
