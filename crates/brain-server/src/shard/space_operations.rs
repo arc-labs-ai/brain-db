@@ -79,6 +79,7 @@ mod edit;
 mod encode;
 mod erasure;
 mod errors;
+mod hype_entities;
 mod payload_keys;
 mod reads;
 mod reasoning;

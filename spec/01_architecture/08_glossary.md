@@ -12,6 +12,8 @@ The same glossary is hosted in [`../00_overview/01_glossary.md`](../00_overview/
 
 **Agent.** An LLM-driven application that connects to Brain. "Agent" is the client role, not a storage scope — what Brain stores data under is a **space**.
 
+**Answered-question graph.** The internal graph of one space generation that links each HyPE question to the in-space entities it names (`asks_about`) and to the memory that answers it (`answered_by`), with an inverted index entity → questions bounded per entity. RECALL's question-subject lane walks it from the cue's entities. It is derived, replayed from the derivation record, erased with its memory, and never part of the public relation or edge model.
+
 **ArcSwap.** The atomic pointer swap Brain publishes new state through — the vector index's generations and hot-reloadable configuration. A load is a cheap read with no lock, and the displaced value's lifetime is its own `Arc` refcount. See [arc-swap](https://github.com/vorner/arc-swap).
 
 **Arena.** The memory-mapped flat file holding the at-rest vector image for a shard. One slot per memory; fixed-size slots; mmap'd with `MAP_SHARED`. Written by log replay at startup, not by the live write path — a memory's write-time vector lives in the metadata store, which is its durable home and the only one. Read in production exactly once per restart, to rebuild the vector index. A hard `FORGET` is the one live write that reaches it, zeroing the slot so the embedding is not recoverable from the file. See [08. Storage: Arena & WAL](../08_storage/00_purpose.md).

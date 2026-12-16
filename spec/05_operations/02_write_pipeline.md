@@ -1331,6 +1331,21 @@ answered-question table, sealed like the document and keyed by source memory.
 A failed embedding call leaves the questions lexical only. Without a
 statement-vector deployment, questions carry no vector.
 
+Each question is also resolved to the in-space entities it names before the
+record is written, the way a recall cue's subjects are: the longest spans of
+at most four words that name exactly one live entity visible to the memory's
+subject, checking the entity mentions the memory's own facts cite first (an
+entity those facts create is not yet in the space). At most eight entities per
+question. The record carries them, so replay never resolves again. Applying
+the record links each question into the generation's answered-question graph:
+`question —asks_about→ entity` edges keyed by source memory, an inverted index
+entity → (source memory, question) bounded at 1024 questions per entity (a
+question past the bound keeps its document and vector), and the implicit
+`question —answered_by→ memory` edge of the question's key. Replacing or hard
+forgetting the memory's questions removes its edges and postings in the same
+transaction; a retired generation drops them with its file. The graph is
+internal: question nodes never appear in the public relation or edge model.
+
 The bounded receipt retains detection status, compose candidate dispositions and
 admission outcomes. Each compose refusal and field repair names its location
 within the provider response, such as `facts[3].time.value`. Repeated repairs

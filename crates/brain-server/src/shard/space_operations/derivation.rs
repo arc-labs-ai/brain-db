@@ -58,6 +58,7 @@ use super::errors::{
     claim_error, custody_refusal, derivation_error, invalid_field, invalid_graph, port_error,
     port_unavailable, unavailable, use_refusal,
 };
+use super::hype_entities::resolve_question_entities;
 use super::registry::{JobClass, SlotKey, SlotRead};
 use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError, WriteFault};
 use super::{now_unix_nanos, require_scope, SchemaAdmission, SpaceOperations};
@@ -969,7 +970,7 @@ impl DerivationBatch {
             .chain(stale.into_iter().map(|id| (id, None)));
         let mut admit_space_key = false;
         for (memory_id, member) in settlements {
-            let (member, member_questions) = match member {
+            let (member, mut member_questions) = match member {
                 Some((member, questions)) => (Some(member), questions),
                 None => (None, Vec::new()),
             };
@@ -1048,6 +1049,14 @@ impl DerivationBatch {
                                 || records.prepare_assertions(ctx.keys(), vocabulary, input),
                             )
                             .map_err(derivation_error)?;
+                            member_questions = resolve_question_entities(
+                                records,
+                                ctx.keys(),
+                                row.subject(),
+                                &prepared,
+                                &text,
+                                member_questions,
+                            )?;
                             DerivationSettlement::Assertions(prepared)
                         }
                         SpaceDerivationStages::Failed(receipt) => DerivationSettlement::Failed {

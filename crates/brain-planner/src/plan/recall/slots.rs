@@ -382,6 +382,61 @@ impl<'a> RecallSlotInput<'a> {
     }
 }
 
+/// The live in-space entities `text` names, resolved as a cue's subjects are:
+/// the longest spans of at most four words, without overlap, that name
+/// exactly one entity. A span keeps the punctuation inside it and drops the
+/// punctuation around it, so `A. Johnson?` names `A. Johnson`. `local` names
+/// entities the inventory does not hold yet; a local name answers first. At
+/// most [`MAX_OPERANDS`] entities, in text order. A text past the cue bounds
+/// names none.
+pub fn text_subjects(
+    inventory: &ScopedRecallInventory<'_>,
+    text: &str,
+    local: &[(&str, EntityId)],
+    deadline: Instant,
+) -> Result<Vec<EntityId>, InventoryLookupError> {
+    let Some(spans) = CueSpans::verbatim(text) else {
+        return Ok(Vec::new());
+    };
+    let local: Vec<(String, EntityId)> = local
+        .iter()
+        .map(|(name, entity)| (fold_name(trim_outer(name)), *entity))
+        .collect();
+    let mut budget = InventoryBudget::new(MAX_SPAN_BYTES, INVENTORY_PROBES, INVENTORY_CANDIDATES);
+    let mut occupied = 0;
+    let found = spans.find(&mut occupied, deadline, |span| {
+        let span = trim_outer(span);
+        let named: BTreeSet<EntityId> = local
+            .iter()
+            .filter(|(name, _)| name == span)
+            .map(|(_, entity)| *entity)
+            .collect();
+        match named.len() {
+            0 => inventory.lookup_subjects(span, &mut budget),
+            1 => Ok(InventoryMatch::Unique(
+                named.into_iter().next().expect("one local entity"),
+            )),
+            _ => Ok(InventoryMatch::Ambiguous(named.into_iter().collect())),
+        }
+    })?;
+    let mut entities = Vec::new();
+    for (_, slot) in found {
+        if let SlotResolution::Resolved(entity) = slot {
+            if !entities.contains(&entity) {
+                entities.push(entity);
+            }
+        }
+        if entities.len() == MAX_OPERANDS {
+            break;
+        }
+    }
+    Ok(entities)
+}
+
+fn trim_outer(span: &str) -> &str {
+    span.trim_matches(|ch: char| !ch.is_alphanumeric())
+}
+
 struct ResolvedSpans {
     subjects: Vec<SubjectOperand>,
     relation: SlotResolution<PredicateId>,
@@ -415,6 +470,28 @@ impl CueSpans {
             return None;
         }
         let text = fold_name(&text);
+        let mut start = 0;
+        let tokens = text
+            .split_terminator(' ')
+            .map(|token| {
+                let end = start + token.len();
+                let span = start..end;
+                start = end + 1;
+                span
+            })
+            .collect();
+        Some(Self { text, tokens })
+    }
+
+    /// Spans over the folded words of `text` with their punctuation kept.
+    fn verbatim(text: &str) -> Option<Self> {
+        if text.len() > MAX_CUE_BYTES {
+            return None;
+        }
+        let text = fold_name(text);
+        if text.split(' ').count() > MAX_CUE_TOKENS {
+            return None;
+        }
         let mut start = 0;
         let tokens = text
             .split_terminator(' ')
