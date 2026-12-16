@@ -22,7 +22,7 @@ use brain_metadata::{
     MetadataDb, QualifiedName, SpaceAssertionTable, SpaceDerivation, SpaceDerivationApplied,
     SpaceWork, TextReader, MAX_DERIVATIONS_PER_RECORD,
 };
-use brain_metadata::{GenerationRootKeys, SpaceClaim as GenerationClaim};
+use brain_metadata::{GenerationRootKeys, HypeQuestion, HypeVector, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
 use brain_ops::index::text_indexer::{
     statement::{canonical_fact_document, space_derived_document},
@@ -30,7 +30,7 @@ use brain_ops::index::text_indexer::{
 };
 use brain_ops::writer::WalSinkError;
 use brain_ops::{ExactSpaceRefusal, OpError, RequestCaller};
-use brain_planner::executor::ResidentSpaceUse;
+use brain_planner::executor::{quantize, reduce, ResidentSpaceUse, StatementVectorWidth};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
     EvidenceRefWire, StatementCreateRequest, StatementCreateResponse, StatementObjectWire,
@@ -94,8 +94,42 @@ pub struct PendingGraph {
 /// An extractor batch: 1..=[`MAX_DERIVATIONS_PER_RECORD`] memories of one
 /// generation, committed as one WAL record.
 pub enum DerivationBatch {
-    Extracted(Vec<SpaceDerivationMember>),
+    /// Extracted members, each with the questions it answers (HyPE).
+    Extracted(Vec<SpaceDerivationMember>, Vec<Vec<HypeQuestion>>),
     Stale(Vec<MemoryId>),
+}
+
+/// Each member's answered questions, with a vector quantized at the statement
+/// vector width when the member carries embeddings and statement vectors are
+/// deployed.
+fn hype_questions(
+    members: &[SpaceDerivationMember],
+    width: Option<StatementVectorWidth>,
+) -> Vec<Vec<HypeQuestion>> {
+    members
+        .iter()
+        .map(|member| {
+            let embeddings = member.question_embeddings();
+            member
+                .questions()
+                .iter()
+                .enumerate()
+                .map(|(index, question)| {
+                    let vector = embeddings.zip(width).and_then(|(embeddings, width)| {
+                        let reduced = reduce(embeddings.vectors().get(index)?, width)?;
+                        let quantized = quantize(&reduced);
+                        HypeVector::new(
+                            embeddings.model(),
+                            quantized.values().to_vec(),
+                            quantized.scale(),
+                        )
+                        .ok()
+                    });
+                    HypeQuestion::new(question, vector)
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// A batch's answer: an outcome per member of the answered prefix, or the
@@ -491,7 +525,11 @@ impl SpaceOperations {
         target: SpaceDerivationTarget,
         members: Vec<SpaceDerivationMember>,
     ) -> Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortError> {
-        self.commit_derivation_batch(target, DerivationBatch::Extracted(members))
+        let width = self
+            .statement_vector_settings()
+            .map(|settings| settings.width());
+        let questions = hype_questions(&members, width);
+        self.commit_derivation_batch(target, DerivationBatch::Extracted(members, questions))
             .await
     }
 
@@ -884,7 +922,7 @@ fn graph_document_changes(
 impl DerivationBatch {
     fn len(&self) -> usize {
         match self {
-            Self::Extracted(settlements) => settlements.len(),
+            Self::Extracted(settlements, _) => settlements.len(),
             Self::Stale(ids) => ids.len(),
         }
     }
@@ -906,9 +944,9 @@ impl DerivationBatch {
         let derived_at = now_unix_nanos()?;
         let mut answers = Vec::with_capacity(self.len());
         let mut members = Vec::with_capacity(self.len());
-        let (extracted, stale) = match self {
-            Self::Extracted(settlements) => (settlements, Vec::new()),
-            Self::Stale(ids) => (Vec::new(), ids),
+        let (extracted, mut questions, stale) = match self {
+            Self::Extracted(settlements, questions) => (settlements, questions, Vec::new()),
+            Self::Stale(ids) => (Vec::new(), Vec::new(), ids),
         };
         let vocabulary = if extracted.is_empty() {
             None
@@ -921,10 +959,20 @@ impl DerivationBatch {
         };
         let settlements = extracted
             .iter()
-            .map(|member| (member.attempt().key().memory_id(), Some(member)))
+            .zip(questions.iter_mut().map(std::mem::take))
+            .map(|(member, questions)| {
+                (
+                    member.attempt().key().memory_id(),
+                    Some((member, questions)),
+                )
+            })
             .chain(stale.into_iter().map(|id| (id, None)));
         let mut admit_space_key = false;
         for (memory_id, member) in settlements {
+            let (member, member_questions) = match member {
+                Some((member, questions)) => (Some(member), questions),
+                None => (None, Vec::new()),
+            };
             let active = records.memory_get(memory_id).map_err(unavailable)?;
             let origin = DerivationOrigin::Extraction { memory_id };
             let (prior, queued) = records.with_scoped_snapshot(unavailable, |txn, _| {
@@ -1024,9 +1072,17 @@ impl DerivationBatch {
                     )
                 }
             };
+            let answers_questions = matches!(settlement, DerivationSettlement::Assertions(_));
             let derivation = SpaceDerivation::new(
                 identity, namespace, origin, subject, session, derived_at, settlement,
-            );
+            )
+            .and_then(|derivation| {
+                if answers_questions {
+                    derivation.with_questions(member_questions)
+                } else {
+                    Ok(derivation)
+                }
+            });
             match derivation {
                 Ok(derivation) => {
                     answers.push(MemberAnswer::Recorded);
@@ -1262,6 +1318,7 @@ impl PendingRecord {
         match committed {
             Ok(applied) => {
                 ctx.measure_backlog();
+                publish_hype(ctx, &self.members);
                 (
                     Effect::Applied {
                         lsn,
@@ -1281,6 +1338,27 @@ impl PendingRecord {
                 apply_failed(request_id, lsn)
             }
         }
+    }
+}
+
+/// Makes each extracted member's committed questions the resident vectors of
+/// its source.
+fn publish_hype(ctx: &LaneCtx<'_>, members: &[SpaceDerivation]) {
+    let hype = ctx.vectors().hype();
+    for derivation in members {
+        let DerivationOrigin::Extraction { memory_id } = derivation.origin() else {
+            continue;
+        };
+        if derivation.authored_graph().is_some() {
+            continue;
+        }
+        let rows = derivation
+            .questions()
+            .iter()
+            .filter_map(|question| question.vector_row(memory_id))
+            .filter_map(super::derived_statement_index::hype_row)
+            .collect();
+        hype.replace_source(memory_id, rows);
     }
 }
 

@@ -275,6 +275,7 @@ pub fn erase_derived_search_documents(
     if source.namespace() != scope.namespace() {
         return Ok(Vec::new());
     }
+    super::hype::erase_hype_questions(txn, scope, source)?;
     let mut table = txn.open_table(DOCUMENTS)?;
     let range = key(scope, source, [0; 16])..=key(scope, source, [u8::MAX; 16]);
     let mut ids = Vec::new();

@@ -9,9 +9,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use brain_core::nodes::assertion_derivation::{
-    ComposedAssertions, DerivationAttemptContext, DerivationReceipt, DetectedSpans, StageState,
+    AnsweredQuestion, ComposedAssertions, DerivationAttemptContext, DerivationReceipt,
+    DetectedSpans, StageState,
 };
-use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, StatementId, SubjectId};
+use brain_core::{
+    MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, StatementId, SubjectId, VECTOR_DIM,
+};
 use brain_extractors::framework::assertion_stages::StageOutput;
 use brain_metadata::{DerivedCounts, SpaceStatementDocument};
 
@@ -248,11 +251,34 @@ pub enum SpaceDerivationStages {
     Failed(DerivationReceipt),
 }
 
+/// The embeddings of a member's answered questions, in question order, under
+/// one embedding model.
+#[derive(Debug)]
+pub struct QuestionEmbeddings {
+    model: [u8; 16],
+    vectors: Vec<[f32; VECTOR_DIM]>,
+}
+
+impl QuestionEmbeddings {
+    pub fn new(model: [u8; 16], vectors: Vec<[f32; VECTOR_DIM]>) -> Self {
+        Self { model, vectors }
+    }
+
+    pub fn model(&self) -> [u8; 16] {
+        self.model
+    }
+
+    pub fn vectors(&self) -> &[[f32; VECTOR_DIM]] {
+        &self.vectors
+    }
+}
+
 /// One source attempt and its stage results, pinned to the same active schema.
 #[derive(Debug)]
 pub struct SpaceDerivationMember {
     attempt: Arc<DerivationAttemptContext>,
     stages: SpaceDerivationStages,
+    question_embeddings: Option<QuestionEmbeddings>,
 }
 
 impl SpaceDerivationMember {
@@ -277,6 +303,7 @@ impl SpaceDerivationMember {
                 findings: findings.into_value(),
                 composed: composed.into_value(),
             },
+            question_embeddings: None,
         })
     }
 
@@ -296,6 +323,7 @@ impl SpaceDerivationMember {
         Ok(Self {
             attempt: Arc::clone(&input.active().attempt),
             stages: SpaceDerivationStages::Failed(receipt),
+            question_embeddings: None,
         })
     }
 
@@ -309,6 +337,32 @@ impl SpaceDerivationMember {
 
     pub fn stages(&self) -> &SpaceDerivationStages {
         &self.stages
+    }
+
+    /// The questions the composed memory answers; none for a failed attempt.
+    pub fn questions(&self) -> &[AnsweredQuestion] {
+        match &self.stages {
+            SpaceDerivationStages::Completed { composed, .. } => composed.questions().as_slice(),
+            SpaceDerivationStages::Failed(_) => &[],
+        }
+    }
+
+    /// Attaches one embedding per question, in question order.
+    pub fn embed_questions(
+        &mut self,
+        embeddings: QuestionEmbeddings,
+    ) -> Result<(), SpaceDerivationPortError> {
+        if embeddings.vectors.len() != self.questions().len() {
+            return Err(SpaceDerivationPortError::Refused(
+                "question embeddings must match the member's questions".into(),
+            ));
+        }
+        self.question_embeddings = Some(embeddings);
+        Ok(())
+    }
+
+    pub fn question_embeddings(&self) -> Option<&QuestionEmbeddings> {
+        self.question_embeddings.as_ref()
     }
 }
 

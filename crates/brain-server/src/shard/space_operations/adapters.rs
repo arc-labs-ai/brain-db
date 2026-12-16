@@ -1,12 +1,16 @@
 //! The extractor's port onto a shard's space owner.
 
 use std::num::NonZeroUsize;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use brain_core::{MemoryId, NamespaceId, SpaceId};
+use brain_ops::embedding::embed_batch_reactor_safe;
+use brain_ops::handlers::embed_credential::{embedder_for, EmbedUse};
+use brain_ops::OpsContext;
 use brain_workers::workers::{
-    DerivationMemberOutcome, PortFuture, SpaceDerivationInput, SpaceDerivationMember,
-    SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget,
+    DerivationMemberOutcome, PortFuture, QuestionEmbeddings, SpaceDerivationInput,
+    SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget,
 };
 
 use super::SpaceOperations;
@@ -14,11 +18,79 @@ use super::SpaceOperations;
 /// The extractor's port onto this shard's space owner.
 pub struct SpaceDerivationAdapter {
     owner: Arc<SpaceOperations>,
+    question_embedder: Option<Rc<OpsContext>>,
 }
 
 impl SpaceDerivationAdapter {
     pub fn new(owner: Arc<SpaceOperations>) -> Self {
-        Self { owner }
+        Self {
+            owner,
+            question_embedder: None,
+        }
+    }
+
+    /// Embeds each batch's answered questions with the space's read embedder
+    /// before the batch commits, so recall can match a cue against them.
+    pub fn with_question_embedder(mut self, ops: Rc<OpsContext>) -> Self {
+        self.question_embedder = Some(ops);
+        self
+    }
+}
+
+/// One embedding call per batch for every member's questions. A failed call
+/// leaves the questions without vectors: they stay lexically searchable.
+async fn embed_questions(
+    ops: &OpsContext,
+    owner: &SpaceOperations,
+    target: SpaceDerivationTarget,
+    members: &mut [SpaceDerivationMember],
+) {
+    let texts: Vec<String> = members
+        .iter()
+        .flat_map(|member| member.questions().iter().map(|q| q.text().to_owned()))
+        .collect();
+    if texts.is_empty() {
+        return;
+    }
+    let count = texts.len();
+    let embedded = async {
+        let namespace = owner
+            .namespace_name(target.namespace())
+            .map_err(|error| error.to_string())?;
+        let embedder = embedder_for(ops, &namespace, target.space().into(), EmbedUse::Read)
+            .await
+            .map_err(|error| error.to_string())?;
+        let model = embedder.fingerprint();
+        embed_batch_reactor_safe(&embedder, texts)
+            .await
+            .map(|vectors| (model, vectors))
+            .map_err(|error| error.to_string())
+    }
+    .await;
+    let (model, vectors) = match embedded {
+        Ok((model, vectors)) if vectors.len() == count => (model, vectors),
+        Ok((_, vectors)) => {
+            tracing::warn!(
+                questions = count,
+                vectors = vectors.len(),
+                "question embedding returned the wrong number of vectors"
+            );
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(questions = count, %error, "question embedding failed");
+            return;
+        }
+    };
+    let mut vectors = vectors.into_iter();
+    for member in members {
+        let mine: Vec<_> = vectors.by_ref().take(member.questions().len()).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        if let Err(error) = member.embed_questions(QuestionEmbeddings::new(model, mine)) {
+            tracing::warn!(%error, "question embeddings refused");
+        }
     }
 }
 
@@ -105,9 +177,16 @@ impl SpaceDerivationPort for SpaceDerivationAdapter {
     fn commit_batch(
         &self,
         target: SpaceDerivationTarget,
-        members: Vec<SpaceDerivationMember>,
+        mut members: Vec<SpaceDerivationMember>,
     ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
-        Box::pin(Arc::clone(&self.owner).commit_derivations(target, members))
+        Box::pin(async move {
+            if let Some(ops) = &self.question_embedder {
+                embed_questions(ops, &self.owner, target, &mut members).await;
+            }
+            Arc::clone(&self.owner)
+                .commit_derivations(target, members)
+                .await
+        })
     }
 
     fn commit_stale(

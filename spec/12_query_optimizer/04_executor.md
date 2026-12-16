@@ -52,14 +52,21 @@ worth reading as a sequence:
 ```text
 embed the cue  (one vector, reused by every lane)
   -> probe the memory HNSW with the resolved ef        [02 §4]
-  -> probe the HyPE, lexical and statement lanes
-  -> fuse the lanes (HyPE boosts a direct hit, never leapfrogs one),
-     then apply the precision floors, which ship at 0 and so neither
+  -> probe the lexical and statement lanes; the answered-question lane
+     (HyPE) scores the generation's resident question vectors against the
+     cue and promotes each question's live source memory
+  -> fuse the lanes, then apply the precision floors, which ship at 0 and so neither
      abstain nor trim until an operator sets them
   -> resolve metadata rows for the survivors
   -> fetch texts when the request asked for them
   -> build the response
 ```
+
+The answered-question lane shares the statement allowance as one more
+statement lane over the generated-question bucket. The resident question set
+warms from the generation's stored rows on first use, holds at most the
+statement-vector row cap, and a generation above it scores no questions. Its
+trace rows use the statement-vector lane with the generated-question bucket.
 
 Sequential stages yield to other tasks at their await points. Where a stage
 fans out — several lanes, or several shards for a namespace-scoped recall — it

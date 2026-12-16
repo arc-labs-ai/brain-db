@@ -1,0 +1,454 @@
+//! Resident answered-question vectors (HyPE) for one generation.
+//!
+//! Each row is one question a source memory answers, quantized at the
+//! statement-vector width under one embedding model. The set warms once from
+//! the generation's stored rows; a source's questions are replaced or removed
+//! as its derivations commit or it is forgotten, and changes that arrive while
+//! the set warms are applied when it publishes. It holds at most the warm
+//! cap's rows; a generation with more is `OverCapacity` and scores nothing.
+//! Mutations and scoring run on the blocking pool; the executor only calls
+//! admission.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::mem::size_of;
+use std::num::NonZeroUsize;
+
+use brain_core::{MemoryId, StatementId};
+use parking_lot::RwLock;
+
+use super::super::statement_vector_codec::{score, QuantizedVector, StatementVectorWidth};
+
+/// One stored question vector of `source`.
+pub struct HypeRow {
+    source: MemoryId,
+    id: StatementId,
+    model: [u8; 16],
+    vector: QuantizedVector,
+}
+
+impl HypeRow {
+    pub fn new(
+        source: MemoryId,
+        id: StatementId,
+        model: [u8; 16],
+        vector: QuantizedVector,
+    ) -> Self {
+        Self {
+            source,
+            id,
+            model,
+            vector,
+        }
+    }
+}
+
+/// A question that matched the cue, the memory it recalls and its cosine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HypeHit {
+    pub source: MemoryId,
+    pub id: StatementId,
+    pub score: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HypeAdmission {
+    Admitted,
+    NotWarm { warm_wanted: bool },
+    NoCue,
+    ModelMismatch,
+    Busy,
+}
+
+/// Changes held while warming: at most the cap, beyond which the warm restarts.
+enum Change {
+    Replace(MemoryId, Vec<HypeRow>),
+    Remove(MemoryId),
+}
+
+enum HypeSet {
+    Cold,
+    Warming {
+        rows: HypeRows,
+        pending: Vec<Change>,
+    },
+    Warm(HypeRows),
+    OverCapacity,
+}
+
+struct HypeRows {
+    width: StatementVectorWidth,
+    cap: NonZeroUsize,
+    model: Option<[u8; 16]>,
+    values: Vec<i8>,
+    scales: Vec<f32>,
+    keys: Vec<(MemoryId, StatementId)>,
+}
+
+impl HypeRows {
+    fn new(width: StatementVectorWidth, cap: NonZeroUsize, reserved: usize) -> Self {
+        let reserved = reserved.min(cap.get());
+        Self {
+            width,
+            cap,
+            model: None,
+            values: Vec::with_capacity(reserved * usize::from(width.get())),
+            scales: Vec::with_capacity(reserved),
+            keys: Vec::with_capacity(reserved),
+        }
+    }
+
+    /// Adds rows of the set's width and model; reports false at the cap.
+    fn insert(&mut self, rows: Vec<HypeRow>) -> bool {
+        let width = usize::from(self.width.get());
+        for row in rows {
+            if row.vector.values().len() != width
+                || self.model.is_some_and(|model| model != row.model)
+            {
+                continue;
+            }
+            if self.keys.len() == self.cap.get() {
+                return false;
+            }
+            self.keys.push((row.source, row.id));
+            self.scales.push(row.vector.scale());
+            self.values.extend_from_slice(row.vector.values());
+            self.model = Some(row.model);
+        }
+        true
+    }
+
+    fn remove(&mut self, source: MemoryId) {
+        let width = usize::from(self.width.get());
+        let mut slot = self.keys.len();
+        while slot > 0 {
+            slot -= 1;
+            if self.keys[slot].0 != source {
+                continue;
+            }
+            let last = self.keys.len() - 1;
+            self.keys.swap_remove(slot);
+            self.scales.swap_remove(slot);
+            if slot != last {
+                let end = last * width;
+                self.values.copy_within(end..end + width, slot * width);
+            }
+            self.values.truncate(last * width);
+        }
+    }
+
+    fn apply(&mut self, change: Change) -> bool {
+        match change {
+            Change::Replace(source, rows) => {
+                self.remove(source);
+                self.insert(rows)
+            }
+            Change::Remove(source) => {
+                self.remove(source);
+                true
+            }
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.values.capacity()
+            + self.scales.capacity() * size_of::<f32>()
+            + self.keys.capacity() * size_of::<(MemoryId, StatementId)>()
+    }
+}
+
+pub struct ResidentHypeVectors {
+    set: RwLock<HypeSet>,
+}
+
+impl ResidentHypeVectors {
+    pub fn cold() -> Self {
+        Self {
+            set: RwLock::new(HypeSet::Cold),
+        }
+    }
+
+    pub fn is_cold(&self) -> bool {
+        matches!(*self.set.read(), HypeSet::Cold)
+    }
+
+    /// Starts warming a cold set expecting `stored` rows; a set with more
+    /// stored rows than `cap` becomes `OverCapacity`. Reports whether warming
+    /// started.
+    pub fn begin_warm(&self, cap: NonZeroUsize, width: StatementVectorWidth, stored: u64) -> bool {
+        let mut set = self.set.write();
+        if !matches!(*set, HypeSet::Cold) {
+            return false;
+        }
+        if stored > cap.get() as u64 {
+            *set = HypeSet::OverCapacity;
+            return false;
+        }
+        *set = HypeSet::Warming {
+            rows: HypeRows::new(width, cap, stored as usize),
+            pending: Vec::new(),
+        };
+        true
+    }
+
+    /// Adds one page of stored rows to a warming set; reports whether the set
+    /// is still warming.
+    pub fn absorb(&self, rows: Vec<HypeRow>) -> bool {
+        let mut set = self.set.write();
+        let HypeSet::Warming { rows: resident, .. } = &mut *set else {
+            return false;
+        };
+        if !resident.insert(rows) {
+            *set = HypeSet::OverCapacity;
+            return false;
+        }
+        true
+    }
+
+    /// Publishes a warming set after applying the changes held meanwhile.
+    /// Returns the published row count.
+    pub fn publish(&self) -> Option<usize> {
+        let mut set = self.set.write();
+        let HypeSet::Warming { .. } = &*set else {
+            return None;
+        };
+        let HypeSet::Warming { mut rows, pending } = std::mem::replace(&mut *set, HypeSet::Cold)
+        else {
+            unreachable!("hype set is warming under its write lock");
+        };
+        for change in pending {
+            if !rows.apply(change) {
+                *set = HypeSet::OverCapacity;
+                return None;
+            }
+        }
+        let count = rows.keys.len();
+        *set = HypeSet::Warm(rows);
+        Some(count)
+    }
+
+    /// Returns a warming set to cold so the next request warms it again.
+    pub fn abandon_warm(&self) {
+        let mut set = self.set.write();
+        if matches!(*set, HypeSet::Warming { .. }) {
+            *set = HypeSet::Cold;
+        }
+    }
+
+    /// The source's questions are now exactly `rows`.
+    pub fn replace_source(&self, source: MemoryId, rows: Vec<HypeRow>) {
+        self.change(Change::Replace(source, rows));
+    }
+
+    /// The source was forgotten or its questions withdrawn.
+    pub fn remove_source(&self, source: MemoryId) {
+        self.change(Change::Remove(source));
+    }
+
+    fn change(&self, change: Change) {
+        let mut set = self.set.write();
+        match &mut *set {
+            HypeSet::Warm(rows) => {
+                if !rows.apply(change) {
+                    *set = HypeSet::OverCapacity;
+                }
+            }
+            HypeSet::Warming { rows, pending } => {
+                if pending.len() < rows.cap.get() {
+                    pending.push(change);
+                } else {
+                    *set = HypeSet::Cold;
+                }
+            }
+            HypeSet::Cold | HypeSet::OverCapacity => {}
+        }
+    }
+
+    pub fn admission(&self, cue_model: Option<[u8; 16]>) -> HypeAdmission {
+        let Some(cue_model) = cue_model else {
+            return HypeAdmission::NoCue;
+        };
+        let Some(set) = self.set.try_read() else {
+            return HypeAdmission::Busy;
+        };
+        match &*set {
+            HypeSet::Cold => HypeAdmission::NotWarm { warm_wanted: true },
+            HypeSet::Warm(rows) if !rows.keys.is_empty() => {
+                if rows.model == Some(cue_model) {
+                    HypeAdmission::Admitted
+                } else {
+                    HypeAdmission::ModelMismatch
+                }
+            }
+            _ => HypeAdmission::NotWarm { warm_wanted: false },
+        }
+    }
+
+    /// The `k` best questions by cosine, best first, and the rows scanned.
+    pub fn top_k(
+        &self,
+        cue: &QuantizedVector,
+        cue_model: [u8; 16],
+        k: usize,
+    ) -> (Vec<HypeHit>, u64) {
+        let set = self.set.read();
+        let HypeSet::Warm(rows) = &*set else {
+            return (Vec::new(), 0);
+        };
+        let width = usize::from(rows.width.get());
+        if k == 0 || rows.model != Some(cue_model) || cue.values().len() != width {
+            return (Vec::new(), 0);
+        }
+        let mut best = BinaryHeap::with_capacity(k.min(rows.keys.len()));
+        for ((&(source, id), &scale), values) in rows
+            .keys
+            .iter()
+            .zip(&rows.scales)
+            .zip(rows.values.chunks_exact(width))
+        {
+            let candidate = Scored(HypeHit {
+                source,
+                id,
+                score: score(values, scale, cue),
+            });
+            if best.len() < k {
+                best.push(candidate);
+            } else if let Some(mut worst) = best.peek_mut() {
+                if candidate < *worst {
+                    *worst = candidate;
+                }
+            }
+        }
+        let scanned = rows.keys.len() as u64;
+        drop(set);
+        (
+            best.into_sorted_vec()
+                .into_iter()
+                .map(|hit| hit.0)
+                .collect(),
+            scanned,
+        )
+    }
+
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        match &*self.set.read() {
+            HypeSet::Warm(rows) | HypeSet::Warming { rows, .. } => rows.keys.len(),
+            _ => 0,
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        match &*self.set.read() {
+            HypeSet::Warm(rows) | HypeSet::Warming { rows, .. } => rows.bytes(),
+            _ => 0,
+        }
+    }
+}
+
+/// Orders better hits first: a higher score, then the lower id.
+struct Scored(HypeHit);
+
+impl Ord for Scored {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .0
+            .score
+            .total_cmp(&self.0.score)
+            .then_with(|| self.0.id.to_bytes().cmp(&other.0.id.to_bytes()))
+    }
+}
+
+impl PartialOrd for Scored {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Scored {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Scored {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::statement_vector_codec::{quantize, reduce};
+    use brain_core::VECTOR_DIM;
+
+    const MODEL: [u8; 16] = [7; 16];
+
+    fn width() -> StatementVectorWidth {
+        StatementVectorWidth::new(64).unwrap()
+    }
+
+    fn axis(axis: usize) -> QuantizedVector {
+        let mut full = [0.0; VECTOR_DIM];
+        full[axis] = 1.0;
+        quantize(&reduce(&full, width()).unwrap())
+    }
+
+    fn memory(n: u64) -> MemoryId {
+        MemoryId::from_raw((5_u128 << 96) | u128::from(n))
+    }
+
+    fn row(source: u64, question: u8, at: usize) -> HypeRow {
+        HypeRow::new(
+            memory(source),
+            StatementId::from_bytes([question; 16]),
+            MODEL,
+            axis(at),
+        )
+    }
+
+    fn warm(set: &ResidentHypeVectors, rows: Vec<HypeRow>) {
+        assert!(set.begin_warm(NonZeroUsize::new(8).unwrap(), width(), rows.len() as u64));
+        assert!(set.absorb(rows));
+        set.publish().unwrap();
+    }
+
+    #[test]
+    fn the_closest_question_recalls_its_memory() {
+        let set = ResidentHypeVectors::cold();
+        warm(&set, vec![row(1, 1, 0), row(2, 2, 1)]);
+        assert_eq!(set.admission(Some(MODEL)), HypeAdmission::Admitted);
+        let (hits, scanned) = set.top_k(&axis(1), MODEL, 1);
+        assert_eq!(scanned, 2);
+        assert_eq!(hits[0].source, memory(2));
+    }
+
+    #[test]
+    fn a_replaced_or_forgotten_source_keeps_only_its_current_questions() {
+        let set = ResidentHypeVectors::cold();
+        warm(&set, vec![row(1, 1, 0), row(1, 2, 1), row(2, 3, 2)]);
+        set.replace_source(memory(1), vec![row(1, 4, 3)]);
+        assert_eq!(set.len(), 2);
+        let (hits, _) = set.top_k(&axis(3), MODEL, 1);
+        assert_eq!(hits[0].id, StatementId::from_bytes([4; 16]));
+        set.remove_source(memory(2));
+        let (hits, _) = set.top_k(&axis(2), MODEL, 8);
+        assert!(hits.iter().all(|hit| hit.source != memory(2)));
+    }
+
+    #[test]
+    fn changes_during_warming_apply_when_the_set_publishes() {
+        let set = ResidentHypeVectors::cold();
+        assert!(set.begin_warm(NonZeroUsize::new(8).unwrap(), width(), 1));
+        set.remove_source(memory(1));
+        assert!(set.absorb(vec![row(1, 1, 0)]));
+        assert_eq!(set.publish(), Some(0));
+    }
+
+    #[test]
+    fn a_generation_above_the_cap_scores_nothing() {
+        let set = ResidentHypeVectors::cold();
+        assert!(!set.begin_warm(NonZeroUsize::new(1).unwrap(), width(), 2));
+        assert_eq!(
+            set.admission(Some(MODEL)),
+            HypeAdmission::NotWarm { warm_wanted: false }
+        );
+    }
+}

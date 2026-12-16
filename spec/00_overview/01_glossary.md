@@ -73,7 +73,7 @@ The same glossary is also hosted in [`../01_architecture/08_glossary.md`](../01_
 
 **Hot path.** The code path executed for an in-flight client request. Optimized for latency and zero allocations. Distinguished from background work, which is allowed to be slower.
 
-**HyPE (Hypothetical Prompt Embeddings).** The write-time stage that generates hypothetical questions a memory would answer, embeds them, and indexes them alongside the memory so a question-shaped cue matches a statement-shaped memory. Mandatory and always-on; it is why an LLM credential is a write-path dependency.
+**HyPE (Hypothetical Prompt Embeddings).** The questions a memory answers, proposed by the same compose call that derives its assertions (no extra model call): at most three per memory, each citing the source span that answers it. Each question is a generated-question search document of its memory, lexically indexed, and its embedding (the space's read embedder, reduced and quantized at the statement-vector width) is stored in the memory's space generation keyed back to the memory. RECALL matches the cue against the resident question vectors in the answered-question lane, so a question-shaped cue reaches a statement-shaped memory that shares no word with it. The derivation record carries the questions and their vectors, so WAL replay rebuilds them; a hard FORGET erases them with the memory's other derived documents.
 
 **Idempotency horizon.** The time window during which a `request_id` is retained for deduplication. Default 24 hours across all operations (`ENCODE`, `FORGET`, and the typed-graph entity / statement / relation creates and queries). Retries within the horizon are deduplicated; retries beyond it may be treated as new operations.
 

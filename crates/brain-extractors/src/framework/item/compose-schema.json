@@ -6,13 +6,37 @@
       "items": {
         "$ref": "#/$defs/assertion"
       }
+    },
+    "questions": {
+      "type": "array",
+      "description": "Up to three short questions this memory answers, each with a verbatim quote of the source span that answers it.",
+      "items": {
+        "$ref": "#/$defs/question"
+      }
     }
   },
   "required": [
-    "assertions"
+    "assertions",
+    "questions"
   ],
   "additionalProperties": false,
   "$defs": {
+    "question": {
+      "type": "object",
+      "properties": {
+        "question": {
+          "type": "string"
+        },
+        "answer": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "question",
+        "answer"
+      ],
+      "additionalProperties": false
+    },
     "assertion": {
       "type": "object",
       "properties": {

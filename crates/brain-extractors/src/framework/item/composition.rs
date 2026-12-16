@@ -5,13 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDiagnostic, AdmissionDiagnosticKind, AssertionCandidate, AssertionCandidateParts,
-    AssertionPredicateDef, CandidateAttribution, CandidateAttributionAgent, CandidateCitation,
-    CandidateOutcome, CandidatePredicate, CandidateRef, CandidateRole, CandidateSlot,
-    CandidateSourceRole, CitationRef, ComposeFailure, ComposeReason, ComposeRefusal,
-    ComposedAssertions, ComposedCandidate, FactField, FactFieldPath, FactLinkKind, ProposedTime,
-    ProposedTimeUse, RoleMultiplicity, RoleValueKind, MAX_DERIVATION_CANDIDATES,
-    MAX_SLOT_DOWNGRADES,
+    AdmissionDiagnostic, AdmissionDiagnosticKind, AnsweredQuestion, AnsweredQuestions,
+    AssertionCandidate, AssertionCandidateParts, AssertionPredicateDef, CandidateAttribution,
+    CandidateAttributionAgent, CandidateCitation, CandidateOutcome, CandidatePredicate,
+    CandidateRef, CandidateRole, CandidateSlot, CandidateSourceRole, CitationRef, ComposeFailure,
+    ComposeReason, ComposeRefusal, ComposedAssertions, ComposedCandidate, FactField, FactFieldPath,
+    FactLinkKind, ProposedTime, ProposedTimeUse, RoleMultiplicity, RoleValueKind,
+    MAX_DERIVATION_CANDIDATES, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AttributionBasis, Modality, Polarity, PredicateResolution,
@@ -54,8 +54,12 @@ fn decode_document(
         serde_json::from_str(document).map_err(|_| ComposeFailure::InvalidOutput)?;
     let fields = envelope
         .as_object_mut()
-        .filter(|fields| fields.len() == 1)
+        .filter(|fields| {
+            fields.len() == 1 + usize::from(fields.contains_key("questions"))
+                && fields.contains_key("assertions")
+        })
         .ok_or(ComposeFailure::InvalidOutput)?;
+    let proposed_questions = fields.remove("questions");
     let assertions = fields
         .get_mut("assertions")
         .ok_or(ComposeFailure::InvalidOutput)?;
@@ -98,6 +102,7 @@ fn decode_document(
     .ok();
     let scope = input.window_span().or(full);
     let locator = QuoteLocator::new(input.memory_text());
+    let questions = answered_questions(proposed_questions, &locator, scope);
     let mut identities = HashMap::new();
     let mut diagnostics = Vec::new();
     let mut pending_links = Vec::with_capacity(assertions.len());
@@ -204,8 +209,47 @@ fn decode_document(
         &mut diagnostics,
     )?;
     input.complete(document.len(), candidates).map(|output| {
-        output.map_value(|value| value.with_diagnostics(diagnostics.into_boxed_slice()))
+        output.map_value(|value| {
+            value
+                .with_diagnostics(diagnostics.into_boxed_slice())
+                .with_questions(questions)
+        })
     })
+}
+
+/// The proposed questions whose answer quotes are found in the window, at most
+/// `MAX_ANSWERED_QUESTIONS` distinct ones in proposal order. A malformed or
+/// unlocated question is dropped; it never refuses the assertions.
+fn answered_questions(
+    proposed: Option<Value>,
+    locator: &QuoteLocator<'_>,
+    scope: Option<Span>,
+) -> AnsweredQuestions {
+    #[derive(Deserialize)]
+    struct Proposed {
+        question: String,
+        answer: String,
+    }
+    let mut questions = AnsweredQuestions::default();
+    let Some(Value::Array(rows)) = proposed else {
+        return questions;
+    };
+    let scopes: Vec<Span> = scope.into_iter().collect();
+    for row in rows {
+        if questions.is_full() {
+            break;
+        }
+        let Ok(Proposed { question, answer }) = serde_json::from_value::<Proposed>(row) else {
+            continue;
+        };
+        let Ok(located) = locator.locate(&answer, &scopes) else {
+            continue;
+        };
+        if let Ok(question) = AnsweredQuestion::new(&question, located.span()) {
+            questions.offer(question);
+        }
+    }
+    questions
 }
 
 fn bind_quantity_subset(

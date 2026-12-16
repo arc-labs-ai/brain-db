@@ -94,6 +94,7 @@ mod admission_graph;
 mod assertion_projection;
 mod batch;
 mod documents;
+mod hype;
 mod receipts;
 mod requeue;
 pub use batch::{
@@ -104,6 +105,10 @@ pub use brain_core::nodes::assertion_derivation::MAX_DERIVATION_CANDIDATES;
 pub use documents::{
     bounded_source_documents, erase_derived_search_documents, read_derived_search_document,
     read_space_search_documents, DerivedDocumentKind, DerivedDocumentPath, DerivedSearchDocument,
+};
+pub use hype::{
+    hype_question_count, hype_vector_page, HypeCursor, HypeQuestion, HypeVector, HypeVectorPage,
+    HypeVectorRow,
 };
 pub use receipts::{project_derivation_receipt, project_receipt, ReceiptProjection};
 pub use requeue::{
@@ -1080,6 +1085,7 @@ struct RecordedAssertionSet {
     rows: AssertionSetRows,
     effects: Box<[u8]>,
     ticket: Option<SchemaRebuildTicket>,
+    questions: Vec<HypeQuestion>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1192,6 +1198,7 @@ impl SpaceDerivation {
                     rows,
                     effects,
                     ticket,
+                    questions: Vec::new(),
                 }))
             }
         };
@@ -1441,6 +1448,30 @@ impl SpaceDerivation {
     pub fn derived_at_unix_nanos(&self) -> u64 {
         self.derived_at_unix_nanos
     }
+    /// Attaches the questions an extracted memory answers (HyPE); refused for
+    /// any other body.
+    pub fn with_questions(
+        mut self,
+        questions: Vec<HypeQuestion>,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        hype::check_hype_questions(&questions)?;
+        let DerivationBody::Assertions(set) = &mut self.body else {
+            return Err(SpaceDerivationInvalid::SettlementOrigin);
+        };
+        Arc::get_mut(set)
+            .ok_or(SpaceDerivationInvalid::SettlementOrigin)?
+            .questions = questions;
+        Ok(self)
+    }
+
+    /// The questions the extracted memory answers.
+    pub fn questions(&self) -> &[HypeQuestion] {
+        match &self.body {
+            DerivationBody::Assertions(set) => &set.questions,
+            _ => &[],
+        }
+    }
+
     pub fn authored_graph(&self) -> Option<&DerivedGraph> {
         match &self.body {
             DerivationBody::Graph(graph) => Some(graph),
@@ -3142,6 +3173,16 @@ fn apply_prepared_assertion_set(
         AssertionProjection::Document(document.id()).record(txn, memory, posting_time, at)?;
         rows.search_documents.push(document);
     }
+    rows.search_documents.extend(hype::replace_hype_questions(
+        txn,
+        derivation.identity,
+        scope,
+        memory,
+        text,
+        derivation.subject,
+        keys,
+        &set.questions,
+    )?);
     for alias in aliases {
         let span = alias.span();
         span.slice(text)
@@ -4286,6 +4327,7 @@ fn encode_body(session: SessionId, body: &DerivationBody) -> Result<Vec<u8>, Spa
             );
             put_bytes(&mut out, &set.effects);
             out.push(u8::from(set.ticket.is_some()));
+            put_bytes(&mut out, &hype::encode_hype_questions(&set.questions)?);
         }
         DerivationBody::Graph(graph) => {
             out.push(SETTLE_GRAPH);
@@ -4441,10 +4483,12 @@ fn decode_body(
                 ),
                 _ => return Err(corrupt()),
             };
+            let questions = hype::decode_hype_questions(r.bytes().ok_or_else(corrupt)?)?;
             DerivationBody::Assertions(Arc::new(RecordedAssertionSet {
                 rows,
                 effects: effects.into(),
                 ticket,
+                questions,
             }))
         }
         SETTLE_GRAPH => {

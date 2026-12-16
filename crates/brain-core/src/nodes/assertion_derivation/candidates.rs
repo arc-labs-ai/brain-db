@@ -6,7 +6,7 @@ use super::{
     DetectFailure, DetectReceipt, DetectionLabelId, DetectionLabels, SchemaGenerationId,
     StageState, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS,
 };
-use super::{AssertionId, FactFieldPath, ProposedTimeUse};
+use super::{AnsweredQuestions, AssertionId, FactFieldPath, ProposedTimeUse};
 use crate::nodes::assertion::{MAX_QUANTITIES, MAX_SLOT_SPAN_BYTES};
 use crate::nodes::{
     AssertionEntityType, AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis,
@@ -1079,6 +1079,7 @@ pub struct ComposedAssertions {
     candidates: Box<[ComposedCandidate]>,
     window_failures: Box<[ComposeWindowFailure]>,
     diagnostics: Box<[AdmissionDiagnostic]>,
+    questions: AnsweredQuestions,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1110,6 +1111,7 @@ impl ComposedAssertions {
             candidates: outcomes.into_boxed_slice(),
             window_failures: Box::default(),
             diagnostics: Box::default(),
+            questions: AnsweredQuestions::default(),
         })
     }
 
@@ -1140,6 +1142,18 @@ impl ComposedAssertions {
     #[must_use]
     pub fn diagnostics(&self) -> &[AdmissionDiagnostic] {
         &self.diagnostics
+    }
+
+    /// The questions the memory answers, proposed by the same compose call.
+    #[must_use]
+    pub fn with_questions(mut self, questions: AnsweredQuestions) -> Self {
+        self.questions = questions;
+        self
+    }
+
+    #[must_use]
+    pub fn questions(&self) -> &AnsweredQuestions {
+        &self.questions
     }
 
     /// A finding counts as used when a decoded candidate cites its ID.

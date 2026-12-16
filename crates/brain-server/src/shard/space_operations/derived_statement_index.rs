@@ -7,21 +7,24 @@ use std::time::Instant;
 use brain_core::bounds::STATEMENT_EMBED_TEXT_MAX_BYTES;
 use brain_core::{RequestId, StatementId, VECTOR_DIM};
 use brain_metadata::{
-    check_space_statement_vectors, commit_space_statement_vectors, statement_embed_queue,
-    statement_vector_count, statement_vector_revision, statement_vector_rows,
-    SealedSpaceStatementVectors, SpaceEntityVectorsCorruption, SpaceEntityVectorsError,
-    SpaceEntityVectorsOutcome, SpaceStatementVectors, SpaceStatementVectorsApplied, SpaceWork,
-    StatementEmbedCandidate, StatementVectorEntry, StatementVectorSettlement,
+    check_space_statement_vectors, commit_space_statement_vectors, hype_question_count,
+    hype_vector_page, statement_embed_queue, statement_vector_count, statement_vector_revision,
+    statement_vector_rows, HypeVectorRow, RowScope, SealedSpaceStatementVectors,
+    SpaceEntityVectorsCorruption, SpaceEntityVectorsError, SpaceEntityVectorsOutcome,
+    SpaceStatementVectors, SpaceStatementVectorsApplied, SpaceWork, StatementEmbedCandidate,
+    StatementVectorEntry, StatementVectorSettlement, SubjectDataKeys,
 };
 use brain_ops::writer::WalSinkError;
 use brain_ops::OpError;
 use brain_planner::executor::{
-    quantize, reduce, StatementSetState, StatementVectorAdmission, StatementVectorRow,
-    StatementVectorWidth, StatementWarmStep, WARM_ROWS_PER_STEP,
+    quantize, reduce, HypeRow, QuantizedVector, ResidentHypeVectors, StatementSetState,
+    StatementVectorAdmission, StatementVectorRow, StatementVectorWidth, StatementWarmStep,
+    WARM_ROWS_PER_STEP,
 };
 use brain_storage::layout::SpacePaths;
 use brain_storage::wal::payload::SpaceEntityVectorsPayload;
 use brain_storage::wal::Lsn;
+use brain_storage::SpaceIdentity;
 use brain_workers::workers::space_statement_vectors::{
     EmbeddedStatement, StatementEmbedJob, StatementEmbedLoad,
 };
@@ -366,6 +369,22 @@ impl SpaceOperations {
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     let vectors = published.vectors();
+                    let hype = vectors.hype();
+                    if hype.is_cold() {
+                        let read = published.read().map_err(port_unavailable)?;
+                        read.records()
+                            .with_scoped_snapshot(port_unavailable, |txn, scope| {
+                                warm_hype(
+                                    hype,
+                                    txn,
+                                    published.identity(),
+                                    scope,
+                                    read.keys(),
+                                    cap,
+                                    width,
+                                )
+                            })?;
+                    }
                     let statements = vectors.statements();
                     if !matches!(
                         statements.state(),
@@ -500,6 +519,55 @@ impl SpaceOperations {
             })
             .await
     }
+}
+
+/// Warms the generation's answered-question vectors from its stored rows.
+fn warm_hype(
+    hype: &ResidentHypeVectors,
+    txn: &redb::ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    keys: &dyn SubjectDataKeys,
+    cap: NonZeroUsize,
+    width: StatementVectorWidth,
+) -> Result<(), SpaceDerivationPortError> {
+    let start = Instant::now();
+    let stored = hype_question_count(txn).map_err(port_unavailable)?;
+    if !hype.begin_warm(cap, width, stored) {
+        return Ok(());
+    }
+    let mut after = None;
+    loop {
+        let page = match hype_vector_page(txn, identity, scope, keys, after, WARM_ROWS_PER_STEP) {
+            Ok(page) => page,
+            Err(error) => {
+                hype.abandon_warm();
+                return Err(port_unavailable(error));
+            }
+        };
+        if !hype.absorb(page.rows.into_iter().filter_map(hype_row).collect()) {
+            return Ok(());
+        }
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    if let Some(rows) = hype.publish() {
+        tracing::debug!(
+            rows,
+            ms = start.elapsed().as_millis() as u64,
+            "answered-question vectors warmed"
+        );
+    }
+    Ok(())
+}
+
+/// The resident form of a stored question vector.
+pub fn hype_row(row: HypeVectorRow) -> Option<HypeRow> {
+    let HypeVectorRow { source, id, vector } = row;
+    let quantized = QuantizedVector::from_parts(vector.values().to_vec(), vector.scale())?;
+    Some(HypeRow::new(source, id, vector.model(), quantized))
 }
 
 fn resident_row(

@@ -97,6 +97,7 @@ use reverse::{reverse_candidates, ReverseSource};
 use statements::{
     statement_matches, AdmittedStatementLane, ClaimEvidenceRanking, StatementEvidencePair,
     StatementExhaustion, StatementLane, StatementLanes, StatementMatchRead, StatementProjection,
+    HYPE_LANE,
 };
 use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads};
 
@@ -2391,7 +2392,9 @@ impl ResidentSpaceUse {
                         let budget = lane.budget();
                         if let Some(trace) = trace.as_mut() {
                             let family = match lane.tag() {
-                                "statement_vector" => RecallTraceLane::StatementVector,
+                                "statement_vector" | HYPE_LANE => {
+                                    RecallTraceLane::StatementVector
+                                }
                                 "subject" => RecallTraceLane::StatementSubject,
                                 _ => RecallTraceLane::StatementLexical,
                             };

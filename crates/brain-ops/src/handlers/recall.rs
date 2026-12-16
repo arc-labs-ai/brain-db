@@ -12,14 +12,15 @@ use brain_core::time::TimePoint;
 use brain_core::{nodes::EventDistinctKey, StatementObject};
 use brain_index::RankedItemId;
 use brain_planner::executor::statement_lanes::{
-    StatementExhaustion, StatementLane, StatementLanes,
+    StatementExhaustion, StatementLane, StatementLanes, HYPE_LANE,
 };
 use brain_planner::executor::{
     execute_event_operator, statement_vector_cue, EventDistinctProjection, EventIncompleteReason,
     EventOperand, EventOperation, EventOperator, EventOperatorError, EventOperatorOutcome,
-    ExactRecallInputs, ExactRecallMetrics, QueryDeadline, QueryExecutionError, RecallLaneMetrics,
-    ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecordsError, ResidentSpaceVectors,
-    ResidentStatementVectorScorer, StatementVectorAdmission, StatementVectorWidth,
+    ExactRecallInputs, ExactRecallMetrics, HypeAdmission, QueryDeadline, QueryExecutionError,
+    RecallLaneMetrics, ResidentHypeScorer, ResidentRecallRead, ResidentSpaceRead,
+    ResidentSpaceRecordsError, ResidentSpaceVectors, ResidentStatementVectorScorer,
+    StatementVectorAdmission, StatementVectorWidth,
 };
 use brain_planner::plan::recall::ScopedRecallLoweringError;
 use brain_planner::query::{
@@ -909,6 +910,37 @@ impl ResidentRecall {
                     record_time,
                 ))?;
                 Ok((recall, StatementVectorAdmission::Admitted))
+            }
+            admission => Ok((self, admission)),
+        }
+    }
+
+    /// Adds the answered-question lane (HyPE) over the same prepared cue.
+    /// Register it after the statement vector lane.
+    pub fn with_hype_vectors(
+        self,
+        vectors: &Arc<ResidentSpaceVectors>,
+        width: StatementVectorWidth,
+    ) -> Result<(Self, HypeAdmission), OpError> {
+        let cue_model = self.query_vector.as_ref().map(|(model, _)| *model);
+        match vectors.hype().admission(cue_model) {
+            HypeAdmission::Admitted => {
+                let (_, query_vector) = self.query_vector.as_ref().expect("admitted implies a cue");
+                let Some(cue) = statement_vector_cue(query_vector, width) else {
+                    return Ok((self, HypeAdmission::NoCue));
+                };
+                let scorer = ResidentHypeScorer::new(
+                    Arc::clone(vectors),
+                    cue,
+                    cue_model.expect("admitted implies a cue model"),
+                );
+                let record_time = self.request.as_of_record_time_unix_nanos;
+                let recall = self.with_statement_lane(StatementLane::owned(
+                    Arc::new(scorer),
+                    HYPE_LANE,
+                    record_time,
+                ))?;
+                Ok((recall, HypeAdmission::Admitted))
             }
             admission => Ok((self, admission)),
         }

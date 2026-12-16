@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use brain_core::derivation_timing::{self, InFlight};
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDiagnostic, ComposeWindowFailure, FOLLOWUP_COMPOSE_WINDOW, MAX_COMPOSE_WINDOWS,
+    AdmissionDiagnostic, AnsweredQuestions, ComposeWindowFailure, FOLLOWUP_COMPOSE_WINDOW,
+    MAX_COMPOSE_WINDOWS,
 };
 use futures_lite::future::or;
 use unicode_normalization::UnicodeNormalization;
@@ -410,7 +411,9 @@ pub async fn compose_windows<F: Future<Output = ()>>(
     }
     Ok(StageOutput {
         schema_generation_id: input.schema.schema_generation_id(),
-        value: grounded?.with_diagnostics(merged.diagnostics.into_boxed_slice()),
+        value: grounded?
+            .with_diagnostics(merged.diagnostics.into_boxed_slice())
+            .with_questions(merged.questions),
     })
 }
 
@@ -544,6 +547,7 @@ struct Merged {
     by_evidence: HashMap<(u32, u32), Vec<usize>>,
     roles: usize,
     limits: ComposeLimits,
+    questions: AnsweredQuestions,
 }
 
 impl Merged {
@@ -555,6 +559,7 @@ impl Merged {
             by_evidence: HashMap::new(),
             roles: 0,
             limits,
+            questions: AnsweredQuestions::default(),
         }
     }
 
@@ -648,6 +653,9 @@ impl Merged {
             > brain_core::nodes::assertion_derivation::MAX_SLOT_DOWNGRADES
         {
             return Err(ComposeFailure::LimitExceeded);
+        }
+        for question in output.questions().as_slice() {
+            self.questions.offer(question.clone());
         }
         let mut redirects = HashMap::new();
         let mut links = Vec::new();

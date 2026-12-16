@@ -731,3 +731,30 @@ fn compose_repeated_role_quote_outside_fact_scope_is_ambiguous() {
         );
     }
 }
+
+#[test]
+fn compose_keeps_the_questions_a_memory_answers_with_located_answers() {
+    let text = "Ana arrived in Paris.";
+    let composed = fixture(
+        text,
+        json!({
+            "assertions": [fact("Ana arrived in Paris.")],
+            "questions": [
+                {"question": "Where did Ana arrive?", "answer": "Paris"},
+                {"question": "Who arrived?", "answer": "Berlin"},
+                {"question": "Not a question", "answer": "Ana"},
+                {"question": "Where did Ana arrive?", "answer": "Paris"}
+            ]
+        }),
+    );
+    let questions = composed.questions().as_slice();
+    assert_eq!(
+        questions.len(),
+        1,
+        "unlocated, malformed and repeated questions drop"
+    );
+    assert_eq!(questions[0].text(), "Where did Ana arrive?");
+    assert_eq!(questions[0].answer().slice(text).unwrap(), "Paris");
+    let without = fixture(text, json!({"assertions": [fact("Ana arrived in Paris.")]}));
+    assert!(without.questions().is_empty());
+}

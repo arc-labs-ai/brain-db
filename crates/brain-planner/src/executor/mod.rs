@@ -16,6 +16,7 @@ pub mod reason;
 mod reasoning_read;
 mod recall_trace;
 mod resident_event_operators;
+mod resident_hype_scorer;
 mod resident_space_links;
 mod resident_space_records;
 mod resident_space_vectors;
@@ -40,6 +41,7 @@ pub use resident_event_operators::{
     execute_event_operator, EventDistinctProjection, EventIncompleteReason, EventOperand,
     EventOperation, EventOperator, EventOperatorError, EventOperatorOutcome, EventPageValue,
 };
+pub use resident_hype_scorer::ResidentHypeScorer;
 pub use resident_space_links::{
     plan_space_links, propose_space_links, PlannedSpaceLinks, SpaceLinkPlan, TEMPORAL_PROBE_ROWS,
 };
@@ -52,10 +54,11 @@ pub use resident_space_records::{
     ResidentSpaceRecordsError, ResidentSpaceUse, ResidentSpaceWrite,
 };
 pub use resident_space_vectors::{
-    with_vector_snapshot, EntityHits, MemoryChange, MemoryRevision, ResidentSpaceVectors,
-    ResidentStatementVectors, SpaceVectorSnapshot, SpaceVectorsError, StatementSetState,
-    StatementVectorAdmission, StatementVectorHits, StatementVectorRow, StatementWarmStep,
-    WarmState, WarmStep, WarmVector, WARM_ROWS_PER_STEP,
+    with_vector_snapshot, EntityHits, HypeAdmission, HypeHit, HypeRow, MemoryChange,
+    MemoryRevision, ResidentHypeVectors, ResidentSpaceVectors, ResidentStatementVectors,
+    SpaceVectorSnapshot, SpaceVectorsError, StatementSetState, StatementVectorAdmission,
+    StatementVectorHits, StatementVectorRow, StatementWarmStep, WarmState, WarmStep, WarmVector,
+    WARM_ROWS_PER_STEP,
 };
 pub use resident_statement_vector_scorer::{statement_vector_cue, ResidentStatementVectorScorer};
 pub use result::{

@@ -38,8 +38,10 @@ use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata};
 
 use super::{ResidentSpaceRead, ResidentSpaceRecordsError};
 
+mod hype;
 mod statements;
 
+pub use hype::{HypeAdmission, HypeHit, HypeRow, ResidentHypeVectors};
 pub use statements::{
     ResidentStatementVectors, StatementSetState, StatementVectorAdmission, StatementVectorHits,
     StatementVectorRow, StatementWarmStep,
@@ -495,6 +497,7 @@ pub struct ResidentSpaceVectors {
     memories: Mutex<ResidentMemoryIndex>,
     entities: Mutex<WarmIndex<EntityId>>,
     statements: ResidentStatementVectors,
+    hype: ResidentHypeVectors,
 }
 
 impl ResidentSpaceVectors {
@@ -513,6 +516,7 @@ impl ResidentSpaceVectors {
             }),
             entities: Mutex::new(WarmIndex::Cold),
             statements: ResidentStatementVectors::cold(),
+            hype: ResidentHypeVectors::cold(),
         })
     }
 
@@ -529,9 +533,17 @@ impl ResidentSpaceVectors {
         &self.statements
     }
 
-    /// Heap bytes all three sets hold now.
+    /// The generation's answered-question vectors.
+    pub fn hype(&self) -> &ResidentHypeVectors {
+        &self.hype
+    }
+
+    /// Heap bytes all four sets hold now.
     pub fn bytes(&self) -> usize {
-        self.memories.lock().index.bytes() + self.entities.lock().bytes() + self.statements.bytes()
+        self.memories.lock().index.bytes()
+            + self.entities.lock().bytes()
+            + self.statements.bytes()
+            + self.hype.bytes()
     }
 
     pub fn memory_state(&self) -> WarmState {

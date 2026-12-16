@@ -16382,32 +16382,6 @@ define kind audit_entry {
         }
 
         #[test]
-        fn exact_space_derivation_never_generates_hype() {
-            let mut env = setup(None);
-            let store = env
-                .ctx
-                .ops
-                .executor
-                .stores
-                .get(target().namespace())
-                .unwrap();
-            let aids = store.aids().expect("the owning namespace has an aid cache");
-            let port = FakePort::new(
-                env.running.clone(),
-                vec![(target(), vec![input(1), input(2), input(3)])],
-            );
-            env.worker = env.worker.with_space_derivation(port.clone());
-            let drained = glommio::LocalExecutor::default()
-                .run(async { env.worker.run_cycle(&env.ctx).await.unwrap() });
-            assert_eq!(drained, 3, "all three exact-space memories were derived");
-            assert_eq!(port.commits().len(), 3);
-            let rtxn = aids.read_txn().unwrap();
-            for slot in 1..=3 {
-                assert!(!brain_metadata::hype_has_vectors(&rtxn, input(slot).memory_id()).unwrap());
-            }
-        }
-
-        #[test]
         fn space_drain_reloads_a_stale_schema_attempt() {
             let env = setup(None);
             let original = input(1);

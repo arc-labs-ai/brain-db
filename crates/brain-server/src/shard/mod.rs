@@ -6760,9 +6760,12 @@ fn spawn_shard_with_bounds(
                 // Exact-space memories drain through the shard's space owner.
                 extractor_worker = extractor_worker
                     .with_space_input(space_operations.extraction_input())
-                    .with_space_derivation(Rc::new(space_operations::SpaceDerivationAdapter::new(
-                        Arc::clone(&space_operations),
-                    )))
+                    .with_space_derivation(Rc::new(
+                        space_operations::SpaceDerivationAdapter::new(Arc::clone(
+                            &space_operations,
+                        ))
+                        .with_question_embedder(ops.clone()),
+                    ))
                     .with_space_entity_index(Rc::new(
                         space_adapters::SpaceEntityIndexAdapter::new(Arc::clone(&space_operations)),
                     ));
