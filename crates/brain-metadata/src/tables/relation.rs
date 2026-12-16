@@ -66,7 +66,7 @@ use crate::tables::entity_mention::{
 };
 use crate::tables::scope::RowScope;
 use brain_core::nodes::assertion::{Modality, Polarity};
-use brain_core::nodes::relation::OpenRelationLabel;
+use brain_core::nodes::relation::{GenericRelationSlot, OpenRelationLabel, RelationRole};
 use brain_core::Relation;
 use brain_core::{
     EntityId, ExtractorId, MemoryId, NamespaceId, NodeRef, RelationId, RelationTypeId, SpaceId,
@@ -456,7 +456,7 @@ pub struct RelationMetadata {
     pub to_tag: u8,
     pub to_bytes: [u8; 16],
     pub relation_type_id: u32,
-    open_label: Option<(String, String)>,
+    open_label: Option<StoredOpenLabel>,
     #[rkyv(with = qualification_codec::PolarityTag)]
     polarity: Polarity,
     #[rkyv(with = qualification_codec::ModalityTag)]
@@ -498,21 +498,40 @@ pub struct RelationMetadata {
     pub flags: u32,
 }
 
+/// An open label as stored: text, definition and the projected role's slot
+/// tag and name.
+type StoredOpenLabel = (String, String, Option<(u8, Option<String>)>);
+
+fn stored_open_label(label: &OpenRelationLabel) -> StoredOpenLabel {
+    (
+        label.text.clone(),
+        label.definition.clone(),
+        label
+            .role
+            .as_ref()
+            .map(|role| (role.slot().tag(), role.name().map(str::to_owned))),
+    )
+}
+
 impl RelationMetadata {
     pub fn open_label(&self) -> Option<OpenRelationLabel> {
         self.open_label
             .as_ref()
-            .map(|(text, definition)| OpenRelationLabel {
+            .map(|(text, definition, role)| OpenRelationLabel {
                 text: text.clone(),
                 definition: definition.clone(),
+                role: role.as_ref().and_then(|(tag, name)| {
+                    RelationRole::new(
+                        GenericRelationSlot::from_tag(*tag)?,
+                        name.as_deref().map(Into::into),
+                    )
+                    .ok()
+                }),
             })
     }
 
     pub fn matches_open_label(&self, label: Option<&OpenRelationLabel>) -> bool {
-        self.open_label
-            .as_ref()
-            .map(|(text, definition)| (text, definition))
-            == label.map(|label| (&label.text, &label.definition))
+        self.open_label == label.map(stored_open_label)
     }
 
     pub fn same_open_label(&self, other: &Self) -> bool {
@@ -728,10 +747,7 @@ pub fn metadata_from_relation(
         to_tag: NodeRef::Entity(r.to_entity).tag(),
         to_bytes: r.to_entity.to_bytes(),
         relation_type_id: r.relation_type.raw(),
-        open_label: r
-            .open_label
-            .as_ref()
-            .map(|label| (label.text.clone(), label.definition.clone())),
+        open_label: r.open_label.as_ref().map(stored_open_label),
         polarity: r.polarity,
         modality: r.modality,
         chain_root_bytes: r.chain_root.to_bytes(),

@@ -183,7 +183,7 @@ pub struct RelationTraverseRequest {
 use brain_core::nodes::assertion::{Modality as StoredModality, Polarity as StoredPolarity};
 use brain_core::nodes::assertion_derivation::AssertionId;
 use brain_core::nodes::relation::{
-    GenericRelation, GenericRelationLabel, GenericRelationSlot, RelationQualification,
+    GenericRelation, GenericRelationLabel, GenericRelationSlot, RelationQualification, RelationRole,
 };
 use brain_core::nodes::{Modality, Polarity, Recurrence};
 use brain_core::{
@@ -245,6 +245,8 @@ struct GenericRelationIdentityFields<T> {
     assertion_id: AssertionId,
     ordinal: u32,
     slot: GenericRelationSlot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<T>,
     base_form: T,
     definition: T,
     lang: T,
@@ -256,6 +258,7 @@ impl Serialize for GenericRelationIdentity {
             assertion_id: self.assertion_id,
             ordinal: self.ordinal,
             slot: self.label.slot(),
+            role: self.label.role().name(),
             base_form: self.label.base_form(),
             definition: self.label.definition(),
             lang: self.label.lang(),
@@ -267,13 +270,10 @@ impl Serialize for GenericRelationIdentity {
 impl<'de> Deserialize<'de> for GenericRelationIdentity {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let fields = GenericRelationIdentityFields::<Box<str>>::deserialize(deserializer)?;
-        let label = GenericRelationLabel::new(
-            fields.slot,
-            fields.base_form,
-            fields.definition,
-            fields.lang,
-        )
-        .map_err(serde::de::Error::custom)?;
+        let role = RelationRole::new(fields.slot, fields.role).map_err(serde::de::Error::custom)?;
+        let label =
+            GenericRelationLabel::new(role, fields.base_form, fields.definition, fields.lang)
+                .map_err(serde::de::Error::custom)?;
         Ok(Self {
             assertion_id: fields.assertion_id,
             ordinal: fields.ordinal,
@@ -682,6 +682,57 @@ mod tests {
         let r = view.to_relation(RelationTypeId::from(7));
         let view2 = TypedRelationView::from_relation(&r, "test:knows".into(), None);
         assert_eq!(view, view2);
+    }
+
+    fn cbor_round_trip<T: Serialize + for<'de> Deserialize<'de>>(value: &T) -> T {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(value, &mut bytes).unwrap();
+        ciborium::from_reader(bytes.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn a_projected_edge_carries_its_target_role_on_the_wire() {
+        let role =
+            RelationRole::new(GenericRelationSlot::Qualifier, Some("organization".into())).unwrap();
+        let mut view = sample_view();
+        view.identity.open_label = Some(Box::new(
+            brain_core::nodes::relation::OpenRelationLabel::projected(
+                "is the lead at".into(),
+                "holds a leading position in an organization".into(),
+                role.clone(),
+            )
+            .unwrap(),
+        ));
+        assert_eq!(cbor_round_trip(&view), view);
+        let json = serde_json::to_value(&view.identity.open_label).unwrap();
+        assert_eq!(
+            json["role"],
+            serde_json::json!({"slot": "qualifier", "name": "organization"})
+        );
+
+        let generic = GenericRelationIdentity {
+            assertion_id: brain_core::nodes::assertion_derivation::DerivationKey::new(
+                MemoryId::pack(7, 42, 3),
+                brain_core::nodes::assertion_derivation::DerivationGeneration::new(1).unwrap(),
+            )
+            .unwrap()
+            .assertion_id(2),
+            ordinal: 3,
+            label: GenericRelationLabel::new(
+                RelationRole::new(GenericRelationSlot::Origin, None).unwrap(),
+                "move".into(),
+                "change residence".into(),
+                "en".into(),
+            )
+            .unwrap(),
+        };
+        assert_eq!(cbor_round_trip(&generic), generic);
+    }
+
+    #[test]
+    fn an_unnamed_qualifier_role_is_refused_on_the_wire() {
+        let json = serde_json::json!({"slot": "qualifier"});
+        assert!(serde_json::from_value::<RelationRole>(json).is_err());
     }
 
     #[test]

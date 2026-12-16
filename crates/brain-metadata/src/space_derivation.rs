@@ -12,7 +12,7 @@ use brain_core::nodes::assertion_derivation::{
     DerivationGeneration, DerivationKey, DerivationReceipt, FactLinkKind, SchemaGenerationId,
     StageState,
 };
-use brain_core::nodes::relation::{OpenRelationLabel, RelationQualification};
+use brain_core::nodes::relation::{GenericRelationSlot, OpenRelationLabel, RelationQualification};
 use brain_core::nodes::{
     statement::{CanonicalFact, EvidenceSpan},
     AssertionEntityType, AssertionKind, AssertionTimeBound, AssertionTimeBounds, AttributionAgent,
@@ -3520,18 +3520,21 @@ fn apply_prepared_assertion_set(
             }
         }
 
-        let path = if let Some(edge) = effects.edge {
-            let id = RelationId::from_bytes(projection_id(id, "brain:assertion-relation"));
-            let (relation_type, open_label) = match edge.relation {
-                ProjectedRelation::Declared(relation_type) => (relation_type, None),
-                ProjectedRelation::Open => {
+        let mut primary = None;
+        for edge in effects.edges {
+            let id = RelationId::from_bytes(relation_projection_id(id, edge.ordinal));
+            let (relation_type, open_label, is_primary) = match edge.relation {
+                ProjectedRelation::Declared(relation_type) => (relation_type, None, true),
+                ProjectedRelation::Related(role) => {
                     let sense = assertion.predicate().ok_or(OwnerRefusal::EffectsMismatch)?;
-                    let label = OpenRelationLabel::new(
+                    let is_primary = role.slot() == GenericRelationSlot::Object;
+                    let label = OpenRelationLabel::projected(
                         sense.text().unwrap_or(sense.base_form()).to_owned(),
                         sense.definition().to_owned(),
+                        role,
                     )
                     .map_err(|_| OwnerRefusal::EffectsMismatch)?;
-                    (open_vocabulary.related_to(txn)?, Some(label))
+                    (open_vocabulary.related_to(txn)?, Some(label), is_primary)
                 }
             };
             let mut relation = Relation::new_root(
@@ -3572,9 +3575,13 @@ fn apply_prepared_assertion_set(
             AssertionProjection::Relation(relation).record(txn, memory, posting_time, at)?;
             rows.relations.push(relation);
             rows.counts.relations += 1;
-            DerivedDocumentPath::Relationship { relation }
-        } else {
-            DerivedDocumentPath::Occurrence { event: event_id }
+            if is_primary && primary.is_none() {
+                primary = Some(relation);
+            }
+        }
+        let path = match primary {
+            Some(relation) => DerivedDocumentPath::Relationship { relation },
+            None => DerivedDocumentPath::Occurrence { event: event_id },
         };
         let Some((restatement, proof)) = search_document else {
             continue;
@@ -3685,6 +3692,21 @@ impl OpenVocabulary {
         })?;
         Ok(*self.related_to.insert(id))
     }
+}
+
+/// Each edge an assertion projects has its own identity: the declared
+/// relation, or the link keyed by its filler's position.
+fn relation_projection_id(id: AssertionId, link: Option<u32>) -> [u8; 16] {
+    let mut hash = blake3::Hasher::new_derive_key("brain:assertion-relation");
+    hash.update(&id.memory_id().to_be_bytes());
+    hash.update(&id.generation().get().to_le_bytes());
+    hash.update(&id.ordinal().to_le_bytes());
+    if let Some(link) = link {
+        hash.update(&link.to_le_bytes());
+    }
+    let mut bytes = [0; 16];
+    hash.finalize_xof().fill(&mut bytes);
+    bytes
 }
 
 fn assertion_document_id(id: AssertionId) -> StatementId {

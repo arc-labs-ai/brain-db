@@ -20,20 +20,38 @@ different labels can connect the same endpoints.
 
 ## Assertion projections
 
-An open assertion with a grounded entity subject projects a directed edge to
-each distinct grounded entity filler of `object`, `recipient`, `participant`,
-`destination` or `location`. Distinctness is per destination slot and entity.
-The label carries that structural slot and the predicate sense (`base_form`,
-`definition` and `lang`). The sense comes from the assertion and has no
-relation-type identity. Literal and unresolved fillers remain in the assertion.
-An open assertion whose `subject` and `object` are both entities also projects
-one typed `brain:related_to` relation from subject to object, carrying the
-predicate surface and definition as its open label. A literal `object` projects
-a statement and no relation.
+An assertion links its grounded entity subject (its first entity `subject`
+filler) to every grounded entity filler of a participant slot: `object`,
+`recipient`, `participant`, `origin`, `destination`, a labelled qualifier, and
+the `location` circumstance. Each link has a role: its participant slot and,
+when one names it, the qualifier's label or the bound schema role. Links are
+distinct per role and entity, and the subject is never its own link. `content`
+(a proposition), `about` (unstructured topics), time, reason, manner,
+condition and quantity link nothing. Literal and unresolved fillers remain in
+the assertion.
 
-A predicate resolved against the effective schema uses the declaration's
-projection. The declared relation type and the declaration's ordered endpoint
-roles govern the typed edge and replace the generic mapping for that predicate.
+Every link of a non-nested assertion projects one typed relation from the
+subject. A declared predicate's relation type governs the pair its ordered
+endpoint roles bind. Every other link projects `brain:related_to` labelled
+with the predicate surface, definition and the link's role. The statement is
+unchanged by the links: an entity subject with an entity or literal `object`
+projects one statement, and an assertion without an object projects relations
+only. An open assertion also projects one generic edge per link, labelled with
+the link's role and the predicate sense (`base_form`, `definition` and
+`lang`); the sense has no relation-type identity.
+
+- Chat "Mia moved from Lima to Quito" → `related_to` Mia→Lima (`origin`) and
+  Mia→Quito (`destination`).
+- Email "Ana is the lead at Vega" → `related_to` Ana→Vega
+  (`qualifier`, `organization`) beside the statement with object "the lead".
+- Ticket "Kai assigned INC-7 to Lee in the billing service" →
+  Kai→INC-7 (`object`), Kai→Lee (`recipient`), Kai→billing service
+  (`location`).
+
+`brain:related_to` is symmetric: a labelled edge keeps the direction the
+label reads and is traversable from either endpoint. The same label in the
+other direction is a separate relation.
+
 An invalid declared binding can fall back to an open assertion with an
 admission diagnostic, then project using its grounded structural slots.
 Nested and unstructured assertions retain their text and evidence and produce

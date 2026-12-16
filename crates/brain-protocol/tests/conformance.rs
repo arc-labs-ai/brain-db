@@ -46,7 +46,7 @@ use brain_core::nodes::assertion_derivation::{
     ComposeDisposition, ComposeReceiptRow, ComposeRows, DerivationGeneration, DerivationKey,
     DerivationReceipt, DetectFindings, SchemaGenerationId, StageState,
 };
-use brain_core::nodes::relation::{GenericRelationLabel, GenericRelationSlot};
+use brain_core::nodes::relation::{GenericRelationLabel, GenericRelationSlot, RelationRole};
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
     Assertion, AssertionKind, AssertionParts, AssertionPredicate, AssertionTimeBound,
@@ -906,7 +906,7 @@ fn sample_generic_relation_identity() -> GenericRelationIdentity {
         assertion_id: sample_relation_origin(),
         ordinal: 2,
         label: GenericRelationLabel::new(
-            GenericRelationSlot::Participant,
+            RelationRole::new(GenericRelationSlot::Qualifier, Some("project".into())).unwrap(),
             "collaborate".into(),
             "work together on a shared effort".into(),
             "en".into(),
@@ -4558,9 +4558,10 @@ define predicate calibrated {
     };
     open_relation.identity.relation_type = "brain:related_to".into();
     open_relation.identity.open_label = Some(Box::new(
-        brain_core::nodes::relation::OpenRelationLabel::new(
+        brain_core::nodes::relation::OpenRelationLabel::projected(
             "makes room for".into(),
             "reserves space for another person".into(),
+            RelationRole::new(GenericRelationSlot::Recipient, None).unwrap(),
         )
         .unwrap(),
     ));

@@ -278,7 +278,8 @@
               "ordinal": 1
             },
             "ordinal": 2,
-            "slot": "participant",
+            "slot": "qualifier",
+            "role": "project",
             "base_form": "collaborate",
             "definition": "work together on a shared effort",
             "lang": "en"
