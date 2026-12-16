@@ -502,7 +502,10 @@ fn assert_time_degraded(
     let time = time_of(output, index);
     assert_eq!(time.value(), None);
     assert_eq!(time.precision(), TimePrecision::Unknown);
-    assert_eq!(time.explanation().map(|(label, _)| label), Some("unknown"));
+    assert_eq!(
+        time.explanation().map(|explanation| explanation.precision),
+        Some("unknown")
+    );
     assert!(output.diagnostics().iter().any(|row| {
         row.ordinal == index as u32 + 1
             && row.kind == kind
@@ -623,7 +626,7 @@ fn an_invalid_time_degrades_to_its_cited_text_across_domains_and_keeps_every_rol
             Some(quote)
         );
         assert_eq!(
-            time.explanation().and_then(|(_, anchor)| anchor),
+            time.explanation().and_then(|explanation| explanation.anchor),
             case.time["anchor"].as_str()
         );
         assert_eq!(cited_fields(&output, 0, case.text), quotes, "{}", case.text);
@@ -1483,7 +1486,7 @@ fn relative_times_with_a_said_at_resolve_against_the_said_at() {
 }
 
 #[test]
-fn an_actual_fact_after_the_ingestion_time_is_refused_without_a_said_at() {
+fn an_actual_fact_after_the_ingestion_time_degrades_its_time_without_a_said_at() {
     let rows: Vec<_> = relative_facts(["2026-11", "2026-12-21", "2026-12-15/..", "2026-11"])
         .into_iter()
         .map(|(quote, mut row)| {
@@ -1504,7 +1507,13 @@ fn an_actual_fact_after_the_ingestion_time_is_refused_without_a_said_at() {
         INGESTED_WEDNESDAY_2026_12_16,
         &[],
     );
-    assert_eq!(rejections(&output), [ComposeReason::ActualAfterCreatedAt]);
+    assert!(rejections(&output).is_empty());
+    assert_time_degraded(
+        &output,
+        1,
+        AdmissionDiagnosticKind::TimeActualAfterCreatedAt,
+        "facts[1].time.value",
+    );
 }
 
 #[test]

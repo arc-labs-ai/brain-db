@@ -741,7 +741,7 @@ impl ParsedDate {
                 )
                 .ok()?;
                 return Some(Self {
-                    period: None,
+                    placement: Placement::Unplaced,
                     uncertain: true,
                     approximate,
                 });

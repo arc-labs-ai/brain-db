@@ -16,9 +16,7 @@ use brain_core::nodes::assertion_derivation::{
     ProposedTimeUse, RoleMultiplicity, RoleValueKind, MAX_DERIVATION_CANDIDATES,
     MAX_SLOT_DOWNGRADES,
 };
-use brain_core::nodes::assertion_derivation::{
-    DetectionLabelId, LabelGroupKind, NamedMention, MAX_DETECTED_SPANS,
-};
+use brain_core::nodes::assertion_derivation::{DetectionLabelId, NamedMention, MAX_DETECTED_SPANS};
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, Modality, Polarity,
     PredicateResolution, PropertyValues, Recurrence, SourceContext, StateProperty,
@@ -34,7 +32,7 @@ use crate::framework::{
     fact_validation::{fact_path, ValidationPath},
 };
 use FactField::{
-    Anchor, BaseForm, Circumstances, Definition, Links, Name, Precision, Predicate as PredicateField, Quote, RelayedBy, Roles, Source, Target, Time, Value as ValueField, Who,
+    BaseForm, Circumstances, Definition, Links, Name, Predicate as PredicateField, Quote, RelayedBy, Roles, Source, Target, Time, Who,
 };
 
 pub fn response_schema() -> &'static Value {

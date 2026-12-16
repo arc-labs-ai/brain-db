@@ -349,7 +349,10 @@ fn a_followup_fact_with_an_invalid_time_is_admitted_with_its_time_degraded() {
     .unwrap();
     let input = ComposeInput::new(
         text,
-        None,
+        MemoryOrigin {
+            source: None,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+        },
         &findings,
         &schema,
         deadline,
@@ -500,7 +503,10 @@ fn ground_subject(text: &str, subject: &str, name: Option<&str>, detected: &[&st
     .unwrap();
     let input = ComposeInput::new(
         text,
-        None,
+        MemoryOrigin {
+            source: None,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+        },
         &findings,
         &schema,
         deadline,
@@ -523,7 +529,7 @@ fn ground_subject(text: &str, subject: &str, name: Option<&str>, detected: &[&st
         .into_value()
         .into_candidates()
         .into_vec();
-    ground::bind(&input, findings.value(), &mut rows, 32);
+    ground::bind(&input, findings.value(), &[], &mut rows, 32);
     let CandidateOutcome::Decoded(candidate) = &rows[0].outcome else {
         panic!("{rows:?}");
     };
@@ -885,7 +891,10 @@ fn extract_values(case: &ValueCase) -> (DetectedSpans, ComposedAssertions) {
             },
         },
         &ValueComposer(case),
-        None,
+        MemoryOrigin {
+            source: None,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+        },
         ExtractionPlan {
             compose: ComposeStageLimits {
                 max_document_bytes: 8192,
@@ -1050,7 +1059,10 @@ fn compose_named(text: &str, reply: Value) -> ComposedAssertions {
             },
         },
         &NamingComposer(reply),
-        None,
+        MemoryOrigin {
+            source: None,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+        },
         ExtractionPlan {
             compose: ComposeStageLimits {
                 max_document_bytes: 8192,
