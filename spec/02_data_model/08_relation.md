@@ -39,10 +39,14 @@ Every link of a non-nested assertion projects one typed relation from the
 subject. A declared predicate's relation type governs the pair its ordered
 endpoint roles bind. Every other link projects `brain:related_to` labelled
 with the predicate surface, definition and the link's role. The statement is
-independent of the links: an entity subject with an entity, literal or
-quantity `object` projects one statement (a quantity reads as its cited text);
-an open assertion without an `object` projects a statement whose value is the
-time it cites, and none when it cites no time; an assertion that sets a
+independent of the links: an entity subject projects one statement whose
+value is the value the assertion states for its subject: its `destination` (where a
+transition ends), else its `object`, else its `recipient` or `participant`,
+else its first stated quantity, else a time it fills as a value (a qualifier
+time, "moves to 10:00" → `T10:00`); only when it states none of these is the
+value the time it cites (its normalized value when resolved, otherwise the
+cited words), and an assertion citing no time projects no statement. An
+`origin` is where a transition started and is never the value (a quantity reads as its cited text); an assertion that sets a
 `property` files its statement under the space's property predicate (see
 [statement](07_statement.md)). An open assertion also projects one generic
 edge per link, labelled with the link's role and the predicate sense

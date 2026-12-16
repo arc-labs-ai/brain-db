@@ -10,8 +10,8 @@ use brain_core::nodes::relation::GenericRelationSlot;
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
     AssertionKind, AssertionTimeBound, AssertionTimeBounds, Attachment, AudienceMember, Citation,
-    CreatedAt, PredicateResolution, Recurrence, Source, SourceContext, SourceContextParts,
-    StructuralSlot, Zone,
+    CreatedAt, Modality, PredicateResolution, Recurrence, Source, SourceContext,
+    SourceContextParts, StructuralSlot, Zone,
 };
 use brain_core::time::{CivilDateTime, TimePoint, TimePrecision};
 use brain_core::MemoryId;
@@ -1317,5 +1317,85 @@ async fn a_noun_phrase_relation_between_entities_the_space_knows_stands() {
         .rows()
         .iter()
         .all(|row| row.outcome == ComposeDisposition::Decoded));
+    // "Acme flight 12" states no relation: the composed "operate" is only an association.
+    let predicate = view.assertions()[1].predicate.as_ref().unwrap();
+    assert_eq!(&*predicate.base_form, "related_to", "{predicate:?}");
+    assert_eq!((predicate.text.as_deref(), predicate.span), (None, None));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn content_an_agreement_commits_to_is_asserted_and_reported_content_stays_nested() {
+    const TEXT: &str = "Acme agreed to renew the contract. Mia says Vega will renew the lease.";
+    let script = Script::new().await;
+    script.set(TEXT, &[], |_| {
+        let mut agreed = wire_fact(
+            "Acme agreed to renew the contract",
+            "agree",
+            &[("subject", "Acme")],
+        );
+        agreed["roles"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "content", "quote": "renew the contract"}));
+        agreed["links"] = json!([{"relation": "content", "target": "renewal"}]);
+        let mut renewal = wire_fact("renew the contract", "renew", &[("object", "the contract")]);
+        renewal["roles"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"role": "subject", "value": "Acme"}));
+        renewal["id"] = json!("renewal");
+        renewal["modality"] = json!("intended");
+        let mut says = wire_fact(
+            "Mia says Vega will renew the lease",
+            "say",
+            &[("subject", "Mia")],
+        );
+        says["roles"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "content", "quote": "Vega will renew the lease"}));
+        says["links"] = json!([{"relation": "content", "target": "lease"}]);
+        let mut lease = wire_fact(
+            "Vega will renew the lease",
+            "renew",
+            &[("subject", "Vega"), ("object", "the lease")],
+        );
+        lease["id"] = json!("lease");
+        lease["modality"] = json!("expected");
+        vec![agreed, renewal, says, lease]
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut client, mut events) = script.start(dir.path()).await;
+    let memory = encode(&mut client, TEXT, None).await;
+    let inspected = settled(&mut client, &mut events, memory).await;
+    let view = assertions(&inspected);
+    let stance: Vec<_> = view
+        .assertions()
+        .iter()
+        .map(|row| (row.text.to_string(), row.modality, row.nested))
+        .collect();
+    assert_eq!(
+        stance,
+        [
+            (
+                "Acme agreed to renew the contract".to_owned(),
+                Modality::Actual,
+                false
+            ),
+            ("renew the contract".to_owned(), Modality::Intended, false),
+            (
+                "Mia says Vega will renew the lease".to_owned(),
+                Modality::Actual,
+                false
+            ),
+            (
+                "Vega will renew the lease".to_owned(),
+                Modality::Expected,
+                true
+            ),
+        ],
+        "{view:?}"
+    );
     server.stop().await;
 }

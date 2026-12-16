@@ -643,6 +643,24 @@ pub enum Modality {
     Recommended,
 }
 
+impl Modality {
+    /// Whether the proposition is a commitment: an intent, an arrangement, a duty or a
+    /// permission that some agent has taken on or granted. Content a fact commits to stands
+    /// as the source's claim with this modality; content that is only possible, expected,
+    /// desired, advised, counterfactual or reported as actual does not.
+    ///
+    /// - Contract "Acme agreed to renew the contract" → renewal `intended`: a commitment.
+    /// - Legal filing "The landlord agreed to accept 30 days notice" → acceptance `permitted`: a commitment.
+    /// - Chat "Mia hopes the gate opens" → opening `desired`: not a commitment.
+    #[must_use]
+    pub const fn is_commitment(self) -> bool {
+        matches!(
+            self,
+            Self::Intended | Self::Scheduled | Self::Required | Self::Permitted
+        )
+    }
+}
+
 /// Whether the assertion applies to one instance or repeats.
 ///
 /// - Chat "Mia called once" → `recurrence=single`.

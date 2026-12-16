@@ -315,15 +315,15 @@ fn project_predicate(
 /// [`subject_entity`] names) and a labelled `related_to` edge to every entity
 /// link of that subject.
 ///
-/// - An entity or literal object is the statement's value; a quantity object
-///   reads as its cited text.
-/// - A fact without an object states when its subject holds or happens ("the
-///   standup is at 9:30", "Mia called yesterday"): its statement's value is the
-///   time it cites, and a fact citing no time gives no statement.
-/// - An assertion that states the value of a property of its subject files its
-///   statement under that property instead of its sense, so every value of one
-///   property of one subject meets in one cell whatever verb stated it. The
-///   value is the object, or the stated quantity when the object is absent.
+/// The statement's value is what the fact states its subject arrives at or
+/// holds ([`stated_value`]); a fact that states none gives the time it cites
+/// ("the standup is at 9:30", "Mia called yesterday"), and a fact citing no
+/// time gives no statement. A fact's time is never its value while the fact
+/// states a participant or an amount.
+///
+/// An assertion that states the value of a property of its subject files its
+/// statement under that property instead of its sense, so every value of one
+/// property of one subject meets in one cell whatever verb stated it.
 fn project_open(
     assertion: &Assertion,
     text: &str,
@@ -332,26 +332,20 @@ fn project_open(
     let Some(subject) = subject_entity(assertion) else {
         return Ok((None, edges));
     };
-    let object = slot_filler(assertion, StructuralSlot::Object);
-    let statement = if assertion.property().is_some() {
-        property_value(assertion, object, text).map(|object| StatementEffect {
-            subject,
-            predicate: ProjectedPredicate::Property,
-            object,
-            reference_unix_nanos: None,
-        })
+    let property = assertion.property().is_some();
+    let predicate = if property {
+        ProjectedPredicate::Property
     } else {
-        match object {
-            Some(object) => statement_object(object, text),
-            None => cited_time(assertion),
-        }
+        ProjectedPredicate::Open
+    };
+    let statement = stated_value(assertion, text, property)
+        .or_else(|| cited_time(assertion))
         .map(|object| StatementEffect {
             subject,
-            predicate: ProjectedPredicate::Open,
+            predicate,
             object,
             reference_unix_nanos: None,
-        })
-    };
+        });
     Ok((statement, edges))
 }
 
@@ -377,22 +371,46 @@ fn related_edges(
         .collect())
 }
 
-/// The value a property assertion states: its object, else its first stated
-/// quantity as amount and unit.
-fn property_value(
-    assertion: &Assertion,
-    object: Option<&CitedValue>,
-    text: &str,
-) -> Option<StatementObject> {
-    if let Some(value) = object.and_then(|object| match &object.value {
-        Value::Quantity(quantity) => Some(quantity_text(quantity)),
-        _ => statement_object(object, text),
-    }) {
-        return Some(value);
-    }
-    fillers(assertion).find_map(|(slot, filler)| match (&filler.value, slot) {
-        (Value::Quantity(quantity), StructuralSlot::Quantity) => Some(quantity_text(quantity)),
-        _ => None,
+/// The value a fact states for its subject, in this order:
+/// - the destination of a transition, where it ends ("Leah moved from Boston
+///   to Denver" → Denver; "Acme cut the renewal to $45,000" → $45,000);
+/// - its object ("Mia adopted a cat" → a cat; "T-12 reads 36.1 C" → 36.1 C);
+/// - the recipient or another participant ("Mia called Ana" → Ana);
+/// - its stated amount ("the run took 5 hours" → 5 hours);
+/// - a time it states as a value rather than as when it holds ("the standup
+///   moves to 10:00" → T10:00).
+///
+/// A property value reads a quantity as its amount and unit, so values of one
+/// property compare; any other value reads a quantity as its cited text. The
+/// origin of a transition is where it started, never the value its subject
+/// holds.
+fn stated_value(assertion: &Assertion, text: &str, property: bool) -> Option<StatementObject> {
+    let value = |filler: &CitedValue| match &filler.value {
+        Value::Quantity(quantity) if property => Some(quantity_text(quantity)),
+        _ => statement_object(filler, text),
+    };
+    [
+        StructuralSlot::Destination,
+        StructuralSlot::Object,
+        StructuralSlot::Recipient,
+        StructuralSlot::Participant,
+    ]
+    .into_iter()
+    .find_map(|slot| slot_filler(assertion, slot).and_then(value))
+    .or_else(|| {
+        fillers(assertion).find_map(|(slot, filler)| match (&filler.value, slot) {
+            (Value::Quantity(_), StructuralSlot::Quantity) => value(filler),
+            _ => None,
+        })
+    })
+    .or_else(|| {
+        fillers(assertion).find_map(|(slot, filler)| match (&filler.value, slot) {
+            (Value::Time(time), StructuralSlot::Qualifiers) if time.span().is_some() => time
+                .value()
+                .or_else(|| time.text())
+                .map(|value| StatementObject::Value(StatementValue::Text(value.to_owned()))),
+            _ => None,
+        })
     })
 }
 
@@ -548,4 +566,209 @@ pub fn decode_assertion_effects<'a>(
         return Err(OwnerRefusal::EffectsMismatch);
     }
     Ok(ReplayEffects { assertions: rows })
+}
+
+#[cfg(test)]
+mod tests {
+    use brain_core::nodes::assertion_derivation::SchemaGenerationId;
+    use brain_core::nodes::{
+        AssertionKind, AssertionPredicate, AssertionTime, Circumstance, Fallback, Modality,
+        Polarity, Recurrence, Role, StateProperty, Zone,
+    };
+    use brain_core::time::{TimePrecision, ZoneOffset};
+
+    use super::*;
+
+    const SUBJECT: EntityId = EntityId::from_bytes([1; 16]);
+    const PLACE: EntityId = EntityId::from_bytes([2; 16]);
+
+    fn span(text: &str, quote: &str) -> Span {
+        let start = text.find(quote).unwrap();
+        Span::new(start as u32, (start + quote.len()) as u32).unwrap()
+    }
+
+    fn cited(text: &str, quote: &str, value: Value) -> CitedValue {
+        CitedValue {
+            value,
+            citation: Citation::Span(span(text, quote)),
+            schema_role: None,
+        }
+    }
+
+    fn entity(text: &str, quote: &str, id: EntityId) -> CitedValue {
+        cited(
+            text,
+            quote,
+            Value::Entity {
+                id,
+                text: Some(quote.into()),
+                open_type: None,
+            },
+        )
+    }
+
+    fn literal(text: &str, quote: &str) -> CitedValue {
+        cited(text, quote, Value::Literal(quote.into()))
+    }
+
+    fn time(text: &str, quote: &str, value: &str, precision: TimePrecision) -> Box<AssertionTime> {
+        Box::new(
+            AssertionTime::new(
+                Some(quote.into()),
+                Some(span(text, quote)),
+                Some(value.into()),
+                precision,
+                Zone::Offset(ZoneOffset::UTC),
+                false,
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// An open fact over the whole `text` with `roles` and the time `when` cites.
+    fn fact(
+        text: &str,
+        roles: Vec<Role>,
+        when: Option<Box<AssertionTime>>,
+        property: Option<StateProperty>,
+    ) -> Assertion {
+        let circumstances = when
+            .into_iter()
+            .map(|time| {
+                let quote = time.span().unwrap();
+                Circumstance::Time(CitedValue {
+                    value: Value::Time(time),
+                    citation: Citation::Span(quote),
+                    schema_role: None,
+                })
+            })
+            .collect();
+        Assertion::new(
+            brain_core::nodes::AssertionParts {
+                id: 1,
+                text: text.into(),
+                span: span(text, text),
+                kind: AssertionKind::Event,
+                predicate: Some(
+                    AssertionPredicate::new(
+                        "change".into(),
+                        "become different".into(),
+                        None,
+                        None,
+                        "en".into(),
+                        PredicateResolution::Open,
+                        text,
+                    )
+                    .unwrap(),
+                ),
+                roles,
+                circumstances,
+                polarity: Polarity::Positive,
+                modality: Modality::Actual,
+                recurrence: Recurrence::Single,
+                property,
+                attribution: Vec::new(),
+                links: Vec::new(),
+                nested: false,
+                schema_generation: SchemaGenerationId::from_bytes([3; 32]),
+                fallback: Fallback::Open,
+            },
+            text,
+        )
+        .unwrap()
+    }
+
+    fn value(assertion: &Assertion, text: &str) -> Option<StatementObject> {
+        project_open(assertion, text)
+            .unwrap()
+            .0
+            .map(|statement| statement.object)
+    }
+
+    fn text_value(value: &str) -> Option<StatementObject> {
+        Some(StatementObject::Value(StatementValue::Text(value.into())))
+    }
+
+    #[test]
+    fn a_transition_states_where_it_ends_never_when_it_happened() {
+        // Personal chat: the move's value is the destination, not "last month".
+        let text = "Leah moved from Boston to Denver last month";
+        let moved = fact(
+            text,
+            vec![
+                Role::Subject(entity(text, "Leah", SUBJECT)),
+                Role::Origin(literal(text, "Boston")),
+                Role::Destination(entity(text, "Denver", PLACE)),
+            ],
+            Some(time(text, "last month", "2026-11", TimePrecision::Month)),
+            None,
+        );
+        assert_eq!(value(&moved, text), Some(StatementObject::Entity(PLACE)));
+
+        // Contract: a price cut's value is the amount it ends at, not the thing cut.
+        let text = "Acme cut the renewal to $45,000 per year";
+        let cut = fact(
+            text,
+            vec![
+                Role::Subject(entity(text, "Acme", SUBJECT)),
+                Role::Object(literal(text, "the renewal")),
+                Role::Destination(literal(text, "$45,000 per year")),
+            ],
+            None,
+            None,
+        );
+        assert_eq!(value(&cut, text), text_value("$45,000 per year"));
+
+        // Legal filing: where a transition started is never the value its subject holds.
+        let text = "The tenant moved out of Unit 4 on May 2";
+        let left = fact(
+            text,
+            vec![
+                Role::Subject(entity(text, "The tenant", SUBJECT)),
+                Role::Origin(entity(text, "Unit 4", PLACE)),
+            ],
+            Some(time(text, "May 2", "2026-05-02", TimePrecision::Day)),
+            None,
+        );
+        assert_eq!(value(&left, text), text_value("2026-05-02"));
+    }
+
+    #[test]
+    fn a_time_stated_as_a_value_is_the_value_in_its_normalized_form() {
+        // Ticket: "moves to 10:00" states the new time as a value; "next Monday" is when.
+        let text = "Starting next Monday the standup moves to 10:00";
+        let mut moved = fact(
+            text,
+            vec![
+                Role::Subject(entity(text, "the standup", SUBJECT)),
+                Role::Qualifier {
+                    label: "object".into(),
+                    value: cited(
+                        text,
+                        "10:00",
+                        Value::Time(time(text, "10:00", "T10:00", TimePrecision::Minute)),
+                    ),
+                },
+            ],
+            Some(time(
+                text,
+                "Starting next Monday",
+                "2026-12-21",
+                TimePrecision::Day,
+            )),
+            None,
+        );
+        assert_eq!(value(&moved, text), text_value("T10:00"));
+
+        // Clinical schedule property whose value is a clock time: the cited time is the value.
+        let text = "Rounds are at 07:30";
+        moved = fact(
+            text,
+            vec![Role::Subject(entity(text, "Rounds", SUBJECT))],
+            Some(time(text, "07:30", "T07:30", TimePrecision::Minute)),
+            Some(StateProperty::new("start time", brain_core::nodes::PropertyValues::One).unwrap()),
+        );
+        assert_eq!(value(&moved, text), text_value("T07:30"));
+    }
 }

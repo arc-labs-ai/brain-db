@@ -164,7 +164,21 @@ own and keeps it distinguishable from the assertion framing it: another
 assertion's content (what is said, believed, wanted or asked) or condition,
 and a reason given inside nested content. Being a link target does not nest
 an assertion; a fact the source states keeps its own assertion when another
-assertion gives it as a reason.
+assertion gives it as a reason. Content a positive `actual` assertion commits
+to is not nested: an agreement, decision, promise, order or granted permission
+asserts its content with that content's commitment modality (`intended`,
+`scheduled`, `required` or `permitted`), so it projects like any other
+assertion of that modality. Content with any other modality (reported as
+`actual`, `expected`, `possible`, `desired`, `recommended`, `counterfactual`)
+and content of a nested, negative or non-`actual` parent stays nested.
+
+A fact whose whole quote lies inside one quoted argument of another fact and
+has no wording of its own (a possessive, compound, modifier or appositive
+joining two named referents) states no relation: it is an `open` association
+whose predicate is `related_to` ("be associated in a way the source does not
+state", language `und`, no text or span) and carries no `property`, whatever
+relation the composer proposed. A relational noun ("her friend Tom", "Acme's
+CEO Dana Ruiz") is wording of the fact's own and keeps its stated sense.
 
 The attribution chain runs from the claim's origin toward the source
 creator. Each step has an `agent` (entity, literal, creator, audience,

@@ -5,7 +5,7 @@ use brain_core::nodes::assertion_derivation::{
     SchemaGenerationId, MAX_DERIVATION_CANDIDATES,
 };
 use brain_core::nodes::{
-    Assertion, AssertionTimeBounds, CitedValue, Quantity, QuantityUnit, QuantityValue,
+    Assertion, AssertionTimeBounds, CitedValue, Modality, Quantity, QuantityUnit, QuantityValue,
     StructuralSlot, Value,
 };
 
@@ -162,16 +162,23 @@ fn slotted_fillers(row: &Assertion) -> impl Iterator<Item = (StructuralSlot, &Ci
         )
 }
 
-pub fn proposition_links(
+/// The propositions `row` embeds, each with the modality `modality` gives its child; a
+/// child outside the set links nothing.
+pub fn proposition_links<'a>(
     parent: u32,
-    row: &Assertion,
-) -> impl Iterator<Item = PropositionLink> + '_ {
+    row: &'a Assertion,
+    modality: impl Fn(u32) -> Option<Modality> + 'a,
+) -> impl Iterator<Item = PropositionLink> + 'a {
+    let stance = (parent, row.polarity(), row.modality());
     slotted_fillers(row).filter_map(move |(slot, filler)| match filler.value {
-        Value::Assertion(target) if slot.embeds_proposition() => Some(PropositionLink {
-            parent,
-            slot,
-            child: target.ordinal(),
-        }),
+        Value::Assertion(target) if slot.embeds_proposition() => {
+            let child = target.ordinal();
+            Some(PropositionLink::new(
+                stance,
+                slot,
+                (child, modality(child)?),
+            ))
+        }
         _ => None,
     })
 }

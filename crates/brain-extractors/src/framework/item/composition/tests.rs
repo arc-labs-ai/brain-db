@@ -1183,14 +1183,16 @@ fn predication(quote: &str, base_form: &str, roles: &[(&str, &str)]) -> Value {
     row
 }
 
-/// The facts decode keeps as standing: decoded and not left for admission to
-/// confirm as a noun-phrase relation.
+/// The facts decode keeps as standing: decoded and either a clause or a
+/// noun-phrase association whose arguments compose evidence already names.
 fn decoded_count(output: &ComposedAssertions) -> usize {
     output
         .as_slice()
         .iter()
         .filter(|row| {
-            matches!(&row.outcome, CandidateOutcome::Decoded(candidate) if candidate.noun_phrase().is_none())
+            matches!(&row.outcome, CandidateOutcome::Decoded(candidate) if candidate
+                .noun_phrase()
+                .is_none_or(|arguments| arguments.joins_named_referents(|_| false)))
         })
         .count()
 }
@@ -1202,7 +1204,134 @@ fn assert_noun_phrase_deferred(output: &ComposedAssertions, index: usize) {
     let CandidateOutcome::Decoded(candidate) = &output.as_slice()[index].outcome else {
         panic!("{:?}", output.as_slice()[index]);
     };
-    assert!(candidate.noun_phrase().is_some(), "{candidate:?}");
+    let arguments = candidate.noun_phrase().expect("noun-phrase internal");
+    assert!(!arguments.joins_named_referents(|_| false), "{candidate:?}");
+}
+
+/// The sense and property decode kept for the fact at `index`.
+fn sense(output: &ComposedAssertions, index: usize) -> (String, String, bool, bool) {
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[index].outcome else {
+        panic!("{:?}", output.as_slice()[index]);
+    };
+    let predicate = candidate.parts().predicate.as_ref().expect("predicate");
+    (
+        predicate.sense.base_form().to_owned(),
+        predicate.sense.definition().to_owned(),
+        predicate.sense.is_association() && predicate.citation.is_none(),
+        candidate.parts().property.is_some(),
+    )
+}
+
+#[test]
+fn a_noun_phrase_relation_never_asserts_a_relation_the_text_does_not_state() {
+    // Chat, flight log, legal filing and German plant notice: the composer named an
+    // ownership, operation or tenancy and a property the possessive or compound never states.
+    for (text, clause, argument, part, named) in [
+        (
+            "Leah's bakery in Denver is called Rise and Crumb.",
+            "Leah's bakery in Denver is called Rise and Crumb",
+            "Leah's bakery in Denver",
+            ("Leah's bakery", "Leah", "bakery"),
+            ["Leah", "Denver"],
+        ),
+        (
+            "Acme flight 12 landed in Oslo.",
+            "Acme flight 12 landed in Oslo",
+            "Acme flight 12",
+            ("Acme flight 12", "Acme", "flight 12"),
+            ["Acme", "flight 12"],
+        ),
+        (
+            "The Northwind Holdings Vega lease expired.",
+            "The Northwind Holdings Vega lease expired",
+            "The Northwind Holdings Vega lease",
+            (
+                "Northwind Holdings Vega lease",
+                "Northwind Holdings",
+                "Vega lease",
+            ),
+            ["Northwind Holdings", "Vega lease"],
+        ),
+        (
+            "Das Siemens-Werk Erlangen schließt im Mai.",
+            "Das Siemens-Werk Erlangen schließt im Mai",
+            "Das Siemens-Werk Erlangen",
+            ("Siemens-Werk Erlangen", "Siemens", "Erlangen"),
+            ["Siemens", "Erlangen"],
+        ),
+    ] {
+        let (part, holder, held) = part;
+        let mut owns = predication(part, "own", &[("subject", holder), ("object", held)]);
+        owns["property"] = json!({"name": "business owned", "values": "many"});
+        if held == "bakery" {
+            // The composer names the bakery by its proper name, as a role it identified.
+            owns["roles"][1]["name"] = json!("Rise and Crumb");
+        }
+        let output = fixture_named(
+            text,
+            json!({"assertions": [
+                predication(clause, "change", &[("subject", argument)]),
+                owns,
+            ]}),
+            &named,
+        );
+        assert_eq!(decoded_count(&output), 2, "{text}");
+        let (base_form, definition, association, property) = sense(&output, 1);
+        assert!(association, "{text}: {base_form} ({definition})");
+        assert!(!property, "{text}: a possessive states no property value");
+        assert_eq!(
+            sense(&output, 0).0,
+            "change",
+            "{text}: the clause keeps its sense"
+        );
+    }
+}
+
+#[test]
+fn a_relational_noun_states_the_relation_between_two_referents() {
+    // Personal chat, company news and a ticket: "friend", "CEO" and "reviewer" are wording
+    // outside the referents, so the text states the relation and its sense stands.
+    for (text, clause, argument, part, holder, held, noun) in [
+        (
+            "She works there with her friend Tom.",
+            "She works there with her friend Tom",
+            "her friend Tom",
+            "her friend Tom",
+            "her",
+            "Tom",
+            "friend",
+        ),
+        (
+            "Acme's CEO Dana Ruiz resigned.",
+            "Acme's CEO Dana Ruiz resigned",
+            "Acme's CEO Dana Ruiz",
+            "Acme's CEO Dana Ruiz",
+            "Acme",
+            "Dana Ruiz",
+            "CEO",
+        ),
+        (
+            "PR 42 waits on its reviewer Priya.",
+            "PR 42 waits on its reviewer Priya",
+            "its reviewer Priya",
+            "its reviewer Priya",
+            "its",
+            "Priya",
+            "reviewer",
+        ),
+    ] {
+        let output = fixture(
+            text,
+            json!({"assertions": [
+                predication(clause, "work", &[("participant", argument)]),
+                predication(part, noun, &[("subject", holder), ("object", held)]),
+            ]}),
+        );
+        assert_eq!(decoded_count(&output), 2, "{text}");
+        let (base_form, _, association, _) = sense(&output, 1);
+        assert_eq!(base_form, noun, "{text}");
+        assert!(!association, "{text}");
+    }
 }
 
 /// A clause over `argument` plus a noun-phrase internal fact `part` joining `holder` and `held`.

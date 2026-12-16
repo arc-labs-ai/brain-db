@@ -4437,7 +4437,9 @@ impl SpaceDerivation {
                 })
                 .map(|row| row.ordinal),
             bound.iter().flat_map(|(&ordinal, row)| {
-                admission_graph::proposition_links(ordinal, row.assertion())
+                admission_graph::proposition_links(ordinal, row.assertion(), |child| {
+                    bound.get(&child).map(|child| child.assertion().modality())
+                })
             }),
         );
         for row in candidates {

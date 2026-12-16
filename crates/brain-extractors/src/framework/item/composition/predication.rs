@@ -10,16 +10,23 @@
 //!   predicate. A mark joined to an argument by punctuation (`'s`, `l'`, `-`) belongs to that
 //!   argument.
 //!
+//! The text states no predicate for a noun-phrase internal fact, so it is only an association
+//! of its arguments: decode replaces whatever relation compose named for it (own, operate,
+//! employ) and any property with the association sense, which asserts that the referents are
+//! related and never how.
+//!
 //! A noun-phrase internal fact stands when two of its quoted arguments do not overlap and each
 //! names a referent: it contains a span detected in an entity label group or a proper name the
-//! composer listed, or it is a role the composer named. Decode keeps such a fact. Any other
-//! noun-phrase internal fact is left for admission, which also counts an argument naming an
-//! entity the space already knows and refuses the rest as `noun_phrase_decomposition`: one side
-//! is a pronoun, determiner, generic noun or measured attribute, or one side restates the other.
+//! composer listed, or it is a role the composer named. Admission also counts an argument
+//! naming an entity the space already knows and refuses the rest as
+//! `noun_phrase_decomposition`: one side is a pronoun, determiner, generic noun or measured
+//! attribute, or one side restates the other.
 //!
-//! "Acme flight 12 landed" keeps Acme operates flight 12 when both names are detected or listed.
+//! "Acme flight 12 landed" keeps Acme related_to flight 12 when both names are detected or listed.
+//! "Leah's bakery Rise and Crumb" keeps Leah related_to Rise and Crumb, never Leah owns it.
 //! "Our team standup is at 9:30" refuses "Our team has Our team standup".
-//! "Our team owns the standup" is a clause: "owns" is wording outside its arguments.
+//! "Our team owns the standup" and "her friend Tom" are clauses: "owns" and "friend" are wording
+//! outside their arguments, so the text states the relation.
 
 use brain_core::nodes::assertion_derivation::{
     AssertionCandidate, CandidateEntity, CandidateEntityRef, CandidateOutcome, CandidateSlot,
@@ -27,11 +34,11 @@ use brain_core::nodes::assertion_derivation::{
 };
 use brain_core::time::Span;
 
-/// Marks every decoded candidate that only restates the inside of another fact's argument
-/// without joining two named referents, for admission to confirm or refuse. `prior` holds the
-/// facts already composed for this memory by an earlier call; `named` holds the spans of
-/// detected referents and listed proper names.
-pub fn defer_noun_phrase_decompositions(
+/// Turns every decoded candidate that only restates the inside of another fact's argument into
+/// an association of its arguments, recording which arguments compose evidence names so
+/// admission can keep it or refuse it. `prior` holds the facts already composed for this memory
+/// by an earlier call; `named` holds the spans of detected referents and listed proper names.
+pub fn associate_noun_phrase_decompositions(
     text: &str,
     candidates: &mut [ComposedCandidate],
     prior: &[ComposedCandidate],
@@ -76,9 +83,7 @@ pub fn defer_noun_phrase_decompositions(
                 .any(|name| contains(argument, *name));
             (argument, names)
         }));
-        if !arguments.joins_named_referents(|_| false) {
-            candidate.defer_noun_phrase(arguments);
-        }
+        candidate.associate_noun_phrase(arguments);
     }
 }
 
