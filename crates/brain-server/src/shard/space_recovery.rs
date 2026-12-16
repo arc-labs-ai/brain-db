@@ -4179,6 +4179,9 @@ mod tests {
         let (pin, placement, keys) =
             select_fixture_generation(fixture.root.path(), fixture.namespace, number);
         let (db, pin) = pin.open_clean_pinned(CACHE).unwrap();
+        let txn = db.write_txn().unwrap();
+        brain_metadata::test_support::fixture_entity_types(&txn, fixture.namespace.raw());
+        txn.commit().unwrap();
         pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(1), payload, &keys)
             .unwrap();
         (db, pin)
@@ -4293,9 +4296,10 @@ mod tests {
         statement_id: brain_core::StatementId,
         digest: [u8; 32],
     ) -> SpaceClaimPayload {
+        // An undeclared predicate is admitted only as a text preference.
         let claim = brain_storage::wal::payload::SpaceClaim::new(
             statement_id,
-            brain_core::StatementKind::Fact,
+            brain_core::StatementKind::Preference,
             CLAIM_SUBJECT.to_bytes(),
             "facts:likes".into(),
             brain_core::StatementObject::Value(brain_core::StatementValue::Text("tea".into())),

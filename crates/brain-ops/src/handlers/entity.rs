@@ -759,10 +759,19 @@ mod tests {
     };
     use brain_metadata::{MetadataDb, RowScope};
 
+    /// A fresh store whose system namespace declares the fixture entity
+    /// types, so `Person` is [`EntityType::PERSON_ID`].
+    fn fixture_store(dir: &tempfile::TempDir) -> MetadataDb {
+        brain_metadata::test_support::open_fixture_store(
+            dir.path().join("metadata.redb"),
+            NamespaceId::SYSTEM.raw(),
+        )
+    }
+
     #[test]
     fn resolve_enforces_resolution_context_byte_cap() {
         let dir = tempfile::tempdir().unwrap();
-        let store = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let store = fixture_store(&dir);
         let keys = fixture_entity_keys();
         let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
         let rtxn = store.read_txn().unwrap();
@@ -788,7 +797,7 @@ mod tests {
     #[test]
     fn list_enforces_name_prefix_byte_cap() {
         let dir = tempfile::tempdir().unwrap();
-        let store = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let store = fixture_store(&dir);
         let keys = fixture_entity_keys();
         let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
         let rtxn = store.read_txn().unwrap();
@@ -817,7 +826,7 @@ mod tests {
     #[test]
     fn list_cuts_large_attribute_pages_and_resumes_without_gaps() {
         let dir = tempfile::tempdir().unwrap();
-        let store = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let store = fixture_store(&dir);
         let keys = fixture_entity_keys();
         let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
         let entity_type = EntityType::PERSON_ID;
@@ -923,7 +932,7 @@ mod tests {
     #[test]
     fn resolve_tier3_rule_accepts_any_type_without_a_hint() {
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let db = fixture_store(&dir);
         let keys = fixture_entity_keys();
         let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
         let id = EntityId::new();
@@ -989,7 +998,7 @@ mod tests {
         use brain_metadata::entity::ops::entity_tombstone;
 
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let db = fixture_store(&dir);
         let keys = fixture_entity_keys();
         let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
         let other_space = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xCD; 16]);

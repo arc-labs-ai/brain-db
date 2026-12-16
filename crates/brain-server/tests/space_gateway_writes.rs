@@ -39,8 +39,11 @@ const FOREIGN_NAMESPACE: &str = "tenant_gateway_foreign";
 const TARGET: &str = "space-target";
 const SIBLING: &str = "space-sibling";
 const SUBJECT: &str = "user-alice";
-/// ID of the first type declared in each fixture space.
+/// `Person`'s id in the first fixture space a fresh store creates.
 const PERSON: u32 = 1;
+/// The claim predicate every fixture space declares.
+const FACTS: &str =
+    "namespace tenant_gateway_writes\ndefine predicate likes { kind: Fact object: Value<text> }\n";
 /// Most times one request is sent while the space owner answers Overloaded.
 const OWNER_BUSY_MAX_ATTEMPTS: usize = 20;
 
@@ -265,6 +268,23 @@ async fn create_space(client: &mut Client, space: &str) {
         matches!(&response, ResponseBody::SchemaUpload(upload) if upload.validation_errors.is_empty()),
         "fixture type upload failed: {response:?}"
     );
+    let mut identity = act_as(space).unwrap();
+    identity.grant = bits::SCHEMA_UPLOAD;
+    let (_, response) = client
+        .call_keyed((
+            rid(),
+            RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+                schema_document: FACTS.into(),
+                dry_run: false,
+                act_as: Some(identity),
+                scope: brain_protocol::SchemaScope::Space,
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(&response, ResponseBody::SchemaUpload(upload) if upload.validation_errors.is_empty()),
+        "fixture predicate upload failed: {response:?}"
+    );
 }
 
 fn encode_request(act_as: Option<ActAs>, text: &str) -> RequestBody {
@@ -316,7 +336,7 @@ fn claim_create(
     RequestBody::StatementCreate(StatementCreateRequest {
         kind: StatementKindWire::Fact,
         subject,
-        predicate: "facts:likes".into(),
+        predicate: "tenant_gateway_writes:likes".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text(text.into())),
         confidence: 0.8,
         evidence: EvidenceRefWire::Inline(vec![
@@ -479,7 +499,7 @@ async fn statement_create_acting_as_the_requests_own_space_is_stored_there() {
         {
             assert_eq!(got.statement.statement_id, created.statement_id);
             assert_eq!(got.statement.subject, alice);
-            assert_eq!(got.statement.predicate, "facts:likes");
+            assert_eq!(got.statement.predicate, "tenant_gateway_writes:likes");
             assert_eq!(
                 got.statement.object,
                 StatementObjectWire::Value(StatementValueWire::Text("tea".into()))

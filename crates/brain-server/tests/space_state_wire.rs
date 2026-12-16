@@ -102,7 +102,9 @@ async fn space_state_wire_matches_mixed_write_recount() {
         StatementKindWire, StatementObjectWire, StatementSupersedeRequest,
         StatementTombstoneRequest, StatementValueWire,
     };
-    use support_derived::{active_records, edges_from, memory_bytes, open_copy, PERSON};
+    use support_derived::{
+        active_records, declare_fixture_vocabulary, edges_from, memory_bytes, open_copy,
+    };
 
     let data = tempfile::tempdir().unwrap();
     let server = start_with_real_keystore_drain_disabled(data.path()).await;
@@ -130,6 +132,7 @@ async fn space_state_wire_matches_mixed_write_recount() {
         panic!("{uploaded:?}");
     };
     assert!(uploaded.validation_errors.is_empty(), "{uploaded:?}");
+    let types = declare_fixture_vocabulary(&server, SPACE, SUBJECT).await;
     exact_state(&mut client).await;
     let scratch = tempfile::tempdir().unwrap();
     let (_, records) = active_records(data.path(), SPACE, Some(scratch.path()));
@@ -157,8 +160,12 @@ async fn space_state_wire_matches_mixed_write_recount() {
             .1,
         ResponseBody::Link(_)
     ));
-    let alice = client.create_entity(SPACE, SUBJECT, PERSON, "Alice").await;
-    let bob = client.create_entity(SPACE, SUBJECT, PERSON, "Bob").await;
+    let alice = client
+        .create_entity(SPACE, SUBJECT, types.person, "Alice")
+        .await;
+    let bob = client
+        .create_entity(SPACE, SUBJECT, types.person, "Bob")
+        .await;
     let evidence = || EvidenceRefWire::Inline(vec![memory_bytes(source)]);
     let response = client
         .call(RequestBody::RelationCreate(RelationCreateRequest {

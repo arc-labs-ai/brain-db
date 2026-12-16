@@ -51,6 +51,7 @@ const GRANT: u32 = bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD | bits::SCHEMA_ADM
 
 const ROLES: &str = r#"
 namespace tenant_space_schema
+define entity_type Person {}
 define entity_type Team {}
 define predicate role {
     kind: Attribute
@@ -441,6 +442,7 @@ async fn a_declared_single_volatile_predicate_supersedes_and_an_undeclared_one_i
     svc.create_space(TARGET).await;
     let declares = r#"
 namespace tenant_space_schema
+define entity_type Person {}
 define predicate role {
     kind: Fact
     object: Value<text>
@@ -470,6 +472,7 @@ define predicate hobby {
     };
     let ResponseBody::EntityCreate(priya) = svc
         .call(RequestBody::EntityCreate(EntityCreateRequest {
+            // Person is the first entity type this fresh store declares.
             entity_type_id: 1,
             canonical_name: "priya".into(),
             aliases: Vec::new(),

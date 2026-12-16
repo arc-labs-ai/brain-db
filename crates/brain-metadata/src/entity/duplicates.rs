@@ -559,7 +559,10 @@ mod tests {
 
     fn fresh() -> (TempDir, MetadataDb) {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let db = crate::test_support::open_fixture_store(
+            dir.path().join("metadata.redb"),
+            scope().namespace_id,
+        );
         (dir, db)
     }
 

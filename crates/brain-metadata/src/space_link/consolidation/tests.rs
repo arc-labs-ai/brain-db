@@ -14,6 +14,10 @@ const NAMESPACE: NamespaceId = NamespaceId(7);
 const ALICE: SubjectId = SubjectId::from_bytes([0x22; 16]);
 const BOB: SubjectId = SubjectId::from_bytes([0x23; 16]);
 const AT: u64 = 1_700_000_000_000_000_000;
+/// The consolidation step's time, which its memory is ingested at.
+const CONSOLIDATED_AT: u64 = AT + 50;
+/// The text a dated contributor's source context is sealed against.
+const CONTRIBUTOR_TEXT: &str = "original";
 
 fn identity() -> SpaceIdentity {
     SpaceIdentity::new(
@@ -122,7 +126,7 @@ fn memory_payload_with(
         response_payload: Vec::new(),
         deduplicate: false,
         content_hash: None,
-        created_at_unix_nanos: AT + 100,
+        created_at_unix_nanos: CONSOLIDATED_AT,
         subject: Some(ALICE.to_bytes()),
         tier: TrustTier::Observed as u8,
     };
@@ -149,7 +153,7 @@ fn dated_source_context() -> SourceContext {
             region: None,
             segments: Vec::new(),
         },
-        "original",
+        CONTRIBUTOR_TEXT,
     )
     .unwrap()
 }
@@ -178,7 +182,7 @@ fn consolidate(
         identity(),
         NAMESPACE,
         request(tag),
-        AT + 50,
+        CONSOLIDATED_AT,
         sources,
         settled.iter().map(|slot| mem(*slot)).collect(),
         memory,
@@ -325,7 +329,7 @@ fn consolidation_rejects_source_context_on_a_generated_summary() {
         identity(),
         NAMESPACE,
         request(7),
-        AT + 50,
+        CONSOLIDATED_AT,
         vec![mem(1), mem(2)],
         Vec::new(),
         Some(payload),
@@ -343,11 +347,10 @@ fn dated_consolidation_requires_the_summary_row_before_linking() {
     seed(&db, &[1, 2]);
     let keys = MintingFixtureKeys::new();
     let source = dated_source_context();
-    replace(
-        &db,
-        row(2, MemoryKind::Episodic, ALICE, TrustTier::Observed)
-            .with_sealed_source_context(seal_dated_source(&keys, 2, &source)),
-    );
+    let mut contributor = row(2, MemoryKind::Episodic, ALICE, TrustTier::Observed)
+        .with_sealed_source_context(seal_dated_source(&keys, 2, &source));
+    contributor.text_size = CONTRIBUTOR_TEXT.len() as u32;
+    replace(&db, contributor);
     let step = consolidate(7, &[1, 2], &[], Some(30));
     let txn = db.write_txn().unwrap();
     let result = commit_space_consolidation(txn, &step, Lsn(40), |_, _| Ok(MemoryWrite::Written));
@@ -381,7 +384,7 @@ fn dated_consolidation_requires_the_summary_row_before_linking() {
         .value();
     assert_eq!(
         contributor
-            .open_source_context(Some(&keys), "original")
+            .open_source_context(Some(&keys), CONTRIBUTOR_TEXT)
             .unwrap(),
         Some(source)
     );

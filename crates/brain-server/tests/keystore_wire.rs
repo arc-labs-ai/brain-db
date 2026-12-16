@@ -22,6 +22,7 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
+use brain_protocol::SchemaScope;
 use brain_protocol::{EncodeRequest, EntityCreateRequest, EntityGetRequest, SpaceCreateRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -32,7 +33,8 @@ mod support_harness;
 
 use support_harness::start_with_real_keystore;
 
-/// `Person` entity-type id seeded by `MetadataDb::open`.
+/// `Person`'s entity-type id: the first type of the fixture vocabulary each
+/// test declares on a fresh store.
 const PERSON_TYPE_ID: u32 = 1;
 
 const FLAG_EOS: u8 = 1 << 7;
@@ -184,6 +186,13 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
         }
         other => panic!("space creation on real key material failed: {other:?}"),
     }
+    let (_, body) = round_trip(
+        &mut client,
+        5,
+        support_harness::fixture_vocabulary_upload("test", SchemaScope::Space, None),
+    )
+    .await;
+    support_harness::assert_vocabulary_declared(&body);
 
     let (op, resp) = round_trip(
         &mut client,

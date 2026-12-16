@@ -28,7 +28,10 @@ fn scope() -> RowScope {
 
 fn open_db() -> (tempfile::TempDir, MetadataDb) {
     let dir = tempfile::tempdir().unwrap();
-    let db = MetadataDb::open(dir.path().join("generation.redb")).unwrap();
+    let db = crate::test_support::open_fixture_store(
+        dir.path().join("generation.redb"),
+        scope().namespace_id,
+    );
     (dir, db)
 }
 

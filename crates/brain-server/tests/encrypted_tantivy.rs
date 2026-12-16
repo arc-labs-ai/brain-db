@@ -46,7 +46,7 @@ use tempfile::TempDir;
 mod support_derived;
 mod support_harness;
 
-use support_derived::{memory_bytes, Client, Space, PERSON};
+use support_derived::{declare_fixture_vocabulary, memory_bytes, Client, Space};
 use support_harness::{install_multi_namespace_bounds, start_with_real_keystore};
 
 const NAMESPACE: &str = "tenant_encrypted_lexical";
@@ -101,6 +101,42 @@ impl Owner {
     }
 }
 
+/// The Fact predicate each fixture statement claims, declared in its space.
+const COLLECTS: &str = "namespace tenant_encrypted_lexical
+define predicate collects {
+    kind: Fact
+    object: Any
+}
+";
+
+/// Declares [`COLLECTS`] in `space` through a principal that may upload schema.
+async fn declare_collects(server: &support_harness::Server, space: Space, subject: &str) {
+    use brain_metadata::api_keys::bits;
+    let token = server.mint_with_may_act(
+        "fixture-predicates",
+        *uuid::Uuid::now_v7().as_bytes(),
+        bits::ACT_AS | bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD,
+        vec![space.namespace.to_owned()],
+    );
+    let mut uploader = Client::connect_with_token(server, &token).await;
+    let mut actor = space.act_as(subject).expect("exact space");
+    actor.grant |= bits::SCHEMA_UPLOAD;
+    let (_, body) = uploader
+        .call(RequestBody::SchemaUpload(
+            brain_protocol::SchemaUploadRequest {
+                schema_document: COLLECTS.into(),
+                dry_run: false,
+                act_as: Some(actor),
+                scope: brain_protocol::SchemaScope::Space,
+            },
+        ))
+        .await;
+    assert!(
+        matches!(&body, ResponseBody::SchemaUpload(upload) if upload.validation_errors.is_empty()),
+        "collects upload failed: {body:?}"
+    );
+}
+
 async fn committed_fixture(path: &Path) -> [Owner; 2] {
     install_multi_namespace_bounds();
     let server = start_with_real_keystore(path).await;
@@ -108,16 +144,18 @@ async fn committed_fixture(path: &Path) -> [Owner; 2] {
     let mut owners = Vec::with_capacity(INPUTS.len());
     for input in INPUTS {
         client.create_space(input.space, input.subject).await;
+        let types = declare_fixture_vocabulary(&server, input.space, input.subject).await;
+        declare_collects(&server, input.space, input.subject).await;
         let memory = client
             .encode(input.space, input.subject, input.memory)
             .await;
         let entity = client
-            .create_entity(input.space, input.subject, PERSON, "Sample owner")
+            .create_entity(input.space, input.subject, types.person, "Sample owner")
             .await;
         let request = StatementCreateRequest {
             kind: StatementKindWire::Fact,
             subject: entity,
-            predicate: "app:collects".into(),
+            predicate: format!("{NAMESPACE}:collects"),
             object: StatementObjectWire::Value(StatementValueWire::Text(input.statement.into())),
             confidence: 0.9,
             evidence: EvidenceRefWire::Inline(vec![memory_bytes(memory.memory_id)]),

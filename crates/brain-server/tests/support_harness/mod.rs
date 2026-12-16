@@ -973,6 +973,48 @@ where
     }
 }
 
+/// The entity types wire fixtures declare, in declaration order. The system
+/// schema declares no entity type, so on a fresh store whose first upload is
+/// [`fixture_vocabulary`], `Person` is entity type 1 and the rest follow.
+pub const FIXTURE_ENTITY_TYPES: [&str; 6] = brain_metadata::test_support::FIXTURE_ENTITY_TYPES;
+
+/// A schema document declaring [`FIXTURE_ENTITY_TYPES`] in `namespace`.
+pub fn fixture_vocabulary(namespace: &str) -> String {
+    let mut document = format!("namespace {namespace}\n");
+    for name in FIXTURE_ENTITY_TYPES {
+        document.push_str(&format!("define entity_type {name} {{}}\n"));
+    }
+    document
+}
+
+/// SCHEMA_UPLOAD of [`fixture_vocabulary`] at `scope`, for the caller or the
+/// identity `act_as` names. The caller needs `SCHEMA_UPLOAD`.
+pub fn fixture_vocabulary_upload(
+    namespace: &str,
+    scope: brain_protocol::SchemaScope,
+    act_as: Option<brain_protocol::ActAs>,
+) -> brain_protocol::envelope::request::RequestBody {
+    brain_protocol::envelope::request::RequestBody::SchemaUpload(
+        brain_protocol::SchemaUploadRequest {
+            schema_document: fixture_vocabulary(namespace),
+            dry_run: false,
+            act_as,
+            scope,
+        },
+    )
+}
+
+/// Panics unless `body` is a SCHEMA_UPLOAD answer with no validation error.
+pub fn assert_vocabulary_declared(body: &brain_protocol::envelope::response::ResponseBody) {
+    match body {
+        brain_protocol::envelope::response::ResponseBody::SchemaUpload(upload) => assert!(
+            upload.validation_errors.is_empty(),
+            "fixture vocabulary refused: {upload:?}"
+        ),
+        other => panic!("SCHEMA_UPLOAD of the fixture vocabulary failed: {other:?}"),
+    }
+}
+
 pub fn operation_payload(
     body: &brain_protocol::envelope::request::RequestBody,
     key: Option<[u8; 16]>,

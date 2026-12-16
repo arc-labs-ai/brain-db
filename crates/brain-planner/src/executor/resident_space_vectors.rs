@@ -966,6 +966,9 @@ pub mod fixture {
         pub fn new(generation: u8) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+            let txn = db.write_txn().unwrap();
+            brain_metadata::test_support::fixture_entity_types(&txn, NAMESPACE.raw());
+            txn.commit().unwrap();
             let frames = SpacePaths::at(dir.path().join("ns"), space());
             std::fs::create_dir_all(frames.vectors()).unwrap();
             Self {

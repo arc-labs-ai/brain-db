@@ -44,6 +44,7 @@ const VISIBLE_SESSION: u64 = 0;
 const EXCLUDED_SESSION: u64 = 42;
 const SCHEMA: &str = r#"
 namespace tenant_recall_planning
+define entity_type Person {}
 define predicate routes {
     kind: Fact
     object: Any
@@ -86,7 +87,10 @@ async fn create_space(server: &Server, client: &mut Client) {
             scope: SchemaScope::Space,
         }))
         .await;
-    assert!(matches!(body, ResponseBody::SchemaUpload(_)), "{body:?}");
+    assert!(
+        matches!(&body, ResponseBody::SchemaUpload(upload) if upload.validation_errors.is_empty()),
+        "{body:?}"
+    );
 }
 
 async fn create_excluded_session(client: &mut Client) {

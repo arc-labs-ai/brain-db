@@ -50,8 +50,11 @@ const SIBLING: &str = "space-sibling";
 const UNCREATED: &str = "space-uncreated";
 const SUBJECT: &str = "user-alice";
 const OTHER_SUBJECT: &str = "user-bob";
-/// ID of the first type declared in each fixture space.
+/// `Person`'s id in the first fixture space a fresh store creates.
 const PERSON: u32 = 1;
+/// The claim predicate every fixture space declares.
+const FACTS: &str =
+    "namespace tenant_space_graph\ndefine predicate likes { kind: Fact object: Value<text> }\n";
 /// No space declares or inherits this entity type.
 const UNKNOWN_TYPE: u32 = 999_999;
 /// A built-in relation type.
@@ -278,6 +281,23 @@ async fn create_space(client: &mut Client, space: &str) {
         matches!(&response, ResponseBody::SchemaUpload(upload) if upload.validation_errors.is_empty()),
         "fixture type upload failed: {response:?}"
     );
+    let mut identity = act_as(space).unwrap();
+    identity.grant = bits::SCHEMA_UPLOAD;
+    let (_, response) = client
+        .call_keyed((
+            rid(),
+            RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+                schema_document: FACTS.into(),
+                dry_run: false,
+                act_as: Some(identity),
+                scope: brain_protocol::SchemaScope::Space,
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(&response, ResponseBody::SchemaUpload(upload) if upload.validation_errors.is_empty()),
+        "fixture predicate upload failed: {response:?}"
+    );
 }
 
 async fn encode(client: &mut Client, space: &str, text: &str) -> u128 {
@@ -499,7 +519,7 @@ fn claim_request(subject: [u8; 16], evidence_memory: u128, text: &str) -> Statem
     StatementCreateRequest {
         kind: StatementKindWire::Fact,
         subject,
-        predicate: "facts:likes".into(),
+        predicate: "tenant_space_graph:likes".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text(text.into())),
         confidence: 0.8,
         evidence: evidence(&[evidence_memory]),

@@ -17,7 +17,8 @@ use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
     ActAs, EntityCreateRequest, EvidenceRefWire, Frame, MemoryListDirWire, MemoryListItem,
     MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire, MemoryListTimeAxisWire,
-    StatementCreateRequest, StatementKindWire, StatementObjectWire, StatementValueWire,
+    SchemaScope, StatementCreateRequest, StatementKindWire, StatementObjectWire,
+    StatementValueWire,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -33,8 +34,12 @@ const NAMESPACE: &str = "tenant_memory_list";
 const TARGET: &str = "space-target";
 const SIBLING: &str = "space-sibling";
 const UNCREATED: &str = "space-uncreated";
-/// The built-in Person entity type.
+/// `Person`'s entity-type id: the first type of the fixture vocabulary the
+/// only space of a fresh store declares.
 const PERSON: u32 = 1;
+/// The claim predicate the fixture space declares.
+const FACTS: &str =
+    "namespace tenant_memory_list\ndefine predicate likes { kind: Fact object: Value<text> }\n";
 
 async fn read_one_frame(stream: &mut TcpStream) -> Frame {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
@@ -188,6 +193,29 @@ async fn encode(client: &mut TcpStream, stream_id: u32, space: &str, text: &str)
         }
         (opcode, body) => panic!("ENCODE failed: opcode={opcode} body={body:?}"),
     }
+}
+
+/// Declares the fixture vocabulary and [`FACTS`] in the connection's space.
+async fn declare_schema(client: &mut TcpStream, stream_id: u32) {
+    let (_, declared) = round_trip(
+        client,
+        stream_id,
+        support_harness::fixture_vocabulary_upload(NAMESPACE, SchemaScope::Space, None),
+    )
+    .await;
+    support_harness::assert_vocabulary_declared(&declared);
+    let (_, declared) = round_trip(
+        client,
+        stream_id,
+        RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+            schema_document: FACTS.into(),
+            dry_run: false,
+            act_as: None,
+            scope: SchemaScope::Space,
+        }),
+    )
+    .await;
+    support_harness::assert_vocabulary_declared(&declared);
 }
 
 /// Creates the claim subject in the connection's space and returns its id.
@@ -379,6 +407,7 @@ async fn memory_list_counts_the_generation_claims_of_each_memory() {
         &server.mint(NAMESPACE, space_id(TARGET), bits::FULL),
     )
     .await;
+    declare_schema(&mut owner, 1).await;
     let subject = create_subject(&mut owner, 1).await;
     let (opcode, body) = round_trip(
         &mut owner,
@@ -386,7 +415,7 @@ async fn memory_list_counts_the_generation_claims_of_each_memory() {
         RequestBody::StatementCreate(StatementCreateRequest {
             kind: StatementKindWire::Fact,
             subject,
-            predicate: "facts:likes".into(),
+            predicate: "tenant_memory_list:likes".into(),
             object: StatementObjectWire::Value(StatementValueWire::Text("tea".into())),
             confidence: 0.8,
             evidence: EvidenceRefWire::Inline(vec![

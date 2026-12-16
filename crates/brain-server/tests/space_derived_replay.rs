@@ -29,9 +29,9 @@ mod support_harness;
 
 use brain_server::shard::ShardSpawnConfig;
 use support_derived::{
-    active_records, control_store, edges_from, embed_queue_len, entity_vectors, hint_pending,
-    link_queue_len, only_event, open_copy, wal_batches, Client, Space, Subscription, ORGANIZATION,
-    POLL_DEADLINE, POLL_INTERVAL,
+    active_records, control_store, declare_fixture_vocabulary, edges_from, embed_queue_len,
+    entity_vectors, hint_pending, link_queue_len, only_event, open_copy, wal_batches, Client,
+    Space, Subscription, POLL_DEADLINE, POLL_INTERVAL,
 };
 use support_harness::{
     start_with_real_keystore_with_dispatcher,
@@ -305,16 +305,19 @@ async fn an_entity_vector_record_synced_before_a_crash_replays_once() {
 
     // The entity is created while the embedder fails, so it waits for its
     // vector under its hint.
-    let acme = {
+    let (acme, organization) = {
         let dispatcher = keyword_dispatcher();
         dispatcher.set_failing(true);
         let server = start_with_real_keystore_with_dispatcher(data_dir.path(), dispatcher).await;
         let mut svc = Client::connect(&server, &[NAMESPACE]).await;
         svc.create_space(TARGET, SUBJECT).await;
-        let acme = svc.create_entity(TARGET, SUBJECT, ORGANIZATION, ACME).await;
+        let organization = declare_fixture_vocabulary(&server, TARGET, SUBJECT)
+            .await
+            .organization;
+        let acme = svc.create_entity(TARGET, SUBJECT, organization, ACME).await;
         drop(svc);
         server.stop().await;
-        acme
+        (acme, organization)
     };
     assert!(hint_is_pending(data_dir.path(), SpaceWork::EntityVectors));
 
@@ -340,7 +343,7 @@ async fn an_entity_vector_record_synced_before_a_crash_replays_once() {
     let server =
         start_with_real_keystore_with_dispatcher(data_dir.path(), dispatcher.clone()).await;
     let mut svc = Client::connect(&server, &[NAMESPACE]).await;
-    let answer = svc.resolve(TARGET, ACME_VARIANT, ORGANIZATION).await;
+    let answer = svc.resolve(TARGET, ACME_VARIANT, organization).await;
     assert_eq!(
         (answer.outcome, answer.tier, answer.resolved_entity),
         (ResolutionOutcomeWire::Resolved, 3, acme),

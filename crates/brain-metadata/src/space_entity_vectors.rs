@@ -1943,7 +1943,10 @@ mod tests {
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        let db = crate::test_support::open_fixture_store(
+            dir.path().join("records.redb"),
+            NAMESPACE.raw(),
+        );
         let frames = SpacePaths::at(dir.path().join("ns"), identity().space());
         std::fs::create_dir_all(frames.vectors()).unwrap();
         Fixture {

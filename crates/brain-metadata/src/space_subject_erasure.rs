@@ -454,7 +454,10 @@ mod tests {
                 }
                 binding
             };
-            let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+            let db = crate::test_support::open_fixture_store(
+                dir.path().join("records.redb"),
+                NAMESPACE.raw(),
+            );
             Self {
                 _dir: dir,
                 ring,

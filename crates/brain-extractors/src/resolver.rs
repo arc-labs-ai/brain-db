@@ -2116,8 +2116,14 @@ mod tests {
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
     }
 
+    /// A fresh store whose test namespace declares the fixture entity types,
+    /// so `Person` is [`EntityType::PERSON_ID`].
     fn db(dir: &TempDir) -> MetadataDb {
-        MetadataDb::open(dir.path().join("metadata.redb")).expect("open")
+        let db = MetadataDb::open(dir.path().join("metadata.redb")).expect("open");
+        let txn = db.write_txn().expect("declare fixture types");
+        brain_metadata::test_support::fixture_entity_types(&txn, test_scope().namespace_id);
+        txn.commit().expect("commit fixture types");
+        db
     }
 
     fn named_person(wtxn: &WriteTransaction, ctx: &MentionContext<'_>, name: &str) -> EntityId {
@@ -3252,20 +3258,20 @@ mod tests {
 
     #[test]
     fn cross_type_exact_reuses_existing_entity_under_different_type() {
-        // The pattern and LLM extractor tiers routinely assign DIFFERENT type
-        // ids to the same referent: "The Atlas" (determiner-stripped to the
-        // normalized key "atlas") under one type and "Atlas" under another.
-        // Without cross-type reuse these fragment into two nodes and split the
-        // entity's relations across them, silently breaking multi-hop traversal.
+        // Extraction tiers routinely assign DIFFERENT type ids to the same
+        // referent: "ATLAS" under one type and "Atlas" under another, both
+        // normalizing to the key "atlas". Without cross-type reuse these
+        // fragment into two nodes and split the entity's relations across
+        // them, silently breaking multi-hop traversal.
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
-        // First mention mints under Concept; determiner-strip → key "atlas".
+        // First mention mints under Concept with the normalized key "atlas".
         let wtxn = d.write_txn().unwrap();
         let first = resolve_or_create(
             &wtxn,
             &mctx(&tkeys()),
             test_scope(),
-            "The Atlas",
+            "ATLAS",
             "fixture:Concept",
             0.9,
             NOW,

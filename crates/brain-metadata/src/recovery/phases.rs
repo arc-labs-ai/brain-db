@@ -1556,11 +1556,13 @@ mod tests {
 
     fn fresh_db(dir: &TempDir) -> MetadataDb {
         with_keys(
-            MetadataDb::open(dir.path().join("metadata.redb"))
-                .expect("open")
-                .with_space_keys(std::sync::Arc::new(
-                    crate::registry::keys::InMemorySpaceKeys::new(),
-                )),
+            crate::test_support::open_fixture_store(
+                dir.path().join("metadata.redb"),
+                test_scope().namespace_id,
+            )
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            )),
         )
     }
 
@@ -1574,9 +1576,11 @@ mod tests {
     ) {
         let space_keys = std::sync::Arc::new(crate::registry::keys::InMemorySpaceKeys::new());
         let db = with_keys(
-            MetadataDb::open(dir.path().join("metadata.redb"))
-                .expect("open")
-                .with_space_keys(space_keys.clone()),
+            crate::test_support::open_fixture_store(
+                dir.path().join("metadata.redb"),
+                test_scope().namespace_id,
+            )
+            .with_space_keys(space_keys.clone()),
         );
         (db, space_keys)
     }
@@ -4725,7 +4729,22 @@ define predicate admires {
         let entity_body = create_body(&subject_entity, scope);
         db.apply_entity_create(40, &entity_body).unwrap();
 
-        let s = schemaless_statement(subject_id);
+        let source_text = "Session Replay Subject likes blue.";
+        let source = brain_core::MemoryId::pack(scope.namespace_id, 41, 1);
+        let txn = db.write_txn().unwrap();
+        crate::test_support::write_memory(&txn, scope, source).unwrap();
+        crate::test_support::write_memory_text(&txn, source, source_text);
+        txn.commit().unwrap();
+
+        let mut s = schemaless_statement(subject_id);
+        s.evidence =
+            brain_core::EvidenceRef::inline_from_slice(&[brain_core::EvidenceEntry::from_parts(
+                source,
+                brain_core::SourceGroup::from_group_id(1),
+                0.9,
+                NOW,
+                brain_core::ExtractorId::from(0),
+            )]);
         let sid = s.id;
         let mut meta = metadata_from_statement(&s, scope);
         meta.session_id = 31;

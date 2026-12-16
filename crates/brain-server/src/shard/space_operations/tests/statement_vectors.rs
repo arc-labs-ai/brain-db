@@ -29,7 +29,7 @@ fn statement_hint(fixture: &Fixture) -> bool {
 
 #[test]
 fn encode_marks_no_statement_vector_hint() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_fixture_vocabulary();
     run_on_shard(move || async move {
         let (wal, drain) = channel_wal_sink();
         let settings = StatementVectorSettings::new(

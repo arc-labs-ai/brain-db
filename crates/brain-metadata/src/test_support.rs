@@ -77,6 +77,27 @@ pub fn write_memory(
     Ok(id)
 }
 
+/// Store `text` as the source text of the resident memory `id`, sealed under
+/// the fixture entity keys, so a citation of the memory can be resolved.
+pub fn write_memory_text(wtxn: &WriteTransaction, id: MemoryId, text: &str) {
+    let mut memories = wtxn.open_table(MEMORIES_TABLE).expect("memories table");
+    let mut row = memories
+        .get(id.to_be_bytes())
+        .expect("memory row")
+        .expect("memory is resident")
+        .value();
+    row.text_size = u32::try_from(text.len()).expect("fixture text fits a memory");
+    memories.insert(id.to_be_bytes(), &row).expect("memory row");
+    drop(memories);
+    crate::tables::memory_payload::put_text_self_scoped(
+        wtxn,
+        Some(&crate::tables::entity_mention::fixture_entity_keys()),
+        id,
+        text.as_bytes(),
+    )
+    .expect("memory text");
+}
+
 /// Register a fixture's own entity declaration in its test namespace.
 pub fn fixture_entity_type(
     txn: &redb::WriteTransaction,
@@ -85,6 +106,38 @@ pub fn fixture_entity_type(
 ) -> brain_core::EntityTypeId {
     crate::entity_type_intern(txn, crate::TypeScope::base(namespace), name, Vec::new(), 0)
         .expect("register fixture entity type")
+}
+
+/// The entity types a fixture namespace declares, in registration order.
+/// The system schema declares no entity type, so on a store holding no other
+/// type `Person` takes [`brain_core::EntityType::PERSON_ID`] and the rest
+/// follow in this order.
+pub const FIXTURE_ENTITY_TYPES: [&str; 6] = [
+    "Person",
+    "Organization",
+    "Project",
+    "Event",
+    "Place",
+    "Concept",
+];
+
+/// Register every [`FIXTURE_ENTITY_TYPES`] entry in `namespace` and answer
+/// their ids in the same order. Registering again answers the same ids.
+pub fn fixture_entity_types(
+    txn: &redb::WriteTransaction,
+    namespace: u32,
+) -> [brain_core::EntityTypeId; 6] {
+    FIXTURE_ENTITY_TYPES.map(|name| fixture_entity_type(txn, namespace, name))
+}
+
+/// Open the store at `path` with [`FIXTURE_ENTITY_TYPES`] registered in
+/// `namespace`, as a fixture whose entities use those types needs it.
+pub fn open_fixture_store(path: impl AsRef<std::path::Path>, namespace: u32) -> crate::MetadataDb {
+    let db = crate::MetadataDb::open(path).expect("open fixture store");
+    let txn = db.write_txn().expect("fixture vocabulary transaction");
+    fixture_entity_types(&txn, namespace);
+    txn.commit().expect("commit fixture vocabulary");
+    db
 }
 
 #[cfg(test)]

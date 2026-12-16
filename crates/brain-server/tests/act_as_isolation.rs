@@ -265,6 +265,54 @@ async fn create_space_as(client: &mut TcpStream, stream_id: u32, namespace: &str
     );
 }
 
+/// Declare the fixture vocabulary in `namespace`/`space` on behalf of the
+/// delegating connection and answer the id of its `Person` type. Entity-type
+/// ids are store-wide, so each space's `Person` has its own id.
+async fn declare_person_as(
+    client: &mut TcpStream,
+    stream_id: u32,
+    namespace: &str,
+    space: &str,
+) -> u32 {
+    use brain_metadata::api_keys::bits;
+    let declaring = || {
+        Some(act_as_granting(
+            namespace,
+            space,
+            bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD,
+        ))
+    };
+    let (_, body) = round_trip(
+        client,
+        stream_id,
+        support_harness::fixture_vocabulary_upload(
+            namespace,
+            brain_protocol::SchemaScope::Space,
+            declaring(),
+        ),
+    )
+    .await;
+    support_harness::assert_vocabulary_declared(&body);
+    let (_, body) = round_trip(
+        client,
+        stream_id + 2,
+        RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest {
+            act_as: declaring(),
+        }),
+    )
+    .await;
+    let ResponseBody::EntityTypeList(types) = body else {
+        panic!("ENTITY_TYPE_LIST {namespace}/{space} failed: {body:?}");
+    };
+    let person = format!("{namespace}:Person");
+    types
+        .items
+        .iter()
+        .find(|item| item.type_qname == person)
+        .unwrap_or_else(|| panic!("{person} is declared: {types:?}"))
+        .entity_type_id
+}
+
 async fn start(n_shards: usize) -> support_harness::Server {
     install_multi_namespace_bounds();
     support_harness::start(n_shards).await
@@ -1488,9 +1536,6 @@ async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_
         EntityUpdateRequest,
     };
 
-    /// `Person`, seeded by `MetadataDb::open`.
-    const PERSON_TYPE_ID: u32 = 1;
-
     let (server, _data_dir) = start_real().await; // one shard → both identities collocated
     let svc_space = *brain_core::SpaceId::derive_from_string("svc", "svc-own")
         .0
@@ -1498,7 +1543,7 @@ async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_
     let svc_token = server.mint_with_may_act(
         "svc",
         svc_space,
-        bits::ACT_AS | bits::STANDARD_SPACE,
+        bits::ACT_AS | bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD,
         vec!["*".to_string()],
     );
     let mut svc = TcpStream::connect(server.data_plane_addr)
@@ -1509,6 +1554,8 @@ async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_
     create_space_as(&mut svc, 99, "svc", "svc-own").await;
     create_space_as(&mut svc, 101, "tenant_a", "space-a").await;
     create_space_as(&mut svc, 103, "tenant_b", "space-b").await;
+    let svc_person = declare_person_as(&mut svc, 105, "svc", "svc-own").await;
+    let tenant_a_person = declare_person_as(&mut svc, 109, "tenant_a", "space-a").await;
 
     let as_a = || Some(act_as("tenant_a", "space-a"));
     let as_b = || Some(act_as("tenant_b", "space-b"));
@@ -1521,7 +1568,7 @@ async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_
         &mut svc,
         1,
         RequestBody::EntityCreate(EntityCreateRequest {
-            entity_type_id: PERSON_TYPE_ID,
+            entity_type_id: tenant_a_person,
             canonical_name: "Tenant Alice".into(),
             aliases: vec![],
             attributes_blob: Vec::new(),
@@ -1564,7 +1611,7 @@ async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_
         &mut svc,
         3,
         RequestBody::EntityCreate(EntityCreateRequest {
-            entity_type_id: PERSON_TYPE_ID,
+            entity_type_id: svc_person,
             canonical_name: "Alice".into(),
             aliases: vec![],
             attributes_blob: Vec::new(),
@@ -1665,7 +1712,7 @@ async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_
         &mut owner,
         1,
         RequestBody::EntityCreate(EntityCreateRequest {
-            entity_type_id: PERSON_TYPE_ID,
+            entity_type_id: tenant_a_person,
             canonical_name: "Written Into B".into(),
             aliases: vec![],
             attributes_blob: Vec::new(),

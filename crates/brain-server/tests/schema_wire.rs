@@ -529,7 +529,25 @@ async fn system_schema_visible_via_schema_get() {
         ResponseBody::SchemaGet(r) => {
             assert_eq!(r.namespace, "brain");
             assert_eq!(r.schema_version, 1);
-            assert!(r.schema_document.contains("define entity_type Person"));
+            for declared in [
+                "define label_group referents",
+                "define label_group temporal",
+                "define label_group measurements",
+                "define relation_type related_to",
+                "define extractor classifier",
+                "define extractor llm_predicate",
+            ] {
+                assert!(
+                    r.schema_document.contains(declared),
+                    "system schema renders `{declared}`: {}",
+                    r.schema_document
+                );
+            }
+            assert!(
+                !r.schema_document.contains("define entity_type"),
+                "the system schema declares no entity type: {}",
+                r.schema_document
+            );
         }
         other => panic!("expected SchemaGetResp, got {other:?}"),
     }

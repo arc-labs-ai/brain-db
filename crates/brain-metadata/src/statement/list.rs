@@ -1030,7 +1030,10 @@ mod tests {
 
     fn open_db() -> (tempfile::TempDir, crate::MetadataDb) {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::MetadataDb::open(dir.path().join("md.redb")).unwrap();
+        let db = crate::test_support::open_fixture_store(
+            dir.path().join("md.redb"),
+            test_scope().namespace_id,
+        );
         let scope = test_scope();
         let source = source_id();
         let wtxn = db.write_txn().unwrap();

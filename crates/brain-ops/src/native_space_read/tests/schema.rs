@@ -87,8 +87,48 @@ fn declare(db: &MetadataDb, scope: RowScope) {
         request_digest: [9; 32],
         at_unix_nanos: 1,
     };
+    own_generation(db, identity, scope);
     let request = SpaceSchemaRequest::new(origin, SpaceSchemaMode::Merge(decls), 1).unwrap();
     commit_space_schema(db.statement_write_txn().unwrap(), &request, Lsn(1)).unwrap();
+}
+
+/// Records `identity` as the generation that owns the store, `scope` as an
+/// active space and the built-in schema as the generation's baseline: a
+/// space schema commits only into its own generation, over that baseline.
+fn own_generation(db: &MetadataDb, identity: SpaceIdentity, scope: RowScope) {
+    use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+    let baseline = brain_metadata::system_schema::system_declarations()
+        .unwrap()
+        .baseline()
+        .initial(identity)
+        .unwrap();
+    let mut owner = [0; 64];
+    owner[..16].copy_from_slice(identity.namespace().as_bytes());
+    owner[16..32].copy_from_slice(identity.space().0.as_bytes());
+    owner[32..48].copy_from_slice(identity.generation().as_bytes());
+    let txn = db.write_txn().unwrap();
+    txn.open_table(brain_metadata::db::SPACE_RECORDS_OWNER_TABLE)
+        .unwrap()
+        .insert("generation", owner.as_slice())
+        .unwrap();
+    txn.open_table(SPACES_TABLE)
+        .unwrap()
+        .insert(
+            space_key(scope.namespace_id, scope.space_id_bytes),
+            SpaceMetadata::new(1, "acme:fixture".into(), None),
+        )
+        .unwrap();
+    txn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)
+        .unwrap()
+        .insert(
+            (),
+            (
+                baseline.effective_epoch(),
+                *baseline.generation_id().as_bytes(),
+            ),
+        )
+        .unwrap();
+    txn.commit().unwrap();
 }
 
 fn generation() -> (tempfile::TempDir, MetadataDb) {

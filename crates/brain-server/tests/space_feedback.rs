@@ -22,8 +22,8 @@ use brain_protocol::envelope::request::{
 use brain_protocol::envelope::response::{MemoryFeedbackResponse, ResponseBody};
 use brain_protocol::shared::enums::{ErrorCategoryWire, ErrorCodeWire};
 use brain_protocol::{
-    EntityCreateRequest, EvidenceRefWire, Frame, StatementCreateRequest, StatementKindWire,
-    StatementObjectWire, StatementValueWire,
+    EntityCreateRequest, EvidenceRefWire, Frame, SchemaScope, StatementCreateRequest,
+    StatementKindWire, StatementObjectWire, StatementValueWire,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -36,8 +36,8 @@ use support_harness::start_with_real_keystore;
 
 const FLAG_EOS: u8 = 1 << 7;
 const NAMESPACE: &str = "test";
-/// The built-in Person entity type.
-const PERSON: u32 = 1;
+/// The claim predicate the fixture spaces declare.
+const FACTS: &str = "namespace test\ndefine predicate likes { kind: Fact object: Value<text> }\n";
 /// Most times one request is sent while the space owner answers Overloaded.
 const OWNER_BUSY_MAX_ATTEMPTS: usize = 40;
 
@@ -186,11 +186,50 @@ impl Client {
         }
     }
 
+    /// Declares the fixture vocabulary and [`FACTS`] in the connection's space.
+    async fn declare_schema(&mut self) {
+        let (_, declared) = self
+            .call(support_harness::fixture_vocabulary_upload(
+                NAMESPACE,
+                SchemaScope::Space,
+                None,
+            ))
+            .await;
+        support_harness::assert_vocabulary_declared(&declared);
+        let (_, declared) = self
+            .call(RequestBody::SchemaUpload(
+                brain_protocol::SchemaUploadRequest {
+                    schema_document: FACTS.into(),
+                    dry_run: false,
+                    act_as: None,
+                    scope: SchemaScope::Space,
+                },
+            ))
+            .await;
+        support_harness::assert_vocabulary_declared(&declared);
+    }
+
+    /// The id of the `Person` type the connection's space declares.
+    async fn person_type(&mut self) -> u32 {
+        let request =
+            RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest { act_as: None });
+        match self.call(request).await {
+            (_, ResponseBody::EntityTypeList(listed)) => listed
+                .items
+                .iter()
+                .find(|item| item.type_qname.ends_with(":Person"))
+                .map(|item| item.entity_type_id)
+                .unwrap_or_else(|| panic!("the space declares Person: {listed:?}")),
+            other => panic!("ENTITY_TYPE_LIST failed: {other:?}"),
+        }
+    }
+
     /// Creates a subject and a claim citing `evidence`, and returns the claim.
     async fn claim(&mut self, name: &str, evidence: u128) -> [u8; 16] {
+        let person = self.person_type().await;
         let subject = match self
             .call(RequestBody::EntityCreate(EntityCreateRequest {
-                entity_type_id: PERSON,
+                entity_type_id: person,
                 canonical_name: name.into(),
                 aliases: Vec::new(),
                 attributes_blob: Vec::new(),
@@ -205,7 +244,7 @@ impl Client {
         let request = StatementCreateRequest {
             kind: StatementKindWire::Fact,
             subject,
-            predicate: "facts:likes".into(),
+            predicate: "test:likes".into(),
             object: StatementObjectWire::Value(StatementValueWire::Text("tea".into())),
             confidence: 0.8,
             evidence: EvidenceRefWire::Inline(vec![
@@ -394,6 +433,7 @@ impl Fixture {
             (_, ResponseBody::SpaceCreate(created)) => assert!(created.created),
             other => panic!("SPACE_CREATE failed: {other:?}"),
         }
+        client.declare_schema().await;
         client
     }
 

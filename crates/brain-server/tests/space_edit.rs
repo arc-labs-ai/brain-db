@@ -15,6 +15,7 @@ use brain_protocol::envelope::error::ErrorResponse;
 use brain_protocol::envelope::request::{EncodeRequest, RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::shared::enums::ClaimStateWire;
+use brain_protocol::SchemaScope;
 use brain_protocol::{
     EntityGetRequest, EntityMergeRequest, EntityRenameRequest, EntityTombstoneRequest,
     EntityUnmergeRequest, EntityUpdateRequest, EntityView, EvidenceRefWire, Frame,
@@ -34,8 +35,16 @@ mod support_harness;
 use support_harness::start_with_real_keystore;
 
 const FLAG_EOS: u8 = 1 << 7;
-/// The built-in Person entity type.
-const PERSON: u32 = 1;
+/// The claim predicates the fixture space declares, as the claims name them.
+const FACTS: &str = r#"
+namespace test
+define predicate drinks { kind: Fact object: Value<text> }
+define predicate reads { kind: Fact object: Value<text> }
+define predicate plays { kind: Fact object: Value<text> }
+define predicate visited { kind: Fact object: Value<text> }
+define predicate owns { kind: Fact object: Value<text> }
+define predicate city { kind: Attribute object: Value<text> }
+"#;
 /// A tombstone reason a caller may name.
 const USER_REQUEST: u8 = 2;
 
@@ -259,6 +268,38 @@ async fn create_space(client: &mut TcpStream) {
         (_, ResponseBody::SpaceCreate(created)) => assert!(created.created),
         other => panic!("SPACE_CREATE failed: {other:?}"),
     }
+    let (_, declared) = call(
+        client,
+        support_harness::fixture_vocabulary_upload("test", SchemaScope::Space, None),
+    )
+    .await;
+    support_harness::assert_vocabulary_declared(&declared);
+    let (_, declared) = call(
+        client,
+        RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+            schema_document: FACTS.into(),
+            dry_run: false,
+            act_as: None,
+            scope: SchemaScope::Space,
+        }),
+    )
+    .await;
+    support_harness::assert_vocabulary_declared(&declared);
+}
+
+/// The id of the `Person` type the caller's space declares.
+async fn person_type(client: &mut TcpStream) -> u32 {
+    let request =
+        RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest { act_as: None });
+    match call(client, request).await {
+        (_, ResponseBody::EntityTypeList(listed)) => listed
+            .items
+            .iter()
+            .find(|item| item.type_qname.ends_with(":Person"))
+            .map(|item| item.entity_type_id)
+            .unwrap_or_else(|| panic!("the space declares Person: {listed:?}")),
+        other => panic!("ENTITY_TYPE_LIST failed: {other:?}"),
+    }
 }
 
 async fn encode(client: &mut TcpStream, text: &str) -> u128 {
@@ -279,7 +320,7 @@ async fn encode(client: &mut TcpStream, text: &str) -> u128 {
 
 async fn create_subject(client: &mut TcpStream) -> [u8; 16] {
     let request = RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
-        entity_type_id: PERSON,
+        entity_type_id: person_type(client).await,
         canonical_name: "priya".into(),
         aliases: Vec::new(),
         attributes_blob: Vec::new(),
@@ -367,16 +408,16 @@ async fn seed_claims(client: &mut TcpStream, other: &mut TcpStream) -> Claims {
     let fact = |predicate: &str, object: &str| {
         claim(StatementKindWire::Fact, subject, predicate, object, memory)
     };
-    let superseded = create_claim(client, fact("facts:drinks", "tea")).await;
-    let tombstoned = create_claim(client, fact("facts:reads", "novels")).await;
-    let retracted = create_claim(client, fact("facts:plays", "chess")).await;
-    let voided = create_claim(client, fact("facts:visited", "rome")).await;
-    let retiered = create_claim(client, fact("facts:owns", "a bicycle")).await;
+    let superseded = create_claim(client, fact("test:drinks", "tea")).await;
+    let tombstoned = create_claim(client, fact("test:reads", "novels")).await;
+    let retracted = create_claim(client, fact("test:plays", "chess")).await;
+    let voided = create_claim(client, fact("test:visited", "rome")).await;
+    let retiered = create_claim(client, fact("test:owns", "a bicycle")).await;
     let attribute = |object: &str| {
         claim(
             StatementKindWire::Attribute,
             subject,
-            "facts:city",
+            "test:city",
             object,
             memory,
         )
@@ -407,7 +448,7 @@ fn edit_requests(claims: &Claims) -> Vec<(&'static str, [u8; 16], RequestBody)> 
                 new_statement: claim(
                     StatementKindWire::Fact,
                     claims.subject,
-                    "facts:drinks",
+                    "test:drinks",
                     "green tea",
                     claims.memory,
                 ),
@@ -644,7 +685,7 @@ async fn refused_corrections_append_nothing() {
                 new_statement: claim(
                     StatementKindWire::Attribute,
                     claims.subject,
-                    "facts:city",
+                    "test:city",
                     "lisbon",
                     claims.memory,
                 ),
@@ -761,7 +802,7 @@ const TOMBSTONED: u32 = 1;
 
 async fn create_entity(client: &mut TcpStream, name: &str) -> [u8; 16] {
     let request = RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
-        entity_type_id: PERSON,
+        entity_type_id: person_type(client).await,
         canonical_name: name.into(),
         aliases: Vec::new(),
         attributes_blob: Vec::new(),
@@ -1311,6 +1352,7 @@ async fn applied_edits_publish_their_events_on_their_space_only() {
     let mut watcher = subscribe(&server, space).await;
     let mut stranger = subscribe(&server, sibling).await;
 
+    let person = person_type(&mut client).await;
     let edits = graph_requests(&graph);
     let replacement = apply_graph_edits(&mut client, &graph, &edits).await;
     let claim_edits = edit_requests(&claims);
@@ -1340,7 +1382,7 @@ async fn applied_edits_publish_their_events_on_their_space_only() {
     match &events[0] {
         Event::EntityUpdated(event) => {
             assert_eq!(event.entity_id, graph.ada);
-            assert_eq!(event.entity_type_id, PERSON);
+            assert_eq!(event.entity_type_id, person);
             assert_eq!(event.canonical_name.as_deref(), Some("ada"));
         }
         other => panic!("the update published {other:?}"),

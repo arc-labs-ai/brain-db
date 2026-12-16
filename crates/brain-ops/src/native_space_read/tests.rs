@@ -142,6 +142,16 @@ fn own_scope() -> RowScope {
     RowScope::new(NamespaceId::from(3u32), SpaceId::from([7u8; 16]))
 }
 
+/// A fresh generation store whose namespace declares the fixture entity
+/// types, so `Person` is [`EntityType::PERSON_ID`].
+fn generation_store(dir: &tempfile::TempDir) -> MetadataDb {
+    let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let txn = db.write_txn().unwrap();
+    brain_metadata::test_support::fixture_entity_types(&txn, own_scope().namespace_id);
+    txn.commit().unwrap();
+    db
+}
+
 /// A generation holding two named entities of the caller's scope joined by
 /// one relation, and one named entity of a sibling space.
 struct GraphFixture {
@@ -155,7 +165,7 @@ struct GraphFixture {
 
 fn graph_fixture() -> GraphFixture {
     let dir = tempfile::tempdir().unwrap();
-    let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let db = generation_store(&dir);
     let keys = fixture_entity_keys();
     let sibling = RowScope::new(NamespaceId::from(3u32), SpaceId::from([8u8; 16]));
     let alice = EntityId::from_bytes([0xa1; 16]);
@@ -313,7 +323,7 @@ fn statement_read_requires_the_recall_permission() {
 #[test]
 fn reads_of_an_empty_generation_find_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let db = brain_metadata::MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let db = generation_store(&dir);
     let txn = db.read_txn().unwrap();
     let scope = own_scope();
     let keys = fixture_entity_keys();
@@ -506,7 +516,7 @@ fn session_list_reads_its_own_scope_and_is_bounded() {
     use brain_metadata::registry::keys::InMemorySpaceKeys;
 
     let dir = tempfile::tempdir().unwrap();
-    let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let db = generation_store(&dir);
     let keys = InMemorySpaceKeys::new();
     let wtxn = db.write_txn().unwrap();
     let namespace =
@@ -571,7 +581,7 @@ fn session_list_reads_its_own_scope_and_is_bounded() {
 #[test]
 fn materialize_procedural_reads_its_own_scope() {
     let dir = tempfile::tempdir().unwrap();
-    let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let db = generation_store(&dir);
     let txn = db.read_txn().unwrap();
     let keys = fixture_entity_keys();
     assert!(is_space_read(&materialize(0)));
@@ -588,7 +598,7 @@ fn materialize_procedural_reads_its_own_scope() {
 #[test]
 fn materialize_procedural_refuses_what_the_namespace_path_refuses() {
     let dir = tempfile::tempdir().unwrap();
-    let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let db = generation_store(&dir);
     let txn = db.read_txn().unwrap();
     let keys = fixture_entity_keys();
     let error = prepare(materialize(1_000))

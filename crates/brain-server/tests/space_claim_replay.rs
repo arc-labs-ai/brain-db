@@ -10,8 +10,8 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::envelope::request::{EncodeRequest, RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
-    EvidenceRefWire, Frame, StatementCreateRequest, StatementKindWire, StatementObjectWire,
-    StatementValueWire,
+    EvidenceRefWire, Frame, SchemaScope, StatementCreateRequest, StatementKindWire,
+    StatementObjectWire, StatementValueWire,
 };
 use redb::{ReadableTable, ReadableTableMetadata};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -144,6 +144,28 @@ async fn create_space(client: &mut TcpStream, stream_id: u32) {
         }
         other => panic!("SPACE_CREATE failed: opcode={opcode} body={other:?}"),
     }
+    let (_, declared) = round_trip(
+        client,
+        stream_id,
+        support_harness::fixture_vocabulary_upload("test", SchemaScope::Space, None),
+    )
+    .await;
+    support_harness::assert_vocabulary_declared(&declared);
+    let (_, declared) =
+        round_trip(
+            client,
+            stream_id,
+            RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+                schema_document:
+                    "namespace test\ndefine predicate likes { kind: Fact object: Value<text> }\n"
+                        .into(),
+                dry_run: false,
+                act_as: None,
+                scope: SchemaScope::Space,
+            }),
+        )
+        .await;
+    support_harness::assert_vocabulary_declared(&declared);
 }
 
 fn seed_test_namespace(data_dir: &std::path::Path) {
@@ -231,7 +253,8 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
         other => panic!("encode failed: opcode={opcode} body={other:?}"),
     }
 }
-/// The built-in Person entity type.
+/// `Person`'s entity-type id: the first type of the fixture vocabulary the
+/// test's only space declares on a fresh store.
 const PERSON: u32 = 1;
 
 /// Creates the claim subject in the connection's space and returns its id.
@@ -258,7 +281,7 @@ fn claim_request(subject: [u8; 16], evidence: u128) -> StatementCreateRequest {
     StatementCreateRequest {
         kind: StatementKindWire::Fact,
         subject,
-        predicate: "facts:likes".into(),
+        predicate: "test:likes".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text("tea".into())),
         confidence: 0.8,
         evidence: EvidenceRefWire::Inline(vec![

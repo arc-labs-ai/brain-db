@@ -28,8 +28,8 @@ mod support_derived;
 mod support_harness;
 
 use support_derived::{
-    active_records, control_store, embed_queue_len, entity_vectors, hint_pending, open_copy,
-    Client, Space, Subscription, ORGANIZATION, PERSON, POLL_DEADLINE, POLL_INTERVAL,
+    active_records, control_store, declare_fixture_vocabulary, embed_queue_len, entity_vectors,
+    hint_pending, open_copy, Client, Space, Subscription, POLL_DEADLINE, POLL_INTERVAL,
 };
 use support_harness::{start_with_real_keystore_with_dispatcher, KeywordDispatcher};
 
@@ -78,9 +78,12 @@ async fn entities_resolve_by_vector_only_in_their_own_space() {
     let server =
         start_with_real_keystore_with_dispatcher(data_dir.path(), keyword_dispatcher()).await;
     let mut svc = Client::connect(&server, &[NAMESPACE, OTHER_NAMESPACE]).await;
+    let mut declared = Vec::new();
     for space in [TARGET, SIBLING, NAMESAKE] {
         svc.create_space(space, SUBJECT).await;
+        declared.push(declare_fixture_vocabulary(&server, space, SUBJECT).await);
     }
+    let (target, sibling, namesake) = (declared[0], declared[1], declared[2]);
 
     // Extraction names A. Johnson; ENTITY_CREATE names Acme. Both reach a
     // stored vector.
@@ -92,7 +95,9 @@ async fn entities_resolve_by_vector_only_in_their_own_space() {
     events.wait_for_extraction(&[memory]).await;
     drop(events);
     let (extracted, person) = svc.extracted_entity(TARGET, "A. Johnson").await;
-    let acme = svc.create_entity(TARGET, SUBJECT, ORGANIZATION, ACME).await;
+    let acme = svc
+        .create_entity(TARGET, SUBJECT, target.organization, ACME)
+        .await;
     let johnson = svc
         .wait_resolved_by_vector(TARGET, JOHNSON_VARIANT, person)
         .await;
@@ -101,34 +106,40 @@ async fn entities_resolve_by_vector_only_in_their_own_space() {
         "the extracted entity resolves by its vector"
     );
     let by_vector = svc
-        .wait_resolved_by_vector(TARGET, ACME_VARIANT, ORGANIZATION)
+        .wait_resolved_by_vector(TARGET, ACME_VARIANT, target.organization)
         .await;
     assert_eq!(by_vector.resolved_entity, acme);
-    assert_not_found(&svc.resolve(TARGET, ACME_VARIANT, PERSON).await);
+    assert_not_found(&svc.resolve(TARGET, ACME_VARIANT, target.person).await);
 
     // The sibling resolves its own vectors and none of the target's.
     let globex = svc
-        .create_entity(SIBLING, SUBJECT, ORGANIZATION, GLOBEX)
+        .create_entity(SIBLING, SUBJECT, sibling.organization, GLOBEX)
         .await;
     let sibling_hit = svc
-        .wait_resolved_by_vector(SIBLING, GLOBEX_VARIANT, ORGANIZATION)
+        .wait_resolved_by_vector(SIBLING, GLOBEX_VARIANT, sibling.organization)
         .await;
     assert_eq!(sibling_hit.resolved_entity, globex);
-    assert_not_found(&svc.resolve(SIBLING, ACME_VARIANT, ORGANIZATION).await);
+    assert_not_found(
+        &svc.resolve(SIBLING, ACME_VARIANT, sibling.organization)
+            .await,
+    );
     assert_not_found(&svc.resolve(SIBLING, JOHNSON_VARIANT, person).await);
-    assert_not_found(&svc.resolve(TARGET, GLOBEX_VARIANT, ORGANIZATION).await);
+    assert_not_found(
+        &svc.resolve(TARGET, GLOBEX_VARIANT, target.organization)
+            .await,
+    );
 
     // Another namespace's space of the same name holds its own Acme.
     let namesake_acme = svc
-        .create_entity(NAMESAKE, SUBJECT, ORGANIZATION, ACME)
+        .create_entity(NAMESAKE, SUBJECT, namesake.organization, ACME)
         .await;
     let namesake_hit = svc
-        .wait_resolved_by_vector(NAMESAKE, ACME_VARIANT, ORGANIZATION)
+        .wait_resolved_by_vector(NAMESAKE, ACME_VARIANT, namesake.organization)
         .await;
     assert_eq!(namesake_hit.resolved_entity, namesake_acme);
     assert_ne!(namesake_acme, acme);
     assert_eq!(
-        svc.resolve(TARGET, ACME_VARIANT, ORGANIZATION)
+        svc.resolve(TARGET, ACME_VARIANT, target.organization)
             .await
             .resolved_entity,
         acme,
@@ -147,12 +158,15 @@ async fn another_models_vectors_answer_not_found() {
         start_with_real_keystore_with_dispatcher(data_dir.path(), dispatcher.clone()).await;
     let mut svc = Client::connect(&server, &[NAMESPACE]).await;
     svc.create_space(TARGET, SUBJECT).await;
-    let acme = svc.create_entity(TARGET, SUBJECT, ORGANIZATION, ACME).await;
-    svc.wait_resolved_by_vector(TARGET, ACME_VARIANT, ORGANIZATION)
+    let organization = declare_fixture_vocabulary(&server, TARGET, SUBJECT)
+        .await
+        .organization;
+    let acme = svc.create_entity(TARGET, SUBJECT, organization, ACME).await;
+    svc.wait_resolved_by_vector(TARGET, ACME_VARIANT, organization)
         .await;
 
     dispatcher.set_fingerprint(OTHER_MODEL);
-    let other_model = svc.resolve(TARGET, ACME_VARIANT, ORGANIZATION).await;
+    let other_model = svc.resolve(TARGET, ACME_VARIANT, organization).await;
     assert_not_found(&other_model);
     assert!(
         embedded_any(&dispatcher, ACME_VARIANT),
@@ -160,7 +174,7 @@ async fn another_models_vectors_answer_not_found() {
     );
 
     dispatcher.set_fingerprint(MODEL);
-    let same_model = svc.resolve(TARGET, ACME_VARIANT, ORGANIZATION).await;
+    let same_model = svc.resolve(TARGET, ACME_VARIANT, organization).await;
     assert_eq!(
         (
             same_model.outcome,
@@ -183,13 +197,17 @@ async fn a_space_without_entity_vectors_answers_not_found_without_embedding() {
     let mut svc = Client::connect(&server, &[NAMESPACE]).await;
     svc.create_space(TARGET, SUBJECT).await;
     svc.create_space(SIBLING, SUBJECT).await;
+    let target = declare_fixture_vocabulary(&server, TARGET, SUBJECT).await;
+    let sibling = declare_fixture_vocabulary(&server, SIBLING, SUBJECT).await;
 
     // The target holds an entity whose vector cannot be made; the sibling
     // holds no entity at all.
     dispatcher.set_failing(true);
-    let acme = svc.create_entity(TARGET, SUBJECT, ORGANIZATION, ACME).await;
-    for space in [TARGET, SIBLING] {
-        assert_not_found(&svc.resolve(space, ACME_VARIANT, ORGANIZATION).await);
+    let acme = svc
+        .create_entity(TARGET, SUBJECT, target.organization, ACME)
+        .await;
+    for (space, types) in [(TARGET, target), (SIBLING, sibling)] {
+        assert_not_found(&svc.resolve(space, ACME_VARIANT, types.organization).await);
     }
     assert!(
         !embedded_any(&dispatcher, ACME_VARIANT),
@@ -200,7 +218,7 @@ async fn a_space_without_entity_vectors_answers_not_found_without_embedding() {
     // the embedder answers.
     dispatcher.set_failing(false);
     let resolved = svc
-        .wait_resolved_by_vector(TARGET, ACME_VARIANT, ORGANIZATION)
+        .wait_resolved_by_vector(TARGET, ACME_VARIANT, target.organization)
         .await;
     assert_eq!(resolved.resolved_entity, acme);
     drop(svc);
@@ -219,24 +237,27 @@ async fn an_index_over_capacity_answers_not_found() {
         start_with_real_keystore_with_dispatcher(data_dir.path(), keyword_dispatcher()).await;
     let mut svc = Client::connect(&server, &[NAMESPACE]).await;
     svc.create_space(TARGET, SUBJECT).await;
+    let types = declare_fixture_vocabulary(&server, TARGET, SUBJECT).await;
 
     // A full index still answers: Acme is the last of `capacity` vectors.
     for n in 1..capacity {
-        svc.create_entity(TARGET, SUBJECT, PERSON, &format!("Filler {n:05}"))
+        svc.create_entity(TARGET, SUBJECT, types.person, &format!("Filler {n:05}"))
             .await;
     }
-    let acme = svc.create_entity(TARGET, SUBJECT, ORGANIZATION, ACME).await;
+    let acme = svc
+        .create_entity(TARGET, SUBJECT, types.organization, ACME)
+        .await;
     let full = svc
-        .wait_resolved_by_vector(TARGET, ACME_VARIANT, ORGANIZATION)
+        .wait_resolved_by_vector(TARGET, ACME_VARIANT, types.organization)
         .await;
     assert_eq!(full.resolved_entity, acme);
 
     // One vector more and the index no longer answers.
-    svc.create_entity(TARGET, SUBJECT, PERSON, "Filler overflow")
+    svc.create_entity(TARGET, SUBJECT, types.person, "Filler overflow")
         .await;
     let started = Instant::now();
     loop {
-        let answer = svc.resolve(TARGET, ACME_VARIANT, ORGANIZATION).await;
+        let answer = svc.resolve(TARGET, ACME_VARIANT, types.organization).await;
         if answer.outcome == ResolutionOutcomeWire::NotFound {
             assert_not_found(&answer);
             break;
@@ -262,7 +283,7 @@ async fn an_index_over_capacity_answers_not_found() {
     let server =
         start_with_real_keystore_with_dispatcher(data_dir.path(), keyword_dispatcher()).await;
     let mut svc = Client::connect(&server, &[NAMESPACE]).await;
-    assert_not_found(&svc.resolve(TARGET, ACME_VARIANT, ORGANIZATION).await);
+    assert_not_found(&svc.resolve(TARGET, ACME_VARIANT, types.organization).await);
     drop(svc);
     server.stop().await;
 }

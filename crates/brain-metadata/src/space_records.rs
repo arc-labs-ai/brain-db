@@ -1293,7 +1293,7 @@ mod space_encode_commit {
         assert_eq!(receipt.source_lsn(), LSN);
         assert_eq!(receipt.session_id(), SessionId(99));
         assert_eq!(receipt.salience(), 0.5);
-        assert_eq!(receipt.ingested_at(), 0);
+        assert_eq!(receipt.ingested_at(), body.created_at_unix_nanos);
         assert!(receipt.has_active_schema());
         assert!(receipt.queued_stages().next().is_none());
         assert_eq!(content_snapshot(&fixture, body.memory_id), before);

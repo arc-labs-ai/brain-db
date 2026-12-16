@@ -50,9 +50,47 @@ fn scope() -> RowScope {
     RowScope::new(NAMESPACE, space())
 }
 
+/// A generation store owned by [`owner`], whose space is active over the
+/// built-in schema baseline and whose namespace declares the fixture entity
+/// types (`Person` is type 1).
 fn store() -> (tempfile::TempDir, MetadataDb) {
+    use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
     let dir = tempfile::tempdir().unwrap();
     let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let identity = owner();
+    let baseline = brain_metadata::system_schema::system_declarations()
+        .unwrap()
+        .baseline()
+        .initial(identity)
+        .unwrap();
+    let mut stamp = [0; 64];
+    stamp[..16].copy_from_slice(identity.namespace().as_bytes());
+    stamp[16..32].copy_from_slice(identity.space().0.as_bytes());
+    stamp[32..48].copy_from_slice(identity.generation().as_bytes());
+    let txn = db.write_txn().unwrap();
+    brain_metadata::test_support::fixture_entity_types(&txn, NAMESPACE.raw());
+    txn.open_table(brain_metadata::db::SPACE_RECORDS_OWNER_TABLE)
+        .unwrap()
+        .insert("generation", stamp.as_slice())
+        .unwrap();
+    txn.open_table(SPACES_TABLE)
+        .unwrap()
+        .insert(
+            space_key(scope().namespace_id, scope().space_id_bytes),
+            SpaceMetadata::new(AT, "fixture:space".into(), None),
+        )
+        .unwrap();
+    txn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)
+        .unwrap()
+        .insert(
+            (),
+            (
+                baseline.effective_epoch(),
+                *baseline.generation_id().as_bytes(),
+            ),
+        )
+        .unwrap();
+    txn.commit().unwrap();
     (dir, db)
 }
 

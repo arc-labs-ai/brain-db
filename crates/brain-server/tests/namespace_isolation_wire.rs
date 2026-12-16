@@ -54,8 +54,6 @@ const OWNER_BUSY_MAX_RETRIES: u32 = 400;
 const OWNER_BUSY_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(100);
 /// Even, so a resent request keeps an odd (client-initiated) stream id.
 const OWNER_BUSY_STREAM_STEP: u32 = 1_000_000;
-/// ID of the first declaration in each exact-space fixture.
-const PERSON_TYPE_ID: u32 = 1;
 
 // ---------------------------------------------------------------------------
 // Wire helpers
@@ -194,9 +192,11 @@ async fn handshake_authok(client: &mut TcpStream, token: &[u8]) -> AuthOkPayload
 }
 
 /// Create the space this connection's key is bound to, in the key's
-/// namespace. Brain refuses every memory read and write in a space it has not
-/// created.
-async fn create_space(client: &mut TcpStream, stream_id: u32, namespace: &str) {
+/// namespace, declare the fixture vocabulary there and answer the id of its
+/// `Person` type. Brain refuses every memory read and write in a space it has
+/// not created. Entity-type ids are store-wide, so each namespace's `Person`
+/// has its own id.
+async fn create_space(client: &mut TcpStream, stream_id: u32, namespace: &str) -> u32 {
     let response = round_trip(
         client,
         stream_id,
@@ -214,18 +214,30 @@ async fn create_space(client: &mut TcpStream, stream_id: u32, namespace: &str) {
     let (_, response) = round_trip(
         client,
         stream_id + 2,
-        RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
-            schema_document: format!("namespace {namespace}\ndefine entity_type Person {{}}"),
-            dry_run: false,
-            act_as: None,
-            scope: brain_protocol::SchemaScope::Space,
-        }),
+        support_harness::fixture_vocabulary_upload(
+            namespace,
+            brain_protocol::SchemaScope::Space,
+            None,
+        ),
     )
     .await;
-    assert!(
-        matches!(&response, ResponseBody::SchemaUpload(upload) if upload.validation_errors.is_empty()),
-        "fixture type upload failed: {response:?}"
-    );
+    support_harness::assert_vocabulary_declared(&response);
+    let (_, response) = round_trip(
+        client,
+        stream_id + 4,
+        RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest { act_as: None }),
+    )
+    .await;
+    let ResponseBody::EntityTypeList(types) = response else {
+        panic!("ENTITY_TYPE_LIST failed: {response:?}");
+    };
+    let person = format!("{namespace}:Person");
+    types
+        .items
+        .iter()
+        .find(|item| item.type_qname == person)
+        .unwrap_or_else(|| panic!("{person} is declared: {types:?}"))
+        .entity_type_id
 }
 
 /// Encode `text`; returns the assigned `memory_id`. Proves the write path is
@@ -249,12 +261,17 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
 }
 
 /// Create an entity by canonical name; returns its `entity_id`.
-async fn create_entity(client: &mut TcpStream, stream_id: u32, name: &str) -> [u8; 16] {
+async fn create_entity(
+    client: &mut TcpStream,
+    stream_id: u32,
+    person: u32,
+    name: &str,
+) -> [u8; 16] {
     let (opcode, body) = round_trip(
         client,
         stream_id,
         RequestBody::EntityCreate(EntityCreateRequest {
-            entity_type_id: PERSON_TYPE_ID,
+            entity_type_id: person,
             canonical_name: name.into(),
             aliases: vec![],
             attributes_blob: Vec::new(),
@@ -360,8 +377,8 @@ async fn distinct_namespaces_are_isolated_end_to_end() {
 
     // Each tenant creates the same space id in its own namespace: two
     // distinct (namespace, space) units.
-    create_space(&mut acme, 9, "acme").await;
-    create_space(&mut globex, 9, "globex").await;
+    let acme_person = create_space(&mut acme, 9, "acme").await;
+    let globex_person = create_space(&mut globex, 9, "globex").await;
 
     // The write path is accepted under a real (non-SYSTEM) namespace; a
     // namespace-less or SYSTEM-resolving caller is rejected before this point.
@@ -369,8 +386,8 @@ async fn distinct_namespaces_are_isolated_end_to_end() {
     let _globex_mem = encode(&mut globex, 1, "globex secret: the vault code is omega").await;
 
     // Same canonical name under each tenant mints distinct entities.
-    let acme_co = create_entity(&mut acme, 3, "Shared Co").await;
-    let globex_co = create_entity(&mut globex, 3, "Shared Co").await;
+    let acme_co = create_entity(&mut acme, 3, acme_person, "Shared Co").await;
+    let globex_co = create_entity(&mut globex, 3, globex_person, "Shared Co").await;
     assert_ne!(
         acme_co, globex_co,
         "same name under distinct namespaces must mint distinct entities"
@@ -426,8 +443,8 @@ async fn same_tenant_is_reachable_by_a_second_key() {
     let authok1 = handshake_authok(&mut conn1, &key1).await;
     assert_eq!(authok1.namespace, "acme");
     // Only the first key creates the space; the second key must reach it.
-    create_space(&mut conn1, 9, "acme").await;
-    let entity = create_entity(&mut conn1, 1, "Acme Vault").await;
+    let person = create_space(&mut conn1, 9, "acme").await;
+    let entity = create_entity(&mut conn1, 1, person, "Acme Vault").await;
 
     // A fresh connection with a DIFFERENT key for the SAME (namespace, space).
     let mut conn2 = TcpStream::connect(server.data_plane_addr)

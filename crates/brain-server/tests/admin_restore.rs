@@ -18,6 +18,7 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::envelope::request::{RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
+use brain_protocol::SchemaScope;
 use brain_protocol::{
     EncodeRequest, EntityCreateRequest, EvidenceRefWire, ForgetMode, ForgetRequest,
     StatementCreateRequest, StatementGetRequest, StatementKindWire, StatementObjectWire,
@@ -33,7 +34,13 @@ use support_harness::{start, start_with_real_keystore, Server};
 
 const FLAG_EOS: u8 = 1 << 7;
 const ADMIN_TOKEN: &str = "test-admin-token";
+/// `Person`'s entity-type id: the first type of the fixture vocabulary each
+/// test declares on a fresh store.
 const PERSON_TYPE_ID: u32 = 1;
+/// The Fact predicate the fixture statements claim, declared in the
+/// caller's space.
+const FACTS: &str =
+    "namespace test\ndefine predicate knows {\n    kind: Fact\n    object: Any\n}\n";
 
 async fn read_one_frame<S>(stream: &mut S) -> Frame
 where
@@ -166,6 +173,28 @@ async fn start_active_space(data_dir: &std::path::Path) -> (Server, TcpStream) {
         .expect("connect");
     handshake(&mut client, &server.token).await;
     create_space(&mut client, 97).await;
+    let (_, body) = round_trip(
+        &mut client,
+        95,
+        support_harness::fixture_vocabulary_upload("test", SchemaScope::Space, None),
+    )
+    .await;
+    support_harness::assert_vocabulary_declared(&body);
+    let (_, body) = round_trip(
+        &mut client,
+        93,
+        RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+            schema_document: FACTS.into(),
+            dry_run: false,
+            act_as: None,
+            scope: SchemaScope::Space,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&body, ResponseBody::SchemaUpload(upload) if upload.validation_errors.is_empty()),
+        "fact predicate upload failed: {body:?}"
+    );
     (server, client)
 }
 
@@ -228,7 +257,7 @@ async fn create_statement_citing(
     let req = StatementCreateRequest {
         kind: StatementKindWire::Fact,
         subject,
-        predicate: "app:related_to".into(),
+        predicate: "test:knows".into(),
         object: StatementObjectWire::EntityRef(object),
         confidence: 0.9,
         evidence: EvidenceRefWire::Inline(vec![memory_id.to_be_bytes()]),

@@ -153,7 +153,10 @@ mod tests {
 
     fn render_value(value: String) -> String {
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(dir.path().join("md.redb")).unwrap();
+        let db = crate::test_support::open_fixture_store(
+            dir.path().join("md.redb"),
+            NamespaceId::SYSTEM.raw(),
+        );
         let keys = fixture_entity_keys();
         let subject = EntityId::new();
         let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);

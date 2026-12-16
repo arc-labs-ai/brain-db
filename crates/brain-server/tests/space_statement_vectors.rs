@@ -24,8 +24,9 @@ mod support_derived;
 mod support_harness;
 
 use support_derived::{
-    active_records, memory_bytes, open_copy, read_one_frame, table_rows, wait_hint_cleared, Client,
-    Space, Subscription, FLAG_EOS, PERSON, POLL_DEADLINE, POLL_INTERVAL,
+    active_records, declare_fixture_vocabulary, declare_schema, memory_bytes, open_copy,
+    read_one_frame, table_rows, wait_hint_cleared, Client, Space, Subscription, FLAG_EOS,
+    POLL_DEADLINE, POLL_INTERVAL,
 };
 use support_harness::{start_with_statement_vectors, KeywordDispatcher, Server};
 
@@ -37,7 +38,12 @@ const RECALL_MEMORY: &str = "A. Johnson kept a blue notebook.";
 const TABLE: &str = "__space_statement_vectors";
 const PROMPT: Duration = Duration::from_secs(2);
 
-async fn start(data: &Path, dispatcher: &std::sync::Arc<KeywordDispatcher>) -> (Server, Client) {
+/// Boot, create the space and declare the fixture vocabulary; answers the
+/// space's `Person` entity-type id.
+async fn start(
+    data: &Path,
+    dispatcher: &std::sync::Arc<KeywordDispatcher>,
+) -> (Server, Client, u32) {
     support_harness::install_multi_namespace_bounds();
     let server = start_with_statement_vectors(data, dispatcher.clone(), |config| {
         config.statement_vectors.batch_size = 4;
@@ -47,14 +53,27 @@ async fn start(data: &Path, dispatcher: &std::sync::Arc<KeywordDispatcher>) -> (
     .await;
     let mut client = Client::connect(&server, &[SPACE.namespace]).await;
     client.create_space(SPACE, SUBJECT).await;
-    (server, client)
+    let person = declare_fixture_vocabulary(&server, SPACE, SUBJECT)
+        .await
+        .person;
+    declare_schema(&server, SPACE, SUBJECT, PREDICATES).await;
+    (server, client, person)
 }
+
+/// The predicate the claims use; a claim of an undeclared predicate is refused.
+const PREDICATES: &str = r#"
+namespace tenant_statement_vectors
+define predicate collects {
+    kind: Fact
+    object: Value<text>
+}
+"#;
 
 fn claim(entity: [u8; 16], memory: u128, value: &str) -> StatementCreateRequest {
     StatementCreateRequest {
         kind: StatementKindWire::Fact,
         subject: entity,
-        predicate: "app:collects".into(),
+        predicate: "tenant_statement_vectors:collects".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text(value.into())),
         confidence: 0.9,
         evidence: EvidenceRefWire::Inline(vec![memory_bytes(memory)]),
@@ -242,8 +261,8 @@ async fn statement_embedding_batches_without_delaying_settlement() {
     let data = tempfile::tempdir().expect("real keystore data");
     let scratch = tempfile::tempdir().expect("store copies");
     let dispatcher = KeywordDispatcher::new(&[("batch", 1)], [0xE1; 16]);
-    let (server, mut client) = start(data.path(), &dispatcher).await;
-    let entity = client.create_entity(SPACE, SUBJECT, PERSON, ENTITY).await;
+    let (server, mut client, person) = start(data.path(), &dispatcher).await;
+    let entity = client.create_entity(SPACE, SUBJECT, person, ENTITY).await;
     let sentinel_evidence = client
         .encode(SPACE, SUBJECT, "a blue notebook")
         .await
@@ -309,7 +328,7 @@ async fn withdrawn_statement_stays_ineligible_after_embedding_completes() {
         ],
         [0xE1; 16],
     );
-    let (server, mut client) = start(data.path(), &dispatcher).await;
+    let (server, mut client, _) = start(data.path(), &dispatcher).await;
     let (entity, evidence) = recall_evidence(&server, &mut client).await;
     dispatcher.hold_matching(|text| text.ends_with("relic"));
     let retracted = create(&mut client, claim(entity, evidence, "relic")).await;
@@ -369,7 +388,7 @@ async fn failed_statement_embedding_is_lexically_available_and_retried() {
         &[("relic", 1), ("artifact", 1), ("baseline", 2)],
         [0xE1; 16],
     );
-    let (server, mut client) = start(data.path(), &dispatcher).await;
+    let (server, mut client, _) = start(data.path(), &dispatcher).await;
     let (entity, evidence) = recall_evidence(&server, &mut client).await;
 
     let statement_text = |text: &str| text == "A. Johnson collects relic";

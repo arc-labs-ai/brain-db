@@ -169,15 +169,17 @@ impl Fixture {
         }
     }
 
-    fn with_assertion_schema() -> Self {
-        use brain_metadata::space_schema::{
-            commit_space_schema, SpaceSchemaDecls, SpaceSchemaMode, SpaceSchemaOrigin,
-            SpaceSchemaOutcome, SpaceSchemaRequest,
-        };
-        use brain_protocol::schema::{parse_schema, validator::validate_composed};
+    /// A fixture whose first space declares the fixture entity types.
+    fn with_fixture_vocabulary() -> Self {
+        let mut source = format!("namespace {NAMESPACE}\n");
+        for name in brain_metadata::test_support::FIXTURE_ENTITY_TYPES {
+            source.push_str(&format!("define entity_type {name} {{}}\n"));
+        }
+        Self::with_space_schema(&source)
+    }
 
-        let fixture = Self::new();
-        let source = format!(
+    fn with_assertion_schema() -> Self {
+        Self::with_space_schema(&format!(
             r#"namespace {NAMESPACE}
 define entity_type Concept {{}}
 define entity_type Person {{}}
@@ -199,9 +201,20 @@ define predicate affect {{
     object: Value<text>
 }}
 "#
-        );
+        ))
+    }
+
+    /// A fixture whose first space commits `source` as its schema version 1.
+    fn with_space_schema(source: &str) -> Self {
+        use brain_metadata::space_schema::{
+            commit_space_schema, SpaceSchemaDecls, SpaceSchemaMode, SpaceSchemaOrigin,
+            SpaceSchemaOutcome, SpaceSchemaRequest,
+        };
+        use brain_protocol::schema::{parse_schema, validator::validate_composed};
+
+        let fixture = Self::new();
         let system = brain_metadata::system_schema::system_declarations().unwrap();
-        let overlay = parse_schema(&source).unwrap();
+        let overlay = parse_schema(source).unwrap();
         let declarations = SpaceSchemaDecls::from_schema(
             validate_composed(&overlay, system.schema().as_schema()).unwrap(),
         )
@@ -4938,7 +4951,7 @@ mod derivation {
 
     #[test]
     fn derivation_of_entity_create_is_idempotent_and_read_back() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::with_fixture_vocabulary();
         run_on_shard(move || async move {
             let (owner, drain) = fixture.owner();
             let caller = subject_caller(&fixture, fixture.first);

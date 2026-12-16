@@ -199,6 +199,11 @@ impl Scenario {
         let (encode, binding, identity) = fixture.subject_payload(TARGET, TEXT, true);
         let mut records = vec![Sealed::Space(SpaceRecord::Encode(Box::new(encode)))];
         replay_all(&fixture, 1, &records);
+        with_target(&fixture, |_, db, _, _| {
+            let txn = db.write_txn().unwrap();
+            brain_metadata::test_support::fixture_entity_types(&txn, fixture.namespace.raw());
+            txn.commit().unwrap();
+        });
         seal(&fixture, identity, binding, &mut records);
         records.push(Sealed::Erase(
             SpaceSubjectErasePayload::new(

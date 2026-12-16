@@ -44,6 +44,99 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub const PERSON: u32 = 1;
 pub const ORGANIZATION: u32 = 2;
 
+/// The entity-type ids one space resolves for the fixture vocabulary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixtureTypes {
+    pub person: u32,
+    pub organization: u32,
+    pub project: u32,
+    pub event: u32,
+    pub place: u32,
+    pub concept: u32,
+}
+
+/// A connection whose principal may upload schema for `space`.
+async fn schema_uploader(server: &Server, space: Space) -> Client {
+    let token = server.mint_with_may_act(
+        "fixture-schema",
+        *uuid::Uuid::now_v7().as_bytes(),
+        bits::ACT_AS | bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD,
+        vec![space.namespace.to_owned()],
+    );
+    Client::connect_with_token(server, &token).await
+}
+
+/// Declares `document` in `space` at space scope; panics on any refusal or
+/// validation error.
+pub async fn declare_schema(server: &Server, space: Space, subject: &str, document: &str) {
+    let mut uploader = schema_uploader(server, space).await;
+    let mut actor = space.act_as(subject).expect("exact space");
+    actor.grant |= bits::SCHEMA_UPLOAD;
+    let (_, body) = uploader
+        .call(RequestBody::SchemaUpload(
+            brain_protocol::SchemaUploadRequest {
+                schema_document: document.to_owned(),
+                dry_run: false,
+                act_as: Some(actor),
+                scope: brain_protocol::SchemaScope::Space,
+            },
+        ))
+        .await;
+    match body {
+        ResponseBody::SchemaUpload(upload) => assert!(
+            upload.validation_errors.is_empty(),
+            "schema refused in {space:?}: {upload:?}"
+        ),
+        other => panic!("SCHEMA_UPLOAD into {space:?} failed: {other:?}"),
+    }
+}
+
+/// Declares the fixture vocabulary in `space` through a principal that may
+/// upload schema, and answers the id `space` resolves for each type by name.
+/// Ids are store-wide and assigned by the registry, so callers read them
+/// here rather than assume a number.
+pub async fn declare_fixture_vocabulary(
+    server: &Server,
+    space: Space,
+    subject: &str,
+) -> FixtureTypes {
+    declare_schema(
+        server,
+        space,
+        subject,
+        &crate::support_harness::fixture_vocabulary(space.namespace),
+    )
+    .await;
+    let mut uploader = schema_uploader(server, space).await;
+    let (_, listed) = uploader
+        .call(RequestBody::EntityTypeList(
+            brain_protocol::EntityTypeListRequest {
+                act_as: space.act_as(subject),
+            },
+        ))
+        .await;
+    let ResponseBody::EntityTypeList(listed) = listed else {
+        panic!("ENTITY_TYPE_LIST in {space:?} failed: {listed:?}");
+    };
+    let id = |name: &str| {
+        let qname = format!("{}:{name}", space.namespace);
+        listed
+            .items
+            .iter()
+            .find(|item| item.type_qname == qname)
+            .unwrap_or_else(|| panic!("{qname} is not declared in {space:?}: {listed:?}"))
+            .entity_type_id
+    };
+    FixtureTypes {
+        person: id("Person"),
+        organization: id("Organization"),
+        project: id("Project"),
+        event: id("Event"),
+        place: id("Place"),
+        concept: id("Concept"),
+    }
+}
+
 /// One created space of one namespace, as a service principal names it.
 #[derive(Clone, Copy, Debug)]
 pub struct Space {

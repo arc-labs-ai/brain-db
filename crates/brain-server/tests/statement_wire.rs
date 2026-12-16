@@ -27,6 +27,7 @@ use brain_protocol::{
     StatementRetractRequest, StatementSupersedeRequest, StatementTombstoneRequest,
     StatementValueWire, StatementView,
 };
+use brain_protocol::{EntityTypeListRequest, SchemaScope, SchemaUploadRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -37,7 +38,6 @@ mod support_harness;
 use support_harness::{start_with_real_keystore, Server};
 
 const FLAG_EOS: u8 = 1 << 7;
-const PERSON_TYPE_ID: u32 = 1;
 
 // ---------------------------------------------------------------------------
 // Wire helpers.
@@ -127,12 +127,17 @@ async fn round_trip(
     (resp_opcode, body)
 }
 
-async fn make_entity(client: &mut TcpStream, stream_id: u32, name: &str) -> [u8; 16] {
+async fn make_entity(
+    client: &mut TcpStream,
+    entity_type_id: u32,
+    stream_id: u32,
+    name: &str,
+) -> [u8; 16] {
     let (op, body) = round_trip(
         client,
         stream_id,
         RequestBody::EntityCreate(EntityCreateRequest {
-            entity_type_id: PERSON_TYPE_ID,
+            entity_type_id,
             canonical_name: name.into(),
             aliases: vec![],
             attributes_blob: Vec::new(),
@@ -163,7 +168,9 @@ fn prepare_namespace(data_dir: &std::path::Path) {
     txn.commit().expect("commit namespace");
 }
 
-async fn create_space(client: &mut TcpStream) {
+/// Create the caller's space, declare the fixture vocabulary and the claim
+/// predicates in it, and answer the id the space resolves for `Person`.
+async fn create_space(client: &mut TcpStream) -> u32 {
     let response = round_trip(
         client,
         99,
@@ -178,18 +185,64 @@ async fn create_space(client: &mut TcpStream) {
             if *opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
         "SPACE_CREATE failed: {response:?}"
     );
+    let (_, body) = round_trip(
+        client,
+        97,
+        RequestBody::SchemaUpload(SchemaUploadRequest {
+            schema_document: format!(
+                "{}{PREDICATES}",
+                support_harness::fixture_vocabulary("test")
+            ),
+            dry_run: false,
+            act_as: None,
+            scope: SchemaScope::Space,
+        }),
+    )
+    .await;
+    support_harness::assert_vocabulary_declared(&body);
+    let (_, body) = round_trip(
+        client,
+        95,
+        RequestBody::EntityTypeList(EntityTypeListRequest { act_as: None }),
+    )
+    .await;
+    let ResponseBody::EntityTypeList(listed) = body else {
+        panic!("ENTITY_TYPE_LIST failed: {body:?}");
+    };
+    listed
+        .items
+        .iter()
+        .find(|item| item.type_qname == "test:Person")
+        .unwrap_or_else(|| panic!("test:Person is not declared: {listed:?}"))
+        .entity_type_id
 }
 
+/// The predicates these claims use, declared in the caller's namespace. A
+/// claim of an undeclared predicate is refused.
+const PREDICATES: &str = r#"
+define predicate related_to {
+    kind: Fact
+    object: Entity<Person>
+}
+define predicate home_city {
+    kind: Attribute
+    object: Value<text>
+    volatile: true
+}
+"#;
+
 /// Boot one shard on real key material and create the default caller's space.
-async fn start_active_space(data_dir: &std::path::Path) -> (Server, TcpStream) {
+/// Answers the server, the caller's connection and the space's `Person`
+/// entity-type id.
+async fn start_active_space(data_dir: &std::path::Path) -> (Server, TcpStream, u32) {
     prepare_namespace(data_dir);
     let server = start_with_real_keystore(data_dir).await;
     let mut client = TcpStream::connect(server.data_plane_addr)
         .await
         .expect("connect");
     complete_handshake(&mut client, &server.token).await;
-    create_space(&mut client).await;
-    (server, client)
+    let person = create_space(&mut client).await;
+    (server, client, person)
 }
 
 /// Encode one memory in the caller's space and return its id as claim evidence.
@@ -224,15 +277,13 @@ fn error_of((opcode, body): (u16, ResponseBody)) -> ErrorResponse {
     error
 }
 
-/// Build a Fact create request against an `app:related_to` predicate
-/// (Fact / Entity object). `app` is a user namespace with no uploaded
-/// schema, so the predicate qname is interned open-vocab on first use —
-/// the seeded `brain:` system namespace stays minimal and strict.
+/// Build a Fact create request against the declared `test:related_to`
+/// predicate (Fact / Entity object).
 fn fact_request(subject: [u8; 16], object: [u8; 16], evidence: [u8; 16]) -> StatementCreateRequest {
     StatementCreateRequest {
         kind: StatementKindWire::Fact,
         subject,
-        predicate: "app:related_to".into(),
+        predicate: "test:related_to".into(),
         object: StatementObjectWire::EntityRef(object),
         confidence: 0.9,
         evidence: EvidenceRefWire::Inline(vec![evidence]),
@@ -264,11 +315,11 @@ fn world_now_nanos() -> u64 {
     .expect("unix nanos fit in u64")
 }
 
-/// Build an Attribute create request against an `app:home_city` predicate.
+/// Build an Attribute create request against the declared `test:home_city`
+/// predicate.
 /// Attribute is the single-valued kind: a replacement value supersedes the current
 /// current one, which is what the supersession / history / current-only tests
-/// exercise (Preference accumulates as a set and never supersedes). `app` is a
-/// user namespace with no uploaded schema, so the qname is interned open-vocab.
+/// exercise (Preference accumulates as a set and never supersedes).
 ///
 /// `valid_from_unix_nanos` is required and must be non-zero: a zero is carried
 /// as no world time at all, and two claims with no world time cannot be
@@ -282,7 +333,7 @@ fn attr_request(
     StatementCreateRequest {
         kind: StatementKindWire::Attribute,
         subject,
-        predicate: "app:home_city".into(),
+        predicate: "test:home_city".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text(value.into())),
         confidence: 0.85,
         evidence: EvidenceRefWire::Inline(vec![evidence]),
@@ -300,7 +351,7 @@ fn event_request(subject: [u8; 16], when: u64, evidence: [u8; 16]) -> StatementC
     StatementCreateRequest {
         kind: StatementKindWire::Event,
         subject,
-        predicate: "app:scheduled".into(),
+        predicate: "test:scheduled".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text("session".into())),
         confidence: 0.95,
         evidence: EvidenceRefWire::Inline(vec![evidence]),
@@ -321,11 +372,11 @@ fn event_request(subject: [u8; 16], when: u64, evidence: [u8; 16]) -> StatementC
 #[tokio::test(flavor = "current_thread")]
 async fn create_fact_round_trips() {
     let data = tempfile::tempdir().expect("data dir");
-    let (server, mut client) = start_active_space(data.path()).await;
+    let (server, mut client, person) = start_active_space(data.path()).await;
     let evidence = encode_evidence(&mut client, 1, "Priya reports to Manager-A").await;
 
-    let priya = make_entity(&mut client, 3, "Priya").await;
-    let mgr = make_entity(&mut client, 5, "Manager-A").await;
+    let priya = make_entity(&mut client, person, 3, "Priya").await;
+    let mgr = make_entity(&mut client, person, 5, "Manager-A").await;
 
     let (op, body) = round_trip(
         &mut client,
@@ -360,7 +411,7 @@ async fn create_fact_round_trips() {
     match body {
         ResponseBody::StatementGet(r) => {
             assert_eq!(r.statement.statement_id, sid);
-            assert_eq!(r.statement.predicate, "app:related_to");
+            assert_eq!(r.statement.predicate, "test:related_to");
             assert_eq!(r.statement.confidence, 0.9);
             assert_eq!(r.statement.version, 1);
             assert!(!r.statement.tombstoned);
@@ -375,10 +426,10 @@ async fn create_fact_round_trips() {
 #[tokio::test(flavor = "current_thread")]
 async fn create_without_evidence_is_refused() {
     let data = tempfile::tempdir().expect("data dir");
-    let (server, mut client) = start_active_space(data.path()).await;
+    let (server, mut client, person) = start_active_space(data.path()).await;
 
-    let priya = make_entity(&mut client, 1, "Priya").await;
-    let mgr = make_entity(&mut client, 3, "Manager-A").await;
+    let priya = make_entity(&mut client, person, 1, "Priya").await;
+    let mgr = make_entity(&mut client, person, 3, "Manager-A").await;
     let mut req = fact_request(priya, mgr, [0u8; 16]);
     req.evidence = EvidenceRefWire::Inline(vec![]);
 
@@ -397,10 +448,10 @@ async fn create_without_evidence_is_refused() {
 #[tokio::test(flavor = "current_thread")]
 async fn create_attribute_auto_supersedes() {
     let data = tempfile::tempdir().expect("data dir");
-    let (server, mut client) = start_active_space(data.path()).await;
+    let (server, mut client, person) = start_active_space(data.path()).await;
     let evidence = encode_evidence(&mut client, 1, "Priya moved from Lisbon to Berlin").await;
 
-    let priya = make_entity(&mut client, 3, "Priya").await;
+    let priya = make_entity(&mut client, person, 3, "Priya").await;
     let t = world_now_nanos();
 
     let (_, body) = round_trip(
@@ -446,10 +497,10 @@ async fn create_attribute_auto_supersedes() {
 #[tokio::test(flavor = "current_thread")]
 async fn create_event_is_refused_on_a_space() {
     let data = tempfile::tempdir().expect("data dir");
-    let (server, mut client) = start_active_space(data.path()).await;
+    let (server, mut client, person) = start_active_space(data.path()).await;
     let evidence = encode_evidence(&mut client, 1, "Priya has a session").await;
 
-    let priya = make_entity(&mut client, 3, "Priya").await;
+    let priya = make_entity(&mut client, person, 3, "Priya").await;
     for (stream_id, event_at) in [(5, 0), (7, world_now_nanos())] {
         let req = event_request(priya, event_at, evidence);
         let error =
@@ -464,15 +515,13 @@ async fn create_event_is_refused_on_a_space() {
 #[tokio::test(flavor = "current_thread")]
 async fn create_unknown_predicate_returns_error() {
     let data = tempfile::tempdir().expect("data dir");
-    let (server, mut client) = start_active_space(data.path()).await;
+    let (server, mut client, person) = start_active_space(data.path()).await;
     let evidence = encode_evidence(&mut client, 1, "Priya reports to M").await;
 
-    let priya = make_entity(&mut client, 3, "Priya").await;
-    let mgr = make_entity(&mut client, 5, "M").await;
+    let priya = make_entity(&mut client, person, 3, "Priya").await;
+    let mgr = make_entity(&mut client, person, 5, "M").await;
     let mut req = fact_request(priya, mgr, evidence);
-    // The seeded `brain:` namespace is strict (it has an active schema), so an
-    // undeclared predicate there is rejected — unlike an open-vocab user
-    // namespace, which would intern it. This pins the strict-mode reject path.
+    // A claim names a declared predicate; one no schema declares is refused.
     req.predicate = "brain:not_registered".into();
 
     let error = error_of(round_trip(&mut client, 7, RequestBody::StatementCreate(req)).await);
@@ -493,7 +542,7 @@ async fn create_unknown_predicate_returns_error() {
 #[tokio::test(flavor = "current_thread")]
 async fn get_missing_statement_returns_error() {
     let data = tempfile::tempdir().expect("data dir");
-    let (server, mut client) = start_active_space(data.path()).await;
+    let (server, mut client, _) = start_active_space(data.path()).await;
 
     let error = error_of(
         round_trip(
@@ -518,12 +567,12 @@ async fn get_missing_statement_returns_error() {
 #[tokio::test(flavor = "current_thread")]
 async fn supersede_replaces_the_claim_in_the_space() {
     let data = tempfile::tempdir().expect("data dir");
-    let (server, mut client) = start_active_space(data.path()).await;
+    let (server, mut client, person) = start_active_space(data.path()).await;
     let evidence = encode_evidence(&mut client, 1, "Priya reports to A, then B").await;
 
-    let priya = make_entity(&mut client, 3, "Priya").await;
-    let mgr_a = make_entity(&mut client, 5, "A").await;
-    let mgr_b = make_entity(&mut client, 7, "B").await;
+    let priya = make_entity(&mut client, person, 3, "Priya").await;
+    let mgr_a = make_entity(&mut client, person, 5, "A").await;
+    let mgr_b = make_entity(&mut client, person, 7, "B").await;
 
     let (_, body) = round_trip(
         &mut client,
@@ -572,11 +621,11 @@ async fn supersede_replaces_the_claim_in_the_space() {
 #[tokio::test(flavor = "current_thread")]
 async fn tombstone_hides_the_claim_in_the_space() {
     let data = tempfile::tempdir().expect("data dir");
-    let (server, mut client) = start_active_space(data.path()).await;
+    let (server, mut client, person) = start_active_space(data.path()).await;
     let evidence = encode_evidence(&mut client, 1, "Priya reports to M").await;
 
-    let priya = make_entity(&mut client, 3, "Priya").await;
-    let mgr = make_entity(&mut client, 5, "M").await;
+    let priya = make_entity(&mut client, person, 3, "Priya").await;
+    let mgr = make_entity(&mut client, person, 5, "M").await;
     let (_, body) = round_trip(
         &mut client,
         7,
@@ -621,11 +670,11 @@ async fn tombstone_hides_the_claim_in_the_space() {
 #[tokio::test(flavor = "current_thread")]
 async fn retract_withdraws_the_claim_in_the_space() {
     let data = tempfile::tempdir().expect("data dir");
-    let (server, mut client) = start_active_space(data.path()).await;
+    let (server, mut client, person) = start_active_space(data.path()).await;
     let evidence = encode_evidence(&mut client, 1, "Priya reports to M").await;
 
-    let priya = make_entity(&mut client, 3, "Priya").await;
-    let mgr = make_entity(&mut client, 5, "M").await;
+    let priya = make_entity(&mut client, person, 3, "Priya").await;
+    let mgr = make_entity(&mut client, person, 5, "M").await;
     let (_, body) = round_trip(
         &mut client,
         7,
@@ -691,10 +740,10 @@ async fn get_claim(client: &mut TcpStream, stream_id: u32, sid: [u8; 16]) -> Sta
 #[tokio::test(flavor = "current_thread")]
 async fn history_returns_chain_in_version_order() {
     let data = tempfile::tempdir().expect("data dir");
-    let (server, mut client) = start_active_space(data.path()).await;
+    let (server, mut client, person) = start_active_space(data.path()).await;
     let evidence = encode_evidence(&mut client, 1, "Priya lived in Pune, Jaipur, then Kochi").await;
 
-    let priya = make_entity(&mut client, 3, "Priya").await;
+    let priya = make_entity(&mut client, person, 3, "Priya").await;
     let t = world_now_nanos();
 
     let mut ids = Vec::new();
@@ -842,10 +891,10 @@ async fn history_returns_chain_in_version_order() {
 #[tokio::test(flavor = "current_thread")]
 async fn list_subject_predicate_filter() {
     let data = tempfile::tempdir().expect("data dir");
-    let (server, mut client) = start_active_space(data.path()).await;
+    let (server, mut client, person) = start_active_space(data.path()).await;
     let evidence = encode_evidence(&mut client, 1, "Priya lived in Pune, then Jaipur").await;
 
-    let priya = make_entity(&mut client, 3, "Priya").await;
+    let priya = make_entity(&mut client, person, 3, "Priya").await;
     let t = world_now_nanos();
     for (stream_id, value, at) in [(5, "Pune", t - WORLD_STEP_NANOS), (7, "Jaipur", t)] {
         let (op, body) = round_trip(
@@ -862,7 +911,7 @@ async fn list_subject_predicate_filter() {
         9,
         RequestBody::StatementList(StatementListRequest {
             subject: priya,
-            predicate: "app:home_city".into(),
+            predicate: "test:home_city".into(),
             kind: 4, // Attribute (brain_core byte 3 + 1)
             min_confidence: 0.0,
             time_range_start_unix_nanos: 0,
@@ -890,7 +939,7 @@ async fn list_subject_predicate_filter() {
 #[tokio::test(flavor = "current_thread")]
 async fn list_limit_zero_returns_error() {
     let data = tempfile::tempdir().expect("data dir");
-    let (server, mut client) = start_active_space(data.path()).await;
+    let (server, mut client, _) = start_active_space(data.path()).await;
 
     let error = error_of(
         round_trip(

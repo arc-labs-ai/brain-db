@@ -914,7 +914,10 @@ mod tests {
     /// across three entities (two of "Priya Patel", "Zed" alone, "Acme"
     /// shared with Bob's memory 10).
     fn seeded(dir: &TempDir) -> (MetadataDb, InMemoryEntityKeys) {
-        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        let db = crate::test_support::open_fixture_store(
+            dir.path().join("records.redb"),
+            scope().namespace_id,
+        );
         let mut keys = InMemoryEntityKeys::new([7; KEY_LEN]);
         keys.admit_subject(ALICE, [0x31; KEY_LEN]);
         keys.admit_subject(BOB, [0x32; KEY_LEN]);

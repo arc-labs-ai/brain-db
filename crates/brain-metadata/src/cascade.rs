@@ -1266,7 +1266,10 @@ mod edge_cascade_tests {
 
     fn open_db() -> (tempfile::TempDir, MetadataDb) {
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(dir.path().join("md.redb")).unwrap();
+        let db = crate::test_support::open_fixture_store(
+            dir.path().join("md.redb"),
+            test_scope().namespace_id,
+        );
         (dir, db)
     }
 
@@ -1650,7 +1653,10 @@ mod statement_cascade_overflow_tests {
 
     fn open_db() -> (tempfile::TempDir, MetadataDb) {
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(dir.path().join("md.redb")).unwrap();
+        let db = crate::test_support::open_fixture_store(
+            dir.path().join("md.redb"),
+            test_scope().namespace_id,
+        );
         (dir, db)
     }
 
@@ -2348,7 +2354,10 @@ mod tests {
     #[test]
     fn reclaim_and_forget_leave_inline_and_overflow_statements_order_independent() {
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let db = crate::test_support::open_fixture_store(
+            dir.path().join("metadata.redb"),
+            NamespaceId::SYSTEM.raw(),
+        );
         let space_a = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xA1; 16]);
         let space_b = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xB2; 16]);
         let memories: Vec<_> = (1..=9)

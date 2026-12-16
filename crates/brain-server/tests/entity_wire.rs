@@ -21,6 +21,7 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
+use brain_protocol::SchemaScope;
 use brain_protocol::{
     EntityCreateRequest, EntityGetRequest, EntityRenameRequest, EntityUpdateRequest, EntityView,
     SpaceCreateRequest,
@@ -35,7 +36,8 @@ mod support_harness;
 use support_harness::{start_with_real_keystore, Server};
 
 const FLAG_EOS: u8 = 1 << 7;
-/// `Person` entity-type id seeded by `MetadataDb::open`.
+/// `Person`'s entity-type id: the first type of the fixture vocabulary each
+/// test declares on a fresh store.
 const PERSON_TYPE_ID: u32 = 1;
 
 // ---------------------------------------------------------------------------
@@ -169,6 +171,13 @@ async fn start_in_space() -> (Server, TcpStream) {
             if opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
         "SPACE_CREATE failed: {body:?}"
     );
+    let (_, body) = round_trip(
+        &mut client,
+        97,
+        support_harness::fixture_vocabulary_upload("test", SchemaScope::Space, None),
+    )
+    .await;
+    support_harness::assert_vocabulary_declared(&body);
     (server, client)
 }
 

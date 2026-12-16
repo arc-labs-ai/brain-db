@@ -40,7 +40,7 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let db = crate::MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+    let db = crate::test_support::open_fixture_store(dir.path().join("metadata.redb"), 7);
     let namespace = NamespaceId::from(7);
     let space = SpaceId::new();
     let identity =
@@ -51,6 +51,7 @@ fn fixture() -> Fixture {
     let keys = fixture_entity_keys();
     let wtxn = db.write_txn().unwrap();
     crate::test_support::write_memory(&wtxn, scope, evidence).unwrap();
+    crate::test_support::write_memory_text(&wtxn, evidence, "Ada lives in Berlin.");
     entity_put_named(
         &wtxn,
         &keys,

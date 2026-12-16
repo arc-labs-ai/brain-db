@@ -29,8 +29,9 @@ use brain_protocol::shared::enums::{ErrorCategoryWire, ErrorCodeWire};
 use brain_protocol::{
     ActAs, EntityCreateRequest, EvidenceRefWire, Frame, MemoryKindWire, MemoryListDirWire,
     MemoryListItem, MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire,
-    MemoryListTimeAxisWire, StatementCreateRequest, StatementGetRequest, StatementHistoryRequest,
-    StatementKindWire, StatementListRequest, StatementObjectWire, StatementValueWire,
+    MemoryListTimeAxisWire, SchemaScope, StatementCreateRequest, StatementGetRequest,
+    StatementHistoryRequest, StatementKindWire, StatementListRequest, StatementObjectWire,
+    StatementValueWire,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -49,8 +50,17 @@ const UNCREATED: &str = "space-uncreated";
 const DEFAULT_CONTRIBUTOR: &str = "read-edges-writer";
 const MEMORY_LIST_MAX_LIMIT: u32 = 100;
 const STATEMENT_LIST_MAX_LIMIT: u32 = 1000;
-/// The built-in Person entity type.
-const PERSON: u32 = 1;
+/// The claim predicates every fixture space declares.
+const FACTS: &str = r#"
+namespace tenant_read_edges
+define predicate keeps { kind: Fact object: Value<text> }
+define predicate likes { kind: Fact object: Value<text> }
+define predicate a { kind: Fact object: Value<text> }
+define predicate b { kind: Fact object: Value<text> }
+define predicate c { kind: Fact object: Value<text> }
+define predicate d { kind: Fact object: Value<text> }
+define predicate e { kind: Fact object: Value<text> }
+"#;
 const CONCURRENCY_DEADLINE: Duration = Duration::from_secs(90);
 
 async fn read_one_frame(stream: &mut TcpStream) -> Frame {
@@ -144,7 +154,7 @@ impl Conn {
         let token = server.mint_with_may_act(
             "svc",
             *uuid::Uuid::now_v7().as_bytes(),
-            bits::ACT_AS | bits::STANDARD_SPACE,
+            bits::ACT_AS | bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD,
             vec![NAMESPACE.to_owned()],
         );
         Self::open(server, &token).await
@@ -222,6 +232,42 @@ impl Conn {
             }
             (opcode, body) => panic!("SPACE_CREATE {space} failed: opcode={opcode} body={body:?}"),
         }
+        let mut uploader = act_as(space).expect("exact space");
+        uploader.grant = bits::SCHEMA_UPLOAD;
+        let (_, declared) = self
+            .call(support_harness::fixture_vocabulary_upload(
+                NAMESPACE,
+                SchemaScope::Space,
+                Some(uploader.clone()),
+            ))
+            .await;
+        support_harness::assert_vocabulary_declared(&declared);
+        let (_, declared) = self
+            .call(RequestBody::SchemaUpload(
+                brain_protocol::SchemaUploadRequest {
+                    schema_document: FACTS.into(),
+                    dry_run: false,
+                    act_as: Some(uploader),
+                    scope: SchemaScope::Space,
+                },
+            ))
+            .await;
+        support_harness::assert_vocabulary_declared(&declared);
+    }
+
+    /// The id of the `Person` type the connection's space declares.
+    async fn person_type(&mut self) -> u32 {
+        let request =
+            RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest { act_as: None });
+        match self.call(request).await {
+            (_, ResponseBody::EntityTypeList(listed)) => listed
+                .items
+                .iter()
+                .find(|item| item.type_qname.ends_with(":Person"))
+                .map(|item| item.entity_type_id)
+                .unwrap_or_else(|| panic!("the space declares Person: {listed:?}")),
+            other => panic!("ENTITY_TYPE_LIST failed: {other:?}"),
+        }
     }
 
     async fn encode_with_scope(&mut self, act_as: Option<ActAs>, text: &str) -> u128 {
@@ -270,15 +316,15 @@ impl Conn {
     /// Creates the claim subject in `space` through the space's own key and
     /// returns its id: a claim is refused unless its subject exists there.
     async fn create_subject(server: &support_harness::Server, space: &str) -> [u8; 16] {
+        let mut owner = Self::space_bound(server, space).await;
         let request = RequestBody::EntityCreate(EntityCreateRequest {
-            entity_type_id: PERSON,
+            entity_type_id: owner.person_type().await,
             canonical_name: "priya".into(),
             aliases: Vec::new(),
             attributes_blob: Vec::new(),
             session_id: 0,
             act_as: None,
         });
-        let mut owner = Self::space_bound(server, space).await;
         match owner.call(request).await {
             (opcode, ResponseBody::EntityCreate(created))
                 if opcode == Opcode::EntityCreateResp.as_u16() =>
@@ -1020,8 +1066,24 @@ async fn act_as_reads_only_the_named_space() {
     let b_memory = svc.encode(SPACE_B, "space b keeps the red notebook").await;
     let a_subject = Conn::create_subject(&server, SPACE_A).await;
     let b_subject = Conn::create_subject(&server, SPACE_B).await;
-    let a_claim = Conn::claim(&server, SPACE_A, a_subject, "facts:keeps", "blue", a_memory).await;
-    let b_claim = Conn::claim(&server, SPACE_B, b_subject, "facts:keeps", "red", b_memory).await;
+    let a_claim = Conn::claim(
+        &server,
+        SPACE_A,
+        a_subject,
+        "tenant_read_edges:keeps",
+        "blue",
+        a_memory,
+    )
+    .await;
+    let b_claim = Conn::claim(
+        &server,
+        SPACE_B,
+        b_subject,
+        "tenant_read_edges:keeps",
+        "red",
+        b_memory,
+    )
+    .await;
 
     for (space, subject, memory, claim, foreign_claim, text) in [
         (
@@ -1082,7 +1144,15 @@ async fn every_read_of_an_uncreated_space_is_space_not_found() {
     svc.create_space(SPACE_A).await;
     let memory = svc.encode(SPACE_A, "a memory in a created space").await;
     let subject = Conn::create_subject(&server, SPACE_A).await;
-    let claim = Conn::claim(&server, SPACE_A, subject, "facts:keeps", "memory", memory).await;
+    let claim = Conn::claim(
+        &server,
+        SPACE_A,
+        subject,
+        "tenant_read_edges:keeps",
+        "memory",
+        memory,
+    )
+    .await;
 
     let missing = svc
         .refused(encode_request(
@@ -1129,7 +1199,15 @@ async fn statement_reads_of_unknown_and_sibling_ids() {
         .encode(SPACE_A, "the user drinks tea every morning")
         .await;
     let subject = Conn::create_subject(&server, SPACE_A).await;
-    let claim = Conn::claim(&server, SPACE_A, subject, "facts:likes", "tea", memory).await;
+    let claim = Conn::claim(
+        &server,
+        SPACE_A,
+        subject,
+        "tenant_read_edges:likes",
+        "tea",
+        memory,
+    )
+    .await;
 
     for unknown in [[0u8; 16], [0xEE; 16], *uuid::Uuid::now_v7().as_bytes()] {
         for follow in [false, true] {
@@ -1206,9 +1284,15 @@ async fn statement_list_pages_and_refuses_tampered_cursors() {
     let memory = svc.encode(SPACE_A, "the user keeps several facts").await;
     let subject = Conn::create_subject(&server, SPACE_A).await;
     let mut claims = HashSet::new();
-    for (index, predicate) in ["facts:a", "facts:b", "facts:c", "facts:d", "facts:e"]
-        .iter()
-        .enumerate()
+    for (index, predicate) in [
+        "tenant_read_edges:a",
+        "tenant_read_edges:b",
+        "tenant_read_edges:c",
+        "tenant_read_edges:d",
+        "tenant_read_edges:e",
+    ]
+    .iter()
+    .enumerate()
     {
         claims.insert(
             Conn::claim(
@@ -1224,7 +1308,15 @@ async fn statement_list_pages_and_refuses_tampered_cursors() {
     }
     let b_memory = svc.encode(SPACE_B, "space b keeps one fact").await;
     let b_subject = Conn::create_subject(&server, SPACE_B).await;
-    Conn::claim(&server, SPACE_B, b_subject, "facts:a", "value b", b_memory).await;
+    Conn::claim(
+        &server,
+        SPACE_B,
+        b_subject,
+        "tenant_read_edges:a",
+        "value b",
+        b_memory,
+    )
+    .await;
 
     for limit in [0, STATEMENT_LIST_MAX_LIMIT + 1] {
         assert_invalid(

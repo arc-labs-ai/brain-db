@@ -17,6 +17,7 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
 use brain_protocol::Frame;
+use brain_protocol::SchemaScope;
 use brain_protocol::{
     EntityCreateRequest, EntityGetRequest, EntityListRequest, EntityMergeRequest,
     EntityResolveRequest, EntityTombstoneRequest, EntityUnmergeRequest, EntityUpdateRequest,
@@ -32,7 +33,11 @@ mod support_harness;
 use support_harness::{start_with_real_keystore, Server};
 
 const FLAG_EOS: u8 = 1 << 7;
+/// `Person`'s entity-type id: the first type of the fixture vocabulary each
+/// test declares on a fresh store.
 const PERSON_TYPE_ID: u32 = 1;
+/// `Organization`'s entity-type id: the fixture vocabulary's second type.
+const ORGANIZATION_TYPE_ID: u32 = 2;
 
 // ---------------------------------------------------------------------------
 // Wire helpers (shared shape with entity_wire.rs).
@@ -159,6 +164,13 @@ async fn start_in_space() -> (Server, TcpStream) {
             if opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
         "SPACE_CREATE failed: {body:?}"
     );
+    let (_, body) = round_trip(
+        &mut client,
+        97,
+        support_harness::fixture_vocabulary_upload("test", SchemaScope::Space, None),
+    )
+    .await;
+    support_harness::assert_vocabulary_declared(&body);
     (server, client)
 }
 
@@ -487,7 +499,6 @@ async fn canonical_name_beats_a_longer_similar_name() {
 /// One canonical name identifies the same entity under both types.
 #[tokio::test(flavor = "current_thread")]
 async fn a_shared_name_across_types_resolves_to_one_entity() {
-    const ORGANIZATION_TYPE_ID: u32 = 2;
     let (server, mut client) = start_in_space().await;
 
     let entity_id = create_person(&mut client, 1, "Jordan").await;
