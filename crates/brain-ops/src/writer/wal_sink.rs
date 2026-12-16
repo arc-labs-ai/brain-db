@@ -315,6 +315,71 @@ impl ChannelWalSink {
     }
 }
 
+impl ChannelWalSink {
+    /// Hand `records` to the drain and return once it has taken them, in
+    /// order behind every batch sent before; the returned [`WalTicket`]
+    /// resolves with their LSNs once they are durable. A caller that
+    /// submits batch after batch from one task gets strictly increasing
+    /// LSNs in its own order, and its batches share whichever syncs they
+    /// reach. A full drain channel waits for room.
+    pub async fn submit_many(&self, records: Vec<WalRecord>) -> Result<WalTicket, WalSinkError> {
+        let (reply, durable) = flume::bounded(1);
+        if records.is_empty() {
+            let _ = reply.send(Ok(Vec::new()));
+        } else {
+            self.tx
+                .send_async(WalAppendMessage { records, reply })
+                .await
+                .map_err(|_| WalSinkError::Disconnected)?;
+        }
+        Ok(WalTicket {
+            durable,
+            outcome: None,
+        })
+    }
+}
+
+/// A submitted batch's durability: its LSNs in input order once every
+/// record is on stable storage, or why they never will be.
+pub struct WalTicket {
+    durable: flume::Receiver<Result<Vec<Lsn>, WalSinkError>>,
+    outcome: Option<Result<Vec<Lsn>, WalSinkError>>,
+}
+
+impl WalTicket {
+    /// Whether the outcome is known, without waiting.
+    pub fn is_settled(&mut self) -> bool {
+        if self.outcome.is_none() {
+            match self.durable.try_recv() {
+                Ok(outcome) => self.outcome = Some(outcome),
+                Err(flume::TryRecvError::Empty) => {}
+                Err(flume::TryRecvError::Disconnected) => {
+                    self.outcome = Some(Err(WalSinkError::Disconnected));
+                }
+            }
+        }
+        self.outcome.is_some()
+    }
+
+    /// Wait until the outcome is known. Dropping the wait loses nothing.
+    pub async fn settled(&mut self) {
+        if self.outcome.is_none() {
+            self.outcome = Some(
+                self.durable
+                    .recv_async()
+                    .await
+                    .unwrap_or(Err(WalSinkError::Disconnected)),
+            );
+        }
+    }
+
+    /// The outcome, waiting for it if it is not yet known.
+    pub async fn outcome(mut self) -> Result<Vec<Lsn>, WalSinkError> {
+        self.settled().await;
+        self.outcome.unwrap_or(Err(WalSinkError::Disconnected))
+    }
+}
+
 impl WalSink for ChannelWalSink {
     fn append<'a>(
         &'a self,
@@ -518,6 +583,39 @@ mod tests {
         }
         assert_eq!(first.await.unwrap().unwrap(), 1);
         assert_eq!(second.await.unwrap().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn submitted_batches_reach_the_drain_in_order_and_settle_on_reply() {
+        let (sink, rx) = channel_wal_sink();
+        let mut first = sink
+            .submit_many(vec![sample_record(), sample_record()])
+            .await
+            .unwrap();
+        let second = sink.submit_many(vec![sample_record()]).await.unwrap();
+        assert!(
+            !first.is_settled(),
+            "nothing is durable before the drain replies"
+        );
+        let head = rx.recv_async().await.unwrap();
+        let next = rx.recv_async().await.unwrap();
+        assert_eq!((head.records.len(), next.records.len()), (2, 1));
+        next.reply.send(Ok(vec![Lsn(3)])).unwrap();
+        head.reply.send(Ok(vec![Lsn(1), Lsn(2)])).unwrap();
+        assert!(first.is_settled());
+        assert_eq!(first.outcome().await.unwrap(), vec![Lsn(1), Lsn(2)]);
+        assert_eq!(second.outcome().await.unwrap(), vec![Lsn(3)]);
+    }
+
+    #[tokio::test]
+    async fn a_ticket_whose_batch_is_dropped_unanswered_settles_disconnected() {
+        let (sink, rx) = channel_wal_sink();
+        let ticket = sink.submit_many(vec![sample_record()]).await.unwrap();
+        drop(rx.recv_async().await.unwrap());
+        assert!(matches!(
+            ticket.outcome().await,
+            Err(WalSinkError::Disconnected)
+        ));
     }
 
     #[tokio::test]

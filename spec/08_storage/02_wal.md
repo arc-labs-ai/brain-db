@@ -97,32 +97,23 @@ Detailed format is in § Record formats below.
 Appends reach the segment through one **group committer** task per shard, which owns the active `WalSegment`. Appenders enqueue records on a channel and await a per-call ack; the committer:
 
 1. Awaits the first record of a batch.
-2. Accumulates further records into the active segment's append buffer.
-3. Decides when to flush (group commit window, see below).
-4. Submits a `write_at` for the whole buffer, then an `fdatasync` — both through io_uring on this shard's executor.
-5. Once the kernel signals the `fdatasync` complete, every record in the batch is durable.
-6. Signals every pending ack with its LSN.
+2. Takes every record already queued behind it into the active segment's append buffer, without waiting for more (see below).
+3. Submits a `write_at` for the whole buffer, then an `fdatasync` — both through io_uring on this shard's executor.
+4. Once the kernel signals the `fdatasync` complete, every record in the batch is durable.
+5. Signals every pending ack with its LSN.
 
-Several appenders can be in flight at once on a shard, because the shard dispatches a bounded number of requests concurrently. They are not a contention problem: the committer owns the segment, and all of them live on the same single-threaded executor, so there is no cross-thread synchronization on the hot path.
+Several appenders can be in flight at once on a shard, because the shard dispatches many requests concurrently (its slice of the request share of available memory, `dispatch_permits_per_shard`). They are not a contention problem: the committer owns the segment, and all of them live on the same single-threaded executor, so there is no cross-thread synchronization on the hot path.
 
 Two producers reach the committer:
 
-- The **WAL-drain task**, which carries writer batches across the bounded channel that bridges the `Send + Sync` writer handle to the `!Sync` `Wal`. The drain is sequential, so writer LSNs are assigned in a single well-defined order.
+- The **WAL-drain task**, which carries writer and space-owner batches across the bounded channel that bridges the `Send + Sync` writer handle to the `!Sync` `Wal`. It enqueues each batch (`Wal::enqueue_many`) in channel order without waiting for its sync, so LSNs are assigned in a single well-defined order and batches from every space on the shard reach the same syncs. A second loop in the same task awaits each batch's durability in enqueue order — which is LSN order — and only then replies; no batch is answered before its records are durable.
 - The **checkpoint path**, which appends `CHECKPOINT_BEGIN` and `CHECKPOINT_END` directly.
 
 ### 8. Group commit
 
 Instead of a sync per record (slow), the WAL uses **group commit**: many records share a single `write_at` + `fdatasync` pair.
 
-The window is `GroupCommitConfig::commit_window`, **100 µs**, and the batch budget is `max_batch_bytes`, **60 KiB**, which flushes early when reached. Both are compiled-in defaults: `GroupCommitConfig` is not reachable from any config file, and a shard is spawned with `WalConfig::default()`.
-
-The trade-off:
-- Smaller window → lower latency per record, less batching, more fsync overhead.
-- Larger window → higher latency per record (waiting for window to close), but better fsync amortization.
-
-100 µs is meant to be short enough that a single record's latency is not dominated by waiting, and long enough to gather meaningful batches under load. Both are design intent: **no WAL percentile has been measured.**
-
-The batch budget does double duty: the shard's concurrent-dispatch bound is derived from it (`max_batch_bytes / 4 KiB`, floored at two — 15 at the default). That coupling is what makes the window reachable. A second appender has to be able to arrive while the first is waiting for durability, and the bound is set so the number that can arrive matches the number of records the batch has room for. Raising `max_batch_bytes` would widen both together — which requires a code change, since neither is configurable.
+There is no window and no batch cap. Each flush covers whatever was enqueued since the previous flush started: records that arrive while a sync runs queue on the channel and form the next flush, so the committer never waits for a batch to fill and a lone record syncs at once. What bounds a flush is what the shard admitted — the senders' byte budgets — and the device's sync time decides how much arrives during one. `brain_storage::wal::wal_syncs()` counts the flushes the process has completed.
 
 Detailed group-commit protocol is in § Durability below.
 
@@ -183,7 +174,7 @@ Brain trusts the kernel's sync semantics. Operators are responsible for using st
 
 ### 13. WAL throughput
 
-**No WAL throughput figure has been measured.** What bounds it is one `write_at` plus one `fdatasync` per batch, amortised across up to 60 KiB of records, on one shard's executor — so the ceiling is the device's sync rate times the mean batch size, and both are the deployment's.
+**No WAL throughput figure has been measured.** What bounds it is one `write_at` plus one `fdatasync` per batch, amortised across every record enqueued during the previous sync, on one shard's executor — so the ceiling is the device's sync rate times the mean batch size, and both are the deployment's.
 
 A tighter bound sits above the device: a shard admits at most 15 concurrent requests at the default batch budget (§8), so no more than that many writer batches can be inside one window regardless of offered load.
 
@@ -793,7 +784,7 @@ pub struct WalSegment {
 }
 ```
 
-The buffer has **no fixed capacity**; it grows as records are appended. What bounds it is the 60 KiB flush threshold (§4), not an allocation.
+The buffer has **no fixed capacity**; it grows as records are appended. What bounds it is what the shard admitted while the previous sync ran (§4), not an allocation.
 
 `append_record` serializes a record into the buffer and returns the bytes it contributed. It is pure in-memory and touches no disk.
 
@@ -806,27 +797,18 @@ Both are no-ops on an empty buffer.
 
 ### 4. Group commit timing
 
-Two triggers fire a group commit:
+A group commit fires as soon as the committer holds a record and no sync is running: it takes every record already queued and flushes them together. An idle shard holds nothing and waits on the submission channel; a lone record is flushed the moment it arrives.
 
-1. **Time-based:** once the *first* record of a batch has arrived, the committer waits up to `commit_window` — 100 µs — for more.
-2. **Size-based:** the buffer reaches `max_batch_bytes` — 60 KiB — and flushes immediately.
-
-Note the shape of the first trigger: the window opens on arrival, not on a repeating timer. An idle shard holds nothing and waits on the submission channel; a lone record's wait is bounded by the window, and a busy shard's window closes early on size.
-
-The ceiling on one shard is the dispatch bound: at most 15 requests can be in flight at the default batch budget (§8 under Overview), so a window can hold at most that many writer batches regardless of offered load.
-
-For very low-rate workloads every record syncs alone and group commit buys nothing, but the floor is one sync. For high-rate workloads it amortises one sync over many records.
-
-Neither value is configurable (§8 under Overview).
+For very low-rate workloads every record syncs alone and group commit buys nothing, but the floor is one sync. For high-rate workloads one sync covers everything that arrived during the previous one.
 
 ### 5. The latency floor
 
-Each record's wait is the window it sat in plus the device's sync time:
+Each record's wait is the remainder of the sync running when it arrived, plus its own flush's sync:
 
-- Waiting for the window to close: 0–100 µs, bounded by `commit_window`.
+- Waiting for the running sync: at most one sync.
 - The `write_at` + `fdatasync` pair: the device's.
 
-**No WAL latency percentile has been measured**, here or anywhere. The window is a bound Brain controls; the sync is not.
+**No WAL latency percentile has been measured** on deployment hardware.
 
 ### 6. Pre-allocation
 
@@ -864,7 +846,7 @@ A write batch that straddles a rollover therefore costs one extra sync: the drai
 For a single record:
 
 1. The record is enqueued on the committer's submission channel; the appender holds an `AppendHandle` backed by a one-shot ack channel.
-2. The committer, having taken the first record of a batch, waits up to 100 µs for more — or stops early at 60 KiB.
+2. The committer, having taken the first record of a batch, takes every record already queued behind it.
 3. `flush_durable`: one `write_at` for the whole batch, then one `fdatasync`.
 4. Every pending handle in the batch is signalled with its LSN.
 

@@ -1664,7 +1664,6 @@ mod tests {
                     WalConfig {
                         max_segment_bytes: 16 * 1024,
                         max_total_bytes: usize::MAX,
-                        ..WalConfig::default()
                     },
                 )
                 .await
@@ -2515,7 +2514,6 @@ mod tests {
         );
         let record_len = encode_record(0).encoded_len();
         let cfg = WalConfig {
-            group_commit: brain_storage::wal::group_commit::GroupCommitConfig::default(),
             max_segment_bytes: brain_storage::wal::segment::WAL_SEGMENT_HEADER_LEN + 2 * record_len,
             max_total_bytes: 2 * brain_storage::wal::segment::WAL_SEGMENT_HEADER_LEN,
         };

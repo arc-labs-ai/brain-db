@@ -92,7 +92,19 @@ pub const MAX_BRIDGE_WORKER_THREADS: usize = 2;
 /// still commits, it only shares its batch with fewer others.
 pub const WAL_RECORD_BUDGET_BYTES: usize = 4 * 1024;
 
-/// The group-commit batch budget a shard runs with when the operator sets
+/// Bytes one dispatched request is charged while it is in flight.
+///
+/// Measured on the space write fan-out harness: 512 concurrent 1,600-byte
+/// ENCODEs raised process RSS by 30 MiB over the idle server, about 60 KiB
+/// per request in flight (its decoded body, embedding, WAL record, response
+/// and task state). Sixty-four KiB rounds that up to a power of two.
+pub const REQUEST_DISPATCH_BYTES: u64 = 64 * 1024;
+
+/// The share of available memory, as a divisor, that requests in flight may
+/// hold across every shard.
+pub const REQUEST_DISPATCH_SHARE_DIVISOR: u64 = 16;
+
+/// The request-lane width budget a shard runs with when the operator sets
 /// none.
 ///
 /// Fifteen write records. The machine does not inform this figure: a shard is
@@ -495,12 +507,23 @@ pub struct MachineBounds {
     /// A pass that runs on the calling thread holds a blocking lane for its
     /// whole duration, so a shard may run as many as it has lanes.
     pub embed_passes_per_shard: usize,
-    /// Bytes the WAL group-commit batch accumulates before it flushes.
+    /// Write-record bytes the derivation request lane is sized against:
+    /// [`MachineBounds::requests_per_shard`] is this over
+    /// [`WAL_RECORD_BUDGET_BYTES`]. The WAL itself syncs whatever is queued
+    /// and caps no flush at it.
     pub wal_batch_bytes: usize,
-    /// Requests one shard admits and dispatches at once.
+    /// The request lane derivation fan-out, provider transports and tenant
+    /// call caps are sized against, per shard.
     pub requests_per_shard: usize,
-    /// Requests this process admits at once, across every shard.
+    /// [`MachineBounds::requests_per_shard`] across every shard.
     pub max_requests_in_flight: usize,
+    /// Requests one shard dispatches at once: its slice of the request share
+    /// of available memory at [`REQUEST_DISPATCH_BYTES`] each, never below
+    /// [`MachineBounds::requests_per_shard`].
+    pub dispatch_permits_per_shard: usize,
+    /// [`MachineBounds::dispatch_permits_per_shard`] across every shard: the
+    /// requests one connection may have in flight.
+    pub max_dispatched_requests: usize,
     /// Memories in one batched classifier forward pass. Never more than the
     /// micro-batch it is handed.
     pub classifier_batch: usize,
@@ -776,6 +799,24 @@ pub fn requests_per_shard_for(wal_batch_bytes: usize) -> usize {
     (wal_batch_bytes / WAL_RECORD_BUDGET_BYTES).max(2)
 }
 
+/// Requests one shard dispatches at once: its slice of
+/// `available_memory_bytes / REQUEST_DISPATCH_SHARE_DIVISOR` at
+/// [`REQUEST_DISPATCH_BYTES`] each. Memory that could not be sensed, or a
+/// slice that pays for fewer, lands on `floor`.
+#[must_use]
+pub fn dispatch_permits_for(
+    available_memory_bytes: Option<u64>,
+    shards: usize,
+    floor: usize,
+) -> usize {
+    let share = available_memory_bytes.map(|bytes| bytes / REQUEST_DISPATCH_SHARE_DIVISOR);
+    let per_shard = per_unit_share(share, shards, 0) / REQUEST_DISPATCH_BYTES;
+    usize::try_from(per_shard)
+        .unwrap_or(usize::MAX)
+        .max(floor)
+        .max(2)
+}
+
 /// Threads a process of `shards` shards runs when every runtime tier is on its
 /// floor.
 ///
@@ -862,6 +903,9 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
         .max(MIN_DERIVATION_BUDGET_BYTES)
         .max((shards as u64).saturating_mul(2 * PER_MEMORY_PREP_BYTES));
     let max_requests_in_flight = requests_per_shard.saturating_mul(shards);
+    let dispatch_permits_per_shard =
+        dispatch_permits_for(probe.available_memory_bytes, shards, requests_per_shard);
+    let max_dispatched_requests = dispatch_permits_per_shard.saturating_mul(shards);
     let derivation_preparation_bytes = (derivation_budget_bytes / 2 / shards as u64)
         .min(overrides.derivation_preparation_bytes.unwrap_or(u64::MAX))
         .max(PER_MEMORY_PREP_BYTES);
@@ -1020,6 +1064,8 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
         wal_batch_bytes,
         requests_per_shard,
         max_requests_in_flight,
+        dispatch_permits_per_shard,
+        max_dispatched_requests,
         classifier_batch: CLASSIFIER_GEMM_SATURATION.min(llm_fanout),
         llm_fanout,
         // A cycle must be able to launch at least one micro-batch, so the
@@ -1172,14 +1218,6 @@ pub fn check_descriptors(bounds: &MachineBounds) -> Result<(), DescriptorShortfa
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
-
-/// Fewest foreground jobs one space's write lane queues. One would turn every
-/// second writer to a space into a busy answer.
-const MIN_SPACE_LANE_DEPTH: usize = 2;
-
-/// Most foreground jobs one space's write lane queues, however wide the
-/// shard's request lane.
-const MAX_SPACE_LANE_DEPTH: usize = 64;
 
 /// Readers a space serves beyond the shard's request lane: the extractor's
 /// load, the link worker and the entity worker, with one to spare.
@@ -1337,7 +1375,6 @@ const _: () = assert!(
 /// at or above its floor, so a registry built from it always admits a space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SpaceRegistryBounds {
-    lane_depth: usize,
     lane_max_wait_ms: u64,
     read_capacity: usize,
     slot_cache_bytes: u64,
@@ -1352,13 +1389,6 @@ pub struct SpaceRegistryBounds {
 }
 
 impl SpaceRegistryBounds {
-    /// Foreground jobs one space's write lane queues. About half the shard's
-    /// request lane, so one hot space leaves the rest free for other spaces.
-    #[must_use]
-    pub fn lane_depth(&self) -> usize {
-        self.lane_depth
-    }
-
     /// Milliseconds a foreground write may wait in a space's lane before it is
     /// answered with backpressure.
     #[must_use]
@@ -1422,7 +1452,8 @@ impl SpaceRegistryBounds {
         self.cold_opens
     }
 
-    /// Requests that may wait for a cold open to finish. One lane's worth.
+    /// Requests that may wait for a cold open to finish: every request the
+    /// shard dispatches.
     #[must_use]
     pub fn open_waiters(&self) -> usize {
         self.open_waiters
@@ -1698,15 +1729,13 @@ pub fn space_registry_bounds(
         machine.segment_handle_fd_share,
     );
     let max_resident = slot.max_resident;
-    let lane_depth = (requests_in_flight / 2).clamp(MIN_SPACE_LANE_DEPTH, MAX_SPACE_LANE_DEPTH);
     SpaceRegistryBounds {
-        lane_depth,
         lane_max_wait_ms: SPACE_LANE_MAX_WAIT_MS,
         read_capacity: requests_in_flight.saturating_add(SPACE_BACKGROUND_READERS),
         slot_cache_bytes: slot.slot_cache_bytes,
         max_resident,
         cold_opens: SPACE_COLD_OPENS,
-        open_waiters: lane_depth,
+        open_waiters: requests_in_flight.max(1),
         max_faulted: MAX_FAULTED_SPACES,
         read_keys_per_slot: SPACE_READ_KEYS_PER_SLOT,
         write_keys_per_slot: SPACE_WRITE_KEYS_PER_SLOT,
@@ -2715,6 +2744,8 @@ mod tests {
             "wal_batch_bytes",
             "requests_per_shard",
             "max_requests_in_flight",
+            "dispatch_permits_per_shard",
+            "max_dispatched_requests",
             "classifier_batch",
             "llm_fanout",
             "inflight_memories",
@@ -2753,7 +2784,7 @@ mod tests {
         }
         assert_eq!(
             json.as_object().expect("an object").len(),
-            46,
+            48,
             "a field added to the table must be added to the report"
         );
     }
@@ -2949,11 +2980,11 @@ mod tests {
 
     #[test]
     fn space_registry_the_default_lane_sizes_the_space_lane_and_readers() {
-        // Fifteen dispatch permits: a hot space may queue seven, and every
-        // permit plus the four background readers may read one space at once.
+        // Fifteen dispatch permits: every permit may wait for a cold open, and
+        // every permit plus the four background readers may read one space at
+        // once.
         let b = space_registry_at(GIB, requests_per_shard_for(DEFAULT_WAL_BATCH_BYTES));
-        assert_eq!(b.lane_depth(), 7);
-        assert_eq!(b.open_waiters(), 7);
+        assert_eq!(b.open_waiters(), 15);
         assert_eq!(b.read_capacity(), 19);
         assert_eq!(b.lane_max_wait_ms(), 2_000);
         assert_eq!(b.cold_opens(), 2);
@@ -2963,13 +2994,10 @@ mod tests {
     }
 
     #[test]
-    fn space_registry_lane_depth_is_held_between_its_floor_and_cap() {
-        assert_eq!(space_registry_at(GIB, 0).lane_depth(), 2);
-        assert_eq!(space_registry_at(GIB, 2).lane_depth(), 2);
-        assert_eq!(space_registry_at(GIB, 5).lane_depth(), 2);
-        assert_eq!(space_registry_at(GIB, 30).lane_depth(), 15);
-        assert_eq!(space_registry_at(GIB, 128).lane_depth(), 64);
-        assert_eq!(space_registry_at(GIB, 4096).lane_depth(), 64);
+    fn space_registry_waiters_and_readers_follow_the_dispatch_lane() {
+        assert_eq!(space_registry_at(GIB, 0).open_waiters(), 1);
+        assert_eq!(space_registry_at(GIB, 30).open_waiters(), 30);
+        assert_eq!(space_registry_at(GIB, 8192).open_waiters(), 8192);
         assert_eq!(space_registry_at(GIB, 0).read_capacity(), 4);
         assert_eq!(
             space_registry_at(GIB, usize::MAX).read_capacity(),
@@ -3010,16 +3038,36 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_permits_are_the_shards_slice_of_the_request_share_of_memory() {
+        // 8 GiB / 16 = 512 MiB for requests in flight, at 64 KiB each.
+        assert_eq!(dispatch_permits_for(Some(8 * GIB), 1, 15), 8192);
+        assert_eq!(dispatch_permits_for(Some(8 * GIB), 4, 15), 2048);
+        // Memory that could not be sensed, or too little, keeps the lane.
+        assert_eq!(dispatch_permits_for(None, 4, 15), 15);
+        assert_eq!(dispatch_permits_for(Some(16 * MIB), 1, 15), 16);
+        assert_eq!(dispatch_permits_for(Some(MIB), 1, 15), 15);
+        assert_eq!(dispatch_permits_for(None, 1, 0), 2);
+        let resolved = resolve(&probe(8 * GIB, 4, 4), &Overrides::default());
+        assert_eq!(
+            resolved.dispatch_permits_per_shard,
+            dispatch_permits_for(Some(8 * GIB), 4, resolved.requests_per_shard)
+        );
+        assert_eq!(
+            resolved.max_dispatched_requests,
+            resolved.dispatch_permits_per_shard * 4
+        );
+    }
+
+    #[test]
     fn space_registry_map_entries_counts_every_kind_of_entry() {
         let b = space_registry_at(GIB, 15);
-        assert_eq!(b.map_entries(), 50 + 2 + 7 + 16);
+        assert_eq!(b.map_entries(), 50 + 2 + 15 + 16);
     }
 
     #[test]
     fn space_registry_reports_every_field() {
         let json = serde_json::to_value(space_registry_at(GIB, 15)).expect("bounds serialize");
         for field in [
-            "lane_depth",
             "lane_max_wait_ms",
             "read_capacity",
             "slot_cache_bytes",
@@ -3036,7 +3084,7 @@ mod tests {
         }
         assert_eq!(
             json.as_object().expect("an object").len(),
-            12,
+            11,
             "a field added to the registry bounds must be added to the report"
         );
     }
@@ -3275,7 +3323,7 @@ mod tests {
             assert!(b.segment_handles_per_slot() >= 1, "{at}");
             assert!(b.segment_index_bytes_per_slot() > 0, "{at}");
             assert!(b.slot_cache_bytes() > 0, "{at}");
-            assert!(b.lane_depth() >= 1, "{at}");
+            assert!(b.open_waiters() >= 1, "{at}");
             assert!(b.read_capacity() >= 1, "{at}");
         }
         let unsensed = space_registry_at(0, 0);

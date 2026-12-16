@@ -2,9 +2,11 @@
 //!
 //! A space's lane hands its driver every write queued behind the one it
 //! starts that may share its turn. Those writes are staged in admission
-//! order under one hold of the space's writer, their records are logged in
-//! one append that syncs once, and they are applied in LSN order, which is
-//! their admission order.
+//! order under one hold of the space's writer, their records are submitted
+//! to the log in one batch, and they are applied in LSN order, which is
+//! their admission order. A group whose writes may share a turn also shares
+//! the write pipeline with the groups still in flight ahead of it, as long
+//! as none of its writes names their requests or content.
 //!
 //! Only native ENCODEs and their content probes share a turn, and only when
 //! no two of them name the same request or the same content: staging each
@@ -36,7 +38,7 @@ impl TurnFacts {
 
     /// Whether staging one of the two could read the other's pending
     /// effect.
-    fn overlaps(&self, other: &Self) -> bool {
+    pub fn overlaps(&self, other: &Self) -> bool {
         self.request_id == other.request_id || self.content_hash == other.content_hash
     }
 }
@@ -67,6 +69,12 @@ impl WriteGroup {
                 .as_ref()
                 .is_some_and(|member| !member.overlaps(candidate))
         })
+    }
+
+    /// Every write's turn facts when each of them may share a turn; `None`
+    /// when one of them runs alone.
+    pub fn turn_facts(&self) -> Option<Vec<TurnFacts>> {
+        self.facts.iter().copied().collect()
     }
 
     /// Take `next` into this group's turn, behind every write in it.

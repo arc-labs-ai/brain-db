@@ -21,6 +21,7 @@ use brain_ops::writer::{wal_map::space_encode_to_wal_payload, WalSinkError};
 use brain_ops::{OpError, OpsContext, RealWriterHandle, RequestCaller};
 use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::executor::ResidentSpaceUse;
+use brain_planner::executor::StampedEncode;
 use brain_protocol::ops::memory::{
     EncodeStageArtifact, EncodeTrace, EncodeTraceArtifacts, EncodeTraceDedup, EncodeTraceStage,
     EncodeTraceStageStatus,
@@ -63,6 +64,9 @@ pub enum EncodeWrite {
     Intent {
         intent: SpaceEncodeIntent,
         subject: Option<SubjectId>,
+        /// Whether it may share the pipeline, keyed on its request and its
+        /// request digest.
+        pipelined: bool,
     },
 }
 
@@ -622,7 +626,37 @@ impl SpaceOperations {
         let subject = authorize_encode(&caller, key.namespace(), &intent)?;
         self.submit(
             key,
-            EncodeWrite::Intent { intent, subject },
+            EncodeWrite::Intent {
+                intent,
+                subject,
+                pipelined: false,
+            },
+            JobClass::Foreground,
+            None,
+        )
+        .await
+        .and_then(EncodeAnswer::into_receipt)
+    }
+
+    /// As [`Self::persist_encode`], for an intent that may share the write
+    /// pipeline with the writes in flight.
+    #[cfg(test)]
+    pub async fn persist_pipelined_encode(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        intent: SpaceEncodeIntent,
+    ) -> Result<SpaceEncodeReceipt, OpError> {
+        caller.require(brain_metadata::api_keys::bits::ENCODE, "ENCODE")?;
+        require_scope(&caller)?;
+        let key = self.slot_key(&caller).await?;
+        let subject = authorize_encode(&caller, key.namespace(), &intent)?;
+        self.submit(
+            key,
+            EncodeWrite::Intent {
+                intent,
+                subject,
+                pipelined: true,
+            },
             JobClass::Foreground,
             None,
         )
@@ -658,7 +692,10 @@ impl EncodeWrite {
                 prepared.content_hash()?,
             )),
             #[cfg(test)]
-            Self::Intent { .. } => None,
+            Self::Intent {
+                intent, pipelined, ..
+            } => pipelined
+                .then(|| TurnFacts::new(intent.request_key().request_id(), *intent.request_hash())),
         }
     }
 
@@ -715,7 +752,9 @@ impl EncodeWrite {
                 stage_intent(ctx, &intent, subject, schema)
             }
             #[cfg(test)]
-            Self::Intent { intent, subject } => {
+            Self::Intent {
+                intent, subject, ..
+            } => {
                 let request = intent.request_key();
                 require_generation(ctx, request.identity())?;
                 if let Some(receipt) =
@@ -823,6 +862,81 @@ impl PendingEncode {
             Err(error) => {
                 tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space ENCODE needs replay reconciliation");
                 apply_failed(request_id, lsn)
+            }
+        }
+    }
+}
+
+impl PendingEncode {
+    /// Apply a run of synced ENCODEs, in LSN order, in one metadata commit,
+    /// each answered as [`Self::finish`] would answer it. When the run's
+    /// commit is refused nothing of it is applied, and each write is applied
+    /// alone instead, so the write that faults the space is the one that
+    /// would have faulted it alone; the writes behind it are answered
+    /// faulted unapplied and replay applies them in LSN order.
+    pub fn finish_run(
+        ctx: &LaneCtx<'_>,
+        run: Vec<(Self, Lsn)>,
+    ) -> Vec<(Effect, Result<AppliedEncode, OpError>)> {
+        if run.len() == 1 {
+            return run
+                .into_iter()
+                .map(|(pending, lsn)| pending.finish(ctx, Ok(lsn)))
+                .collect();
+        }
+        let committed = {
+            let stamped: Vec<_> = run
+                .iter()
+                .map(|(pending, lsn)| StampedEncode {
+                    lsn: *lsn,
+                    payload: &pending.payload,
+                    keys: &pending.keys,
+                    generation: pending.schema.generation,
+                })
+                .collect();
+            ctx.records()
+                .commit_stamped_encodes(ctx.placement(), &stamped)
+        };
+        match committed {
+            Ok(receipts) => {
+                ctx.measure_backlog();
+                run.into_iter()
+                    .zip(receipts)
+                    .map(|((pending, _), receipt)| {
+                        (
+                            Effect::Applied {
+                                lsn: receipt.lsn(),
+                                lexical: pending.lexical,
+                            },
+                            Ok(AppliedEncode::Inserted {
+                                receipt,
+                                schema_version: pending.schema.revision,
+                            }),
+                        )
+                    })
+                    .collect()
+            }
+            Err(error) => {
+                tracing::warn!(
+                    writes = run.len(),
+                    %error,
+                    "a run of synced space ENCODEs is applied one at a time"
+                );
+                let mut faulted = false;
+                run.into_iter()
+                    .map(|(pending, lsn)| {
+                        let outcome = if faulted {
+                            Err(WalSinkError::Internal(
+                                "a write logged ahead of this one failed to apply".into(),
+                            ))
+                        } else {
+                            Ok(lsn)
+                        };
+                        let finished = pending.finish(ctx, outcome);
+                        faulted |= matches!(finished.0, Effect::Faulted { .. });
+                        finished
+                    })
+                    .collect()
             }
         }
     }

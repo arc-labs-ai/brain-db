@@ -327,12 +327,11 @@ impl Generation {
             })
         }));
         let key = self.key;
-        let running = Arc::clone(&owner);
         owner.registry.continue_resident(
             key,
             &self.identity,
             LaneJob::Stats(work),
-            move |slot, job| Arc::clone(&running).run_lane_job(key, slot, job),
+            super::write_pipeline::WritePipelineStart::new(Arc::clone(&owner), key),
         )?;
         drop(owner);
         answer.await.map_err(|_| AttemptError::Unanswered)?

@@ -14,7 +14,7 @@ pub mod segment;
 #[allow(clippy::module_inception)]
 pub mod wal;
 
-pub use group_commit::{AppendHandle, CommitError, GroupCommitConfig, GroupCommitter};
+pub use group_commit::{wal_syncs, AppendHandle, CommitError, GroupCommitter};
 pub use kinds::{WalRecordKind, ALL_KINDS};
 pub use payload::{
     CheckpointBeginPayload, CheckpointEndPayload, EdgePayload, EmbeddingModelFp, EncodePayload,
@@ -34,4 +34,6 @@ pub use segment::{
     WalSegment, WalSegmentError, WAL_SEGMENT_HEADER_CRC_COVERAGE_END, WAL_SEGMENT_HEADER_LEN,
     WAL_SEGMENT_MAGIC,
 };
-pub use wal::{CheckpointBarrier, CheckpointFuture, Wal, WalConfig, WalError, WAL_MAX_TOTAL_BYTES};
+pub use wal::{
+    CheckpointBarrier, CheckpointFuture, Enqueued, Wal, WalConfig, WalError, WAL_MAX_TOTAL_BYTES,
+};

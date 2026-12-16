@@ -1180,15 +1180,7 @@ pub fn finish(
             }
         }
     };
-    if let Effect::Applied { lexical, .. } = &mut finished.effect {
-        let changes = derived_source_lexical_changes(ctx, lexical, restores_source);
-        match changes {
-            Ok(changes) => lexical.extend(changes),
-            Err(error) => {
-                tracing::warn!(%error, "derived source lexical changes could not be loaded")
-            }
-        }
-    }
+    add_derived_source_changes(ctx, &mut finished, restores_source);
     if let (Some((change, transition)), Effect::Applied { lexical, .. }) =
         (memory_change, &finished.effect)
     {
@@ -1199,6 +1191,48 @@ pub fn finish(
         change.finish(retired, matches!(transition, MemoryTransition::Invalidate));
     }
     finished
+}
+
+/// Apply a run of synced ENCODEs, in LSN order, in one metadata commit; see
+/// [`PendingEncode::finish_run`]. Blocking; never awaits.
+pub fn finish_encodes(
+    ctx: &LaneCtx<'_>,
+    run: Vec<(Box<PendingEncode>, LaneReply<EncodeAnswer>, Lsn)>,
+) -> Vec<Finished> {
+    let mut replies = Vec::with_capacity(run.len());
+    let encodes = run
+        .into_iter()
+        .map(|(pending, reply, lsn)| {
+            replies.push(reply);
+            (*pending, lsn)
+        })
+        .collect();
+    PendingEncode::finish_run(ctx, encodes)
+        .into_iter()
+        .zip(replies)
+        .map(|((effect, result), reply)| {
+            let mut finished = Finished {
+                effect,
+                answer: Answer(Reply::Encode(reply, Ok(EncodeAnswer::new(result)))),
+            };
+            add_derived_source_changes(ctx, &mut finished, false);
+            finished
+        })
+        .collect()
+}
+
+/// An applied write also invalidates the lexical documents derived from
+/// the sources it changed.
+fn add_derived_source_changes(ctx: &LaneCtx<'_>, finished: &mut Finished, restores_source: bool) {
+    if let Effect::Applied { lexical, .. } = &mut finished.effect {
+        let changes = derived_source_lexical_changes(ctx, lexical, restores_source);
+        match changes {
+            Ok(changes) => lexical.extend(changes),
+            Err(error) => {
+                tracing::warn!(%error, "derived source lexical changes could not be loaded")
+            }
+        }
+    }
 }
 
 fn derived_source_lexical_changes(

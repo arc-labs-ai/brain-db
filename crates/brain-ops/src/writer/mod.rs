@@ -1328,7 +1328,8 @@ pub mod wal_sink;
 
 pub use wal_sink::{
     channel_wal_sink, channel_wal_sink_with_capacity, ChannelWalSink, FailingWalSink, NoopWalSink,
-    RecordingWalSink, WalAppendMessage, WalSink, WalSinkError, DEFAULT_WAL_DRAIN_CAPACITY,
+    RecordingWalSink, WalAppendMessage, WalSink, WalSinkError, WalTicket,
+    DEFAULT_WAL_DRAIN_CAPACITY,
 };
 
 // ---------------------------------------------------------------------------

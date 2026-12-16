@@ -46,16 +46,17 @@ Durability is observed at step 2; visibility and the client's ack at step 4.
 ## 4. The admission bound
 
 The shard admits a bounded number of concurrent dispatches, held as permits:
+`MachineBounds::dispatch_permits_per_shard`, the shard's slice of a sixteenth of
+the available memory the process senses (its cgroup limit or the host's), at
+`REQUEST_DISPATCH_BYTES` per request.
 
-```rust
-fn max_in_flight_for_wal(cfg: &WalConfig) -> usize {
-    (cfg.group_commit.max_batch_bytes / WAL_RECORD_BUDGET_BYTES).max(2)
-}
-```
-
-The bound is derived, not configured separately. `WAL_RECORD_BUDGET_BYTES` is 4 KiB: the dominant write record is an `EncodePayload`, whose 384-element `f32` vector alone is 1536 bytes, plus memory text, the rkyv response payload, inline edges, a 32-byte header and a footer. One page sits comfortably above that floor and stays honest about the text.
-
-At the default 60 KiB batch budget the bound is **15**. The floor of two is the smallest bound that means anything: one would reproduce serial dispatch, zero would wedge the shard. Because the bound tracks the operator-tunable WAL configuration, widening the commit window and its batch budget gives the matching concurrency.
+The bound is derived from memory, not configured. `REQUEST_DISPATCH_BYTES` is
+64 KiB: 512 concurrent 1,600-byte ENCODEs raised the process's RSS by about
+30 MiB, some 60 KiB per request in flight (body, embedding, WAL record,
+response, task state). Memory that could not be sensed lands on the derivation
+lane's `requests_per_shard` (15 at the defaults), and the floor of two is the
+smallest bound that means anything. One connection may hold
+`max_dispatched_requests`, every shard's permits together, in flight.
 
 When every permit is out the shard parks on `recv_async()`. Requests stay in the channel and are served in arrival order; none is shed. Parking the receive also parks the shard's cheap requests (Ping, slot allocation, snapshot admin). That is deliberate: in-order service of a saturated shard is preferable to a second scheduling lane with unreasoned starvation behavior.
 
@@ -71,14 +72,39 @@ The writer is `Send + Sync` behind an `Arc`; the shard's `Wal` is `!Sync` (inter
 
 Default capacity is 1024 records. A full channel awaits a slot before the batch is enqueued, so backpressure propagates to the submitting request rather than growing without bound.
 
-The whole batch for one write crosses this boundary in a single hop, and the underlying WAL writes the records back-to-back, so the group committer can fold them into one `fdatasync`.
+The whole batch for one write crosses this boundary in a single hop. The drain
+enqueues each batch (`Wal::enqueue_many`) in channel order without waiting for
+its sync, so every batch on the shard — from any space — reaches whichever sync
+is next, and a second loop replies to each batch once it is durable, in LSN
+order.
+
+### 5.1 A space's write pipeline
+
+A space's lane driver does not wait for one write's sync before it stages the
+next. Native ENCODEs and their content probes are staged under the space's
+single writer and their records submitted to the drain as soon as the driver
+takes them; the driver then takes the next group. Once the oldest submitted
+group is durable the driver applies every durable group in LSN order, each run
+of consecutive ENCODEs in one redb transaction, then publishes and answers each
+write. A write is answered only after its record is durable and its owner
+commit landed (`../05_operations/02_write_pipeline.md` §17), and an earlier
+write never waits for a later one: each write is answered as soon as the
+groups up to its own are durable and applied.
+
+A write is staged without the effects of the writes still in flight, so one
+that names the request or the content of an in-flight write waits until they
+are applied; every other write kind waits until nothing is in flight and runs
+alone. Each write holds a reservation of its bytes against the shard's write
+budget from admission until its answer, which is the pipeline's backpressure.
+After a write faults the space, every write logged behind it is answered
+faulted without being applied, and replay applies them in LSN order.
 
 ## 6. Group commit
 
 The WAL's group committer owns the active segment and batches records from all concurrent appenders:
 
 1. Await the first record of a batch.
-2. Wait up to the commit window (100 µs default) for more, or until the buffer reaches `max_batch_bytes` (60 KiB default).
+2. Take every record already queued behind it, without waiting for more; records that arrive during the sync form the next batch.
 3. One `flush_durable` for the whole batch: `write_at` then `fdatasync`, both via io_uring on the shard's own executor.
 4. Signal every pending ack with its LSN.
 

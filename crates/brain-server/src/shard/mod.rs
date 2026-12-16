@@ -786,8 +786,10 @@ pub struct ShardSpawnConfig {
     /// read is the one boot-time scan that rebuilds the memory HNSW;
     /// every live vector is served from its pointer-selected sealed frame.
     arena_initial_capacity_slots: u64,
-    /// WAL configuration (group commit window, segment size limit, ...).
+    /// WAL configuration (segment size limit, retained-bytes threshold).
     wal_config: WalConfig,
+    /// Requests the shard dispatches at once.
+    dispatch_permits: usize,
     /// HNSW geometry + search knobs for this shard's vector index,
     /// ferried from `[hnsw]`. The section's defaults equal
     /// `IndexParams::default()`.
@@ -1350,6 +1352,7 @@ impl ShardSpawnConfig {
             data_dir: data_dir.into(),
             arena_initial_capacity_slots: DEFAULT_INITIAL_CAPACITY_SLOTS,
             wal_config: WalConfig::default(),
+            dispatch_permits: brain_core::bounds::active().dispatch_permits_per_shard,
             index_params: IndexParams::default(),
             pending_capacity: PendingCapacity::default(),
             maintenance_worker_configs: crate::config::WorkersConfig::default()
@@ -1432,7 +1435,8 @@ impl ShardSpawnConfig {
             total_shards: cfg.storage.shards(),
             data_dir: cfg.storage.data_dir.clone(),
             arena_initial_capacity_slots: DEFAULT_INITIAL_CAPACITY_SLOTS,
-            wal_config: wal_config_for(bounds, cfg.shard.wal_segment_size_bytes),
+            wal_config: wal_config_for(cfg.shard.wal_segment_size_bytes),
+            dispatch_permits: bounds.dispatch_permits_per_shard,
             index_params: cfg.hnsw.index_params(),
             pending_capacity,
             maintenance_worker_configs: cfg.workers.maintenance_worker_configs(),
@@ -5136,6 +5140,39 @@ impl WalReplyDisposition {
     }
 }
 
+/// A batch the WAL drain enqueued, waiting for its sync before its reply.
+struct EnqueuedBatch {
+    enqueued: Result<brain_storage::wal::Enqueued, WalSinkError>,
+    disposition: WalReplyDisposition,
+    reply: flume::Sender<Result<Vec<Lsn>, WalSinkError>>,
+}
+
+impl EnqueuedBatch {
+    /// Await the batch's durability, then reply.
+    async fn complete(self, watermark: &RedbCommittedWatermark) {
+        let outcome = match self.enqueued {
+            Ok(enqueued) => enqueued.durable().await.map_err(wal_sink_error),
+            Err(error) => Err(error),
+        };
+        self.disposition.complete(watermark, self.reply, outcome);
+    }
+}
+
+/// `From<WalError>` owns the classification: a latched WAL-broken fault
+/// becomes `StorageFaulted`, which the wire marks non-retryable. The detail
+/// is logged here because the client-facing message carries none of it.
+fn wal_sink_error(error: brain_storage::wal::WalError) -> WalSinkError {
+    let mapped = WalSinkError::from(error);
+    if let WalSinkError::StorageFaulted { detail } = &mapped {
+        tracing::error!(
+            detail = %detail,
+            "shard write-ahead log is terminally faulted; writes fail until this shard \
+             process is restarted"
+        );
+    }
+    mapped
+}
+
 /// Open the shard's data directory + arena, then launch its `LocalExecutor`
 /// on a dedicated OS thread.
 pub fn spawn_shard(
@@ -6289,47 +6326,55 @@ fn spawn_shard_with_bounds(
             // sound; the discipline is "drop the borrow before .await".
             let wal_cell = Rc::new(RefCell::new(Some(wal)));
 
-            // WAL drain task: forwards every record the writer's
-            // `ChannelWalSink` enqueues to the real `Wal::append`,
-            // replying with the assigned LSN over the per-call
-            // oneshot. Lives on this executor so it can share the
-            // `Rc<RefCell<Option<Wal>>>` with the main loop's
-            // `AppendWalRecord` handler — both serialise on the
-            // RefCell, and single-threaded scheduling means a
-            // `.await` inside the drain task doesn't conflict with
-            // the main loop's borrow.
+            // WAL drain task: takes every batch the writer's and the space
+            // owners' `ChannelWalSink`s send, in channel order, assigns its
+            // LSNs and hands it to the group committer without waiting for
+            // the sync, so batches from every space on this shard share
+            // whichever syncs they reach. A second loop in the same task
+            // awaits each batch's durability in the order the batches were
+            // enqueued, which is LSN order, and only then replies: no batch
+            // is answered before its records are on stable storage. The
+            // enqueue borrows the `Rc<RefCell<Option<Wal>>>` it shares with
+            // the main loop only while it assigns LSNs; it waits on a sync
+            // with that borrow held only across a segment rollover.
             //
             // Closing the channel requires both the writer and the resident
             // owner's sink handles to be released.
             let wal_cell_for_drain = wal_cell.clone();
             let redb_committed_watermark_for_drain = redb_committed_watermark.clone();
+            let redb_committed_watermark_for_acks = redb_committed_watermark.clone();
             let wal_drain = async move {
-                while let Ok(msg) = wal_drain_rx.recv_async().await {
-                    let disposition = WalReplyDisposition::for_records(&msg.records);
-                    let outcome = {
-                        let guard = wal_cell_for_drain.borrow();
-                        match guard.as_ref() {
-                            // `From<WalError>` owns the classification: a
-                            // latched WAL-broken fault becomes
-                            // `StorageFaulted`, which the wire marks
-                            // non-retryable. The detail is logged here because
-                            // the client-facing message carries none of it.
-                            Some(wal) => wal.append_many(msg.records).await.map_err(|e| {
-                                let mapped = WalSinkError::from(e);
-                                if let WalSinkError::StorageFaulted { detail } = &mapped {
-                                    tracing::error!(
-                                        detail = %detail,
-                                        "shard write-ahead log is terminally faulted; writes fail \
-                                         until this shard process is restarted"
-                                    );
+                // Unbounded: what it holds is bounded by the batches the
+                // senders' byte budgets admitted.
+                let (enqueued_tx, enqueued_rx) = flume::unbounded::<EnqueuedBatch>();
+                let enqueue = async move {
+                    while let Ok(msg) = wal_drain_rx.recv_async().await {
+                        let disposition = WalReplyDisposition::for_records(&msg.records);
+                        let enqueued = {
+                            let guard = wal_cell_for_drain.borrow();
+                            match guard.as_ref() {
+                                Some(wal) => {
+                                    wal.enqueue_many(msg.records).await.map_err(wal_sink_error)
                                 }
-                                mapped
-                            }),
-                            None => Err(WalSinkError::Disconnected),
+                                None => Err(WalSinkError::Disconnected),
+                            }
+                        };
+                        let batch = EnqueuedBatch {
+                            enqueued,
+                            disposition,
+                            reply: msg.reply,
+                        };
+                        if let Err(flume::SendError(batch)) = enqueued_tx.send(batch) {
+                            batch.complete(&redb_committed_watermark_for_drain).await;
                         }
-                    };
-                    disposition.complete(&redb_committed_watermark_for_drain, msg.reply, outcome);
-                }
+                    }
+                };
+                let acknowledge = async move {
+                    while let Ok(batch) = enqueued_rx.recv_async().await {
+                        batch.complete(&redb_committed_watermark_for_acks).await;
+                    }
+                };
+                futures_lite::future::zip(enqueue, acknowledge).await;
             };
             let __wal_drain_task = glommio::spawn_local(wal_drain.in_current_span());
 
@@ -6978,31 +7023,23 @@ fn spawn_shard_with_bounds(
 /// of a single batch; the point is to bound the wait, not to race it.
 const LEXICAL_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The WAL configuration a shard is spawned with.
-///
-/// The group-commit budget is the resolved one, so the lane this shard
-/// dispatches on is the `requests_per_shard` the process reports; the segment
-/// size is the operator's. A shard spawned without this ran the library
-/// defaults whatever the configuration said.
+/// The WAL configuration a shard is spawned with: the operator's segment
+/// size. A shard spawned without this ran the library default whatever the
+/// configuration said.
 #[must_use]
-pub fn wal_config_for(
-    bounds: &brain_core::bounds::MachineBounds,
-    segment_size_bytes: u64,
-) -> WalConfig {
-    let mut wal = WalConfig::default();
-    wal.group_commit.max_batch_bytes = bounds.wal_batch_bytes;
-    wal.max_segment_bytes = usize::try_from(segment_size_bytes).unwrap_or(usize::MAX);
-    wal
+pub fn wal_config_for(segment_size_bytes: u64) -> WalConfig {
+    WalConfig {
+        max_segment_bytes: usize::try_from(segment_size_bytes).unwrap_or(usize::MAX),
+        ..WalConfig::default()
+    }
 }
 
-/// Requests a shard spawned with `cfg` admits and dispatches at once.
-///
-/// Read from the shard's own group-commit budget, so a shard spawned with a
-/// budget of its own dispatches on the matching lane rather than on whatever
-/// the process resolved for the deployment.
+/// Requests a shard spawned with `cfg` dispatches at once: the resolved
+/// [`dispatch_permits_per_shard`](brain_core::bounds::MachineBounds::dispatch_permits_per_shard)
+/// unless the spawn set its own.
 #[must_use]
 pub fn requests_in_flight_for(cfg: &ShardSpawnConfig) -> usize {
-    brain_core::bounds::requests_per_shard_for(cfg.wal_config.group_commit.max_batch_bytes)
+    cfg.dispatch_permits
 }
 
 fn dispatch_permit_channel(capacity: usize) -> (Sender<()>, Receiver<()>) {
@@ -9912,58 +9949,14 @@ mod tests {
         assert!(matches!(out, Err(ShardError::Spawn(_))));
     }
 
-    /// The lane a shard dispatches on is read from the same rule the resolved
-    /// sizing table publishes as `requests_per_shard`, against the batch budget
-    /// the shard was actually spawned with. A shard reading a different rule
-    /// from the one the process reports is the defect this covers.
-    #[test]
-    fn wal_concurrency_bound_follows_group_commit_batch() {
-        use brain_core::bounds::requests_per_shard_for;
-
-        let cfg = WalConfig::default();
-        assert_eq!(requests_per_shard_for(cfg.group_commit.max_batch_bytes), 15);
-
-        let mut tiny = cfg;
-        tiny.group_commit.max_batch_bytes = 1;
-        assert_eq!(requests_per_shard_for(tiny.group_commit.max_batch_bytes), 2);
-
-        let mut doubled = cfg;
-        doubled.group_commit.max_batch_bytes *= 2;
-        assert_eq!(
-            requests_per_shard_for(doubled.group_commit.max_batch_bytes),
-            30
-        );
-    }
-
-    /// A shard is spawned with the resolved group-commit budget, so the lane it
-    /// dispatches on is the `requests_per_shard` the process reports. Until
-    /// this was assigned, every shard ran the library default whatever the
-    /// configuration said, and the lane was fifteen on every box.
-    /// A shard is spawned with the resolved group-commit budget, so the lane it
-    /// dispatches on is the `requests_per_shard` the process reports. Until
-    /// this was assigned, every shard ran the library default whatever the
-    /// configuration said, and the lane was fifteen on every box.
+    /// A shard spawned from the configuration dispatches as many requests at
+    /// once as the resolved table reports for one shard.
     #[test]
     fn a_spawned_shard_dispatches_on_the_lane_the_process_reports() {
-        let resolved = brain_core::bounds::resolve(
-            &brain_core::bounds::Probe::unconfigured(),
-            &brain_core::bounds::Overrides {
-                wal_batch_bytes: Some(brain_core::bounds::DEFAULT_WAL_BATCH_BYTES * 4),
-                ..brain_core::bounds::Overrides::default()
-            },
-        );
-        assert_eq!(resolved.requests_per_shard, 60);
-
-        let wal = wal_config_for(&resolved, 1u64 << 20);
-        assert_eq!(wal.group_commit.max_batch_bytes, resolved.wal_batch_bytes);
-        assert_ne!(
-            wal.group_commit.max_batch_bytes,
-            WalConfig::default().group_commit.max_batch_bytes,
-            "the resolved budget must displace the library default"
-        );
+        let cfg = ShardSpawnConfig::new("/tmp/brain-lane-test", stub_dispatcher());
         assert_eq!(
-            brain_core::bounds::requests_per_shard_for(wal.group_commit.max_batch_bytes),
-            resolved.requests_per_shard,
+            requests_in_flight_for(&cfg),
+            brain_core::bounds::active().dispatch_permits_per_shard
         );
     }
 
@@ -9971,13 +9964,9 @@ mod tests {
     /// at. `[shard].wal_segment_size_bytes` reached no shard before this.
     #[test]
     fn a_spawned_shard_rolls_over_at_the_configured_segment_size() {
-        let bounds = *brain_core::bounds::active();
-        assert_eq!(
-            wal_config_for(&bounds, 64 * 1024 * 1024).max_segment_bytes,
-            1 << 26
-        );
+        assert_eq!(wal_config_for(64 * 1024 * 1024).max_segment_bytes, 1 << 26);
         assert_ne!(
-            wal_config_for(&bounds, 64 * 1024 * 1024).max_segment_bytes,
+            wal_config_for(64 * 1024 * 1024).max_segment_bytes,
             WalConfig::default().max_segment_bytes,
             "the configured size must displace the library default"
         );
@@ -9990,26 +9979,6 @@ mod tests {
         assert_eq!(
             ExtractorSpawnConfig::default().batch_size,
             brain_core::bounds::active().llm_fanout
-        );
-    }
-
-    /// The lane a shard dispatches on follows the budget that shard was
-    /// spawned with, not a figure restated at the spawn site.
-    #[test]
-    fn the_lane_follows_the_budget_the_shard_was_spawned_with() {
-        let mut cfg = ShardSpawnConfig::new("/tmp/brain-lane-test", stub_dispatcher());
-
-        cfg.wal_config.group_commit.max_batch_bytes = 60 * 1024;
-        assert_eq!(requests_in_flight_for(&cfg), 15);
-
-        cfg.wal_config.group_commit.max_batch_bytes = 256 * 1024;
-        assert_eq!(requests_in_flight_for(&cfg), 64);
-
-        cfg.wal_config.group_commit.max_batch_bytes = 1;
-        assert_eq!(
-            requests_in_flight_for(&cfg),
-            2,
-            "one request reproduces serial dispatch and zero wedges the shard"
         );
     }
 

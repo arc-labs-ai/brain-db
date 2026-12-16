@@ -195,10 +195,11 @@ impl ConnectionLimits {
             outgoing_capacity: 256,
             max_connections: bounds.max_connections,
             max_connections_per_ip: 64,
-            // The requests this process admits across every shard. A
-            // connection allowed more would spawn op tasks that pin their
-            // bodies while no shard can reach for them.
-            max_concurrent_requests: u32::try_from(bounds.max_requests_in_flight)
+            // The requests every shard together dispatches, each shard its
+            // slice of the request share of available memory. A connection
+            // allowed more would spawn op tasks that pin their bodies while
+            // no shard can reach for them.
+            max_concurrent_requests: u32::try_from(bounds.max_dispatched_requests)
                 .unwrap_or(u32::MAX),
             max_concurrent_subscriptions: MAX_CONCURRENT_SUBSCRIPTIONS,
         }
@@ -1572,7 +1573,7 @@ mod tests {
         assert_eq!(at(0).1.max_connections, MIN_CONNECTIONS);
         assert_eq!(
             small.max_concurrent_requests as usize,
-            small_bounds.max_requests_in_flight
+            small_bounds.max_dispatched_requests
         );
     }
 
