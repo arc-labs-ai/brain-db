@@ -523,10 +523,13 @@ impl<'a> Scan<'a> {
             return Ok(None);
         }
         let time_source = if let Some(window) = self.operator.window() {
-            match posting.resolved_time()? {
-                Some((interval, _, source)) if interval.overlaps(&window) => Some(source),
-                _ => return Ok(None),
+            if !posting
+                .event_interval()?
+                .is_some_and(|interval| interval.overlaps(&window))
+            {
+                return Ok(None);
             }
+            posting.resolved_time()?.map(|(_, _, source)| source)
         } else {
             None
         };

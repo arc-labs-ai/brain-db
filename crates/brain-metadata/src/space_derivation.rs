@@ -147,8 +147,6 @@ pub enum SpaceDerivationInvalid {
     Event,
     #[error("invalid normalized lexical terms")]
     LexicalTerms,
-    #[error("invalid occurrence projection")]
-    Occurrence,
     #[error("invalid derived question")]
     Question,
     #[error("derivation requires a user namespace")]
@@ -454,7 +452,6 @@ impl ClaimRoles {
     }
 }
 
-pub const OCCURRENCE_DOCUMENT_PREDICATE: &str = "occurrence_record";
 pub const QUESTION_PREDICATE: &str = "answered_question";
 pub const RELATION_DOCUMENT_PREDICATE: &str = "relationship_document";
 pub const MAX_DERIVED_QUESTIONS: usize = 3;
@@ -620,7 +617,6 @@ pub struct DerivedStatement {
     event_at_unix_nanos: Option<u64>,
     roles: Option<ClaimRoles>,
     citation: Option<DerivedCitation>,
-    occurrence_span: Option<SourceSpan>,
     answer: Option<SourceSpan>,
 }
 
@@ -666,7 +662,6 @@ impl DerivedStatement {
             event_at_unix_nanos,
             roles: None,
             citation: None,
-            occurrence_span: None,
             answer: None,
         })
     }
@@ -687,45 +682,6 @@ impl DerivedStatement {
 
     pub fn answer_span(&self) -> Option<SourceSpan> {
         self.answer
-    }
-
-    pub fn occurrence_document(
-        id: StatementId,
-        assertion: &crate::OccurrenceAssertion,
-        turn: &str,
-        extractor: ExtractorId,
-    ) -> Result<Self, SpaceDerivationInvalid> {
-        let evidence = assertion
-            .evidence()
-            .text(turn)
-            .ok_or(SpaceDerivationInvalid::Occurrence)?;
-        let predicate = QualifiedName::parse("brain:occurrence_record")?;
-        let mut text = assertion.questions().join(" ");
-        if !text.is_empty() {
-            text.push(' ');
-        }
-        let summary = format!("{}: {evidence}", assertion.predicate());
-        let carry = MAX_DERIVED_TEXT_BYTES.saturating_sub(text.len());
-        text.push_str(&summary[..summary.floor_char_boundary(summary.len().min(carry))]);
-        let mut document = Self::new(
-            id,
-            StatementKind::Fact,
-            DerivedNode::Memory,
-            predicate,
-            DerivedObject::Text(text),
-            1.0,
-            extractor,
-            false,
-            None,
-        )?;
-        document.occurrence_span = Some(assertion.evidence());
-        Ok(document)
-    }
-
-    fn is_occurrence_document(&self) -> bool {
-        self.subject == DerivedNode::Memory
-            && self.predicate.namespace() == SYSTEM_SCHEMA_NAMESPACE
-            && self.predicate.name() == OCCURRENCE_DOCUMENT_PREDICATE
     }
 
     pub fn question(
@@ -961,24 +917,13 @@ impl DerivedGraph {
             ("entities", entities.len(), MAX_DERIVED_ENTITIES),
             (
                 "statements",
-                statements
-                    .iter()
-                    .filter(|s| s.answer.is_none() && !s.is_occurrence_document())
-                    .count(),
+                statements.iter().filter(|s| s.answer.is_none()).count(),
                 MAX_DERIVED_STATEMENTS,
             ),
             (
                 "questions",
                 statements.iter().filter(|s| s.answer.is_some()).count(),
                 MAX_DERIVED_QUESTIONS,
-            ),
-            (
-                "occurrence documents",
-                statements
-                    .iter()
-                    .filter(|s| s.is_occurrence_document())
-                    .count(),
-                crate::MAX_OCCURRENCE_RECORDS,
             ),
             ("relations", relations.len(), MAX_DERIVED_RELATIONS),
         ] {

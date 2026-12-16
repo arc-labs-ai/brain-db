@@ -54,16 +54,10 @@ mod space_claim;
 mod space_derivation;
 mod space_occurrence;
 pub use space_occurrence::{
-    event_postings, event_time_postings, forget_event_fact, forget_event_source,
-    has_occurrence_index, occurrence_distinct, occurrence_holder_dimensions,
-    occurrence_named_entity, occurrence_peers, occurrence_postings, occurrence_seeds,
-    occurrence_validity, publish_event, EventLookup, EventPosting, EventPostingCursor,
-    EventPostingPage, EventPostingStart, EventPostingTime, EventProjection, EventTimeSource,
-    EventWitness, OccurrenceAssertion, OccurrenceCandidate, OccurrenceCitation, OccurrenceKind,
-    OccurrenceLinkKind, OccurrenceModality, OccurrenceNumber, OccurrencePage, OccurrencePeer,
-    OccurrencePeers, OccurrencePolarity, OccurrencePosting, OccurrenceProjection, OccurrenceRole,
-    OccurrenceSeed, OccurrenceTime, OccurrenceValidity, PlanStatus, TemporalKind,
-    MAX_OCCURRENCE_LOOKUP, MAX_OCCURRENCE_RECORDS, MAX_OCCURRENCE_ROLES,
+    event_postings, event_time_postings, forget_event_fact, forget_event_source, publish_event,
+    EventLookup, EventPosting, EventPostingCursor, EventPostingPage, EventPostingStart,
+    EventPostingTime, EventProjection, EventTimeSource, EventWitness, OccurrenceProjection,
+    MAX_OCCURRENCE_LOOKUP, MAX_OCCURRENCE_RECORDS,
 };
 pub mod space_edit;
 mod space_encode_receipt;
@@ -291,8 +285,7 @@ pub use space_derivation::{
     read_failed_derivation_lsn, read_failed_derivation_receipt, read_space_search_documents,
     retraction_matches, CandidateRefusal, ClaimRoles, DerivedDocumentKind, DerivedDocumentPath,
     DerivedSearchDocument, ReceiptProjection, SourceSpan, TimePrecision, MAX_DERIVATION_CANDIDATES,
-    MAX_DERIVED_QUESTIONS, OCCURRENCE_DOCUMENT_PREDICATE, QUESTION_PREDICATE,
-    RELATION_DOCUMENT_PREDICATE,
+    MAX_DERIVED_QUESTIONS, QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
 };
 pub use space_encode_receipt::{
     insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,

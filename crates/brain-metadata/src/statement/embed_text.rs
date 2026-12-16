@@ -55,10 +55,7 @@ pub fn render_embed_text(
     let SubjectRef::Entity(subject_id) = s.subject else {
         if matches!(s.subject, SubjectRef::Memory(_))
             && predicate.namespace == crate::system_schema::SYSTEM_SCHEMA_NAMESPACE
-            && matches!(
-                predicate.name.as_str(),
-                crate::QUESTION_PREDICATE | crate::OCCURRENCE_DOCUMENT_PREDICATE
-            )
+            && predicate.name == crate::QUESTION_PREDICATE
         {
             if let StatementObject::Value(StatementValue::Text(text)) = &s.object {
                 return Ok(bound_embed_text(text, EMBED_TEXT_MAX_BYTES).to_owned());

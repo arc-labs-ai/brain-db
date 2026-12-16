@@ -1332,6 +1332,12 @@ impl EventPosting {
         self.member.time.authored_time()
     }
 
+    /// The interval the event-time index files this witness under: an
+    /// authored resolved time, or the known instant bounds of its assertion.
+    pub fn event_interval(&self) -> StorageResult<Option<EventInterval>> {
+        self.member.time.indexed_interval()
+    }
+
     pub const fn unresolved_reason(&self) -> Option<UnresolvedEventTimeReason> {
         match self.member.time {
             EventMemberTime::Authored(

@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 
+mod support_compose;
 mod support_derived;
 mod support_exchange;
 #[allow(dead_code, unused_imports)]
@@ -46,12 +47,13 @@ use support_derived::{Client, Space, Subscription, FLAG_EOS, POLL_DEADLINE};
 use support_harness::Server;
 use support_occurrence::{PREDICATE, SIBLING, SPACE, SUBJECT};
 
-const LEFT: &str = "Avery";
-const RIGHT: &str = "Blair";
-const PERSON: &str = "fixture:Person";
+const LEFT: &str = "A. Avery";
+const RIGHT: &str = "B. Blair";
 const VALUE: EventProjectionWire = EventProjectionWire::Value { schema_type: None };
 const EVENT_ID: EventProjectionWire = EventProjectionWire::EventId {};
+/// 2023-11-14T22:13:20Z: facts dated one second apart around it.
 const WINDOW_START: u64 = 1_700_000_000_000_000_000;
+const SECOND: u64 = 1_000_000_000;
 const IDLE_LEASE: Duration = Duration::from_secs(60);
 
 struct WireClient {
@@ -163,8 +165,15 @@ impl WireClient {
     }
 }
 
+/// The quoted text of lot `number`. Literal values order by their UTF-8 bytes.
+fn lot(number: u32) -> String {
+    format!("lot {number}")
+}
+
 enum Object<'a> {
-    Integer(i64),
+    /// A numbered lot, stored as its quoted text ([`lot`]).
+    Literal(u32),
+    /// A detected name, stored as its entity.
     Entity(&'a str),
 }
 
@@ -190,34 +199,30 @@ impl<'a> EventWriter<'a> {
         }
     }
 
+    /// Write `label: actor recorded object.`, its fact dated at the UTC
+    /// second `at` when given.
     async fn write(
         &mut self,
         label: &str,
         actor: &str,
         object: Object<'_>,
-        time: Option<u64>,
+        at: Option<&str>,
     ) -> EventWitnessWire {
-        let mut entities = vec![(actor, PERSON)];
         let object = match object {
-            Object::Integer(value) => value.to_string(),
-            Object::Entity(name) => {
-                entities.push((name, PERSON));
-                name.to_owned()
-            }
+            Object::Literal(value) => lot(value),
+            Object::Entity(name) => name.to_owned(),
         };
-        let text = format!("{label}: {actor} recorded {object}.");
-        let record = support_occurrence::record(
-            0,
-            &text,
-            "occurrence",
-            &[("actor", actor), ("theme", object.as_str())],
-        );
-        self.script.lock().expect("extraction fixture").insert(
-            text.clone(),
-            support_occurrence::payload(&entities, vec![record]),
-        );
+        let text = match at {
+            Some(at) => format!("{label}: {actor} recorded {object} at {at}."),
+            None => format!("{label}: {actor} recorded {object}."),
+        };
+        let fact = match at {
+            Some(at) => support_occurrence::dated_fact(&text, actor, &object, at),
+            None => support_occurrence::fact(&text, actor, &object),
+        };
+        support_occurrence::script(self.script, &text, vec![fact]);
         let memory =
-            support_exchange::encode(self.client, self.space, SUBJECT, 0, &text, time).await;
+            support_exchange::encode(self.client, self.space, SUBJECT, 0, &text, None).await;
         self.events.wait_for_extraction(&[memory]).await;
         EventWitnessWire {
             memory_id: memory.to_be_bytes(),
@@ -246,7 +251,7 @@ fn seed_over_budget(data: &Path, witness: EventWitnessWire, actor: EntityId) -> 
     };
     let span = seed
         .witness()
-        .check("budget: Avery recorded 10.")
+        .check("budget: A. Avery recorded lot 10.")
         .expect("validated seed citation");
     let txn = db.write_txn().expect("event fixture transaction");
     let scope = txn
@@ -340,13 +345,14 @@ fn sorted_witnesses(witnesses: &[EventWitnessWire]) -> Vec<EventWitnessWire> {
     sorted
 }
 
-fn assert_integers(rows: &[EventPageValueWire], expected: &[(i64, &[EventWitnessWire])]) {
+#[track_caller]
+fn assert_literals(rows: &[EventPageValueWire], expected: &[(&str, &[EventWitnessWire])]) {
     assert_eq!(rows.len(), expected.len(), "{rows:?}");
     for (row, (value, witnesses)) in rows.iter().zip(expected) {
         assert_eq!(
             row.value(),
             &EventValueWire::Scalar {
-                value: StatementValueWire::Integer(*value)
+                value: StatementValueWire::Text((*value).to_owned())
             }
         );
         assert_eq!(
@@ -356,6 +362,7 @@ fn assert_integers(rows: &[EventPageValueWire], expected: &[(i64, &[EventWitness
     }
 }
 
+#[track_caller]
 fn assert_same_rows(rows: &[EventPageValueWire], expected: &[EventPageValueWire]) {
     assert_eq!(rows.len(), expected.len());
     for (row, expected) in rows.iter().zip(expected) {
@@ -388,7 +395,7 @@ async fn check_controls(
     let passage = client
         .answer(RecallRequest {
             act_as: SPACE.act_as(SUBJECT),
-            ..support_exchange::request("original: Avery recorded 10.", 25)
+            ..support_exchange::request("original: A. Avery recorded lot 10", 25)
         })
         .await;
     assert_eq!(passage.shape, AnswerShapeWire::Passages);
@@ -445,17 +452,17 @@ async fn event_operators_return_distinct_values_with_evidence() {
     let data = tempfile::tempdir().expect("isolated event storage");
     let (provider, script) = support_occurrence::provider().await;
     let (server, mut writer) = support_occurrence::boot(data.path(), &provider).await;
-    writer.create_space(SIBLING, SUBJECT).await;
+    support_occurrence::create(&server, &mut writer, SIBLING).await;
     let budget_source = EventWriter::new(&server, &mut writer, &script, SIBLING)
         .await
-        .write("budget", LEFT, Object::Integer(10), None)
+        .write("budget", LEFT, Object::Literal(10), None)
         .await;
     let budget_actor = EntityId::from_bytes(writer.extracted_entity(SIBLING, LEFT).await.0);
     server.stop().await;
     let budget_predicate = seed_over_budget(data.path(), budget_source, budget_actor);
 
     let (server, mut writer) = support_occurrence::boot(data.path(), &provider).await;
-    writer.create_space(SPACE, SUBJECT).await;
+    support_occurrence::create(&server, &mut writer, SPACE).await;
     let credential = mint(&server);
     let mut native = WireClient::connect(&server, &credential.secret_bytes).await;
     let budget = EventOperandWire::new([budget_actor], [budget_predicate]).expect("budget operand");
@@ -469,39 +476,44 @@ async fn event_operators_return_distinct_values_with_evidence() {
     }
 
     let mut fixture = EventWriter::new(&server, &mut writer, &script, SPACE).await;
-    let mut expected = BTreeMap::new();
+    // Literal objects are stored as their quoted text, so values order by
+    // their UTF-8 bytes.
+    let mut expected: BTreeMap<String, Vec<EventWitnessWire>> = BTreeMap::new();
     for number in (10..=100).step_by(10) {
-        let time = match number {
-            10 => Some(WINDOW_START - 1),
-            20 => Some(WINDOW_START),
-            30 => Some(WINDOW_START + 1),
+        let at = match number {
+            10 => Some("2023-11-14T22:13:19Z"),
+            20 => Some("2023-11-14T22:13:20Z"),
+            30 => Some("2023-11-14T22:13:21Z"),
             _ => None,
         };
         let witness = fixture
-            .write("original", LEFT, Object::Integer(number), time)
+            .write("original", LEFT, Object::Literal(number), at)
             .await;
-        expected.insert(number, vec![witness]);
+        expected.insert(lot(number), vec![witness]);
     }
-    let original = expected[&10][0];
+    let original = expected[&lot(10)][0];
     let second = fixture
-        .write("réexamen", LEFT, Object::Integer(10), None)
+        .write("réexamen", LEFT, Object::Literal(10), None)
         .await;
-    expected.get_mut(&10).expect("first value").push(second);
+    expected
+        .get_mut(&lot(10))
+        .expect("first value")
+        .push(second);
     let right_ten = fixture
-        .write("other", RIGHT, Object::Integer(10), None)
+        .write("other", RIGHT, Object::Literal(10), None)
         .await;
     let right_thirty = fixture
-        .write("other", RIGHT, Object::Integer(30), None)
+        .write("other", RIGHT, Object::Literal(30), None)
         .await;
     fixture
-        .write("other", RIGHT, Object::Integer(110), None)
+        .write("other", RIGHT, Object::Literal(110), None)
         .await;
     let entity_witness = fixture
-        .write("other", RIGHT, Object::Entity("Cameron"), None)
+        .write("other", RIGHT, Object::Entity("C. Cameron"), None)
         .await;
     let (left_id, _) = fixture.client.extracted_entity(SPACE, LEFT).await;
     let (right_id, _) = fixture.client.extracted_entity(SPACE, RIGHT).await;
-    let (entity, entity_type) = fixture.client.extracted_entity(SPACE, "Cameron").await;
+    let (entity, entity_type) = fixture.client.extracted_entity(SPACE, "C. Cameron").await;
     let left_id = EntityId::from_bytes(left_id);
     let right = operand([EntityId::from_bytes(right_id)]);
     let missing_id = EntityId::from_bytes([0xf3; 16]);
@@ -513,9 +525,9 @@ async fn event_operators_return_distinct_values_with_evidence() {
     let baseline = full_page(native.event(SPACE, all.clone()).await);
     let expected_rows: Vec<_> = expected
         .iter()
-        .map(|(&n, witnesses)| (n, witnesses.as_slice()))
+        .map(|(value, witnesses)| (value.as_str(), witnesses.as_slice()))
         .collect();
-    assert_integers(&baseline, &expected_rows);
+    assert_literals(&baseline, &expected_rows);
     assert_same_rows(
         &full_page(native.event(SPACE, all.clone()).await),
         &baseline,
@@ -621,14 +633,17 @@ async fn event_operators_return_distinct_values_with_evidence() {
         page_size: Some(1),
     };
     let (first, cursor) = page(native.event(SPACE, intersection(&right, None)).await);
-    assert_integers(&first, &[(10, &[original, second, right_ten])]);
+    assert_literals(&first, &[(&lot(10), &[original, second, right_ten])]);
     let cursor = cursor.expect("second intersection value");
     let second_page = full_page(
         native
             .event(SPACE, intersection(&right, Some(cursor)))
             .await,
     );
-    assert_integers(&second_page, &[(30, &[expected[&30][0], right_thirty])]);
+    assert_literals(
+        &second_page,
+        &[(&lot(30), &[expected[&lot(30)][0], right_thirty])],
+    );
     assert!(full_page(native.event(SPACE, intersection(&absent, None)).await).is_empty());
 
     let window = |start, end| EventOperatorWire::TimeWindow {
@@ -640,26 +655,32 @@ async fn event_operators_return_distinct_values_with_evidence() {
     };
     let middle = full_page(
         native
-            .event(SPACE, window(WINDOW_START, WINDOW_START + 1))
+            .event(SPACE, window(WINDOW_START, WINDOW_START + SECOND))
             .await,
     );
-    assert_integers(&middle, &[(20, &expected[&20])]);
+    assert_literals(&middle, &[(&lot(20), &expected[&lot(20)])]);
     let wider = full_page(
         native
-            .event(SPACE, window(WINDOW_START - 1, WINDOW_START + 2))
+            .event(
+                SPACE,
+                window(WINDOW_START - SECOND, WINDOW_START + 2 * SECOND),
+            )
             .await,
     );
-    assert_integers(
+    assert_literals(
         &wider,
         &[
-            (10, &[original]),
-            (20, &expected[&20]),
-            (30, &expected[&30]),
+            (&lot(10), &[original]),
+            (&lot(20), &expected[&lot(20)]),
+            (&lot(30), &expected[&lot(30)]),
         ],
     );
     assert!(full_page(
         native
-            .event(SPACE, window(WINDOW_START + 2, WINDOW_START + 3))
+            .event(
+                SPACE,
+                window(WINDOW_START + 2 * SECOND, WINDOW_START + 3 * SECOND)
+            )
             .await
     )
     .is_empty());
@@ -671,22 +692,22 @@ async fn event_operators_return_distinct_values_with_evidence() {
     let resume = |cursor| list(&left, VALUE, 50, Some(cursor));
 
     let fresh_value = fixture
-        .write("later", LEFT, Object::Integer(25), None)
+        .write("later", LEFT, Object::Literal(25), None)
         .await;
     let fresh_witness = fixture
-        .write("later", LEFT, Object::Integer(30), None)
+        .write("later", LEFT, Object::Literal(30), None)
         .await;
-    expected.insert(25, vec![fresh_value]);
+    expected.insert(lot(25), vec![fresh_value]);
     expected
-        .get_mut(&30)
+        .get_mut(&lot(30))
         .expect("existing value")
         .push(fresh_witness);
     let current = full_page(native.event(SPACE, all.clone()).await);
-    assert_integers(
+    assert_literals(
         &current,
         &expected
             .iter()
-            .map(|(&n, w)| (n, w.as_slice()))
+            .map(|(value, w)| (value.as_str(), w.as_slice()))
             .collect::<Vec<_>>(),
     );
 
@@ -772,7 +793,7 @@ async fn event_operators_return_distinct_values_with_evidence() {
     revoked_client.finish().await;
 
     let (_, cursor) = page(native.event(SPACE, first_page.clone()).await);
-    let forgotten = expected.remove(&100).expect("witness after cursor")[0];
+    let forgotten = expected.remove(&lot(100)).expect("witness after cursor")[0];
     fixture
         .client
         .forget(SPACE, SUBJECT, u128::from_be_bytes(forgotten.memory_id))
@@ -785,11 +806,11 @@ async fn event_operators_return_distinct_values_with_evidence() {
         )
         .await;
     let after_forget = full_page(native.event(SPACE, all).await);
-    assert_integers(
+    assert_literals(
         &after_forget,
         &expected
             .iter()
-            .map(|(&n, w)| (n, w.as_slice()))
+            .map(|(value, w)| (value.as_str(), w.as_slice()))
             .collect::<Vec<_>>(),
     );
 

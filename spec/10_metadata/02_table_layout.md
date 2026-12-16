@@ -1103,26 +1103,17 @@ The records layout is initialized on fresh volumes.
 
 ### Occurrence projections
 
-Occurrence projections retain citation ranges, role bindings and temporal
-bounds for source validation. Forward and incoming link indexes record
-same-occurrence and revision edges. Revisions are ordered by validity start.
-
-The role index orders distinct canonical occurrences by entity, role,
-predicate, validity start and occurrence ID inside a generation. Membership
-rows identify the source assertions that support each posting. Source-ordered
-reverse keys drive withdrawal.
-
-The distinct index uses the holder entity, its role, the predicate and an
-optional object type as its dimension within a generation. Object types come
-from the extracted type set of the other bound entities. Occurrence members
-use canonical occurrence IDs. State members use the canonical IDs of the
-related entities. Each member retains its supporting generation-scoped
-assertion identities.
-A cited revision withdraws the superseded assertion's contribution. Removing
-the last such revision restores the contribution if its source survives.
-The stored counter and the member page are read from the same generation
-snapshot. A distinct page is complete only when it contains the entire
-dimension. Bounded posting and peer reads mark a consumed budget as incomplete.
+Two tables hold the entity occurrences of the active assertion sets.
+`assertion_occurrences_by_origin` maps namespace, space, source memory,
+derivation generation, assertion ordinal and witness position to the
+witnessed entity ID. It drives withdrawal on replacement, FORGET and
+supersession. `assertion_occurrences_by_entity` maps namespace, space,
+entity, origin and position to the witness's structural slot tag, absent for
+an attribution witness, and its citation: a source span, the creator or the
+primary audience. Republishing a set must reproduce identical rows; any
+difference is corruption. A lookup scans one entity's prefix in the exact
+space, skips witnesses whose source memory is not live and returns at most
+64 witnesses.
 
 ### Event posting time
 

@@ -1038,12 +1038,7 @@ impl ResidentRecall {
             req.confidence_threshold,
         )
         .read_at(now)
-        .with_occurrence_scope(
-            self.occurrence_names
-                .as_deref()
-                .map(|keys| keys as &dyn brain_metadata::NameTagKey),
-            req.as_of_record_time_unix_nanos,
-        )
+        .with_occurrence_as_of(req.as_of_record_time_unix_nanos)
         .with_salience_floor(req.salience_floor)
         .with_text(req.include_text)
         .with_statement_lanes(statement_lanes, self.planner_config.statement_candidates)

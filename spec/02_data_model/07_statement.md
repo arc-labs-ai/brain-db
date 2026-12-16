@@ -1135,23 +1135,18 @@ For a deployment with M statements, average evidence count N:
 
 `STATEMENTS_BY_EVIDENCE_TABLE`: ~32 bytes × N · M total. For 10M statements × 3 avg evidence: ~1 GB.
 
-### Occurrence assertions
+### Entity occurrences
 
-An occurrence assertion belongs to one generation and cites an immutable source
-turn and a local occurrence ID. The record kind distinguishes occurrences,
-states, preferences, plans and attributes. Each role keeps its own UTF-8 source
-range. Reporter, modality and polarity are separate from participant roles. A
-plan status describes the plan. Completion requires a sourced occurrence.
-Temporal values keep their kind, precision, raw phrase and reference turn.
-Their normalized bounds are optional. Numeric literals keep a decimal value,
-its unit when supplied, and the raw phrase.
-
-Adjacent assertions retain their source-local IDs even when their predicates
-and participants match. A same-occurrence link requires a cited prior turn
-in a different session, compatible predicate and time, and a shared resolved
-role. A single supported target supplies the canonical occurrence identity.
-A cited revision adds a validity boundary to the prior version while the prior
-assertion remains available for as-of lookup.
+An entity occurrence is a projection of one canonical assertion in a memory's
+active assertion set. Each role or circumstance filled by a grounded entity,
+and each attribution step naming one, yields a witness with the entity, its
+structural slot and its citation. Attribution witnesses have no slot. A
+witness belongs to the source memory, its derivation generation and the
+assertion ordinal. Replacing or removing the set, FORGET and supersession
+withdraw every witness the memory contributed. A lookup by entity returns
+witnesses whose source memory is live in the same exact space. Separate
+memories never share an occurrence; shared event identity follows the event
+rules below.
 
 ### Event identity, time and distinct values
 

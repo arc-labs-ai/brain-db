@@ -195,7 +195,6 @@ pub struct ExactRecallInputs<'a> {
     limits: RecallLimits,
     read_at_unix_nanos: u64,
     occurrence_as_of: Option<u64>,
-    occurrence_names: Option<&'a dyn brain_metadata::NameTagKey>,
     inventory_keys: Option<&'a dyn EntityKeys>,
     admits_mention: &'a dyn Fn(Option<SubjectId>, SessionId) -> bool,
     memory_retriever: Option<&'a dyn LexicalRetriever>,
@@ -268,7 +267,6 @@ impl<'a> ExactRecallInputs<'a> {
             limits: RecallLimits::default(),
             read_at_unix_nanos: 0,
             occurrence_as_of: None,
-            occurrence_names: None,
             inventory_keys: None,
             admits_mention: &|_, _| true,
             memory_retriever: None,
@@ -326,12 +324,8 @@ impl<'a> ExactRecallInputs<'a> {
         self
     }
 
-    pub fn with_occurrence_scope(
-        mut self,
-        names: Option<&'a dyn brain_metadata::NameTagKey>,
-        as_of: Option<u64>,
-    ) -> Self {
-        self.occurrence_names = names;
+    /// Read occurrences recorded at or before `as_of`, when given.
+    pub fn with_occurrence_as_of(mut self, as_of: Option<u64>) -> Self {
         self.occurrence_as_of = as_of;
         self
     }
