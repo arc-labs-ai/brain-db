@@ -100,6 +100,7 @@ mod assertion_projection;
 mod batch;
 mod documents;
 mod hype;
+mod hype_graph;
 mod receipts;
 mod requeue;
 pub use batch::{
@@ -114,6 +115,10 @@ pub use documents::{
 pub use hype::{
     hype_question_count, hype_vector_page, HypeCursor, HypeQuestion, HypeVector, HypeVectorPage,
     HypeVectorRow,
+};
+pub use hype_graph::{
+    cited_entity_names, entity_questions, source_question_entities, QuestionPosting,
+    MAX_QUESTIONS_PER_ENTITY, MAX_QUESTION_ENTITIES,
 };
 pub use receipts::{project_derivation_receipt, project_receipt, ReceiptProjection};
 pub use requeue::{

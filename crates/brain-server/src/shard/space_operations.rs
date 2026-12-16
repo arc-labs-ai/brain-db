@@ -81,6 +81,7 @@ mod encode;
 mod erasure;
 mod errors;
 mod history_expiry;
+mod hype_entities;
 mod payload_keys;
 mod reads;
 mod reasoning;

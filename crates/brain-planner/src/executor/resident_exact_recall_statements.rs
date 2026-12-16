@@ -321,6 +321,7 @@ impl LexicalStatementScorer<'_> {
 /// The snapshot and key access shared by all statement scorers in this recall.
 pub struct StatementScoreQuery<'a, 'snapshot> {
     cue: &'a str,
+    slots: &'a RecallSlots,
     record_time: u64,
     scope: RowScope,
     space: brain_core::SpaceId,
@@ -332,6 +333,10 @@ pub struct StatementScoreQuery<'a, 'snapshot> {
 impl StatementScoreQuery<'_, '_> {
     pub fn cue(&self) -> &str {
         self.cue
+    }
+    /// The cue's slots, with the entities its subjects resolved to.
+    pub fn slots(&self) -> &RecallSlots {
+        self.slots
     }
     pub fn record_time(&self) -> u64 {
         self.record_time
@@ -1012,6 +1017,7 @@ where
             let before = results[lane_at].candidates_read;
             let mut query = StatementScoreQuery {
                 cue: view.inputs.cue,
+                slots: view.slots,
                 record_time: view.record_time(lane),
                 scope: view.scope,
                 space: view.space.identity().space(),

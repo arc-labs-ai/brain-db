@@ -8,11 +8,13 @@
 //! `(namespace, space, source memory, document id)`, so a source's questions
 //! are replaced with its assertion set, erased with its documents when it is
 //! forgotten, and dropped with the generation. The derivation record carries
-//! the questions and their vectors, so WAL replay rebuilds both.
+//! the questions, their vectors and the entities each asks about, so WAL
+//! replay rebuilds all three. The questions' entity edges live in
+//! [`super::hype_graph`].
 
 use brain_core::nodes::assertion_derivation::{AnsweredQuestion, MAX_ANSWERED_QUESTIONS};
 use brain_core::nodes::statement::EvidenceSpan;
-use brain_core::{MemoryId, StatementId, SubjectId, VECTOR_DIM};
+use brain_core::{EntityId, MemoryId, StatementId, SubjectId, VECTOR_DIM};
 use brain_storage::SpaceIdentity;
 use redb::{
     ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction,
@@ -20,6 +22,7 @@ use redb::{
 use serde::{Deserialize, Serialize};
 
 use super::documents::{publish_document, withdraw_document};
+use super::hype_graph::{check_question_entities, link_question, unlink_source};
 use super::{
     open_source_row, seal_source_row, DerivedDocumentPath, DerivedSearchDocument, SourceSpan,
     SpaceDerivationCorruption, SpaceDerivationError, SpaceDerivationInvalid,
@@ -82,13 +85,14 @@ impl HypeVector {
     }
 }
 
-/// One question a memory answers, the source bytes that answer it and its
-/// embedding when one was made.
+/// One question a memory answers, the source bytes that answer it, its
+/// embedding when one was made and the in-space entities it asks about.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HypeQuestion {
     text: String,
     answer: SourceSpan,
     vector: Option<HypeVector>,
+    entities: Vec<EntityId>,
 }
 
 impl HypeQuestion {
@@ -101,11 +105,28 @@ impl HypeQuestion {
                 end: answer.end(),
             },
             vector,
+            entities: Vec::new(),
         }
+    }
+
+    /// The question asking about `entities`: at most
+    /// [`super::hype_graph::MAX_QUESTION_ENTITIES`], distinct.
+    pub fn with_entities(
+        mut self,
+        entities: Vec<EntityId>,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        check_question_entities(&entities)?;
+        self.entities = entities;
+        Ok(self)
     }
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// The in-space entities the question asks about.
+    pub fn entities(&self) -> &[EntityId] {
+        &self.entities
     }
 
     pub fn vector(&self) -> Option<&HypeVector> {
@@ -119,6 +140,7 @@ impl HypeQuestion {
         if self.text.trim() != self.text {
             return Err(SpaceDerivationInvalid::Question);
         }
+        check_question_entities(&self.entities)?;
         self.vector.as_ref().map_or(Ok(()), HypeVector::validate)
     }
 
@@ -208,8 +230,8 @@ fn source_range(scope: RowScope, source: MemoryId) -> std::ops::RangeInclusive<H
 
 /// Replaces the source's questions with `questions`: the prior questions'
 /// documents and vectors are withdrawn, then each question is published as a
-/// generated-question document answered by `text` and stored with its vector.
-/// Returns the published documents for lexical indexing.
+/// generated-question document answered by `text`, stored with its vector and
+/// linked to the entities it asks about. Returns the published documents for lexical indexing.
 #[allow(clippy::too_many_arguments)]
 pub fn replace_hype_questions(
     txn: &WriteTransaction,
@@ -268,12 +290,14 @@ pub fn replace_hype_questions(
         }
         row.extend_from_slice(&sealed);
         table.insert(key(scope, source, id), row.as_slice())?;
+        link_question(txn, scope, source, id, &question.entities)?;
         documents.push(document);
     }
     Ok(documents)
 }
 
-/// Erases the source's question vector rows and returns their document ids.
+/// Erases the source's question vector rows and entity edges and returns the
+/// questions' document ids.
 pub fn erase_hype_questions(
     txn: &WriteTransaction,
     scope: RowScope,
@@ -282,6 +306,7 @@ pub fn erase_hype_questions(
     if source.namespace() != scope.namespace() {
         return Ok(Vec::new());
     }
+    unlink_source(txn, scope, source)?;
     let mut table = txn.open_table(HYPE_QUESTIONS)?;
     let mut ids = Vec::new();
     for row in table.extract_if(source_range(scope, source), |_, _| true)? {

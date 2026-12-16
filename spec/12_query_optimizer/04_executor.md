@@ -71,6 +71,15 @@ FORGET removes the memory's questions from the resident set in the commit that
 erases their stored rows, so they stop scoring at once; a stale derivation never
 restores them. A retired generation releases its resident questions.
 
+The question-subject lane walks the answered-question graph from the cue's
+resolved subject entities: each entity reaches the questions that ask about it
+through the question-entity index (at most the lane's candidate share per
+entity), and each question reaches the memory that answers it. A question that
+asks about more of the cue's entities ranks first. Like the answered-question
+lane, it shares the statement allowance over the generated-question bucket and
+promotes only a live, visible source. Its trace rows use the statement-subject
+lane with the generated-question bucket.
+
 Sequential stages yield to other tasks at their await points. Where a stage
 fans out — several lanes, or several shards for a namespace-scoped recall — it
 joins the futures rather than awaiting them in turn.

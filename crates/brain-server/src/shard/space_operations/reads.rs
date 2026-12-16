@@ -681,7 +681,8 @@ impl SpaceOperations {
         })?;
         clock.mark(brain_protocol::receipt::Stage::Embed);
         let query = crate::request_traces::prepare_recall_trace(query?, request_id)
-            .with_statement_search(Arc::clone(&ctx.lexical_retriever));
+            .with_statement_search(Arc::clone(&ctx.lexical_retriever))
+            .with_question_subjects()?;
         deadline.check().map_err(OpError::RecallInterrupted)?;
         let key = self.slot_key(&caller).await?;
         let (published, reader) = if let Some(pinned) = pinned_reader {

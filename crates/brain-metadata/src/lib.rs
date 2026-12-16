@@ -299,8 +299,9 @@ pub use space_derivation::{
     MAX_DERIVED_QUESTIONS, QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
 };
 pub use space_derivation::{
-    hype_question_count, hype_vector_page, HypeCursor, HypeQuestion, HypeVector, HypeVectorPage,
-    HypeVectorRow,
+    cited_entity_names, entity_questions, hype_question_count, hype_vector_page,
+    source_question_entities, HypeCursor, HypeQuestion, HypeVector, HypeVectorPage, HypeVectorRow,
+    QuestionPosting, MAX_QUESTIONS_PER_ENTITY, MAX_QUESTION_ENTITIES,
 };
 pub use space_encode_receipt::{
     insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,
