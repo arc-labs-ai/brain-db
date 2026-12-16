@@ -214,7 +214,15 @@
           "type": "object",
           "properties": {
             "who": {
-              "type": "string"
+              "description": "Who states the fact: the creator's name for the creator's own statement, or the reported speaker. Use null when the creator states it and the creator is unknown; never write a placeholder.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "relayed_by": {
               "description": "Ordered relays after who, ending with the creator. Use a name for one relay or null for none.",
@@ -284,7 +292,7 @@
             },
             "name": {
               "type": "string",
-              "description": "The one identifiable referent the quoted words denote, written as its own name without the words around it, in the source language. Omit it for descriptions, abstractions and values. Examples: chat “Our team standup is at 9:30” → quote “Our team standup”, name “team standup”; clinical note “Patient's lisinopril was stopped” → quote “Patient's lisinopril”, name “lisinopril”; log “service auth-gateway restarted” → quote “service auth-gateway”, name “auth-gateway”; legal filing “Defendant Northwind Holdings filed” → quote “Defendant Northwind Holdings”, name “Northwind Holdings”."
+              "description": "The one identifiable referent the quoted words denote, written as its own name without the words around it, in the source language. A definite description of one particular individual the memory is about — a person, group, place, thing, agreement or event known by its role or kind — names it by the plainest noun phrase for that individual, without determiners or possessives, spelled the same way whenever it recurs. Omit it for generic or abstract descriptions, properties and values. Examples: chat “Our team standup is at 9:30” → quote “Our team standup”, name “team standup”; clinical note “Patient's lisinopril was stopped” → quote “Patient's lisinopril”, name “lisinopril”; log “service auth-gateway restarted” → quote “service auth-gateway”, name “auth-gateway”; legal filing “Defendant Northwind Holdings filed” → quote “Defendant Northwind Holdings”, name “Northwind Holdings”; court record “The defendant appealed” → quote “The defendant”, name “defendant”; ops note “this primary database failed over” → quote “this primary database”, name “primary database”."
             }
           },
           "required": [
@@ -317,7 +325,8 @@
               "type": "string"
             },
             "value": {
-              "type": "string"
+              "type": "string",
+              "description": "A filler the text implies but does not quote. For a participant, the name the memory itself uses for that referent; leave the role out when the memory names no one, and never write a placeholder or a note such as unknown, unspecified or inferred."
             }
           },
           "required": [

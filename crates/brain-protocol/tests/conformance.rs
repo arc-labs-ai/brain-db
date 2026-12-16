@@ -6448,6 +6448,11 @@ fn compose_refusals_and_admission_diagnostics_roundtrip_with_stable_wire_names()
             "time_year_from_reference",
             "facts[1].time.value",
         ),
+        (
+            AdmissionDiagnosticKind::UngroundedValue,
+            "ungrounded_value",
+            "facts[1].roles[0].value",
+        ),
     ] {
         let diagnostic = AdmissionDiagnosticView(AdmissionDiagnostic {
             ordinal: 2,

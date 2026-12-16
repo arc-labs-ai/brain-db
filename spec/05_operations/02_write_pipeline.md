@@ -1353,7 +1353,14 @@ Each stage uses that snapshot.
    and links. A role filler quoting words that denote one identifiable referent
    also carries the composer's `name` for that referent, without the
    surrounding words ("Our team standup" → `team standup`, "Patient's
-   lisinopril" → `lisinopril`), in any language. The same reply proposes up to
+   lisinopril" → `lisinopril`), in any language. A definite description of
+   one particular individual the memory is about is named by its plainest
+   noun phrase, spelled the same way whenever it recurs ("The defendant" →
+   `defendant`), so later memories that only describe the individual reach
+   the same entity. A participant the text implies without quoting carries
+   the name the memory uses for it; a participant the memory does not name
+   is left out, never filled with a placeholder or a note. `source.who` is
+   null for the creator's own statement when the creator is unknown. The same reply proposes up to
    three questions the memory answers, each with a verbatim answer quote
    (HyPE), and lists the proper names the memory mentions, each spelled exactly
    as written with a kind from the active referent labels (`name_kinds` in the
@@ -1364,7 +1371,17 @@ Each stage uses that snapshot.
 4. **Locate and validate** resolves exact quotes first and Unicode-normalized
    equivalents second. Missing or ambiguous quotes produce typed rejections.
    Schema, calendar, duration and modality checks run per fact. A repair of a
-   JSON-encoded field is recorded.
+   JSON-encoded field is recorded. A participant value given without a quote
+   (subject, object, recipient, participant, origin, destination or location)
+   stays uncited only when it names a source agent (creator, segment creator
+   or primary audience) or resolves a role the fact also quotes; one the
+   memory spells is cited at its first whole-word occurrence (inside the
+   fact's quote first, letter case aside); anything else names nothing the
+   source says and is left out with the repair `ungrounded_value` at
+   `facts[i].roles[j].value` ("Patient (inferred)", "unknown tenant"). A fact
+   with no relay is the creator's own statement: a null `who`, or one that is
+   no source agent and that the memory never spells, is attributed to the
+   creator whether or not the source context names the creator.
 5. **Recover uncovered mentions** makes one additional request when detections
    remain outside the evidence of the accepted facts. Results use the same
    validation and merge by evidence, predicate sense and fact fields.
@@ -1387,7 +1404,9 @@ Each stage uses that snapshot.
    At admission the owner also reaches entities the space already knows: a
    participant, place or qualifier value whose cited text is the name or an
    alias of exactly one live entity (or one this admission resolved) becomes
-   that entity, and inside each fact's quote the longest span of at most
+   that entity; a role whose finding or name did not resolve is bound the
+   same way by its cited text or its composer's name. Inside each fact's
+   quote the longest span of at most
    eight letter-or-digit runs that names such an entity, and that no filler
    of the fact already links, becomes a `referent` qualifier. Known-name
    matching never creates an entity.

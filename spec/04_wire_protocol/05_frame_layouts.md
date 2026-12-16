@@ -1106,7 +1106,9 @@ can be unavailable while compose and admission complete.
 
 When a role or circumstance quote cannot be located, the admission diagnostics
 carry `slot_quote_not_found` or `slot_quote_ambiguous` and the original quote
-field path. A surviving fact omits that filler. Losing a required filler
+field path. A participant value given without a quote that names nothing
+the memory or its source says carries `ungrounded_value` at
+`facts[i].roles[j].value`, and the fact omits that filler. Losing a required filler
 refuses the fact with the corresponding compose reason and path. A time quote
 that cannot be located gets the same diagnostic at `facts[i].time.quote`; the
 fact keeps its time without a citation.

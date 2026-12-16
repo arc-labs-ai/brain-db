@@ -8090,6 +8090,7 @@ mod tests {
 
     mod batch;
     mod corrections;
+    mod described_subjects;
     mod liveness;
     mod supersession;
 }

@@ -1169,12 +1169,9 @@ async fn check_view(
                 }
                 match (script.attribution.as_ref(), row.attribution()) {
                     (None, [attribution]) => {
-                        let expected = if case.script.source_context["creator"].is_string() {
-                            AttributionAgent::Creator
-                        } else {
-                            AttributionAgent::Literal("unknown creator".into())
-                        };
-                        assert_eq!(attribution.agent, expected);
+                        // The creator states the fact, named in the source
+                        // context or not.
+                        assert_eq!(attribution.agent, AttributionAgent::Creator);
                         assert_eq!(attribution.basis, AttributionBasis::Stated);
                         assert_eq!(attribution.span, None);
                     }

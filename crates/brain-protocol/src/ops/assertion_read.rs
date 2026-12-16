@@ -1258,6 +1258,7 @@ enum AdmissionDiagnosticKindCodec {
     TimeActualAfterCreatedAt,
     TimeUnsplitRange,
     TimeYearFromReference,
+    UngroundedValue,
 }
 
 /// Native provenance and creation time carried separately from memory text.
