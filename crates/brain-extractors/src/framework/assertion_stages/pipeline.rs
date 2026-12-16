@@ -17,6 +17,7 @@ use super::{
 };
 
 mod ground;
+mod identity;
 
 const ORDINAL_STRIDE: u32 = MAX_DERIVATION_CANDIDATES as u32;
 

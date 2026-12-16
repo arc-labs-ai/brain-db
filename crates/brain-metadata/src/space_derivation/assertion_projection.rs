@@ -287,6 +287,7 @@ fn project_predicate(
         .relation
         .zip(subject)
         .zip(object.and_then(entity))
+        .filter(|((_, from), to)| from != to)
         .map(|((relation, from), to)| EdgeEffect {
             ordinal: None,
             relation: ProjectedRelation::Declared(relation.relation_type),
@@ -301,7 +302,7 @@ fn project_predicate(
     edges.splice(0..0, declared);
     let statement = subject
         .zip(object)
-        .and_then(|(subject, object)| Some((subject, statement_object(object, text)?)))
+        .and_then(|(subject, object)| Some((subject, object_about(subject, object, text)?)))
         .map(|(subject, object)| StatementEffect {
             subject,
             predicate: ProjectedPredicate::Declared(predicate.id),
@@ -335,7 +336,7 @@ fn project_open(
     };
     let object = slot_filler(assertion, StructuralSlot::Object);
     let statement = if assertion.property().is_some() {
-        property_value(assertion, object, text).map(|object| StatementEffect {
+        property_value(assertion, subject, object, text).map(|object| StatementEffect {
             subject,
             predicate: ProjectedPredicate::Property,
             object,
@@ -343,7 +344,7 @@ fn project_open(
         })
     } else {
         match object {
-            Some(object) => statement_object(object, text),
+            Some(object) => object_about(subject, object, text),
             None => cited_time(assertion),
         }
         .map(|object| StatementEffect {
@@ -392,12 +393,13 @@ fn related_edges(
 /// - Chat "Our standup is at 9:30" (property `start time`) → `T09:30`.
 fn property_value(
     assertion: &Assertion,
+    subject: EntityId,
     object: Option<&CitedValue>,
     text: &str,
 ) -> Option<StatementObject> {
     if let Some(value) = object.and_then(|object| match &object.value {
         Value::Quantity(quantity) => Some(quantity_text(quantity)),
-        _ => statement_object(object, text),
+        _ => object_about(subject, object, text),
     }) {
         return Some(value);
     }
@@ -461,6 +463,21 @@ fn projected_filler<'a>(slot: impl Iterator<Item = &'a CitedValue>) -> Option<&'
         (Value::Literal(_), _) => 1,
         _ => 3,
     })
+}
+
+/// A statement never relates an entity to itself: an object that is the
+/// subject's own entity reads as the words the fact cites for it, the name a
+/// naming fact gives its subject ("Leah's bakery is called Rise and Crumb" →
+/// name "Rise and Crumb"); such an object citing no words gives no value.
+fn object_about(subject: EntityId, object: &CitedValue, text: &str) -> Option<StatementObject> {
+    match (&object.value, object.citation) {
+        (Value::Entity { id, .. }, Citation::Span(span)) if *id == subject => span
+            .slice(text)
+            .ok()
+            .map(|cited| StatementObject::Value(StatementValue::Text(cited.to_owned()))),
+        (Value::Entity { id, .. }, _) if *id == subject => None,
+        _ => statement_object(object, text),
+    }
 }
 
 /// A quantity object reads as its cited source text ("420 EUR", "37.5 C").
