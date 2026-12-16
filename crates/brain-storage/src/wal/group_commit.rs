@@ -10,9 +10,9 @@
 //! (`flume::bounded(1)`). The committer task:
 //!
 //! 1. Awaits the *first* record of each batch on the submission receiver.
-//! 2. Once a record arrives, waits up to [`GroupCommitConfig::commit_window`]
-//!    (default 100 µs) for more records — or until the buffer reaches
-//!    [`GroupCommitConfig::max_batch_bytes`] (default 60 KiB).
+//! 2. Takes every record already queued behind it, without waiting for more:
+//!    records that arrive while a flush runs form the next flush, so each
+//!    sync covers whatever was appended since the previous one started.
 //! 3. Calls [`WalSegment::flush_durable`] once for the whole batch.
 //! 4. Signals every pending ack with `Ok(lsn)` (or `Err(WalBroken)` on
 //!    failure).
@@ -28,12 +28,11 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use flume::{Receiver, Sender};
 use futures_lite::FutureExt;
 use glommio::spawn_local;
-use glommio::timer::sleep;
 
 use crate::wal::record::WalRecord;
 use crate::wal::segment::WalSegment;
@@ -42,24 +41,14 @@ use crate::wal::segment::WalSegment;
 // Public types.
 // ---------------------------------------------------------------------------
 
-/// Configuration for a [`GroupCommitter`].
-#[derive(Debug, Clone, Copy)]
-pub struct GroupCommitConfig {
-    /// Maximum time the committer waits for additional records once the
-    /// first record of a batch has arrived. Default: 100 µs.
-    pub commit_window: Duration,
-    /// Buffer-size threshold that triggers an early flush. Default:
-    /// 60 KiB.
-    pub max_batch_bytes: usize,
-}
+/// Durable flushes every committer in this process has completed: one
+/// `write_at` + `fdatasync` pair each, however many records it carried.
+static WAL_SYNCS: AtomicU64 = AtomicU64::new(0);
 
-impl Default for GroupCommitConfig {
-    fn default() -> Self {
-        Self {
-            commit_window: Duration::from_micros(100),
-            max_batch_bytes: 60 * 1024,
-        }
-    }
+/// Durable WAL flushes this process has completed, across every shard.
+#[must_use]
+pub fn wal_syncs() -> u64 {
+    WAL_SYNCS.load(Ordering::Relaxed)
 }
 
 /// Handle returned by [`GroupCommitter::append`]. Await [`Self::wait`]
@@ -165,13 +154,13 @@ pub struct GroupCommitter {
 impl GroupCommitter {
     /// Spawn the committer task on the current executor. Takes ownership
     /// of `segment`. **Must be called from inside a `glommio::LocalExecutor`.**
-    pub fn start(segment: WalSegment, config: GroupCommitConfig, fault: Rc<WalFault>) -> Self {
+    pub fn start(segment: WalSegment, fault: Rc<WalFault>) -> Self {
         let (submission_tx, submission_rx) = flume::unbounded::<Submission>();
         let (shutdown_tx, shutdown_rx) = flume::bounded::<()>(1);
         let (completion_tx, completion_rx) = flume::bounded::<Result<WalSegment, CommitError>>(1);
 
         spawn_local(async move {
-            let result = committer_loop(segment, submission_rx, shutdown_rx, config, fault).await;
+            let result = committer_loop(segment, submission_rx, shutdown_rx, fault).await;
             let _ = completion_tx.send(result);
         })
         .detach();
@@ -261,20 +250,16 @@ async fn committer_loop(
     mut segment: WalSegment,
     submission_rx: Receiver<Submission>,
     shutdown_rx: Receiver<()>,
-    config: GroupCommitConfig,
     fault: Rc<WalFault>,
 ) -> Result<WalSegment, CommitError> {
     let mut pending: Vec<PendingAck> = Vec::new();
     let mut shutdown_requested = false;
 
     loop {
-        // -----------------------------------------------------------------
-        // Step 1: receive the first submission (or shutdown).
-        // -----------------------------------------------------------------
+        // Step 1: wait for the first submission (or shutdown).
         let first = if shutdown_requested {
             submission_rx.try_recv().ok()
         } else {
-            // Race the submission queue against the shutdown signal.
             let sub_fut = submission_rx.recv_async();
             let shut_fut = shutdown_rx.recv_async();
             match sub_fut
@@ -291,98 +276,20 @@ async fn committer_loop(
                 }
             }
         };
-
-        let mut got_any = false;
         if let Some(first) = first {
-            handle_submission(
-                first,
-                &mut segment,
-                &mut pending,
-                fault.reason().as_ref(),
-                &fault,
-            );
-            got_any = true;
+            handle_submission(first, &mut segment, &mut pending, &fault);
         }
 
-        // -----------------------------------------------------------------
-        // Step 2: gather more records up to commit_window or size threshold.
-        // -----------------------------------------------------------------
-        if got_any && fault.reason().is_none() && !shutdown_requested {
-            // Drain submissions that are already waiting before considering
-            // the timer. An empty queue is a point-in-time fact: a sender
-            // that races this check remains queued and is handled by the next
-            // loop iteration, so it cannot be lost.
-            let mut found_waiting_submission = false;
-            while let Ok(sub) = submission_rx.try_recv() {
-                found_waiting_submission = true;
-                handle_submission(
-                    sub,
-                    &mut segment,
-                    &mut pending,
-                    fault.reason().as_ref(),
-                    &fault,
-                );
-                if segment.write_buf_len() >= config.max_batch_bytes {
-                    break;
-                }
-            }
-
-            // A quiet queue means there is no overlap to wait for. When
-            // overlap is present, retain the window so later submissions can
-            // join the same durable flush.
-            if found_waiting_submission && segment.write_buf_len() < config.max_batch_bytes {
-                // Race the timer against the submission stream. We re-arm the
-                // timer once per iteration relative to when we entered step 2,
-                // not per-record.
-                let timer_fut = sleep(config.commit_window);
-                futures_lite::pin!(timer_fut);
-
-                loop {
-                    if segment.write_buf_len() >= config.max_batch_bytes {
-                        break;
-                    }
-                    let sub_fut = submission_rx.recv_async();
-                    // futures_lite::FutureExt::or returns whichever future
-                    // completes first. The unit Future returned by sleep is
-                    // wrapped so its result type matches the submission recv.
-                    let timer_signal = async {
-                        (&mut timer_fut).await;
-                        Err::<Submission, flume::RecvError>(flume::RecvError::Disconnected)
-                    };
-                    match sub_fut.or(timer_signal).await {
-                        Ok(sub) => {
-                            handle_submission(
-                                sub,
-                                &mut segment,
-                                &mut pending,
-                                fault.reason().as_ref(),
-                                &fault,
-                            );
-                        }
-                        Err(_) => break, // timer fired or submission closed
-                    }
-                }
-            }
+        // Step 2: take every submission already queued. Records that arrive
+        // while the flush below runs queue up and form the next flush; the
+        // committer never waits for more to arrive. An empty queue is a
+        // point-in-time fact: a sender that races this check stays queued
+        // and is taken by the next iteration.
+        while let Ok(sub) = submission_rx.try_recv() {
+            handle_submission(sub, &mut segment, &mut pending, &fault);
         }
 
-        // -----------------------------------------------------------------
-        // Step 3: drain any remaining queued submissions on shutdown.
-        // -----------------------------------------------------------------
-        if shutdown_requested {
-            while let Ok(sub) = submission_rx.try_recv() {
-                handle_submission(
-                    sub,
-                    &mut segment,
-                    &mut pending,
-                    fault.reason().as_ref(),
-                    &fault,
-                );
-            }
-        }
-
-        // -----------------------------------------------------------------
-        // Step 4: flush + signal.
-        // -----------------------------------------------------------------
+        // Step 3: one write + sync for everything taken, then signal.
         if !pending.is_empty() {
             if let Some(reason) = fault.reason() {
                 for p in pending.drain(..) {
@@ -391,6 +298,7 @@ async fn committer_loop(
             } else {
                 match segment.flush_durable().await {
                     Ok(()) => {
+                        WAL_SYNCS.fetch_add(1, Ordering::Relaxed);
                         for p in pending.drain(..) {
                             let _ = p.ack_tx.send(Ok(p.lsn));
                         }
@@ -406,9 +314,7 @@ async fn committer_loop(
             }
         }
 
-        // -----------------------------------------------------------------
-        // Step 5: exit on shutdown when the queue is fully drained.
-        // -----------------------------------------------------------------
+        // Step 4: exit on shutdown when the queue is fully drained.
         if shutdown_requested && submission_rx.is_empty() {
             // The segment always returns so callers can close its descriptor;
             // the shared fault latch carries terminal durability failure.
@@ -421,12 +327,11 @@ fn handle_submission(
     sub: Submission,
     segment: &mut WalSegment,
     pending: &mut Vec<PendingAck>,
-    broken: Option<&String>,
     fault: &WalFault,
 ) {
     let Submission::Append { record, ack_tx } = sub;
-    if let Some(reason) = broken {
-        let _ = ack_tx.send(Err(CommitError::WalBroken(reason.clone())));
+    if let Some(reason) = fault.reason() {
+        let _ = ack_tx.send(Err(CommitError::WalBroken(reason)));
         return;
     }
     let lsn = record.lsn.raw();
@@ -538,11 +443,7 @@ mod tests {
         let path = segment_path(dir.path(), 0);
         glommio_run(move || async move {
             let seg = fresh_segment(path, 0, 1).await;
-            let committer = GroupCommitter::start(
-                seg,
-                GroupCommitConfig::default(),
-                std::rc::Rc::new(WalFault::new()),
-            );
+            let committer = GroupCommitter::start(seg, std::rc::Rc::new(WalFault::new()));
             let handle = committer.append(record(1)).unwrap();
             let lsn = handle.wait().await.unwrap();
             assert_eq!(lsn, 1);
@@ -562,11 +463,7 @@ mod tests {
         let path = segment_path(dir.path(), 0);
         glommio_run(move || async move {
             let seg = fresh_segment(path, 0, 1).await;
-            let committer = GroupCommitter::start(
-                seg,
-                GroupCommitConfig::default(),
-                std::rc::Rc::new(WalFault::new()),
-            );
+            let committer = GroupCommitter::start(seg, std::rc::Rc::new(WalFault::new()));
             for i in 1..=10u64 {
                 let h = committer.append(record(i)).unwrap();
                 assert_eq!(h.wait().await.unwrap(), i);
@@ -593,7 +490,6 @@ mod tests {
             let seg = fresh_segment(path, 0, 1).await;
             let committer = std::rc::Rc::new(GroupCommitter::start(
                 seg,
-                GroupCommitConfig::default(),
                 std::rc::Rc::new(WalFault::new()),
             ));
 
@@ -641,11 +537,7 @@ mod tests {
         let path = segment_path(dir.path(), 0);
         let flushes = glommio_run(move || async move {
             let seg = fresh_segment(path, 0, 1).await;
-            let committer = GroupCommitter::start(
-                seg,
-                GroupCommitConfig::default(),
-                std::rc::Rc::new(WalFault::new()),
-            );
+            let committer = GroupCommitter::start(seg, std::rc::Rc::new(WalFault::new()));
             let handles: Vec<_> = (1..=8)
                 .map(|lsn| committer.append(record(lsn)).unwrap())
                 .collect();
@@ -659,6 +551,36 @@ mod tests {
         assert_eq!(flushes, 1);
     }
 
+    #[test]
+    fn records_appended_during_a_flush_share_the_next_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = segment_path(dir.path(), 0);
+        let (flushes, syncs) = glommio_run(move || async move {
+            let before = wal_syncs();
+            let seg = fresh_segment(path, 0, 1).await;
+            let committer = GroupCommitter::start(seg, std::rc::Rc::new(WalFault::new()));
+            let first = committer.append(record(1)).unwrap();
+            // Let the committer take the first record and start its flush.
+            futures_lite::future::yield_now().await;
+            let rest: Vec<_> = (2..=64)
+                .map(|lsn| committer.append(record(lsn)).unwrap())
+                .collect();
+            assert_eq!(first.wait().await.unwrap(), 1);
+            for (expected, handle) in (2..=64).zip(rest) {
+                assert_eq!(handle.wait().await.unwrap(), expected);
+            }
+            let seg = committer.shutdown().await.unwrap();
+            seg.close().await.unwrap();
+            (
+                FLUSH_DURABLE_CALLS.with(|calls| calls.get()),
+                wal_syncs() - before,
+            )
+        });
+        assert!(flushes <= 2, "64 records took {flushes} flushes");
+        // The process-wide count also takes other tests' flushes.
+        assert!(syncs as usize >= flushes, "every flush is counted");
+    }
+
     // ----- Shutdown / Drop ----------------------------------------------
 
     #[test]
@@ -667,11 +589,7 @@ mod tests {
         let path = segment_path(dir.path(), 0);
         glommio_run(move || async move {
             let seg = fresh_segment(path, 0, 1).await;
-            let committer = GroupCommitter::start(
-                seg,
-                GroupCommitConfig::default(),
-                std::rc::Rc::new(WalFault::new()),
-            );
+            let committer = GroupCommitter::start(seg, std::rc::Rc::new(WalFault::new()));
             // Enqueue without awaiting; shutdown drains.
             let _h1 = committer.append(record(1)).unwrap();
             let _h2 = committer.append(record(2)).unwrap();
@@ -692,8 +610,7 @@ mod tests {
         glommio_run(move || async move {
             let fault = std::rc::Rc::new(WalFault::new());
             let seg0 = fresh_segment(path0, 0, 1).await;
-            let committer0 =
-                GroupCommitter::start(seg0, GroupCommitConfig::default(), fault.clone());
+            let committer0 = GroupCommitter::start(seg0, fault.clone());
             FAIL_NEXT_FLUSH_DURABLE.with(|fail| fail.set(true));
             let first = committer0.append(record(1)).unwrap().wait().await;
             assert!(matches!(first, Err(CommitError::WalBroken(_))));
@@ -701,8 +618,7 @@ mod tests {
             seg0.close().await.unwrap();
 
             let seg1 = fresh_segment(path1, 1, 2).await;
-            let committer1 =
-                GroupCommitter::start(seg1, GroupCommitConfig::default(), fault.clone());
+            let committer1 = GroupCommitter::start(seg1, fault.clone());
             let second = committer1.append(record(2)).unwrap().wait().await;
             assert!(matches!(second, Err(CommitError::WalBroken(_))));
             assert!(fault.is_latched());
@@ -717,11 +633,7 @@ mod tests {
         let path = segment_path(dir.path(), 0);
         glommio_run(move || async move {
             let seg = fresh_segment(path, 0, 1).await;
-            let mut committer = GroupCommitter::start(
-                seg,
-                GroupCommitConfig::default(),
-                std::rc::Rc::new(WalFault::new()),
-            );
+            let mut committer = GroupCommitter::start(seg, std::rc::Rc::new(WalFault::new()));
             // Manually drop the submission sender by setting to None — mimic
             // the post-shutdown state from inside append().
             committer.submission_tx = None;

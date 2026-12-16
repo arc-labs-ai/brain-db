@@ -1298,6 +1298,16 @@ impl ResidentMemorySnapshot<'_> {
     }
 }
 
+/// One synced ENCODE of a run [`ResidentSpaceUse::commit_stamped_encodes`]
+/// applies: its LSN, payload, the keys it is sealed under and the schema
+/// generation it was staged against.
+pub struct StampedEncode<'a> {
+    pub lsn: Lsn,
+    pub payload: &'a SpaceEncodePayload,
+    pub keys: &'a dyn SubjectDataKeys,
+    pub generation: SchemaGenerationId,
+}
+
 impl ResidentSpaceUse {
     fn check_search_row(
         &self,
@@ -1916,6 +1926,40 @@ impl ResidentSpaceUse {
         )?;
         txn.commit().map_err(MetadataDbError::from)?;
         Ok(receipt)
+    }
+
+    /// Apply a run of fresh ENCODEs, in LSN order, in one metadata commit.
+    /// Each is applied as [`Self::commit_stamped_encode`] would apply it
+    /// alone; a refusal of any one commits none of them.
+    pub fn commit_stamped_encodes(
+        &self,
+        active: SpacePlacement,
+        run: &[StampedEncode<'_>],
+    ) -> Result<Vec<SpaceEncodeReceipt>, ResidentSpaceRecordsError> {
+        let txn = self.owned_write_txn(active)?;
+        let current = txn
+            .open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)?
+            .get(())?
+            .map(|row| row.value().1);
+        let analyzer = postings::ProcessLexicalAnalyzer;
+        let mut receipts = Vec::with_capacity(run.len());
+        for encode in run {
+            if current != Some(*encode.generation.as_bytes()) {
+                return Err(SpaceRecordsError::SchemaGenerationMismatch.into());
+            }
+            let lexical = LexicalIndexing::new(&analyzer, encode.keys);
+            receipts.push(self.records.pin.write_space_encode(
+                &self.records.db,
+                &txn,
+                self.records.namespace,
+                encode.lsn,
+                encode.payload,
+                encode.keys,
+                Some(&lexical),
+            )?);
+        }
+        txn.commit().map_err(MetadataDbError::from)?;
+        Ok(receipts)
     }
 
     /// Apply a synced consolidation step in the held generation. Its memory,

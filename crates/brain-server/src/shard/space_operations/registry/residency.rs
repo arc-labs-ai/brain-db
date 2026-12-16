@@ -561,7 +561,11 @@ mod tests {
             bounds.write_budget_bytes(),
             WriteBudget::capacity_for(&machine)
         );
-        assert_eq!(bounds.open_waiters().get(), 7);
+        assert_eq!(
+            bounds.open_waiters().get(),
+            15,
+            "every dispatched request may wait"
+        );
         assert_eq!(bounds.lane_max_wait(), Duration::from_millis(2_000));
         assert_eq!(bounds.read_capacity().unwrap().get(), 19);
         assert_eq!(bounds.map_entries(), limits.map_entries());

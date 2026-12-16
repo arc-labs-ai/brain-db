@@ -38,13 +38,14 @@ glommio::spawn_local(async move {
 }).detach();
 ```
 
-A shard admits a bounded number of in-flight dispatches. The bound is derived
-from the WAL group-commit batch budget — `max_batch_bytes / WAL_RECORD_BUDGET_BYTES`,
-floored at 2, which is **15 at the shipped defaults** (60 KiB over a 4 KiB
-per-record budget) — so the number of requests allowed to overlap is the number
-whose records the committer can usefully fold into one `fdatasync`
-(`crates/brain-server/src/shard/mod.rs:4718,4725-4726`). Widening the commit window
-and its batch budget widens the concurrency with it.
+A shard admits a bounded number of in-flight dispatches,
+`MachineBounds::dispatch_permits_per_shard`: the shard's slice of a sixteenth of
+the available memory the process senses (cgroup limit or host memory), at
+`REQUEST_DISPATCH_BYTES` (64 KiB, the measured footprint of one in-flight
+ENCODE, rounded up) per request, never below `requests_per_shard`. Memory that
+could not be sensed lands on that floor. The WAL folds whatever these requests
+enqueue during one sync into the next, so concurrency is bounded by memory, not
+by a batch size.
 
 A permit is held until the dispatch has completely finished, so a saturated
 shard parks its receive loop and stops reading the request channel, which is

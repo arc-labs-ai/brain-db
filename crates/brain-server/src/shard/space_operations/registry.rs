@@ -73,7 +73,9 @@ pub use slot::{
     SlotRetirement, SpaceSlot,
 };
 pub use write_budget::WriteBudget;
-pub use write_lane::{Backpressure, JobClass, LaneAdmission, LaneWork, QueuedJob, WriteLane};
+pub use write_lane::{
+    Backpressure, JobClass, LaneAdmission, LaneRunner, LaneSeats, LaneWork, QueuedJob, WriteLane,
+};
 
 /// How long closing waits for the writes still running on lanes.
 const CLOSE_WAIT: Duration = Duration::from_secs(30);
@@ -123,6 +125,65 @@ impl<J: LaneWork> LaneWait<J> {
             Some(refusal) => Ok(Err(refusal.into())),
             None => answer.recv_async().await,
         }
+    }
+}
+
+/// What makes the runner a slot's lane driver runs its jobs through.
+pub trait LaneRunnerFactory<J: LaneWork>: 'static {
+    type Runner: LaneRunner<J>;
+
+    /// The runner for `slot`'s lane, for one driver's life.
+    fn runner(self, slot: Arc<Slot<J>>) -> Self::Runner;
+}
+
+/// A runner that runs each group through `run` and answers it before it
+/// takes the next.
+pub struct SlotSerialRunner<F, J: LaneWork> {
+    run: F,
+    slot: Arc<Slot<J>>,
+}
+
+impl<J, F, Fut> LaneRunnerFactory<J> for F
+where
+    J: LaneWork,
+    F: FnMut(Arc<Slot<J>>, J) -> Fut + 'static,
+    Fut: Future<Output = ()> + 'static,
+{
+    type Runner = SlotSerialRunner<F, J>;
+
+    fn runner(self, slot: Arc<Slot<J>>) -> Self::Runner {
+        SlotSerialRunner { run: self, slot }
+    }
+}
+
+impl<J, F, Fut> LaneRunner<J> for SlotSerialRunner<F, J>
+where
+    J: LaneWork,
+    F: FnMut(Arc<Slot<J>>, J) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    fn start(&mut self, job: J, seats: LaneSeats) -> impl Future<Output = ()> {
+        let run = (self.run)(Arc::clone(&self.slot), job);
+        async move {
+            run.await;
+            drop(seats);
+        }
+    }
+
+    fn unsettled(&self) -> bool {
+        false
+    }
+
+    fn settleable(&mut self) -> bool {
+        false
+    }
+
+    fn until_settleable(&mut self) -> impl Future<Output = ()> {
+        std::future::pending()
+    }
+
+    fn settle(&mut self) -> impl Future<Output = ()> {
+        std::future::ready(())
     }
 }
 
@@ -531,7 +592,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// past it. The job waits in the lane at most until `deadline` or the
     /// lane's own limit, whichever comes first; the caller awaits its answer
     /// through the returned [`LaneWait`].
-    pub async fn submit<F, Fut>(
+    pub async fn submit<F>(
         self: &Arc<Self>,
         key: SlotKey,
         work: J,
@@ -540,8 +601,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         run: F,
     ) -> Result<LaneWait<J>, OpError>
     where
-        F: FnMut(Arc<Slot<J>>, J) -> Fut + 'static,
-        Fut: Future<Output = ()> + 'static,
+        F: LaneRunnerFactory<J>,
     {
         let waits_until = deadline.min(Instant::now() + self.bounds.lane_max_wait());
         let mut reservation = None;
@@ -592,7 +652,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
 
     /// Enqueue a background continuation on the exact resident generation.
     /// The slot must still be ready when its lane accepts the job.
-    pub fn continue_resident<F, Fut>(
+    pub fn continue_resident<F>(
         self: &Arc<Self>,
         key: SlotKey,
         identity: &ResidentIdentity<J>,
@@ -600,8 +660,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         run: F,
     ) -> Result<(), ContinuationRefusal>
     where
-        F: FnMut(Arc<Slot<J>>, J) -> Fut + 'static,
-        Fut: Future<Output = ()> + 'static,
+        F: LaneRunnerFactory<J>,
     {
         let (slot, admission) = {
             let slots = self.slots.lock();
@@ -635,10 +694,9 @@ impl<J: LaneWork> SpaceRegistry<J> {
         Ok(())
     }
 
-    fn start_driver<F, Fut>(self: &Arc<Self>, admission: LaneAdmission, slot: Arc<Slot<J>>, run: F)
+    fn start_driver<F>(self: &Arc<Self>, admission: LaneAdmission, slot: Arc<Slot<J>>, run: F)
     where
-        F: FnMut(Arc<Slot<J>>, J) -> Fut + 'static,
-        Fut: Future<Output = ()> + 'static,
+        F: LaneRunnerFactory<J>,
     {
         if admission == LaneAdmission::StartDriver {
             let registry = Arc::clone(self);
@@ -664,17 +722,16 @@ impl<J: LaneWork> SpaceRegistry<J> {
         self.generation_hooks.withdrawn(published.identity());
     }
 
-    /// Run the jobs on `slot`'s lane with `run` until the lane is empty, then
-    /// let the slot go and wake opens waiting for it to become evictable.
-    /// Only the submitter told [`LaneAdmission::StartDriver`] calls this.
-    pub async fn drive_lane<F, Fut>(self: &Arc<Self>, slot: Arc<Slot<J>>, mut run: F)
+    /// Run the jobs on `slot`'s lane through the runner `run` makes until
+    /// the lane is empty and every job is answered, then let the slot go and
+    /// wake opens waiting for it to become evictable. Only the submitter told
+    /// [`LaneAdmission::StartDriver`] calls this.
+    pub async fn drive_lane<F>(self: &Arc<Self>, slot: Arc<Slot<J>>, run: F)
     where
-        F: FnMut(Arc<Slot<J>>, J) -> Fut,
-        Fut: Future<Output = ()>,
+        F: LaneRunnerFactory<J>,
     {
-        let held = Arc::clone(&slot);
-        slot.lane().drive(|job| run(Arc::clone(&held), job)).await;
-        drop(held);
+        let runner = run.runner(Arc::clone(&slot));
+        slot.lane().drive_with(runner).await;
         drop(slot);
         self.signal.notify();
     }

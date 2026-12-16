@@ -179,7 +179,7 @@ struct LaneJob<J> {
     reservation: Option<WriteReservation>,
 }
 
-/// What a running group holds for each of its jobs until the group is
+/// What a started group holds for each of its jobs until the group is
 /// answered.
 struct Seat {
     class: JobClass,
@@ -187,23 +187,124 @@ struct Seat {
     _reservation: Option<WriteReservation>,
 }
 
-/// A space's write queue, bounded by the bytes its jobs reserve, and its
-/// single driver.
-pub struct WriteLane<J> {
-    tx: flume::Sender<LaneJob<J>>,
-    rx: flume::Receiver<LaneJob<J>>,
+/// The lane's seat counts, shared with the [`LaneSeats`] of every started
+/// group.
+struct SeatCounts {
     /// Foreground jobs admitted and not yet answered.
     foreground: AtomicUsize,
     /// The background seat is held.
     background: AtomicBool,
     background_freed: ResidencySignal,
+    /// Time from a group's start to its answer.
+    service: Ewma,
+    metrics: Arc<RegistryMetrics>,
+}
+
+impl SeatCounts {
+    fn free(&self, class: JobClass) {
+        match class {
+            JobClass::Foreground => {
+                self.foreground.fetch_sub(1, Ordering::AcqRel);
+            }
+            JobClass::Background => {
+                self.background.store(false, Ordering::Release);
+                self.background_freed.notify();
+            }
+        }
+    }
+}
+
+/// The seats and reservations of one started group. Dropping it, once
+/// every job in the group is answered, records the group's service time and
+/// frees its seats.
+pub struct LaneSeats {
+    counts: Arc<SeatCounts>,
+    started: Instant,
+    seats: Vec<Seat>,
+}
+
+impl Drop for LaneSeats {
+    fn drop(&mut self) {
+        let service = self.started.elapsed();
+        self.counts.service.record(service);
+        for seat in self.seats.drain(..) {
+            self.counts.metrics.write_served(
+                self.started.saturating_duration_since(seat.admitted_at),
+                service,
+            );
+            self.counts.free(seat.class);
+        }
+    }
+}
+
+/// What a lane's driver runs its groups through.
+///
+/// A runner may answer a group after [`Self::start`] returns: the lane then
+/// keeps its driver, and the group's seats, until the runner has settled it.
+pub trait LaneRunner<J> {
+    /// Run `job`, a group, holding `seats` until every job in it is
+    /// answered.
+    fn start(&mut self, job: J, seats: LaneSeats) -> impl Future<Output = ()>;
+
+    /// Whether a started group is still unanswered.
+    fn unsettled(&self) -> bool;
+
+    /// Whether some unanswered group can be settled now, without waiting.
+    fn settleable(&mut self) -> bool;
+
+    /// Resolves once some unanswered group can be settled. Dropping it
+    /// before it resolves loses nothing.
+    fn until_settleable(&mut self) -> impl Future<Output = ()>;
+
+    /// Settle every group that can be settled now.
+    fn settle(&mut self) -> impl Future<Output = ()>;
+}
+
+/// A runner that answers each group before it takes the next.
+#[cfg(test)]
+pub struct SerialRunner<F>(pub F);
+
+#[cfg(test)]
+impl<J, F, Fut> LaneRunner<J> for SerialRunner<F>
+where
+    F: FnMut(J) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    fn start(&mut self, job: J, seats: LaneSeats) -> impl Future<Output = ()> {
+        let run = (self.0)(job);
+        async move {
+            run.await;
+            drop(seats);
+        }
+    }
+
+    fn unsettled(&self) -> bool {
+        false
+    }
+
+    fn settleable(&mut self) -> bool {
+        false
+    }
+
+    fn until_settleable(&mut self) -> impl Future<Output = ()> {
+        std::future::pending()
+    }
+
+    fn settle(&mut self) -> impl Future<Output = ()> {
+        std::future::ready(())
+    }
+}
+
+/// A space's write queue, bounded by the bytes its jobs reserve, and its
+/// single driver.
+pub struct WriteLane<J> {
+    tx: flume::Sender<LaneJob<J>>,
+    rx: flume::Receiver<LaneJob<J>>,
+    counts: Arc<SeatCounts>,
     /// A driver is draining the lane.
     running: AtomicBool,
-    /// Time from a job's start to its answer.
-    service: Ewma,
-    /// Time of the WAL append, fsync included.
+    /// Time from a WAL submission to its sync.
     append: Ewma,
-    metrics: Arc<RegistryMetrics>,
 }
 
 impl<J: LaneWork> WriteLane<J> {
@@ -213,13 +314,15 @@ impl<J: LaneWork> WriteLane<J> {
         Self {
             tx,
             rx,
-            foreground: AtomicUsize::new(0),
-            background: AtomicBool::new(false),
-            background_freed: ResidencySignal::default(),
+            counts: Arc::new(SeatCounts {
+                foreground: AtomicUsize::new(0),
+                background: AtomicBool::new(false),
+                background_freed: ResidencySignal::default(),
+                service: Ewma::default(),
+                metrics,
+            }),
             running: AtomicBool::new(false),
-            service: Ewma::default(),
             append: Ewma::default(),
-            metrics,
         }
     }
 
@@ -239,10 +342,11 @@ impl<J: LaneWork> WriteLane<J> {
     ) -> Result<(LaneAdmission, QueuedJob), Backpressure> {
         match class {
             JobClass::Foreground => {
-                self.foreground.fetch_add(1, Ordering::AcqRel);
+                self.counts.foreground.fetch_add(1, Ordering::AcqRel);
             }
             JobClass::Background => {
                 if self
+                    .counts
                     .background
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_err()
@@ -294,23 +398,50 @@ impl<J: LaneWork> WriteLane<J> {
             .then(|| self.refusal(BackpressureCause::QueueDeadline, self.queued()))
     }
 
-    /// Run admitted jobs in admission order until the lane is empty. Each
-    /// started job takes into its group every job queued right behind it
-    /// that [joins](LaneWork::joins) it; `run` answers the group, and every
-    /// job in it frees its seat and reservation when `run` completes. Exactly
-    /// one driver runs per lane: start it only on
-    /// [`LaneAdmission::StartDriver`].
-    pub async fn drive<F, Fut>(&self, mut run: F)
+    /// Run admitted jobs in admission order until the lane is empty, each
+    /// group answered before the next starts. See [`Self::drive_with`].
+    #[cfg(test)]
+    pub async fn drive<F, Fut>(&self, run: F)
     where
         F: FnMut(J) -> Fut,
         Fut: Future<Output = ()>,
     {
+        self.drive_with(SerialRunner(run)).await;
+    }
+
+    /// Start admitted jobs in admission order through `runner` until the
+    /// lane is empty and the runner has settled every group. Each started
+    /// job takes into its group every job queued right behind it that
+    /// [joins](LaneWork::joins) it; the group's seats and reservations are
+    /// freed once the runner has answered every job in it. Before it starts
+    /// a group, and whenever the lane is empty, the driver settles whatever
+    /// the runner can settle. Exactly one driver runs per lane: start it
+    /// only on [`LaneAdmission::StartDriver`].
+    pub async fn drive_with<R: LaneRunner<J>>(&self, mut runner: R) {
         let mut next: Option<LaneJob<J>> = None;
         loop {
+            if runner.settleable() {
+                runner.settle().await;
+                continue;
+            }
             let job = match next.take() {
                 Some(job) => job,
                 None => match self.rx.try_recv() {
                     Ok(job) => job,
+                    Err(_) if runner.unsettled() => {
+                        let arrived = futures_lite::future::or(
+                            async {
+                                runner.until_settleable().await;
+                                None
+                            },
+                            async { self.rx.recv_async().await.ok() },
+                        )
+                        .await;
+                        match arrived {
+                            Some(job) => job,
+                            None => continue,
+                        }
+                    }
                     Err(_) => {
                         self.running.store(false, Ordering::SeqCst);
                         // A job sent after the empty receive but before
@@ -354,15 +485,12 @@ impl<J: LaneWork> WriteLane<J> {
                     });
                 }
             }
-            run(work).await;
-            let finished = Instant::now();
-            let service = finished.saturating_duration_since(started);
-            self.service.record(service);
-            for seat in seats {
-                self.metrics
-                    .write_served(started.saturating_duration_since(seat.admitted_at), service);
-                self.release(seat.class);
-            }
+            let seats = LaneSeats {
+                counts: Arc::clone(&self.counts),
+                started,
+                seats,
+            };
+            runner.start(work, seats).await;
         }
     }
 
@@ -386,11 +514,11 @@ impl<J: LaneWork> WriteLane<J> {
         Some(job)
     }
 
-    /// Record one WAL append's duration, fsync included. Called by the job
+    /// Record one WAL submission's time to its sync. Called by the job
     /// runner on the lane's driver.
     pub fn record_append(&self, append: Duration) {
         self.append.record(append);
-        self.metrics.write_appended(append);
+        self.counts.metrics.write_appended(append);
     }
 
     /// The retry hint for a job at `position` in the queue: the measured
@@ -399,7 +527,7 @@ impl<J: LaneWork> WriteLane<J> {
     pub fn retry_after_ms(&self, position: usize) -> NonZeroU32 {
         let position = u64::try_from(position).unwrap_or(u64::MAX);
         let wait_ms = position
-            .saturating_mul(self.service.micros())
+            .saturating_mul(self.counts.service.micros())
             .div_ceil(1_000);
         let clamped = wait_ms.clamp(
             u64::from(RETRY_AFTER_FLOOR_MS),
@@ -411,8 +539,8 @@ impl<J: LaneWork> WriteLane<J> {
 
     /// Jobs admitted and not yet answered, both classes.
     pub fn queued(&self) -> usize {
-        self.foreground.load(Ordering::Acquire)
-            + usize::from(self.background.load(Ordering::Acquire))
+        self.counts.foreground.load(Ordering::Acquire)
+            + usize::from(self.counts.background.load(Ordering::Acquire))
     }
 
     /// No job is admitted and no driver runs.
@@ -423,23 +551,23 @@ impl<J: LaneWork> WriteLane<J> {
     /// `None` when the background seat is free now; otherwise a receiver that
     /// resolves, disconnected, once the job holding it is answered.
     pub fn background_seat_wait(&self) -> Option<flume::Receiver<()>> {
-        let seen = self.background_freed.epoch();
-        if !self.background.load(Ordering::Acquire) {
+        let seen = self.counts.background_freed.epoch();
+        if !self.counts.background.load(Ordering::Acquire) {
             return None;
         }
-        self.background_freed.listen(seen)
+        self.counts.background_freed.listen(seen)
     }
 
     pub fn load(&self) -> LaneLoad {
         LaneLoad {
             queued: self.queued(),
-            service_ewma_us: self.service.micros(),
+            service_ewma_us: self.counts.service.micros(),
             append_ewma_us: self.append.micros(),
         }
     }
 
     fn refusal(&self, cause: BackpressureCause, position: usize) -> Backpressure {
-        self.metrics.backpressure(cause);
+        self.counts.metrics.backpressure(cause);
         Backpressure {
             cause,
             retry_after_ms: self.retry_after_ms(position),
@@ -447,15 +575,7 @@ impl<J: LaneWork> WriteLane<J> {
     }
 
     fn release(&self, class: JobClass) {
-        match class {
-            JobClass::Foreground => {
-                self.foreground.fetch_sub(1, Ordering::AcqRel);
-            }
-            JobClass::Background => {
-                self.background.store(false, Ordering::Release);
-                self.background_freed.notify();
-            }
-        }
+        self.counts.free(class);
     }
 }
 
@@ -603,6 +723,84 @@ mod tests {
             assert_eq!(observer.recv().unwrap().unwrap(), id);
         }
         assert_eq!(lane.queued(), 0);
+    }
+
+    /// A runner that answers its groups only once their (simulated) sync
+    /// arrives, after taking every group the lane holds.
+    struct Deferred<'a> {
+        lane: &'a WriteLane<FakeJob>,
+        budget: &'a super::super::write_budget::WriteBudget,
+        started: Vec<(FakeJob, LaneSeats)>,
+        durable: bool,
+        held_while_unanswered: Vec<(usize, u64)>,
+    }
+
+    impl LaneRunner<FakeJob> for &mut Deferred<'_> {
+        async fn start(&mut self, job: FakeJob, seats: LaneSeats) {
+            self.started.push((job, seats));
+        }
+
+        fn unsettled(&self) -> bool {
+            !self.started.is_empty()
+        }
+
+        fn settleable(&mut self) -> bool {
+            self.durable && !self.started.is_empty()
+        }
+
+        async fn until_settleable(&mut self) {
+            self.held_while_unanswered
+                .push((self.lane.queued(), self.budget.held()));
+            self.durable = true;
+        }
+
+        async fn settle(&mut self) {
+            for (job, seats) in self.started.drain(..) {
+                answer(&job.reply, Ok(job.id));
+                drop(seats);
+            }
+        }
+    }
+
+    #[test]
+    fn a_started_group_keeps_its_seat_and_bytes_until_the_runner_answers_it() {
+        let (lane, metrics) = lane();
+        let budget =
+            super::super::write_budget::WriteBudget::new(std::num::NonZeroU64::new(1_000).unwrap());
+        let mut observers = Vec::new();
+        for id in 1..=2 {
+            let (work, observer) = job(id);
+            let reservation = budget.try_reserve(300).unwrap();
+            let _admission = lane
+                .try_submit(work, JobClass::Foreground, later(), Some(reservation))
+                .unwrap();
+            observers.push(observer);
+        }
+        let mut runner = Deferred {
+            lane: &lane,
+            budget: &budget,
+            started: Vec::new(),
+            durable: false,
+            held_while_unanswered: Vec::new(),
+        };
+        block_on(lane.drive_with(&mut runner));
+        assert_eq!(
+            runner.held_while_unanswered,
+            [(2, 600)],
+            "both groups started before either was answered, each holding its seat and bytes"
+        );
+        let answered: Vec<_> = observers
+            .iter()
+            .map(|observer| observer.try_recv().unwrap().unwrap())
+            .collect();
+        assert_eq!(answered, [1, 2]);
+        assert_eq!(lane.queued(), 0);
+        assert_eq!(budget.held(), 0, "an answered group frees its bytes");
+        assert_eq!(metrics.write_jobs(), 2);
+        assert!(
+            lane.is_idle(),
+            "the driver exits once every group is answered"
+        );
     }
 
     #[test]
@@ -810,7 +1008,7 @@ mod tests {
         let (lane, _) = lane();
         assert_eq!(lane.retry_after_ms(10).get(), RETRY_AFTER_FLOOR_MS);
 
-        lane.service.record(Duration::from_micros(900));
+        lane.counts.service.record(Duration::from_micros(900));
         assert_eq!(lane.retry_after_ms(10).get(), 9);
         assert_eq!(lane.retry_after_ms(11).get(), 10, "rounds up");
         assert_eq!(lane.retry_after_ms(1).get(), RETRY_AFTER_FLOOR_MS);

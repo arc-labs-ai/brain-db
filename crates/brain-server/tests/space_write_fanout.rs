@@ -6,15 +6,20 @@
 //! their records were logged: memory identifiers rise with the LSNs. Nothing
 //! is lost: listing the space afterwards finds every acknowledged memory.
 //!
+//! Writes to different spaces of one shard share the WAL's syncs: far fewer
+//! syncs than writes reach the device.
+//!
 //! An answer is never sent before the write's record is durable: a shard that
 //! pauses right after the first sync of a space's records answers none of the
-//! writes in flight, and the records that synced are replayed at restart.
+//! writes in flight, and the records that synced are replayed at restart. A
+//! process that dies while writes are being acknowledged keeps every write it
+//! acknowledged.
 //!
 //! The ignored `fan_out_ack_latency_by_width` reports, for 1, 8, 64 and 512
 //! concurrent writers, end-to-end ack latency (p50/p99/max, Overloaded retries
 //! included), writes per second, the per-stage mean the response receipts
-//! carry, the lane's wait/service/append means from `/metrics`, and process
-//! RSS. One `BRAIN_PERF_JSON` line per width; nothing about its numbers is
+//! carry, the lane's wait/service/append means from `/metrics`, the WAL
+//! syncs the run took, and process RSS. One `BRAIN_PERF_JSON` line per width; nothing about its numbers is
 //! asserted. Run on demand:
 //! `cargo test -p brain-server --test space_write_fanout -- --ignored --nocapture fan_out_ack_latency_by_width`
 
@@ -60,6 +65,9 @@ const RETRY_WITHOUT_HINT: Duration = Duration::from_millis(10);
 const MAX_ATTEMPTS: u32 = 10_000;
 /// The longest a whole fan-out may take before the run fails.
 const RUN_DEADLINE: Duration = Duration::from_secs(300);
+/// The WAL sync count is process-wide: tests that measure it hold this so
+/// no other test's syncs land in their count.
+static SYNC_COUNT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Text bytes of one memory: a conversation turn of a few hundred words.
 const TURN_BYTES: usize = 1_600;
 /// One embedding provider round trip.
@@ -415,6 +423,7 @@ async fn listed_memories(conn: &Conn) -> Vec<u128> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fan_out_writes_to_one_space_all_ack_in_log_order() {
     const WIDTH: usize = 512;
+    let _counting = SYNC_COUNT.lock().await;
     let data_dir = tempfile::tempdir().expect("data dir");
     let provider = RoundTripProvider::new(Duration::ZERO);
     let server =
@@ -422,8 +431,15 @@ async fn fan_out_writes_to_one_space_all_ack_in_log_order() {
     let conns = connections(&server, WIDTH).await;
     create_space(&conns[0]).await;
 
+    let syncs_before = brain_storage::wal::wal_syncs();
     let (mut acked, _) = fan_out(&conns, "order", WIDTH).await;
+    let syncs = brain_storage::wal::wal_syncs() - syncs_before;
     assert_eq!(acked.len(), WIDTH, "every write is answered");
+    assert!(
+        syncs < WIDTH as u64,
+        "{WIDTH} writes took {syncs} WAL syncs: concurrent writes share syncs"
+    );
+    println!("{WIDTH} writes to one space took {syncs} WAL syncs");
     acked.sort_by_key(|write| write.lsn);
     assert!(
         acked.windows(2).all(|pair| pair[0].lsn < pair[1].lsn),
@@ -441,6 +457,65 @@ async fn fan_out_writes_to_one_space_all_ack_in_log_order() {
     let mut written: Vec<_> = acked.iter().map(|write| write.memory_id).collect();
     written.sort_unstable();
     assert_eq!(listed, written, "the space lists every acknowledged write");
+    server.stop().await;
+}
+
+/// Writers to two spaces of one shard at once, behind one embedding
+/// provider: every write is acknowledged in its own space's LSN order, and
+/// the two spaces' records share the WAL's syncs, so the shard syncs fewer
+/// times than it acknowledges writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_to_two_spaces_of_one_shard_share_syncs() {
+    const WIDTH: usize = 128;
+    let _counting = SYNC_COUNT.lock().await;
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let server = start_with_real_keystore_with_dispatcher_drain_disabled(
+        data_dir.path(),
+        RoundTripProvider::new(PROVIDER_ROUND_TRIP),
+    )
+    .await;
+    let mut spaces = Vec::new();
+    for space in [[0x31; 16], [0x32; 16]] {
+        let token = server.mint(
+            "test",
+            space,
+            brain_metadata::api_keys::bits::FULL | brain_metadata::api_keys::bits::RESOLVE,
+        );
+        let mut conns = Vec::new();
+        for _ in 0..WIDTH.div_ceil(STREAMS_PER_CONNECTION) {
+            conns.push(Conn::open_as(&server, &token).await);
+        }
+        create_space(&conns[0]).await;
+        spaces.push(conns);
+    }
+
+    let syncs_before = brain_storage::wal::wal_syncs();
+    let (first, second) = tokio::join!(
+        fan_out(&spaces[0], "space-a", WIDTH),
+        fan_out(&spaces[1], "space-b", WIDTH)
+    );
+    let syncs = brain_storage::wal::wal_syncs() - syncs_before;
+    let writes = (2 * WIDTH) as u64;
+    assert!(
+        syncs < writes,
+        "{writes} writes to two spaces took {syncs} WAL syncs"
+    );
+    println!("{writes} writes to two spaces took {syncs} WAL syncs");
+    for (mut acked, conns) in [(first.0, &spaces[0]), (second.0, &spaces[1])] {
+        assert_eq!(acked.len(), WIDTH, "every write is answered");
+        acked.sort_by_key(|write| write.lsn);
+        assert!(
+            acked
+                .windows(2)
+                .all(|pair| pair[0].lsn < pair[1].lsn && pair[0].memory_id < pair[1].memory_id),
+            "each space applies its writes in LSN order"
+        );
+        let mut listed = listed_memories(&conns[0]).await;
+        listed.sort_unstable();
+        let mut written: Vec<_> = acked.iter().map(|write| write.memory_id).collect();
+        written.sort_unstable();
+        assert_eq!(listed, written, "each space lists every acknowledged write");
+    }
     server.stop().await;
 }
 
@@ -595,6 +670,117 @@ mod crash {
         );
         server.stop().await;
     }
+
+    const ACKED_CHILD_ENV: &str = "BRAIN_SPACE_WRITE_FANOUT_ACKED_CHILD";
+    const ACKED_CHILD_TEST: &str = "crash::acknowledged_writes_crash_child";
+    const ACKED: &str = "space-write-fanout.acked";
+    /// Writes the dying child keeps in flight.
+    const ACKED_WIDTH: usize = 128;
+    /// Acknowledgements the child records before it dies.
+    const CRASH_AFTER: usize = 40;
+
+    /// The dying child: sends `ACKED_WIDTH` writes at once, records the
+    /// memory of each of the first `CRASH_AFTER` acknowledgements, then exits
+    /// at once with the rest still in flight.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn acknowledged_writes_crash_child() {
+        let Ok(data_dir) = std::env::var(ACKED_CHILD_ENV) else {
+            return;
+        };
+        let data_dir = Path::new(&data_dir);
+        let server = start_with_real_keystore_with_dispatcher_drain_disabled(
+            data_dir,
+            RoundTripProvider::new(Duration::ZERO),
+        )
+        .await;
+        let mut conns = Vec::new();
+        for _ in 0..ACKED_WIDTH.div_ceil(STREAMS_PER_CONNECTION) {
+            conns.push(open_space(&server).await);
+        }
+        let (acked_tx, acked_rx) = flume::unbounded::<u128>();
+        for index in 0..ACKED_WIDTH {
+            let conn = conns[index % conns.len()].clone();
+            let acked_tx = acked_tx.clone();
+            tokio::spawn(async move {
+                let answer = conn.call(&encode_request(turn_text("acked", index))).await;
+                if let ResponseBody::Encode(response) = answer.body {
+                    let _ = acked_tx.send(response.memory_id);
+                }
+            });
+        }
+        let mut acked = String::new();
+        for _ in 0..CRASH_AFTER {
+            let memory = tokio::time::timeout(DEADLINE, acked_rx.recv_async())
+                .await
+                .expect("writes are acknowledged")
+                .expect("a writer");
+            acked.push_str(&format!("{memory}\n"));
+        }
+        std::fs::write(data_dir.join(ACKED), acked).expect("record the acknowledged writes");
+        std::process::exit(0);
+    }
+
+    /// A process that dies while writes are being acknowledged keeps every
+    /// write it acknowledged: replay at restart lists each one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_acknowledged_write_survives_the_process_dying() {
+        let data_dir = tempfile::tempdir().expect("data dir");
+        {
+            let server = start_with_real_keystore_with_dispatcher(
+                data_dir.path(),
+                RoundTripProvider::new(Duration::ZERO),
+            )
+            .await;
+            create_space(&open_space(&server).await).await;
+            server.stop().await;
+        }
+
+        let mut child = KillOnDrop(
+            std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", ACKED_CHILD_TEST, "--nocapture"])
+                .env(ACKED_CHILD_ENV, data_dir.path())
+                .spawn()
+                .expect("start the dying child"),
+        );
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.0.try_wait().expect("poll child") {
+                break status;
+            }
+            assert!(started.elapsed() < DEADLINE * 2, "the child never died");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(status.success(), "the child exited with {status}");
+        let acked: Vec<u128> = std::fs::read_to_string(data_dir.path().join(ACKED))
+            .expect("the acknowledged writes")
+            .lines()
+            .map(|line| line.parse().expect("a memory id"))
+            .collect();
+        assert_eq!(acked.len(), CRASH_AFTER);
+
+        let server = start_with_real_keystore_with_dispatcher_drain_disabled(
+            data_dir.path(),
+            RoundTripProvider::new(Duration::ZERO),
+        )
+        .await;
+        let listed: std::collections::HashSet<u128> = listed_memories(&open_space(&server).await)
+            .await
+            .into_iter()
+            .collect();
+        let lost: Vec<_> = acked
+            .iter()
+            .filter(|memory| !listed.contains(memory))
+            .collect();
+        assert!(
+            lost.is_empty(),
+            "acknowledged writes lost at restart: {lost:?}"
+        );
+        println!(
+            "{} of {ACKED_WIDTH} writes survived; all {CRASH_AFTER} acknowledged ones did",
+            listed.len()
+        );
+        server.stop().await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -699,6 +885,17 @@ fn stage_means(acked: &[Acked]) -> serde_json::Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "measurement; run on demand"]
 async fn fan_out_ack_latency_by_width() {
+    let _counting = SYNC_COUNT.lock().await;
+    // Size the process from the machine, as a server boot does.
+    let sensed = brain_core::bounds::resolve(
+        &brain_server::machine::probe(
+            brain_server::machine::available_memory_bytes(),
+            brain_server::machine::fd_soft_limit(),
+            1,
+        ),
+        &brain_core::bounds::Overrides::default(),
+    );
+    brain_core::bounds::install(sensed);
     let data_dir = tempfile::tempdir().expect("data dir");
     let provider = RoundTripProvider::new(PROVIDER_ROUND_TRIP);
     let server = start_with_real_keystore_with_dispatcher_drain_disabled(
@@ -707,7 +904,7 @@ async fn fan_out_ack_latency_by_width() {
     )
     .await;
     create_space(&Conn::open(&server).await).await;
-    let requests_per_shard = brain_core::bounds::active().requests_per_shard;
+    let dispatch_permits = brain_core::bounds::active().dispatch_permits_per_shard;
 
     for width in [1usize, 8, 64, 512] {
         let conns = connections(&server, width).await;
@@ -715,7 +912,9 @@ async fn fan_out_ack_latency_by_width() {
         let rows_before = provider.rows.load(Ordering::Relaxed);
         let rss_before = rss_bytes("VmRSS:");
         let metrics_before = scrape(&server).await;
+        let syncs_before = brain_storage::wal::wal_syncs();
         let (acked, wall) = fan_out(&conns, &format!("width-{width}"), width).await;
+        let syncs = brain_storage::wal::wal_syncs() - syncs_before;
         let metrics_after = scrape(&server).await;
         let mut latencies: Vec<_> = acked.iter().map(|write| write.latency).collect();
         latencies.sort_unstable();
@@ -723,7 +922,7 @@ async fn fan_out_ack_latency_by_width() {
             "test": "space_write_fanout",
             "width": width,
             "connections": conns.len(),
-            "requests_per_shard": requests_per_shard,
+            "dispatch_permits_per_shard": dispatch_permits,
             "round_trip_ms": PROVIDER_ROUND_TRIP.as_secs_f64() * 1e3,
             "acked": acked.len(),
             "refusals": acked.iter().map(|write| u64::from(write.overloaded)).sum::<u64>(),
@@ -734,6 +933,7 @@ async fn fan_out_ack_latency_by_width() {
             "ack_max_ms": percentile(&latencies, 1.0),
             "provider_round_trips": provider.calls.load(Ordering::Relaxed) - calls_before,
             "provider_rows": provider.rows.load(Ordering::Relaxed) - rows_before,
+            "wal_syncs": syncs,
             "rss_before_bytes": rss_before,
             "rss_after_bytes": rss_bytes("VmRSS:"),
             "rss_peak_bytes": rss_bytes("VmHWM:"),

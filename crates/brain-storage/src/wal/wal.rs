@@ -33,9 +33,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 
 use crate::recovery::WalTail;
-use crate::wal::group_commit::{
-    AppendHandle, CommitError, GroupCommitConfig, GroupCommitter, WalFault,
-};
+use crate::wal::group_commit::{AppendHandle, CommitError, GroupCommitter, WalFault};
 use crate::wal::reader::{WalReadError, WalReader};
 use crate::wal::record::{Lsn, WalRecord};
 #[cfg(feature = "telemetry")]
@@ -76,7 +74,6 @@ pub trait CheckpointBarrier {
 
 #[derive(Debug, Clone, Copy)]
 pub struct WalConfig {
-    pub group_commit: GroupCommitConfig,
     pub max_segment_bytes: usize,
     /// Total retained log bytes, header bytes included, past which a
     /// segment rollover forces a checkpoint.
@@ -86,7 +83,6 @@ pub struct WalConfig {
 impl Default for WalConfig {
     fn default() -> Self {
         Self {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: WAL_SEGMENT_SIZE_BYTES,
             max_total_bytes: WAL_MAX_TOTAL_BYTES,
         }
@@ -229,7 +225,7 @@ impl Wal {
         #[cfg(feature = "telemetry")]
         let segment = segment.with_buffer_meter(buffered_bytes.clone());
         let fault = Rc::new(WalFault::new());
-        let committer = GroupCommitter::start(segment, config.group_commit, fault.clone());
+        let committer = GroupCommitter::start(segment, fault.clone());
 
         Ok(Self {
             inner: RefCell::new(WalInner {
@@ -430,7 +426,7 @@ impl Wal {
         #[cfg(feature = "telemetry")]
         let segment = segment.with_buffer_meter(buffered_bytes.clone());
         let fault = Rc::new(WalFault::new());
-        let committer = GroupCommitter::start(segment, config.group_commit, fault.clone());
+        let committer = GroupCommitter::start(segment, fault.clone());
 
         Ok(Self {
             inner: RefCell::new(WalInner {
@@ -452,6 +448,31 @@ impl Wal {
             #[cfg(feature = "telemetry")]
             buffered_bytes,
         })
+    }
+}
+
+/// Records the committer holds at their assigned LSNs, not yet observed
+/// durable.
+#[must_use = "an Enqueued batch must be awaited; otherwise durability isn't observed"]
+pub struct Enqueued {
+    lsns: Vec<Lsn>,
+    handles: Vec<AppendHandle>,
+}
+
+impl Enqueued {
+    /// The LSNs assigned, in input order.
+    #[must_use]
+    pub fn lsns(&self) -> &[Lsn] {
+        &self.lsns
+    }
+
+    /// Await every record's flush; the LSNs in input order once all of them
+    /// are on stable storage.
+    pub async fn durable(self) -> Result<Vec<Lsn>, WalError> {
+        for handle in self.handles {
+            handle.wait().await?;
+        }
+        Ok(self.lsns)
     }
 }
 
@@ -554,25 +575,35 @@ impl Wal {
         }
     }
 
-    /// Append a batch of records under one logical "submit". All records
-    /// hit the committer back-to-back without an `.await` between
-    /// submissions, so the group-commit task accumulates the entire batch
-    /// into a single `fdatasync`. Returns the assigned LSNs in input
-    /// order.
+    /// Append a batch of records under one logical "submit" and await
+    /// their durability. Returns the assigned LSNs in input order. See
+    /// [`Self::enqueue_many`].
+    pub async fn append_many(&self, records: Vec<WalRecord>) -> Result<Vec<Lsn>, WalError> {
+        self.enqueue_many(records).await?.durable().await
+    }
+
+    /// Assign the next LSNs to `records`, in input order, and hand them to
+    /// the committer back-to-back without an `.await` between submissions,
+    /// so they reach the same flush. Returns once every record is enqueued;
+    /// [`Enqueued::durable`] observes their durability. A caller that
+    /// enqueues batch after batch from one task gets strictly increasing
+    /// LSNs in its own order, and the batches share whichever flushes they
+    /// reach.
     ///
-    /// Empty input is a no-op that returns `Ok(vec![])`.
-    /// A latched WAL rejects the batch without assigning an LSN.
+    /// Empty input enqueues nothing. A latched WAL rejects the batch without
+    /// assigning an LSN to the record it refused.
     ///
     /// Rollovers mid-batch are handled: when the next record would exceed
-    /// the active segment, the in-flight handles are drained durably
+    /// the active segment, the records already enqueued are drained durably
     /// against the *current* segment first, then rollover proceeds, then
-    /// the remaining records target the new segment. A batch that
-    /// straddles a rollover therefore costs one extra fsync (the
-    /// drain-before-rollover one) — still strictly better than the
-    /// per-record path.
-    pub async fn append_many(&self, records: Vec<WalRecord>) -> Result<Vec<Lsn>, WalError> {
+    /// the remaining records target the new segment. This is the one point
+    /// at which enqueueing waits for a sync.
+    pub async fn enqueue_many(&self, records: Vec<WalRecord>) -> Result<Enqueued, WalError> {
         if records.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Enqueued {
+                lsns: Vec::new(),
+                handles: Vec::new(),
+            });
         }
 
         let mut assigned: Vec<Lsn> = Vec::with_capacity(records.len());
@@ -680,15 +711,10 @@ impl Wal {
             }
         }
 
-        // Await durability for the whole batch. GroupCommitter coalesces
-        // the entire vector into one fsync as long as the records reach
-        // the committer task within the commit_window.
-        for h in handles {
-            let durable_lsn = h.wait().await?;
-            let _ = durable_lsn;
-        }
-
-        Ok(assigned)
+        Ok(Enqueued {
+            lsns: assigned,
+            handles,
+        })
     }
 
     /// Roll the active segment over to the next one and report whether this
@@ -731,7 +757,7 @@ impl Wal {
 
         // Step 2 + 3a: under a short borrow, bail if the segment already
         // rolled, else take the old committer and mark the slot RollingOver.
-        let (old_committer, dir, shard_uuid, new_seq, new_starting_lsn, group_commit_cfg, fault) = {
+        let (old_committer, dir, shard_uuid, new_seq, new_starting_lsn, fault) = {
             let mut inner = self.inner.borrow_mut();
             if let Some(reason) = inner.fault.reason() {
                 return Err(WalError::Commit(CommitError::WalBroken(reason)));
@@ -744,7 +770,6 @@ impl Wal {
             let new_starting_lsn = inner.next_lsn;
             let dir = inner.dir.clone();
             let shard_uuid = inner.shard_uuid;
-            let group_commit_cfg = inner.config.group_commit;
             let fault = inner.fault.clone();
             // We hold the exclusive permit and the sequence matched, so the
             // slot must be `Open` — no other task can be mid-rollover. A
@@ -766,7 +791,6 @@ impl Wal {
                 shard_uuid,
                 new_seq,
                 new_starting_lsn,
-                group_commit_cfg,
                 fault,
             )
         };
@@ -790,7 +814,7 @@ impl Wal {
         {
             let mut inner = self.inner.borrow_mut();
             inner.segment = SegmentState::Open {
-                committer: GroupCommitter::start(new_segment, group_commit_cfg, fault),
+                committer: GroupCommitter::start(new_segment, fault),
                 bytes: 0,
             };
             inner.retained_bytes += WAL_SEGMENT_HEADER_LEN as u64;
@@ -1189,13 +1213,43 @@ mod tests {
     // ----- Rollover -----------------------------------------------------
 
     #[test]
+    fn batches_enqueued_back_to_back_take_increasing_lsns_and_share_a_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().to_owned();
+        glommio_run(move || async move {
+            let wal = Wal::create_with_config(&p, uuid(9), WalConfig::default())
+                .await
+                .unwrap();
+            let first = wal
+                .enqueue_many(vec![
+                    record_with_payload_size(32),
+                    record_with_payload_size(32),
+                ])
+                .await
+                .unwrap();
+            let second = wal
+                .enqueue_many(vec![record_with_payload_size(32)])
+                .await
+                .unwrap();
+            assert_eq!(first.lsns(), [Lsn(1), Lsn(2)]);
+            assert_eq!(second.lsns(), [Lsn(3)]);
+            let flushes_before = crate::wal::segment::FLUSH_DURABLE_CALLS.with(|c| c.get());
+            assert_eq!(second.durable().await.unwrap(), vec![Lsn(3)]);
+            assert_eq!(first.durable().await.unwrap(), vec![Lsn(1), Lsn(2)]);
+            let flushes =
+                crate::wal::segment::FLUSH_DURABLE_CALLS.with(|c| c.get()) - flushes_before;
+            assert_eq!(flushes, 1, "both batches reached one flush");
+            wal.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
     fn rollover_when_segment_fills() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_owned();
         let p = path.clone();
         let small_cap = WAL_SEGMENT_HEADER_LEN + 200;
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: small_cap,
             ..WalConfig::default()
         };
@@ -1223,7 +1277,6 @@ mod tests {
         let path = dir.path().to_owned();
         let p = path.clone();
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: WAL_SEGMENT_HEADER_LEN
                 + 2 * record_with_payload_size(64).encoded_len(),
             ..WalConfig::default()
@@ -1265,7 +1318,6 @@ mod tests {
         let path = dir.path().to_owned();
         let small_cap = WAL_SEGMENT_HEADER_LEN + 200;
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: small_cap,
             ..WalConfig::default()
         };
@@ -1310,7 +1362,6 @@ mod tests {
         // ~1–2 records per segment forces heavy concurrent rollover contention.
         let small_cap = WAL_SEGMENT_HEADER_LEN + 200;
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: small_cap,
             ..WalConfig::default()
         };
@@ -1372,7 +1423,6 @@ mod tests {
         let path = dir.path().to_owned();
         let small_cap = WAL_SEGMENT_HEADER_LEN + 100;
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: small_cap,
             ..WalConfig::default()
         };
@@ -1399,7 +1449,6 @@ mod tests {
         // behind, so only the appended records can carry the log past it.
         let max_total_bytes = 2 * WAL_SEGMENT_HEADER_LEN;
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: WAL_SEGMENT_HEADER_LEN + 200,
             max_total_bytes,
         };
@@ -1435,7 +1484,6 @@ mod tests {
         let path = dir.path().to_owned();
         let max_total_bytes = 16 * WAL_SEGMENT_HEADER_LEN;
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: WAL_SEGMENT_HEADER_LEN + 200,
             max_total_bytes,
         };
@@ -1471,7 +1519,6 @@ mod tests {
         let path = dir.path().to_owned();
         let rec = record_with_payload_size(64).encoded_len();
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: WAL_SEGMENT_HEADER_LEN + 9 * rec,
             // Exactly the two segment headers the rollover leaves behind, so
             // the nine records in the filled segment are what cross the bound.
@@ -1596,7 +1643,6 @@ mod tests {
         let uuid = uuid(60);
         let record_len = record_with_payload_size(64).encoded_len();
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: WAL_SEGMENT_HEADER_LEN + 2 * record_len,
             ..WalConfig::default()
         };
@@ -1751,7 +1797,6 @@ mod tests {
         let path = dir.path().to_owned();
         let small_cap = WAL_SEGMENT_HEADER_LEN + 200;
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: small_cap,
             ..WalConfig::default()
         };
@@ -1958,7 +2003,6 @@ mod tests {
             let capacity_bytes = (per_seg * rb as u64) + rng.range(0, rb as u64 - 1);
             let cap = WAL_SEGMENT_HEADER_LEN + capacity_bytes as usize;
             let cfg = WalConfig {
-                group_commit: GroupCommitConfig::default(),
                 max_segment_bytes: cap,
                 ..WalConfig::default()
             };
@@ -2043,7 +2087,6 @@ mod tests {
             let capacity_bytes = (per_seg * rb as u64) + rng.range(0, rb as u64 - 1);
             let cap = WAL_SEGMENT_HEADER_LEN + capacity_bytes as usize;
             let cfg = WalConfig {
-                group_commit: GroupCommitConfig::default(),
                 max_segment_bytes: cap,
                 ..WalConfig::default()
             };
@@ -2125,7 +2168,6 @@ mod tests {
         let capacity_bytes = (per_seg * rb as u64) + rng.range(0, rb as u64 - 1);
         let cap = WAL_SEGMENT_HEADER_LEN + capacity_bytes as usize;
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: cap,
             ..WalConfig::default()
         };

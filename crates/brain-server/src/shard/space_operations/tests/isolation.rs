@@ -103,6 +103,20 @@ fn spawn_encode(
     glommio::spawn_local(owner.clone().persist_encode(caller, intent))
 }
 
+/// ENCODE memory `slot` into `identity` as a write that may share the
+/// pipeline with the writes in flight.
+fn spawn_pipelined_encode(
+    fixture: &Fixture,
+    owner: &Arc<SpaceOperations>,
+    identity: SpaceIdentity,
+    slot: u64,
+) -> glommio::Task<Result<SpaceEncodeReceipt, OpError>> {
+    let caller = full_caller(identity);
+    let request = RequestId::from([slot as u8; 16]);
+    let intent = fixture.intent(identity, &caller, slot, request, slot as u8);
+    glommio::spawn_local(owner.clone().persist_pipelined_encode(caller, intent))
+}
+
 /// ENCODE memory `slot` into `identity` and commit it at `lsn`.
 async fn encode_committed(
     fixture: &Fixture,
@@ -505,6 +519,124 @@ fn an_exhausted_write_budget_answers_backpressure_with_retry_after() {
             listed(&items),
             [fixture.memory(1).raw(), fixture.memory(5).raw()]
         );
+        owner.close().await;
+    });
+}
+
+/// A write is logged without waiting for the sync of the write ahead of it,
+/// and each is answered once its own record is durable and applied: the
+/// first is answered and listed while the second's record still waits for
+/// its sync.
+#[test]
+fn a_write_is_answered_once_its_record_is_durable_while_later_writes_wait() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = owner_with(&fixture, bounds(GIB, 4));
+        // A stats rebuild step runs alone, after every write in flight.
+        owner.stats.set_executor(None);
+        let a = fixture.first;
+
+        let first = spawn_pipelined_encode(&fixture, &owner, a, 1);
+        let first_record = drain.recv_async().await.unwrap();
+        expect_payload(&first_record, a);
+        let second = spawn_pipelined_encode(&fixture, &owner, a, 2);
+        let second_record = answers(
+            "the second record, logged before the first is durable",
+            drain.recv_async(),
+        )
+        .await
+        .unwrap();
+        expect_payload(&second_record, a);
+
+        deliver(first_record, &owner, Lsn(1));
+        assert_eq!(
+            answers("the first write", first).await.unwrap().lsn(),
+            Lsn(1)
+        );
+        assert_eq!(
+            listed(&list(&owner, a).await.unwrap()),
+            [fixture.memory(1).raw()],
+            "the second write is not applied before its record is durable"
+        );
+
+        deliver(second_record, &owner, Lsn(2));
+        assert_eq!(
+            answers("the second write", second).await.unwrap().lsn(),
+            Lsn(2)
+        );
+        assert_eq!(
+            listed(&list(&owner, a).await.unwrap()),
+            [fixture.memory(1).raw(), fixture.memory(2).raw()]
+        );
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        owner.close().await;
+    });
+}
+
+/// A write that may not share the pipeline is staged only once every write
+/// in flight is applied.
+#[test]
+fn a_write_that_runs_alone_waits_for_the_writes_in_flight() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = owner_with(&fixture, bounds(GIB, 4));
+        // A stats rebuild step runs alone, after every write in flight.
+        owner.stats.set_executor(None);
+        let a = fixture.first;
+
+        let first = spawn_pipelined_encode(&fixture, &owner, a, 1);
+        let first_record = drain.recv_async().await.unwrap();
+        let alone = spawn_encode(&fixture, &owner, a, 2);
+        lane_holds(&owner, 2).await;
+        glommio::timer::sleep(Duration::from_millis(20)).await;
+        assert!(
+            matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)),
+            "a write that runs alone was logged while a write was in flight"
+        );
+
+        deliver(first_record, &owner, Lsn(1));
+        assert_eq!(
+            answers("the first write", first).await.unwrap().lsn(),
+            Lsn(1)
+        );
+        let record = answers("the write that runs alone", drain.recv_async())
+            .await
+            .unwrap();
+        deliver(record, &owner, Lsn(2));
+        assert_eq!(
+            answers("the second write", alone).await.unwrap().lsn(),
+            Lsn(2)
+        );
+        owner.close().await;
+    });
+}
+
+/// Writes that name the same request are never in flight together: the
+/// second is staged against the first's applied receipt and answered with
+/// it, without a record of its own.
+#[test]
+fn a_repeated_request_waits_for_the_write_in_flight_and_answers_its_receipt() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = owner_with(&fixture, bounds(GIB, 4));
+        // A stats rebuild step runs alone, after every write in flight.
+        owner.stats.set_executor(None);
+        let a = fixture.first;
+
+        let first = spawn_pipelined_encode(&fixture, &owner, a, 1);
+        let first_record = drain.recv_async().await.unwrap();
+        let repeat = spawn_pipelined_encode(&fixture, &owner, a, 1);
+        lane_holds(&owner, 2).await;
+        glommio::timer::sleep(Duration::from_millis(20)).await;
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+
+        deliver(first_record, &owner, Lsn(1));
+        assert_eq!(
+            answers("the first write", first).await.unwrap().lsn(),
+            Lsn(1)
+        );
+        assert_eq!(answers("the repeat", repeat).await.unwrap().lsn(), Lsn(1));
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
         owner.close().await;
     });
 }

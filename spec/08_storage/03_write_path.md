@@ -81,7 +81,7 @@ source and derivation shapes.
 The append:
 
 1. The record is enqueued on the committer's channel; the appender holds an `AppendHandle`.
-2. The committer, on taking the first record of a batch, waits up to 100 µs for more — or stops early when the buffer reaches 60 KiB.
+2. The committer, on taking the first record of a batch, takes every record already queued behind it; records that arrive during the sync form the next batch.
 3. It issues one `write_at` for the whole batch, then one `fdatasync` — both via io_uring. There is no `O_DIRECT` and no `pwritev2(RWF_DSYNC)`; [`02_wal.md`](02_wal.md) §2 under Durability says why.
 4. On the `fdatasync` completion, every record in the batch is durable.
 5. Every pending handle is signalled with its LSN; the appender's `wait()` returns.
@@ -297,7 +297,7 @@ Per-step **design targets** for an ENCODE on commodity NVMe. None of these is a 
 | Embedding (cache miss; CPU inference) | CPU- and model-dependent; see the reference measurement below |
 | Slot reservation | one `fetch_add` |
 | WAL append | buffer copy only |
-| Group-commit wait + durability | up to 100 µs of window plus the device's sync |
+| Group-commit wait + durability | at most the running sync plus the device's sync |
 | HNSW insert | 0.5-2 ms |
 | Metadata commit (redb) | 0.1-0.5 ms |
 | Watermark resolve | atomic publish under a short mutex |
@@ -346,7 +346,7 @@ For high-throughput single-shard workloads, throughput is bounded by, in rough o
 - The **embedding forward pass**, which on CPU is the largest single cost and is what the batch window exists to amortise ([`../07_embedding/02_inference_pipeline.md`](../07_embedding/02_inference_pipeline.md) §19).
 - The **redb commit**, which is the one step every request must have to itself.
 - **HNSW insertion**, in-memory but not free.
-- **WAL durability**, amortised across up to 60 KiB per sync.
+- **WAL durability**, amortised across everything enqueued during the previous sync.
 
 No per-stage throughput figure has been measured on any deployment, so the ordering above is reasoning from the structure rather than from numbers. Measure before sizing.
 
