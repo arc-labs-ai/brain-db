@@ -94,6 +94,7 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
         task
     };
     task["output_conventions"] = json!(OUTPUT_CONVENTIONS);
+    task["name_kinds"] = json!(name_kinds(input));
     if !input.schema().predicates().is_empty() {
         task["predicates"] = Value::Array(input.schema().predicates().iter().map(|predicate| json!({
             "id": predicate.id, "key": predicate.key, "definition": predicate.description, "aliases": predicate.aliases,
@@ -108,6 +109,24 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
         })).collect());
     }
     serde_json::to_string(&task).map_err(|_| ComposeFailure::InvalidOutput)
+}
+
+/// The referent label keys a compose call may give as a name's kind.
+fn name_kinds<'a>(input: &ComposeInput<'a>) -> Vec<&'a str> {
+    input
+        .schema()
+        .detection_labels()
+        .groups()
+        .iter()
+        .filter(|group| group.kind == LabelGroupKind::Entity)
+        .flat_map(|group| group.labels.iter())
+        .filter_map(|label| label.key.rsplit(':').next())
+        .fold(Vec::new(), |mut kinds, kind| {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+            kinds
+        })
 }
 
 fn mention_values(

@@ -25,6 +25,7 @@ fn view(name: Option<&str>) -> EntityView {
     EntityView {
         entity_id: [1; 16],
         entity_type_id: 3,
+        kind: None,
         canonical_name: name.map(str::to_owned),
         normalized_name: name.map(str::to_lowercase),
         aliases: Vec::new(),

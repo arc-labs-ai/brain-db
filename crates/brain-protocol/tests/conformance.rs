@@ -794,6 +794,7 @@ fn sample_entity_view() -> EntityView {
     EntityView {
         entity_id: EID,
         entity_type_id: 1,
+        kind: Some("person".into()),
         canonical_name: Some("Ada".into()),
         normalized_name: Some("ada".into()),
         aliases: vec!["Ada L.".into()],
@@ -4171,6 +4172,7 @@ define predicate calibrated {
     let entity_after_update = EntityView {
         entity_id: EID,
         entity_type_id: 4,
+        kind: None,
         canonical_name: Some("Ada Lovelace".into()),
         normalized_name: Some("ada lovelace".into()),
         aliases: vec![
@@ -4199,6 +4201,7 @@ define predicate calibrated {
     let entity_after_rename = EntityView {
         entity_id: EID,
         entity_type_id: 4,
+        kind: None,
         canonical_name: Some("Augusta Ada King".into()),
         normalized_name: Some("augusta ada king".into()),
         aliases: vec![
@@ -4285,6 +4288,7 @@ define predicate calibrated {
     let entity_merged_away = EntityView {
         entity_id: ENT_DUP,
         entity_type_id: 4,
+        kind: None,
         canonical_name: Some("A. Lovelace".into()),
         normalized_name: Some("a. lovelace".into()),
         aliases: vec!["Lovelace, A.".into()],

@@ -44,6 +44,9 @@ pub fn quote_reply(prompt: &Value, candidates: Vec<Value>) -> Value {
     if prompt["followup"] == true {
         return json!({"assertions": []});
     }
+    let (names, candidates): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|row| row.get("name").is_some() && row.get("quote").is_none());
     let text = prompt["utterance"].as_str().unwrap_or_default();
     let creator = prompt["source"]["creator"]
         .as_str()
@@ -112,7 +115,7 @@ pub fn quote_reply(prompt: &Value, candidates: Vec<Value>) -> Value {
             "basis": basis, "links": links,
         })
     }).collect();
-    json!({"assertions": assertions})
+    json!({"assertions": assertions, "names": names})
 }
 
 fn reference_text<'a>(prompt: &'a Value, text: &'a str, reference: &'a Value) -> Option<&'a str> {

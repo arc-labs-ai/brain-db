@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use brain_core::derivation_timing::{self, InFlight};
 use brain_core::nodes::assertion_derivation::{
-    nested_ordinals, AdmissionDiagnostic, AnsweredQuestions, ComposeWindowFailure, PropositionLink,
-    FOLLOWUP_COMPOSE_WINDOW, MAX_COMPOSE_WINDOWS,
+    nested_ordinals, AdmissionDiagnostic, AnsweredQuestions, ComposeWindowFailure, NamedMention,
+    PropositionLink, FOLLOWUP_COMPOSE_WINDOW, MAX_COMPOSE_WINDOWS, MAX_DETECTED_SPANS,
 };
 use futures_lite::future::or;
 use unicode_normalization::UnicodeNormalization;
@@ -411,7 +411,15 @@ pub async fn compose_windows<F: Future<Output = ()>>(
     }
     let findings = input.findings();
     let grounding = input.observation.map(|obs| obs.timing.start(Stage::Ground));
-    ground::bind(&input, findings, &mut merged.rows, merged.limits.max_roles);
+    let mut names: Vec<_> = merged.names.into_iter().collect();
+    names.sort_unstable_by_key(|name| (name.span.start(), name.span.end(), name.label));
+    ground::bind(
+        &input,
+        findings,
+        &names,
+        &mut merged.rows,
+        merged.limits.max_roles,
+    );
     let grounded = ComposedAssertions::new(merged.rows, input.limits.candidates)
         .and_then(|value| value.with_window_failures(merged.failures.into_boxed_slice()))
         .map_err(|_| ComposeFailure::InvalidOutput);
@@ -422,7 +430,8 @@ pub async fn compose_windows<F: Future<Output = ()>>(
         schema_generation_id: input.schema.schema_generation_id(),
         value: grounded?
             .with_diagnostics(merged.diagnostics.into_boxed_slice())
-            .with_questions(merged.questions),
+            .with_questions(merged.questions)
+            .with_names(names),
     })
 }
 
@@ -557,6 +566,7 @@ struct Merged {
     roles: usize,
     limits: ComposeLimits,
     questions: AnsweredQuestions,
+    names: HashSet<NamedMention>,
 }
 
 impl Merged {
@@ -569,6 +579,7 @@ impl Merged {
             roles: 0,
             limits,
             questions: AnsweredQuestions::default(),
+            names: HashSet::new(),
         }
     }
 
@@ -665,6 +676,11 @@ impl Merged {
         }
         for question in output.questions().as_slice() {
             self.questions.offer(question.clone());
+        }
+        for name in output.names() {
+            if self.names.len() < MAX_DETECTED_SPANS {
+                self.names.insert(*name);
+            }
         }
         let mut redirects = HashMap::new();
         let mut links = Vec::new();

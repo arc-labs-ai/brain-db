@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::ops::Bound::{Excluded, Included};
 
-use brain_core::{EntityId, EntityType, MemoryId};
+use brain_core::{EntityId, MemoryId};
 use brain_storage::SpaceIdentity;
 use redb::{
     Key, ReadTransaction, ReadableTable, TableDefinition, TableError, TableHandle, Value,
@@ -811,7 +811,7 @@ fn recount_from(
             };
             let row = row.value();
             let Some(next) = row.merged_into() else {
-                break row.entity_type() == EntityType::PERSON_ID;
+                break row.is_person();
             };
             if hops == MERGE_REDIRECT_MAX_HOPS {
                 return Err(MemoryCountError::MergeRedirectCycle(EntityId::from(entity)));

@@ -3,8 +3,8 @@ use brain_core::nodes::assertion_derivation::{
     AssertionPredicateDef, AssertionRole, CandidateAttribution, CandidateAttributionAgent,
     CandidateCitation, CandidateEntityRef, CandidatePredicate, CandidateQuantity,
     CandidateQuantityOf, CandidateRef, CandidateRole, CandidateSlot, CandidateSourceRole,
-    CitationRef, DetectedSpan, DowngradeReason, ProposedTime, ProposedTimeUse, RoleMultiplicity,
-    RoleValueKind, ScalarKind, SlotDowngrade,
+    CitationRef, DetectedSpan, DetectionLabelId, DowngradeReason, ProposedTime, ProposedTimeUse,
+    RoleMultiplicity, RoleValueKind, ScalarKind, SlotDowngrade,
 };
 use brain_core::nodes::{
     Assertion, AssertionEntityType, AssertionError, AssertionParts, AssertionPredicate,
@@ -23,6 +23,11 @@ pub enum EntityEvidence<'a> {
         role: CandidateSourceRole,
         identity: &'a str,
     },
+    /// A proper name compose marked at `span`, with its referent label.
+    Named {
+        span: Span,
+        label: Option<DetectionLabelId>,
+    },
 }
 
 pub struct ResolvedEntity {
@@ -40,7 +45,14 @@ pub trait AdmissionResolver {
         evidence: EntityEvidence<'_>,
         proposed_type: Option<&AssertionEntityType>,
     ) -> Option<ResolvedEntity>;
+
+    /// The live entity of the space, or one this admission already resolved,
+    /// whose name or alias is `spelling`. Never creates an entity.
+    fn known_entity(&self, spelling: &str) -> Option<ResolvedEntity>;
 }
+
+/// Longest run of words a known name is matched over inside a fact quote.
+pub const MAX_KNOWN_NAME_WORDS: usize = 8;
 
 #[derive(Debug)]
 pub struct BoundCandidate {
@@ -210,6 +222,8 @@ impl<'a> AdmissionBindings<'a> {
             )
         };
 
+        self.known_referents(span, &mut roles, &circumstances)?;
+
         let attribution = parts
             .attribution
             .iter()
@@ -252,6 +266,83 @@ impl<'a> AdmissionBindings<'a> {
             diagnostics,
             aliases,
         })
+    }
+
+    /// Adds a `referent` qualifier for each known entity named inside the
+    /// fact's evidence that no other filler of the fact already links: the
+    /// longest known name wins at each word, and names never overlap.
+    fn known_referents(
+        &self,
+        evidence: Span,
+        roles: &mut Vec<Role>,
+        circumstances: &[Circumstance],
+    ) -> Result<(), AdmissionReason> {
+        let text = self.input.text();
+        let quote = evidence
+            .slice(text)
+            .map_err(|_| AdmissionReason::InvalidCitation)?;
+        let mut linked = Vec::new();
+        for filler in roles
+            .iter()
+            .map(Role::filler)
+            .chain(circumstances.iter().map(Circumstance::filler))
+        {
+            if let Value::Entity { id, .. } = &filler.value {
+                let cited = match filler.citation {
+                    Citation::Span(span) => Some(span),
+                    _ => None,
+                };
+                linked.push((*id, cited));
+            }
+        }
+        let words = word_spans(quote);
+        let mut next = 0;
+        while next < words.len() {
+            let first = words[next];
+            let longest = (next..words.len().min(next + MAX_KNOWN_NAME_WORDS))
+                .rev()
+                .find_map(|last| {
+                    let spelling = &quote[first.0..words[last].1];
+                    self.resolver
+                        .known_entity(spelling)
+                        .map(|known| (last, spelling, known))
+                });
+            let Some((last, spelling, known)) = longest else {
+                next += 1;
+                continue;
+            };
+            next = last + 1;
+            let offset = |byte: usize| {
+                u32::try_from(byte)
+                    .ok()
+                    .and_then(|byte| evidence.start().checked_add(byte))
+                    .ok_or(AdmissionReason::InvalidCitation)
+            };
+            let span = Span::new(offset(first.0)?, offset(words[last].1)?)
+                .map_err(|_| AdmissionReason::InvalidCitation)?;
+            let overlaps = |other: Option<Span>| {
+                other.is_some_and(|other| other.start() < span.end() && span.start() < other.end())
+            };
+            if linked
+                .iter()
+                .any(|&(id, other)| id == known.id || overlaps(other))
+            {
+                continue;
+            }
+            linked.push((known.id, Some(span)));
+            roles.push(Role::Qualifier {
+                label: "referent".into(),
+                value: cited(
+                    Value::Entity {
+                        id: known.id,
+                        text: Some(spelling.into()),
+                        open_type: None,
+                    },
+                    Citation::Span(span),
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn bind_predicate(
@@ -363,7 +454,29 @@ impl<'a> AdmissionBindings<'a> {
                     }
                     _ => text.clone(),
                 };
-                cited(Value::Literal(text), self.bind_citation(*citation, span)?)
+                let citation = self.bind_citation(*citation, span)?;
+                match (citation, names_entity(field)) {
+                    (Citation::Span(cited_span), true) => {
+                        let surface = cited_span
+                            .slice(self.input.text())
+                            .map_err(|_| AdmissionReason::InvalidCitation)?;
+                        match self.resolver.known_entity(surface) {
+                            Some(known) => {
+                                entity_type = known.declared_type;
+                                cited(
+                                    Value::Entity {
+                                        id: known.id,
+                                        text: Some(surface.into()),
+                                        open_type: None,
+                                    },
+                                    citation,
+                                )
+                            }
+                            None => cited(Value::Literal(text), citation),
+                        }
+                    }
+                    _ => cited(Value::Literal(text), citation),
+                }
             }
             CandidateSlot::Quantity { value, citation } => cited(
                 Value::Quantity(Box::new(self.bind_quantity(value, span)?)),
@@ -429,6 +542,18 @@ impl<'a> AdmissionBindings<'a> {
                     identity,
                     citation,
                     None,
+                )
+            }
+            CandidateEntityRef::Named(named) => {
+                let quote = self.input.citation(CitationRef::Text(named.span))?;
+                (
+                    EntityEvidence::Named {
+                        span: quote.span(),
+                        label: named.label,
+                    },
+                    quote.text(),
+                    Citation::Span(quote.span()),
+                    Some(quote.text()),
                 )
             }
         };
@@ -656,6 +781,47 @@ fn source_citation(role: CandidateSourceRole, span: Span) -> Result<Citation, Ad
         CandidateSourceRole::SegmentCreator => Ok(Citation::Span(span)),
         CandidateSourceRole::Source => Err(AdmissionReason::IncompatibleValue),
     }
+}
+
+/// Whether the field's value may be an entity: a participant, place or
+/// qualifier slot other than a type label.
+fn names_entity(field: &CandidateRole) -> bool {
+    match field {
+        CandidateRole::Slot { slot, .. } => matches!(
+            slot,
+            StructuralSlot::Subject
+                | StructuralSlot::Object
+                | StructuralSlot::Recipient
+                | StructuralSlot::Participant
+                | StructuralSlot::Origin
+                | StructuralSlot::Destination
+                | StructuralSlot::Location
+        ),
+        CandidateRole::Qualifier { label, .. } => label.as_ref() != "type",
+        _ => false,
+    }
+}
+
+/// Byte ranges of the word runs of `text`: maximal runs of letters and digits.
+/// A name spans from the start of one run to the end of a later one, so
+/// "payments-api" and "Dr. Imani" are each one candidate over two runs.
+fn word_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut words = Vec::new();
+    let mut open = None;
+    for (index, character) in text.char_indices() {
+        match (character.is_alphanumeric(), open) {
+            (true, None) => open = Some(index),
+            (false, Some(start)) => {
+                words.push((start, index));
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = open {
+        words.push((start, text.len()));
+    }
+    words
 }
 
 fn cited(value: Value, citation: Citation) -> CitedValue {

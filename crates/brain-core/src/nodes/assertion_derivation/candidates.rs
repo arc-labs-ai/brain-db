@@ -300,6 +300,21 @@ impl CandidateQuantity {
 pub enum CandidateEntityRef {
     Finding(SpanId),
     Source(CandidateSourceRole),
+    /// A proper name the compose model marked in the memory text, with the
+    /// referent label it chose when that label is active.
+    Named(NamedMention),
+}
+
+/// A proper name compose marked in the memory: its exact span and the active
+/// referent label for the kind the model gave, when one matches.
+///
+/// - Ticket "the payments-api connection-pool leak" → `span("payments-api"), label=thing`.
+/// - Clinical note "Dr. Imani's follow-up plan" → `span("Dr. Imani"), label=person`.
+/// - Contract "the Novum Ltd renewal clause" → `span("Novum Ltd"), label=organization`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct NamedMention {
+    pub span: Span,
+    pub label: Option<DetectionLabelId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -362,6 +377,10 @@ impl CandidateSlot {
                 reference: CandidateEntityRef::Finding(id),
                 ..
             }) => Some(CitationRef::Finding(*id)),
+            Self::Entity(CandidateEntity {
+                reference: CandidateEntityRef::Named(named),
+                ..
+            }) => Some(CitationRef::Text(named.span)),
             Self::Literal { citation, .. }
             | Self::Quantity { citation, .. }
             | Self::Assertion { citation, .. } => match citation {
@@ -1080,6 +1099,7 @@ pub struct ComposedAssertions {
     window_failures: Box<[ComposeWindowFailure]>,
     diagnostics: Box<[AdmissionDiagnostic]>,
     questions: AnsweredQuestions,
+    names: Box<[NamedMention]>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1112,6 +1132,7 @@ impl ComposedAssertions {
             window_failures: Box::default(),
             diagnostics: Box::default(),
             questions: AnsweredQuestions::default(),
+            names: Box::default(),
         })
     }
 
@@ -1154,6 +1175,22 @@ impl ComposedAssertions {
     #[must_use]
     pub fn questions(&self) -> &AnsweredQuestions {
         &self.questions
+    }
+
+    /// The proper names the same compose call marked, at most
+    /// [`MAX_DETECTED_SPANS`] distinct spans in ascending span order.
+    #[must_use]
+    pub fn with_names(mut self, mut names: Vec<NamedMention>) -> Self {
+        names.sort_unstable_by_key(|name| (name.span.start(), name.span.end(), name.label));
+        names.dedup_by_key(|name| name.span);
+        names.truncate(MAX_DETECTED_SPANS);
+        self.names = names.into_boxed_slice();
+        self
+    }
+
+    #[must_use]
+    pub fn names(&self) -> &[NamedMention] {
+        &self.names
     }
 
     /// A finding counts as used when a decoded candidate cites its ID.

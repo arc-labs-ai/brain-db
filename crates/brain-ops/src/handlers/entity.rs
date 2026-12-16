@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 use brain_core::{Entity, EntityAttributes, EntityId, EntityTypeId};
 use brain_metadata::entity::duplicates::merge_proposal_counterparts;
 use brain_metadata::entity::ops::{
-    entity_get, entity_get_resolved_with_chain, entity_identity_get, entity_list_by_type_page,
+    entity_get, entity_get_resolved_with_chain, entity_identity_get, entity_list_page,
     entity_lookup_by_alias, entity_lookup_by_name_tag, resolve_survivor, EntityListFilter,
-    EntityOpError,
+    EntityListKey, EntityOpError,
 };
 use brain_metadata::entity::trigram::{
     candidates_for_query, extract_trigrams, jaccard, trigrams_of_entity,
@@ -172,11 +172,12 @@ fn duplicate_candidates_of(
     Ok(out)
 }
 /// ENTITY_LIST of one store's read transaction: one keyset page of
-/// `scope`'s entities of one type, in ascending id order.
+/// `scope`'s entities, of one type or (type filter `0`) of every type, in
+/// ascending `(type, id)` order.
 ///
 /// # Errors
 /// InvalidRequest for a name prefix over its cap, a limit outside
-/// `1..=1000`, a zero type filter, or a cursor minted for another scope.
+/// `1..=1000`, or a cursor minted for another scope.
 pub fn entity_list_in(
     rtxn: &redb::ReadTransaction,
     scope: brain_metadata::RowScope,
@@ -187,14 +188,12 @@ pub fn entity_list_in(
     if req.limit == 0 || req.limit > 1000 {
         return Err(OpError::InvalidRequest("limit must be in 1..=1000".into()));
     }
-    if req.entity_type_id == 0 {
-        return Err(OpError::InvalidRequest(
-            "entity_type_id filter is required for ENTITY_LIST".into(),
-        ));
-    }
-    let resume_after = cursor::decode_opt(scope, &req.cursor)?;
+    let after = cursor::decode_keyed_opt(scope, &req.cursor)?.map(|(type_id, id)| EntityListKey {
+        type_id: EntityTypeId(type_id),
+        id,
+    });
     let limit = req.limit as usize;
-    let type_id = EntityTypeId(req.entity_type_id);
+    let type_id = (req.entity_type_id != 0).then_some(EntityTypeId(req.entity_type_id));
     let filter = EntityListFilter {
         include_tombstoned: req.include_tombstoned,
         include_merged: req.include_merged,
@@ -209,27 +208,18 @@ pub fn entity_list_in(
     };
 
     // Keyset page directly off the (scope, type) index: the walk applies
-    // every wire filter and resumes strictly past the cursor id, so a page
-    // costs one page — not the whole (scope, type) bucket re-scanned per
-    // request. Ascending EntityId order matches the cursor's resume order.
-    let page = entity_list_by_type_page(rtxn, keys, scope, type_id, &filter, resume_after, limit)
+    // every wire filter and resumes strictly past the cursor key, so a page
+    // costs one page — not the scope's entities re-scanned per request.
+    let page = entity_list_page(rtxn, keys, scope, type_id, &filter, after, limit)
         .map_err(OpError::from)?;
-
-    let (rows, byte_cursor) = cursor::paginate_within(
+    let (rows, next_cursor) = cursor::paginate_keyed(
         scope,
         page.rows,
-        None,
+        page.has_more,
         PageBudget::for_response(limit),
-        |entity| entity.id.to_bytes(),
+        |entity| (entity.entity_type.raw(), entity.id.to_bytes()),
         entity_list_item_size,
     );
-    let next_cursor = if byte_cursor.is_empty() && page.has_more {
-        page.last_id
-            .map(|id| cursor::encode(scope, id))
-            .unwrap_or_default()
-    } else {
-        byte_cursor
-    };
 
     let items: Vec<EntityListItem> = rows
         .iter()
@@ -696,6 +686,7 @@ fn entity_to_view(e: &Entity) -> EntityView {
     EntityView {
         entity_id: e.id.to_bytes(),
         entity_type_id: e.entity_type.raw(),
+        kind: e.kind.clone().map(String::from),
         canonical_name: e.canonical_name.clone(),
         normalized_name: e.normalized_name.clone(),
         aliases: e.aliases.clone(),
@@ -888,6 +879,121 @@ mod tests {
             }
         }
         assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn list_without_a_type_filter_pages_every_kind_of_entity_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fixture_store(&dir);
+        let keys = fixture_entity_keys();
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let other = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xCD; 16]);
+        let named = |spelling: &str| MentionWrite {
+            subject: Some(FIXTURE_SUBJECT),
+            session: SessionId::DEFAULT,
+            memory_id: MemoryId::from_raw(1),
+            recorded_at_unix_nanos: 1,
+            payload: MentionPayload::new(spelling.to_owned(), AttributeIntent::Set(Vec::new())),
+        };
+        // Ticket, clinical, contract and sensor names under their detection
+        // kinds, one declared-type entity, and a foreign space's entity.
+        let open = [
+            ("payments-api", Some("thing")),
+            ("Dr. Imani", Some("person")),
+            ("Novum Ltd", Some("organization")),
+            ("Lake Kivu", Some("place")),
+            ("pump P-7 housing", None),
+        ];
+        let mut expected = Vec::new();
+        {
+            let wtxn = store.write_txn().unwrap();
+            for (spelling, kind) in open {
+                let id = EntityId::new();
+                let kind = kind.and_then(brain_core::EntityKind::new);
+                brain_metadata::entity::ops::put_assertion_entity(
+                    &wtxn,
+                    &keys,
+                    scope,
+                    id,
+                    brain_metadata::entity::ops::OPEN_ASSERTION_ENTITY_TYPE,
+                    kind.as_ref(),
+                    &named(spelling),
+                )
+                .unwrap();
+                expected.push((0, id.to_bytes(), kind.map(String::from)));
+            }
+            let declared = EntityId::new();
+            entity_put(
+                &wtxn,
+                &keys,
+                scope,
+                declared,
+                EntityType::PERSON_ID,
+                &named("Ana Lima"),
+            )
+            .unwrap();
+            expected.push((EntityType::PERSON_ID.raw(), declared.to_bytes(), None));
+            entity_put(
+                &wtxn,
+                &keys,
+                other,
+                EntityId::new(),
+                EntityType::PERSON_ID,
+                &named("Foreign"),
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        expected.sort_unstable();
+        let rtxn = store.read_txn().unwrap();
+
+        let mut cursor = Vec::new();
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            let request = EntityListRequest {
+                entity_type_id: 0,
+                name_prefix: String::new(),
+                mention_count_min: 0,
+                include_tombstoned: false,
+                include_merged: false,
+                limit: 2,
+                cursor,
+                act_as: None,
+            };
+            let response = entity_list_in(&rtxn, scope, &keys, request).unwrap();
+            pages += 1;
+            assert!(response.items.len() <= 2);
+            seen.extend(response.items.into_iter().map(|item| {
+                (
+                    item.entity.entity_type_id,
+                    item.entity.entity_id,
+                    item.entity.kind,
+                )
+            }));
+            cursor = response.next_cursor;
+            if cursor.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(seen, expected);
+        assert_eq!(pages, 3);
+
+        let foreign = cursor::encode_keyed(other, (0, [0; 16]));
+        let request = EntityListRequest {
+            entity_type_id: 0,
+            name_prefix: String::new(),
+            mention_count_min: 0,
+            include_tombstoned: false,
+            include_merged: false,
+            limit: 2,
+            cursor: foreign,
+            act_as: None,
+        };
+        assert!(matches!(
+            entity_list_in(&rtxn, scope, &keys, request),
+            Err(OpError::InvalidRequest(_))
+        ));
     }
 
     /// A name at the cap is accepted; one byte past it is refused as a

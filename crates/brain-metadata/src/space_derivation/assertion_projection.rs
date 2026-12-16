@@ -11,8 +11,8 @@ use brain_core::{
             CandidateSourceRole, MAX_DERIVATION_CANDIDATES,
         },
         statement::{StatementObject, StatementValue},
-        Assertion, AttributionAgent, Citation, CitedValue, PredicateResolution, QuantityOf,
-        StructuralSlot, Value,
+        Assertion, AttributionAgent, Citation, CitedValue, EntityKind, PredicateResolution,
+        QuantityOf, StructuralSlot, Value,
     },
     time::Span,
     EntityId, EntityTypeId, PredicateId, RelationTypeId,
@@ -30,6 +30,9 @@ use crate::space_assertion::{entity, fillers, validate_assertion_citations};
 pub struct EntityCreation {
     pub entity_type: EntityTypeId,
     pub spelling: String,
+    /// The kind the creating evidence's referent label gives the entity;
+    /// fixed for the entity's lifetime.
+    pub kind: Option<EntityKind>,
 }
 
 #[derive(Serialize, Deserialize)]

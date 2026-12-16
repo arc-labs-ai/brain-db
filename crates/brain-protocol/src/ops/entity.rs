@@ -139,7 +139,7 @@ pub struct EntityResolveRequest {
 /// `ENTITY_LIST` (0x0137).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EntityListRequest {
-    /// The nonzero EntityTypeId to enumerate.
+    /// The EntityTypeId to enumerate; `0` enumerates every type of the space.
     pub entity_type_id: u32,
     /// Empty = no filter.
     pub name_prefix: String,
@@ -238,6 +238,7 @@ mod tests {
         let view = EntityView {
             entity_id: sample_uuid(1),
             entity_type_id: 1,
+            kind: Some("person".to_owned()),
             canonical_name: Some("Alice".to_owned()),
             normalized_name: Some("alice".to_owned()),
             aliases: vec!["Alyss".to_owned()],
@@ -277,6 +278,10 @@ pub struct EntityView {
     #[serde(with = "serde_bytes")]
     pub entity_id: WireUuid,
     pub entity_type_id: u32,
+    /// The entity's open, coarse kind: the detection label key of the
+    /// evidence that created it (`person`, `organization`, `place`, `thing`
+    /// or a user label). `None` when no labelled evidence created it.
+    pub kind: Option<String>,
     /// The earliest readable mention's spelling. `None` when the entity is
     /// unnamed — every subject who named it was erased, or its mentions are
     /// archived. `Some("")` is a name that is empty; the two never coincide.

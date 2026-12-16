@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::framework::item::composition;
+use brain_core::nodes::StructuralSlot;
 
 const TEXT: &str = "Ana arrived. Lee departed.";
 
@@ -384,4 +385,163 @@ fn window_detection_rebases_the_same_source_spans() {
         .map(|hit| hit.span.slice(TEXT).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(names, ["Ana", "Lee"]);
+}
+
+struct NamingComposer(Value);
+
+impl ComposePort for NamingComposer {
+    fn compose<'a>(
+        &'a self,
+        input: ComposeInput<'a>,
+    ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>> {
+        let reply = if input.followup().is_some() {
+            json!({"assertions": [], "names": []})
+        } else {
+            self.0.clone()
+        };
+        Box::pin(async move { composition::decode(input, &reply.to_string()) })
+    }
+}
+
+fn referent_schema() -> AssertionSchema {
+    let label = |id, key: &str| DetectionLabel {
+        id: DetectionLabelId(id),
+        key: key.into(),
+        prompt: format!("named {key}").into(),
+        entity_type: None,
+    };
+    AssertionSchema::new(
+        SchemaGenerationId::from_bytes([9; 32]),
+        Box::new([DetectionLabelGroup {
+            key: "referents".into(),
+            kind: LabelGroupKind::Entity,
+            labels: Box::new([
+                label(0, "person"),
+                label(1, "organization"),
+                label(2, "thing"),
+            ]),
+        }]),
+        Box::default(),
+        SchemaViewLimits {
+            max_entries: 8,
+            max_text_bytes: 1024,
+        },
+    )
+    .unwrap()
+}
+
+fn compose_named(text: &str, reply: Value) -> ComposedAssertions {
+    let schema = referent_schema();
+    let (_, composed) = block_on(extract_assertions(
+        None,
+        DetectInput {
+            memory_id: MemoryId::NULL,
+            text,
+            schema: &schema,
+            deadline: Instant::now() + Duration::from_secs(30),
+            limits: DetectLimits {
+                max_group_windows: 1,
+                max_findings: 8,
+            },
+        },
+        &NamingComposer(reply),
+        None,
+        ExtractionPlan {
+            compose: ComposeStageLimits {
+                max_document_bytes: 8192,
+                candidates: ComposeLimits {
+                    max_candidates: 16,
+                    max_roles: 32,
+                },
+            },
+            windows: ComposeWindowLimits::for_prompt(4096, 1),
+            timeout: Duration::from_secs(30),
+        },
+        |_| pending(),
+    ))
+    .unwrap();
+    composed.unwrap().into_value()
+}
+
+fn named_entities(
+    candidate: &AssertionCandidate,
+) -> Vec<(StructuralSlot, Span, Option<DetectionLabelId>)> {
+    candidate
+        .fields()
+        .filter_map(|field| match field.value() {
+            brain_core::nodes::assertion_derivation::CandidateSlot::Entity(entity) => {
+                match entity.reference {
+                    CandidateEntityRef::Named(named) => {
+                        Some((field.slot(), named.span, named.label))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn names_compose_marks_ground_inside_longer_phrases_with_their_referent_label() {
+    // Ticket, clinical and contract text with no detector findings at all.
+    let text = "The payments-api connection-pool leak was fixed. \
+                Dr. Imani's follow-up plan starts Monday. \
+                The Novum Ltd renewal clause expires.";
+    let subject = |quote: &str, subject: Value| {
+        let mut row = fact(quote, "");
+        row["id"] = Value::Null;
+        row["roles"] = json!([subject]);
+        row
+    };
+    let reply = json!({
+        "assertions": [
+            subject(
+                "The payments-api connection-pool leak was fixed",
+                json!({"role": "subject", "quote": "The payments-api connection-pool leak"}),
+            ),
+            subject(
+                "Dr. Imani's follow-up plan starts Monday",
+                json!({"role": "subject", "quote": "Dr. Imani's follow-up plan"}),
+            ),
+            subject(
+                "The Novum Ltd renewal clause expires",
+                json!({"role": "subject", "value": "Novum Ltd"}),
+            ),
+        ],
+        "questions": [],
+        "names": [
+            {"name": "payments-api", "kind": "thing"},
+            {"name": "Dr. Imani", "kind": "Person"},
+            {"name": "Novum Ltd", "kind": "organization"},
+            {"name": "leak", "kind": "unknown-kind"},
+            {"name": "Absent Name", "kind": "thing"},
+        ],
+    });
+    use brain_core::nodes::StructuralSlot::{Qualifiers, Subject};
+    let output = compose_named(text, reply);
+    let span = |surface: &str| {
+        let start = text.find(surface).unwrap() as u32;
+        Span::new(start, start + surface.len() as u32).unwrap()
+    };
+    let rows: Vec<_> = output
+        .as_slice()
+        .iter()
+        .map(|row| match &row.outcome {
+            CandidateOutcome::Decoded(candidate) => named_entities(candidate),
+            CandidateOutcome::Rejected(refusal) => panic!("{refusal:?}"),
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            vec![
+                (Qualifiers, span("payments-api"), Some(DetectionLabelId(2))),
+                (Qualifiers, span("leak"), None),
+            ],
+            vec![(Qualifiers, span("Dr. Imani"), Some(DetectionLabelId(0)))],
+            vec![(Subject, span("Novum Ltd"), Some(DetectionLabelId(1)))],
+        ]
+    );
+    assert_eq!(output.names().len(), 4);
 }

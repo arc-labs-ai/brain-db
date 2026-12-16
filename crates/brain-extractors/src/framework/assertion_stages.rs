@@ -498,13 +498,25 @@ impl<'a> ComposeInput<'a> {
     }
 
     fn check_entity(&self, entity: CandidateEntityRef) -> Result<(), ComposeReason> {
-        if let CandidateEntityRef::Finding(id) = entity {
-            let citation = self.verify_citation(CitationRef::Finding(id))?;
-            if !citation.finding().is_some_and(|finding| {
-                self.schema.detection_labels().kind(finding.label) == Some(LabelGroupKind::Entity)
-            }) {
-                return Err(ComposeReason::MalformedCitation);
+        match entity {
+            CandidateEntityRef::Finding(id) => {
+                let citation = self.verify_citation(CitationRef::Finding(id))?;
+                if !citation.finding().is_some_and(|finding| {
+                    self.schema.detection_labels().kind(finding.label)
+                        == Some(LabelGroupKind::Entity)
+                }) {
+                    return Err(ComposeReason::MalformedCitation);
+                }
             }
+            CandidateEntityRef::Named(named) => {
+                self.verify_citation(CitationRef::Text(named.span))?;
+                if named.label.is_some_and(|label| {
+                    self.schema.detection_labels().kind(label) != Some(LabelGroupKind::Entity)
+                }) {
+                    return Err(ComposeReason::MalformedCitation);
+                }
+            }
+            CandidateEntityRef::Source(_) => {}
         }
         Ok(())
     }

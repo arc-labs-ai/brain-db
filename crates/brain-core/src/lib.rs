@@ -64,7 +64,7 @@ pub use namespace_name::{
     validate_namespace_name, InvalidNamespaceName, NamespaceName, NAMESPACE_NAME_MAX_LEN,
 };
 pub use nodes::{
-    entity::{Entity, EntityAttributes, EntityType},
+    entity::{Entity, EntityAttributes, EntityKind, EntityType},
     kinds::{
         Cardinality, ExtractorKind, KindBehavior, KindCardinality, StatementKind, TemporalModel,
     },

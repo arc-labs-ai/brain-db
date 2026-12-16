@@ -2,22 +2,23 @@
 
 use crate::StatementWriteTransaction;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use brain_core::nodes::assertion::MAX_SLOT_SPAN_BYTES;
 use brain_core::nodes::assertion_derivation::{
     nested_ordinals, AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition,
     AdmitReceiptRow, AssertionCandidate, AssertionId, AssertionSetRows, CandidateOutcome,
     CandidateRef, CandidateSourceRole, DerivationAttemptContext, DerivationError,
-    DerivationGeneration, DerivationKey, DerivationReceipt, FactLinkKind, SchemaGenerationId,
-    StageState,
+    DerivationGeneration, DerivationKey, DerivationReceipt, DetectionLabelId, FactLinkKind,
+    LabelGroupKind, SchemaGenerationId, StageState,
 };
 use brain_core::nodes::relation::{OpenRelationLabel, RelationQualification};
 use brain_core::nodes::{
     statement::{CanonicalFact, EvidenceSpan},
     AssertionEntityType, AssertionKind, AssertionTimeBound, AssertionTimeBounds, AttributionAgent,
-    EventContribution, EventId, EventIdentity, EventParticipant, EventRecord, EventRole,
-    EventSourceKey, EventTime, EventTimes, Polarity as AssertionPolarity,
+    EntityKind, EventContribution, EventId, EventIdentity, EventParticipant, EventRecord,
+    EventRole, EventSourceKey, EventTime, EventTimes, Polarity as AssertionPolarity,
     UnresolvedEventTimeReason, Value,
 };
 use brain_core::truth::{Polarity, WriterChannel};
@@ -41,8 +42,9 @@ use crate::entity::duplicates::{FuzzyVerdict, MAX_PROPOSALS_PER_ENTITY, SCORE_SC
 use crate::entity::ops::{
     entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
     entity_record_resolved_alias, entity_resolve_or_create, name_tag_of, normalize_name,
-    put_assertion_entity, resolve_assertion_entity, AssertionEntityEvidence,
-    AssertionEntityResolution, EntityOpError, MentionWrite, OPEN_ASSERTION_ENTITY_TYPE,
+    put_assertion_entity, resolve_assertion_entity, resolve_assertion_spelling,
+    AssertionEntityEvidence, AssertionEntityResolution, EntityOpError, MentionWrite,
+    OPEN_ASSERTION_ENTITY_TYPE,
 };
 use crate::entity::types::entity_type_lookup;
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
@@ -3320,6 +3322,7 @@ fn apply_prepared_assertion_set(
                 scope,
                 mention.entity,
                 creation.entity_type,
+                creation.kind.as_ref(),
                 &mention_write(&creation.spelling),
             ) {
                 Ok(()) => {}
@@ -3718,6 +3721,9 @@ fn instant_bounds(bounds: Option<AssertionTimeBounds>) -> (Option<u64>, Option<u
     })
 }
 
+/// A known name's entity and its declared type, when it has one.
+type KnownEntity = (EntityId, Option<EntityTypeId>);
+
 struct OwnerAdmission<'a> {
     txn: &'a StatementWriteTransaction,
     keys: &'a dyn EntityKeys,
@@ -3728,6 +3734,8 @@ struct OwnerAdmission<'a> {
     finding_types: BTreeMap<(u32, u32), Option<EntityTypeId>>,
     creations: RefCell<BTreeMap<EntityId, EntityCreation>>,
     names: RefCell<BTreeMap<(EntityTypeId, NameTag), EntityId>>,
+    /// Known-name lookups by normalised spelling; cleared when a name is staged.
+    known: RefCell<HashMap<String, Option<KnownEntity>>>,
     error: Cell<Option<SpaceDerivationError>>,
 }
 
@@ -3749,7 +3757,51 @@ impl AdmissionResolver for OwnerAdmission<'_> {
             self.vocabulary
                 .resolve_entity_type(proposed_type?.base_form())
         };
+        let labels = input.schema().detection_labels();
+        let kind_of = |label: DetectionLabelId| {
+            (labels.kind(label) == Some(LabelGroupKind::Entity))
+                .then(|| labels.get(label))
+                .flatten()
+                .and_then(|label| EntityKind::of_label(&label.key))
+        };
+        let kind = match &evidence {
+            EntityEvidence::Finding(finding) => kind_of(finding.label),
+            EntityEvidence::Named { label, .. } => label.and_then(kind_of),
+            // A source agent takes the kind every referent finding spelling
+            // its name agrees on.
+            EntityEvidence::Source { identity, .. } => {
+                let mut kinds = input.findings().as_slice().iter().filter_map(|finding| {
+                    (finding.span.slice(input.text()).ok()? == *identity)
+                        .then(|| kind_of(finding.label))
+                        .flatten()
+                });
+                kinds
+                    .next()
+                    .filter(|first| kinds.all(|other| other == *first))
+            }
+        };
         let (id, entity_type) = match evidence {
+            EntityEvidence::Named { span, label } => {
+                let entity_type = label
+                    .and_then(|label| labels.get(label))
+                    .and_then(|label| label.entity_type)
+                    .or_else(|| {
+                        self.finding_types
+                            .get(&(span.start(), span.end()))
+                            .copied()
+                            .flatten()
+                    })
+                    .or_else(proposed_declaration)
+                    .unwrap_or(OPEN_ASSERTION_ENTITY_TYPE);
+                (
+                    self.resolve_identity(
+                        entity_type,
+                        AssertionEntityEvidence::Text(span),
+                        kind.clone(),
+                    ),
+                    entity_type,
+                )
+            }
             EntityEvidence::Finding(finding) => {
                 let label = input.schema().detection_labels().get(finding.label)?;
                 if let Some(declared) = label.entity_type {
@@ -3757,6 +3809,7 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                         self.resolve_identity(
                             declared,
                             AssertionEntityEvidence::Finding(finding.id),
+                            kind.clone(),
                         ),
                         declared,
                     )
@@ -3772,6 +3825,7 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                         self.resolve_identity(
                             entity_type,
                             AssertionEntityEvidence::Finding(finding.id),
+                            kind.clone(),
                         ),
                         entity_type,
                     )
@@ -3801,7 +3855,10 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                     })
                     .or_else(proposed_declaration)
                     .or_else(|| proposed_type.map(|_| OPEN_ASSERTION_ENTITY_TYPE))?;
-                (self.resolve_source(entity_type, identity), entity_type)
+                (
+                    self.resolve_source(entity_type, identity, kind),
+                    entity_type,
+                )
             }
         };
         Some(ResolvedEntity {
@@ -3809,10 +3866,67 @@ impl AdmissionResolver for OwnerAdmission<'_> {
             declared_type: (entity_type != OPEN_ASSERTION_ENTITY_TYPE).then_some(entity_type),
         })
     }
+
+    fn known_entity(&self, spelling: &str) -> Option<ResolvedEntity> {
+        self.subject?;
+        let key = normalize_name(spelling);
+        if key.is_empty() || spelling.len() > MAX_SLOT_SPAN_BYTES {
+            return None;
+        }
+        if let Some(known) = self.known.borrow().get(&key) {
+            return known.map(|(id, declared_type)| ResolvedEntity { id, declared_type });
+        }
+        let scope = self.input.scope();
+        let mut found = None;
+        let mut ambiguous = false;
+        for entity_type in std::iter::once(OPEN_ASSERTION_ENTITY_TYPE)
+            .chain(self.vocabulary.declared_entity_types())
+        {
+            let staged = match name_tag_of(self.keys, entity_type, spelling) {
+                Ok(tag) => self.names.borrow().get(&(entity_type, tag)).copied(),
+                Err(error) => {
+                    self.error.set(Some(error.into()));
+                    return None;
+                }
+            };
+            let id = match staged {
+                Some(id) => Some(id),
+                None => match resolve_assertion_spelling(
+                    self.txn,
+                    self.keys,
+                    scope,
+                    entity_type,
+                    spelling,
+                ) {
+                    Ok(AssertionEntityResolution::Existing(id)) => Some(id),
+                    Ok(_) => None,
+                    Err(error) => {
+                        self.error.set(Some(error.into()));
+                        return None;
+                    }
+                },
+            };
+            if let Some(id) = id {
+                ambiguous |= found.is_some_and(|(other, _)| other != id);
+                found = Some((
+                    id,
+                    (entity_type != OPEN_ASSERTION_ENTITY_TYPE).then_some(entity_type),
+                ));
+            }
+        }
+        let found = found.filter(|_| !ambiguous);
+        self.known.borrow_mut().insert(key, found);
+        found.map(|(id, declared_type)| ResolvedEntity { id, declared_type })
+    }
 }
 
 impl OwnerAdmission<'_> {
-    fn resolve_source(&self, entity_type: EntityTypeId, spelling: &str) -> Option<EntityId> {
+    fn resolve_source(
+        &self,
+        entity_type: EntityTypeId,
+        spelling: &str,
+        kind: Option<EntityKind>,
+    ) -> Option<EntityId> {
         self.subject?;
         let scope = self.input.scope();
         let resolved =
@@ -3829,25 +3943,29 @@ impl OwnerAdmission<'_> {
                     _ => Ok(AssertionEntityResolution::Unresolved),
                 }
             });
-        self.stage_identity(entity_type, resolved)
+        self.stage_identity(entity_type, resolved, kind)
     }
 
     fn resolve_identity(
         &self,
         entity_type: EntityTypeId,
         evidence: AssertionEntityEvidence,
+        kind: Option<EntityKind>,
     ) -> Option<EntityId> {
         self.subject?;
         let resolved =
             resolve_assertion_entity(self.txn, self.keys, self.input, entity_type, evidence)
                 .map_err(SpaceDerivationError::from);
-        self.stage_identity(entity_type, resolved)
+        self.stage_identity(entity_type, resolved, kind)
     }
 
+    /// The entity the evidence resolved to, or a new one staged under the
+    /// evidence's spelling and `kind` when the name is vacant.
     fn stage_identity(
         &self,
         entity_type: EntityTypeId,
         evidence: Result<AssertionEntityResolution<'_>, SpaceDerivationError>,
+        kind: Option<EntityKind>,
     ) -> Option<EntityId> {
         match evidence {
             Ok(AssertionEntityResolution::Existing(id)) => Some(id),
@@ -3865,11 +3983,13 @@ impl OwnerAdmission<'_> {
                         let mut bytes = [0; 16];
                         hash.finalize_xof().fill(&mut bytes);
                         let id = EntityId::from_bytes(bytes);
+                        self.known.borrow_mut().clear();
                         self.creations.borrow_mut().insert(
                             id,
                             EntityCreation {
                                 entity_type,
                                 spelling: spelling.to_owned(),
+                                kind,
                             },
                         );
                         id
@@ -3957,6 +4077,7 @@ impl SpaceDerivation {
             finding_types: BTreeMap::new(),
             creations: RefCell::default(),
             names: RefCell::default(),
+            known: RefCell::default(),
             error: Cell::default(),
         };
         let labels = input.schema().detection_labels();

@@ -1348,7 +1348,11 @@ Each stage uses that snapshot.
    full memory. The task, window and optional hints follow the memory. Facts carry
    source quotes, predicate senses, roles, circumstances, time, attribution, basis
    and links. The same reply proposes up to three questions the memory
-   answers, each with a verbatim answer quote (HyPE).
+   answers, each with a verbatim answer quote (HyPE), and lists the proper
+   names the memory mentions, each spelled exactly as written with a kind from
+   the active referent labels (`name_kinds` in the task). Every whole-word
+   occurrence of a listed name inside the unit is a marked name; a name not
+   found is dropped and never refuses the facts.
 4. **Locate and validate** resolves exact quotes first and Unicode-normalized
    equivalents second. Missing or ambiguous quotes produce typed rejections.
    Schema, calendar, duration and modality checks run per fact. A repair of a
@@ -1356,11 +1360,25 @@ Each stage uses that snapshot.
 5. **Recover uncovered mentions** makes one additional request when detections
    remain outside the evidence of the accepted facts. Results use the same
    validation and merge by evidence, predicate sense and fact fields.
-6. **Ground entities** links quoted and resolved participant values to referent
-   findings. The owner resolves grounded names and types against the space.
-   It records a distinct resolved spelling as a bounded alias mention with
-   the source memory and cited span. A conflicting spelling enters the
-   existing entity merge review.
+6. **Ground entities** links quoted and resolved participant values to
+   referent findings and to marked names that no finding covers, and keeps
+   every other referent inside a fact's evidence as a `referent` qualifier.
+   The owner resolves grounded names and types against the space; a marked
+   name that names no entity creates one. It records a distinct resolved
+   spelling as a bounded alias mention with the source memory and cited span.
+   A conflicting spelling enters the existing entity merge review.
+   At admission the owner also reaches entities the space already knows: a
+   participant, place or qualifier value whose cited text is the name or an
+   alias of exactly one live entity (or one this admission resolved) becomes
+   that entity, and inside each fact's quote the longest span of at most
+   eight letter-or-digit runs that names such an entity, and that no filler
+   of the fact already links, becomes a `referent` qualifier. Known-name
+   matching never creates an entity.
+   An entity created from labelled evidence (a finding, a marked name, or a
+   source agent whose referent findings agree on one label) carries the
+   label key as its open kind (`person`, `organization`, `place`, `thing` or
+   a user label). The kind is not a declared type, never takes part in
+   identity, and is fixed when the entity is created.
    Unlinked values can remain literals.
 7. **Admit and store** checks assertion and reference invariants, binds declared
    predicates when the role shapes match, stamps the pinned schema generation

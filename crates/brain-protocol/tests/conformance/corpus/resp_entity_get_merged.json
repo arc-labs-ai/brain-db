@@ -85,6 +85,7 @@
         102
       ],
       "entity_type_id": 4,
+      "kind": null,
       "canonical_name": "A. Lovelace",
       "normalized_name": "a. lovelace",
       "aliases": [

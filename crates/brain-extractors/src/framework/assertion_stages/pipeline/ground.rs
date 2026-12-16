@@ -2,21 +2,36 @@ use std::collections::HashMap;
 
 use brain_core::nodes::assertion_derivation::{
     CandidateAttributionAgent, CandidateCitation, CandidateEntity, CandidateRole, CandidateSlot,
-    CitationRef, RoleValueKind,
+    CitationRef, DetectionLabelId, NamedMention, RoleValueKind,
 };
 use brain_core::nodes::{AssertionEntityType, EntityTypeResolution, StructuralSlot};
 
 use super::*;
 
+/// One span that may name an entity: a detector finding, or a proper name the
+/// compose call marked where no finding covers the same span.
+#[derive(Clone, Copy)]
+struct Referent {
+    reference: CandidateEntityRef,
+    span: Span,
+    label: Option<DetectionLabelId>,
+    score: f32,
+}
+
+/// Grounds role values and referents in detector findings and compose-marked
+/// names. A value whose cited surface is a referent's name becomes that
+/// referent's entity; every other referent inside the fact's evidence is kept
+/// as a `referent` qualifier, within the composed role budget `limit`.
 pub fn bind(
     input: &ComposeInput<'_>,
     findings: &DetectedSpans,
+    names: &[NamedMention],
     rows: &mut [ComposedCandidate],
     limit: usize,
 ) {
     let labels = input.schema().detection_labels();
     let text = input.memory_text();
-    let mut by_name: HashMap<String, Vec<&DetectedSpan>> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     let typed_spans: HashSet<_> = findings
         .as_slice()
         .iter()
@@ -27,7 +42,7 @@ pub fn bind(
         })
         .map(|hit| (hit.span.start(), hit.span.end()))
         .collect();
-    let referents: Vec<_> = findings
+    let mut referents: Vec<Referent> = findings
         .as_slice()
         .iter()
         .filter(|hit| labels.kind(hit.label) == Some(LabelGroupKind::Entity))
@@ -37,12 +52,44 @@ pub fn bind(
                 .is_some_and(|label| label.entity_type.is_some())
                 || !typed_spans.contains(&(hit.span.start(), hit.span.end()))
         })
+        .map(|hit| Referent {
+            reference: CandidateEntityRef::Finding(hit.id),
+            span: hit.span,
+            label: Some(hit.label),
+            score: hit.score,
+        })
         .collect();
-    for hit in &referents {
-        if let Ok(surface) = hit.span.slice(text) {
-            by_name.entry(sense(surface)).or_default().push(hit);
+    let detected: HashSet<_> = referents
+        .iter()
+        .map(|referent| (referent.span.start(), referent.span.end()))
+        .collect();
+    referents.extend(
+        names
+            .iter()
+            .filter(|name| !detected.contains(&(name.span.start(), name.span.end())))
+            .filter(|name| {
+                name.label
+                    .is_none_or(|label| labels.kind(label) == Some(LabelGroupKind::Entity))
+            })
+            .map(|name| Referent {
+                reference: CandidateEntityRef::Named(*name),
+                span: name.span,
+                label: name.label,
+                score: 0.0,
+            }),
+    );
+    referents.sort_by_key(|referent| (referent.span.start(), referent.span.end()));
+    for (index, referent) in referents.iter().enumerate() {
+        if let Ok(surface) = referent.span.slice(text) {
+            by_name.entry(sense(surface)).or_default().push(index);
         }
     }
+    let declared_label = |referent: &Referent| {
+        referent
+            .label
+            .and_then(|label| labels.get(label))
+            .is_some_and(|label| label.entity_type.is_some())
+    };
     let mut remaining = limit.saturating_sub(
         rows.iter()
             .filter_map(|row| match &row.outcome {
@@ -66,35 +113,39 @@ pub fn bind(
             else {
                 continue;
             };
-            let Some(hit) = inside(&referents, span)
-                .filter(|hit| {
+            let Some(index) = inside(&referents, span)
+                .filter(|&index| {
+                    let hit = &referents[index];
                     hit.span == span
                         && hit
                             .span
                             .slice(text)
                             .is_ok_and(|name| sense(name) == sense(agent))
                 })
-                .max_by(|left, right| left.score.total_cmp(&right.score))
+                .max_by(|&left, &right| referents[left].score.total_cmp(&referents[right].score))
             else {
                 continue;
             };
-            used.insert(hit.id);
-            step.agent = CandidateAttributionAgent::Entity(CandidateEntityRef::Finding(hit.id));
+            used.insert(index);
+            step.agent = CandidateAttributionAgent::Entity(referents[index].reference);
         }
         let mut embedded = Vec::new();
-        let entity = |hit: &DetectedSpan, alias: Option<&str>| {
-            let proposed_type = labels.get(hit.label).and_then(|label| {
-                AssertionEntityType::new(
-                    label.key.clone(),
-                    label.prompt.clone(),
-                    label
-                        .entity_type
-                        .map_or(EntityTypeResolution::Open, EntityTypeResolution::Declared),
-                )
-                .ok()
-            });
-            let mut named =
-                CandidateEntity::new(CandidateEntityRef::Finding(hit.id), proposed_type, false);
+        let entity = |referent: &Referent, alias: Option<&str>| {
+            let proposed_type =
+                referent
+                    .label
+                    .and_then(|label| labels.get(label))
+                    .and_then(|label| {
+                        AssertionEntityType::new(
+                            label.key.clone(),
+                            label.prompt.clone(),
+                            label
+                                .entity_type
+                                .map_or(EntityTypeResolution::Open, EntityTypeResolution::Declared),
+                        )
+                        .ok()
+                    });
+            let mut named = CandidateEntity::new(referent.reference, proposed_type, false);
             if let Some(alias) = alias {
                 let _ = named.record_resolved_name(alias);
             }
@@ -132,8 +183,12 @@ pub fn bind(
             else {
                 continue;
             };
-            let expected = |hit: &DetectedSpan| {
-                let Some(kind) = labels.get(hit.label).and_then(|label| label.entity_type) else {
+            let expected = |referent: &Referent| {
+                let Some(kind) = referent
+                    .label
+                    .and_then(|label| labels.get(label))
+                    .and_then(|label| label.entity_type)
+                else {
                     return false;
                 };
                 declared.is_some_and(|definition| {
@@ -177,7 +232,7 @@ pub fn bind(
                     continue;
                 }
             }
-            let matched: Vec<_> = match citation {
+            let matched: Vec<usize> = match citation {
                 CandidateCitation::Quote(CitationRef::Text(span))
                 | CandidateCitation::ResolvedQuote(CitationRef::Text(span)) => {
                     inside(&referents, *span).collect()
@@ -190,7 +245,7 @@ pub fn bind(
                     let local: Vec<_> = named
                         .iter()
                         .copied()
-                        .filter(|hit| contains(evidence.span(), hit.span))
+                        .filter(|&index| contains(evidence.span(), referents[index].span))
                         .collect();
                     if !local.is_empty() {
                         local
@@ -208,70 +263,66 @@ pub fn bind(
             let exact = matched
                 .iter()
                 .copied()
-                .filter(|hit| {
-                    hit.span
+                .filter(|&index| {
+                    referents[index]
+                        .span
                         .slice(text)
                         .is_ok_and(|name| sense(name) == sense(witnessed))
                 })
-                .max_by(|left, right| {
-                    let declared = |hit: &DetectedSpan| {
-                        labels
-                            .get(hit.label)
-                            .is_some_and(|label| label.entity_type.is_some())
-                    };
+                .max_by(|&left, &right| {
+                    let (left, right) = (&referents[left], &referents[right]);
                     expected(left)
                         .cmp(&expected(right))
-                        .then_with(|| declared(left).cmp(&declared(right)))
+                        .then_with(|| declared_label(left).cmp(&declared_label(right)))
                         .then_with(|| left.score.total_cmp(&right.score))
                 });
-            if let Some(hit) = exact {
-                used.insert(hit.id);
-                let alias = (hit.span.slice(text).ok() != Some(literal.as_ref()))
+            if let Some(index) = exact {
+                used.insert(index);
+                let referent = &referents[index];
+                let alias = (referent.span.slice(text).ok() != Some(literal.as_ref()))
                     .then_some(literal.as_ref());
-                *value = entity(hit, alias);
+                *value = entity(referent, alias);
             } else if let (Some(cited), CandidateCitation::ResolvedQuote(quote)) =
                 (cited_surface, *citation)
             {
                 *literal = cited.into();
                 *citation = CandidateCitation::Quote(quote);
             }
-            for hit in matched {
-                if used.insert(hit.id) {
-                    embedded.push(hit);
+            for index in matched {
+                if used.insert(index) {
+                    embedded.push(index);
                 }
             }
         }
-        for hit in inside(&referents, evidence.span()) {
-            if used.insert(hit.id) {
-                embedded.push(hit);
+        for index in inside(&referents, evidence.span()) {
+            if used.insert(index) {
+                embedded.push(index);
             }
         }
         let added = embedded.len().min(remaining);
-        parts.roles.extend(
-            embedded
-                .into_iter()
-                .take(added)
-                .map(|hit| CandidateRole::Qualifier {
-                    label: "referent".into(),
-                    value: entity(hit, None),
-                }),
-        );
+        parts
+            .roles
+            .extend(
+                embedded
+                    .into_iter()
+                    .take(added)
+                    .map(|index| CandidateRole::Qualifier {
+                        label: "referent".into(),
+                        value: entity(&referents[index], None),
+                    }),
+            );
         if candidate.replace_grounded_parts(parts).is_ok() {
             remaining -= added;
         }
     }
 }
 
-fn inside<'a>(
-    referents: &'a [&'a DetectedSpan],
-    span: Span,
-) -> impl Iterator<Item = &'a DetectedSpan> + 'a {
+/// Indices of the referents wholly inside `span`; `referents` is sorted by span.
+fn inside(referents: &[Referent], span: Span) -> impl Iterator<Item = usize> + '_ {
     let start = referents.partition_point(|hit| hit.span.start() < span.start());
-    referents[start..]
-        .iter()
-        .copied()
-        .take_while(move |hit| hit.span.start() < span.end())
-        .filter(move |hit| contains(span, hit.span))
+    (start..referents.len())
+        .take_while(move |&index| referents[index].span.start() < span.end())
+        .filter(move |&index| contains(span, referents[index].span))
 }
 
 fn source_referent(

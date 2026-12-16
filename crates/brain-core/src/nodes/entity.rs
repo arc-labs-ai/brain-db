@@ -93,6 +93,66 @@ impl EntityType {
 // Entity — the public value type.
 // ---------------------------------------------------------------------------
 
+/// The open, coarse kind of an entity: the key of the detection label whose
+/// evidence named it, such as `person` or `place`.
+///
+/// A kind is not a declared entity type. It never takes part in identity, so
+/// one name labelled differently in two memories stays one entity, and a user
+/// schema's declared types are unaffected by it.
+///
+/// - Chat "Tessa arrived." detected as `person` → kind `person`.
+/// - Ticket "The payments-api leaked connections." named as `thing` → kind `thing`.
+/// - Legal filing "Venue is Porto." detected as `place` → kind `place`.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct EntityKind(Box<str>);
+
+impl EntityKind {
+    /// Longest kind, in bytes; label keys are short identifiers.
+    pub const MAX_BYTES: usize = 64;
+    /// The system schema's referent label for a named individual.
+    pub const PERSON: &'static str = "person";
+
+    /// The kind for a detection label key; `None` for an empty or over-long key.
+    #[must_use]
+    pub fn new(key: &str) -> Option<Self> {
+        let key = key.trim();
+        (!key.is_empty() && key.len() <= Self::MAX_BYTES).then(|| Self(key.into()))
+    }
+
+    /// The kind a detection label names: the label key without its schema
+    /// namespace, so `brain:person` and `person` are the same kind.
+    #[must_use]
+    pub fn of_label(key: &str) -> Option<Self> {
+        Self::new(key.rsplit(':').next().unwrap_or(key))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether the kind names an individual person.
+    #[must_use]
+    pub fn is_person(&self) -> bool {
+        &*self.0 == Self::PERSON
+    }
+}
+
+impl TryFrom<String> for EntityKind {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value).ok_or("entity kind must be a non-empty label key of at most 64 bytes")
+    }
+}
+
+impl From<EntityKind> for String {
+    fn from(value: EntityKind) -> Self {
+        value.0.into()
+    }
+}
+
 /// A canonical reference to a noun in the typed graph.
 ///
 /// An `Entity` is a **projection**, not a stored row: the identity row
@@ -131,11 +191,16 @@ impl EntityType {
 ///   another. Queries follow the redirect via the merge path.
 /// - `embedding_version` — bumped on canonical_name change so the
 ///   embedding worker can detect stale vectors.
+/// - `kind` — the open, coarse kind of the thing: the detection label key
+///   of the first labelled evidence that named it (`person`, `organization`,
+///   `place`, `thing`, or a user label). Independent of `entity_type`; `None`
+///   when no labelled evidence ever named it.
 /// - `flags` — bitfield.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entity {
     pub id: EntityId,
     pub entity_type: EntityTypeId,
+    pub kind: Option<EntityKind>,
     pub canonical_name: Option<String>,
     pub normalized_name: Option<String>,
     pub aliases: Vec<String>,
@@ -163,6 +228,7 @@ impl Entity {
         Self {
             id,
             entity_type,
+            kind: None,
             canonical_name: Some(canonical_name),
             normalized_name: Some(normalized_name),
             aliases: Vec::new(),

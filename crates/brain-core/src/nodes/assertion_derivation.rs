@@ -24,7 +24,7 @@ pub use candidates::{
     CandidateQuantityRef, CandidateQuantitySpans, CandidateRef, CandidateRole, CandidateSlot,
     CandidateSourceRole, CitationError, CitationRef, ComposeLimits, ComposeReason,
     ComposedAssertions, ComposedCandidate, DetectFindings, DetectedMatch, DetectedSpan,
-    DetectedSpans, FactLinkKind, ProposedTime, SpanId, VerifiedCitation,
+    DetectedSpans, FactLinkKind, NamedMention, ProposedTime, SpanId, VerifiedCitation,
 };
 pub use field_path::{
     ComposeRefusal, FactField, FactFieldPath, FactPathSegment, InvalidFactFieldPath,

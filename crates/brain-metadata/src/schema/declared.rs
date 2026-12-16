@@ -130,6 +130,11 @@ impl ActiveVocabulary {
         self.entity_ids.contains(&id)
     }
 
+    /// Every entity type the active schema declares, in id order.
+    pub fn declared_entity_types(&self) -> impl Iterator<Item = EntityTypeId> + '_ {
+        self.entity_ids.iter().copied()
+    }
+
     pub fn resolve_predicate(&self, surface: &str) -> PredicateMatch<'_> {
         let surface = surface.trim();
         let (namespace, local) = match surface.split_once(':') {

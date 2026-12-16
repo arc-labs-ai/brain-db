@@ -8,6 +8,8 @@ Preserve polarity, modality and recurrence separately. Keep the scope of negatio
 
 Also give up to three short questions this memory answers, phrased as someone would ask them later. Each question has an answer field quoting a short, contiguous, verbatim span of the memory that supplies the answer. Use an empty questions array when the memory answers nothing.
 
+List in names every proper name the memory mentions: a named person, organisation or group, place, or named thing or product, including a name inside a longer phrase. Give each name exactly as written, without surrounding words, and its kind from name_kinds. List a name once. Use an empty names array when the memory names nothing.
+
 ## Rules
 
 1. Give every fact a time. Date events by when they happened or will happen. Date unbounded ongoing states, attributes, relationships and rules as of the stated document date or the memory's created_at, at day precision. Record that basis in time.anchor. Example — “The gate is open” → open as of the creation date.
