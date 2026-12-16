@@ -333,7 +333,7 @@
     "name": "resp_graph_fetch",
     "opcode": "0x01E3",
     "kind": "response",
-    "payload_len": 1508
+    "payload_len": 1978
   },
   {
     "name": "resp_plan",
@@ -1059,7 +1059,7 @@
     "name": "resp_relation_traverse",
     "opcode": "0x01D6",
     "kind": "response",
-    "payload_len": 1192
+    "payload_len": 1349
   },
   {
     "name": "req_statement_get",
