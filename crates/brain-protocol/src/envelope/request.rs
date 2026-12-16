@@ -1414,6 +1414,7 @@ mod tests {
         let entity_list = RequestBody::EntityList(EntityListRequest {
             entity_type_id: 0,
             name_prefix: String::new(),
+            kind: String::new(),
             mention_count_min: 0,
             include_tombstoned: false,
             include_merged: false,
@@ -1462,7 +1463,8 @@ mod tests {
             direction: 0,
             max_depth: 3,
             max_nodes: 100,
-            time_at_unix_nanos: 0,
+            labels: Vec::new(),
+            validity: crate::ValidityFilterWire::Any,
             include_superseded: false,
             act_as: Some(selector.clone()),
         });
@@ -1500,8 +1502,8 @@ mod tests {
         let relation_list_from = RequestBody::RelationListFrom(RelationListFromRequest {
             from_entity: sample_uuid(1),
             relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
+            label_filter: String::new(),
+            validity: crate::ValidityFilterWire::Any,
             include_superseded: false,
             include_tombstoned: false,
             limit: 100,
@@ -1513,8 +1515,8 @@ mod tests {
         let relation_list_to = RequestBody::RelationListTo(RelationListToRequest {
             to_entity: sample_uuid(1),
             relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
+            label_filter: String::new(),
+            validity: crate::ValidityFilterWire::Any,
             include_superseded: false,
             include_tombstoned: false,
             limit: 100,

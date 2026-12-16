@@ -12,6 +12,11 @@
     "include_statements": true,
     "include_memories": true,
     "include_memory_edges": true,
-    "include_tombstoned": false
+    "include_tombstoned": false,
+    "validity": {
+      "window": {
+        "from_unix_nanos": 1767225600000000000
+      }
+    }
   }
 }

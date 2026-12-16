@@ -179,8 +179,8 @@ async fn relations_from(client: &mut Client, space: Space, from: [u8; 16]) -> Ve
     let request = RequestBody::RelationListFrom(RelationListFromRequest {
         from_entity: from,
         relation_type_filter: String::new(),
-        time_range_start_unix_nanos: 0,
-        time_range_end_unix_nanos: 0,
+        label_filter: String::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
         include_tombstoned: false,
         limit: 32,

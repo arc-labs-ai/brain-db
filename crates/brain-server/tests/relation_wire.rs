@@ -24,6 +24,7 @@ use brain_protocol::{
     EncodeRequest, EntityCreateRequest, RelationCreateRequest, RelationGetRequest,
     RelationListFromRequest, RelationListToRequest, RelationSupersedeRequest,
     RelationTombstoneRequest, RelationTraverseRequest, RelationView, SpaceCreateRequest,
+    StepDirectionWire, ValidityFilterWire,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -312,8 +313,8 @@ fn list_from(from_entity: [u8; 16], include_history: bool) -> RequestBody {
     RequestBody::RelationListFrom(RelationListFromRequest {
         from_entity,
         relation_type_filter: String::new(),
-        time_range_start_unix_nanos: 0,
-        time_range_end_unix_nanos: 0,
+        label_filter: String::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: include_history,
         include_tombstoned: include_history,
         limit: 100,
@@ -329,7 +330,8 @@ fn traverse(start_entity: [u8; 16], relation_types: Vec<String>, max_depth: u32)
         direction: 0, // Outgoing
         max_depth,
         max_nodes: 100,
-        time_at_unix_nanos: 0,
+        labels: Vec::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
         act_as: None,
     })
@@ -704,8 +706,8 @@ async fn create_many_to_one_auto_supersedes() {
         RequestBody::RelationListFrom(RelationListFromRequest {
             from_entity: priya,
             relation_type_filter: "test:managed_by".into(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
+            label_filter: String::new(),
+            validity: brain_protocol::ValidityFilterWire::Any,
             include_superseded: false,
             include_tombstoned: false,
             limit: 100,
@@ -896,8 +898,8 @@ async fn list_to_filters_by_type() {
         RequestBody::RelationListTo(RelationListToRequest {
             to_entity: b,
             relation_type_filter: "test:managed_by".into(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
+            label_filter: String::new(),
+            validity: brain_protocol::ValidityFilterWire::Any,
             include_superseded: false,
             include_tombstoned: false,
             limit: 100,
@@ -1036,5 +1038,199 @@ async fn traverse_invalid_depth_returns_error() {
 
     let (op, _) = round_trip(&mut client, 3, traverse(a, vec![], 0)).await;
     assert_eq!(op, Opcode::Error.as_u16());
+    server.stop().await;
+}
+
+/// An open edge from `from` to `to` worded `label`, valid over `[from_t, to_t)`
+/// (`0` for an open bound).
+fn open_edge(
+    label: &str,
+    from: [u8; 16],
+    to: [u8; 16],
+    memory: u128,
+    (from_t, to_t): (u64, u64),
+) -> RelationCreateRequest {
+    let mut request = create_request(label, from, to, memory);
+    request.definition = Some(format!("the sense of {label}"));
+    request.valid_from_unix_nanos = from_t;
+    request.valid_to_unix_nanos = to_t;
+    request
+}
+
+fn filtered_list(from_entity: [u8; 16], label: &str, validity: ValidityFilterWire) -> RequestBody {
+    RequestBody::RelationListFrom(RelationListFromRequest {
+        from_entity,
+        relation_type_filter: String::new(),
+        label_filter: label.into(),
+        validity,
+        include_superseded: false,
+        include_tombstoned: false,
+        limit: 100,
+        cursor: Vec::new(),
+        act_as: None,
+    })
+}
+
+fn sorted_targets(body: ResponseBody) -> Vec<[u8; 16]> {
+    let ResponseBody::RelationListFrom(page) = body else {
+        panic!("expected RelationListFrom, got {body:?}");
+    };
+    let mut targets: Vec<_> = page
+        .items
+        .into_iter()
+        .map(|row| row.to_entity)
+        .collect();
+    targets.sort_unstable();
+    targets
+}
+
+/// A relation list keeps only edges whose open label has the asked wording
+/// and whose validity window passes the filter; an empty window is refused.
+/// Edges from a chat (moved to), a lab log (split from) and a shipping note
+/// (ships to).
+#[tokio::test(flavor = "current_thread")]
+async fn relation_lists_filter_by_open_label_and_validity() {
+    let Space {
+        server,
+        mut client,
+        memory,
+    } = start_in_space().await;
+    let lena = make_entity(&mut client, 1, "Lena").await;
+    let porto = make_entity(&mut client, 3, "Porto").await;
+    let sample = make_entity(&mut client, 5, "Sample S5").await;
+    let dock = make_entity(&mut client, 7, "Dock 4").await;
+    create_relation(
+        &mut client,
+        9,
+        open_edge("moved to", lena, porto, memory, (100, 200)),
+    )
+    .await;
+    create_relation(
+        &mut client,
+        11,
+        open_edge("split from", lena, sample, memory, (0, 0)),
+    )
+    .await;
+    create_relation(
+        &mut client,
+        13,
+        open_edge("ships to", lena, dock, memory, (300, 0)),
+    )
+    .await;
+    let sorted = |mut ids: Vec<[u8; 16]>| {
+        ids.sort_unstable();
+        ids
+    };
+
+    let (_, body) = round_trip(
+        &mut client,
+        15,
+        filtered_list(lena, "Moved To", ValidityFilterWire::Any),
+    )
+    .await;
+    assert_eq!(sorted_targets(body), vec![porto]);
+    let as_of = |at| ValidityFilterWire::AsOf { at_unix_nanos: at };
+    let (_, body) = round_trip(&mut client, 17, filtered_list(lena, "", as_of(150))).await;
+    assert_eq!(sorted_targets(body), sorted(vec![porto, sample]));
+    let (_, body) = round_trip(&mut client, 19, filtered_list(lena, "", as_of(350))).await;
+    assert_eq!(sorted_targets(body), sorted(vec![sample, dock]));
+    let window = ValidityFilterWire::Window {
+        from_unix_nanos: Some(250),
+        to_unix_nanos: Some(260),
+    };
+    let (_, body) = round_trip(&mut client, 21, filtered_list(lena, "", window)).await;
+    assert_eq!(sorted_targets(body), vec![sample]);
+
+    let empty = ValidityFilterWire::Window {
+        from_unix_nanos: Some(260),
+        to_unix_nanos: Some(250),
+    };
+    let (op, body) = round_trip(&mut client, 23, filtered_list(lena, "", empty)).await;
+    assert_error(op, body, ErrorCodeWire::InvalidArgument, "validity");
+
+    server.stop().await;
+}
+
+/// A traversal reports each step in walk order with the direction it walked,
+/// names and kinds every entity it touched, and says when `max_nodes` cut it.
+#[tokio::test(flavor = "current_thread")]
+async fn traversal_reports_walk_direction_nodes_and_truncation() {
+    let Space {
+        server,
+        mut client,
+        memory,
+    } = start_in_space().await;
+    let lead = make_entity(&mut client, 1, "Ward Lead").await;
+    let nurse = make_entity(&mut client, 3, "Night Nurse").await;
+    let porter = make_entity(&mut client, 5, "Porter").await;
+    create_relation(
+        &mut client,
+        7,
+        create_request("test:managed_by", nurse, lead, memory),
+    )
+    .await;
+    create_relation(
+        &mut client,
+        9,
+        create_request("test:managed_by", porter, lead, memory),
+    )
+    .await;
+
+    let walk = |direction, max_nodes| {
+        RequestBody::RelationTraverse(RelationTraverseRequest {
+            start_entity: lead,
+            relation_types: Vec::new(),
+            labels: Vec::new(),
+            direction,
+            max_depth: 2,
+            max_nodes,
+            validity: ValidityFilterWire::Any,
+            include_superseded: false,
+            act_as: None,
+        })
+    };
+    // Incoming from the lead: each step leaves the lead against the stored edge.
+    let (_, body) = round_trip(&mut client, 11, walk(1, 10)).await;
+    let ResponseBody::RelationTraverse(full) = body else {
+        panic!("expected traversal, got {body:?}");
+    };
+    assert_eq!((full.total_paths, full.truncated), (2, false));
+    for path in &full.paths {
+        let step = &path.steps[0];
+        assert_eq!(step.from, lead);
+        assert!(step.to == nurse || step.to == porter);
+        assert_eq!(step.direction, StepDirectionWire::Reverse);
+    }
+    let mut named: Vec<_> = full
+        .nodes
+        .iter()
+        .map(|node| (node.entity_id, node.name.clone()))
+        .collect();
+    named.sort();
+    let mut expected = vec![
+        (lead, Some("Ward Lead".to_owned())),
+        (nurse, Some("Night Nurse".to_owned())),
+        (porter, Some("Porter".to_owned())),
+    ];
+    expected.sort();
+    assert_eq!(named, expected);
+
+    // One node of budget with two reachable: cut, and says so.
+    let (_, body) = round_trip(&mut client, 13, walk(1, 1)).await;
+    let ResponseBody::RelationTraverse(cut) = body else {
+        panic!("expected traversal, got {body:?}");
+    };
+    assert_eq!(
+        (cut.paths.len(), cut.total_paths, cut.truncated),
+        (1, 1, true)
+    );
+
+    // Outgoing from the lead reaches nothing: no edge leaves it.
+    let (_, body) = round_trip(&mut client, 15, walk(0, 10)).await;
+    let ResponseBody::RelationTraverse(none) = body else {
+        panic!("expected traversal, got {body:?}");
+    };
+    assert_eq!((none.total_paths, none.truncated), (0, false));
+
     server.stop().await;
 }

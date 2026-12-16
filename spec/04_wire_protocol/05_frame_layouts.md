@@ -697,12 +697,13 @@ Paginated export of the caller's whole typed graph — nodes and edges.
 
 ```rust
 struct GraphFetchRequest {
-    limit: u32,
+    limit: u32,                              // 1..=500 rows (nodes + edges) per page
     cursor: Vec<u8>,                         // opaque; empty for the first page
     include_statements: bool,
     include_memories: bool,
     include_memory_edges: bool,
     include_tombstoned: bool,
+    validity: ValidityFilterWire,            // relations and statements kept
     act_as: Option<ActAs>,
 }
 ```
@@ -2185,15 +2186,26 @@ struct GraphFetchResponseFrame {
     is_final: bool,
 }
 
-struct GraphNode { id: [u8; 16], kind: u8, label: String, type_qname: String }
+struct GraphNode {
+    id: [u8; 16],
+    kind: u8,
+    label: String,
+    type_qname: Option<String>,              // declared entity type; None for open types
+    entity_kind: Option<String>,             // open entity kind
+    state: Option<ClaimStateWire>,           // statement nodes only
+}
 struct GraphEdge {
     from_id: [u8; 16],
     to_id: [u8; 16],
     kind: u8,
-    label: String,
+    label: String,                           // readable predicate / open label
+    statement: Option<GraphStatementRef>,    // Fact and HasStatement edges only
+    relation: Option<RelationIdentity>,      // Relation edges only
     polarity: Option<Polarity>,
     modality: Option<Modality>,
+    recurrence: Option<Recurrence>,
 }
+struct GraphStatementRef { statement_id: [u8; 16], predicate: String, state: ClaimStateWire }
 
 #[repr(u8)]
 enum GraphNodeKind { Entity = 0, Statement = 1, Memory = 2 }
@@ -2208,11 +2220,14 @@ enum GraphEdgeKind {
 }
 ```
 
-A relation edge carries both qualifiers. Other edge kinds omit them. See
-the [typed graph frames](08_typed_graph_frames.md) for relation semantics.
+A relation edge carries its identity and all three qualifiers; a `Fact` or
+`HasStatement` edge carries the statement it projects. Other edge kinds omit
+them, and a peer refuses an edge that carries the wrong ones. See the
+[typed graph frames](08_typed_graph_frames.md) for relation semantics and
+[GRAPH_FETCH](../05_operations/03_read_pipeline.md#graph_fetch--typed-graph-export-not-search)
+for the row order and paging.
 
-An entity the export reaches through a statement is emitted as a node even
-when the statement has no rendered name for it.
+An entity node whose mentions are all unreadable carries an empty label.
 
 ### 66. MATERIALIZE_PROCEDURAL_RESP (0x1E4)
 

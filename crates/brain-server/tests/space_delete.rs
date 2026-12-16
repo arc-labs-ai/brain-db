@@ -171,6 +171,7 @@ fn entity_list_request(space: Space, entity_type_id: u32) -> RequestBody {
     RequestBody::EntityList(EntityListRequest {
         entity_type_id,
         name_prefix: String::new(),
+        kind: String::new(),
         mention_count_min: 0,
         include_tombstoned: false,
         include_merged: false,
@@ -192,8 +193,8 @@ fn relation_list_from_request(space: Space, from_entity: [u8; 16]) -> RequestBod
     RequestBody::RelationListFrom(RelationListFromRequest {
         from_entity,
         relation_type_filter: String::new(),
-        time_range_start_unix_nanos: 0,
-        time_range_end_unix_nanos: 0,
+        label_filter: String::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
         include_tombstoned: false,
         limit: 100,
@@ -218,6 +219,7 @@ fn graph_fetch_request(space: Space) -> RequestBody {
         include_memories: false,
         include_memory_edges: false,
         include_tombstoned: false,
+        validity: brain_protocol::ValidityFilterWire::Any,
         act_as: space.act_as("reader"),
     })
 }
@@ -304,8 +306,8 @@ fn reads(space: Space, seeded: &Seeded) -> Vec<(&'static str, RequestBody)> {
             RequestBody::RelationListTo(RelationListToRequest {
                 to_entity: seeded.bob,
                 relation_type_filter: String::new(),
-                time_range_start_unix_nanos: 0,
-                time_range_end_unix_nanos: 0,
+                label_filter: String::new(),
+                validity: brain_protocol::ValidityFilterWire::Any,
                 include_superseded: false,
                 include_tombstoned: false,
                 limit: 100,
@@ -321,7 +323,8 @@ fn reads(space: Space, seeded: &Seeded) -> Vec<(&'static str, RequestBody)> {
                 direction: 0,
                 max_depth: 1,
                 max_nodes: 100,
-                time_at_unix_nanos: 0,
+                labels: Vec::new(),
+                validity: brain_protocol::ValidityFilterWire::Any,
                 include_superseded: false,
                 act_as: reader(),
             }),

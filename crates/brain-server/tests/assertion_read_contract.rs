@@ -404,8 +404,8 @@ async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
         RequestBody::RelationListFrom(RelationListFromRequest {
             from_entity: from,
             relation_type_filter: DISPATCHES.into(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
+            label_filter: String::new(),
+            validity: brain_protocol::ValidityFilterWire::Any,
             include_superseded: false,
             include_tombstoned: false,
             limit: 20,
@@ -415,8 +415,8 @@ async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
         RequestBody::RelationListTo(RelationListToRequest {
             to_entity: shared,
             relation_type_filter: DISPATCHES.into(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
+            label_filter: String::new(),
+            validity: brain_protocol::ValidityFilterWire::Any,
             include_superseded: false,
             include_tombstoned: false,
             limit: 20,
@@ -440,12 +440,13 @@ async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
     }
     let (_, answer) = client
         .call(RequestBody::GraphFetch(GraphFetchRequest {
-            limit: 20,
+            limit: 500,
             cursor: Vec::new(),
             include_statements: false,
             include_memories: false,
             include_memory_edges: false,
             include_tombstoned: false,
+            validity: brain_protocol::ValidityFilterWire::Any,
             act_as: SPACE.act_as(SUBJECT),
         }))
         .await;
@@ -480,7 +481,8 @@ async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
             direction: 0,
             max_depth: 1,
             max_nodes: 20,
-            time_at_unix_nanos: 0,
+            labels: Vec::new(),
+            validity: brain_protocol::ValidityFilterWire::Any,
             include_superseded: false,
             act_as: SPACE.act_as(SUBJECT),
         }))
@@ -1548,8 +1550,8 @@ async fn native_assertion_read_contract() {
         RequestBody::RelationListFrom(RelationListFromRequest {
             from_entity: actor,
             relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
+            label_filter: String::new(),
+            validity: brain_protocol::ValidityFilterWire::Any,
             include_superseded: false,
             include_tombstoned: false,
             limit: 10,
@@ -1592,8 +1594,8 @@ async fn native_assertion_read_contract() {
     let query = RelationListFromRequest {
         from_entity: actor,
         relation_type_filter: String::new(),
-        time_range_start_unix_nanos: 0,
-        time_range_end_unix_nanos: 0,
+        label_filter: String::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
         include_tombstoned: false,
         limit: 1,

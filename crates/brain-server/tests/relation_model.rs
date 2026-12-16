@@ -23,7 +23,7 @@ use brain_protocol::{
     GraphFetchRequest, GraphFetchResponseFrame, RelationGetRequest, RelationListFromRequest,
     RelationListToRequest, RelationTraverseRequest, RelationTraverseResponseFrame, RelationView,
     RequestBody, ResponseBody, StatementListRequest, StatementObjectWire, StatementRetractRequest,
-    StatementView,
+    StatementView, StepDirectionWire,
 };
 use serde_json::{json, Value};
 
@@ -258,8 +258,8 @@ async fn listed(client: &mut Client, entity: [u8; 16], from_side: bool) -> Vec<R
         RequestBody::RelationListFrom(RelationListFromRequest {
             from_entity: entity,
             relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
+            label_filter: String::new(),
+            validity: brain_protocol::ValidityFilterWire::Any,
             include_superseded: false,
             include_tombstoned: false,
             limit: 32,
@@ -270,8 +270,8 @@ async fn listed(client: &mut Client, entity: [u8; 16], from_side: bool) -> Vec<R
         RequestBody::RelationListTo(RelationListToRequest {
             to_entity: entity,
             relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
+            label_filter: String::new(),
+            validity: brain_protocol::ValidityFilterWire::Any,
             include_superseded: false,
             include_tombstoned: false,
             limit: 32,
@@ -310,7 +310,8 @@ async fn traverse(
         direction,
         max_depth: 1,
         max_nodes: 100,
-        time_at_unix_nanos: 0,
+        labels: Vec::new(),
+        validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
         act_as: GRAPH.act_as(SUBJECT),
     });
@@ -320,7 +321,7 @@ async fn traverse(
     }
 }
 
-/// The far endpoints of a one-hop traversal with each step's stored direction.
+/// The steps of a one-hop traversal as `(relation, stored source, stored target)`.
 async fn reached(
     client: &mut Client,
     start: [u8; 16],
@@ -331,7 +332,10 @@ async fn reached(
         .paths
         .into_iter()
         .flat_map(|path| path.steps)
-        .map(|step| (step.identity.relation_id, step.from, step.to))
+        .map(|step| match step.direction {
+            StepDirectionWire::Forward => (step.identity.relation_id, step.from, step.to),
+            StepDirectionWire::Reverse => (step.identity.relation_id, step.to, step.from),
+        })
         .collect();
     steps.sort_unstable();
     steps
@@ -345,6 +349,7 @@ async fn graph(client: &mut Client) -> GraphFetchResponseFrame {
         include_memories: false,
         include_memory_edges: false,
         include_tombstoned: false,
+        validity: brain_protocol::ValidityFilterWire::Any,
         act_as: GRAPH.act_as(SUBJECT),
     });
     match client.call(request).await {

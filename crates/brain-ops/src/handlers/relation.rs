@@ -2,26 +2,28 @@
 
 use brain_core::nodes::relation::ValidityInterval;
 use brain_core::{Cardinality, EntityId, Relation, RelationId, RelationTypeId};
+use brain_metadata::relation::filter::RelationFilter;
 use brain_metadata::relation::ops::{
     relation_get, relation_get_with_properties, relation_list_from_page, relation_list_to_page,
     RelationListFilter, RelationOpError,
 };
 use brain_metadata::relation::qnames::RelationTypeQnames;
 use brain_metadata::relation::traversal::{
-    traverse, TraversalConfig, TraversalDirection, MAX_DEPTH,
+    traverse, StepDirection, TraversalConfig, TraversalDirection, MAX_DEPTH,
 };
 use brain_metadata::relation::types::relation_type_lookup_by_qname;
 use brain_metadata::schema::store::schema_active;
 use brain_metadata::tables::entity_mention::EntityKeys;
 use brain_metadata::{AssertionProjection, DeclScope};
 use brain_protocol::ops::relation::{
-    typed_relation_qualification, RelationEvidence, RelationIdentity, MAX_RELATION_EVIDENCE_SOURCES,
+    typed_relation_qualification, RelationEvidence, RelationIdentity, StepDirectionWire,
+    ValidityFilterWire, MAX_RELATION_EVIDENCE_SOURCES,
 };
 use brain_protocol::{
     RelationCreateRequest, RelationGetRequest, RelationGetResponse, RelationListFromRequest,
     RelationListFromResponseFrame, RelationListToRequest, RelationListToResponseFrame,
-    RelationTraverseRequest, RelationTraverseResponseFrame, RelationView, TraversalPathWire,
-    TraversalStepWire,
+    RelationTraverseRequest, RelationTraverseResponseFrame, RelationView, TraversalNodeWire,
+    TraversalPathWire, TraversalStepWire,
 };
 use redb::ReadableTable;
 
@@ -103,12 +105,13 @@ pub fn relation_get_in(
 }
 
 /// RELATION_LIST_FROM of one store's read transaction: one keyset page of
-/// `scope`'s relations leaving `from_entity`. Relation lists carry no names,
-/// so `keys` is not read.
+/// `scope`'s relations leaving `from_entity` that pass the type, label and
+/// validity filters. Relation lists carry no names, so `keys` is not read.
 ///
 /// # Errors
-/// InvalidRequest for a time bound, a limit outside `1..=1000`, a malformed
-/// type filter, or a cursor that is stale or minted for another scope;
+/// InvalidRequest for an empty or unbounded validity window, a limit outside
+/// `1..=1000`, a malformed type filter or label, or a cursor that is stale or
+/// minted for another scope;
 /// RelationTypeNotInSchema for an undeclared type under an active schema.
 pub fn relation_list_from_in(
     rtxn: &redb::ReadTransaction,
@@ -124,15 +127,14 @@ fn relation_list_from(
     scope: brain_metadata::RowScope,
     req: RelationListFromRequest,
 ) -> Result<RelationListFromResponseFrame, OpError> {
-    validate_relation_list_time_bounds(
-        req.time_range_start_unix_nanos,
-        req.time_range_end_unix_nanos,
-    )?;
+    let filter = list_filter(req.validity, &req.label_filter)?;
     let (items, count, next_cursor) = run_list(
         rtxn,
         scope,
         EntityId::from(req.from_entity),
         &req.relation_type_filter,
+        &filter,
+        (req.validity, &req.label_filter),
         req.include_superseded,
         req.include_tombstoned,
         req.limit,
@@ -167,15 +169,14 @@ fn relation_list_to(
     scope: brain_metadata::RowScope,
     req: RelationListToRequest,
 ) -> Result<RelationListToResponseFrame, OpError> {
-    validate_relation_list_time_bounds(
-        req.time_range_start_unix_nanos,
-        req.time_range_end_unix_nanos,
-    )?;
+    let filter = list_filter(req.validity, &req.label_filter)?;
     let (items, count, next_cursor) = run_list(
         rtxn,
         scope,
         EntityId::from(req.to_entity),
         &req.relation_type_filter,
+        &filter,
+        (req.validity, &req.label_filter),
         req.include_superseded,
         req.include_tombstoned,
         req.limit,
@@ -196,6 +197,8 @@ fn run_list(
     scope: brain_metadata::RowScope,
     entity: EntityId,
     type_filter: &str,
+    edge_filter: &RelationFilter,
+    edge_filter_wire: (ValidityFilterWire, &str),
     include_superseded: bool,
     include_tombstoned: bool,
     limit: u32,
@@ -207,6 +210,7 @@ fn run_list(
     }
     let filter_sig = relation_list_filter_signature(
         type_filter,
+        edge_filter_wire,
         include_superseded,
         include_tombstoned,
         from_side,
@@ -249,37 +253,49 @@ fn run_list(
         limit: 0,
     };
 
-    let page = if from_side {
-        relation_list_from_page(
-            rtxn,
-            scope,
-            entity,
-            &filter,
-            include_tombstoned,
-            resume_key,
-            limit as usize,
-        )
-    } else {
-        relation_list_to_page(
-            rtxn,
-            scope,
-            entity,
-            &filter,
-            include_tombstoned,
-            resume_key,
-            limit as usize,
-        )
-    }
-    .map_err(map_relation_op_error)?;
-    let mut out = Vec::with_capacity(page.rows.len());
+    // Each store page asks for exactly the rows still missing, so the edges
+    // the filter admits never overfill this page and the store's last key is
+    // always a correct resume point.
+    let mut out = Vec::new();
+    let mut after: Option<Vec<u8>> = resume_key.map(<[u8]>::to_vec);
     let mut qnames = RelationTypeQnames::new();
-    for row in &page.rows {
-        out.push(project_view(rtxn, &mut qnames, row)?);
+    let mut next_cursor = Vec::new();
+    loop {
+        let wanted = limit as usize - out.len();
+        let page = if from_side {
+            relation_list_from_page(
+                rtxn,
+                scope,
+                entity,
+                &filter,
+                include_tombstoned,
+                after.as_deref(),
+                wanted,
+            )
+        } else {
+            relation_list_to_page(
+                rtxn,
+                scope,
+                entity,
+                &filter,
+                include_tombstoned,
+                after.as_deref(),
+                wanted,
+            )
+        }
+        .map_err(map_relation_op_error)?;
+        for row in page.rows.iter().filter(|row| edge_filter.admits(row)) {
+            out.push(project_view(rtxn, &mut qnames, row)?);
+        }
+        match (page.has_more, page.last_key) {
+            (true, Some(key)) if out.len() == limit as usize => {
+                next_cursor = encode_relation_cursor(scope, &filter_sig, &key);
+                break;
+            }
+            (true, Some(key)) => after = Some(key),
+            _ => break,
+        }
     }
-    let next_cursor = match (page.has_more, page.last_key) {
-        (true, Some(key)) => encode_relation_cursor(scope, &filter_sig, &key),
-        _ => Vec::new(),
-    };
     let count = out.len() as u32;
     Ok((out, count, next_cursor))
 }
@@ -299,6 +315,7 @@ fn run_list(
 const RELATION_CURSOR_HEADER: usize = 4 + 16 + 8;
 fn relation_list_filter_signature(
     type_filter: &str,
+    (validity, label): (ValidityFilterWire, &str),
     include_superseded: bool,
     include_tombstoned: bool,
     from_side: bool,
@@ -306,6 +323,23 @@ fn relation_list_filter_signature(
     let mut h = blake3::Hasher::new();
     h.update(&(type_filter.len() as u32).to_le_bytes());
     h.update(type_filter.as_bytes());
+    h.update(&(label.len() as u32).to_le_bytes());
+    h.update(label.as_bytes());
+    let (tag, a, b) = match validity {
+        ValidityFilterWire::Any => (0u8, 0, 0),
+        ValidityFilterWire::AsOf { at_unix_nanos } => (1, at_unix_nanos, 0),
+        ValidityFilterWire::Window {
+            from_unix_nanos,
+            to_unix_nanos,
+        } => (
+            2 | u8::from(from_unix_nanos.is_some()) << 2 | u8::from(to_unix_nanos.is_some()) << 3,
+            from_unix_nanos.unwrap_or(0),
+            to_unix_nanos.unwrap_or(0),
+        ),
+    };
+    h.update(&[tag]);
+    h.update(&a.to_le_bytes());
+    h.update(&b.to_le_bytes());
     h.update(&[
         u8::from(include_superseded),
         u8::from(include_tombstoned),
@@ -390,28 +424,30 @@ mod cursor_tests {
 }
 
 /// RELATION_TRAVERSE of one store's read transaction: the paths from
-/// `start_entity` over `scope`'s current relations, bounded by depth and
-/// node count. Paths carry no names, so `keys` is not read.
+/// `start_entity` over `scope`'s current relations that pass the type,
+/// label and validity filters, bounded by depth and node count, with every
+/// entity on them named under `keys`.
 ///
 /// # Errors
-/// InvalidRequest for a time anchor, a depth, node count, filter size or
-/// direction out of range, or a malformed type; RelationTypeNotInSchema for
-/// an undeclared type under an active schema.
+/// InvalidRequest for an empty or unbounded validity window, a depth, node
+/// count, filter size or direction out of range, or a malformed type or
+/// label; RelationTypeNotInSchema for an undeclared type under an active
+/// schema.
 pub fn relation_traverse_in(
     rtxn: &redb::ReadTransaction,
     scope: brain_metadata::RowScope,
-    _keys: &dyn EntityKeys,
+    keys: &dyn EntityKeys,
     req: RelationTraverseRequest,
 ) -> Result<RelationTraverseResponseFrame, OpError> {
-    relation_traverse(rtxn, scope, req)
+    relation_traverse(rtxn, scope, keys, req)
 }
 
 fn relation_traverse(
     rtxn: &redb::ReadTransaction,
     scope: brain_metadata::RowScope,
+    keys: &dyn EntityKeys,
     req: RelationTraverseRequest,
 ) -> Result<RelationTraverseResponseFrame, OpError> {
-    validate_relation_traverse_time(&req)?;
     if req.max_depth == 0 || req.max_depth > MAX_DEPTH as u32 {
         return Err(OpError::InvalidRequest(format!(
             "max_depth must be in 1..={MAX_DEPTH}"
@@ -427,6 +463,18 @@ fn relation_traverse(
             "relation_types must have <= {MAX_RELATION_TYPE_FILTER} entries"
         )));
     }
+    if req.labels.len() > MAX_RELATION_TYPE_FILTER {
+        return Err(OpError::InvalidRequest(format!(
+            "labels must have <= {MAX_RELATION_TYPE_FILTER} entries"
+        )));
+    }
+    for label in &req.labels {
+        validate_label(label)?;
+    }
+    let validity = req
+        .validity
+        .to_filter()
+        .map_err(|e| OpError::InvalidRequest(format!("validity: {e}")))?;
     let direction = match req.direction {
         0 => TraversalDirection::Outgoing,
         1 => TraversalDirection::Incoming,
@@ -444,6 +492,7 @@ fn relation_traverse(
     // unknown qnames just contribute zero matches; schema-strict
     // mode surfaces the typo to the client.
     let mut type_ids: Vec<RelationTypeId> = Vec::with_capacity(req.relation_types.len());
+    let mut unknown_types = 0usize;
     for qname in &req.relation_types {
         validate_qname(qname)?;
         let (ns, name) = split_qname(qname)?;
@@ -461,25 +510,33 @@ fn relation_traverse(
                         version,
                     });
                 }
-                // Schemaless: skip — no rows can match this qname.
+                // Schemaless: no rows can match this qname.
+                unknown_types += 1;
             }
         }
     }
 
+    let start = EntityId::from(req.start_entity);
+    let mut nodes = vec![traversal_node(rtxn, keys, start)?];
+    // Every named type is unknown to a schemaless space: no edge can match.
+    if !req.relation_types.is_empty() && unknown_types == req.relation_types.len() {
+        return Ok(RelationTraverseResponseFrame {
+            paths: Vec::new(),
+            nodes,
+            total_paths: 0,
+            truncated: false,
+            is_final: true,
+        });
+    }
+
     let config = TraversalConfig {
         max_depth: req.max_depth as u8,
-        max_branching_factor: req.max_nodes,
+        max_nodes: req.max_nodes,
         current_only: !req.include_superseded,
+        filter: RelationFilter::new(validity, &req.labels),
     };
-    let paths = traverse(
-        rtxn,
-        scope,
-        EntityId::from(req.start_entity),
-        &type_ids,
-        direction,
-        &config,
-    )
-    .map_err(map_relation_op_error)?;
+    let outcome = traverse(rtxn, scope, start, &type_ids, direction, &config)
+        .map_err(map_relation_op_error)?;
 
     // Resolve type ids to canonical strings for the wire shape. One
     // resolver for the whole walk: a traversal crosses many edges over
@@ -487,14 +544,11 @@ fn relation_traverse(
     // sink the paths around it.
     let mut qnames = RelationTypeQnames::new();
     let mut identities = std::collections::HashMap::new();
-    let mut path_wires = Vec::with_capacity(paths.len());
-    let total_paths = paths.len();
-    let mut total_steps = 0;
-    let mut truncated = false;
-    for p in paths {
-        if path_wires.len() >= req.max_nodes as usize {
-            truncated = true;
-            break;
+    let mut path_wires = Vec::with_capacity(outcome.paths.len());
+    for p in outcome.paths {
+        // A path reaches one new entity: its last step's end.
+        if let Some(end) = p.end() {
+            nodes.push(traversal_node(rtxn, keys, end)?);
         }
         let mut steps = Vec::with_capacity(p.steps.len());
         for s in p.steps {
@@ -516,52 +570,69 @@ fn relation_traverse(
                 identity,
                 from: s.from.to_bytes(),
                 to: s.to.to_bytes(),
+                direction: match s.direction {
+                    StepDirection::Forward => StepDirectionWire::Forward,
+                    StepDirection::Reverse => StepDirectionWire::Reverse,
+                },
                 polarity: qualification.polarity,
                 modality: qualification.modality,
                 recurrence: qualification.recurrence,
                 depth: s.depth as u32,
             });
-            total_steps += 1;
         }
         path_wires.push(TraversalPathWire { steps });
     }
-    let _ = total_steps;
 
     Ok(RelationTraverseResponseFrame {
+        total_paths: path_wires.len() as u32,
         paths: path_wires,
-        total_paths: total_paths as u32,
-        truncated,
+        nodes,
+        truncated: outcome.truncated,
         is_final: true,
     })
+}
+
+/// One entity of a traversal, named and kinded. An entity row that is gone
+/// still appears, unnamed and without a kind, so no step names an id the
+/// reply does not describe.
+fn traversal_node(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+) -> Result<TraversalNodeWire, OpError> {
+    let entity = brain_metadata::entity::ops::entity_get(rtxn, keys, id).map_err(OpError::from)?;
+    Ok(TraversalNodeWire {
+        entity_id: id.to_bytes(),
+        name: entity.as_ref().and_then(|e| e.canonical_name.clone()),
+        kind: entity
+            .and_then(|e| e.kind)
+            .map(|kind| kind.as_str().to_owned()),
+    })
+}
+
+/// The edge filter of a relation list.
+fn list_filter(validity: ValidityFilterWire, label: &str) -> Result<RelationFilter, OpError> {
+    let validity = validity
+        .to_filter()
+        .map_err(|e| OpError::InvalidRequest(format!("validity: {e}")))?;
+    if label.is_empty() {
+        return Ok(RelationFilter::new::<&str>(validity, &[]));
+    }
+    validate_label(label)?;
+    Ok(RelationFilter::new(validity, &[label]))
+}
+
+/// A label filter names wording: non-empty and as short as a qname.
+fn validate_label(label: &str) -> Result<(), OpError> {
+    if label.trim().is_empty() {
+        return Err(OpError::InvalidRequest("label must be non-empty".into()));
+    }
+    check_byte_len("label", label.len(), QNAME_MAX_BYTES)
 }
 
 // ---------------------------------------------------------------------------
 // Helpers.
 // ---------------------------------------------------------------------------
-
-/// Traversal expands the current graph. A record-time anchor requires
-/// historical edge selection before expansion, visited checks, and caps.
-fn validate_relation_traverse_time(req: &RelationTraverseRequest) -> Result<(), OpError> {
-    if req.time_at_unix_nanos != 0 {
-        return Err(OpError::InvalidRequest(
-            "time_at_unix_nanos: record-time relation traversal is unsupported".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Relation pages have no temporal selection. Refuse either bound before
-/// reading a page so its count and cursor never describe an unfiltered read.
-fn validate_relation_list_time_bounds(start: u64, end: u64) -> Result<(), OpError> {
-    if start != 0 || end != 0 {
-        return Err(OpError::InvalidRequest(
-            "time_range_start_unix_nanos / time_range_end_unix_nanos: \
-             time-bounded relation listing is unsupported"
-                .into(),
-        ));
-    }
-    Ok(())
-}
 
 /// Hop cap for the `RELATION_GET` supersession walk.
 ///
@@ -844,63 +915,45 @@ fn map_relation_op_error(err: RelationOpError) -> OpError {
 
 #[cfg(test)]
 mod validate_relation_tests {
-    use super::{
-        validate_relation_create_request, validate_relation_list_time_bounds,
-        validate_relation_traverse_time, RELATION_PROPERTIES_MAX_BYTES,
-    };
+    use super::{list_filter, validate_relation_create_request, RELATION_PROPERTIES_MAX_BYTES};
     use crate::error::OpError;
-    use brain_protocol::{EvidenceRefWire, RelationCreateRequest, RelationTraverseRequest};
+    use brain_protocol::ops::relation::ValidityFilterWire;
+    use brain_protocol::{EvidenceRefWire, RelationCreateRequest};
 
-    fn traverse_req(time_at_unix_nanos: u64) -> RelationTraverseRequest {
-        RelationTraverseRequest {
-            start_entity: [0u8; 16],
-            relation_types: Vec::new(),
-            direction: 0,
-            max_depth: 1,
-            max_nodes: 10,
-            time_at_unix_nanos,
-            include_superseded: false,
-            act_as: None,
+    #[test]
+    fn an_empty_or_unbounded_validity_window_is_refused() {
+        for window in [
+            ValidityFilterWire::Window {
+                from_unix_nanos: None,
+                to_unix_nanos: None,
+            },
+            ValidityFilterWire::Window {
+                from_unix_nanos: Some(5),
+                to_unix_nanos: Some(5),
+            },
+            ValidityFilterWire::Window {
+                from_unix_nanos: Some(9),
+                to_unix_nanos: Some(5),
+            },
+        ] {
+            let err = list_filter(window, "").expect_err("an empty window selects nothing");
+            assert!(matches!(err, OpError::InvalidRequest(m) if m.starts_with("validity")));
         }
+        assert!(list_filter(ValidityFilterWire::AsOf { at_unix_nanos: 1 }, "").is_ok());
+        assert!(list_filter(
+            ValidityFilterWire::Window {
+                from_unix_nanos: Some(1),
+                to_unix_nanos: None
+            },
+            "works at"
+        )
+        .is_ok());
     }
 
     #[test]
-    fn traversal_record_time_is_refused() {
-        for at in [1, u64::MAX] {
-            let err = validate_relation_traverse_time(&traverse_req(at))
-                .expect_err("historical traversal must be refused");
-            assert!(matches!(
-                err,
-                OpError::InvalidRequest(message)
-                    if message.contains("time_at_unix_nanos")
-                        && message.contains("unsupported")
-            ));
-        }
-    }
-
-    #[test]
-    fn traversal_without_record_time_is_accepted() {
-        assert!(validate_relation_traverse_time(&traverse_req(0)).is_ok());
-    }
-
-    #[test]
-    fn either_relation_list_time_bound_is_refused() {
-        for (start, end) in [(1, 0), (0, 1), (1, 2), (2, 1), (u64::MAX, u64::MAX)] {
-            let err = validate_relation_list_time_bounds(start, end)
-                .expect_err("bounded relation listing must be refused");
-            assert!(matches!(
-                err,
-                OpError::InvalidRequest(message)
-                    if message.contains("time_range_start_unix_nanos")
-                        && message.contains("time_range_end_unix_nanos")
-                        && message.contains("unsupported")
-            ));
-        }
-    }
-
-    #[test]
-    fn relation_list_without_time_bounds_is_accepted() {
-        assert!(validate_relation_list_time_bounds(0, 0).is_ok());
+    fn a_blank_label_filter_is_refused() {
+        let err = list_filter(ValidityFilterWire::Any, "  ").expect_err("blank label");
+        assert!(matches!(err, OpError::InvalidRequest(m) if m.contains("label")));
     }
 
     fn req(properties_blob: Vec<u8>) -> RelationCreateRequest {

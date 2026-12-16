@@ -347,6 +347,7 @@ Keyset-paginated scan over the effective space's entities, in ascending `(entity
 pub struct EntityListRequest {
     pub entity_type_id: u32,        // 0 = no filter
     pub name_prefix: String,        // "" = no filter; normalized server-side
+    pub kind: String,               // "" = every kind; otherwise one open kind
     pub mention_count_min: u32,     // 0 = no filter
     pub include_tombstoned: bool,
     pub include_merged: bool,
@@ -354,6 +355,8 @@ pub struct EntityListRequest {
     pub cursor: Vec<u8>,            // opaque continuation token; empty on first page
 }
 ```
+
+`kind` keeps only entities of that open kind (`person`, `organization`, `place`, `thing` or a user detection label). A label key with its schema namespace (`brain:person`) names the same kind. An entity created without labelled evidence has no kind and is listed only without a kind filter. A kind longer than 64 bytes is `INVALID_ARGUMENT`.
 
 #### Response body — `EntityListResponse`
 
@@ -376,7 +379,7 @@ The frame layout mirrors substrate `RECALL_RESP`, which is likewise a single EOS
 
 #### Error responses
 
-- `INVALID_ARGUMENT` — `limit` > 1000, malformed cursor.
+- `INVALID_ARGUMENT` — `limit` > 1000, malformed cursor, `kind` over 64 bytes.
 
 ### ENTITY_TOMBSTONE (0x0138)
 
@@ -1032,6 +1035,25 @@ pub struct RelationTombstoneResponse {
 
 Soft delete; behaves like statement tombstone.
 
+### Relation edge filters
+
+Relation lists, `RELATION_TRAVERSE` and `GRAPH_FETCH` select edges with the same filters.
+
+**Validity.** `ValidityFilterWire` is a map tagged by variant:
+
+```rust
+pub enum ValidityFilterWire {
+    Any,                                            // every edge
+    AsOf { at_unix_nanos: u64 },                     // edges valid at this instant
+    Window { from_unix_nanos: Option<u64>,           // edges whose validity overlaps
+             to_unix_nanos: Option<u64> },           //   [from, to)
+}
+```
+
+An edge's validity window is `[valid_from, valid_to)` with an absent bound open; a window whose bounds are equal is that single instant. An edge with no recorded window holds at every time and passes every filter; an assertion-projected relation carries its statement's window. A `Window` with neither bound, or with `from >= to`, is `INVALID_ARGUMENT`.
+
+**Open label.** A label filter names wording, not a schema type. It matches an edge whose open label has the same stem: the text lowercased with every run of non-alphanumerics folded to `_` (`Moved To`, `moved-to` and `moved to` are one label). A typed edge without an open label never matches a label filter. A blank label, or one over the qname byte cap, is `INVALID_ARGUMENT`.
+
 ### RELATION_LIST_FROM (0x0154)
 
 #### Request
@@ -1040,8 +1062,8 @@ Soft delete; behaves like statement tombstone.
 pub struct RelationListFromRequest {
     pub from_entity: WireUuid,
     pub relation_type_filter: String,  // "" = all
-    pub time_range_start_unix_nanos: u64,
-    pub time_range_end_unix_nanos: u64,
+    pub label_filter: String,          // "" = all; otherwise one open label
+    pub validity: ValidityFilterWire,
     pub include_superseded: bool,
     pub include_tombstoned: bool,
     pub limit: u32,                    // 1..=1000
@@ -1055,12 +1077,15 @@ The response page carries `items: Vec<RelationView>`, `next_cursor`,
 `cumulative_count`, and `is_final`. Each matching row keeps its qualification.
 An unfiltered directional list includes matching relations of every
 qualification: those the entity is the source of, and the symmetric relations
-it takes part in. A relation-type filter selects that type.
+it takes part in. A relation-type filter selects that type. The label and
+validity filters apply inside the keyset walk, so a page holds up to `limit`
+matching rows and its cursor resumes after the last row read; the cursor is
+bound to every filter and refused under another.
 
 #### Errors
 
 - `ENTITY_NOT_FOUND` — `from_entity` doesn't exist.
-- `INVALID_ARGUMENT` — limit / cursor.
+- `INVALID_ARGUMENT` — limit / cursor, an empty or unbounded validity window, a blank label.
 
 ### RELATION_LIST_TO (0x0155)
 
@@ -1080,23 +1105,23 @@ includes superseded rows.
 pub struct RelationTraverseRequest {
     pub start_entity: WireUuid,
     pub relation_types: Vec<String>,   // empty = no relation-type filter
+    pub labels: Vec<String>,           // empty = no label filter; else any of these
     pub direction: u8,                 // 0=outgoing, 1=incoming, 2=both
-    pub max_depth: u32,                // 1..=8
-    pub max_nodes: u32,                // 1..=1000 (caps output size)
-    pub time_at_unix_nanos: u64,       // 0 = now; otherwise as-of view
+    pub max_depth: u32,                // 1..=5
+    pub max_nodes: u32,                // 1..=1000 entities reached besides the start
+    pub validity: ValidityFilterWire,  // edges the walk may follow
     pub include_superseded: bool,
 }
 ```
 
 #### Response — `RelationTraverseResponseFrame`
 
-The frame and the typed step fields are shown below.
-
 ```rust
 pub struct RelationTraverseResponseFrame {
     pub paths: Vec<TraversalPathWire>,
-    pub total_paths: u32,
-    pub truncated: bool,               // true if max_depth or max_nodes capped output
+    pub nodes: Vec<TraversalNodeWire>, // the start and every entity a path reaches
+    pub total_paths: u32,              // == paths.len(); a lower bound when truncated
+    pub truncated: bool,               // a bound cut the walk
     pub is_final: bool,
 }
 
@@ -1106,26 +1131,44 @@ pub struct TraversalPathWire {
 
 pub struct TraversalStepWire {
     pub identity: RelationIdentity,    // id, type, label, symmetric, evidence
-    pub from: WireUuid,
-    pub to: WireUuid,
+    pub from: WireUuid,                // the entity the walk left
+    pub to: WireUuid,                  // the entity the walk reached
+    pub direction: StepDirectionWire,  // forward | reverse
     pub polarity: Polarity,
     pub modality: Modality,
     pub recurrence: Recurrence,
     pub depth: u32,                    // 1 = direct neighbour of the start entity
 }
+
+pub struct TraversalNodeWire {
+    pub entity_id: WireUuid,
+    pub name: Option<String>,          // None when no readable mention names it
+    pub kind: Option<String>,          // open kind; None without labelled evidence
+}
 ```
 
-The server returns a bounded breadth-first snapshot in one frame. Each step
-reports the stored endpoints and qualification, including on an incoming
-walk. A directed relation is followed only from its source on an outgoing
-walk and only from its target on an incoming one; a symmetric relation either
-way. Each step's `identity` is the relation's `RelationIdentity`, with its
-evidence. A relation-type filter selects that type.
+The server returns a bounded breadth-first snapshot in one frame. The walk
+reaches each entity once, so each path ends at a distinct entity. Steps are
+in walk order: a step's `to` is the next step's `from`. `direction` is
+`forward` when the walk followed the edge from its stored source to its
+stored target and `reverse` when it walked the edge backwards, as an
+incoming walk does. A directed relation is followed only from its source on
+an outgoing walk and only from its target on an incoming one; a symmetric
+relation either way. Each step's `identity` is the relation's
+`RelationIdentity`, with its evidence, and carries the step's qualification.
+A relation-type filter selects that type; a filter naming only types a
+schemaless space does not know reaches nothing.
+
+`truncated` is `true` exactly when a bound cut the walk: `max_nodes`
+entities were reached while another was still reachable, or one expansion
+read its per-direction row cap (1000) so more edges may exist. `max_depth`
+is the question asked and never sets it. `total_paths` counts the paths
+returned: exact when `truncated` is `false`, a lower bound otherwise.
 
 #### Errors
 
 - `ENTITY_NOT_FOUND` — `start_entity` missing.
-- `INVALID_ARGUMENT` — `max_depth` > 8, `max_nodes` > 1000, unknown relation type in `relation_types`.
+- `INVALID_ARGUMENT` — `max_depth` > 5, `max_nodes` > 1000, more than 256 types or labels, a blank label, an empty or unbounded validity window, unknown relation type in `relation_types` under an active schema.
 - `QUERY_TIMEOUT` — wall-time budget exceeded mid-traversal (substrate `Unavailable`).
 
 ### Relation-backed graph and trace rows

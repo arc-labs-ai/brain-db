@@ -298,6 +298,7 @@ fn list_request(name_prefix: &str, cursor: Vec<u8>) -> RequestBody {
     RequestBody::EntityList(EntityListRequest {
         entity_type_id: PERSON_TYPE_ID,
         name_prefix: name_prefix.into(),
+        kind: String::new(),
         mention_count_min: 0,
         include_tombstoned: false,
         include_merged: false,
@@ -522,6 +523,7 @@ async fn a_shared_name_across_types_resolves_to_one_entity() {
             RequestBody::EntityList(EntityListRequest {
                 entity_type_id,
                 name_prefix: "jordan".into(),
+                kind: String::new(),
                 mention_count_min: 0,
                 include_tombstoned: false,
                 include_merged: false,

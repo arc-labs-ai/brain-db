@@ -194,7 +194,18 @@ pub fn entity_list_in(
     });
     let limit = req.limit as usize;
     let type_id = (req.entity_type_id != 0).then_some(EntityTypeId(req.entity_type_id));
+    let kind = if req.kind.is_empty() {
+        None
+    } else {
+        Some(brain_core::EntityKind::of_label(&req.kind).ok_or_else(|| {
+            OpError::InvalidRequest(format!(
+                "kind must be a label key of 1..={} bytes",
+                brain_core::EntityKind::MAX_BYTES
+            ))
+        })?)
+    };
     let filter = EntityListFilter {
+        kind,
         include_tombstoned: req.include_tombstoned,
         include_merged: req.include_merged,
         mention_count_min: req.mention_count_min,
@@ -844,6 +855,7 @@ mod tests {
         let request = |name_prefix| EntityListRequest {
             entity_type_id: EntityType::PERSON_ID.raw(),
             name_prefix,
+            kind: String::new(),
             mention_count_min: 0,
             include_tombstoned: false,
             include_merged: false,
@@ -859,6 +871,83 @@ mod tests {
         assert!(matches!(
             err,
             OpError::InvalidField { field, .. } if field == "name_prefix"
+        ));
+    }
+
+    #[test]
+    fn list_keeps_only_entities_of_the_asked_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fixture_store(&dir);
+        let keys = fixture_entity_keys();
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        // A chat participant, a clinic, a depot and an entity with no labelled evidence.
+        let seeded = [
+            ("Imani", Some("person")),
+            ("Northside Clinic", Some("organization")),
+            ("Depot 7", Some("place")),
+            ("the blue folder", None),
+        ];
+        let mut ids = Vec::new();
+        {
+            let wtxn = store.write_txn().unwrap();
+            for (name, kind) in seeded {
+                let id = EntityId::new();
+                let mention = MentionWrite {
+                    subject: Some(FIXTURE_SUBJECT),
+                    session: SessionId::DEFAULT,
+                    memory_id: MemoryId::from_raw(1),
+                    recorded_at_unix_nanos: 1,
+                    payload: MentionPayload::new(name, AttributeIntent::Set(Vec::new())),
+                };
+                let kind = kind.and_then(brain_core::EntityKind::new);
+                brain_metadata::entity::ops::put_assertion_entity(
+                    &wtxn,
+                    &keys,
+                    scope,
+                    id,
+                    EntityType::PERSON_ID,
+                    kind.as_ref(),
+                    &mention,
+                )
+                .unwrap();
+                ids.push(id.to_bytes());
+            }
+            wtxn.commit().unwrap();
+        }
+        let rtxn = store.read_txn().unwrap();
+        let list = |kind: &str| {
+            entity_list_in(
+                &rtxn,
+                scope,
+                &keys,
+                EntityListRequest {
+                    entity_type_id: 0,
+                    name_prefix: String::new(),
+                    kind: kind.into(),
+                    mention_count_min: 0,
+                    include_tombstoned: false,
+                    include_merged: false,
+                    limit: 100,
+                    cursor: Vec::new(),
+                    act_as: None,
+                },
+            )
+            .map(|frame| {
+                frame
+                    .items
+                    .iter()
+                    .map(|item| item.entity.entity_id)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(list("person").unwrap(), vec![ids[0]]);
+        // A label key with its schema namespace names the same kind.
+        assert_eq!(list("brain:place").unwrap(), vec![ids[2]]);
+        assert_eq!(list("").unwrap().len(), 4);
+        assert!(list("vehicle").unwrap().is_empty());
+        assert!(matches!(
+            list(&"k".repeat(65)),
+            Err(OpError::InvalidRequest(_))
         ));
     }
 
@@ -898,6 +987,7 @@ mod tests {
             let request = EntityListRequest {
                 entity_type_id: entity_type.raw(),
                 name_prefix: String::new(),
+                kind: String::new(),
                 mention_count_min: 0,
                 include_tombstoned: false,
                 include_merged: false,
@@ -1002,6 +1092,7 @@ mod tests {
             let request = EntityListRequest {
                 entity_type_id: 0,
                 name_prefix: String::new(),
+                kind: String::new(),
                 mention_count_min: 0,
                 include_tombstoned: false,
                 include_merged: false,
@@ -1031,6 +1122,7 @@ mod tests {
         let request = EntityListRequest {
             entity_type_id: 0,
             name_prefix: String::new(),
+            kind: String::new(),
             mention_count_min: 0,
             include_tombstoned: false,
             include_merged: false,

@@ -231,10 +231,11 @@ pub use tables::{
     recount_memory_counts, MemoryCountDelta, MemoryCountError, MemoryCounts,
 };
 
+pub use relation::filter::RelationFilter;
 pub use relation::qnames::RelationTypeQnames;
 pub use relation::traversal::{
-    traverse, TraversalConfig, TraversalDirection, TraversalPath, TraversalStep,
-    DEFAULT_MAX_BRANCHING, DEFAULT_MAX_DEPTH, MAX_BRANCHING, MAX_DEPTH, MAX_TOTAL_VISITED,
+    traverse, StepDirection, TraversalConfig, TraversalDirection, TraversalOutcome, TraversalPath,
+    TraversalStep, DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, MAX_DEPTH, MAX_NODES,
 };
 pub use relation::types::{
     relation_type_embedding_get, relation_type_embedding_put, relation_type_get,

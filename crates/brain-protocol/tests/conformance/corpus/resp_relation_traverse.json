@@ -152,6 +152,7 @@
               115,
               115
             ],
+            "direction": "forward",
             "polarity": "positive",
             "modality": "actual",
             "recurrence": "single",
@@ -246,6 +247,7 @@
               85,
               85
             ],
+            "direction": "reverse",
             "polarity": "positive",
             "modality": "actual",
             "recurrence": "single",
@@ -373,12 +375,59 @@
               85,
               85
             ],
+            "direction": "forward",
             "polarity": "positive",
             "modality": "actual",
             "recurrence": "recurring",
             "depth": 1
           }
         ]
+      }
+    ],
+    "nodes": [
+      {
+        "entity_id": [
+          68,
+          68,
+          68,
+          68,
+          68,
+          68,
+          68,
+          68,
+          68,
+          68,
+          68,
+          68,
+          68,
+          68,
+          68,
+          68
+        ],
+        "name": "Sarah Chen",
+        "kind": "person"
+      },
+      {
+        "entity_id": [
+          115,
+          115,
+          115,
+          115,
+          115,
+          115,
+          115,
+          115,
+          115,
+          115,
+          115,
+          115,
+          115,
+          115,
+          115,
+          115
+        ],
+        "name": null,
+        "kind": null
       }
     ],
     "total_paths": 2,

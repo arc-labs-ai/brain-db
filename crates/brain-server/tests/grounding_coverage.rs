@@ -151,6 +151,7 @@ async fn list_all(client: &mut Client, limit: u32) -> (Vec<EntityView>, usize) {
             .call(RequestBody::EntityList(EntityListRequest {
                 entity_type_id: 0,
                 name_prefix: String::new(),
+                kind: String::new(),
                 mention_count_min: 0,
                 include_tombstoned: false,
                 include_merged: false,

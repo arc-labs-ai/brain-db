@@ -436,6 +436,7 @@ impl Client {
             include_memories: true,
             include_memory_edges: true,
             include_tombstoned: false,
+            validity: brain_protocol::ValidityFilterWire::Any,
             act_as: space.act_as("reader"),
         });
         match self.call(request).await {

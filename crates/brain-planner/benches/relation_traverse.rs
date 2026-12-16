@@ -270,18 +270,21 @@ fn bench_relation_traverse_depths(c: &mut Criterion) {
 
     let cfg_d1 = TraversalConfig {
         max_depth: 1,
-        max_branching_factor: 1000,
+        max_nodes: 1000,
         current_only: true,
+        ..TraversalConfig::default()
     };
     let cfg_d2 = TraversalConfig {
         max_depth: 2,
-        max_branching_factor: 1000,
+        max_nodes: 1000,
         current_only: true,
+        ..TraversalConfig::default()
     };
     let cfg_d3 = TraversalConfig {
         max_depth: 3,
-        max_branching_factor: 1000,
+        max_nodes: 1000,
         current_only: true,
+        ..TraversalConfig::default()
     };
 
     let p50_d1 = measure_p50(

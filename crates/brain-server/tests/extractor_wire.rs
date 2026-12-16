@@ -209,6 +209,7 @@ async fn entity_names(client: &mut TcpStream, stream_id: &mut u32) -> Vec<String
         let request = RequestBody::EntityList(EntityListRequest {
             entity_type_id: entity_type.entity_type_id,
             name_prefix: String::new(),
+            kind: String::new(),
             mention_count_min: 0,
             include_tombstoned: false,
             include_merged: false,

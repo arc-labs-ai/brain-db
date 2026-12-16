@@ -20,8 +20,12 @@
       68
     ],
     "relation_type_filter": "org:mentors",
-    "time_range_start_unix_nanos": 1767225600000000000,
-    "time_range_end_unix_nanos": 1767229200000000000,
+    "label_filter": "mentor",
+    "validity": {
+      "as_of": {
+        "at_unix_nanos": 1767225600000000000
+      }
+    },
     "include_superseded": true,
     "include_tombstoned": false,
     "limit": 250,

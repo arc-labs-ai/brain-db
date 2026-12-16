@@ -143,6 +143,11 @@ pub struct EntityListRequest {
     pub entity_type_id: u32,
     /// Empty = no filter.
     pub name_prefix: String,
+    /// Open kind to keep (`person`, `organization`, …, or a user detection
+    /// label, with or without its schema namespace); empty = every kind. An
+    /// entity created without labelled evidence has no kind and matches only
+    /// the empty filter.
+    pub kind: String,
     /// Drop entities cited by fewer distinct memories than this; see
     /// [`EntityView::mention_count`]. `0` = no filter.
     pub mention_count_min: u32,

@@ -1,12 +1,12 @@
 //! Relation graph traversal.
 //!
-//! Iterative BFS. Bounded by `max_depth` (cap 5)
-//! and `max_branching_factor` (cap 10_000) with visited-set cycle
-//! detection. The wire `RELATION_TRAVERSE` opcode (`0x0156`) routes
-//! through this module.
+//! Iterative BFS bounded by `max_depth` (cap 5) and `max_nodes`, the number
+//! of entities reached besides the start, with visited-set cycle detection.
+//! The wire `RELATION_TRAVERSE` opcode (`0x0156`) routes through this module.
 //!
-//! Pure read path — no writes, no side effects (one tracing::warn
-//! when a super-node truncates).
+//! The outcome says whether a bound cut the walk: `max_nodes` reached while
+//! another entity was still reachable, or one expansion reading its row cap.
+//! Pure read path — no writes, no side effects.
 
 use std::collections::HashSet;
 
@@ -14,7 +14,10 @@ use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::nodes::relation::OpenRelationLabel;
 use brain_core::{EntityId, RelationId, RelationTypeId};
 
-use super::ops::{relation_list_for_expansion, RelationListFilter, RelationOpError};
+use super::filter::RelationFilter;
+use super::ops::{
+    relation_list_for_expansion, RelationListFilter, RelationOpError, DEFAULT_LIST_LIMIT,
+};
 use crate::tables::scope::RowScope;
 
 // ---------------------------------------------------------------------------
@@ -26,14 +29,10 @@ pub const DEFAULT_MAX_DEPTH: u8 = 3;
 /// Hard cap on `max_depth`. Callers passing larger values get
 /// clamped server-side.
 pub const MAX_DEPTH: u8 = 5;
-/// Default per-level branching cap.
-pub const DEFAULT_MAX_BRANCHING: u32 = 1_000;
-/// Hard cap on `max_branching_factor`.
-pub const MAX_BRANCHING: u32 = 10_000;
-/// Soft cap on total visited nodes. Past this, traversal returns
-/// early with what it has gathered (no error). This may later become a
-/// wire-visible "truncated" flag.
-pub const MAX_TOTAL_VISITED: usize = 100_000;
+/// Default cap on entities reached.
+pub const DEFAULT_MAX_NODES: u32 = 1_000;
+/// Hard cap on `max_nodes`.
+pub const MAX_NODES: u32 = 100_000;
 
 // ---------------------------------------------------------------------------
 // Direction + config.
@@ -46,19 +45,23 @@ pub enum TraversalDirection {
     Both,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct TraversalConfig {
     pub max_depth: u8,
-    pub max_branching_factor: u32,
+    /// Most entities the walk reaches besides the start.
+    pub max_nodes: u32,
     pub current_only: bool,
+    /// The edges the walk may follow.
+    pub filter: RelationFilter,
 }
 
 impl Default for TraversalConfig {
     fn default() -> Self {
         Self {
             max_depth: DEFAULT_MAX_DEPTH,
-            max_branching_factor: DEFAULT_MAX_BRANCHING,
+            max_nodes: DEFAULT_MAX_NODES,
             current_only: true,
+            filter: RelationFilter::default(),
         }
     }
 }
@@ -67,8 +70,8 @@ impl TraversalConfig {
     fn clamped_depth(&self) -> u8 {
         self.max_depth.clamp(1, MAX_DEPTH)
     }
-    fn clamped_branching(&self) -> u32 {
-        self.max_branching_factor.clamp(1, MAX_BRANCHING)
+    fn clamped_nodes(&self) -> usize {
+        self.max_nodes.clamp(1, MAX_NODES) as usize
     }
 }
 
@@ -76,11 +79,23 @@ impl TraversalConfig {
 // Paths.
 // ---------------------------------------------------------------------------
 
+/// How a step walked its edge relative to the edge's stored direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepDirection {
+    /// From the stored source to the stored target.
+    Forward,
+    /// From the stored target back to the stored source.
+    Reverse,
+}
+
+/// One walked edge. `from` is the entity the walk left and `to` the entity
+/// it reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraversalStep {
     pub relation_id: RelationId,
     pub from: EntityId,
     pub to: EntityId,
+    pub direction: StepDirection,
     pub relation_type: RelationTypeId,
     pub open_label: Option<OpenRelationLabel>,
     pub polarity: Polarity,
@@ -94,12 +109,28 @@ pub struct TraversalPath {
     pub steps: Vec<TraversalStep>,
 }
 
+impl TraversalPath {
+    /// The entity the path ends at.
+    #[must_use]
+    pub fn end(&self) -> Option<EntityId> {
+        self.steps.last().map(|step| step.to)
+    }
+}
+
+/// The paths a walk found, one per entity reached, and whether a bound cut
+/// the walk short.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraversalOutcome {
+    pub paths: Vec<TraversalPath>,
+    pub truncated: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Public entry-point.
 // ---------------------------------------------------------------------------
 
 /// BFS the relation graph starting at `start`. Empty `type_filter`
-/// matches any relation type.
+/// matches any relation type; `config.filter` further limits the edges.
 pub fn traverse(
     rtxn: &redb::ReadTransaction,
     scope: RowScope,
@@ -107,9 +138,9 @@ pub fn traverse(
     type_filter: &[RelationTypeId],
     direction: TraversalDirection,
     config: &TraversalConfig,
-) -> Result<Vec<TraversalPath>, RelationOpError> {
+) -> Result<TraversalOutcome, RelationOpError> {
     let max_depth = config.clamped_depth();
-    let max_branching = config.clamped_branching();
+    let max_nodes = config.clamped_nodes();
 
     let mut visited: HashSet<EntityId> = HashSet::new();
     visited.insert(start);
@@ -117,6 +148,7 @@ pub fn traverse(
     // (node, partial_path)
     let mut frontier: Vec<(EntityId, Vec<TraversalStep>)> = vec![(start, Vec::new())];
     let mut paths: Vec<TraversalPath> = Vec::new();
+    let mut truncated = false;
 
     for current_depth in 1..=max_depth {
         if frontier.is_empty() {
@@ -125,36 +157,32 @@ pub fn traverse(
         let mut next_frontier: Vec<(EntityId, Vec<TraversalStep>)> = Vec::new();
 
         for (node, partial) in frontier {
-            let mut neighbours = expand(
-                rtxn,
-                scope,
-                node,
-                type_filter,
-                direction,
-                config.current_only,
-            )?;
+            let expansion = expand(rtxn, scope, node, type_filter, direction, config)?;
+            truncated |= expansion.capped;
 
-            if neighbours.len() > max_branching as usize {
-                tracing::warn!(
-                    node = ?node,
-                    depth = current_depth,
-                    out_degree = neighbours.len(),
-                    cap = max_branching,
-                    "relation_traversal: super-node truncated"
-                );
-                neighbours.truncate(max_branching as usize);
-            }
-
-            for n in neighbours {
+            for n in expansion.edges {
                 if visited.contains(&n.other) {
                     continue;
+                }
+                // The budget is spent and another entity is reachable: the
+                // walk was cut, and nothing past this point is read.
+                if paths.len() == max_nodes {
+                    return Ok(TraversalOutcome {
+                        paths,
+                        truncated: true,
+                    });
                 }
                 visited.insert(n.other);
 
                 let step = TraversalStep {
                     relation_id: n.relation_id,
-                    from: n.directed_from,
-                    to: n.directed_to,
+                    from: node,
+                    to: n.other,
+                    direction: if n.directed_from == node {
+                        StepDirection::Forward
+                    } else {
+                        StepDirection::Reverse
+                    },
                     relation_type: n.relation_type,
                     open_label: n.open_label,
                     polarity: n.polarity,
@@ -162,22 +190,18 @@ pub fn traverse(
                     depth: current_depth,
                 };
                 let mut new_path = partial.clone();
-                new_path.push(step.clone());
+                new_path.push(step);
                 paths.push(TraversalPath {
                     steps: new_path.clone(),
                 });
                 next_frontier.push((n.other, new_path));
-
-                if visited.len() >= MAX_TOTAL_VISITED {
-                    return Ok(paths);
-                }
             }
         }
 
         frontier = next_frontier;
     }
 
-    Ok(paths)
+    Ok(TraversalOutcome { paths, truncated })
 }
 
 // ---------------------------------------------------------------------------
@@ -194,11 +218,15 @@ struct Edge {
     /// The entity on the **other** side of this edge from the
     /// current node. Used for the visited-set check.
     other: EntityId,
-    /// The directed `from` / `to` as they appear on the storage row
-    /// (canonicalised for symmetric). The traversal step records
-    /// what the underlying relation actually says.
+    /// The stored source of the edge (canonicalised for symmetric).
     directed_from: EntityId,
-    directed_to: EntityId,
+}
+
+/// One node's admitted edges, and whether a directional read hit its row cap
+/// so more edges may exist than were read.
+struct Expansion {
+    edges: Vec<Edge>,
+    capped: bool,
 }
 
 fn expand(
@@ -207,23 +235,22 @@ fn expand(
     node: EntityId,
     type_filter: &[RelationTypeId],
     direction: TraversalDirection,
-    current_only: bool,
-) -> Result<Vec<Edge>, RelationOpError> {
+    config: &TraversalConfig,
+) -> Result<Expansion, RelationOpError> {
     let filter_set: HashSet<u32> = type_filter.iter().map(|t| t.raw()).collect::<HashSet<_>>();
     let want_type = |t: RelationTypeId| type_filter.is_empty() || filter_set.contains(&t.raw());
 
     let list_filter = RelationListFilter {
         relation_type: None,
-        current_only,
-        limit: 0, // default cap (1000)
+        current_only: config.current_only,
+        limit: DEFAULT_LIST_LIMIT,
     };
 
-    // Per, symmetric relations are dual-indexed
-    // under both endpoints in both BY_FROM and BY_TO. So
-    // relation_list_from already returns symmetric edges where
-    // `node` is the canonical_to. To avoid double-counting,
-    // dedupe by (relation_id, other).
+    // Symmetric relations are dual-indexed under both endpoints in both
+    // directions, so one relation can surface twice; dedupe by
+    // (relation_id, other).
     let mut out: Vec<Edge> = Vec::new();
+    let mut capped = false;
     let mut seen: HashSet<(RelationId, EntityId)> = HashSet::new();
 
     let direction_outgoing = matches!(
@@ -239,8 +266,13 @@ fn expand(
         if !include {
             continue;
         }
-        for r in relation_list_for_expansion(rtxn, scope, node, &list_filter, outgoing, want_type)?
-        {
+        let rows =
+            relation_list_for_expansion(rtxn, scope, node, &list_filter, outgoing, want_type)?;
+        capped |= rows.len() >= DEFAULT_LIST_LIMIT;
+        for r in rows {
+            if !config.filter.admits(&r) {
+                continue;
+            }
             let (anchor, opposite) = if outgoing {
                 (r.from_entity, r.to_entity)
             } else {
@@ -262,13 +294,12 @@ fn expand(
                     modality: r.modality,
                     other,
                     directed_from: r.from_entity,
-                    directed_to: r.to_entity,
                 });
             }
         }
     }
 
-    Ok(out)
+    Ok(Expansion { edges: out, capped })
 }
 
 // ---------------------------------------------------------------------------
@@ -398,7 +429,8 @@ mod tests {
             TraversalDirection::Outgoing,
             &TraversalConfig::default(),
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0].steps.len(), 1);
         assert_eq!(paths[0].steps[0].to, b);
@@ -422,10 +454,13 @@ mod tests {
             TraversalDirection::Incoming,
             &TraversalConfig::default(),
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         assert_eq!(paths.len(), 1);
-        assert_eq!(paths[0].steps[0].from, a);
-        assert_eq!(paths[0].steps[0].to, b);
+        // Walk order: the walk left `b` and reached `a` against the stored edge.
+        assert_eq!(paths[0].steps[0].from, b);
+        assert_eq!(paths[0].steps[0].to, a);
+        assert_eq!(paths[0].steps[0].direction, StepDirection::Reverse);
     }
 
     // ----- Two and three hops -----
@@ -449,7 +484,8 @@ mod tests {
             TraversalDirection::Outgoing,
             &TraversalConfig::default(),
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         // Expect two paths: depth 1 (A→B) and depth 2 (A→B→C).
         assert_eq!(paths.len(), 2);
         let d1 = paths.iter().find(|p| p.steps.len() == 1).unwrap();
@@ -469,8 +505,9 @@ mod tests {
         let rtxn = db.read_txn().unwrap();
         let config = TraversalConfig {
             max_depth: 99,
-            max_branching_factor: 1000,
+            max_nodes: 1000,
             current_only: true,
+            ..TraversalConfig::default()
         };
         // Should not panic; depth clamped to MAX_DEPTH.
         let paths = traverse(
@@ -481,7 +518,8 @@ mod tests {
             TraversalDirection::Outgoing,
             &config,
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         assert_eq!(paths.len(), 1);
     }
 
@@ -505,7 +543,8 @@ mod tests {
             TraversalDirection::Outgoing,
             &TraversalConfig::default(),
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         // Visit B at depth 1; B's outgoing → A is suppressed by the
         // visited set. Single path of length 1.
         assert_eq!(paths.len(), 1);
@@ -528,7 +567,8 @@ mod tests {
             TraversalDirection::Outgoing,
             &TraversalConfig::default(),
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         // start (a) is pre-inserted in visited; the self-loop's
         // "other" is also a, which is already visited → suppressed.
         // Zero paths.
@@ -554,7 +594,8 @@ mod tests {
             TraversalDirection::Outgoing,
             &TraversalConfig::default(),
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         let from_b = traverse(
             &rtxn,
             test_scope(),
@@ -563,7 +604,8 @@ mod tests {
             TraversalDirection::Outgoing,
             &TraversalConfig::default(),
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         assert_eq!(from_a.len(), 1);
         assert_eq!(from_b.len(), 1);
         assert_eq!(from_a[0].steps[0].depth, 1);
@@ -591,7 +633,8 @@ mod tests {
             TraversalDirection::Outgoing,
             &TraversalConfig::default(),
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0].steps[0].to, b);
         assert_eq!(paths[0].steps[0].relation_type, knows);
@@ -615,8 +658,9 @@ mod tests {
         let rtxn = db.read_txn().unwrap();
         let cfg = TraversalConfig {
             max_depth: DEFAULT_MAX_DEPTH,
-            max_branching_factor: DEFAULT_MAX_BRANCHING,
+            max_nodes: 1000,
             current_only: true,
+            ..TraversalConfig::default()
         };
         let paths = traverse(
             &rtxn,
@@ -626,7 +670,8 @@ mod tests {
             TraversalDirection::Outgoing,
             &cfg,
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         assert!(paths.is_empty(), "tombstoned edge excluded");
     }
 
@@ -651,7 +696,8 @@ mod tests {
             TraversalDirection::Outgoing,
             &TraversalConfig::default(),
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         let inc = traverse(
             &rtxn,
             test_scope(),
@@ -660,7 +706,8 @@ mod tests {
             TraversalDirection::Incoming,
             &TraversalConfig::default(),
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         let both = traverse(
             &rtxn,
             test_scope(),
@@ -669,12 +716,144 @@ mod tests {
             TraversalDirection::Both,
             &TraversalConfig::default(),
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].steps[0].to, b);
         assert_eq!(inc.len(), 1);
-        assert_eq!(inc[0].steps[0].from, c);
+        assert_eq!(inc[0].steps[0].from, a);
+        assert_eq!(inc[0].steps[0].to, c);
+        assert_eq!(inc[0].steps[0].direction, StepDirection::Reverse);
+        assert_eq!(out[0].steps[0].direction, StepDirection::Forward);
         assert_eq!(both.len(), 2);
+    }
+
+    // ----- Bounds and filters -----
+
+    /// A hub with `n` outgoing edges of one type to fresh entities.
+    fn hub(db: &mut crate::MetadataDb, n: usize) -> (EntityId, RelationTypeId) {
+        let a = make_entity(db, "hub");
+        let t = intern_type(db, "links_hub", Cardinality::ManyToMany, false);
+        for i in 0..n {
+            let b = make_entity(db, &format!("spoke-{i}"));
+            link(db, t, a, b, false);
+        }
+        (a, t)
+    }
+
+    #[test]
+    fn a_walk_cut_by_its_node_budget_reports_truncation() {
+        let (_dir, mut db) = open_db();
+        let (a, _) = hub(&mut db, 3);
+        let rtxn = db.read_txn().unwrap();
+        let config = |max_nodes| TraversalConfig {
+            max_nodes,
+            ..TraversalConfig::default()
+        };
+        let cut = traverse(
+            &rtxn,
+            test_scope(),
+            a,
+            &[],
+            TraversalDirection::Outgoing,
+            &config(2),
+        )
+        .unwrap();
+        assert_eq!(cut.paths.len(), 2);
+        assert!(
+            cut.truncated,
+            "a third entity was reachable past the budget"
+        );
+
+        let exact = traverse(
+            &rtxn,
+            test_scope(),
+            a,
+            &[],
+            TraversalDirection::Outgoing,
+            &config(3),
+        )
+        .unwrap();
+        assert_eq!(exact.paths.len(), 3);
+        assert!(!exact.truncated, "the budget fits every reachable entity");
+    }
+
+    #[test]
+    fn a_label_or_validity_filter_limits_the_edges_walked() {
+        let (_dir, mut db) = open_db();
+        let a = make_entity(&mut db, "lab-a");
+        let b = make_entity(&mut db, "lab-b");
+        let c = make_entity(&mut db, "lab-c");
+        let t = intern_type(&mut db, "related_lab", Cardinality::ManyToMany, false);
+        let labelled = |text: &str, from: Option<u64>, to: Option<u64>, end| {
+            let mut r = Relation::new_root(
+                RelationId::new(),
+                t,
+                a,
+                end,
+                0.9,
+                vec![],
+                ExtractorId::from(0),
+                1_700_000_000_000_000_000,
+                false,
+            );
+            r.open_label = Some(
+                brain_core::nodes::relation::OpenRelationLabel::new(text.into(), "sense".into())
+                    .unwrap(),
+            );
+            r.valid_from_unix_nanos = from;
+            r.valid_to_unix_nanos = to;
+            r
+        };
+        for r in [
+            labelled("split from", None, Some(100), b),
+            labelled("ships to", Some(100), None, c),
+        ] {
+            let wtxn = db.write_txn().unwrap();
+            relation_create(
+                &wtxn,
+                test_scope(),
+                &RelationAttribution::Unattributed,
+                brain_core::SessionId::DEFAULT,
+                &r,
+                0,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        let rtxn = db.read_txn().unwrap();
+        let walk = |filter| {
+            let config = TraversalConfig {
+                filter,
+                ..TraversalConfig::default()
+            };
+            traverse(
+                &rtxn,
+                test_scope(),
+                a,
+                &[],
+                TraversalDirection::Outgoing,
+                &config,
+            )
+            .unwrap()
+            .paths
+            .iter()
+            .filter_map(TraversalPath::end)
+            .collect::<Vec<_>>()
+        };
+        use brain_core::nodes::relation::ValidityFilter;
+        assert_eq!(
+            walk(RelationFilter::new(ValidityFilter::Any, &["Ships To"])),
+            vec![c]
+        );
+        assert_eq!(
+            walk(RelationFilter::new::<&str>(ValidityFilter::AsOf(50), &[])),
+            vec![b]
+        );
+        assert_eq!(
+            walk(RelationFilter::new::<&str>(ValidityFilter::AsOf(150), &[])),
+            vec![c]
+        );
     }
 
     // -----------------------------------------------------------------

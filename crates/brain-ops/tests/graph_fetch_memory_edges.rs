@@ -7,9 +7,9 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use brain_core::{
-    EdgeKind, EdgeKindRef, Entity, EntityId, EntityType, EvidenceRef, ExtractorId, MemoryId,
-    MemoryKind, NodeRef, Polarity, SessionId, SpaceId, Statement, StatementId, StatementKind,
-    StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+    EdgeKind, EdgeKindRef, Entity, EntityId, EvidenceRef, ExtractorId, MemoryId, MemoryKind,
+    NodeRef, Polarity, SessionId, SpaceId, Statement, StatementId, StatementKind, StatementObject,
+    StatementValue, SubjectRef, TrustTier, WriterChannel,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::api_keys::bits::FULL;
@@ -90,13 +90,9 @@ fn seed_entity(
     id: EntityId,
     name: &str,
 ) {
-    let entity = Entity::new_active(
-        id,
-        EntityType::PERSON_ID,
-        name.to_owned(),
-        normalize_name(name),
-        1,
-    );
+    let person =
+        brain_metadata::test_support::fixture_entity_type(txn, scope.namespace_id, "Person");
+    let entity = Entity::new_active(id, person, name.to_owned(), normalize_name(name), 1);
     entity_put_named(
         txn,
         keys,
@@ -208,6 +204,13 @@ fn build_fixture() -> PublishedSpace {
             .unwrap()
             .insert(id.to_be_bytes(), &row)
             .unwrap();
+        brain_metadata::tables::memory::memory_scope_index_put(
+            &txn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            id.to_be_bytes(),
+        )
+        .unwrap();
         brain_metadata::tables::memory_payload::put_text_self_scoped(
             &txn,
             Some(&keys),
@@ -289,6 +292,7 @@ fn fetch_request(limit: u32, cursor: Vec<u8>, memory_edges: bool) -> GraphFetchR
         include_memories: true,
         include_memory_edges: memory_edges,
         include_tombstoned: false,
+        validity: brain_protocol::ValidityFilterWire::Any,
         act_as: None,
     }
 }
@@ -313,9 +317,8 @@ fn find(frame: &GraphFetchResponseFrame, kind: u8) -> Vec<&GraphEdge> {
 // Tests.
 // ---------------------------------------------------------------------------
 
-/// With the flag off the export is exactly what it was: only the four
-/// typed-graph edge bytes, and no memory that `Mentions` didn't already
-/// reach.
+/// With the flag off the export carries only the four typed-graph edge
+/// bytes; every memory of the space is still a node.
 #[test]
 fn flag_off_emits_no_memory_edges() {
     let fix = build_fixture();
@@ -329,8 +332,8 @@ fn flag_off_emits_no_memory_edges() {
     );
     assert_eq!(find(&page, KIND_MENTIONS).len(), 4, "the four mentions");
     assert!(
-        !node_set(&page).contains(&mem(&fix, M5).to_be_bytes()),
-        "M5 mentions nothing, so it must not surface without the flag"
+        node_set(&page).contains(&mem(&fix, M5).to_be_bytes()),
+        "M5 mentions nothing, yet it is a memory of the space"
     );
 }
 
@@ -398,8 +401,8 @@ fn memory_edges_carry_distinguishable_kinds_and_endpoints() {
     assert_ne!(KIND_SIMILAR_TO, KIND_FOLLOWED_BY);
 }
 
-/// An edge to a memory that mentions no page entity still ships, and its
-/// far endpoint is emitted as a labelled node so nothing dangles.
+/// An edge to a memory that mentions no entity still ships, and its far
+/// endpoint is a labelled node of the export, so nothing dangles.
 #[test]
 fn far_endpoint_memory_is_emitted_as_a_node() {
     let fix = build_fixture();
@@ -415,7 +418,7 @@ fn far_endpoint_memory_is_emitted_as_a_node() {
     assert_eq!(node.kind, 2, "memory node kind");
     assert_eq!(node.label, "an unmentioned note about pipelines");
 
-    // Every edge endpoint resolves to a node on the same page.
+    // Every edge endpoint resolves to a node of the export.
     let nodes = node_set(&page);
     for e in &page.edges {
         assert!(nodes.contains(&e.from_id), "dangling from_id in {e:?}");
@@ -423,9 +426,8 @@ fn far_endpoint_memory_is_emitted_as_a_node() {
     }
 }
 
-/// Paging one statement at a time yields the same union of nodes and edges
-/// as a single page. Repeats across pages are allowed (completeness, not
-/// disjointness); losses are not.
+/// Paging one row at a time yields exactly the rows of a single page: none
+/// lost, none repeated.
 #[test]
 fn pagination_loses_no_memory_edges() {
     let fix = build_fixture();
@@ -436,19 +438,27 @@ fn pagination_loses_no_memory_edges() {
     let mut nodes = BTreeSet::new();
     let mut cursor = Vec::new();
     let mut pages = 0;
+    let mut rows = 0;
     loop {
         let page = fetch(&fix, fetch_request(1, cursor.clone(), true));
+        assert!(page.nodes.len() + page.edges.len() <= 1);
+        rows += page.nodes.len() + page.edges.len();
         edges.extend(edge_set(&page));
         nodes.extend(node_set(&page));
         pages += 1;
-        assert!(pages < 16, "cursor failed to terminate");
+        assert!(pages < 64, "cursor failed to terminate");
         if page.next_cursor.is_empty() {
             break;
         }
         cursor = page.next_cursor;
     }
 
-    assert!(pages > 1, "the two-statement spine must actually paginate");
+    assert!(pages > 1, "the export must actually paginate");
+    assert_eq!(
+        rows,
+        whole.nodes.len() + whole.edges.len(),
+        "a row repeated"
+    );
     assert_eq!(edges, edge_set(&whole), "paged edge union differs");
     assert_eq!(nodes, node_set(&whole), "paged node union differs");
 }
