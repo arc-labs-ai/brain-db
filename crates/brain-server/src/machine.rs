@@ -189,6 +189,47 @@ const _: () = assert!(
      indexes, the arena, the model weights and the request path"
 );
 
+/// Which ceiling bound a memory reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemorySource {
+    /// The process's cgroup limit, v2 `memory.max` or v1 `limit_in_bytes`.
+    Cgroup,
+    /// What the host reports available.
+    Physical,
+}
+
+impl MemorySource {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cgroup => "cgroup",
+            Self::Physical => "physical",
+        }
+    }
+}
+
+/// One reading of the memory ceiling and the limit that set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryReading {
+    pub bytes: u64,
+    pub source: MemorySource,
+}
+
+/// The memory ceiling this process runs under and which limit set it, or
+/// `None` if the machine would not say. The same live reading as
+/// [`available_memory_bytes`].
+#[must_use]
+pub fn memory_reading() -> Option<MemoryReading> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::sense()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Memory this process may use, in bytes, or `None` if the machine would not
 /// say.
 ///
@@ -198,17 +239,10 @@ const _: () = assert!(
 /// it once and pass that reading to [`probe`].
 #[must_use]
 pub fn available_memory_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::sense()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // The engine runs on Linux; other hosts build the portable half of the
-        // crate for tooling and tests. Nothing here can sense them honestly,
-        // so nothing here claims to.
-        None
-    }
+    // The engine runs on Linux; other hosts build the portable half of the
+    // crate for tooling and tests. Nothing there can sense them honestly, so
+    // nothing claims to.
+    memory_reading().map(|reading| reading.bytes)
 }
 
 /// The soft locked-memory limit for this process, in bytes, or `None` if the
@@ -1045,7 +1079,7 @@ mod linux {
     }
 
     /// The ceiling this machine imposes, as the public sensor reports it.
-    pub fn sense() -> Option<u64> {
+    pub fn sense() -> Option<super::MemoryReading> {
         sense_at(Path::new(CGROUP_ROOT), Path::new(PROC_ROOT))
     }
 
@@ -1092,7 +1126,8 @@ mod linux {
     /// says how much this process is allowed, the host says how much exists to
     /// be allowed. Whichever is smaller is what a large allocation will
     /// actually hit.
-    fn sense_at(cgroup_root: &Path, proc_root: &Path) -> Option<u64> {
+    fn sense_at(cgroup_root: &Path, proc_root: &Path) -> Option<super::MemoryReading> {
+        use super::{MemoryReading, MemorySource};
         let self_cgroup = fs::read_to_string(proc_root.join("self/cgroup")).unwrap_or_default();
         let cgroup_limit = cgroup_v2_limit(cgroup_root, &self_cgroup)
             .or_else(|| cgroup_v1_limit(cgroup_root, &self_cgroup));
@@ -1101,9 +1136,15 @@ mod linux {
             .ok()
             .and_then(|meminfo| parse_mem_available_bytes(&meminfo));
 
+        let reading = |bytes, source| Some(MemoryReading { bytes, source });
         match (cgroup_limit, host_available) {
-            (Some(limit), Some(available)) => Some(limit.min(available)),
-            (Some(only), None) | (None, Some(only)) => Some(only),
+            (Some(limit), Some(available)) if limit <= available => {
+                reading(limit, MemorySource::Cgroup)
+            }
+            (Some(_), Some(available)) | (None, Some(available)) => {
+                reading(available, MemorySource::Physical)
+            }
+            (Some(limit), None) => reading(limit, MemorySource::Cgroup),
             (None, None) => None,
         }
     }
@@ -1262,6 +1303,7 @@ mod linux {
         use tempfile::TempDir;
 
         use super::*;
+        use crate::machine::{MemoryReading, MemorySource};
 
         /// Build a cgroup-shaped directory tree: each entry is a path
         /// relative to the root and the contents of a file at that path.
@@ -1493,7 +1535,10 @@ mod linux {
             ]);
             assert_eq!(
                 sense_at(cgroup.path(), proc_root.path()),
-                Some(1_073_741_824),
+                Some(MemoryReading {
+                    bytes: 1_073_741_824,
+                    source: MemorySource::Physical,
+                }),
                 "an 8 GiB allowance on a host with 1 GiB free is still 1 GiB"
             );
         }
@@ -1505,10 +1550,25 @@ mod linux {
                 ("self/cgroup", "0::/\n"),
                 ("meminfo", "MemAvailable: 8388608 kB\n"),
             ]);
+            let reading = sense_at(cgroup.path(), proc_root.path());
             assert_eq!(
-                sense_at(cgroup.path(), proc_root.path()),
-                Some(268_435_456),
+                reading,
+                Some(MemoryReading {
+                    bytes: 268_435_456,
+                    source: MemorySource::Cgroup,
+                }),
                 "the container's 256 MiB, not the host's 8 GiB"
+            );
+            let preparation = |bytes| {
+                brain_core::bounds::resolve(
+                    &crate::machine::probe(Some(bytes), None, 1),
+                    &brain_core::bounds::Overrides::default(),
+                )
+                .derivation_preparation_bytes
+            };
+            assert!(
+                preparation(reading.unwrap().bytes) < preparation(8_589_934_592),
+                "in-flight derivation bytes follow the binding cgroup limit"
             );
         }
 
@@ -1521,7 +1581,10 @@ mod linux {
             ]);
             assert_eq!(
                 sense_at(cgroup.path(), proc_root.path()),
-                Some(2_147_483_648)
+                Some(MemoryReading {
+                    bytes: 2_147_483_648,
+                    source: MemorySource::Physical,
+                })
             );
         }
 
@@ -1537,7 +1600,7 @@ mod linux {
             // The build and test host is Linux, so sensing must succeed on it.
             // A `None` here means the resolution order missed a real machine,
             // which is the failure this module exists to prevent.
-            let sensed = sense().expect("a Linux host reports its memory");
+            let sensed = sense().expect("a Linux host reports its memory").bytes;
             assert!(
                 sensed >= 1024 * 1024,
                 "a machine running this test has at least a MiB: {sensed}"
