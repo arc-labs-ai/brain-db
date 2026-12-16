@@ -125,13 +125,6 @@ pub fn bind(
                 }
                 _ => continue,
             };
-            let CandidateSlot::Literal {
-                text: literal,
-                citation,
-            } = value
-            else {
-                continue;
-            };
             let expected = |hit: &DetectedSpan| {
                 let Some(kind) = labels.get(hit.label).and_then(|label| label.entity_type) else {
                     return false;
@@ -144,36 +137,73 @@ pub fn bind(
                     })
                 })
             };
+            let role_type = |key: &str, prompt: &str| {
+                let mut allowed = declared
+                    .into_iter()
+                    .flat_map(|definition| definition.roles.iter())
+                    .filter(|role| {
+                        name.map_or(role.structural_slot() == slot, |name| {
+                            name == role.name.as_ref()
+                        })
+                    })
+                    .flat_map(|role| role.value_kinds.iter())
+                    .filter_map(|kind| match kind {
+                        RoleValueKind::Entity(id) => Some(*id),
+                        _ => None,
+                    });
+                let resolution = allowed
+                    .next()
+                    .filter(|first| allowed.all(|other| other == *first))
+                    .map_or(EntityTypeResolution::Open, EntityTypeResolution::Declared);
+                AssertionEntityType::new(key.into(), prompt.into(), resolution).ok()
+            };
+            let source_entity = |reference| {
+                CandidateSlot::Entity(CandidateEntity::new(
+                    CandidateEntityRef::Source(reference),
+                    role_type("source agent", "agent identified in the memory envelope"),
+                    false,
+                ))
+            };
+            let rank = |hit: &DetectedSpan| {
+                let declared = labels
+                    .get(hit.label)
+                    .is_some_and(|label| label.entity_type.is_some());
+                (expected(hit), declared)
+            };
+            if let CandidateSlot::Entity(named) = value {
+                let (CandidateEntityRef::Named(CitationRef::Text(quote)), Some(spelling)) =
+                    (named.reference, named.resolved_name())
+                else {
+                    continue;
+                };
+                let matched: Vec<_> = inside(&referents, quote).collect();
+                if let Some(hit) = spelling_hit(&matched, text, spelling, rank) {
+                    used.insert(hit.id);
+                    *value = entity(hit, None);
+                } else if let Some(reference) = source_referent(input, evidence.span(), spelling) {
+                    *value = source_entity(reference);
+                } else {
+                    named.proposed_type =
+                        role_type("named referent", "referent the composer named")
+                            .filter(|kind| kind.resolution() != EntityTypeResolution::Open);
+                }
+                for hit in matched {
+                    if used.insert(hit.id) {
+                        embedded.push(hit);
+                    }
+                }
+                continue;
+            }
+            let CandidateSlot::Literal {
+                text: literal,
+                citation,
+            } = value
+            else {
+                continue;
+            };
             if *citation == CandidateCitation::Inferred {
                 if let Some(reference) = source_referent(input, evidence.span(), literal) {
-                    let mut allowed = declared
-                        .into_iter()
-                        .flat_map(|definition| definition.roles.iter())
-                        .filter(|role| {
-                            name.map_or(role.structural_slot() == slot, |name| {
-                                name == role.name.as_ref()
-                            })
-                        })
-                        .flat_map(|role| role.value_kinds.iter())
-                        .filter_map(|kind| match kind {
-                            RoleValueKind::Entity(id) => Some(*id),
-                            _ => None,
-                        });
-                    let resolution = allowed
-                        .next()
-                        .filter(|first| allowed.all(|other| other == *first))
-                        .map_or(EntityTypeResolution::Open, EntityTypeResolution::Declared);
-                    let proposed_type = AssertionEntityType::new(
-                        "source agent".into(),
-                        "agent identified in the memory envelope".into(),
-                        resolution,
-                    )
-                    .ok();
-                    *value = CandidateSlot::Entity(CandidateEntity::new(
-                        CandidateEntityRef::Source(reference),
-                        proposed_type,
-                        false,
-                    ));
+                    *value = source_entity(reference);
                     continue;
                 }
             }
@@ -205,25 +235,7 @@ pub fn bind(
                 _ => None,
             };
             let witnessed = cited_surface.unwrap_or(literal);
-            let exact = matched
-                .iter()
-                .copied()
-                .filter(|hit| {
-                    hit.span
-                        .slice(text)
-                        .is_ok_and(|name| sense(name) == sense(witnessed))
-                })
-                .max_by(|left, right| {
-                    let declared = |hit: &DetectedSpan| {
-                        labels
-                            .get(hit.label)
-                            .is_some_and(|label| label.entity_type.is_some())
-                    };
-                    expected(left)
-                        .cmp(&expected(right))
-                        .then_with(|| declared(left).cmp(&declared(right)))
-                        .then_with(|| left.score.total_cmp(&right.score))
-                });
+            let exact = spelling_hit(&matched, text, witnessed, rank);
             if let Some(hit) = exact {
                 used.insert(hit.id);
                 let alias = (hit.span.slice(text).ok() != Some(literal.as_ref()))
@@ -260,6 +272,29 @@ pub fn bind(
             remaining -= added;
         }
     }
+}
+
+/// The finding among `matched` that spells `spelling`, preferring one the
+/// role's declaration expects, then a declared label, then the higher score.
+fn spelling_hit<'a>(
+    matched: &[&'a DetectedSpan],
+    text: &str,
+    spelling: &str,
+    rank: impl Fn(&DetectedSpan) -> (bool, bool),
+) -> Option<&'a DetectedSpan> {
+    matched
+        .iter()
+        .copied()
+        .filter(|hit| {
+            hit.span
+                .slice(text)
+                .is_ok_and(|name| sense(name) == sense(spelling))
+        })
+        .max_by(|left, right| {
+            rank(left)
+                .cmp(&rank(right))
+                .then_with(|| left.score.total_cmp(&right.score))
+        })
 }
 
 fn inside<'a>(

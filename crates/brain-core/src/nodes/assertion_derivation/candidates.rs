@@ -300,6 +300,13 @@ impl CandidateQuantity {
 pub enum CandidateEntityRef {
     Finding(SpanId),
     Source(CandidateSourceRole),
+    /// Words the composer quoted for a role and named as one identifiable
+    /// referent; the entity's spelling is its resolved name.
+    ///
+    /// - Chat "Our team standup is at 9:30" → quote `Our team standup`, name `team standup`.
+    /// - Clinical note "Patient's lisinopril was stopped" → quote `Patient's lisinopril`,
+    ///   name `lisinopril`.
+    Named(CitationRef),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -322,6 +329,17 @@ impl CandidateEntity {
             unnamed,
             resolved_name: None,
         }
+    }
+
+    /// A role's quoted words naming one identifiable referent spelled `name`.
+    pub fn named(
+        quote: CitationRef,
+        name: &str,
+        proposed_type: Option<AssertionEntityType>,
+    ) -> Result<Self, ComposeReason> {
+        let mut entity = Self::new(CandidateEntityRef::Named(quote), proposed_type, false);
+        entity.record_resolved_name(name)?;
+        Ok(entity)
     }
 
     pub fn record_resolved_name(&mut self, name: &str) -> Result<(), ComposeReason> {
@@ -362,6 +380,10 @@ impl CandidateSlot {
                 reference: CandidateEntityRef::Finding(id),
                 ..
             }) => Some(CitationRef::Finding(*id)),
+            Self::Entity(CandidateEntity {
+                reference: CandidateEntityRef::Named(quote),
+                ..
+            }) => Some(*quote),
             Self::Literal { citation, .. }
             | Self::Quantity { citation, .. }
             | Self::Assertion { citation, .. } => match citation {

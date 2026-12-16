@@ -28,8 +28,9 @@ The label carries that structural slot and the predicate sense (`base_form`,
 relation-type identity. Literal and unresolved fillers remain in the assertion.
 An open assertion whose `subject` and `object` are both entities also projects
 one typed `brain:related_to` relation from subject to object, carrying the
-predicate surface and definition as its open label. A literal `object` projects
-a statement and no relation.
+predicate surface and definition as its open label. A literal `object`, or the
+cited time of an assertion without an `object`, projects a statement and no
+relation.
 
 A predicate resolved against the effective schema uses the declaration's
 projection. The declared relation type and the declaration's ordered endpoint

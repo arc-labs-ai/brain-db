@@ -2,7 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::future::pending;
 
 use brain_core::nodes::assertion_derivation::{
-    DetectReceipt, DetectionLabel, DetectionLabelGroup, DetectionLabelId, SchemaViewLimits,
+    CandidateSlot, DetectReceipt, DetectionLabel, DetectionLabelGroup, DetectionLabelId,
+    SchemaViewLimits,
 };
 use futures_lite::future::{block_on, yield_now};
 use serde_json::{json, Value};
@@ -384,4 +385,215 @@ fn window_detection_rebases_the_same_source_spans() {
         .map(|hit| hit.span.slice(TEXT).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(names, ["Ana", "Lee"]);
+}
+
+/// Grounds one composed fact quoting all of `text`, whose subject quotes
+/// `subject` and, when given, names its referent `name`, against detections
+/// of `detected`. Renders each role as `slot=text` for a detected entity,
+/// `slot#name` for a named entity no detection spells, or `slot:'text'` for
+/// a literal.
+fn ground_subject(text: &str, subject: &str, name: Option<&str>, detected: &[&str]) -> Vec<String> {
+    let schema = schema();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let findings = DetectInput {
+        memory_id: MemoryId::NULL,
+        text,
+        schema: &schema,
+        deadline,
+        limits: DetectLimits {
+            max_group_windows: 1,
+            max_findings: 8,
+        },
+    }
+    .complete(
+        detected
+            .iter()
+            .map(|found| {
+                let start = text.find(found).unwrap() as u32;
+                DetectedMatch {
+                    label: DetectionLabelId(0),
+                    span: Span::new(start, start + found.len() as u32).unwrap(),
+                    score: 0.9,
+                }
+            })
+            .collect(),
+    )
+    .unwrap();
+    let input = ComposeInput::new(
+        text,
+        None,
+        &findings,
+        &schema,
+        deadline,
+        ComposeStageLimits {
+            max_document_bytes: 8192,
+            candidates: ComposeLimits {
+                max_candidates: 16,
+                max_roles: 32,
+            },
+        },
+    )
+    .unwrap();
+    let mut composed = fact(text, "unused");
+    composed["roles"] = match name {
+        Some(name) => json!([{"role": "subject", "quote": subject, "name": name}]),
+        None => json!([{"role": "subject", "quote": subject}]),
+    };
+    let mut rows = composition::decode(input, &json!({"assertions": [composed]}).to_string())
+        .unwrap()
+        .into_value()
+        .into_candidates()
+        .into_vec();
+    ground::bind(&input, findings.value(), &mut rows, 32);
+    let CandidateOutcome::Decoded(candidate) = &rows[0].outcome else {
+        panic!("{rows:?}");
+    };
+    candidate
+        .parts()
+        .roles
+        .iter()
+        .map(|role| match role.value() {
+            CandidateSlot::Entity(entity) => match entity.reference {
+                CandidateEntityRef::Finding(id) => {
+                    let span = findings.value().get(id).unwrap().span;
+                    format!("{:?}={}", role.slot(), span.slice(text).unwrap())
+                }
+                CandidateEntityRef::Named(_) => {
+                    format!("{:?}#{}", role.slot(), entity.resolved_name().unwrap())
+                }
+                CandidateEntityRef::Source(_) => panic!("{entity:?}"),
+            },
+            CandidateSlot::Literal { text, .. } => format!("{:?}:'{text}'", role.slot()),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_role_the_composer_names_holds_that_referent_in_any_domain_and_language() {
+    for (text, subject, name, detected, expected) in [
+        // The detector spells the name: the role holds the detected entity.
+        (
+            "Our team standup is at 9:30.",
+            "Our team standup",
+            "team standup",
+            &["team standup"][..],
+            &["Subject=team standup"][..],
+        ),
+        (
+            "Patient's lisinopril was stopped.",
+            "Patient's lisinopril",
+            "lisinopril",
+            &["lisinopril"][..],
+            &["Subject=lisinopril"][..],
+        ),
+        (
+            "Defendant Northwind Holdings filed a motion.",
+            "Defendant Northwind Holdings",
+            "Northwind Holdings",
+            &["Northwind Holdings"][..],
+            &["Subject=Northwind Holdings"][..],
+        ),
+        // A determiner and a modifier around the name.
+        (
+            "The new Atlas dashboard is down.",
+            "The new Atlas dashboard",
+            "Atlas dashboard",
+            &["Atlas dashboard"][..],
+            &["Subject=Atlas dashboard"][..],
+        ),
+        // No detection spells the name: the role holds the named entity.
+        (
+            "service auth-gateway restarted at 03:12",
+            "service auth-gateway",
+            "auth-gateway",
+            &[][..],
+            &["Subject#auth-gateway"][..],
+        ),
+        (
+            "Your Q3 invoice is overdue.",
+            "Your Q3 invoice",
+            "Q3 invoice",
+            &[][..],
+            &["Subject#Q3 invoice"][..],
+        ),
+        // A resolved name the text never spells; a detected name inside the
+        // quote stays a referent qualifier.
+        (
+            "I won my first video game tournament last week.",
+            "my first video game tournament",
+            "Nate’s first video game tournament",
+            &["video game tournament"][..],
+            &[
+                "Subject#Nate’s first video game tournament",
+                "Qualifiers=video game tournament",
+            ][..],
+        ),
+        // Other languages and word orders.
+        (
+            "हमारी टीम की स्टैंडअप 9:30 बजे है।",
+            "हमारी टीम की स्टैंडअप",
+            "टीम की स्टैंडअप",
+            &["टीम"][..],
+            &["Subject#टीम की स्टैंडअप", "Qualifiers=टीम"][..],
+        ),
+        (
+            "La réunion de l'équipe commence à 9h.",
+            "La réunion de l'équipe",
+            "réunion de l'équipe",
+            &[][..],
+            &["Subject#réunion de l'équipe"][..],
+        ),
+    ] {
+        assert_eq!(
+            ground_subject(text, subject, Some(name), detected),
+            expected,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_quote_naming_its_own_referent_never_collapses_to_a_name_inside_it() {
+    for (text, subject, name, detected, expected) in [
+        (
+            "The CEO of Fabrikam resigned.",
+            "The CEO of Fabrikam",
+            Some("Fabrikam’s CEO"),
+            &["Fabrikam"][..],
+            &["Subject#Fabrikam’s CEO", "Qualifiers=Fabrikam"][..],
+        ),
+        (
+            "The Atlas dashboard is down.",
+            "The Atlas dashboard",
+            Some("Atlas dashboard"),
+            &["Atlas"][..],
+            &["Subject#Atlas dashboard", "Qualifiers=Atlas"][..],
+        ),
+        // Unnamed words stay words, with every name inside them.
+        (
+            "Ward 4 nurses noted a fever.",
+            "Ward 4 nurses",
+            None,
+            &["Ward 4"][..],
+            &["Subject:'Ward 4 nurses'", "Qualifiers=Ward 4"][..],
+        ),
+        (
+            "Aspirin plus metformin was prescribed.",
+            "Aspirin plus metformin",
+            None,
+            &["Aspirin", "metformin"][..],
+            &[
+                "Subject:'Aspirin plus metformin'",
+                "Qualifiers=Aspirin",
+                "Qualifiers=metformin",
+            ][..],
+        ),
+    ] {
+        assert_eq!(
+            ground_subject(text, subject, name, detected),
+            expected,
+            "{text}"
+        );
+    }
 }

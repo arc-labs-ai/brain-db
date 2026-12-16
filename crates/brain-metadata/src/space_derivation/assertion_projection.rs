@@ -275,20 +275,25 @@ fn project_predicate(
 /// subject with an entity or literal object gives a statement, and an entity
 /// object also gives a `related_to` edge from subject to object. Entities in
 /// other slots (recipient, participant, destination, location) reach the graph
-/// only as the assertion's generic edges.
+/// only as the assertion's generic edges. A fact without an object states
+/// when its subject holds or happens ("the standup is at 9:30", "Mia called
+/// yesterday"): its statement's value is the time it cites, and a fact citing
+/// no time gives no statement.
 fn project_open(assertion: &Assertion) -> (Option<StatementEffect>, Option<EdgeEffect>) {
-    let (Some(subject), Some(object)) = (
-        slot_filler(assertion, StructuralSlot::Subject).and_then(entity),
-        slot_filler(assertion, StructuralSlot::Object),
-    ) else {
+    let Some(subject) = slot_filler(assertion, StructuralSlot::Subject).and_then(entity) else {
         return (None, None);
     };
-    let edge = entity(object).map(|to| EdgeEffect {
+    let object = slot_filler(assertion, StructuralSlot::Object);
+    let edge = object.and_then(entity).map(|to| EdgeEffect {
         relation: ProjectedRelation::Open,
         from: subject,
         to,
     });
-    let statement = statement_object(object).map(|object| StatementEffect {
+    let object = match object {
+        Some(object) => statement_object(object),
+        None => cited_time(assertion),
+    };
+    let statement = object.map(|object| StatementEffect {
         subject,
         predicate: ProjectedPredicate::Open,
         object,
@@ -325,6 +330,18 @@ fn statement_object(object: &CitedValue) -> Option<StatementObject> {
         ))),
         _ => None,
     }
+}
+
+/// The time the source cites for the fact: its normalized value ("2026-03-02",
+/// "T09:30") when resolved, otherwise the cited words ("9:30"). A time the
+/// fact only inherits from its memory, citing no words, is none.
+fn cited_time(assertion: &Assertion) -> Option<StatementObject> {
+    let time = assertion.time()?;
+    time.span()?;
+    let value = time.value().or_else(|| time.text())?;
+    Some(StatementObject::Value(StatementValue::Text(
+        value.to_owned(),
+    )))
 }
 
 fn cited_text(span: Span, text: &str) -> Result<&str, AdmissionReason> {

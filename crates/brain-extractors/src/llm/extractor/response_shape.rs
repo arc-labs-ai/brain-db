@@ -220,6 +220,10 @@ fn prior_fact(
                         json!({"quote": quote.text()})
                     }
                     (CandidateSlot::Literal { text, .. }, None) => json!({"value": text}),
+                    (CandidateSlot::Entity(entity), Some(quote)) => match entity.resolved_name() {
+                        Some(name) => json!({"quote": quote.text(), "name": name}),
+                        None => return None,
+                    },
                     (CandidateSlot::Quantity { value, .. }, None) => {
                         use brain_core::nodes::QuantityValue;
                         let parts = value.parts();

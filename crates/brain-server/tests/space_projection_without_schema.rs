@@ -17,6 +17,12 @@
 //! statement reads the resolved referent. An entity outside subject and object
 //! (a greeting's recipient) gives a generic edge and no statement or
 //! `related_to` relation.
+//!
+//! A role whose quoted words the composer names ("Our team standup" →
+//! "team standup") holds that named referent, in any domain or language and
+//! whether or not a detector spelled it; a name inside the quote ("Fabrikam"
+//! in "The CEO of Fabrikam") never replaces it. A fact without an object
+//! states its cited time as the statement's value.
 
 #![cfg(target_os = "linux")]
 
@@ -110,6 +116,15 @@ impl brain_extractors::ClassifierModel for PersonDetections {
 }
 
 async fn boot(data: &Path, provider: &Provider, dispatcher: Arc<KeywordDispatcher>) -> Server {
+    boot_detecting(data, provider, dispatcher, Arc::new(PersonDetections)).await
+}
+
+async fn boot_detecting(
+    data: &Path,
+    provider: &Provider,
+    dispatcher: Arc<KeywordDispatcher>,
+    detector: Arc<dyn brain_extractors::ClassifierModel>,
+) -> Server {
     support_harness::install_multi_namespace_bounds();
     support_harness::start_with_statement_vectors_and_provider(
         data,
@@ -119,7 +134,7 @@ async fn boot(data: &Path, provider: &Provider, dispatcher: Arc<KeywordDispatche
             cfg.retrieval.query_embed_hedge_ms = 0;
             cfg.workers.extractor.interval_ms = 50;
         },
-        |spawn| spawn.with_fixture_classifier(Arc::new(PersonDetections)),
+        |spawn| spawn.with_fixture_classifier(detector.clone()),
     )
     .await
 }
@@ -773,5 +788,319 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_only_a_
     assert_eq!(
         occurrence_ordinals(data.path(), PEOPLE, scratch.path(), encoded.memory_id, nate),
         [1, 3, 4, 5]
+    );
+}
+
+/// A chat turn correcting a schedule, a log line, a clinical note, a legal
+/// filing, a ticket and a Hindi chat turn, each quoting its subject with the
+/// words around its referent.
+const STANDUP: &str = "Our team standup is at 9:30, not 9:00.";
+const RESTART: &str = "service auth-gateway restarted at 03:12";
+const STOPPED: &str = "Patient's lisinopril was stopped on 2026-03-02.";
+const FILING: &str = "Defendant Northwind Holdings filed a motion on 2026-05-14.";
+const RESIGNED: &str = "The CEO of Fabrikam resigned on 2026-05-20.";
+const HINDI: &str = "हमारी टीम की स्टैंडअप 9:30 बजे है।";
+
+const THING_PROMPT: &str = "named thing or product";
+const ORGANISATION_PROMPT: &str = "named organisation or group";
+const TIME_PROMPT: &str = "date or time expression";
+
+/// What a detector finds in the memories above: each name under its prompt.
+/// It misses `auth-gateway` and the Hindi standup, whose names only the
+/// composer gives.
+const DETECTED: &[(&str, &str)] = &[
+    ("team standup", THING_PROMPT),
+    ("lisinopril", THING_PROMPT),
+    ("Northwind Holdings", ORGANISATION_PROMPT),
+    ("Fabrikam", ORGANISATION_PROMPT),
+    ("9:30", TIME_PROMPT),
+    ("9:00", TIME_PROMPT),
+    ("03:12", TIME_PROMPT),
+    ("2026-03-02", TIME_PROMPT),
+    ("2026-05-14", TIME_PROMPT),
+    ("2026-05-20", TIME_PROMPT),
+];
+
+/// Detects every occurrence of each [`DETECTED`] name under its prompt.
+struct ListedDetections;
+
+impl brain_extractors::ClassifierModel for ListedDetections {
+    fn predict(
+        &self,
+        text: &str,
+        labels: &[&str],
+    ) -> Result<Vec<brain_extractors::ClassifiedSpan>, brain_extractors::ExtractorError> {
+        Ok(DETECTED
+            .iter()
+            .filter(|(_, prompt)| labels.contains(prompt))
+            .flat_map(|(name, prompt)| {
+                text.match_indices(name)
+                    .map(move |(start, _)| brain_extractors::ClassifiedSpan {
+                        label: (*prompt).into(),
+                        text: (*name).into(),
+                        char_start: text[..start].chars().count(),
+                        char_end: text[..start].chars().count() + name.chars().count(),
+                        confidence: 0.95,
+                    })
+            })
+            .collect())
+    }
+
+    fn version(&self) -> &str {
+        "listed-detections"
+    }
+}
+
+/// One stated fact by an unknown creator with no links.
+fn cited_fact(
+    quote: &str,
+    (base_form, definition): (&str, &str),
+    roles: Value,
+    time: Value,
+) -> Value {
+    json!({
+        "id": null, "quote": quote,
+        "predicate": {"base_form": base_form, "definition": definition},
+        "roles": roles, "circumstances": [], "polarity": "positive",
+        "modality": "actual", "recurrence": "single", "basis": "stated", "links": [],
+        "time": time, "source": {"who": "unknown creator", "relayed_by": null}
+    })
+}
+
+fn clock(quote: &str) -> Value {
+    json!({"value": null, "precision": "unknown", "anchor": "the date is unstated", "quote": quote})
+}
+
+fn day(quote: &str) -> Value {
+    json!({"value": quote, "precision": "day", "anchor": "explicit date", "quote": quote})
+}
+
+/// A subject quoting `quote` and naming the referent it denotes.
+fn named_subject(quote: &str, name: &str) -> Value {
+    json!([{"role": "subject", "quote": quote, "name": name}])
+}
+
+/// The facts a model composed for each memory. [`STANDUP`] gives the four
+/// facts a live compose returned: the time it is at, the time it is not at
+/// (negative), the team having the standup, and the speaker belonging to the
+/// team, with the standup named where its words are quoted.
+fn evidence_facts(text: &str) -> Vec<Value> {
+    match text {
+        STANDUP => {
+            let be = ("be", "be scheduled for a specified time");
+            let standup = named_subject("Our team standup", "team standup");
+            let mut at = cited_fact(
+                "Our team standup is at 9:30",
+                be,
+                standup.clone(),
+                clock("9:30"),
+            );
+            at["modality"] = json!("scheduled");
+            at["links"] = json!([{"relation": "instead_of", "target": "f2"}]);
+            let mut not_at = cited_fact(
+                "Our team standup is at 9:30, not 9:00",
+                be,
+                standup,
+                clock("9:00"),
+            );
+            not_at["id"] = json!("f2");
+            not_at["modality"] = json!("scheduled");
+            not_at["polarity"] = json!("negative");
+            let unstated = json!({"value": null, "precision": "unknown", "anchor": "as of creation", "quote": null});
+            vec![
+                at,
+                not_at,
+                cited_fact(
+                    "Our team standup",
+                    ("have", "have a meeting for the team"),
+                    json!([
+                        {"role": "subject", "quote": "Our team"},
+                        {"role": "object", "quote": "Our team standup", "name": "team standup"}
+                    ]),
+                    unstated.clone(),
+                ),
+                cited_fact(
+                    "Our team",
+                    ("belong to", "be a member of a team"),
+                    json!([{"role": "subject", "quote": "Our"}, {"role": "object", "quote": "Our team"}]),
+                    unstated,
+                ),
+            ]
+        }
+        RESTART => vec![cited_fact(
+            RESTART,
+            ("restart", "start a process again"),
+            named_subject("service auth-gateway", "auth-gateway"),
+            clock("03:12"),
+        )],
+        STOPPED => vec![cited_fact(
+            "Patient's lisinopril was stopped on 2026-03-02",
+            ("stop", "discontinue a medication"),
+            named_subject("Patient's lisinopril", "lisinopril"),
+            day("2026-03-02"),
+        )],
+        FILING => vec![cited_fact(
+            "Defendant Northwind Holdings filed a motion on 2026-05-14",
+            ("file", "submit a document to a court"),
+            json!([
+                {"role": "subject", "quote": "Defendant Northwind Holdings", "name": "Northwind Holdings"},
+                {"role": "object", "quote": "a motion"}
+            ]),
+            day("2026-05-14"),
+        )],
+        RESIGNED => vec![cited_fact(
+            "The CEO of Fabrikam resigned on 2026-05-20",
+            ("resign", "leave an office voluntarily"),
+            named_subject("The CEO of Fabrikam", "Fabrikam’s CEO"),
+            day("2026-05-20"),
+        )],
+        HINDI => vec![cited_fact(
+            "हमारी टीम की स्टैंडअप 9:30 बजे है",
+            ("होना", "be scheduled for a specified time"),
+            named_subject("हमारी टीम की स्टैंडअप", "टीम की स्टैंडअप"),
+            clock("9:30"),
+        )],
+        other => panic!("no facts scripted for {other:?}"),
+    }
+}
+
+/// Answers each memory's compose call with [`evidence_facts`] and a recall
+/// follow-up with no further facts.
+async fn evidence_composer() -> Provider {
+    Provider::scripted(|request| {
+        let parts: Vec<Value> = request["messages"]
+            .as_array()?
+            .iter()
+            .filter_map(|message| serde_json::from_str(message["content"].as_str()?).ok())
+            .collect();
+        let text = parts.iter().find(|part| part["sentences"].is_array())?["text"].as_str()?;
+        let task = parts.iter().find(|part| part["instruction"].is_string())?;
+        let facts = if task["target_mentions"].is_array() {
+            Vec::new()
+        } else {
+            evidence_facts(text)
+        };
+        Some(json!({"assertions": facts}))
+    })
+    .await
+}
+
+/// The polarity byte stored for each statement in `space`.
+fn statement_polarities(
+    data: &Path,
+    space: Space,
+    scratch: &Path,
+) -> std::collections::HashMap<[u8; 16], u8> {
+    use brain_metadata::tables::statement::OpenStatementRows;
+    let (_, records) = active_records(data, space, Some(scratch));
+    let db = open_copy(&records, scratch).expect("copy generation records");
+    let txn = db.read_txn().expect("read copied generation records");
+    let rows = txn.open_statement_rows().expect("open statements");
+    rows.iter()
+        .expect("iterate statements")
+        .map(|row| {
+            let (id, row) = row.expect("read statement row");
+            (id.value(), row.value().polarity)
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subject_named_by_the_composer_projects_statements_in_every_domain_and_language() {
+    let _harness = HARNESS.lock().await;
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let provider = evidence_composer().await;
+    let server = boot_detecting(
+        data.path(),
+        &provider,
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+        Arc::new(ListedDetections),
+    )
+    .await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(PEOPLE, SUBJECT).await;
+    let memories = write(
+        &server,
+        &mut client,
+        PEOPLE,
+        &[STANDUP, RESTART, STOPPED, FILING, RESIGNED, HINDI],
+    )
+    .await;
+    let mut names = std::collections::HashMap::new();
+    for name in [
+        "team standup",
+        "auth-gateway",
+        "lisinopril",
+        "Northwind Holdings",
+        "Fabrikam’s CEO",
+        "Fabrikam",
+        "टीम की स्टैंडअप",
+    ] {
+        names.insert(client.extracted_entity(PEOPLE, name).await.0, name);
+    }
+    let (standup, _) = client.extracted_entity(PEOPLE, "team standup").await;
+    let listed = statements(&mut client, PEOPLE).await;
+    drop(client);
+    server.stop().await;
+
+    // Each subject is the referent the composer named, whether a detector
+    // spelled it or not; Fabrikam's CEO never collapses to Fabrikam. A fact
+    // without an object states its cited time, resolved when the time is
+    // ("2026-03-02") and as worded otherwise ("9:30"); an object wins over the
+    // time. The team and the speaker, never named, give no statement.
+    let scratch = tempfile::tempdir().expect("scratch for the records copy");
+    let polarities = statement_polarities(data.path(), PEOPLE, scratch.path());
+    let denied = brain_metadata::statement::resolve::polarity_to_byte(brain_core::Polarity::Denied);
+    let mut projected: Vec<_> = listed
+        .iter()
+        .map(|statement| {
+            let base_form = statement
+                .predicate
+                .strip_prefix("brain:")
+                .and_then(|name| name.split_once("--"))
+                .map(|(base_form, _)| base_form.to_owned())
+                .unwrap_or_else(|| panic!("an open predicate: {}", statement.predicate));
+            let StatementObjectWire::Value(StatementValueWire::Text(object)) = &statement.object
+            else {
+                panic!("a text object: {statement:?}");
+            };
+            (
+                base_form,
+                *names
+                    .get(&statement.subject)
+                    .unwrap_or_else(|| panic!("a named subject: {statement:?}")),
+                object.clone(),
+                polarities[&statement.statement_id] == denied,
+            )
+        })
+        .collect();
+    projected.sort();
+    let row = |base_form: &str, subject: &'static str, object: &str, denied: bool| {
+        (base_form.to_owned(), subject, object.to_owned(), denied)
+    };
+    let mut expected = vec![
+        row("be", "team standup", "9:00", true),
+        row("be", "team standup", "9:30", false),
+        row("file", "Northwind Holdings", "a motion", false),
+        row("resign", "Fabrikam’s CEO", "2026-05-20", false),
+        row("restart", "auth-gateway", "03:12", false),
+        row("stop", "lisinopril", "2026-03-02", false),
+        row("होना", "टीम की स्टैंडअप", "9:30", false),
+    ];
+    expected.sort();
+    assert_eq!(projected, expected);
+
+    // The standup's occurrences are the two schedule facts and the team
+    // having it.
+    let occurrences = tempfile::tempdir().expect("scratch for the occurrence copy");
+    assert_eq!(
+        occurrence_ordinals(
+            data.path(),
+            PEOPLE,
+            occurrences.path(),
+            memories[0],
+            standup
+        ),
+        [1, 2, 3]
     );
 }
