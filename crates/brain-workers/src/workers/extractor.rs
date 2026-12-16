@@ -1212,6 +1212,8 @@ enum SpaceVerdict {
     Settle(Box<SpaceDerivationMember>),
     /// Stays queued; a later cycle runs it again.
     Deferred,
+    /// Stays queued until its transient-failure backoff elapses.
+    BackingOff,
     Fault(SpaceDerivationPortError),
 }
 
@@ -1529,6 +1531,9 @@ enum SpaceTaskResult<'a> {
         hold: PreparationHold<'a>,
     },
     Deferred,
+    /// A transient failure charged the retry ladder; the memory stays queued
+    /// and later members of its space may settle before it.
+    BackingOff,
     Skipped,
     Fault(SpaceDerivationPortError),
 }
@@ -1680,6 +1685,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                 }
             }
             SpaceVerdict::Deferred => SpaceTaskResult::Deferred,
+            SpaceVerdict::BackingOff => SpaceTaskResult::BackingOff,
             SpaceVerdict::Fault(error) => SpaceTaskResult::Fault(error),
         }
     }
@@ -1760,6 +1766,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                         break;
                     }
                     SpaceTaskResult::Skipped => report.deferred += 1,
+                    SpaceTaskResult::BackingOff => report.backing_off += 1,
                     SpaceTaskResult::Fault(error) => {
                         outcome = Err(error);
                         break;
@@ -1935,12 +1942,19 @@ async fn derive_space_member(
             SpaceDerivationMember::new(input, findings, composed)
         }
         Some(Err(failure)) if !failure.is_deferred() => {
-            failed_attempt(failure).and_then(|receipt| {
-                worker
-                    .space_retries
-                    .lock()
-                    .plan_abandonment(target, input, receipt, now())
-            })
+            let mut retries = worker.space_retries.lock();
+            if !failure.is_terminal()
+                && !retries.charge(
+                    target,
+                    input,
+                    now(),
+                    worker.retry_policy.max_apply_attempts_per_memory,
+                )
+            {
+                return SpaceVerdict::BackingOff;
+            }
+            failed_attempt(failure)
+                .and_then(|receipt| retries.plan_abandonment(target, input, receipt, now()))
         }
         _ => return SpaceVerdict::Deferred,
     };
@@ -2042,6 +2056,14 @@ impl SpaceStageFailure {
         match self {
             Self::Detect(reason) => *reason == DetectFailure::Deferred,
             Self::Compose(_, error) => error.reason() == ComposeFailure::Deferred,
+        }
+    }
+
+    /// A failure that another attempt would repeat spends the retry budget at once.
+    fn is_terminal(&self) -> bool {
+        match self {
+            Self::Detect(reason) => *reason == DetectFailure::LimitExceeded,
+            Self::Compose(_, error) => error.reason() == ComposeFailure::LimitExceeded,
         }
     }
 }
@@ -15772,7 +15794,9 @@ define kind audit_entry {
                 assert!(futures_lite::future::poll_once(cycle.as_mut())
                     .await
                     .is_none());
-                release[&2].try_send(Err(ComposeFailure::Provider)).unwrap();
+                release[&2]
+                    .try_send(Err(ComposeFailure::LimitExceeded))
+                    .unwrap();
                 release[&3].try_send(Ok(())).unwrap();
                 assert!(futures_lite::future::poll_once(cycle.as_mut())
                     .await
@@ -15800,10 +15824,88 @@ define kind audit_entry {
                 assert_eq!(failed[0].0, input(2).memory_id());
                 assert!(matches!(
                     failed[0].1.compose(),
-                    StageState::Failed(ComposeFailure::Provider)
+                    StageState::Failed(ComposeFailure::LimitExceeded)
                 ));
                 assert!(port.queued(target()).is_empty());
             });
+        }
+
+        /// A transient failure keeps the memory queued on its retry ladder while
+        /// later members settle; the attempt that spends the budget commits it abandoned.
+        #[test]
+        fn space_drain_retries_a_transient_failure_until_its_budget_is_spent() {
+            let mut env = setup(None);
+            let budget = env.worker.retry_policy.max_apply_attempts_per_memory;
+            assert!(budget > 1);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=3);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), (1..=3).map(input).collect())],
+            );
+            let failing = input(2).memory_id();
+            glommio::LocalExecutor::default().run(async {
+                release[&1].try_send(Ok(())).unwrap();
+                release[&2].try_send(Err(ComposeFailure::Provider)).unwrap();
+                release[&3].try_send(Ok(())).unwrap();
+                let report = run_phase(&env, &port, 32, 8, || 0).await;
+                assert_eq!(
+                    (report.settled, report.backing_off, report.abandoned),
+                    (2, 1, 0)
+                );
+                assert_eq!(
+                    port.batches().concat(),
+                    [complete_member(1), complete_member(3)]
+                );
+                assert_eq!(port.queued(target()), vec![failing]);
+                port.take_calls();
+
+                for attempt in 2..=budget {
+                    let due = env
+                        .worker
+                        .space_retries
+                        .lock()
+                        .get(target(), failing)
+                        .unwrap()
+                        .due();
+                    let early = run_phase(&env, &port, 32, 8, || due - 1).await;
+                    assert_eq!((early.backing_off, early.settled), (1, 0));
+                    assert!(port.batches().is_empty());
+
+                    release[&2].try_send(Err(ComposeFailure::Provider)).unwrap();
+                    let report = run_phase(&env, &port, 32, 8, || due).await;
+                    if attempt < budget {
+                        assert_eq!((report.backing_off, report.abandoned), (1, 0));
+                        assert!(port.batches().is_empty());
+                        assert_eq!(port.queued(target()), vec![failing]);
+                    } else {
+                        assert_eq!((report.settled, report.abandoned), (1, 1));
+                        assert_eq!(
+                            port.batches(),
+                            [vec![Member {
+                                memory_id: failing,
+                                abandoned: Some("assertion composition failed".into()),
+                                entities: 0,
+                            }]]
+                        );
+                    }
+                    port.take_calls();
+                }
+                assert!(port.queued(target()).is_empty());
+                assert_eq!(env.worker.space_retries.lock().len, 0);
+                let failed = port.failure_receipts.borrow();
+                assert_eq!(failed.len(), 1);
+                assert!(matches!(
+                    failed[0].1.compose(),
+                    StageState::Failed(ComposeFailure::Provider)
+                ));
+            });
+            let attempts = composer
+                .finished
+                .borrow()
+                .iter()
+                .filter(|&&slot| slot == 2)
+                .count();
+            assert_eq!(attempts, budget as usize);
         }
 
         #[test]
