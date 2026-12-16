@@ -2520,6 +2520,11 @@ impl ResidentSpaceUse {
                             occurrence_deadline,
                             pipeline.graph_budget,
                         ),
+                    let graph_seeds: Vec<_> = occurrences
+                        .seed_memories()
+                        .iter()
+                        .map(|id| id.raw())
+                        .collect();
                         &ranks,
                         &by_memory,
                         &weigher,
@@ -2532,9 +2537,20 @@ impl ResidentSpaceUse {
                         trace.as_mut(),
                     );
                     if slots.time().resolved().and_then(|time| time.event_from_unix_nanos).is_some() {
-                        ranks.retain(|item| matches!(item.id, RankedItemId::Memory(id) if promotions.contains_key(&id)));
+                        let mut eventless = HashSet::new();
+                        for item in &ranks {
+                            context.check()?;
+                            if let RankedItemId::Memory(id) = item.id {
+                                if !promotions.contains_key(&id)
+                                    && !occurrences::sources_events(read.snapshot.txn, id)?
+                                {
+                                    eventless.insert(id);
+                                }
+                            }
+                        }
+                        ranks.retain(|item| matches!(item.id, RankedItemId::Memory(id) if promotions.contains_key(&id) || eventless.contains(&id)));
                         by_memory.retain(|id, facts| {
-                            let Some(promotion) = promotions.get(id) else { return false };
+                            let Some(promotion) = promotions.get(id) else { return eventless.contains(id) };
                             facts.retain(|fact| Some(*fact) == promotion.fact());
                             !facts.is_empty()
                         });
@@ -2565,6 +2581,7 @@ impl ResidentSpaceUse {
                             }
                         }
                         ranks = admitted_ranks;
+                        metrics.diagnostics.graph_seed_ids = graph_seeds;
                     }
                     let mut graph_elapsed = Duration::ZERO;
                     if let (Some(metrics), Some(budget), Some(start)) =

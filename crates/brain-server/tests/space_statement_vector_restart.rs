@@ -77,7 +77,7 @@ async fn create_claim(client: &mut Client, claim: &Claim, memory: u128) -> State
     let request = StatementCreateRequest {
         kind: StatementKindWire::Fact,
         subject,
-        predicate: "facts:likes".into(),
+        predicate: format!("{NAMESPACE}:likes"),
         object: StatementObjectWire::Value(StatementValueWire::Text(claim.value.into())),
         confidence: 0.8,
         evidence: EvidenceRefWire::Inline(vec![memory_bytes(memory)]),
@@ -149,22 +149,13 @@ async fn recall(client: &mut Client, cue: &str) -> RecallResponseFrame {
 }
 
 /// Declare the extraction fixture schema in [`SPACE`], so each claim memory
-/// derives its named entity.
+/// derives its named entity, together with the claim predicate.
 async fn declare_extraction(server: &support_harness::Server) {
-    let token = server.mint_with_may_act(
-        "svc",
-        SPACE.id(),
-        brain_metadata::api_keys::bits::ACT_AS | support_compose::GRANT,
-        vec![NAMESPACE.into()],
+    let document = format!(
+        "{}define predicate likes {{ kind: Fact object: Value<text> }}\n",
+        support_compose::names_schema(NAMESPACE)
     );
-    let mut provisioner = Client::connect_with_token(server, &token).await;
-    let (_, declared) = provisioner
-        .call(support_compose::declare_names(
-            NAMESPACE,
-            SPACE.act_as(SUBJECT),
-        ))
-        .await;
-    support_compose::assert_declared(&declared);
+    support_derived::declare_schema(server, SPACE, SUBJECT, &document).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

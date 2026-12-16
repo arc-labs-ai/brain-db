@@ -592,7 +592,8 @@ async fn statement_budget_is_independent_of_response_limit() {
             assert_eq!(lookups.consumed, 64);
             assert_eq!(lookups.ceiling, lookups.consumed);
             assert_eq!(lookups.first_stop, Some(RecallTraceStop::EvidenceLimit));
-            assert_eq!(citations.consumed, lookups.consumed);
+            // Each decoded citation costs the fact's lookup and its assertion read.
+            assert_eq!(2 * citations.consumed, lookups.consumed);
         } else {
             assert_eq!(lookups.consumed, 0);
             assert_eq!(citations.consumed, 0);
@@ -905,9 +906,15 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
     assert!(lane_work(&with_graph)
         .iter()
         .any(|row| row.lane == OccurrenceWalk && row.consumed > 0 && row.consumed <= row.ceiling));
-    assert!(lane_work(&without_graph)
+    // Without the graph the walk only selects the promoting assertion of a
+    // matched fact: it admits no occurrence vote.
+    assert!(multihop(&without_graph)
+        .dispositions
+        .as_ref()
+        .expect("evidence dispositions")
+        .rows
         .iter()
-        .all(|row| row.lane != OccurrenceWalk));
+        .all(|row| row.lane != OccurrenceWalk || row.admission != RecallTraceAdmission::Admitted));
     assert!(!admitted(
         &without_graph,
         OccurrenceWalk,

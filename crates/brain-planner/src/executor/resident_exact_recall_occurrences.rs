@@ -88,6 +88,7 @@ pub struct OccurrenceWalk {
     trace: OccurrenceRecallTrace,
     first_stop: Option<OccurrenceStop>,
     entry_limit: usize,
+    seed_memories: Vec<MemoryId>,
 }
 
 impl OccurrenceWalk {
@@ -97,6 +98,11 @@ impl OccurrenceWalk {
 
     pub fn first_stop(&self) -> Option<OccurrenceStop> {
         self.first_stop
+    }
+
+    /// The ranked memories whose events the graph walk followed, in rank order.
+    pub fn seed_memories(&self) -> &[MemoryId] {
+        &self.seed_memories
     }
 
     fn stop(&mut self, cap: OccurrenceRecallCap) {
@@ -729,6 +735,22 @@ impl Walker<'_, '_, '_> {
     }
 }
 
+/// Whether `memory` is the source of an event assertion. An event-time bound
+/// judges such a memory by its events; a memory without one is judged by when
+/// it was said alone.
+pub fn sources_events(txn: &redb::ReadTransaction, memory: MemoryId) -> RecallResult<bool> {
+    let page = event_postings(
+        txn,
+        &EventLookup::Source(memory),
+        EventProjection::Event,
+        None,
+        EventPostingStart::First,
+        2,
+    )
+    .map_err(storage)?;
+    Ok(!page.postings.is_empty())
+}
+
 pub struct OccurrenceRead<'a, 'snapshot> {
     view: EvidenceView<'a, 'snapshot>,
     identity: brain_storage::SpaceIdentity,
@@ -898,6 +920,7 @@ where
             break;
         }
         let memory = memory_id_for_hydration(item.id)?;
+        walker.walk.seed_memories.push(memory);
         let facts = matched_facts.get(&memory).map_or(&[][..], Vec::as_slice);
         for event in walker.seed_events(item, facts, true, keys, weigher)? {
             walker.follow(

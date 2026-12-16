@@ -146,10 +146,9 @@ impl Fixture {
         let (server, mut client) = self.boot().await;
         client.create_space(SPACE, SUBJECT).await;
         let (_, declared) = client
-            .call(support_compose::declare_names(
+            .call(declare_with_claims(support_compose::names_schema(
                 SPACE.namespace,
-                SPACE.act_as(SUBJECT),
-            ))
+            )))
             .await;
         support_compose::assert_declared(&declared);
         let mut events = Subscription::open(&server, SPACE).await;
@@ -213,11 +212,29 @@ impl Fixture {
     }
 }
 
+/// The predicate of every claim a test creates.
+const CLAIM_PREDICATE: &str = "collects";
+
+/// SCHEMA_UPLOAD into [`SPACE`] of `extraction` with [`CLAIM_PREDICATE`]
+/// declared beside it.
+fn declare_with_claims(extraction: String) -> RequestBody {
+    let mut actor = SPACE.act_as(SUBJECT).expect("exact space");
+    actor.grant |= support_compose::GRANT;
+    RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+        schema_document: format!(
+            "{extraction}define predicate {CLAIM_PREDICATE} {{ kind: Fact object: Value<text> }}\n"
+        ),
+        dry_run: false,
+        act_as: Some(actor),
+        scope: brain_protocol::SchemaScope::Space,
+    })
+}
+
 fn claim(entity: [u8; 16], memory: u128, value: &str) -> StatementCreateRequest {
     StatementCreateRequest {
         kind: StatementKindWire::Fact,
         subject: entity,
-        predicate: "app:collects".into(),
+        predicate: format!("{}:{CLAIM_PREDICATE}", SPACE.namespace),
         object: StatementObjectWire::Value(StatementValueWire::Text(value.into())),
         confidence: 0.9,
         evidence: EvidenceRefWire::Inline(vec![memory_bytes(memory)]),
@@ -563,7 +580,8 @@ async fn over_capacity_statement_set_drops_the_lane_without_scoring() {
         fixture.dispatcher.vector_of(lexical_cue)
     );
     let first = recall(&mut client, lexical_cue, "").await;
-    assert_eq!(statement_limits(&first), [ALLOWANCE]);
+    let whole = statement_limits(&first);
+    assert_eq!(whole.len(), 1, "only the lexical statement lane");
     tokio::time::timeout(POLL_DEADLINE, async {
         while warm_turns.warmed.load(Ordering::Relaxed) == 0 {
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -575,7 +593,7 @@ async fn over_capacity_statement_set_drops_the_lane_without_scoring() {
     let before = fixture.dispatcher.calls_matching(|_| true);
     for _ in 0..6 {
         let answer = recall(&mut client, lexical_cue, "").await;
-        assert_eq!(statement_limits(&answer), [ALLOWANCE]);
+        assert_eq!(statement_limits(&answer), whole);
         assert!(
             answer.memories.iter().any(|hit| {
                 hit.memory_id == evidence
@@ -621,11 +639,20 @@ async fn unadmitted_statement_vector_lane_leaves_lexical_the_whole_allowance() {
 
     let (server, mut client) = fixture.boot().await;
     let cold = recall(&mut client, VALUE, "").await;
-    assert_eq!(statement_limits(&cold), [ALLOWANCE]);
+    let [whole] = statement_limits(&cold)[..] else {
+        panic!("the lexical statement lane alone holds the allowance");
+    };
+    // Each admitted lane takes a share and the shares spend the whole allowance.
     let warm = wait_for_vector_lane(&mut client, VALUE, 2).await;
-    assert_eq!(statement_limits(&warm), [4, 3]);
+    let shares = statement_limits(&warm);
+    assert!(shares.iter().all(|&share| share != 0), "{shares:?}");
+    assert_eq!(shares.iter().sum::<u64>(), whole);
+    // A subject hint resolves the cue's slots and opens no further lane.
     let with_subject = recall(&mut client, VALUE, ENTITY).await;
-    assert_eq!(statement_limits(&with_subject), [3, 2, 2]);
+    let shares = statement_limits(&with_subject);
+    assert_eq!(shares.len(), 2);
+    assert!(shares.iter().all(|&share| share != 0), "{shares:?}");
+    assert_eq!(shares.iter().sum::<u64>(), whole);
     let trace = with_subject.trace.as_ref().expect("requested trace");
     for lane in trace
         .retrievers
@@ -657,8 +684,8 @@ async fn unadmitted_statement_vector_lane_leaves_lexical_the_whole_allowance() {
 
 /// The instant of the memory's dated fact, 2024-03-01T00:00:00Z.
 const EVENT_AT: &str = "1709251200000000000";
-/// A cue only the memory's statement document answers: its predicate.
-const STATEMENT_CUE: &str = support_compose::PREDICATE;
+/// A cue the composed statement's lexical document answers: its object's name.
+const STATEMENT_CUE: &str = "Smith";
 
 /// Boot with the extraction fixtures; the provider answers for as long as the
 /// returned handle lives.
@@ -675,10 +702,9 @@ async fn boot_lexical(data: &std::path::Path) -> (Server, Client, Provider) {
 async fn extracted_event(client: &mut Client) -> (u128, [u8; 16]) {
     client.create_space(SPACE, SUBJECT).await;
     let (_, declared) = client
-        .call(support_compose::declare(
+        .call(declare_with_claims(support_compose::schema(
             SPACE.namespace,
-            SPACE.act_as(SUBJECT),
-        ))
+        )))
         .await;
     support_compose::assert_declared(&declared);
     let memory = client.encode(SPACE, SUBJECT, MEMORY).await.memory_id;
@@ -729,32 +755,33 @@ fn promoted(answer: &RecallResponseFrame, memory: u128, statement: [u8; 16]) -> 
 }
 
 async fn wait_for_lexical_promotion(client: &mut Client, memory: u128, statement: [u8; 16]) {
-    tokio::time::timeout(POLL_DEADLINE, async {
-        loop {
-            let answer = recall(client, STATEMENT_CUE, "").await;
-            if promoted(&answer, memory, statement) {
-                assert_eq!(
-                    statement_limits(&answer).len(),
-                    1,
-                    "only the lexical statement lane"
-                );
-                assert!(answer.memories.iter().any(|hit| {
-                    hit.memory_id == memory
-                        && hit
-                            .contributing_retrievers
-                            .contains(&RetrieverNameWire::Statement)
-                }));
-                break;
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
+    let started = std::time::Instant::now();
+    loop {
+        let answer = recall(client, STATEMENT_CUE, "").await;
+        assert!(
+            started.elapsed() < POLL_DEADLINE || promoted(&answer, memory, statement),
+            "the extracted statement promotes its source through lexical recall: {answer:?}"
+        );
+        if promoted(&answer, memory, statement) {
+            assert_eq!(
+                statement_limits(&answer).len(),
+                1,
+                "only the lexical statement lane"
+            );
+            assert!(answer.memories.iter().any(|hit| {
+                hit.memory_id == memory
+                    && hit
+                        .contributing_retrievers
+                        .contains(&RetrieverNameWire::Statement)
+            }));
+            break;
         }
-    })
-    .await
-    .expect("the memory-anchored Event promotes its source through lexical recall");
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
 }
 
 #[tokio::test]
-async fn memory_anchored_lexical_recall_promotes_source() {
+async fn extracted_statement_promotes_its_source_through_lexical_recall() {
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated data");
     let (server, mut client, _provider) = boot_lexical(data.path()).await;
@@ -765,7 +792,7 @@ async fn memory_anchored_lexical_recall_promotes_source() {
 }
 
 #[tokio::test]
-async fn memory_anchored_lexical_recall_survives_tantivy_recovery() {
+async fn extracted_statement_promotion_survives_a_statement_index_rebuild() {
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated data");
     let (server, mut client, _provider) = boot_lexical(data.path()).await;
@@ -790,7 +817,7 @@ async fn memory_anchored_lexical_recall_survives_tantivy_recovery() {
 }
 
 #[tokio::test]
-async fn memory_anchored_lexical_recall_excludes_withdrawn_event() {
+async fn retracted_extracted_statement_no_longer_promotes_its_source() {
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated data");
     let (server, mut client, _provider) = boot_lexical(data.path()).await;

@@ -1081,8 +1081,10 @@ where
                     let admission = match &cue_terms {
                         None => CandidateAdmission::Structured(view.slots),
                         Some(terms) => CandidateAdmission::RelevanceOnly {
-                            terms: match &lane.scorer {
-                                Scorer::Lexical(_) => None,
+                            terms: match (&lane.scorer, lane.trace_lane()) {
+                                (Scorer::Lexical(_), _) | (_, RecallTraceLane::StatementVector) => {
+                                    None
+                                }
                                 _ => Some(terms),
                             },
                         },
@@ -1374,7 +1376,10 @@ where
                     support(memory, id);
                     first.get_or_insert(PassageVote::Structured(path));
                 }
-                Ok(vote @ PassageVote::RelevanceOnly(_)) => return Ok(Ok(vote)),
+                Ok(PassageVote::RelevanceOnly(memory)) => {
+                    support(memory, id);
+                    return Ok(Ok(PassageVote::RelevanceOnly(memory)));
+                }
                 Err(reason) => refusal = reason,
             }
         }

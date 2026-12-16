@@ -29,7 +29,12 @@ fn statement_hint(fixture: &Fixture) -> bool {
 
 #[test]
 fn encode_marks_no_statement_vector_hint() {
-    let fixture = Fixture::with_fixture_vocabulary();
+    let mut schema = format!("namespace {NAMESPACE}\n");
+    for name in brain_metadata::test_support::FIXTURE_ENTITY_TYPES {
+        schema.push_str(&format!("define entity_type {name} {{}}\n"));
+    }
+    schema.push_str("define predicate located_in { kind: Fact object: Value<text> }\n");
+    let fixture = Fixture::with_space_schema(&schema);
     run_on_shard(move || async move {
         let (wal, drain) = channel_wal_sink();
         let settings = StatementVectorSettings::new(
@@ -101,7 +106,7 @@ fn encode_marks_no_statement_vector_hint() {
                     RequestBody::StatementCreate(StatementCreateRequest {
                         kind: StatementKindWire::Fact,
                         subject: entity.entity_id,
-                        predicate: "test:located_in".into(),
+                        predicate: format!("{NAMESPACE}:located_in"),
                         object: StatementObjectWire::Value(StatementValueWire::Text(
                             "Springfield".into(),
                         )),

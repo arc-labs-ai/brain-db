@@ -348,11 +348,23 @@ async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_ev
         .iter()
         .all(|hit| hit.memory_id != summary.memory_id));
 
-    let diverse = recall(&mut svc, TARGET, "invoice lunch", None, 2).await;
-    assert_eq!(diverse.len(), 2);
-    assert!([a, b].contains(&diverse[0].memory_id));
-    assert_eq!(diverse[1].memory_id, c);
-    assert_eq!(diverse[1].created_at, None);
+    let on_boundary = recall(&mut svc, TARGET, "invoice", Some(LATEST), 20).await;
+    assert!(on_boundary.iter().any(|hit| hit.memory_id == a));
+    assert!(on_boundary.iter().all(|hit| hit.memory_id != b));
+    let too_old = recall(&mut svc, TARGET, "invoice", Some(LATEST + 1), 20).await;
+    assert!(too_old.iter().all(|hit| hit.memory_id != a));
+
+    // Coverage keeps rank order: both near-duplicate sources stay distinct
+    // evidence ahead of the lunch memory, which the next slot returns.
+    let diverse = recall(&mut svc, TARGET, "invoice lunch", None, 3).await;
+    let order: Vec<_> = diverse.iter().map(|hit| hit.memory_id).collect();
+    assert_eq!(order.len(), 3, "{diverse:?}");
+    assert!(
+        order[..2].contains(&a) && order[..2].contains(&b),
+        "{diverse:?}"
+    );
+    assert_eq!(order[2], c);
+    assert_eq!(diverse[2].created_at, None);
 
     let consolidations = provider.consolidations();
     let [request] = consolidations.as_slice() else {
