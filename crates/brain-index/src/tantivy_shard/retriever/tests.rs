@@ -1324,3 +1324,84 @@ fn retrieve_is_stable_across_repeated_queries_without_new_commits() {
         assert_eq!(hits[0].id, RankedItemId::Memory(id));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Reads racing a withdrawal of their own generation.
+// ---------------------------------------------------------------------------
+
+/// A registry whose opens of the home space can be made to race a withdrawal
+/// of the home generation, holding one indexed statement about Paris.
+fn home_with_withdrawals() -> (
+    TempDir,
+    Arc<LexicalIndexes>,
+    Arc<crate::tantivy_shard::tests::WithdrawDuringOpen>,
+    TantivyLexicalRetriever,
+    crate::LexicalGenerationIdentity,
+) {
+    let dir = TempDir::new().expect("tempdir");
+    let address = SpaceAddress::new(NS, home());
+    let (indexes, dirs) =
+        crate::tantivy_shard::tests::WithdrawDuringOpen::registry(dir.path(), address, address, 0);
+    let shard = indexes.get(address).expect("open home");
+    write_statement(
+        &shard,
+        StatementId::from([1u8; 16]),
+        "Alice Wong",
+        "lives_in",
+        7,
+        "Paris",
+        StatementKind::Fact,
+        0.8,
+        0,
+    );
+    drop(shard);
+    let identity = dirs
+        .generation(address)
+        .expect("generation")
+        .expect("home generation");
+    assert!(indexes.release(address), "the next read opens cold");
+    let retriever = TantivyLexicalRetriever::new(Arc::clone(&indexes));
+    (dir, indexes, dirs, retriever, identity)
+}
+
+/// A read whose cold open loses a race with its own generation's withdrawal
+/// reopens and answers from the index.
+#[test]
+fn a_read_racing_its_own_generations_withdrawal_reopens_and_answers() {
+    let (_dir, indexes, dirs, retriever, identity) = home_with_withdrawals();
+    dirs.arm(1);
+    let hits = retriever
+        .retrieve_facts(
+            SpaceAddress::new(NS, home()),
+            identity,
+            &term_query("paris"),
+            &LexicalRetrieverConfig::default(),
+        )
+        .expect("the read reopens after the withdrawal");
+    assert_eq!(dirs.remaining(), 0, "the withdrawal fired during the read");
+    assert_eq!(hits.len(), 1);
+    assert!(indexes.is_resident(SpaceAddress::new(NS, home())));
+}
+
+/// A read whose generation is withdrawn on every open answers the typed
+/// withdrawal after a bounded number of opens, not an internal error.
+#[test]
+fn a_read_withdrawn_on_every_open_answers_withdrawn_after_bounded_opens() {
+    let (_dir, indexes, dirs, retriever, identity) = home_with_withdrawals();
+    dirs.arm(10);
+    let refused = retriever.retrieve_facts(
+        SpaceAddress::new(NS, home()),
+        identity,
+        &term_query("paris"),
+        &LexicalRetrieverConfig::default(),
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(LexicalError::Withdrawn { space, attempts: 3 }) if space == SpaceAddress::new(NS, home())
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(dirs.remaining(), 7, "exactly three opens were attempted");
+    assert!(!indexes.is_resident(SpaceAddress::new(NS, home())));
+}

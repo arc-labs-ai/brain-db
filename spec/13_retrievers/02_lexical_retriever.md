@@ -193,6 +193,7 @@ commits the retriever's view is frozen.
 | `IndexUnavailable` | Index is mid-rebuild (§10/06) or corrupt at open. | Yes — clients retry. |
 | `QueryParseFailed` | Empty query, invalid filter, or filter field not in scope schema. | Yes — client bug. |
 | `Timeout` | Query exceeded `config.timeout_ms`. | Yes — degraded response. |
+| `Withdrawn` | The read's own generation was withdrawn from readers during each of its bounded opens (3). A withdrawal of another space's or generation's index never refuses an open. | Statement lanes: yes — `Overloaded` with a retry hint. Memory lane: no — the read answers from the native path. |
 
 The budget the planner sets is **soft**: exceeding it records the lane as
 `Timeout` and warns, but does not cancel the in-flight tantivy query, and a

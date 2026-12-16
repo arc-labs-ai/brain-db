@@ -373,8 +373,9 @@ pub enum LexicalOpenError {
     },
     #[error("the lexical index directory for space `{space}` cannot be named: {reason}")]
     Unaddressed { space: SpaceAddress, reason: String },
-    /// A generation was withdrawn from readers while this open was in flight.
-    /// The directory is intact; the same open may be retried.
+    /// The generation this open admitted was withdrawn from readers while the
+    /// open was in flight. A withdrawal of any other generation never refuses
+    /// an open. The directory is intact; the same open may be retried.
     #[error("lexical admission for space `{space}` was withdrawn while its index was opening")]
     Withdrawn { space: SpaceAddress },
 }
@@ -1292,11 +1293,55 @@ pub struct LexicalIndexes {
     writers: WriterPermits,
     resident: RwLock<Resident>,
     clock: AtomicU64,
-    withdrawal: AtomicU64,
 }
 
 struct Resident {
     open: HashMap<SpaceAddress, Entry>,
+    /// Generations with an open in flight. An entry lives while at least one
+    /// open of that generation holds an [`OpenTicket`], so the map holds at
+    /// most one entry per concurrent open.
+    opening: HashMap<LexicalGenerationIdentity, Opening>,
+}
+
+/// The opens in flight for one generation and how many times that generation
+/// has been withdrawn since the oldest of them began.
+struct Opening {
+    openers: usize,
+    withdrawals: u64,
+}
+
+/// One open in flight of one generation. Its insert is refused when that
+/// generation is withdrawn after the ticket was taken; withdrawals of other
+/// generations leave it alone. Dropping the ticket ends the open.
+struct OpenTicket<'a> {
+    indexes: &'a LexicalIndexes,
+    identity: LexicalGenerationIdentity,
+    withdrawals: u64,
+}
+
+impl OpenTicket<'_> {
+    fn withdrawn(&self, resident: &Resident) -> bool {
+        resident
+            .opening
+            .get(&self.identity)
+            .is_none_or(|opening| opening.withdrawals != self.withdrawals)
+    }
+}
+
+impl Drop for OpenTicket<'_> {
+    fn drop(&mut self) {
+        let mut resident = self
+            .indexes
+            .resident
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(opening) = resident.opening.get_mut(&self.identity) {
+            opening.openers -= 1;
+            if opening.openers == 0 {
+                resident.opening.remove(&self.identity);
+            }
+        }
+    }
 }
 
 struct Entry {
@@ -1313,9 +1358,9 @@ impl LexicalIndexes {
             writers,
             resident: RwLock::new(Resident {
                 open: HashMap::new(),
+                opening: HashMap::new(),
             }),
             clock: AtomicU64::new(0),
-            withdrawal: AtomicU64::new(0),
         }
     }
 
@@ -1368,10 +1413,10 @@ impl LexicalIndexes {
         if let Some(lexical) = self.cached(space, identity) {
             return Ok(lexical);
         }
-        let withdrawal = self.withdrawal.load(Ordering::Acquire);
+        let ticket = self.begin_open(identity);
         let startup = SpaceLexical::open_generation(self.dirs.as_ref(), space, identity)?;
         self.record_startup(&startup);
-        self.insert(startup.lexical, false, withdrawal)
+        self.insert(startup.lexical, false, Some(&ticket))
     }
 
     /// Return only an existing resident or on-disk index for the current generation.
@@ -1397,14 +1442,14 @@ impl LexicalIndexes {
         if let Some(lexical) = self.cached(space, identity) {
             return Ok(Some(lexical));
         }
-        let withdrawal = self.withdrawal.load(Ordering::Acquire);
+        let ticket = self.begin_open(identity);
         let Some(startup) =
             SpaceLexical::open_existing_generation(self.dirs.as_ref(), space, identity)?
         else {
             return Ok(None);
         };
         self.record_startup(&startup);
-        self.insert(startup.lexical, false, withdrawal).map(Some)
+        self.insert(startup.lexical, false, Some(&ticket)).map(Some)
     }
 
     pub fn open_with_status(
@@ -1418,8 +1463,26 @@ impl LexicalIndexes {
     }
 
     pub fn replace(&self, lexical: Arc<SpaceLexical>) -> Result<(), LexicalOpenError> {
-        self.insert(lexical, true, self.withdrawal.load(Ordering::Acquire))
-            .map(drop)
+        self.insert(lexical, true, None).map(drop)
+    }
+
+    /// Register an open of `identity` so a withdrawal of that generation
+    /// before the open is inserted refuses it.
+    fn begin_open(&self, identity: LexicalGenerationIdentity) -> OpenTicket<'_> {
+        let mut resident = self
+            .resident
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let opening = resident.opening.entry(identity).or_insert(Opening {
+            openers: 0,
+            withdrawals: 0,
+        });
+        opening.openers += 1;
+        OpenTicket {
+            indexes: self,
+            identity,
+            withdrawals: opening.withdrawals,
+        }
     }
 
     fn cached(
@@ -1459,13 +1522,16 @@ impl LexicalIndexes {
         resident.open.remove(&space).is_some()
     }
 
-    /// Invalidate an admitted generation and any opens already in flight.
+    /// Invalidate an admitted generation and the opens of that generation
+    /// already in flight. Opens of every other generation are unaffected.
     pub fn withdraw_generation(&self, space: SpaceAddress, identity: LexicalGenerationIdentity) {
         let mut resident = self
             .resident
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.withdrawal.fetch_add(1, Ordering::Release);
+        if let Some(opening) = resident.opening.get_mut(&identity) {
+            opening.withdrawals += 1;
+        }
         if resident
             .open
             .get(&space)
@@ -1492,7 +1558,7 @@ impl LexicalIndexes {
         &self,
         lexical: Arc<SpaceLexical>,
         replace: bool,
-        withdrawal: u64,
+        ticket: Option<&OpenTicket<'_>>,
     ) -> Result<Arc<SpaceLexical>, LexicalOpenError> {
         let space = lexical.space;
         confirm_generation(self.dirs.as_ref(), space, lexical.identity())?;
@@ -1500,7 +1566,7 @@ impl LexicalIndexes {
             .resident
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.withdrawal.load(Ordering::Acquire) != withdrawal {
+        if ticket.is_some_and(|ticket| ticket.withdrawn(&resident)) {
             return Err(LexicalOpenError::Withdrawn { space });
         }
         let last_used = self.tick();
