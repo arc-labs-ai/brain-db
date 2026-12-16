@@ -373,6 +373,10 @@ pub enum LexicalOpenError {
     },
     #[error("the lexical index directory for space `{space}` cannot be named: {reason}")]
     Unaddressed { space: SpaceAddress, reason: String },
+    /// A generation was withdrawn from readers while this open was in flight.
+    /// The directory is intact; the same open may be retried.
+    #[error("lexical admission for space `{space}` was withdrawn while its index was opening")]
+    Withdrawn { space: SpaceAddress },
 }
 
 impl LexicalOpenError {
@@ -1519,10 +1523,7 @@ impl LexicalIndexes {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.withdrawal.load(Ordering::Acquire) != withdrawal {
-            return Err(LexicalOpenError::Unaddressed {
-                space,
-                reason: "lexical admission was withdrawn during open".into(),
-            });
+            return Err(LexicalOpenError::Withdrawn { space });
         }
         let last_used = self.tick();
         if let Some(entry) = resident.open.get(&space) {

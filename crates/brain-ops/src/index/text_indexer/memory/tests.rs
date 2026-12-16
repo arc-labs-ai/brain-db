@@ -1480,3 +1480,35 @@ fn closing_a_space_releases_the_cache_and_preserves_files_until_retirement() {
         );
     })
 }
+
+/// An open that raced a generation withdrawal leaves the directory intact, so
+/// the batch is retried rather than parked for a keyed rebuild.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_withdrawn_open_retries_the_checkout_instead_of_requiring_a_rebuild() {
+    use super::PendingCheckout;
+    use crate::index::text_indexer::writers::CheckoutError;
+
+    let space = SpaceAddress::new(NS, home_space());
+    let mut checkout = PendingCheckout::Ready;
+    checkout.failed(
+        space,
+        None,
+        CheckoutError::from(brain_index::LexicalOpenError::Withdrawn { space }),
+    );
+    assert!(
+        matches!(checkout, PendingCheckout::Retry { attempts: 1, .. }),
+        "a withdrawn open is transient"
+    );
+
+    let mut refused = PendingCheckout::Ready;
+    refused.failed(
+        space,
+        None,
+        CheckoutError::from(brain_index::LexicalOpenError::Unaddressed {
+            space,
+            reason: "no generation".into(),
+        }),
+    );
+    assert!(matches!(refused, PendingCheckout::RebuildRequired(_)));
+}

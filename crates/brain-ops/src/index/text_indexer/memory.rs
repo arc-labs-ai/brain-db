@@ -689,7 +689,11 @@ impl PendingCheckout {
             Self::Retry { attempts, .. } => *attempts,
             _ => 0,
         };
-        if matches!(error, CheckoutError::CustodyUnavailable(_)) && attempts < CHECKOUT_RETRIES {
+        let transient = matches!(
+            error,
+            CheckoutError::CustodyUnavailable(_) | CheckoutError::Withdrawn(_)
+        );
+        if transient && attempts < CHECKOUT_RETRIES {
             let delay_ms = (CHECKOUT_RETRY_BASE_MS << attempts).min(CHECKOUT_RETRY_CAP_MS);
             *self = Self::Retry {
                 attempts: attempts + 1,

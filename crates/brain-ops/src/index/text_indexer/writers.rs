@@ -24,6 +24,8 @@ pub enum CheckoutError {
     #[error(transparent)]
     CustodyUnavailable(LexicalOpenError),
     #[error(transparent)]
+    Withdrawn(LexicalOpenError),
+    #[error(transparent)]
     Open(LexicalOpenError),
     #[error("lexical writer admission has a different owner or scope")]
     OwnerMismatch,
@@ -40,6 +42,7 @@ impl From<LexicalOpenError> for CheckoutError {
                 source: LexicalCipherError::Unavailable,
                 ..
             } => Self::CustodyUnavailable(error),
+            LexicalOpenError::Withdrawn { .. } => Self::Withdrawn(error),
             _ => Self::Open(error),
         }
     }
