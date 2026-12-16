@@ -132,6 +132,10 @@ struct Quantity {
     property: String,
     #[serde(default)]
     approximate: bool,
+    /// The role the model files the amount under, with its qualifier label;
+    /// absent for a quantity circumstance.
+    #[serde(default)]
+    role: Option<(String, Option<String>)>,
 }
 
 #[derive(Deserialize)]
@@ -423,7 +427,19 @@ fn compose(case: &Case, prompt: &Value) -> Value {
         );
         let mut circumstances: Vec<_> = row.circumstances.iter()
             .map(|filler| compose_filler(prompt, text, filler)).collect();
+        let mut roles: Vec<_> = row.roles.iter()
+            .map(|filler| compose_filler(prompt, text, filler)).collect();
         for quantity in &row.quantities {
+            if let (Some((slot, label)), QuantitySurface::Quote { quote, .. }) =
+                (&quantity.role, &quantity.surface)
+            {
+                roles.push(compose_filler(prompt, text, &Filler {
+                    slot: slot.clone(),
+                    value: Slot(ValueKind::Literal, quote.clone(), None),
+                    label: label.clone(),
+                }));
+                continue;
+            }
             let literal = match &quantity.surface {
                 QuantitySurface::Quote { quote, .. } => json!({"citation": {"quote": quote}}),
                 QuantitySurface::Value { normalized } => json!({"text": normalized}),
@@ -460,7 +476,7 @@ fn compose(case: &Case, prompt: &Value) -> Value {
             "predicate": {"base_form": row.base_form, "definition": row.definition,
                 "text": written.slice(text).unwrap(), "span": written, "lang": "en",
                 "resolution": resolution},
-            "roles": row.roles.iter().map(|filler| compose_filler(prompt, text, filler)).collect::<Vec<_>>(),
+            "roles": roles,
             "circumstances": circumstances,
             "polarity": row.polarity, "modality": row.modality, "recurrence": row.recurrence,
             "attribution": attribution, "links": [], "nested": false,

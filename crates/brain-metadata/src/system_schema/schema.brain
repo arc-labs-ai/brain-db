@@ -569,9 +569,12 @@ define extractor classifier {
 # time.span cites the original expression in the memory.
 # Chat "I left yesterday." → time.span={start:7,end:16}.
 # Legal filing "Effective May 2026." → time.span={start:10,end:18}.
-# time.value is the normalized EDTF level 1 expression when supported.
+# time.value is the normalized EDTF level 1 expression when supported, or an ISO 8601
+# time of day (Thh:mm[:ss]) for a clock time stated without a date.
 # Clinical note "Admitted April 2, 2026." → time.value="2026-04-02".
 # Legal filing "Effective from May 2026 onward." → time.value="2026-05/..".
+# Chat "Our standup is at 9:30." → time.value="T09:30", time.precision=minute.
+# Sensor "Sampled daily at 06:00 UTC." → time.value="T06:00Z", time.precision=minute.
 # time.precision describes the finest supported unit.
 # Ticket "Deploy April 2, 2026." → time.precision=day.
 # Sensor "Checked at 09:30 UTC." → time.precision=minute.

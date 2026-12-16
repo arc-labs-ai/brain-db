@@ -3,8 +3,8 @@ use thiserror::Error;
 use super::{
     check_count, check_window_failures, sort_ordinals, AdmissionDiagnostic, ComposeDisposition,
     ComposeReceiptRow, ComposeRefusal, ComposeRows, ComposeWindowFailure, DerivationError,
-    DetectFailure, DetectReceipt, DetectionLabelId, DetectionLabels, SchemaGenerationId,
-    StageState, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS,
+    DetectFailure, DetectReceipt, DetectionLabelId, DetectionLabels, LabelGroupKind,
+    SchemaGenerationId, StageState, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS,
 };
 use super::{AnsweredQuestions, AssertionId, FactFieldPath, ProposedTimeUse};
 use crate::nodes::assertion::{MAX_QUANTITIES, MAX_SLOT_SPAN_BYTES};
@@ -70,6 +70,17 @@ impl DetectFindings {
 }
 
 /// Findings grounded in the utterance and its active detection labels.
+///
+/// A span lying wholly inside a time expression or a quantity is a value, never
+/// a referent: an entity-label finding covered by a time-expression or quantity
+/// finding is not kept, whatever either score. A referent whose name contains a
+/// value keeps its entity reading.
+/// - Chat "Standup is at 9:30." with `9:30` scored as a named place and as a
+///   date or time expression → only the time-expression finding.
+/// - Transaction "The invoice was 420 EUR." with `420 EUR` scored as a named
+///   thing and as a quantity → only the quantity finding.
+/// - Sensor "Pump P-7 read 7 kPa." with `Pump P-7` a named thing and `7` a
+///   quantity → both findings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetectedSpans(DetectFindings, Option<DetectFailure>);
 
@@ -86,11 +97,11 @@ impl DetectedSpans {
                 .cmp(&finding_key(right.span, right.label))
                 .then_with(|| right.score.total_cmp(&left.score))
         });
-        let mut findings = Vec::new();
+        let mut checked = Vec::with_capacity(matches.len());
         let mut previous = None;
-        let mut ordinal = 0;
         for DetectedMatch { label, span, score } in matches {
-            let id = SpanId(ordinal);
+            let id =
+                SpanId(u32::try_from(checked.len()).map_err(|_| DerivationError::FindingOrder)?);
             if labels.get(label).is_none() {
                 return Err(DerivationError::UnknownLabel(id));
             }
@@ -101,16 +112,27 @@ impl DetectedSpans {
                 .map_err(|cause| DerivationError::FindingCitation { id, cause })?;
             let key = finding_key(span, label);
             if previous != Some(key) {
-                findings.push(DetectedSpan {
-                    id,
+                checked.push(DetectedMatch { label, span, score });
+                previous = Some(key);
+            }
+        }
+        let values = ValueSpans::new(&checked, labels);
+        let findings: Vec<_> = checked
+            .into_iter()
+            .filter(|found| {
+                labels.kind(found.label) != Some(LabelGroupKind::Entity)
+                    || !values.covers(found.span)
+            })
+            .zip(0u32..)
+            .map(
+                |(DetectedMatch { label, span, score }, ordinal)| DetectedSpan {
+                    id: SpanId(ordinal),
                     label,
                     span,
                     score,
-                });
-                previous = Some(key);
-                ordinal += 1;
-            }
-        }
+                },
+            )
+            .collect();
         Ok(Self(DetectFindings(findings.into_boxed_slice()), None))
     }
 
@@ -140,6 +162,37 @@ impl DetectedSpans {
     #[must_use]
     pub fn into_findings(self) -> DetectFindings {
         self.0
+    }
+}
+
+/// The time-expression and quantity spans of one detection, ordered by start,
+/// each paired with the furthest end reached by it or an earlier span.
+struct ValueSpans(Vec<(u32, u32)>);
+
+impl ValueSpans {
+    fn new(sorted: &[DetectedMatch], labels: &DetectionLabels) -> Self {
+        let mut reach = 0;
+        Self(
+            sorted
+                .iter()
+                .filter(|found| {
+                    matches!(
+                        labels.kind(found.label),
+                        Some(LabelGroupKind::TimeExpression | LabelGroupKind::Quantity)
+                    )
+                })
+                .map(|found| {
+                    reach = reach.max(found.span.end());
+                    (found.span.start(), reach)
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether some value span starts at or before `span` and ends at or after it.
+    fn covers(&self, span: Span) -> bool {
+        let before = self.0.partition_point(|&(start, _)| start <= span.start());
+        before > 0 && self.0[before - 1].1 >= span.end()
     }
 }
 

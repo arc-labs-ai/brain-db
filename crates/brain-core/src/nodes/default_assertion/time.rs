@@ -24,9 +24,14 @@ pub struct AssertionTime {
     span: Option<Span>,
 
     /// The normalized EDTF level 1 value when available, preserving partial and open bounds.
+    /// A clock time stated without a date is an ISO 8601 time of day (`Thh:mm[:ss[.f]]`,
+    /// optional `Z` or offset); it has no position on the timeline, so its bounds stay
+    /// unresolved.
     ///
     /// - Ticket "Deploy on April 2, 2026" → `value=2026-04-02`.
     /// - Clinical note "No fever since May 2026" → `value=2026-05/..`.
+    /// - Chat "Our standup is at 9:30" → `value=T09:30`, `precision=minute`.
+    /// - System event "Backups run nightly 02:00–03:00 UTC" → `value=T02:00Z/T03:00Z`.
     value: Option<Box<str>>,
 
     /// The level of temporal detail supported by the source.

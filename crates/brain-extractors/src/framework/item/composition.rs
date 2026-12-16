@@ -4,6 +4,7 @@ mod schema_validation;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+use brain_core::nodes::assertion::MAX_QUANTITIES;
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AnsweredQuestion, AnsweredQuestions,
     AssertionCandidate, AssertionCandidateParts, AssertionPredicateDef, CandidateAttribution,
@@ -14,8 +15,8 @@ use brain_core::nodes::assertion_derivation::{
     RoleMultiplicity, RoleValueKind, MAX_DERIVATION_CANDIDATES, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::{
-    AssertionKind, AssertionPredicate, AttributionBasis, Modality, Polarity, PredicateResolution,
-    Recurrence, SourceContext, StructuralSlot,
+    AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, Modality, Polarity,
+    PredicateResolution, Recurrence, SourceContext, StructuralSlot,
 };
 use brain_core::time::Span;
 use serde::Deserialize;
@@ -624,6 +625,17 @@ impl Fact {
         let mut roles = Vec::with_capacity(self.roles.len() + 2);
         let mut circumstances = Vec::with_capacity(bound_circumstances.len() + 1);
         let mut occupied = HashSet::new();
+        let mut values = ValueFillers {
+            declared,
+            time: &time,
+            time_span,
+            quantity_room: MAX_QUANTITIES.saturating_sub(
+                bound_circumstances
+                    .iter()
+                    .filter(|(kind, _, _)| is_quantity(kind))
+                    .count(),
+            ),
+        };
         let (mut alternates, paired_values) = resolved_role_spellings(declared, &self.roles);
         for (
             index,
@@ -656,19 +668,33 @@ impl Fact {
                     *text = alternate;
                 }
             }
+            let mut value = match values.type_filler(&role, slot, value) {
+                Typed::Slot(value) => value,
+                Typed::Qualifier(value) => {
+                    roles.push(CandidateRole::Qualifier { label: role, value });
+                    continue;
+                }
+            };
             if let Some(name) = name {
                 let name_path = path.field(Roles).item(index)?.field(Name);
-                let CandidateSlot::Literal {
-                    citation: CandidateCitation::Quote(quote),
-                    ..
-                } = value
-                else {
-                    return Err(name_path.refuse(ComposeReason::MalformedCandidate));
-                };
-                value = CandidateSlot::Entity(
-                    CandidateEntity::named(quote, &name, None)
-                        .map_err(|reason| name_path.refuse(reason))?,
-                );
+                match value {
+                    CandidateSlot::Literal {
+                        citation: CandidateCitation::Quote(quote),
+                        ..
+                    } => {
+                        value = CandidateSlot::Entity(
+                            CandidateEntity::named(quote, &name, None)
+                                .map_err(|reason| name_path.refuse(reason))?,
+                        );
+                    }
+                    // A time or an amount is a value, never a named referent.
+                    CandidateSlot::Time(_) | CandidateSlot::Quantity { .. } => {}
+                    CandidateSlot::Literal { .. }
+                    | CandidateSlot::Entity(_)
+                    | CandidateSlot::Assertion { .. } => {
+                        return Err(name_path.refuse(ComposeReason::MalformedCandidate));
+                    }
+                }
             }
             let field = bind_role(role, value, &mut occupied, slot);
             if matches!(
@@ -725,6 +751,8 @@ impl Fact {
             }
             match circumstance_slot(&kind) {
                 StructuralSlot::Qualifiers => {
+                    let (Typed::Slot(value) | Typed::Qualifier(value)) =
+                        values.type_filler(&kind, StructuralSlot::Qualifiers, value);
                     roles.push(CandidateRole::Qualifier { label: kind, value })
                 }
                 StructuralSlot::Reason => circumstances.push(CandidateRole::Reason {
@@ -864,6 +892,106 @@ fn resolved_role_spellings(
         }
     }
     (alternates, paired)
+}
+
+/// How a role or qualifier filler is stored once its value type is known.
+enum Typed {
+    /// The filler stays in the slot it was proposed for.
+    Slot(CandidateSlot),
+    /// The filler is a time the proposed slot cannot hold; it is kept as a
+    /// qualifier labelled with the proposed role.
+    Qualifier(CandidateSlot),
+}
+
+/// Types the fillers of one fact that are values rather than referents: a time,
+/// date or duration expression, or an amount with its unit, is never grounded
+/// as an entity.
+/// - Ticket "Retry is at 14:00." with object `14:00` and fact time `14:00` →
+///   qualifier `object` holding the fact's typed time.
+/// - Transaction "The invoice was 420 EUR." with object `420 EUR` → a quantity
+///   of 420 with unit `EUR`.
+/// - Sensor "Probe T2 read 37.5 C." with qualifier `reading` = `37.5 C` → a
+///   quantity of 37.5 with unit `C`.
+///
+/// A role the matched user predicate declares keeps the value kinds it declares.
+/// - Clinical note "prescribes cetirizine 5 mg" with `dose: required text` →
+///   `dose` stays the cited text `5 mg`.
+struct ValueFillers<'a> {
+    declared: Option<&'a AssertionPredicateDef>,
+    time: &'a AssertionTime,
+    time_span: Option<Span>,
+    quantity_room: usize,
+}
+
+impl ValueFillers<'_> {
+    /// Whether a declared role for this filler admits `kind`; an undeclared
+    /// filler admits every value kind.
+    fn admits(&self, label: &str, slot: StructuralSlot, kind: &RoleValueKind) -> bool {
+        let mut declared = self.declared.into_iter().flat_map(|definition| {
+            definition.roles.iter().filter(|role| {
+                role.name.as_ref() == label
+                    || (slot != StructuralSlot::Qualifiers && role.structural_slot() == slot)
+            })
+        });
+        let mut matched = false;
+        let admitted = declared.any(|role| {
+            matched = true;
+            role.value_kinds.contains(kind)
+        });
+        admitted || !matched
+    }
+
+    fn type_filler(&mut self, label: &str, slot: StructuralSlot, value: CandidateSlot) -> Typed {
+        let CandidateSlot::Literal {
+            citation: CandidateCitation::Quote(CitationRef::Text(span)),
+            ..
+        } = &value
+        else {
+            return Typed::Slot(value);
+        };
+        if Some(*span) == self.time_span {
+            if !self.admits(label, slot, &RoleValueKind::Time) {
+                return Typed::Slot(value);
+            }
+            let time = ProposedTime::new(
+                self.time.clone(),
+                ProposedTimeUse::Standalone,
+                Some(CitationRef::Text(*span)),
+            );
+            return match time {
+                Ok(time) if slot == StructuralSlot::Qualifiers => {
+                    Typed::Slot(CandidateSlot::Time(Box::new(time)))
+                }
+                Ok(time) => Typed::Qualifier(CandidateSlot::Time(Box::new(time))),
+                Err(_) => Typed::Slot(value),
+            };
+        }
+        let holds_quantity = matches!(
+            slot,
+            StructuralSlot::Object
+                | StructuralSlot::Origin
+                | StructuralSlot::Destination
+                | StructuralSlot::Qualifiers
+        );
+        if !holds_quantity
+            || self.quantity_room == 0
+            || !self.admits(label, slot, &RoleValueKind::Quantity)
+        {
+            return Typed::Slot(value);
+        }
+        let property = if slot == StructuralSlot::Qualifiers {
+            label
+        } else {
+            "quantity"
+        };
+        match fact_quantity::bind(property, &value, None) {
+            Ok(Some(quantity)) => {
+                self.quantity_room -= 1;
+                Typed::Slot(quantity)
+            }
+            _ => Typed::Slot(value),
+        }
+    }
 }
 
 fn is_quantity(kind: &str) -> bool {

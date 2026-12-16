@@ -1104,3 +1104,270 @@ async fn a_subject_named_by_the_composer_projects_statements_in_every_domain_and
         [1, 2, 3]
     );
 }
+
+/// Memories from unrelated domains whose time and amount spans a classifier
+/// also scores under a referent label, with the system schema's prompts.
+const VALUE_MEMORIES: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Our team standup is at 9:30, not 9:00.",
+        &[
+            ("named place", "9:30"),
+            ("date or time expression", "9:30"),
+            ("named place", "9:00"),
+            ("date or time expression", "9:00"),
+        ],
+    ),
+    (
+        "The invoice was 420 EUR.",
+        &[
+            ("named thing or product", "420 EUR"),
+            ("quantity", "420 EUR"),
+        ],
+    ),
+    (
+        "Probe T2 read 37.5 C at 06:15.",
+        &[
+            ("named thing or product", "Probe T2"),
+            ("named thing or product", "37.5 C"),
+            ("quantity", "37.5 C"),
+            ("named place", "06:15"),
+            ("date or time expression", "at 06:15"),
+        ],
+    ),
+];
+
+/// The spans no entity may be minted for, by memory.
+const VALUE_SPANS: &[&str] = &["9:30", "9:00", "420 EUR", "37.5 C", "06:15"];
+
+struct ValueDetections;
+
+impl brain_extractors::ClassifierModel for ValueDetections {
+    fn predict(
+        &self,
+        text: &str,
+        labels: &[&str],
+    ) -> Result<Vec<brain_extractors::ClassifiedSpan>, brain_extractors::ExtractorError> {
+        let Some((_, spans)) = VALUE_MEMORIES.iter().find(|(memory, _)| *memory == text) else {
+            return Ok(Vec::new());
+        };
+        Ok(spans
+            .iter()
+            .filter(|(prompt, _)| labels.contains(prompt))
+            .map(|(prompt, quote)| {
+                let start = text.find(quote).unwrap();
+                brain_extractors::ClassifiedSpan {
+                    label: (*prompt).into(),
+                    text: (*quote).into(),
+                    char_start: start,
+                    char_end: start + quote.len(),
+                    confidence: 0.95,
+                }
+            })
+            .collect())
+    }
+
+    fn version(&self) -> &str {
+        "value-and-referent-detections"
+    }
+}
+
+fn value_fact(quote: &str, roles: Value, time: Value) -> Value {
+    json!({
+        "id": null, "quote": quote,
+        "predicate": {"base_form": "be", "definition": "have a stated value"},
+        "roles": roles, "circumstances": [], "polarity": "positive", "modality": "actual",
+        "recurrence": "recurring", "basis": "stated", "links": [], "time": time,
+        "source": {"who": "unknown creator", "relayed_by": null}
+    })
+}
+
+/// The facts a model composes for each [`VALUE_MEMORIES`] text.
+fn value_facts(text: &str) -> Vec<Value> {
+    let clock = |value: &str, quote: &str| json!({"value": value, "precision": "minute", "anchor": "stated clock time", "quote": quote});
+    let unstated =
+        json!({"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null});
+    match text {
+        "Our team standup is at 9:30, not 9:00." => vec![
+            value_fact(
+                "Our team standup is at 9:30",
+                json!([{"role": "subject", "quote": "Our team standup"},
+                       {"role": "object", "quote": "9:30"}]),
+                clock("T09:30", "9:30"),
+            ),
+            value_fact(
+                "not 9:00",
+                json!([{"role": "subject", "value": "Our team standup"}]),
+                clock("T09:00", "9:00"),
+            ),
+        ],
+        "The invoice was 420 EUR." => vec![value_fact(
+            "The invoice was 420 EUR",
+            json!([{"role": "subject", "quote": "The invoice"},
+                   {"role": "object", "quote": "420 EUR"}]),
+            unstated,
+        )],
+        "Probe T2 read 37.5 C at 06:15." => vec![value_fact(
+            "Probe T2 read 37.5 C at 06:15",
+            json!([{"role": "subject", "quote": "Probe T2"},
+                   {"role": "object", "quote": "37.5 C"}]),
+            clock("T06:15", "06:15"),
+        )],
+        other => panic!("unexpected compose input {other:?}"),
+    }
+}
+
+async fn value_composer() -> Provider {
+    Provider::scripted(|request| {
+        let parts: Vec<Value> = request["messages"]
+            .as_array()?
+            .iter()
+            .filter_map(|message| serde_json::from_str(message["content"].as_str()?).ok())
+            .collect();
+        let text = parts.iter().find(|part| part["sentences"].is_array())?["text"].as_str()?;
+        let task = parts.iter().find(|part| part["instruction"].is_string())?;
+        let facts = if task["target_mentions"].is_array() {
+            Vec::new()
+        } else {
+            value_facts(text)
+        };
+        Some(json!({"assertions": facts}))
+    })
+    .await
+}
+
+async fn boot_values(data: &Path, provider: &Provider) -> Server {
+    support_harness::install_multi_namespace_bounds();
+    support_harness::start_with_statement_vectors_and_provider(
+        data,
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+        &[support_compose::provider_key(NAMESPACE, provider)],
+        |cfg| {
+            cfg.retrieval.query_embed_hedge_ms = 0;
+            cfg.workers.extractor.interval_ms = 50;
+        },
+        |spawn| spawn.with_fixture_classifier(Arc::new(ValueDetections)),
+    )
+    .await
+}
+
+async fn inspect_values(
+    client: &mut Client,
+    memory: u128,
+) -> brain_protocol::MemoryInspectResponse {
+    let request = RequestBody::MemoryInspect(brain_protocol::MemoryInspectRequest {
+        memory_id: memory,
+        section_limit: None,
+        as_of: None,
+        include: Vec::new(),
+        act_as: PEOPLE.act_as(SUBJECT),
+        trace: true,
+        limit: None,
+        cursors: None,
+    });
+    match client.call(request).await {
+        (_, ResponseBody::MemoryInspect(view)) => *view,
+        (opcode, body) => panic!("MEMORY_INSPECT failed: opcode={opcode} {body:?}"),
+    }
+}
+
+/// What a memory's derivation stored: its assertion rows and its entities.
+fn stored_values(
+    view: &brain_protocol::MemoryInspectResponse,
+) -> (
+    Vec<brain_protocol::ops::assertion_read::AssertionInspectRow>,
+    Vec<Option<String>>,
+) {
+    let rows = view
+        .assertion_inspect
+        .as_ref()
+        .expect("traced assertions")
+        .assertions()
+        .to_vec();
+    let entities = view
+        .entities
+        .iter()
+        .flat_map(|section| &section.rows)
+        .map(|entity| entity.name.clone())
+        .collect();
+    (rows, entities)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clock_times_and_amounts_are_stored_as_values_and_never_become_entities() {
+    use brain_protocol::ops::assertion_read::AssertionValueView;
+
+    let _harness = HARNESS.lock().await;
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let provider = value_composer().await;
+    let server = boot_values(data.path(), &provider).await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(PEOPLE, SUBJECT).await;
+    let texts: Vec<&str> = VALUE_MEMORIES.iter().map(|(text, _)| *text).collect();
+    let memories = write(&server, &mut client, PEOPLE, &texts).await;
+
+    let mut before = Vec::new();
+    for (&memory, text) in memories.iter().zip(&texts) {
+        let view = inspect_values(&mut client, memory).await;
+        let (rows, entities) = stored_values(&view);
+        assert!(!rows.is_empty(), "{text}: {view:?}");
+        for name in entities.iter().flatten() {
+            assert!(
+                !VALUE_SPANS.contains(&name.as_str()),
+                "{text}: entity minted for the value {name:?}"
+            );
+        }
+        let mut times = Vec::new();
+        let mut quantities = Vec::new();
+        for filler in rows
+            .iter()
+            .flat_map(|row| row.roles().iter().chain(row.circumstances()))
+        {
+            match &filler.value {
+                AssertionValueView::Entity {
+                    text: Some(name), ..
+                } => assert!(
+                    !VALUE_SPANS.contains(&name.as_ref()),
+                    "{text}: {name} grounded as an entity"
+                ),
+                AssertionValueView::Literal(literal) => assert!(
+                    !VALUE_SPANS.contains(&literal.as_ref()),
+                    "{text}: {literal} stored untyped"
+                ),
+                AssertionValueView::Time(time) => {
+                    if let Some(value) = &time.value {
+                        times.push((value.to_string(), time.precision));
+                    }
+                }
+                AssertionValueView::Quantity(quantity) => quantities.push(quantity.clone()),
+                _ => {}
+            }
+        }
+        let minute = brain_core::time::TimePrecision::Minute;
+        match *text {
+            "Our team standup is at 9:30, not 9:00." => {
+                assert!(times.contains(&("T09:30".into(), minute)), "{times:?}");
+                assert!(times.contains(&("T09:00".into(), minute)), "{times:?}");
+            }
+            "Probe T2 read 37.5 C at 06:15." => {
+                assert!(times.contains(&("T06:15".into(), minute)), "{times:?}");
+                assert_eq!(quantities.len(), 1, "{rows:?}");
+                // The named probe is still a referent.
+                client.extracted_entity(PEOPLE, "Probe T2").await;
+            }
+            _ => assert_eq!(quantities.len(), 1, "{text}: {rows:?}"),
+        }
+        before.push((rows, entities));
+    }
+
+    // A restart replays the same assertions and entities.
+    drop(client);
+    server.stop().await;
+    let server = boot_values(data.path(), &provider).await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    for (memory, expected) in memories.iter().zip(&before) {
+        let view = inspect_values(&mut client, *memory).await;
+        assert_eq!(&stored_values(&view), expected);
+    }
+    drop(client);
+    server.stop().await;
+}

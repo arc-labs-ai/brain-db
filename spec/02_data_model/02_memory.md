@@ -134,7 +134,7 @@ entity identity can remain a literal with a recorded downgrade.
 | Circumstance | Meaning and allowed values |
 |---|---|
 | `location` | Physical or logical place, as entity or literal. |
-| `time` | At most one typed time value. The expression's `text` and `span` cite the utterance. The value retains EDTF, `precision`, `zone`, `approximate` and an optional assertion `anchor` with a relation and optional offset. Write-time facts also retain the precision label and the source of the temporal anchor in `explanation`. `UnknownWithinRange` marks a fact bounded by a time interval. |
+| `time` | At most one typed time value. The expression's `text` and `span` cite the utterance. The value retains EDTF (or an ISO 8601 time of day such as `T09:30` for a clock time stated without a date, whose bounds stay unresolved), `precision`, `zone`, `approximate` and an optional assertion `anchor` with a relation and optional offset. Write-time facts also retain the precision label and the source of the temporal anchor in `explanation`. `UnknownWithinRange` marks a fact bounded by a time interval. |
 | `reason` | Cause or purpose, as a literal or assertion with an optional `purpose` flag. |
 | `manner` | Means or manner, as literal text. |
 | `condition` | When the proposition applies, as a literal or assertion. |
