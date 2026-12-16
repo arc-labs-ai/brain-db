@@ -17545,8 +17545,8 @@ mod registry_refresh_tests {
             tempdir.path(),
             Arc::new(ZeroDispatcher) as Arc<dyn Dispatcher>,
         );
-        // The store the sweep reaches, not the shard store.
-        let metadata = fx.tenant.clone();
+        // The shard-level store the live registry is materialised from.
+        let metadata = fx.shard.clone();
         let executor = fx.executor;
 
         let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
@@ -17628,8 +17628,8 @@ mod registry_refresh_tests {
             tempdir.path(),
             Arc::new(ZeroDispatcher) as Arc<dyn Dispatcher>,
         );
-        // The store the sweep reaches, not the shard store.
-        let metadata = fx.tenant.clone();
+        // The shard-level store the live registry is materialised from.
+        let metadata = fx.shard.clone();
         let executor = fx.executor;
 
         let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));

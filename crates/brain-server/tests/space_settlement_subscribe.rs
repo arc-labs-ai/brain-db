@@ -28,14 +28,16 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+mod support_compose;
 mod support_derived;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
 use support_derived::{active_records, read_one_frame, Client, Space, FLAG_EOS};
 use support_harness::{
     install_multi_namespace_bounds, is_subscription_opener, operation_frame_body,
-    operation_payload, start_with_real_keystore, start_with_statement_vectors, KeywordDispatcher,
-    Server,
+    operation_payload, start_with_real_keystore, KeywordDispatcher, Server,
 };
 
 const TARGET: Space = Space::new("test", "lifecycle");
@@ -277,6 +279,25 @@ async fn create(server: &Server, spaces: &[Space]) {
     }
 }
 
+/// Declare the extraction fixture schema in `space`, so its writes derive
+/// entities and facts.
+async fn declare_extraction(server: &Server, space: Space) {
+    let token = server.mint_with_may_act(
+        "svc",
+        space.id(),
+        bits::ACT_AS | support_compose::GRANT,
+        vec![space.namespace.into()],
+    );
+    let mut provisioner = Client::connect_with_token(server, &token).await;
+    let (_, declared) = provisioner
+        .call(support_compose::declare(
+            space.namespace,
+            space.act_as("provisioner"),
+        ))
+        .await;
+    support_compose::assert_declared(&declared);
+}
+
 async fn encode(server: &Server, space: Space, text: &str) -> u64 {
     let token = server.mint_with_may_act(
         "svc",
@@ -310,8 +331,11 @@ async fn encode(server: &Server, space: Space, text: &str) -> u64 {
 async fn subscribe_delivers_every_stage_for_other_principals_writes() {
     install_multi_namespace_bounds();
     let dir = tempfile::tempdir().expect("fixture directory");
-    let server = start_with_statement_vectors(
+    let provider = support_compose::composer().await;
+    let server = support_compose::start_with_statement_vectors(
         dir.path(),
+        &[TARGET.namespace, FOREIGN.namespace],
+        &provider,
         KeywordDispatcher::new(&[("johnson", 0), ("smith", 1)], [7; 16]),
         |config| {
             config.statement_vectors.batch_size = 4;
@@ -320,6 +344,7 @@ async fn subscribe_delivers_every_stage_for_other_principals_writes() {
     )
     .await;
     create(&server, &[TARGET, SIBLING, FOREIGN]).await;
+    declare_extraction(&server, TARGET).await;
     let mut reader = Peer::direct(&server, TARGET, bits::RECALL).await;
     let mut sibling = Peer::direct(&server, SIBLING, bits::RECALL).await;
     let mut foreign = Peer::direct(&server, FOREIGN, bits::RECALL).await;

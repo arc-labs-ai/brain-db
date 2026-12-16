@@ -418,6 +418,9 @@ impl SpaceSchemaDecls {
                 let decl = RelationTypeDecl::from_definition(name.clone(), definition)?;
                 insert_unique(&mut self.relation_types, name, decl)
             }
+            SchemaItem::Extractor(_) | SchemaItem::Kind(_) => {
+                Err(unsupported_item(name.namespace(), name.local_name()))
+            }
             _ => Err(SpaceSchemaInvalid::Name {
                 name: name.to_string(),
                 reason: "does not name its declaration".into(),

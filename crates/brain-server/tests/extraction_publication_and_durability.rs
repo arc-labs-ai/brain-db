@@ -1,15 +1,15 @@
 //! Extractor lifecycle exit integration test.
 //!
 //! Exercises the extractor lifecycle end-to-end on a created space:
-//! - System schema seeds `brain.entity_mentions`, `brain.classifier`,
-//!   `brain.llm_predicate`.
-//! - ENCODE a memory whose text matches the pattern extractor's
-//!   initials regex (`A. Cooper`), the one form that tier still carries.
+//! - System schema seeds the `brain.classifier` and `brain.llm_predicate`
+//!   stages; the space declares the extraction fixture schema.
+//! - ENCODE memories naming an initials-form person (`A. Cooper`), which the
+//!   fixture detector finds and the fixture composer cites in a fact.
 //! - Extraction is async: the per-shard worker drains the space's queue
 //!   through the space owner, so the test polls the space's own reads until
 //!   both memories are derived, and only then shuts down.
 //! - Verify each memory's derivation attributes at least one entity to it and
-//!   the pattern tier's names are the space's entities.
+//!   the detected names are the space's entities.
 //! - After shutdown, verify the WAL carries exactly one extraction derivation
 //!   record per memory: the space derivation is the durable record that an
 //!   extraction committed.
@@ -36,9 +36,11 @@ use tokio::net::TcpStream;
 
 use brain_server::config;
 
+mod support_compose;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
-use support_harness::start_with_real_keystore;
 use tempfile::TempDir;
 
 const FLAG_EOS: u8 = 1 << 7;
@@ -182,6 +184,8 @@ impl Client {
             (_, ResponseBody::SpaceCreate(created)) => assert!(created.created),
             (opcode, other) => panic!("SPACE_CREATE failed: opcode={opcode} {other:?}"),
         }
+        let (_, declared) = self.call(support_compose::declare("test", None)).await;
+        support_compose::assert_declared(&declared);
     }
 
     async fn encode(&mut self, text: &str) -> u128 {
@@ -327,7 +331,15 @@ fn wal_extractions(data_dir: &Path) -> BTreeMap<u128, usize> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn encode_dispatches_builtin_extractors_and_derives_the_space_graph() {
     let data_dir = TempDir::new().expect("tmp");
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let provider = support_compose::composer().await;
+    let server = support_compose::start(
+        data_dir.path(),
+        "test",
+        &provider,
+        support_harness::stub_dispatcher(),
+        |spawn| spawn,
+    )
+    .await;
     let mut stream = TcpStream::connect(server.data_plane_addr)
         .await
         .expect("connect");
@@ -338,8 +350,7 @@ async fn encode_dispatches_builtin_extractors_and_derives_the_space_graph() {
     };
     client.create_space().await;
 
-    // 1. ENCODE a memory whose text matches the pattern extractor's
-    //    initials regex, then a second one.
+    // 1. ENCODE a memory naming an initials-form person, then a second one.
     let memory1 = client
         .encode("A. Cooper attended the planning session")
         .await;
@@ -352,10 +363,10 @@ async fn encode_dispatches_builtin_extractors_and_derives_the_space_graph() {
     let counts = client.wait_for_derivations(&[memory1, memory2]).await;
     assert!(
         counts.values().all(|count| *count >= 1),
-        "the pattern tier surfaces at least one entity per memory: {counts:?}"
+        "extraction surfaces at least one entity per memory: {counts:?}"
     );
 
-    // 3. The pattern tier's names are the space's entities.
+    // 3. The detected names are the space's entities.
     let names = client.entity_names().await;
     for expected in ["A. Cooper", "B. Smith"] {
         assert!(

@@ -2,7 +2,8 @@
 //!
 //! A caller with a space declares schema at `scope = space`, and a space
 //! schema holds no extractor: an `llm` extractor block uploaded there is
-//! refused, and EXTRACTOR_LIST names only the system's built-in extractors.
+//! refused as a validation error naming it, nothing is activated, and
+//! EXTRACTOR_LIST names only the system's built-in extractors.
 //! The same block at `scope = namespace` is refused for a space caller.
 
 #![cfg(target_os = "linux")]
@@ -153,23 +154,37 @@ async fn a_space_schema_refuses_an_llm_extractor() {
     let (opcode, body) = round_trip(&mut client, 1, create).await;
     assert_eq!(opcode, Opcode::SpaceCreateResp.as_u16(), "{body:?}");
 
-    for (stream_id, scope) in [
-        (3, brain_protocol::SchemaScope::Space),
-        (5, brain_protocol::SchemaScope::Namespace),
-    ] {
-        let (opcode, body) = round_trip(
-            &mut client,
-            stream_id,
-            upload_request(USER_LLM_SCHEMA, scope),
-        )
-        .await;
-        assert_eq!(opcode, Opcode::Error.as_u16(), "{scope:?}: {body:?}");
-        match body {
-            ResponseBody::Error(error) => {
-                assert_eq!(error.code, ErrorCodeWire::InvalidArgument, "{error:?}");
-            }
-            other => panic!("expected an error frame, got {other:?}"),
+    let (opcode, body) = round_trip(
+        &mut client,
+        3,
+        upload_request(USER_LLM_SCHEMA, brain_protocol::SchemaScope::Space),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::SchemaUploadResp.as_u16(), "{body:?}");
+    let ResponseBody::SchemaUpload(upload) = body else {
+        panic!("expected a schema upload answer, got {body:?}");
+    };
+    assert_eq!(upload.schema_version, 0, "nothing is activated: {upload:?}");
+    assert!(
+        upload.validation_errors.iter().any(|error| {
+            error.message.contains("test:llm_prefs")
+                && error.message.contains("outside the exact-space vocabulary")
+        }),
+        "the space schema refuses the extractor by name: {upload:?}"
+    );
+
+    let (opcode, body) = round_trip(
+        &mut client,
+        5,
+        upload_request(USER_LLM_SCHEMA, brain_protocol::SchemaScope::Namespace),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::Error.as_u16(), "Namespace: {body:?}");
+    match body {
+        ResponseBody::Error(error) => {
+            assert_eq!(error.code, ErrorCodeWire::InvalidArgument, "{error:?}");
         }
+        other => panic!("expected an error frame, got {other:?}"),
     }
 
     let (opcode, body) = round_trip(

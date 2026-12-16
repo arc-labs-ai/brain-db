@@ -3039,7 +3039,7 @@ struct SiblingEvidence {
     space_id: [u8; 16],
     generation: [u8; 16],
     receipt_request_digest: [u8; 32],
-    receipt_operation_time: u64,
+    receipt_ingested_at: u64,
     row_digest: [u8; 32],
     vector_name: String,
     vector_digest: [u8; 32],
@@ -3197,7 +3197,7 @@ impl SiblingEvidence {
             space_id: *identity.space().0.as_bytes(),
             generation: *identity.generation().as_bytes(),
             receipt_request_digest: *receipt.request_digest(),
-            receipt_operation_time: receipt.operation_time_unix_nanos(),
+            receipt_ingested_at: receipt.ingested_at(),
             row_digest,
             vector_name: frame
                 .file_name()

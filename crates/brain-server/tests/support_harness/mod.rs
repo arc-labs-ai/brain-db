@@ -509,6 +509,33 @@ pub async fn start_with_statement_vectors(
     dispatcher: Arc<dyn Dispatcher>,
     configure: impl Fn(&mut config::Config),
 ) -> Server {
+    start_statement_vector_shard(data_dir, dispatcher, configure, None, |spawn| spawn).await
+}
+
+/// [`start_with_statement_vectors`] with each of `keys` registered for its
+/// namespace and `spawn` applied to the resolved shard configuration.
+pub async fn start_with_statement_vectors_and_provider(
+    data_dir: &Path,
+    dispatcher: Arc<dyn Dispatcher>,
+    keys: &[ProviderKey<'_>],
+    configure: impl Fn(&mut config::Config),
+    spawn: impl Fn(ShardSpawnConfig) -> ShardSpawnConfig,
+) -> Server {
+    let ring = Arc::new(brain_crypto::load_or_create(data_dir).expect("sealing key"));
+    for key in keys {
+        register_provider_key(data_dir, &ring, ProviderKey { ..*key });
+    }
+    let credentials = Arc::new(ShardCredentials::new(ring));
+    start_statement_vector_shard(data_dir, dispatcher, configure, Some(credentials), spawn).await
+}
+
+async fn start_statement_vector_shard(
+    data_dir: &Path,
+    dispatcher: Arc<dyn Dispatcher>,
+    configure: impl Fn(&mut config::Config),
+    credentials: Option<Arc<ShardCredentials>>,
+    spawn_with: impl Fn(ShardSpawnConfig) -> ShardSpawnConfig,
+) -> Server {
     let sources = real_key_sources(data_dir);
     let mut cfg = config::Config::for_tests();
     cfg.storage.data_dir = data_dir.to_path_buf();
@@ -521,7 +548,7 @@ pub async fn start_with_statement_vectors(
             dispatcher.clone(),
             Arc::new(brain_embed::CueCache::disabled()),
             None,
-            None,
+            credentials.clone(),
             Some(sources.clone() as Arc<dyn brain_planner::executor::context::NamespaceKeySources>),
             brain_server::shard::ShardClassifier::default(),
         );
@@ -533,13 +560,13 @@ pub async fn start_with_statement_vectors(
             brain_server::shard::requests_in_flight_for(&spawn),
         )
         .max_resident();
-        spawn.with_statement_vector_deployment(
+        spawn_with(spawn.with_statement_vector_deployment(
             &deployment,
             Vec::new(),
             Vec::new(),
             cfg.hnsw.pending_capacity.get(),
             max_resident,
-        )
+        ))
     })
     .await
 }

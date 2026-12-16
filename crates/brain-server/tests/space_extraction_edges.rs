@@ -1,9 +1,10 @@
 //! Edge cases of extraction into a created space, over the wire.
 //!
 //! A service principal drives each space through `act_as` with a non-empty
-//! subject, as the hosted gateway does. The model-free tiers run: the pattern
-//! tier lifts initial-form names (`A. Johnson`) as entities and the temporal
-//! tier files a dated Event about the memory.
+//! subject, as the hosted gateway does. Each created space declares the
+//! extraction fixture schema: the detector finds initials-form names
+//! (`A. Johnson`) as `Person` referents and the composer files one dated fact
+//! citing them per sentence.
 
 #![cfg(target_os = "linux")]
 
@@ -32,9 +33,13 @@ use tokio::net::TcpStream;
 
 use brain_server::config;
 
+mod support_compose;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
-use support_harness::{start_with_real_keystore, start_with_real_keystore_drain_disabled};
+use support_extraction_provider::Provider;
+use support_harness::Server;
 
 const FLAG_EOS: u8 = 1 << 7;
 const NAMESPACE: &str = "tenant_extraction_edges";
@@ -148,7 +153,7 @@ impl Client {
         let token = server.mint_with_may_act(
             "svc",
             *uuid::Uuid::now_v7().as_bytes(),
-            bits::ACT_AS | bits::STANDARD_SPACE,
+            bits::ACT_AS | support_compose::GRANT,
             vec![NAMESPACE.to_owned()],
         );
         let mut stream = TcpStream::connect(server.data_plane_addr)
@@ -220,6 +225,10 @@ impl Client {
             }
             (opcode, other) => panic!("SPACE_CREATE {space} failed: opcode={opcode} {other:?}"),
         }
+        let (_, declared) = self
+            .call(support_compose::declare(NAMESPACE, act_as(space)))
+            .await;
+        support_compose::assert_declared(&declared);
     }
 
     async fn encode_as(
@@ -516,11 +525,33 @@ fn counts_of<'a>(pairs: &[(&'a str, u32)]) -> BTreeMap<&'a str, u32> {
     pairs.iter().copied().collect()
 }
 
+/// Boot one shard that extracts with the fixture detector and composer, its
+/// queues drained or left undrained. The provider answers for as long as the
+/// returned handle lives.
+async fn boot(data_dir: &Path, drain: bool) -> (Server, Provider) {
+    let provider = support_compose::composer().await;
+    let server = support_compose::start(
+        data_dir,
+        NAMESPACE,
+        &provider,
+        support_harness::stub_dispatcher(),
+        move |spawn| {
+            if drain {
+                spawn
+            } else {
+                spawn.with_fixture_extractor_drain_disabled()
+            }
+        },
+    )
+    .await;
+    (server, provider)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forgotten_before_drain_settles_stale() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let (forgotten, kept) = {
-        let server = start_with_real_keystore_drain_disabled(data_dir.path()).await;
+        let (server, _provider) = boot(data_dir.path(), false).await;
         let mut svc = Client::connect(&server).await;
         svc.create_space(TARGET).await;
         let forgotten = svc
@@ -541,7 +572,7 @@ async fn forgotten_before_drain_settles_stale() {
         "the backlog survives the drain-less boot"
     );
 
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let (server, _provider) = boot(data_dir.path(), true).await;
     let mut svc = Client::connect(&server).await;
     let listed = svc.wait_for_names(TARGET, &["F. Kept", "G. Stays"]).await;
     assert_eq!(
@@ -571,7 +602,7 @@ async fn forgotten_before_drain_settles_stale() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shared_names_converge_across_memories() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let (server, _provider) = boot(data_dir.path(), true).await;
     let mut svc = Client::connect(&server).await;
     svc.create_space(TARGET).await;
     let memories = [
@@ -596,7 +627,7 @@ async fn shared_names_converge_across_memories() {
     for memory in memories {
         assert!(
             cited.contains(&memory_bytes(memory)),
-            "every memory's dated Event is filed: {statements:?}"
+            "every memory's dated fact is filed: {statements:?}"
         );
     }
     drop(svc);
@@ -613,7 +644,7 @@ async fn shared_names_converge_across_memories() {
 async fn two_pending_spaces_drain_in_isolation() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let (target_memory, sibling_memory) = {
-        let server = start_with_real_keystore_drain_disabled(data_dir.path()).await;
+        let (server, _provider) = boot(data_dir.path(), false).await;
         let mut svc = Client::connect(&server).await;
         svc.create_space(TARGET).await;
         svc.create_space(SIBLING).await;
@@ -630,7 +661,7 @@ async fn two_pending_spaces_drain_in_isolation() {
     assert_eq!(queued(&active_records(data_dir.path(), TARGET).1), 1);
     assert_eq!(queued(&active_records(data_dir.path(), SIBLING).1), 1);
 
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let (server, _provider) = boot(data_dir.path(), true).await;
     let mut svc = Client::connect(&server).await;
     let target = svc.wait_for_names(TARGET, &["H. Alpha", "L. Shared"]).await;
     let sibling = svc
@@ -671,7 +702,7 @@ async fn two_pending_spaces_drain_in_isolation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transaction_members_extract_after_commit_only() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let (server, _provider) = boot(data_dir.path(), true).await;
     let mut svc = Client::connect(&server).await;
     svc.create_space(TARGET).await;
     // A transaction is settled under the identity of the connection that ends
@@ -776,7 +807,7 @@ async fn transaction_members_extract_after_commit_only() {
 async fn subjectless_delegated_encode_is_refused_and_named_sentinel_drains() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let sentinel = {
-        let server = start_with_real_keystore_drain_disabled(data_dir.path()).await;
+        let (server, _provider) = boot(data_dir.path(), false).await;
         let mut svc = Client::connect(&server).await;
         svc.create_space(TARGET).await;
         let (_, response) = svc
@@ -826,7 +857,7 @@ async fn subjectless_delegated_encode_is_refused_and_named_sentinel_drains() {
     }
     assert_eq!(queued(&records), 1, "only the named sentinel is queued");
 
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let (server, _provider) = boot(data_dir.path(), true).await;
     let mut svc = Client::connect(&server).await;
     let listed = svc.wait_for_names(TARGET, &["W. Sentinel"]).await;
     assert_eq!(
@@ -857,7 +888,7 @@ async fn restart_mid_backlog_drains_each_memory_once() {
         "C. Brown wrote to D. White on 2024-03-04.",
     ];
     let memories = {
-        let server = start_with_real_keystore_drain_disabled(data_dir.path()).await;
+        let (server, _provider) = boot(data_dir.path(), false).await;
         let mut svc = Client::connect(&server).await;
         svc.create_space(TARGET).await;
         let mut memories = Vec::new();
@@ -882,7 +913,7 @@ async fn restart_mid_backlog_drains_each_memory_once() {
         ("C. Brown", 2),
         ("D. White", 1),
     ]);
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let (server, _provider) = boot(data_dir.path(), true).await;
     let mut svc = Client::connect(&server).await;
     let drained = svc.wait_for_counts(TARGET, &expected).await;
     let drained_statements = svc.statements(TARGET).await.len();
@@ -897,7 +928,7 @@ async fn restart_mid_backlog_drains_each_memory_once() {
     let once: BTreeMap<u128, usize> = memories.iter().map(|memory| (*memory, 1)).collect();
     assert_eq!(wal, once, "one derivation record per memory");
 
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let (server, _provider) = boot(data_dir.path(), true).await;
     let mut svc = Client::connect(&server).await;
     assert_eq!(
         svc.entities(TARGET).await,
@@ -912,7 +943,7 @@ async fn restart_mid_backlog_drains_each_memory_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn space_encode_promises_edge_and_extraction_stages() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let (server, _provider) = boot(data_dir.path(), true).await;
     let mut svc = Client::connect(&server).await;
     svc.create_space(TARGET).await;
     let response = svc
@@ -939,7 +970,7 @@ async fn space_encode_promises_edge_and_extraction_stages() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn boundary_texts_settle_without_wedging_the_queue() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let (server, _provider) = boot(data_dir.path(), true).await;
     let mut svc = Client::connect(&server).await;
     svc.create_space(TARGET).await;
 

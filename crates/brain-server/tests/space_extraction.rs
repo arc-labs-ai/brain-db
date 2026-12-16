@@ -7,10 +7,10 @@
 //! graph and statement reads answer from it. A sibling space sees none of it.
 //!
 //! The caller is a service principal driving each space through `act_as` on
-//! behalf of a named end user, which is how the hosted gateway writes. The
-//! model-free tiers run: the pattern tier lifts initials-form names
-//! (`A. Johnson`) as entities and the temporal tier files a dated Event about
-//! the memory.
+//! behalf of a named end user, which is how the hosted gateway writes. Each
+//! created space declares the extraction fixture schema: the detector finds
+//! initials-form names (`A. Johnson`) as `Person` referents and the composer
+//! files one dated fact citing them.
 
 #![cfg(target_os = "linux")]
 
@@ -38,17 +38,20 @@ use tokio::net::TcpStream;
 
 use brain_server::config;
 
+mod support_compose;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 pub mod support_harness;
 
-use support_harness::{start_with_real_keystore, start_with_real_keystore_drain_disabled};
+use support_extraction_provider::Provider;
+use support_harness::Server;
 
 const FLAG_EOS: u8 = 1 << 7;
 const NAMESPACE: &str = "tenant_space_extraction";
 const SUBJECT: &str = "end-user-1";
 pub const TARGET: &str = "space-target";
 pub const SIBLING: &str = "space-sibling";
-const TEXT: &str = "A. Johnson met B. Smith at Acme Corporation on 2024-03-01.";
-const PERSON: u32 = 1;
+const TEXT: &str = "A. Johnson met B. Smith at Acme Corporation on 2024-03-01T09:00:00Z.";
 const POLL_DEADLINE: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -151,7 +154,7 @@ impl Client {
         let token = server.mint_with_may_act(
             "svc",
             *uuid::Uuid::now_v7().as_bytes(),
-            bits::ACT_AS | bits::STANDARD_SPACE,
+            bits::ACT_AS | support_compose::GRANT,
             vec![NAMESPACE.to_owned()],
         );
         let mut stream = TcpStream::connect(server.data_plane_addr)
@@ -212,6 +215,30 @@ impl Client {
                 assert!(response.created, "SPACE_CREATE publishes {space}");
             }
             (opcode, other) => panic!("SPACE_CREATE {space} failed: opcode={opcode} {other:?}"),
+        }
+        let (_, declared) = self
+            .call(support_compose::declare(NAMESPACE, act_as(space)))
+            .await;
+        support_compose::assert_declared(&declared);
+    }
+
+    /// The id of the `Person` type the space's schema declares.
+    async fn person_type(&mut self, space: &str) -> u32 {
+        match self
+            .call(RequestBody::EntityTypeList(EntityTypeListRequest {
+                act_as: act_as(space),
+            }))
+            .await
+        {
+            (_, ResponseBody::EntityTypeList(frame)) => {
+                frame
+                    .items
+                    .iter()
+                    .find(|item| item.type_qname == format!("{NAMESPACE}:Person"))
+                    .unwrap_or_else(|| panic!("{space} declares Person: {:?}", frame.items))
+                    .entity_type_id
+            }
+            (opcode, body) => panic!("ENTITY_TYPE_LIST failed: opcode={opcode} {body:?}"),
         }
     }
 
@@ -504,10 +531,31 @@ async fn extract_once(svc: &mut Client) -> (EncodeResponse, ExtractedView) {
     (response, extracted_view(svc, TARGET).await)
 }
 
+/// Boot one shard that extracts with the fixture detector and composer. The
+/// provider answers for as long as the returned handle lives.
+async fn boot(data_dir: &Path, drain: bool) -> (Server, Provider) {
+    let provider = support_compose::composer().await;
+    let server = support_compose::start(
+        data_dir,
+        NAMESPACE,
+        &provider,
+        support_harness::stub_dispatcher(),
+        move |spawn| {
+            if drain {
+                spawn
+            } else {
+                spawn.with_fixture_extractor_drain_disabled()
+            }
+        },
+    )
+    .await;
+    (server, provider)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn extraction_fills_the_space_graph() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let (server, _provider) = boot(data_dir.path(), true).await;
     let mut svc = Client::connect(&server).await;
     let (encoded, view) = extract_once(&mut svc).await;
     let memory = encoded.memory_id;
@@ -515,7 +563,7 @@ async fn extraction_fills_the_space_graph() {
     let names: Vec<&str> = view.entities.iter().map(|e| e.name.as_str()).collect();
     assert!(
         names.contains(&"A. Johnson") && names.contains(&"B. Smith"),
-        "the pattern tier's names are the space's entities: {names:?}"
+        "the detected names are the space's entities: {names:?}"
     );
     let mut listed_ids: Vec<[u8; 16]> = view.entities.iter().map(|e| e.id).collect();
     listed_ids.sort();
@@ -528,7 +576,7 @@ async fn extraction_fills_the_space_graph() {
     let event = statements
         .iter()
         .find(|statement| evidence_of(statement) == vec![memory_bytes(memory)])
-        .expect("the temporal tier's Event cites the memory");
+        .expect("the composed dated fact cites the memory");
     assert_ne!(event.event_at_unix_nanos, 0, "the Event carries its time");
 
     assert!(
@@ -576,14 +624,15 @@ async fn extraction_fills_the_space_graph() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn entity_create_agrees_with_entity_list() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let (server, _provider) = boot(data_dir.path(), true).await;
     let mut svc = Client::connect(&server).await;
     svc.create_space(TARGET).await;
     svc.create_space(SIBLING).await;
 
+    let person = svc.person_type(TARGET).await;
     let key = Some(*uuid::Uuid::now_v7().as_bytes());
     let request = RequestBody::EntityCreate(EntityCreateRequest {
-        entity_type_id: PERSON,
+        entity_type_id: person,
         canonical_name: "Dana Whitfield".into(),
         aliases: Vec::new(),
         attributes_blob: Vec::new(),
@@ -605,7 +654,7 @@ async fn entity_create_agrees_with_entity_list() {
         dana.id, created.entity_id,
         "ENTITY_LIST reports the created id"
     );
-    assert_eq!(dana.type_id, PERSON);
+    assert_eq!(dana.type_id, person);
 
     let (opcode, repeated) = svc.call_keyed(request, key).await;
     assert_eq!(opcode, Opcode::Error.as_u16());
@@ -633,7 +682,7 @@ async fn entity_create_agrees_with_entity_list() {
 async fn extracted_graph_survives_restart() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let before = {
-        let server = start_with_real_keystore(data_dir.path()).await;
+        let (server, _provider) = boot(data_dir.path(), true).await;
         let mut svc = Client::connect(&server).await;
         let (_, view) = extract_once(&mut svc).await;
         drop(svc);
@@ -641,7 +690,7 @@ async fn extracted_graph_survives_restart() {
         view
     };
 
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let (server, _provider) = boot(data_dir.path(), true).await;
     let mut svc = Client::connect(&server).await;
     let after = extracted_view(&mut svc, TARGET).await;
     assert_eq!(
@@ -656,7 +705,7 @@ async fn extracted_graph_survives_restart() {
 async fn derivation_replays_from_wal() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let memory = {
-        let server = start_with_real_keystore_drain_disabled(data_dir.path()).await;
+        let (server, _provider) = boot(data_dir.path(), false).await;
         let mut svc = Client::connect(&server).await;
         svc.create_space(TARGET).await;
         let memory = svc.encode(TARGET, TEXT).await.memory_id;
@@ -674,7 +723,7 @@ async fn derivation_replays_from_wal() {
     std::fs::copy(&records, &before_drain).expect("snapshot the queued generation");
 
     let drained = {
-        let server = start_with_real_keystore(data_dir.path()).await;
+        let (server, _provider) = boot(data_dir.path(), true).await;
         let mut svc = Client::connect(&server).await;
         let listed = svc.wait_for_entities(TARGET).await;
         drop(svc);
@@ -694,7 +743,7 @@ async fn derivation_replays_from_wal() {
         "the rewound generation holds the queue row"
     );
 
-    let server = start_with_real_keystore_drain_disabled(data_dir.path()).await;
+    let (server, _provider) = boot(data_dir.path(), false).await;
     let mut svc = Client::connect(&server).await;
     let replayed = svc.entities(TARGET).await;
     assert!(!replayed.is_empty(), "replay applied the derivation record");

@@ -1,11 +1,11 @@
 //! Extractor introspection wire-op smoke.
 //!
 //! Drives `EXTRACTOR_LIST` through the full data-plane stack and
-//! asserts it returns the built-in extractors registered by the
-//! system-schema bootstrap (`brain.entity_mentions`, `brain.classifier`,
-//! `brain.llm_predicate`). Extraction is always-on — there is no
-//! runtime enable/disable: an ENCODE into a space is extracted, and the
-//! mentions it files resolve into that space's entities.
+//! asserts it returns the two extraction stages the system-schema bootstrap
+//! registers (`brain.classifier` detects, `brain.llm_predicate` composes).
+//! Extraction is always-on — there is no runtime enable/disable: an ENCODE
+//! into a space is extracted, and the referents its facts cite resolve into
+//! that space's entities.
 
 #![cfg(target_os = "linux")]
 
@@ -25,9 +25,12 @@ use tokio::net::TcpStream;
 
 use brain_server::config;
 
+mod support_compose;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
-use support_harness::{start, start_with_real_keystore};
+use support_harness::start;
 
 const FLAG_EOS: u8 = 1 << 7;
 const POLL_DEADLINE: Duration = Duration::from_secs(30);
@@ -229,27 +232,42 @@ async fn entity_names(client: &mut TcpStream, stream_id: &mut u32) -> Vec<String
 // Tests.
 // ---------------------------------------------------------------------------
 
-/// End-to-end: an ENCODE into a space runs the always-on pattern extractor,
-/// which files entity mentions that the space derivation resolves into the
-/// space's own entities. Prove the whole encode -> extraction -> resolution
-/// chain by reading the resolved entity back through ENTITY_LIST.
+/// End-to-end: an ENCODE into a space runs the always-on extraction stages:
+/// detection finds a named referent, composition cites it in a fact, and the
+/// space derivation resolves it into the space's own entity. Prove the whole
+/// encode -> extraction -> resolution chain by reading the resolved entity
+/// back through ENTITY_LIST.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn encode_extraction_resolves_mentions_into_space_entities() {
     let data_dir = tempfile::TempDir::new().expect("tmp");
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let provider = support_compose::composer().await;
+    let server = support_compose::start(
+        data_dir.path(),
+        "test",
+        &provider,
+        support_harness::stub_dispatcher(),
+        |spawn| spawn,
+    )
+    .await;
     let mut client = TcpStream::connect(server.data_plane_addr)
         .await
         .expect("connect");
     complete_handshake(&mut client, &server.token).await;
     let mut stream_id = 1;
     create_space(&mut client, &mut stream_id).await;
+    let (_, declared) = call(
+        &mut client,
+        &mut stream_id,
+        support_compose::declare("test", None),
+    )
+    .await;
+    support_compose::assert_declared(&declared);
     assert!(
         entity_names(&mut client, &mut stream_id).await.is_empty(),
         "a new space lists no entity"
     );
 
-    // An initials-form proper noun the model-free pattern tier lifts as an
-    // entity mention.
+    // An initials-form name the fixture detector finds as a `Person`.
     encode(
         &mut client,
         &mut stream_id,
@@ -291,13 +309,11 @@ async fn extractor_list_returns_seeded_builtins() {
     match body {
         ResponseBody::ExtractorList(r) => {
             assert!(r.is_final);
-            // The system-schema bootstrap seeds the three extraction tiers.
-            assert_eq!(r.items.len(), 3);
-            assert_eq!(r.total, 3);
-            let names: Vec<&str> = r.items.iter().map(|i| i.name.as_str()).collect();
-            assert!(names.contains(&"entity_mentions"));
-            assert!(names.contains(&"classifier"));
-            assert!(names.contains(&"llm_predicate"));
+            // The system-schema bootstrap seeds the two extraction stages.
+            let mut names: Vec<&str> = r.items.iter().map(|i| i.name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["classifier", "llm_predicate"]);
+            assert_eq!(r.total, 2);
             for item in &r.items {
                 assert_eq!(item.namespace, "brain");
             }
