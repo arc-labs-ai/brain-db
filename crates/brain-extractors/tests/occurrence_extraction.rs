@@ -131,7 +131,10 @@ fn extract(text: &str, detections: &[&str], assertions: Vec<Value>) -> ComposedA
     .unwrap();
     let input = ComposeInput::new(
         text,
-        Some(&source),
+        brain_extractors::framework::assertion_stages::MemoryOrigin {
+            source: Some(&source),
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+        },
         &findings,
         &schema,
         deadline,

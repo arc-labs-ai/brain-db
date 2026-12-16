@@ -14,8 +14,8 @@ use brain_core::nodes::{
     AssertionTimeBounds, Attachment, AttributionAgent, AttributionBasis, AudienceMember,
     Circumstance, Citation, CitedValue, CreatedAt, Fallback, LinkKind, Modality, Polarity,
     PredicateResolution, Quantity, QuantityOf, QuantitySpans, QuantityUnit, QuantityValue,
-    Question, Recurrence, Role, SegmentSource, Source, SourceContext, SourceContextError,
-    SourceContextParts, StructuralSlot, Value, Zone,
+    Question, Recurrence, ReferenceBasis, Role, SegmentSource, Source, SourceContext,
+    SourceContextError, SourceContextParts, StructuralSlot, Value, Zone,
 };
 use brain_core::time::{Span, SpanError, TimePoint, TimePrecision, ZoneOffset};
 use serde::de::{self, SeqAccess, Visitor};
@@ -396,6 +396,35 @@ pub struct AssertionTimeView {
 pub struct AssertionTimeExplanationView {
     pub precision: Box<str>,
     pub anchor: Option<Box<str>>,
+    /// The clock relative expressions resolved against: the source said-at, or Brain's
+    /// ingestion time when the source states none. Absent when the cited segments state
+    /// different said-at times.
+    pub reference: Option<ReferenceBasisView>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceBasisView {
+    SaidAt,
+    IngestedAt,
+}
+
+impl From<ReferenceBasis> for ReferenceBasisView {
+    fn from(basis: ReferenceBasis) -> Self {
+        match basis {
+            ReferenceBasis::SaidAt => Self::SaidAt,
+            ReferenceBasis::IngestedAt => Self::IngestedAt,
+        }
+    }
+}
+
+impl From<ReferenceBasisView> for ReferenceBasis {
+    fn from(basis: ReferenceBasisView) -> Self {
+        match basis {
+            ReferenceBasisView::SaidAt => Self::SaidAt,
+            ReferenceBasisView::IngestedAt => Self::IngestedAt,
+        }
+    }
 }
 
 impl AssertionTimeView {
@@ -424,9 +453,11 @@ impl AssertionTimeView {
             anchor,
         )?;
         match &self.explanation {
-            Some(explanation) => {
-                time.with_explanation(explanation.precision.clone(), explanation.anchor.clone())
-            }
+            Some(explanation) => time.with_explanation(
+                explanation.precision.clone(),
+                explanation.anchor.clone(),
+                explanation.reference.map(Into::into),
+            ),
             None => Ok(time),
         }
     }
@@ -441,12 +472,13 @@ impl From<&AssertionTime> for AssertionTimeView {
             precision: time.precision(),
             zone: time.zone().clone(),
             approximate: time.approximate(),
-            explanation: time.explanation().map(|(precision, anchor)| {
-                AssertionTimeExplanationView {
-                    precision: precision.into(),
-                    anchor: anchor.map(Into::into),
-                }
-            }),
+            explanation: time
+                .explanation()
+                .map(|explanation| AssertionTimeExplanationView {
+                    precision: explanation.precision.into(),
+                    anchor: explanation.anchor.map(Into::into),
+                    reference: explanation.reference.map(Into::into),
+                }),
             anchor: time.anchor().map(|anchor| AssertionTimeAnchorView {
                 target: anchor.target(),
                 relation: anchor.relation(),

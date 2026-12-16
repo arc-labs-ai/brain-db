@@ -21,9 +21,9 @@ pub use default_assertion::{
     CitedValue, CreatedAt, Entity as AssertionEntity, EntityType as AssertionEntityType,
     EntityTypeResolution, Fallback, IngestedAt, Link, LinkKind, Modality, Polarity,
     Predicate as AssertionPredicate, PredicateResolution, Quantity, QuantityOf, QuantityParts,
-    QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, Role,
-    SegmentSource, Source, SourceContext, SourceContextError, SourceContextParts, StructuralSlot,
-    TimeAnchor, Value, ValueError, Zone,
+    QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis,
+    ReferenceTime, Role, SegmentSource, Source, SourceContext, SourceContextError,
+    SourceContextParts, StructuralSlot, TimeAnchor, TimeExplanationRef, Value, ValueError, Zone,
 };
 pub use entity::{Entity, EntityAttributes, EntityType};
 pub use event::{

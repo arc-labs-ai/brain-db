@@ -335,6 +335,7 @@ impl OwnerFixture {
                 .unwrap(),
             revision,
             None,
+            brain_core::nodes::IngestedAt::from_commit_clock(0),
             Arc::clone(self.vocabulary.schema()),
         )
         .unwrap();
@@ -750,7 +751,10 @@ fn compose_fixture(
 ) -> brain_extractors::framework::assertion_stages::StageOutput<ComposedAssertions> {
     let input = ComposeInput::new(
         TURN,
-        None,
+        brain_extractors::framework::assertion_stages::MemoryOrigin {
+            source: None,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+        },
         findings,
         owner.schema(),
         deadline(),

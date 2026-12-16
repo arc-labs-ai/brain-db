@@ -494,15 +494,19 @@ Civil components retain the declared precision. The `ingested_at` stamp
 is an independent `u64` Unix-nanosecond integer assigned by Brain.
 
 The full assertion time is `{text, span, value, precision, zone,
-approximate, anchor}`. `text` and `span` carry the same cited expression
+approximate, anchor, explanation}`. `explanation` is absent or
+`{precision, anchor, reference}`: the precision label, the anchor
+explanation, and `reference` `said_at`, `ingested_at` or null when the
+cited segments state different times. `text` and `span` carry the same cited expression
 when supplied. `value` is EDTF text or null when no value is established.
 An EDTF interval can retain open or unknown bounds. `zone` uses the
 discriminants above. `anchor` is null or `{target, relation, offset}` with
 `target` a scoped assertion ID, `relation` one of `before`, `after`,
 `during`, `starts`, `ends`, `until`, and `offset` null, `{exact: duration}`
 or `{at_most: duration}`. Durations are ISO 8601 text. A proposal relative
-to the source's `created_at` is represented here by the cited expression
-and any normalized value, with `anchor` null. The compact
+to the reference time (the source's `created_at`, else `ingested_at`) is
+represented here by the cited expression and any normalized value, with
+`anchor` null. The compact
 [promoted assertion time](05_frame_layouts.md#39-recall_resp-0xa1) carries
 posting bounds and citation at the original precision.
 

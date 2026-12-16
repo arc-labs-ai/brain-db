@@ -11,7 +11,9 @@ use brain_core::time::{Span, TimePoint, TimePrecision, ZoneOffset};
 use brain_core::MemoryId;
 use brain_metadata::{api_keys::bits, event_time_postings, EventProjection, MetadataDb};
 use brain_protocol::envelope::{RequestEnvelope, ResponseEnvelope};
-use brain_protocol::ops::assertion_read::{AssertionTimeView, CreatedAtView, CreatedAtZoneView};
+use brain_protocol::ops::assertion_read::{
+    AssertionTimeView, CreatedAtView, CreatedAtZoneView, ReferenceBasisView,
+};
 use brain_protocol::ops::memory::{
     EncodeRequest, EncodeResponse, EncodeVectorDirectRequest, MemoryInspectRequest,
     MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
@@ -436,24 +438,39 @@ fn cited_time(fact: Span, phrase: &str) -> Span {
 
 const ABSOLUTE_DAY: &str = "2000-01-05T00:00:00Z/2000-01-05T23:59:59Z";
 
+/// The day before a reference time written as `YYYY-MM-DDThh:mm:ss…`, as the model would resolve "yesterday".
+fn day_before(reference: &str) -> String {
+    let field = |range: std::ops::Range<usize>| reference[range].parse::<i32>().unwrap();
+    let month = time::Month::try_from(u8::try_from(field(5..7)).unwrap()).unwrap();
+    let day = u8::try_from(field(8..10)).unwrap();
+    let date = time::Date::from_calendar_date(field(0..4), month, day).unwrap();
+    date.previous_day().unwrap().to_string()
+}
+
 fn clock_candidates(prompt: &Value) -> Vec<Value> {
     assert!(prompt.get("ingested_at").is_none());
     let source = &prompt["source"];
     assert!(source.get("ingested_at").is_none());
-    let (top_time, segment_time) = if source["created_at"].is_null() {
-        (None, None)
-    } else {
-        assert_eq!(source["created_at"], "2000-01-20T00:00:00+00:00");
-        let segments = source["segments"].as_array().unwrap();
-        let span = quote(RELATIVE_SOURCE, SEGMENT);
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0]["span"], json!([span.start(), span.end()]));
-        assert_eq!(segments[0]["created_at"], "2000-01-10T00:00:00+00:00");
-        (Some("2000-01-19"), Some("2000-01-09"))
+    let reference = source["created_at"].as_str().unwrap();
+    let (top_time, segment_time) = match source["created_at_basis"].as_str().unwrap() {
+        "ingested_at" => {
+            assert!(source["segments"].as_array().unwrap().is_empty());
+            (day_before(reference), day_before(reference))
+        }
+        "said_at" => {
+            assert_eq!(reference, "2000-01-20T00:00:00+00:00");
+            let segments = source["segments"].as_array().unwrap();
+            let span = quote(RELATIVE_SOURCE, SEGMENT);
+            assert_eq!(segments.len(), 1);
+            assert_eq!(segments[0]["span"], json!([span.start(), span.end()]));
+            assert_eq!(segments[0]["created_at"], "2000-01-10T00:00:00+00:00");
+            ("2000-01-19".to_owned(), "2000-01-09".to_owned())
+        }
+        basis => panic!("unexpected reference basis {basis}"),
     };
     FACTS
         .iter()
-        .zip([top_time, segment_time, Some(ABSOLUTE_DAY)])
+        .zip([top_time, segment_time, ABSOLUTE_DAY.to_owned()])
         .enumerate()
         .map(|(index, (&(mover, movement, patient, fact, phrase), value))| {
             let span = quote(RELATIVE_SOURCE, fact);
@@ -484,16 +501,28 @@ fn clock_candidates(prompt: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn expected_bounds(day: Option<i128>) -> AssertionTimeBounds {
-    let bound = |day| AssertionTimeBound::Known(TimePoint::Instant(jan_day(day)));
-    let (start, end) = day.map_or(
-        (
-            AssertionTimeBound::Unresolved,
-            AssertionTimeBound::Unresolved,
-        ),
-        |day| (bound(day), bound(day + 1)),
-    );
-    AssertionTimeBounds::new(start, end).unwrap()
+fn expected_bounds(day_start: i128) -> AssertionTimeBounds {
+    let bound = |nanos| AssertionTimeBound::Known(TimePoint::Instant(nanos));
+    AssertionTimeBounds::new(bound(day_start), bound(day_start + DAY)).unwrap()
+}
+
+/// Each fact's EDTF value and the start of its UTC day: "yesterday" resolves against the
+/// covering said-at, or against the recorded ingestion day when the source states none.
+fn expected_days(created_at: Option<&CreatedAt>, ingested_at: u64) -> [(String, i128); 3] {
+    let absolute = (ABSOLUTE_DAY.to_owned(), jan_day(5));
+    if created_at.is_some() {
+        return [
+            ("2000-01-19".to_owned(), jan_day(19)),
+            ("2000-01-09".to_owned(), jan_day(9)),
+            absolute,
+        ];
+    }
+    let yesterday = (i128::from(ingested_at) / DAY - 1) * DAY;
+    let date = time::OffsetDateTime::from_unix_timestamp_nanos(yesterday)
+        .unwrap()
+        .date()
+        .to_string();
+    [(date.clone(), yesterday), (date, yesterday), absolute]
 }
 
 fn check_assertion_times(
@@ -506,17 +535,16 @@ fn check_assertion_times(
     assert_eq!(record.ingested_at, ingested_at);
     let view = assertions(response);
     assert_eq!(view.assertions().len(), FACTS.len());
-    let dates = [
-        created_at.map(|_| "2000-01-19"),
-        created_at.map(|_| "2000-01-09"),
-        Some(ABSOLUTE_DAY),
-    ];
-    let days = [created_at.map(|_| 19), created_at.map(|_| 9), Some(5)];
+    let reference = if created_at.is_some() {
+        ReferenceBasisView::SaidAt
+    } else {
+        ReferenceBasisView::IngestedAt
+    };
     view.assertions()
         .iter()
         .zip(FACTS)
-        .zip(dates.into_iter().zip(days))
-        .map(|((row, (_, _, _, fact, phrase)), (date, day))| {
+        .zip(expected_days(created_at, ingested_at))
+        .map(|((row, (_, _, _, fact, phrase)), (date, day_start))| {
             let time = row.time().unwrap();
             let span = cited_time(quote(RELATIVE_SOURCE, fact), phrase);
             assert_eq!(time.span, Some(span));
@@ -524,32 +552,20 @@ fn check_assertion_times(
                 time.text.as_deref(),
                 Some(span.slice(RELATIVE_SOURCE).unwrap())
             );
-            assert_eq!(time.value.as_deref(), date, "{fact}");
-            assert_eq!(
-                time.precision,
-                if date.is_some() {
-                    TimePrecision::Day
-                } else {
-                    TimePrecision::Unknown
-                }
-            );
-            assert_eq!(
-                time.zone,
-                if date.is_some() {
-                    utc()
-                } else {
-                    Zone::Floating
-                }
-            );
+            assert_eq!(time.value.as_deref(), Some(date.as_str()), "{fact}");
+            assert_eq!(time.precision, TimePrecision::Day);
+            assert_eq!(time.zone, utc());
+            let explanation = time.explanation.as_ref().unwrap();
+            assert_eq!(explanation.reference, Some(reference), "{fact}");
             if phrase == "yesterday" {
                 assert_eq!(
-                    time.explanation.as_ref().unwrap().anchor.as_deref(),
+                    explanation.anchor.as_deref(),
                     Some("one day before source creation")
                 );
             }
             assert_eq!(
                 time.validate().unwrap().resolve(|_| None),
-                expected_bounds(day)
+                expected_bounds(day_start)
             );
             time.clone()
         })
@@ -557,7 +573,7 @@ fn check_assertion_times(
 }
 
 #[tokio::test]
-async fn no_ingest_clock_in_assertion_time() {
+async fn relative_times_resolve_against_said_at_else_recorded_ingestion_time() {
     let script = Script::new().await;
     script.set(
         RELATIVE_SOURCE,
@@ -583,7 +599,9 @@ async fn no_ingest_clock_in_assertion_time() {
     }
     assert_ne!(original[0].0, original[1].0);
     assert_ne!(original[0].1, original[1].1);
-    assert_eq!(original[0].4, original[1].4);
+    if i128::from(original[0].1) / DAY == i128::from(original[1].1) / DAY {
+        assert_eq!(original[0].4, original[1].4);
+    }
     server.stop().await;
 
     let calls = script.calls();
@@ -611,7 +629,7 @@ async fn no_ingest_clock_in_assertion_time() {
             check_assertion_times(&response, created_at, ingested_at),
             times
         );
-        retried.push((memory, created_at, response));
+        retried.push((memory, ingested_at, created_at, response));
     }
     assert_eq!(script.calls(), calls + retried.len());
     server.stop().await;
@@ -620,11 +638,11 @@ async fn no_ingest_clock_in_assertion_time() {
     let db = MetadataDb::open(records).unwrap();
     let txn = db.read_txn().unwrap();
     let mut absolute_ids = Vec::new();
-    for (memory, created_at, response) in &retried {
+    for (memory, ingested_at, created_at, response) in &retried {
         let postings = source_events(&txn, *memory);
         assert_eq!(postings.len(), FACTS.len());
-        let days = [created_at.map(|_| 19), created_at.map(|_| 9), Some(5)];
-        for (row, day) in assertions(response).assertions().iter().zip(days) {
+        let days = expected_days(*created_at, *ingested_at);
+        for (row, (_, day_start)) in assertions(response).assertions().iter().zip(days) {
             let posting = postings
                 .iter()
                 .find(|posting| {
@@ -642,17 +660,15 @@ async fn no_ingest_clock_in_assertion_time() {
                 .event_time()
                 .unwrap()
                 .unwrap();
-            assert_eq!(time.bounds, expected_bounds(day));
+            assert_eq!(time.bounds, expected_bounds(day_start));
             assert_eq!(time.span, row.time().unwrap().span);
             assert!(posting.recorded_at_unix_nanos() >= retry_started);
             assert!(!posting.allows_source_created_fallback());
-            if day.is_some() {
-                absolute_ids.push(row.assertion_id);
-            }
+            absolute_ids.push(row.assertion_id);
         }
     }
     let window = EventInterval::new(0, u64::MAX).unwrap();
-    let indexed = event_time_postings(&txn, EventProjection::Event, window, None, 16).unwrap();
+    let indexed = event_time_postings(&txn, EventProjection::Event, window, None, 64).unwrap();
     assert!(indexed.complete);
     let mut indexed_ids: Vec<_> = indexed
         .postings

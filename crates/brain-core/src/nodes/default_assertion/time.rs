@@ -1,6 +1,8 @@
 use crate::nodes::assertion_derivation::AssertionId;
 use crate::time::{Span, TimePrecision, ZoneOffset};
 
+use crate::nodes::ReferenceBasis;
+
 mod resolve;
 
 pub use resolve::{AssertionTimeBound, AssertionTimeBounds, AssertionTimeError};
@@ -49,18 +51,20 @@ pub struct AssertionTime {
 
     /// A stored temporal relation to another assertion.
     ///
-    /// A source-clock proposal uses the applicable segment or memory `created_at`
-    /// as its reference. The stored time keeps the cited expression and any
-    /// normalized value, with this field unset.
+    /// A proposal relative to the reference time uses the applicable segment or
+    /// memory `created_at`, else the memory's `ingested_at`. The stored time keeps
+    /// the cited expression and any normalized value, with this field unset.
     ///
     /// - Ticket "Deploy 10 min after backup" → `anchor.target=backup, anchor.relation=after`.
     /// - Clinical note "Pain until discharge" → `anchor.target=discharge, anchor.relation=until`.
     anchor: Option<TimeAnchor>,
 
-    /// The stated precision marker and explanation of the time anchor.
+    /// The stated precision marker, the explanation of the time anchor, and the clock the
+    /// time was derived against.
     ///
     /// - Ticket "The restart happened during the window" → precision unknown_within_range.
-    /// - Email "Today the gate remains open" → anchor as of the source creation date.
+    /// - Email "Today the gate remains open" → anchor as of the source creation date, reference said_at.
+    /// - Chat "Paid rent last month" without a source time → reference ingested_at.
     explanation: Option<TimeExplanation>,
 }
 
@@ -68,6 +72,20 @@ pub struct AssertionTime {
 struct TimeExplanation {
     precision: Box<str>,
     anchor: Option<Box<str>>,
+    reference: Option<ReferenceBasis>,
+}
+
+/// How a fact's time was derived: the precision label, the anchor explanation, and the
+/// clock relative expressions resolved against. A citation inside segments that state
+/// different times has no reference.
+///
+/// - Email "Call me next Monday" → `precision=day, anchor=next Monday after sending, reference=said_at`.
+/// - Chat "Paid rent last month" → `precision=month, anchor=month before writing, reference=ingested_at`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimeExplanationRef<'a> {
+    pub precision: &'a str,
+    pub anchor: Option<&'a str>,
+    pub reference: Option<ReferenceBasis>,
 }
 
 /// A stored temporal relation to another assertion, with an optional duration.

@@ -29,7 +29,14 @@ fn a_missing_contributor_refuses_the_typed_derivation_member() {
         .unwrap(),
     );
     let key = DerivationKey::new(memory, DerivationGeneration::new(1).unwrap()).unwrap();
-    let attempt = DerivationAttemptContext::new(key, 1, None, schema).unwrap();
+    let attempt = DerivationAttemptContext::new(
+        key,
+        1,
+        None,
+        brain_core::nodes::IngestedAt::from_commit_clock(0),
+        schema,
+    )
+    .unwrap();
     let input = SpaceDerivationInput::new(
         attempt,
         "A conversation turn".into(),
@@ -54,7 +61,7 @@ fn a_missing_contributor_refuses_the_typed_derivation_member() {
     .unwrap();
     let composed = ComposeInput::new(
         input.text(),
-        attempt.source_context(),
+        brain_extractors::framework::assertion_stages::MemoryOrigin::of_attempt(attempt),
         &findings,
         attempt.schema(),
         deadline,

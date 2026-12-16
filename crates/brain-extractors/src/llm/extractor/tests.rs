@@ -32,7 +32,7 @@ use super::{
     render_prompt, truncate_chars, LlmExtractor, LlmExtractorInner, LLM_INPUT_TOKEN_BUDGET,
 };
 use crate::framework::assertion_stages::{
-    ComposeInput, ComposeStageLimits, DetectInput, DetectLimits,
+    ComposeInput, ComposeStageLimits, DetectInput, DetectLimits, MemoryOrigin,
 };
 use crate::framework::extractor::{
     ExtractionContext, ExtractionStatus, Extractor, ExtractorContext, NeighborMemory,
@@ -641,7 +641,7 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
 }
 
 #[test]
-fn compose_input_preserves_created_at_and_omission() {
+fn compose_reference_time_is_the_said_at_else_the_ingestion_time() {
     let created_at = CreatedAt::new(
         TimePoint::Instant(1_684_540_800_000_000_000),
         TimePrecision::Nanos,
@@ -684,10 +684,25 @@ fn compose_input_preserves_created_at_and_omission() {
         ..memory("x")
     };
 
-    for (memory, expected) in [
-        (dated, Some(&created_at)),
-        (recorded_only, None),
-        (memory("x"), None),
+    for (memory, expected, reference, basis) in [
+        (
+            dated,
+            Some(&created_at),
+            "2023-05-20T00:00:00+00:00",
+            "said_at",
+        ),
+        (
+            recorded_only,
+            None,
+            "2023-05-20T00:00:00+00:00",
+            "ingested_at",
+        ),
+        (
+            memory("x"),
+            None,
+            "1970-01-01T00:00:00+00:00",
+            "ingested_at",
+        ),
     ] {
         let text = memory.text.as_deref().unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -705,7 +720,10 @@ fn compose_input_preserves_created_at_and_omission() {
         .unwrap();
         let input = ComposeInput::new(
             text,
-            memory.source_context.as_ref(),
+            MemoryOrigin {
+                source: memory.source_context.as_ref(),
+                ingested_at: memory.ingested_at,
+            },
             &findings,
             &schema,
             deadline,
@@ -723,7 +741,8 @@ fn compose_input_preserves_created_at_and_omission() {
         assert_eq!(input.source().is_some(), expected.is_some());
         let memory: Value = serde_json::from_str(&super::compose_memory(&input).unwrap()).unwrap();
         assert_eq!(memory["text"], "x");
-        assert_eq!(memory["created_at"].is_string(), expected.is_some());
+        assert_eq!(memory["created_at"], reference);
+        assert_eq!(memory["created_at_basis"], basis);
         assert_eq!(memory["sentences"], serde_json::json!([[1, 0, 1]]));
     }
 }
@@ -2086,7 +2105,10 @@ fn compose_retains_the_provider_retry_hint_for_deferred_windows() {
     .unwrap();
     let input = ComposeInput::new(
         text,
-        None,
+        MemoryOrigin {
+            source: None,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+        },
         &findings,
         &schema,
         deadline,
@@ -2205,7 +2227,10 @@ async fn compose_provider_request(
     .unwrap();
     let input = ComposeInput::new(
         text,
-        None,
+        MemoryOrigin {
+            source: None,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+        },
         &findings,
         &schema,
         deadline,

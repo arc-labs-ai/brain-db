@@ -643,6 +643,7 @@ impl SpaceOperations {
                     key,
                     row.encoded_at_lsn,
                     source,
+                    brain_core::nodes::IngestedAt::from_commit_clock(row.ingested_at),
                     Arc::clone(vocabulary.schema()),
                 )
                 .map_err(port_unavailable)?;

@@ -614,7 +614,7 @@ impl<'a> AdmissionBindings<'a> {
             }
             ProposedTimeUse::CreatedAt { .. } => {
                 let span = time.span().unwrap_or(assertion_span);
-                let issue = if self.input.created_at_for(span).is_some() {
+                let issue = if self.input.reference_time_for(span).is_some() {
                     AdmissionDiagnosticKind::UnresolvedTimeAnchor
                 } else {
                     AdmissionDiagnosticKind::MissingTimeAnchor
@@ -622,7 +622,7 @@ impl<'a> AdmissionBindings<'a> {
                 (None, time.value().is_none().then_some(issue))
             }
         };
-        let time = AssertionTime::new(
+        let anchored = AssertionTime::new(
             time.text().map(Into::into),
             time.span(),
             time.value().map(Into::into),
@@ -632,7 +632,17 @@ impl<'a> AdmissionBindings<'a> {
             anchor,
         )
         .map_err(|_| AdmissionReason::InvalidTimeAnchor)?;
-        Ok((time, issue))
+        let anchored = match time.explanation() {
+            Some(explanation) => anchored
+                .with_explanation(
+                    explanation.precision.into(),
+                    explanation.anchor.map(Into::into),
+                    explanation.reference,
+                )
+                .map_err(|_| AdmissionReason::InvalidTimeAnchor)?,
+            None => anchored,
+        };
+        Ok((anchored, issue))
     }
 
     pub fn reference(&self, reference: CandidateRef) -> Result<AssertionId, AdmissionReason> {

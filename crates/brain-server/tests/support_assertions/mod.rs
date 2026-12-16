@@ -574,6 +574,7 @@ pub fn check_stalled_retry(path: &Path, prior_records: &Path, memory: MemoryId, 
             key,
             source.encoded_at_lsn,
             source.open_source_context(Some(keys), text).unwrap(),
+            brain_core::nodes::IngestedAt::from_commit_clock(source.ingested_at),
             Arc::clone(vocabulary.schema()),
         )
         .unwrap();
@@ -740,6 +741,7 @@ pub fn replay_replacement(
         DerivationKey::new(memory, DerivationGeneration::new(2).unwrap()).unwrap(),
         source.encoded_at_lsn,
         source.open_source_context(Some(&keys), text).unwrap(),
+        brain_core::nodes::IngestedAt::from_commit_clock(source.ingested_at),
         Arc::clone(vocabulary.schema()),
     )
     .unwrap();

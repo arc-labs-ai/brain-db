@@ -11,11 +11,12 @@ use brain_core::nodes::assertion_derivation::{
     AssertionCandidate, AssertionPredicateDef, AssertionSchema, CandidateAttributionAgent,
     CandidateEntityRef, CandidateOutcome, CandidatePredicate, CandidateQuantity,
     CandidateQuantityOf, CandidateRef, CandidateSlot, CitationRef, ComposeFailure, ComposeLimits,
-    ComposeReason, ComposeRefusal, ComposedAssertions, ComposedCandidate, DerivationError,
-    DetectFailure, DetectedMatch, DetectedSpan, DetectedSpans, DetectionLabels, FactField,
-    FactFieldPath, LabelGroupKind, SchemaGenerationId, VerifiedCitation, MAX_DERIVATION_CANDIDATES,
+    ComposeReason, ComposeRefusal, ComposedAssertions, ComposedCandidate, DerivationAttemptContext,
+    DerivationError, DetectFailure, DetectedMatch, DetectedSpan, DetectedSpans, DetectionLabels,
+    FactField, FactFieldPath, LabelGroupKind, SchemaGenerationId, VerifiedCitation,
+    MAX_DERIVATION_CANDIDATES,
 };
-use brain_core::nodes::{PredicateResolution, SourceContext};
+use brain_core::nodes::{IngestedAt, PredicateResolution, ReferenceTime, SourceContext};
 use brain_core::time::Span;
 use brain_core::MemoryId;
 use brain_llm::client::{ProviderCallDetail, ProviderCallDiagnostics};
@@ -104,6 +105,24 @@ pub trait DetectPort {
     ) -> StageFuture<'a, Result<StageOutput<DetectedSpans>, DetectFailure>>;
 }
 
+/// The provenance a memory's derivation reads: its source context and the ingestion time
+/// recorded with its write, which supplies the reference time when the source states none.
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryOrigin<'a> {
+    pub source: Option<&'a SourceContext>,
+    pub ingested_at: IngestedAt,
+}
+
+impl<'a> MemoryOrigin<'a> {
+    #[must_use]
+    pub const fn of_attempt(attempt: &'a DerivationAttemptContext) -> Self {
+        Self {
+            source: attempt.source_context(),
+            ingested_at: attempt.ingested_at(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ComposeStageLimits {
     pub max_document_bytes: usize,
@@ -113,7 +132,7 @@ pub struct ComposeStageLimits {
 #[derive(Clone, Copy)]
 pub struct ComposeInput<'a> {
     text: &'a str,
-    source: Option<&'a SourceContext>,
+    origin: MemoryOrigin<'a>,
     findings: &'a DetectedSpans,
     schema: &'a AssertionSchema,
     deadline: Instant,
@@ -146,7 +165,7 @@ pub struct Followup<'a> {
 impl<'a> ComposeInput<'a> {
     pub fn new(
         text: &'a str,
-        source: Option<&'a SourceContext>,
+        origin: MemoryOrigin<'a>,
         findings: &'a StageOutput<DetectedSpans>,
         schema: &'a AssertionSchema,
         deadline: Instant,
@@ -157,7 +176,7 @@ impl<'a> ComposeInput<'a> {
         }
         Ok(Self {
             text,
-            source,
+            origin,
             findings: findings.value(),
             schema,
             deadline,
@@ -222,7 +241,19 @@ impl<'a> ComposeInput<'a> {
 
     #[must_use]
     pub const fn source(&self) -> Option<&'a SourceContext> {
-        self.source
+        self.origin.source
+    }
+
+    /// The time the whole memory's relative expressions resolve against.
+    #[must_use]
+    pub fn reference_time(&self) -> ReferenceTime {
+        ReferenceTime::of_memory(self.origin.source, self.origin.ingested_at)
+    }
+
+    /// The time a cited span's relative expressions resolve against.
+    #[must_use]
+    pub fn reference_time_for(&self, citation: Span) -> Option<ReferenceTime> {
+        ReferenceTime::for_citation(self.origin.source, self.origin.ingested_at, citation)
     }
 
     #[must_use]

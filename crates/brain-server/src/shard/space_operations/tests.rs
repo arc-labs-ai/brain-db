@@ -640,7 +640,7 @@ impl AssertionFixture {
         .unwrap();
         let composed = ComposeInput::new(
             text,
-            attempt.source_context(),
+            brain_extractors::framework::assertion_stages::MemoryOrigin::of_attempt(attempt),
             &findings,
             schema,
             deadline,
@@ -721,7 +721,7 @@ fn empty_member(input: &SpaceDerivationInput) -> brain_workers::workers::SpaceDe
     .unwrap();
     let composed = ComposeInput::new(
         text,
-        attempt.source_context(),
+        brain_extractors::framework::assertion_stages::MemoryOrigin::of_attempt(attempt),
         &findings,
         schema,
         deadline,
@@ -4795,6 +4795,7 @@ mod derivation {
                             attempt.key(),
                             1,
                             attempt.source_context().cloned(),
+                            attempt.ingested_at(),
                             Arc::new(attempt.schema().clone()),
                         )
                         .unwrap();

@@ -602,6 +602,7 @@ fn assert_scoped_replacement(
             key,
             source.encoded_at_lsn,
             None,
+            brain_core::nodes::IngestedAt::from_commit_clock(source.ingested_at),
             Arc::clone(vocabulary.schema()),
         )
         .unwrap();

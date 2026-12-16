@@ -3,7 +3,9 @@ use brain_core::nodes::assertion_derivation::{
     ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationError,
     DerivationGeneration, DerivationKey, DetectedSpans, SchemaGenerationId,
 };
-use brain_core::nodes::{AssertionTimeBound, AssertionTimeBounds, CreatedAt, SourceContext};
+use brain_core::nodes::{
+    AssertionTimeBound, AssertionTimeBounds, CreatedAt, ReferenceTime, SourceContext,
+};
 use brain_core::time::Span;
 use brain_core::NamespaceId;
 use brain_storage::wal::Lsn;
@@ -88,6 +90,11 @@ impl<'a> AdmissionInput<'a> {
 
     pub fn created_at_for(&self, span: Span) -> Option<&'a CreatedAt> {
         self.source_context()?.created_at_for(span)
+    }
+
+    /// The time a cited span's relative expressions resolve against.
+    pub fn reference_time_for(&self, span: Span) -> Option<ReferenceTime> {
+        self.attempt.reference_time_for(span)
     }
 
     pub fn schema(&self) -> &'a AssertionSchema {

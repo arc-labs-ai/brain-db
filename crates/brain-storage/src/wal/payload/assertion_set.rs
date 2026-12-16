@@ -830,8 +830,8 @@ mod row {
         AssertionPredicate, AssertionTime, Attribution, AttributionAgent, AttributionBasis,
         Circumstance, Citation, CitedValue, CreatedAt, EntityTypeResolution, Fallback, Link,
         LinkKind, Modality, Polarity, PredicateResolution, Quantity, QuantityOf, QuantityParts,
-        QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, Role,
-        TimeAnchor, Zone,
+        QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence,
+        ReferenceBasis, Role, TimeAnchor, Zone,
     };
     use brain_core::time::{CivilDateTime, TimePoint, TimePrecision, ZoneOffset};
 
@@ -871,6 +871,9 @@ mod row {
     );
     reason_tags!(anchor_tag, read_anchor_relation, AnchorRelation, "time anchor relation";
         0 => Before, 1 => After, 2 => During, 3 => Starts, 4 => Ends, 5 => Until,
+    );
+    reason_tags!(reference_tag, read_reference, ReferenceBasis, "time reference basis";
+        0 => SaidAt, 1 => IngestedAt,
     );
 
     pub fn encode(row: &Assertion, out: &mut Writer) -> CodecResult<()> {
@@ -1148,9 +1151,12 @@ mod row {
         out.byte(precision_tag(time.precision()))?;
         write_zone(out, time.zone())?;
         out.boolean(time.approximate())?;
-        out.optional(time.explanation(), |out, (precision, anchor)| {
-            out.text(precision)?;
-            out.optional(anchor, Writer::text)
+        out.optional(time.explanation(), |out, explanation| {
+            out.text(explanation.precision)?;
+            out.optional(explanation.anchor, Writer::text)?;
+            out.optional(explanation.reference, |out, basis| {
+                out.byte(reference_tag(basis))
+            })
         })?;
         out.optional(time.anchor(), |out, anchor| {
             out.assertion_id(anchor.target())?;
@@ -1432,12 +1438,13 @@ mod row {
             let explanation = self.optional(|input| {
                 let precision = input.text(MAX_SLOT_SPAN_BYTES)?;
                 let anchor = input.optional(|input| input.text(MAX_SLOT_SPAN_BYTES))?;
-                Ok((precision, anchor))
+                let reference = input.optional(|input| read_reference(&mut input.bytes))?;
+                Ok((precision, anchor, reference))
             })?;
             let anchor = self.optional(Self::time_anchor)?;
             let time = AssertionTime::new(text, span, value, precision, zone, approximate, anchor)?;
-            let time = if let Some((precision, anchor)) = explanation {
-                time.with_explanation(precision, anchor)?
+            let time = if let Some((precision, anchor, reference)) = explanation {
+                time.with_explanation(precision, anchor, reference)?
             } else {
                 time
             };

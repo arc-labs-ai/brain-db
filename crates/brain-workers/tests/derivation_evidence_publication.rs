@@ -303,7 +303,10 @@ fn derive(malformed: bool, organized: bool) -> Published {
     let composer = LlmComposer::new(&resolver, "fixture", None);
     let input = ComposeInput::new(
         TURN,
-        None,
+        brain_extractors::framework::assertion_stages::MemoryOrigin {
+            source: None,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+        },
         &findings,
         schema,
         deadline,
@@ -364,6 +367,7 @@ fn derive(malformed: bool, organized: bool) -> Published {
         DerivationKey::new(memory_id, DerivationGeneration::new(1).unwrap()).unwrap(),
         1,
         None,
+        brain_core::nodes::IngestedAt::from_commit_clock(0),
         Arc::clone(schema),
     )
     .unwrap();

@@ -490,8 +490,14 @@ mod tests {
             text,
         )
         .unwrap();
-        let attempt =
-            DerivationAttemptContext::new(key, 5, Some(source), Arc::clone(&schema)).unwrap();
+        let attempt = DerivationAttemptContext::new(
+            key,
+            5,
+            Some(source),
+            brain_core::nodes::IngestedAt::from_commit_clock(0),
+            Arc::clone(&schema),
+        )
+        .unwrap();
         let input = SpaceDerivationInput::new(
             attempt,
             text.into(),

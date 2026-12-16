@@ -110,18 +110,18 @@ pub async fn extract_assertions<F: Future<Output = ()>>(
     detector: Option<&dyn DetectPort>,
     detect: DetectInput<'_>,
     composer: &dyn ComposePort,
-    source: Option<&SourceContext>,
+    origin: MemoryOrigin<'_>,
     settings: ExtractionPlan,
     sleep: impl Fn(Duration) -> F,
 ) -> Result<AttemptOutput, DetectFailure> {
-    extract_assertions_observed(detector, detect, composer, source, settings, sleep, None).await
+    extract_assertions_observed(detector, detect, composer, origin, settings, sleep, None).await
 }
 
 pub async fn extract_assertions_observed<F: Future<Output = ()>>(
     detector: Option<&dyn DetectPort>,
     detect: DetectInput<'_>,
     composer: &dyn ComposePort,
-    source: Option<&SourceContext>,
+    origin: MemoryOrigin<'_>,
     settings: ExtractionPlan,
     sleep: impl Fn(Duration) -> F,
     observation: Option<ExtractionObservation<'_>>,
@@ -172,7 +172,7 @@ pub async fn extract_assertions_observed<F: Future<Output = ()>>(
         let _ = settled.set(Err(DetectFailure::Provider));
     }
     let output = {
-        let input = ComposeInput::new(text, source, &fallback, schema, deadline, settings.compose)
+        let input = ComposeInput::new(text, origin, &fallback, schema, deadline, settings.compose)
             .map_err(|_| DetectFailure::InvalidOutput)?;
         let mut compose = std::pin::pin!(compose_windows(
             composer,

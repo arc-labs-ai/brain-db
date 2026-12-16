@@ -4,7 +4,8 @@ use crate::nodes::assertion::MAX_SLOT_SPAN_BYTES;
 use crate::nodes::assertion_derivation::AssertionId;
 use crate::time::{CivilDateTime, Span, SpanError, TimePoint, TimePrecision, ZoneOffset};
 
-use super::{AnchorOffset, AnchorRelation, AssertionTime, TimeAnchor, Zone};
+use super::{AnchorOffset, AnchorRelation, AssertionTime, TimeAnchor, TimeExplanationRef, Zone};
+use crate::nodes::ReferenceBasis;
 
 const SECOND: i128 = 1_000_000_000;
 const MINUTE: i128 = 60 * SECOND;
@@ -145,6 +146,7 @@ impl AssertionTime {
         mut self,
         precision: Box<str>,
         anchor: Option<Box<str>>,
+        reference: Option<ReferenceBasis>,
     ) -> Result<Self, AssertionTimeError> {
         if precision.trim().is_empty()
             || precision.len() > MAX_SLOT_SPAN_BYTES
@@ -154,15 +156,21 @@ impl AssertionTime {
         {
             return Err(AssertionTimeError::Explanation);
         }
-        self.explanation = Some(super::TimeExplanation { precision, anchor });
+        self.explanation = Some(super::TimeExplanation {
+            precision,
+            anchor,
+            reference,
+        });
         Ok(self)
     }
 
     #[must_use]
-    pub fn explanation(&self) -> Option<(&str, Option<&str>)> {
-        self.explanation
-            .as_ref()
-            .map(|value| (value.precision.as_ref(), value.anchor.as_deref()))
+    pub fn explanation(&self) -> Option<TimeExplanationRef<'_>> {
+        self.explanation.as_ref().map(|value| TimeExplanationRef {
+            precision: value.precision.as_ref(),
+            anchor: value.anchor.as_deref(),
+            reference: value.reference,
+        })
     }
 
     pub fn validate_for_text(&self, memory_text: &str) -> Result<(), AssertionTimeError> {
