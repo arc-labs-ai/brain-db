@@ -22,7 +22,7 @@ use brain_ops::handlers::cursor::event_cursor;
 use brain_ops::handlers::recall::{EventRecall, EventRecallOutcome};
 use brain_ops::{OpError, OpsContext, RequestCaller};
 use brain_planner::executor::{
-    QueryDeadline, QueryInterrupted, RecallReadPolicy, StatementVectorAdmission,
+    HypeAdmission, QueryDeadline, QueryInterrupted, RecallReadPolicy, StatementVectorAdmission,
 };
 use brain_protocol::ops::memory::{
     EventIncompleteReasonWire, MemoryGetRequest, RecallRequest, RecallResponseFrame,
@@ -707,6 +707,10 @@ impl SpaceOperations {
                 admission,
                 StatementVectorAdmission::NotWarm { warm_wanted: true }
             ) {
+                self.request_statement_warm(key);
+            }
+            let (query, hype) = query.with_hype_vectors(published.vectors(), settings.width())?;
+            if matches!(hype, HypeAdmission::NotWarm { warm_wanted: true }) {
                 self.request_statement_warm(key);
             }
             query

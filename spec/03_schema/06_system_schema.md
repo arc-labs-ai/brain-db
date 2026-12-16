@@ -90,11 +90,19 @@ level.
 | Level | Stored assertion and retrieval |
 |---|---|
 | `declared` | Stores a matching active predicate ID, its sense and the bound role names and slots. A compatible declared relation projection takes precedence and uses the declared `from_role` and `to_role` in that order. The assertion remains available without an eligible typed edge. |
-| `open` | Stores the sense, text and citation, and all supported structural fillers. When a declaration fails to match the role or value shape, the receipt carries the mismatch. An eligible assertion emits one generic edge per distinct slot and entity endpoint from an entity `subject` to entity fillers in `object`, `recipient`, `participant`, `destination` and `location`. |
+| `open` | Stores the sense, text and citation, and all supported structural fillers. When a declaration fails to match the role or value shape, the receipt carries the mismatch. An eligible assertion emits one generic edge per distinct slot and entity endpoint from an entity `subject` to entity fillers in `object`, `recipient`, `participant`, `destination` and `location`. A non-nested assertion with an entity `subject` and an entity or literal `object` also projects a statement under the space's open predicate for its sense, and an entity `object` projects a `brain:related_to` relation labelled with the predicate surface and definition. |
 | `unstructured` | Stores the cited fragment with literal content, grounded `about` entities and the source's `created_at` when present. It remains searchable by text, entity and available source time. |
 
 Native graph and relation reads represent generic labels by structural slot
 and predicate sense. Declared projections carry their typed relation identity.
-Both retain assertion origin, polarity, modality and recurrence. Open
-assertions mint neither predicate IDs nor relation-type IDs. Unstructured and
+Both retain assertion origin, polarity, modality and recurrence. An open
+sense projects under one open predicate per exact space: the registry row
+`brain:<stem>--<digest>` is bound only in that space, where the stem is the
+base form folded to lowercase `_`-joined words and the digest is 16 hex
+digits of a keyed BLAKE3 hash of the base form and definition. The same sense
+in two spaces files under two registry rows, and the reserved `brain` owner
+keeps user declarations from taking the name. Its statements reach the
+statement text index and statement vectors like declared ones, and FORGET,
+replay and space purge treat them alike. Open assertions mint no
+relation-type IDs; their typed edges use the system `related_to`. Unstructured and
 nested assertions have no standalone fact edges.

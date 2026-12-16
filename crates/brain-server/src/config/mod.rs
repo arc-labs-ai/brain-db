@@ -201,6 +201,9 @@ pub struct Config {
 pub struct BoundsConfig {
     /// Overrides the measured default for prepared memories per shard.
     pub inflight_memories_ceiling: Option<usize>,
+    /// Lowers the bytes one shard's exact-space derivations may hold in
+    /// flight below the share sensed from the machine's memory.
+    pub derivation_preparation_bytes: Option<u64>,
 }
 
 /// Startup settings for memory lifecycle and listing.
@@ -2599,6 +2602,7 @@ impl Config {
                 .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX)),
             llm_fanout: self.workers.extractor.batch_size,
             inflight_memories_ceiling: self.bounds.inflight_memories_ceiling,
+            derivation_preparation_bytes: self.bounds.derivation_preparation_bytes,
         }
     }
 

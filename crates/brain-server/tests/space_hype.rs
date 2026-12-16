@@ -1,0 +1,326 @@
+//! Hypothetical-question recall (HyPE) on exact spaces.
+//!
+//! The compose call that derives a memory also proposes the questions the
+//! memory answers. Each question is stored with its embedding in the memory's
+//! space generation, and a cue that paraphrases a question recalls the memory
+//! through the answered-question lane even when it shares no word with it.
+//!
+//! The scripted composer files the fixture fact of `support_compose::facts`
+//! and the questions of [`QUESTIONS`]; the keyword embedder places `violin`
+//! and `fiddle` (and `bicycle` and `pedaling`) on one axis, so only the
+//! question vector links each cue to its memory.
+
+#![cfg(target_os = "linux")]
+
+use std::path::Path;
+use std::time::Instant;
+
+use brain_protocol::ops::memory::{RecallTraceLane, RecallTraceStatementBucket, RecallTraceWork};
+use brain_protocol::{
+    ForgetMode, ForgetRequest, RecallRequest, RecallResponseFrame, RecallScopeWire, RequestBody,
+    ResponseBody,
+};
+use serde_json::{json, Value};
+
+use brain_server::config;
+
+mod support_compose;
+mod support_derived;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
+mod support_harness;
+
+use support_derived::{
+    active_records, open_copy, table_rows, Client, Space, Subscription, POLL_DEADLINE,
+    POLL_INTERVAL,
+};
+use support_extraction_provider::Provider;
+use support_harness::KeywordDispatcher;
+
+const NAMESPACE: &str = "tenant_space_hype";
+const SPACE: Space = Space::new(NAMESPACE, "hype");
+const OTHER: Space = Space::new(NAMESPACE, "hype_other");
+const SUBJECT: &str = "owner";
+const MODEL: [u8; 16] = [0xA7; 16];
+const HYPE_TABLE: &str = "__space_hype_questions";
+const KEYWORDS: &[(&str, usize)] = &[
+    ("violin", 1),
+    ("fiddle", 1),
+    ("bicycle", 2),
+    ("pedaling", 2),
+];
+
+const NOTEBOOK: &str = "The first notebook belongs to A. Johnson.";
+const JOURNAL: &str = "The second journal belongs to B. Smith.";
+const ARCHIVE: &str = "The third archive belongs to C. Martin.";
+
+/// The questions each memory answers: (memory, question, answer quote).
+const QUESTIONS: &[(&str, &str, &str)] = &[
+    (NOTEBOOK, "Who keeps the violin notebook?", "A. Johnson"),
+    (
+        JOURNAL,
+        "Who rides the bicycle with the journal?",
+        "B. Smith",
+    ),
+    (ARCHIVE, "Who keeps the violin archive?", "C. Martin"),
+];
+
+fn is_question(text: &str) -> bool {
+    QUESTIONS.iter().any(|(_, question, _)| *question == text)
+}
+
+/// The fixture composer of `support_compose`, also proposing the questions
+/// its memory answers.
+async fn composer() -> Provider {
+    Provider::scripted(|request| {
+        let parts: Vec<Value> = request["messages"]
+            .as_array()?
+            .iter()
+            .filter_map(|message| serde_json::from_str(message["content"].as_str()?).ok())
+            .collect();
+        let text = parts.iter().find(|part| part["sentences"].is_array())?["text"].as_str()?;
+        let task = parts.iter().find(|part| part["instruction"].is_string())?;
+        let names: Vec<&str> = task["hints"]
+            .as_array()
+            .or_else(|| task["target_mentions"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|mention| mention["text"].as_str())
+            .collect();
+        let questions: Vec<Value> = QUESTIONS
+            .iter()
+            .filter(|(memory, _, _)| text.contains(memory))
+            .map(|(_, question, answer)| json!({"question": question, "answer": answer}))
+            .collect();
+        Some(json!({
+            "assertions": support_compose::facts(text, &names),
+            "questions": questions,
+        }))
+    })
+    .await
+}
+
+async fn start(
+    data: &Path,
+    provider: &Provider,
+    writer: std::sync::Arc<KeywordDispatcher>,
+) -> support_harness::Server {
+    support_compose::start_with_statement_vectors(data, &[NAMESPACE], provider, writer, |_| {})
+        .await
+}
+
+async fn recall(client: &mut Client, space: Space, cue: &str) -> RecallResponseFrame {
+    let request = RecallRequest {
+        scope: RecallScopeWire::Space,
+        trace: true,
+        cue_text: cue.into(),
+        subject_name: String::new(),
+        max_results: 10,
+        confidence_threshold: 0.0,
+        session_filter: None,
+        age_bound_unix_nanos: None,
+        as_of_record_time_unix_nanos: None,
+        kind_filter: None,
+        salience_floor: 0.0,
+        include_edges: false,
+        include_graph: false,
+        include_text: true,
+        txn_id: None,
+        act_as: space.act_as(SUBJECT),
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
+        event_operator: None,
+    };
+    let (_, body) = client.call(RequestBody::Recall(request)).await;
+    let ResponseBody::Recall(frame) = body else {
+        panic!("RECALL failed for {cue:?}: {body:?}");
+    };
+    frame
+}
+
+/// Candidates the answered-question lane read in this traced recall.
+fn hype_candidates(frame: &RecallResponseFrame) -> u64 {
+    frame
+        .trace
+        .as_ref()
+        .and_then(|trace| trace.diagnostics.multihop.as_ref())
+        .and_then(|multihop| multihop.lanes.as_ref())
+        .map_or(0, |lanes| {
+            lanes
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.lane == RecallTraceLane::StatementVector
+                        && row.statement_bucket
+                            == Some(RecallTraceStatementBucket::GeneratedQuestions)
+                        && row.work == RecallTraceWork::Candidates
+                })
+                .map(|row| row.consumed)
+                .sum()
+        })
+}
+
+/// Polls until the cue recalls `memory` through the answered-question lane.
+async fn recall_by_question(
+    client: &mut Client,
+    space: Space,
+    cue: &str,
+    memory: u128,
+) -> RecallResponseFrame {
+    let started = Instant::now();
+    loop {
+        let frame = recall(client, space, cue).await;
+        if frame.memories.iter().any(|hit| hit.memory_id == memory) && hype_candidates(&frame) > 0 {
+            return frame;
+        }
+        assert!(
+            started.elapsed() < POLL_DEADLINE,
+            "cue {cue:?} should recall memory {memory} through its answered question: memories={:?}, trace={:?}",
+            frame.memories,
+            frame.trace
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// Stored answered-question rows of the space's active generation.
+fn stored_questions(data: &Path, space: Space, scratch: &Path) -> u64 {
+    let (_, records) = active_records(data, space, Some(scratch));
+    let db = open_copy(&records, scratch).expect("open a copy of the generation records");
+    table_rows(&db, HYPE_TABLE)
+}
+
+async fn encode(client: &mut Client, events: &mut Subscription, space: Space, text: &str) -> u128 {
+    let memory = client.encode(space, SUBJECT, text).await.memory_id;
+    events.wait_for_extraction(&[memory]).await;
+    memory
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paraphrased_question_recalls_its_memory_within_its_own_space() {
+    support_harness::install_multi_namespace_bounds();
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let scratch = tempfile::tempdir().expect("scratch for store copies");
+    let writer = KeywordDispatcher::new(KEYWORDS, MODEL);
+    let provider = composer().await;
+    let server = start(data.path(), &provider, writer.clone()).await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(SPACE, SUBJECT).await;
+    client.create_space(OTHER, SUBJECT).await;
+
+    let mut events = Subscription::open(&server, SPACE).await;
+    let notebook = encode(&mut client, &mut events, SPACE, NOTEBOOK).await;
+    let journal = encode(&mut client, &mut events, SPACE, JOURNAL).await;
+    drop(events);
+    let mut events = Subscription::open(&server, OTHER).await;
+    let archive = encode(&mut client, &mut events, OTHER, ARCHIVE).await;
+    drop(events);
+
+    assert_eq!(stored_questions(data.path(), SPACE, scratch.path()), 2);
+    assert_eq!(stored_questions(data.path(), OTHER, scratch.path()), 1);
+    assert!(
+        writer.calls_matching(is_question) > 0,
+        "questions were embedded"
+    );
+
+    let fiddle = recall_by_question(&mut client, SPACE, "fiddle", notebook).await;
+    assert!(fiddle.memories.iter().all(|hit| hit.memory_id != archive));
+    recall_by_question(&mut client, SPACE, "pedaling", journal).await;
+    let other = recall_by_question(&mut client, OTHER, "fiddle", archive).await;
+    assert!(other
+        .memories
+        .iter()
+        .all(|hit| hit.memory_id != notebook && hit.memory_id != journal));
+
+    drop(client);
+    server.stop().await;
+}
+
+async fn hard_forget(client: &mut Client, space: Space, memory: u128) {
+    let request = RequestBody::Forget(ForgetRequest {
+        memory_id: memory,
+        mode: ForgetMode::Hard,
+        txn_id: None,
+        act_as: space.act_as(SUBJECT),
+    });
+    match client.call(request).await {
+        (_, ResponseBody::Forget(_)) => {}
+        (opcode, body) => panic!("hard FORGET failed: opcode={opcode:#06x} {body:?}"),
+    }
+}
+
+/// A soft-forgotten memory keeps its questions, as it keeps every derived
+/// document, so a restore can bring it back; recall no longer returns it. A
+/// hard FORGET erases them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forgetting_a_memory_withdraws_its_answered_questions() {
+    support_harness::install_multi_namespace_bounds();
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let scratch = tempfile::tempdir().expect("scratch for store copies");
+    let provider = composer().await;
+    let server = start(
+        data.path(),
+        &provider,
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+    )
+    .await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(SPACE, SUBJECT).await;
+
+    let mut events = Subscription::open(&server, SPACE).await;
+    let notebook = encode(&mut client, &mut events, SPACE, NOTEBOOK).await;
+    let journal = encode(&mut client, &mut events, SPACE, JOURNAL).await;
+    drop(events);
+    recall_by_question(&mut client, SPACE, "fiddle", notebook).await;
+
+    client.forget(SPACE, SUBJECT, notebook).await;
+    assert_eq!(stored_questions(data.path(), SPACE, scratch.path()), 2);
+    let frame = recall(&mut client, SPACE, "fiddle").await;
+    assert!(
+        frame.memories.iter().all(|hit| hit.memory_id != notebook),
+        "a forgotten memory is not recalled by its question: {:?}",
+        frame.memories
+    );
+    hard_forget(&mut client, SPACE, notebook).await;
+    assert_eq!(stored_questions(data.path(), SPACE, scratch.path()), 1);
+    recall_by_question(&mut client, SPACE, "pedaling", journal).await;
+
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answered_questions_survive_restart_without_re_embedding() {
+    support_harness::install_multi_namespace_bounds();
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let scratch = tempfile::tempdir().expect("scratch for store copies");
+    let provider = composer().await;
+    let server = start(
+        data.path(),
+        &provider,
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+    )
+    .await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(SPACE, SUBJECT).await;
+    let mut events = Subscription::open(&server, SPACE).await;
+    let notebook = encode(&mut client, &mut events, SPACE, NOTEBOOK).await;
+    drop(events);
+    assert_eq!(stored_questions(data.path(), SPACE, scratch.path()), 1);
+    drop(client);
+    server.stop().await;
+
+    let restarted = KeywordDispatcher::new(KEYWORDS, MODEL);
+    let server = start(data.path(), &provider, restarted.clone()).await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    assert_eq!(stored_questions(data.path(), SPACE, scratch.path()), 1);
+    recall_by_question(&mut client, SPACE, "fiddle", notebook).await;
+    assert_eq!(
+        restarted.calls_matching(is_question),
+        0,
+        "restart re-embedded answered questions"
+    );
+    drop(client);
+    server.stop().await;
+}

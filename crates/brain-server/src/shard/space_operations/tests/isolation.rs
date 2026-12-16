@@ -439,35 +439,40 @@ fn writes_of_one_space_apply_in_admission_order() {
     });
 }
 
+/// Two writes' bytes fill the shard's write budget: a third write waits for
+/// room and is answered backpressure once its deadline passes, and a write
+/// waiting when an admitted write is answered takes the room it frees.
 #[test]
-fn full_lane_answers_backpressure_with_retry_after() {
+fn an_exhausted_write_budget_answers_backpressure_with_retry_after() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
-        let (owner, drain) = owner_with(&fixture, bounds(GIB, 4));
-        assert_eq!(owner.registry.bounds().lane_depth().get(), 2);
+        let record = u64::try_from(brain_core::bounds::WAL_RECORD_BUDGET_BYTES).unwrap();
+        let budget = std::num::NonZeroU64::new(2 * record).unwrap();
+        let (owner, drain) = owner_with(&fixture, bounds(GIB, 4).with_write_budget(budget));
         let a = fixture.first;
 
         // The first write runs and is held at the WAL; the second waits behind
-        // it. Together they fill A's lane.
+        // it. Together they hold the whole budget.
         let first = spawn_encode(&fixture, &owner, a, 1);
         let message = drain.recv_async().await.unwrap();
         expect_payload(&message, a);
         let second = spawn_encode(&fixture, &owner, a, 2);
         lane_holds(&owner, 2).await;
 
-        for slot in [3, 4] {
-            let refused = answers(
-                "a write to a full lane",
-                spawn_encode(&fixture, &owner, a, slot),
-            )
-            .await
-            .unwrap_err();
+        let refused = [
+            spawn_encode(&fixture, &owner, a, 3),
+            spawn_encode(&fixture, &owner, a, 4),
+        ];
+        for refused in refused {
+            let refused = answers("a write beyond the budget", refused)
+                .await
+                .unwrap_err();
             let OpError::SpaceWriteBackpressure {
                 cause,
                 retry_after_ms,
             } = &refused
             else {
-                panic!("a full lane answers backpressure, not {refused:?}");
+                panic!("an exhausted budget answers backpressure, not {refused:?}");
             };
             assert_eq!(*cause, BackpressureCause::QueueFull);
             assert!(retry_after_ms.get() > 0);
@@ -475,18 +480,30 @@ fn full_lane_answers_backpressure_with_retry_after() {
         }
         assert_eq!(summary(&owner)["backpressure_queue_full"], 2);
 
-        // The refused writes left nothing behind: the admitted two commit.
+        // The second write waited behind the held first past the lane's
+        // limit and never runs. A write waiting for room is admitted once
+        // the first is answered, and the refused writes left nothing behind.
+        let waiting = spawn_encode(&fixture, &owner, a, 5);
         deliver(message, &owner, Lsn(1));
         assert_eq!(first.await.unwrap().lsn(), Lsn(1));
-        let message = drain.recv_async().await.unwrap();
+        assert!(matches!(
+            second.await,
+            Err(OpError::SpaceWriteBackpressure {
+                cause: BackpressureCause::QueueDeadline,
+                ..
+            })
+        ));
+        let message = answers("the waiting write", drain.recv_async())
+            .await
+            .unwrap();
         expect_payload(&message, a);
         deliver(message, &owner, Lsn(2));
-        assert_eq!(second.await.unwrap().lsn(), Lsn(2));
+        assert_eq!(waiting.await.unwrap().lsn(), Lsn(2));
         assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
         let items = list(&owner, a).await.unwrap();
         assert_eq!(
             listed(&items),
-            [fixture.memory(1).raw(), fixture.memory(2).raw()]
+            [fixture.memory(1).raw(), fixture.memory(5).raw()]
         );
         owner.close().await;
     });

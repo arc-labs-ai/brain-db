@@ -6964,17 +6964,14 @@ fn spawn_shard_with_bounds(
                         embed_threshold: extractor_tuning_spawn_cfg.resolver_embed_threshold,
                     });
                 // Exact-space memories drain through the shard's space owner.
-                let derivation = Rc::new(space_operations::SpaceDerivationAdapter::new(
-                    Arc::clone(&space_operations),
-                ));
-                let question_publisher = derivation.question_publisher(
-                    Arc::clone(&hype_cleanup_for_shard),
-                    Arc::clone(&question_index),
-                );
                 extractor_worker = extractor_worker
                     .with_space_input(space_operations.extraction_input())
-                    .with_space_derivation(derivation)
-                    .with_question_publisher(Rc::new(question_publisher))
+                    .with_space_derivation(Rc::new(
+                        space_operations::SpaceDerivationAdapter::new(Arc::clone(
+                            &space_operations,
+                        ))
+                        .with_question_embedder(ops.clone()),
+                    ))
                     .with_space_entity_index(Rc::new(
                         space_adapters::SpaceEntityIndexAdapter::new(Arc::clone(&space_operations)),
                     ));

@@ -1354,7 +1354,8 @@ Each stage uses that snapshot.
    and response schema form the stable prefix, followed by the source envelope and
    full memory. The task, window and optional hints follow the memory. Facts carry
    source quotes, predicate senses, roles, circumstances, time, attribution, basis
-   and links.
+   and links. The same reply proposes up to three questions the memory
+   answers, each with a verbatim answer quote (HyPE).
 4. **Locate and validate** resolves exact quotes first and Unicode-normalized
    equivalents second. Missing or ambiguous quotes produce typed rejections.
    Schema, calendar, duration and modality checks run per fact. A repair of a
@@ -1371,6 +1372,18 @@ Each stage uses that snapshot.
 7. **Admit and store** checks assertion and reference invariants, binds declared
    predicates when the role shapes match, stamps the pinned schema generation
    and publishes facts and their receipts through the owner transaction.
+
+An answered question whose answer quote is not found in its window, that is
+not a bounded question, or that repeats an earlier question is dropped; it
+never refuses the facts. Before the batch commits, the owner's port embeds the
+members' questions in one call with the space's read embedder, and the owner
+reduces and quantizes each vector at the statement-vector width. The derivation
+record carries each question, its answer span and its vector. Applying it
+replaces the memory's prior questions: each question becomes a
+generated-question search document and one row of the generation's
+answered-question table, sealed like the document and keyed by source memory.
+A failed embedding call leaves the questions lexical only. Without a
+statement-vector deployment, questions carry no vector.
 
 The bounded receipt retains detection status, compose candidate dispositions and
 admission outcomes. Each compose refusal and field repair names its location

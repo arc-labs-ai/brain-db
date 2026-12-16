@@ -195,9 +195,7 @@ mod tests {
     #[test]
     fn the_global_budget_reserves_exact_space_preparation_bytes() {
         let bounds = brain_core::bounds::active();
-        let preparation_bytes = bounds.derivation_preparation_slots() as u64
-            * bounds.shards as u64
-            * brain_core::bounds::PER_MEMORY_PREP_BYTES;
+        let preparation_bytes = bounds.derivation_preparation_bytes * bounds.shards as u64;
         assert_eq!(
             global().budget_bytes() + preparation_bytes,
             bounds.derivation_budget_bytes,

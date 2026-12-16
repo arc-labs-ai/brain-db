@@ -39,6 +39,7 @@ use super::custody::CustodyError;
 use super::errors::{custody_refusal, unavailable};
 use super::registry::JobClass;
 use super::transaction::{buffered_encode_ack, replacement_transaction, transaction_authority};
+use super::write_group::TurnFacts;
 use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError, WriteFault};
 use super::{now_unix_nanos, ContentHitQuery, PayloadKeys, SpaceOperations};
 #[cfg(test)]
@@ -737,6 +738,31 @@ impl SpaceOperations {
 }
 
 impl EncodeWrite {
+    /// What decides whether this ENCODE may share a lane turn: a native
+    /// ENCODE that binds by content may; any other runs alone.
+    pub fn turn_facts(&self) -> Option<TurnFacts> {
+        match self {
+            Self::Native { prepared, .. } => Some(TurnFacts::new(
+                prepared.request_id(),
+                prepared.content_hash()?,
+            )),
+            #[cfg(test)]
+            Self::Intent { .. } => None,
+        }
+    }
+
+    /// Bytes the ENCODE keeps in memory until it is answered: its vector and
+    /// one WAL record's budget for its text and metadata.
+    pub fn admission_bytes(&self) -> u64 {
+        let record = brain_core::bounds::WAL_RECORD_BUDGET_BYTES;
+        let bytes = match self {
+            Self::Native { .. } => std::mem::size_of::<[f32; VECTOR_DIM]>() + record,
+            #[cfg(test)]
+            Self::Intent { .. } => record,
+        };
+        u64::try_from(bytes).unwrap_or(u64::MAX)
+    }
+
     /// Answer a prior receipt or a content hit, or admit the request's
     /// payload key, mark the space for derivation and yield its WAL record.
     pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<AppliedEncode, PendingEncode> {
@@ -819,6 +845,18 @@ impl EncodeWrite {
 }
 
 impl ContentHitWrite {
+    /// What decides whether this probe may share a lane turn: a native
+    /// probe that binds by content may; any other runs alone.
+    pub fn turn_facts(&self) -> Option<TurnFacts> {
+        match self {
+            Self::Native { facts, .. } => facts
+                .query
+                .map(|query| TurnFacts::new(facts.request_id, query.content_hash)),
+            #[cfg(test)]
+            Self::Query(_) => None,
+        }
+    }
+
     /// Answer the request's prior receipt or its content hit, or `None` when
     /// the request must insert. A receipt that fails to commit faults the
     /// space.

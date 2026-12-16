@@ -46,6 +46,9 @@ use super::*;
 
 pub type StatementEvidencePair = (StatementId, MemoryId);
 
+/// The tag of the lane that matches the cue against answered-question vectors.
+pub const HYPE_LANE: &str = "hype";
+
 pub struct CueTerms(Vec<String>);
 
 impl CueTerms {
@@ -680,7 +683,7 @@ impl StatementLane<'_> {
 
     fn trace_lane(&self) -> RecallTraceLane {
         match self.tag {
-            "statement_vector" => RecallTraceLane::StatementVector,
+            "statement_vector" | HYPE_LANE => RecallTraceLane::StatementVector,
             "subject" => RecallTraceLane::StatementSubject,
             _ => RecallTraceLane::StatementLexical,
         }
@@ -1546,7 +1549,14 @@ where
         }
     }
     if document.facts().is_empty() {
-        return Ok(admission.relevance(hit.source, claim));
+        // A generated question is relevance evidence for its source: the cue
+        // matched a question the source answers, whatever slots the cue binds.
+        return Ok(match (document.kind(), admission) {
+            (DerivedDocumentKind::GeneratedQuestion, CandidateAdmission::Structured(_)) => {
+                Ok(PassageVote::RelevanceOnly(hit.source))
+            }
+            _ => admission.relevance(hit.source, claim),
+        });
     }
     let kind = match document.kind() {
         DerivedDocumentKind::Occurrence => TraceDocumentKind::Occurrence,
@@ -1753,7 +1763,7 @@ fn render(
         return Ok(None);
     };
     if let Some((id, assertion, time)) = assertion {
-        if assertion.nested() || !matches!(assertion.fallback(), Fallback::Declared) {
+        if assertion.nested() || matches!(assertion.fallback(), Fallback::Unstructured { .. }) {
             return Ok(None);
         }
         let Some(claim) = CitedClaim::new(&assertion, memory, source_text) else {

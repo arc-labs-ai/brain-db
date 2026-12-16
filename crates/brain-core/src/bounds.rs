@@ -450,6 +450,10 @@ pub struct Overrides {
     pub llm_fanout: Option<usize>,
     /// Ceiling on the number of prepared memories per shard.
     pub inflight_memories_ceiling: Option<usize>,
+    /// Ceiling on the bytes one shard's exact-space derivations hold in
+    /// flight. Only lowers what the machine affords, never below one
+    /// memory's preparation.
+    pub derivation_preparation_bytes: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -473,6 +477,12 @@ pub struct MachineBounds {
     /// Bytes derivation may hold in flight at once, across every shard. Never
     /// below [`MIN_DERIVATION_BUDGET_BYTES`].
     pub derivation_budget_bytes: u64,
+    /// Bytes one shard's exact-space derivations may hold in flight: memory
+    /// text, prompt and response buffers, and results waiting for ordered
+    /// commit. Half of [`MachineBounds::derivation_budget_bytes`] divided
+    /// across the shards, lowered by the operator's ceiling, never below one
+    /// memory's preparation.
+    pub derivation_preparation_bytes: u64,
     /// Shards this deployment runs.
     pub shards: usize,
     /// Cores one shard may claim. An unknown core count yields one.
@@ -615,21 +625,13 @@ impl MachineBounds {
 }
 
 impl MachineBounds {
-    /// Exact-space preparation slots in one shard's share of the derivation budget.
-    #[must_use]
-    pub fn derivation_preparation_slots(&self) -> usize {
-        let slots = self.derivation_budget_bytes / 2 / PER_MEMORY_PREP_BYTES / self.shards as u64;
-        self.inflight_memories
-            .min(usize::try_from(slots).unwrap_or(usize::MAX))
-    }
-
     /// Bytes shared by provider payloads and namespace-sweep preparation.
     /// The exact-space reservation leaves at least half for this shared pool.
     #[must_use]
     pub fn derivation_provider_budget_bytes(&self) -> u64 {
-        let exact_space_bytes =
-            self.derivation_preparation_slots() as u64 * self.shards as u64 * PER_MEMORY_PREP_BYTES;
-        self.derivation_budget_bytes - exact_space_bytes
+        let exact_space_bytes = self.derivation_preparation_bytes * self.shards.max(1) as u64;
+        self.derivation_budget_bytes
+            .saturating_sub(exact_space_bytes)
     }
 }
 
@@ -860,6 +862,9 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
         .max(MIN_DERIVATION_BUDGET_BYTES)
         .max((shards as u64).saturating_mul(2 * PER_MEMORY_PREP_BYTES));
     let max_requests_in_flight = requests_per_shard.saturating_mul(shards);
+    let derivation_preparation_bytes = (derivation_budget_bytes / 2 / shards as u64)
+        .min(overrides.derivation_preparation_bytes.unwrap_or(u64::MAX))
+        .max(PER_MEMORY_PREP_BYTES);
 
     // A transport earns its sockets only while a call is in flight on it, and
     // the process admits `max_requests_in_flight` at once, so endpoints past
@@ -1006,6 +1011,7 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
         available_memory_bytes: probe.available_memory_bytes,
         derivation_share_bytes,
         derivation_budget_bytes,
+        derivation_preparation_bytes,
         shards,
         cores_per_shard,
         blocking_pool_width,
@@ -2380,25 +2386,57 @@ mod tests {
             );
             assert_eq!(bounds.inflight_memories_ceiling, effective);
             assert_eq!(bounds.inflight_memories, effective);
-            assert_eq!(bounds.derivation_preparation_slots(), effective);
             assert!(bounds.llm_fanout <= effective);
             check(&bounds).unwrap();
         }
     }
 
     #[test]
-    fn exact_space_preparation_slots_share_the_derivation_byte_budget() {
+    fn exact_space_preparation_bytes_share_the_derivation_byte_budget() {
         let mut machine = probe(24 * GIB, 16, 8);
         machine.derivation_share_bytes = Some(MIN_DERIVATION_BUDGET_BYTES);
         let bounds = resolve(&machine, &Overrides::default());
-        let preparation = bounds.derivation_preparation_slots() as u64
-            * bounds.shards as u64
-            * PER_MEMORY_PREP_BYTES;
+        let preparation = bounds.derivation_preparation_bytes * bounds.shards as u64;
         assert_eq!(preparation, bounds.derivation_budget_bytes / 2);
         assert_eq!(
             preparation + bounds.derivation_provider_budget_bytes(),
             bounds.derivation_budget_bytes,
         );
+    }
+
+    #[test]
+    fn exact_space_preparation_bytes_scale_with_the_sensed_memory() {
+        let per_shard = |memory| {
+            resolve(&probe(memory, 16, 4), &Overrides::default()).derivation_preparation_bytes
+        };
+        assert_eq!(per_shard(40 * GIB), 2 * per_shard(20 * GIB));
+        assert_eq!(per_shard(20 * GIB), 256 * MIB);
+        assert!(per_shard(256 * MIB) >= PER_MEMORY_PREP_BYTES);
+    }
+
+    #[test]
+    fn exact_space_preparation_bytes_ceiling_only_lowers_the_sensed_share() {
+        let with = |ceiling| {
+            resolve(
+                &probe(20 * GIB, 16, 4),
+                &Overrides {
+                    derivation_preparation_bytes: Some(ceiling),
+                    ..Overrides::default()
+                },
+            )
+        };
+        let sensed = resolve(&probe(20 * GIB, 16, 4), &Overrides::default());
+        assert_eq!(with(64 * MIB).derivation_preparation_bytes, 64 * MIB);
+        assert_eq!(
+            with(64 * MIB).derivation_provider_budget_bytes(),
+            sensed.derivation_budget_bytes - 4 * 64 * MIB,
+            "bytes the exact-space share gives up return to the shared pool"
+        );
+        assert_eq!(
+            with(u64::MAX).derivation_preparation_bytes,
+            sensed.derivation_preparation_bytes
+        );
+        assert_eq!(with(1).derivation_preparation_bytes, PER_MEMORY_PREP_BYTES);
     }
 
     // -----------------------------------------------------------------
@@ -2668,6 +2706,7 @@ mod tests {
             "available_memory_bytes",
             "derivation_share_bytes",
             "derivation_budget_bytes",
+            "derivation_preparation_bytes",
             "shards",
             "cores_per_shard",
             "blocking_pool_width",
@@ -2714,7 +2753,7 @@ mod tests {
         }
         assert_eq!(
             json.as_object().expect("an object").len(),
-            44,
+            46,
             "a field added to the table must be added to the report"
         );
     }

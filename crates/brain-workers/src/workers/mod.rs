@@ -51,7 +51,7 @@ pub use residency::{
 };
 /// The scheduler's port for pinned attempts and durable settlement.
 pub use space_derivation::{
-    DerivationMemberOutcome, PortFuture, QuestionPublicationSettled, SpaceDerivationCommitted,
+    DerivationMemberOutcome, PortFuture, QuestionEmbeddings, SpaceDerivationCommitted,
     SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError,
     SpaceDerivationStages, SpaceDerivationTarget, SPACE_TARGETS_PER_CYCLE,
 };

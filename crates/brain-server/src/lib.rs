@@ -267,7 +267,8 @@ pub fn run() -> ExitCode {
     // One reading of the memory ceiling, taken before anything derived from it
     // is installed, so every figure this boot resolves describes one machine
     // rather than two moments of a live sensor.
-    let available = machine::available_memory_bytes();
+    let memory = machine::memory_reading();
+    let available = memory.map(|reading| reading.bytes);
     let fd_soft_limit = machine::fd_soft_limit();
     // Every sizing value this process runs with, resolved from one reading of
     // the machine and the operator's overrides. The table carries
@@ -302,7 +303,9 @@ pub fn run() -> ExitCode {
             cores = bounds.cores,
             available_memory_bytes = bounds.available_memory_bytes,
             derivation_share_bytes = bounds.derivation_share_bytes,
+            memory_source = memory.map_or("unsensed", |reading| reading.source.as_str()),
             derivation_budget_bytes = bounds.derivation_budget_bytes,
+            derivation_preparation_bytes = bounds.derivation_preparation_bytes,
             shards = bounds.shards,
             cores_per_shard = bounds.cores_per_shard,
             blocking_pool_width = bounds.blocking_pool_width,

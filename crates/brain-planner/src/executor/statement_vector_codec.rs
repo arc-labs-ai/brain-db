@@ -61,6 +61,11 @@ pub struct QuantizedVector {
 }
 
 impl QuantizedVector {
+    /// A stored quantized vector; refuses a nonfinite or negative scale.
+    pub fn from_parts(values: Vec<i8>, scale: f32) -> Option<Self> {
+        (scale.is_finite() && scale >= 0.0).then_some(Self { values, scale })
+    }
+
     pub fn values(&self) -> &[i8] {
         &self.values
     }

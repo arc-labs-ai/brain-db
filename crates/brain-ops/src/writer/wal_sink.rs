@@ -63,7 +63,7 @@ pub trait WalSink: Send + Sync {
 /// Errors a `WalSink` can surface. A latched WAL-broken failure becomes
 /// `StorageFaulted`; everything else becomes `Internal`. Tests use
 /// `Internal("…")` directly.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum WalSinkError {
     #[error("wal sink internal: {0}")]
     Internal(String),

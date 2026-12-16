@@ -1,3 +1,4 @@
+mod answered_questions;
 mod candidates;
 mod field_path;
 mod time_path;
@@ -11,6 +12,10 @@ use super::assertion::SlotRole;
 use super::{Assertion, AssertionKind, SourceContext, StructuralSlot};
 use crate::{EntityTypeId, MemoryId, PredicateId, RelationTypeId};
 
+pub use answered_questions::{
+    AnsweredQuestion, AnsweredQuestionError, AnsweredQuestions, MAX_ANSWERED_QUESTIONS,
+    MAX_QUESTION_BYTES,
+};
 pub use candidates::{
     AssertionCandidate, AssertionCandidateParts, CandidateAttribution, CandidateAttributionAgent,
     CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateLink, CandidateOutcome,

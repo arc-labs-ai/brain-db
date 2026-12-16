@@ -38,7 +38,8 @@ const SPACE: Space = Space::new("tenant_statement_vectors", "statements");
 const SUBJECT: &str = "reader";
 const ENTITY: &str = "Mira";
 const RECALL_ENTITY: &str = "A. Johnson";
-const RECALL_MEMORY: &str = "A. Johnson kept a blue notebook.";
+/// Names its entity in a fact with no object, which projects no statement.
+const RECALL_MEMORY: &str = "The blue notebook belongs to A. Johnson.";
 const TABLE: &str = "__space_statement_vectors";
 const PROMPT: Duration = Duration::from_secs(2);
 

@@ -26,6 +26,10 @@ each distinct grounded entity filler of `object`, `recipient`, `participant`,
 The label carries that structural slot and the predicate sense (`base_form`,
 `definition` and `lang`). The sense comes from the assertion and has no
 relation-type identity. Literal and unresolved fillers remain in the assertion.
+An open assertion whose `subject` and `object` are both entities also projects
+one typed `brain:related_to` relation from subject to object, carrying the
+predicate surface and definition as its open label. A literal `object` projects
+a statement and no relation.
 
 A predicate resolved against the effective schema uses the declaration's
 projection. The declared relation type and the declaration's ordered endpoint

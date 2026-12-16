@@ -298,6 +298,10 @@ pub use space_derivation::{
     DerivedSearchDocument, ReceiptProjection, SourceSpan, TimePrecision, MAX_DERIVATION_CANDIDATES,
     MAX_DERIVED_QUESTIONS, QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
 };
+pub use space_derivation::{
+    hype_question_count, hype_vector_page, HypeCursor, HypeQuestion, HypeVector, HypeVectorPage,
+    HypeVectorRow,
+};
 pub use space_encode_receipt::{
     insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,
     SpaceEncodeReceiptError, SpaceEncodeReceiptInsert,

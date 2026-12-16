@@ -6,6 +6,8 @@ Keep the doer or state holder as subject and the affected or described value as 
 
 Preserve polarity, modality and recurrence separately. Keep the scope of negation and conditions, and mark claims that occur only inside content or a condition. Preserve embedded questions. Use links for proposition references, corrections, exceptions, alternatives, parts and support. Assign a short local id only when another assertion links to it. Use null for unused ids and empty arrays for unused collections.
 
+Also give up to three short questions this memory answers, phrased as someone would ask them later. Each question has an answer field quoting a short, contiguous, verbatim span of the memory that supplies the answer. Use an empty questions array when the memory answers nothing.
+
 ## Rules
 
 1. Give every fact a time. Date events by when they happened or will happen. Date unbounded ongoing states, attributes, relationships and rules as of the stated document date or the memory's created_at, at day precision. Record that basis in time.anchor. Example — “The gate is open” → open as of the creation date.

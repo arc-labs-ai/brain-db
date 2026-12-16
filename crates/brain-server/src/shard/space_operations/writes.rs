@@ -68,6 +68,7 @@ use super::session::{
 };
 use super::transaction::{PendingTransaction, SettledTransaction, SingleWrite, TransactionWrite};
 use super::usage::{PendingRecallUsage, PendingUsage, RecallUsageWrite, UsageWrite};
+use super::write_group::TurnFacts;
 use super::SpaceRequeueOutcome;
 use super::{PendingStatementVectors, StatementVectorsWrite};
 use brain_protocol::SessionCreateResponse;
@@ -342,6 +343,24 @@ impl LaneWork for SlotWrite {
 }
 
 impl SlotWrite {
+    /// What decides whether this write may share a lane turn; `None` for a
+    /// write that runs alone.
+    pub fn turn_facts(&self) -> Option<TurnFacts> {
+        match self {
+            Self::Encode(write, _) => write.turn_facts(),
+            Self::ContentHit(write, _) => write.turn_facts(),
+            _ => None,
+        }
+    }
+
+    /// Bytes the write keeps in memory from admission until it is answered.
+    pub fn admission_bytes(&self) -> u64 {
+        match self {
+            Self::Encode(write, _) => write.admission_bytes(),
+            _ => u64::try_from(brain_core::bounds::WAL_RECORD_BUDGET_BYTES).unwrap_or(u64::MAX),
+        }
+    }
+
     fn refused(self, refusal: OpError) -> Answer {
         let result = match self {
             Self::Encode(_, reply) => Reply::Encode(reply, Err(refusal)),
