@@ -1284,6 +1284,7 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
             polarity: AssertionPolarity::Positive,
             modality: AssertionModality::Actual,
             recurrence: Recurrence::Single,
+            property: None,
             attribution: Vec::new(),
             links: Vec::new(),
             nested: false,

@@ -256,7 +256,7 @@ fn fact(quote: &str, names: &[&str], remainder: Option<&str>, date: Option<(&str
         "id": null, "quote": quote,
         "predicate": {"base_form": "mention", "definition": DEFINITION},
         "roles": roles, "circumstances": [], "polarity": "positive", "modality": "actual",
-        "recurrence": "single", "basis": "stated", "links": [], "time": time,
+        "recurrence": "single", "property": null, "basis": "stated", "links": [], "time": time,
         "source": {"who": "unknown creator", "relayed_by": null}
     })
 }

@@ -460,7 +460,7 @@ define predicate traveled_to {
                 {"role": "object", "quote": "the planetarium"}
             ],
             "circumstances": [], "polarity": "positive", "modality": "actual",
-            "recurrence": "single", "basis": "stated", "links": [],
+            "recurrence": "single", "property": null, "basis": "stated", "links": [],
             "time": {"value": "2020-01-15T00:00:00Z", "precision": "second", "anchor": "explicit UTC timestamp", "quote": "2020-01-15T00:00:00Z"},
             "source": {"who": "unknown creator", "relayed_by": null}
         }]})

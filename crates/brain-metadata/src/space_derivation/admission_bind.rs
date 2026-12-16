@@ -238,6 +238,7 @@ impl<'a> AdmissionBindings<'a> {
                 text: parts.text.clone(),
                 span,
                 kind: parts.kind,
+                property: parts.property.clone().filter(|_| predicate.is_some()),
                 predicate,
                 roles,
                 circumstances,

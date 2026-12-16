@@ -729,7 +729,7 @@ fn wire_fact(quote: &str) -> Value {
         "id": null, "quote": quote,
         "predicate": {"base_form": "supplies", "definition": "Supply from a supplier to a component."},
         "roles": [], "circumstances": [], "polarity": "positive", "modality": "actual",
-        "recurrence": "single", "basis": "stated", "links": [],
+        "recurrence": "single", "property": null, "basis": "stated", "links": [],
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
         "source": {"who": "unknown creator", "relayed_by": null},
     })
@@ -1179,6 +1179,7 @@ fn candidate(
                 polarity: AssertionPolarity::Negative,
                 modality: AssertionModality::Possible,
                 recurrence: Recurrence::Single,
+                property: None,
                 attribution: vec![],
                 links: vec![],
                 nested: false,

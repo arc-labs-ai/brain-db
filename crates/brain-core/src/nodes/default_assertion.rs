@@ -6,11 +6,13 @@ use crate::time::Span;
 
 use super::assertion_derivation::{AssertionId, SchemaGenerationId};
 
+mod property;
 mod source;
 mod time;
 mod validate;
 mod value;
 
+pub use property::{PropertyError, PropertyValues, StateProperty};
 pub use source::{
     Attachment, AudienceMember, CreatedAt, IngestedAt, SegmentSource, Source, SourceContext,
     SourceContextError, SourceContextParts,
@@ -104,6 +106,13 @@ pub struct AssertionParts {
     /// - Email "Mia sent one notice" → `recurrence=single`.
     /// - Sensor "Measure flow every minute" → `recurrence=recurring`.
     pub recurrence: Recurrence,
+
+    /// The property of the subject whose value the object states, when the
+    /// assertion states one. Only an assertion with a predicate carries it.
+    ///
+    /// - Sensor "T-12 now reads 36.1 C" → `property=temperature reading (one value)`.
+    /// - Chat "Mia called" → `property=absent`.
+    pub property: Option<StateProperty>,
 
     /// The evidence chain from the origin of the claim toward the memory creator.
     ///

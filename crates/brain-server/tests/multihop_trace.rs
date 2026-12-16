@@ -989,7 +989,7 @@ fn occurrence_candidates(evidence: &str) -> JsonValue {
         "id": null, "quote": evidence,
         "predicate": {"base_form": "review", "definition": "examine the inventory"},
         "roles": roles, "circumstances": [], "polarity": "positive",
-        "modality": "actual", "recurrence": "single",
+        "modality": "actual", "recurrence": "single", "property": null,
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
         "source": {"who": "unknown creator", "relayed_by": null},
         "basis": "stated", "links": [],

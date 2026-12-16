@@ -220,7 +220,7 @@ fn response(malformed: bool, organized: bool) -> Value {
         "roles": [{"role": "subject", "quote": actor}, {"role": "object", "quote": "cobalt"},
             {"role": "project", "quote": "Atlas"}],
         "circumstances": [{"kind": "location", "quote": "Paris"}],
-        "polarity": "positive", "modality": "actual", "recurrence": "single",
+        "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
         "time": {"value": "2024", "precision": "year", "anchor": null, "quote": "2024"},
         "source": {"who": "Zoë", "relayed_by": null}, "basis": "stated", "links": [],
     })];
@@ -229,7 +229,7 @@ fn response(malformed: bool, organized: bool) -> Value {
             "id": null, "quote": "joined Atlas.",
             "predicate": {"base_form": "joined", "definition": "become a member of a group"},
             "roles": [{"role": "subject", "value": "Alice"}, {"role": "object", "quote": "Atlas"}],
-            "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
+            "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
             "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
             "source": {"who": "Zoë", "relayed_by": null}, "basis": "stated", "links": [],
         }));

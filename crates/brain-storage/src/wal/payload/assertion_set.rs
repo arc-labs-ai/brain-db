@@ -825,15 +825,15 @@ mod row {
     use brain_core::ids::EntityId;
     use brain_core::nodes::assertion::{
         MAX_PREDICATE_GLOSS_BYTES, MAX_PREDICATE_LEMMA_BYTES, MAX_PREDICATE_SPAN_BYTES,
-        MAX_QUANTITY_UNIT_BYTES, MAX_SLOT_SPAN_BYTES,
+        MAX_PROPERTY_NAME_BYTES, MAX_QUANTITY_UNIT_BYTES, MAX_SLOT_SPAN_BYTES,
     };
     use brain_core::nodes::{
         AnchorOffset, AnchorRelation, AssertionEntityType, AssertionKind, AssertionParts,
         AssertionPredicate, AssertionTime, Attribution, AttributionAgent, AttributionBasis,
         Circumstance, Citation, CitedValue, CreatedAt, EntityTypeResolution, Fallback, Link,
-        LinkKind, Modality, Polarity, PredicateResolution, Quantity, QuantityOf, QuantityParts,
-        QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, Role,
-        TimeAnchor, Zone,
+        LinkKind, Modality, Polarity, PredicateResolution, PropertyValues, Quantity, QuantityOf,
+        QuantityParts, QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question,
+        Recurrence, Role, StateProperty, TimeAnchor, Zone,
     };
     use brain_core::time::{CivilDateTime, TimePoint, TimePrecision, ZoneOffset};
 
@@ -860,6 +860,9 @@ mod row {
     );
     reason_tags!(recurrence_tag, read_recurrence, Recurrence, "recurrence";
         0 => Single, 1 => Recurring,
+    );
+    reason_tags!(values_tag, read_values, PropertyValues, "property values";
+        0 => One, 1 => Many,
     );
     reason_tags!(link_tag, read_link_kind, LinkKind, "assertion link";
         0 => Corrects, 1 => ExceptionTo, 2 => InsteadOf, 3 => PartOf, 4 => Supports,
@@ -902,6 +905,10 @@ mod row {
         out.byte(polarity_tag(row.polarity()))?;
         out.byte(modality_tag(row.modality()))?;
         out.byte(recurrence_tag(row.recurrence()))?;
+        out.optional(row.property(), |out, property| {
+            out.text(property.name())?;
+            out.byte(values_tag(property.values()))
+        })?;
         out.count(row.attribution().len())?;
         for attribution in row.attribution() {
             write_attribution(out, attribution)?;
@@ -943,6 +950,16 @@ mod row {
         let polarity = read_polarity(&mut input.bytes)?;
         let modality = read_modality(&mut input.bytes)?;
         let recurrence = read_recurrence(&mut input.bytes)?;
+        let property = input.optional(|input| {
+            let name = input.text(MAX_PROPERTY_NAME_BYTES)?;
+            let values = read_values(&mut input.bytes)?;
+            let property = StateProperty::new(&name, values)
+                .map_err(|_| AssertionSetCodecError::InvalidField("property"))?;
+            if property.name() != &*name {
+                return Err(AssertionSetCodecError::InvalidField("property"));
+            }
+            Ok(property)
+        })?;
         let attribution = input.rows("attribution", MAX_ATTRIBUTION, 3, Decoder::attribution)?;
         let links = input.rows("links", MAX_LINKS, 29, |input| {
             Ok(Link {
@@ -975,6 +992,7 @@ mod row {
                 polarity,
                 modality,
                 recurrence,
+                property,
                 attribution,
                 links,
                 nested,

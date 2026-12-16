@@ -110,6 +110,36 @@
             "recurring"
           ]
         },
+        "property": {
+          "description": "The property of the subject whose value the object states, or null when the fact states no property value.",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "The plainest generic noun phrase for the property, without the subject, the value, the time or the verb."
+                },
+                "values": {
+                  "type": "string",
+                  "enum": [
+                    "one",
+                    "many"
+                  ],
+                  "description": "one when the subject holds a single value of the property at a time, so a new value replaces the earlier one; many when values accumulate."
+                }
+              },
+              "required": [
+                "name",
+                "values"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "time": {
           "type": "object",
           "properties": {
@@ -207,6 +237,7 @@
         "polarity",
         "modality",
         "recurrence",
+        "property",
         "time",
         "source",
         "basis",

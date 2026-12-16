@@ -13,9 +13,9 @@ use brain_core::nodes::{
     AnchorOffset, AnchorRelation, AssertionKind, AssertionTime, AssertionTimeBound,
     AssertionTimeBounds, Attachment, AttributionAgent, AttributionBasis, AudienceMember,
     Circumstance, Citation, CitedValue, CreatedAt, Fallback, LinkKind, Modality, Polarity,
-    PredicateResolution, Quantity, QuantityOf, QuantitySpans, QuantityUnit, QuantityValue,
-    Question, Recurrence, Role, SegmentSource, Source, SourceContext, SourceContextError,
-    SourceContextParts, StructuralSlot, Value, Zone,
+    PredicateResolution, PropertyValues, Quantity, QuantityOf, QuantitySpans, QuantityUnit,
+    QuantityValue, Question, Recurrence, Role, SegmentSource, Source, SourceContext,
+    SourceContextError, SourceContextParts, StructuralSlot, Value, Zone,
 };
 use brain_core::time::{Span, SpanError, TimePoint, TimePrecision, ZoneOffset};
 use serde::de::{self, SeqAccess, Visitor};
@@ -112,6 +112,10 @@ pub struct AssertionInspectRow {
     pub modality: Modality,
     #[serde(with = "RecurrenceCodec")]
     pub recurrence: Recurrence,
+    /// The property of the subject whose value the object states; absent
+    /// when the assertion states none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property: Option<AssertionPropertyView>,
     attribution: BoundedRows<AttributionView, MAX_ATTRIBUTION>,
     links: BoundedRows<AssertionLinkView, MAX_LINKS>,
     pub nested: bool,
@@ -181,6 +185,10 @@ impl From<AssertionRowRef<'_>> for AssertionInspectRow {
             polarity: assertion.polarity(),
             modality: assertion.modality(),
             recurrence: assertion.recurrence(),
+            property: assertion.property().map(|property| AssertionPropertyView {
+                name: property.name().into(),
+                values: property.values(),
+            }),
             attribution: BoundedRows(
                 assertion
                     .attribution()
@@ -212,6 +220,23 @@ impl From<AssertionRowRef<'_>> for AssertionInspectRow {
             },
         }
     }
+}
+
+/// The stated property: its normalized name, and `one` when the subject holds
+/// a single value of it at a time or `many` when values accumulate.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertionPropertyView {
+    pub name: Box<str>,
+    #[serde(with = "PropertyValuesCodec")]
+    pub values: PropertyValues,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PropertyValues", rename_all = "snake_case")]
+enum PropertyValuesCodec {
+    One,
+    Many,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

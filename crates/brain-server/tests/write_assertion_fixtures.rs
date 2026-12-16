@@ -478,7 +478,7 @@ fn compose(case: &Case, prompt: &Value) -> Value {
                 "resolution": resolution},
             "roles": roles,
             "circumstances": circumstances,
-            "polarity": row.polarity, "modality": row.modality, "recurrence": row.recurrence,
+            "polarity": row.polarity, "modality": row.modality, "recurrence": row.recurrence, "property": null,
             "attribution": attribution, "links": [], "nested": false,
         })
     }).collect();

@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_PREDICATE_LEMMA_BYTES: usize = 256;
 pub const MAX_PREDICATE_GLOSS_BYTES: usize = 256;
+/// Longest normalized name of a property an assertion states a value of.
+pub const MAX_PROPERTY_NAME_BYTES: usize = 256;
 pub const MAX_QUANTITIES: usize = 8;
 pub const MAX_SLOT_SPAN_BYTES: usize = 1024;
 pub const MAX_PREDICATE_SPAN_BYTES: usize = 256;

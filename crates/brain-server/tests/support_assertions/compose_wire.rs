@@ -108,7 +108,7 @@ pub fn quote_reply(prompt: &Value, candidates: Vec<Value>) -> Value {
             },
             "roles": roles, "circumstances": circumstances, "time": time,
             "source": {"who": who, "relayed_by": relayed_by},
-            "polarity": row["polarity"], "modality": row["modality"], "recurrence": row["recurrence"],
+            "polarity": row["polarity"], "modality": row["modality"], "recurrence": row["recurrence"], "property": null,
             "basis": basis, "links": links,
         })
     }).collect();

@@ -201,7 +201,7 @@ fn prior_fact(
     use brain_core::nodes::assertion_derivation::{
         CandidateAttributionAgent, CandidateRole, CandidateSlot, CandidateSourceRole, CitationRef,
     };
-    use brain_core::nodes::{AttributionBasis, Modality, Polarity, Recurrence};
+    use brain_core::nodes::{AttributionBasis, Modality, Polarity, PropertyValues, Recurrence};
     let parts = candidate.parts();
     let fields = |label: &str, slots: &[CandidateRole]| {
         slots
@@ -321,6 +321,10 @@ fn prior_fact(
         "polarity": match parts.polarity { Polarity::Positive => "positive", Polarity::Negative => "negative" },
         "modality": modality,
         "recurrence": match parts.recurrence { Recurrence::Single => "single", Recurrence::Recurring => "recurring" },
+        "property": parts.property.as_ref().map(|property| json!({
+            "name": property.name(),
+            "values": match property.values() { PropertyValues::One => "one", PropertyValues::Many => "many" },
+        })),
         "source": {"who": who, "relayed_by": relayed_by},
         "basis": if parts.attribution.first().is_some_and(|step| step.basis == AttributionBasis::Inferred) {
             "inferred"

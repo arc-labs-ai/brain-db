@@ -2018,10 +2018,16 @@ struct AssertionInspectRow {
     polarity: Polarity,
     modality: Modality,
     recurrence: Recurrence,
+    property: Option<AssertionPropertyView>, // omitted when absent
     attribution: Vec<AttributionView>,
     links: Vec<AssertionLinkView>,
     nested: bool,
     fallback: AssertionFallbackView,
+}
+
+struct AssertionPropertyView {
+    name: String,           // normalized property name
+    values: PropertyValues, // "one" | "many"
 }
 
 struct MemoryInspectSection<T> {

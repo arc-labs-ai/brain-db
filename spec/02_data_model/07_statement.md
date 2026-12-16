@@ -55,6 +55,34 @@ Two consequences a caller must know:
 
 What falls through the supersession branch — Fact, Preference, Event and the other cumulative kinds — is deduplicated instead: a byte-identical active `(subject, predicate, object, event_at)` returns the existing id rather than writing a second row, so a re-run of the extractor pipeline cannot double a row it already committed. Distinct objects and distinct event times never match, so legitimate accumulation is kept.
 
+### Supersession of stated property values
+
+Extraction never declares an open predicate single-valued from its verb. An
+assertion that states the value its subject holds for a property carries a
+`property` (name and `one` / `many`) from the compose model's structured
+output, and its statement files under the space's predicate for that property
+([system schema §4](../03_schema/06_system_schema.md#4-fallback-and-projections)).
+A `one` property is stateful and volatile, so in its cell:
+
+- a value with a later `valid_from` supersedes the current value: the old row
+  becomes `Superseded`, its `superseded_by` names the new row, its `valid_to`
+  is the new row's `valid_from`, and the new row continues its chain
+  (`supersedes`, `chain_root`, `version`);
+- a value whose `valid_from` is earlier than the current value's is written
+  already superseded by it;
+- a different value at the same `valid_from`, or against a value with no
+  `valid_from`, contests the cell and is recorded as an open contradiction;
+- the same value is a re-assertion and folds into the row on record;
+- a value whose `valid_from` is in the future is a plan and coexists.
+
+A `many` property accumulates. Every supersession is logged in the history of
+the memories evidencing the displaced row as `FactSuperseded`, naming the
+memory that displaced it; a row written already superseded logs the same in
+its own memory, naming a memory evidencing the row that holds the cell.
+Recall weighs each memory by the share of its claims withdrawn by an
+operation, so a memory whose stated value was replaced ranks below an equally
+matched memory whose claims all hold.
+
 ### Why kinds at all
 
 The kinds are not six storage schemas. They are behavioural contracts on top of one storage schema.

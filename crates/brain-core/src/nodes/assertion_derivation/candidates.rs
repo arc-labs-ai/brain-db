@@ -10,7 +10,7 @@ use super::{AnsweredQuestions, AssertionId, FactFieldPath, ProposedTimeUse};
 use crate::nodes::assertion::{MAX_QUANTITIES, MAX_SLOT_SPAN_BYTES};
 use crate::nodes::{
     AssertionEntityType, AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis,
-    LinkKind, Modality, Polarity, QuantityUnit, QuantityValue, Question, Recurrence,
+    LinkKind, Modality, Polarity, QuantityUnit, QuantityValue, Question, Recurrence, StateProperty,
     StructuralSlot,
 };
 use crate::time::{Span, SpanError};
@@ -707,6 +707,8 @@ pub struct AssertionCandidateParts {
     pub polarity: Polarity,
     pub modality: Modality,
     pub recurrence: Recurrence,
+    /// The property of the subject whose value the object states, if any.
+    pub property: Option<StateProperty>,
     pub attribution: Vec<CandidateAttribution>,
     pub links: Vec<CandidateLink>,
     pub nested: bool,
@@ -719,6 +721,9 @@ impl AssertionCandidate {
             return Err(ComposeReason::MalformedCandidate);
         }
         check_text(&parts.text, MAX_TEXT_BYTES)?;
+        if parts.property.is_some() && parts.predicate.is_none() {
+            return Err(ComposeReason::MalformedCandidate);
+        }
         if parts.roles.len().saturating_add(parts.circumstances.len()) > MAX_SLOT_FILLERS
             || parts.attribution.len() > MAX_ATTRIBUTION
             || parts.links.len() > MAX_LINKS

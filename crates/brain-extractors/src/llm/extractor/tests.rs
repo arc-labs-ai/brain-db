@@ -629,6 +629,14 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
         serde_json::json!(["who", "relayed_by"])
     );
     assert_eq!(
+        assertion["property"]["anyOf"][0]["required"],
+        serde_json::json!(["name", "values"])
+    );
+    assert_eq!(
+        assertion["property"]["anyOf"][1]["type"],
+        serde_json::json!("null")
+    );
+    assert_eq!(
         super::INSTRUCTION
             .lines()
             .filter(|line| {
@@ -636,7 +644,7 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
                     .is_some_and(|(number, _)| number.parse::<u32>().is_ok())
             })
             .count(),
-        15
+        16
     );
 }
 

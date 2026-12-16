@@ -18,7 +18,8 @@ use brain_core::nodes::assertion_derivation::{
 };
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, Modality, Polarity,
-    PredicateResolution, Recurrence, SourceContext, StructuralSlot,
+    PredicateResolution, PropertyValues, Recurrence, SourceContext, StateProperty,
+    StructuralSlot,
 };
 use brain_core::time::Span;
 use serde::Deserialize;
@@ -325,6 +326,21 @@ macro_rules! wire_enum {
 wire_enum!(WirePolarity => Polarity { Positive, Negative });
 wire_enum!(WireModality => Modality { Actual, Possible, Expected, Intended, Scheduled, Recommended, Desired, Required, Permitted, Counterfactual });
 wire_enum!(WireRecurrence => Recurrence { Single, Recurring });
+wire_enum!(WirePropertyValues => PropertyValues { One, Many });
+
+/// The property of the subject whose value the fact's object states.
+#[derive(Deserialize)]
+struct WireProperty {
+    name: Box<str>,
+    values: WirePropertyValues,
+}
+
+impl WireProperty {
+    /// A name with no text names no property, so the fact states none.
+    fn bind(self) -> Option<StateProperty> {
+        StateProperty::new(&self.name, self.values.into()).ok()
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -343,6 +359,7 @@ struct Fact {
     polarity: WirePolarity,
     modality: WireModality,
     recurrence: WireRecurrence,
+    property: Option<WireProperty>,
     time: WireTime,
     source: Attribution,
     basis: Basis,
@@ -823,6 +840,7 @@ impl Fact {
             polarity: self.polarity.into(),
             modality,
             recurrence: self.recurrence.into(),
+            property: self.property.and_then(WireProperty::bind),
             attribution,
             links: Vec::new(),
             nested: false,

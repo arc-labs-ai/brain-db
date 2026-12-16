@@ -3387,7 +3387,13 @@ fn apply_prepared_assertion_set(
                     let id = open_vocabulary.predicate(txn, derivation, sense, lsn, at)?;
                     (id, Some(sense.base_form().to_owned()))
                 }
+                ProjectedPredicate::Property => {
+                    let property = assertion.property().ok_or(OwnerRefusal::EffectsMismatch)?;
+                    let id = open_vocabulary.property(txn, derivation, property, lsn, at)?;
+                    (id, Some(property.name().to_owned()))
+                }
             };
+            let property = effect.predicate == ProjectedPredicate::Property;
             let predicate = {
                 let predicates = txn.open_table(PREDICATES_TABLE)?;
                 let row = predicates
@@ -3395,11 +3401,14 @@ fn apply_prepared_assertion_set(
                     .ok_or(OwnerRefusal::EffectsMismatch)?;
                 row.value()
             };
+            // A stated property value is a standing claim whatever verb stated
+            // it: it holds from when it was stated until a later value of the
+            // same property replaces it.
             let statement_kind =
                 crate::tables::predicate::decode_kind_constraint(predicate.kind_constraint)
                     .unwrap_or(match kind {
-                        AssertionKind::Event => StatementKind::Event,
-                        AssertionKind::State => StatementKind::Fact,
+                        AssertionKind::Event if !property => StatementKind::Event,
+                        _ => StatementKind::Fact,
                     });
             let polarity = match assertion.polarity() {
                 AssertionPolarity::Positive => Polarity::Affirmed,
@@ -3437,13 +3446,22 @@ fn apply_prepared_assertion_set(
                 1,
             );
             statement.asserted_by = derivation.subject;
-            statement.valid_from_unix_nanos = valid_from;
-            statement.valid_to_unix_nanos = valid_until;
-            statement.event_at_unix_nanos = match kind {
-                AssertionKind::Event if time_end.is_some() => time_start,
-                _ => None,
-            };
-            let stored = txn.create_canonical_statement(
+            if property {
+                let said_at = source_context
+                    .as_ref()
+                    .and_then(|source| source.created_at_for(span))
+                    .and_then(|time| instant_nanos(time.value()));
+                statement.valid_from_unix_nanos =
+                    property_valid_from(time_start, time_end, said_at);
+            } else {
+                statement.valid_from_unix_nanos = valid_from;
+                statement.valid_to_unix_nanos = valid_until;
+                statement.event_at_unix_nanos = match kind {
+                    AssertionKind::Event if time_end.is_some() => time_start,
+                    _ => None,
+                };
+            }
+            let ending = txn.create_canonical_statement(
                 scope,
                 derivation.session,
                 &statement,
@@ -3451,6 +3469,8 @@ fn apply_prepared_assertion_set(
                 keys,
                 at,
             )?;
+            let stored = ending.stored_id(statement.id);
+            record_cell_ending(txn, scope, memory, stored, &ending, &mut rows.history)?;
             fact_id = Some(stored);
             AssertionProjection::Statement(stored).record(txn, memory, posting_time, at)?;
             rows.statements.push(stored);
@@ -3645,6 +3665,79 @@ fn apply_prepared_assertion_set(
     Ok(rows)
 }
 
+/// When a stated property value starts to hold: the assertion's resolved
+/// start, or the memory's said-at when the resolved time is the said-at's own
+/// period at a coarser precision (a state dated "as of the creation date" was
+/// stated at the said-at instant), or the said-at when no time resolved.
+fn property_valid_from(start: Option<u64>, end: Option<u64>, said_at: Option<u64>) -> Option<u64> {
+    match (start, said_at) {
+        (Some(start), Some(said)) if start <= said && end.is_none_or(|end| said <= end) => {
+            Some(said)
+        }
+        (Some(start), _) => Some(start),
+        (None, said) => said,
+    }
+}
+
+/// Records what a projected claim did to its `(subject, predicate)` cell in
+/// the history of every memory it changed:
+/// - each claim it superseded logs `FactSuperseded` in the memories that
+///   evidence that claim, naming `memory` as the memory that superseded it;
+/// - a claim superseded on arrival logs `FactSuperseded` in `memory`, naming
+///   a memory evidencing the claim that holds the cell.
+///
+/// Admitted, folded and contested claims change no other memory's facts; a
+/// contest stays on record as the cell's open dispute.
+fn record_cell_ending(
+    txn: &StatementWriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    stored: StatementId,
+    ending: &crate::statement::CellEnding,
+    history: &mut DerivationHistory,
+) -> Result<(), SpaceDerivationError> {
+    use crate::statement::CellEnding;
+    let evidence = |id: StatementId| -> Result<Vec<MemoryId>, SpaceDerivationError> {
+        let rows = txn.open_statement_rows()?;
+        let Some(row) = rows.get(&id.to_bytes())? else {
+            return Ok(Vec::new());
+        };
+        let row = row.value();
+        if row.scope() != scope {
+            return Ok(Vec::new());
+        }
+        let statement = crate::tables::statement::statement_from_metadata(&row)
+            .ok_or(StatementOpError::DecodeFailed)?;
+        let mut memories = crate::statement::read_evidence_ids_w(txn, scope, &statement.evidence)?;
+        let mut seen = HashSet::new();
+        memories.retain(|evidenced| seen.insert(*evidenced));
+        Ok(memories)
+    };
+    match ending {
+        CellEnding::Won { superseded, .. } => {
+            for &old in superseded {
+                for evidenced in evidence(old)? {
+                    if evidenced != memory {
+                        history.record(
+                            evidenced,
+                            HistoryChange::FactSuperseded(old.to_bytes()),
+                            Some(memory),
+                        );
+                    }
+                }
+            }
+        }
+        CellEnding::Lost { winner } => {
+            let by = evidence(*winner)?
+                .into_iter()
+                .find(|evidenced| *evidenced != memory);
+            history.record(memory, HistoryChange::FactSuperseded(stored.to_bytes()), by);
+        }
+        CellEnding::Admitted | CellEnding::Folded { .. } | CellEnding::Contested { .. } => {}
+    }
+    Ok(())
+}
+
 /// The open vocabulary one assertion set projects into: the space's open
 /// predicates and the system `related_to` type, looked up once per set.
 #[derive(Default)]
@@ -3667,6 +3760,25 @@ impl OpenVocabulary {
             derivation.scope().space_id_bytes,
             sense.base_form(),
             sense.definition(),
+            lsn.raw(),
+            at,
+        )?)
+    }
+
+    /// The space's predicate for a stated property, coined on first use with
+    /// the cardinality that first use declares.
+    fn property(
+        &self,
+        txn: &WriteTransaction,
+        derivation: &SpaceDerivation,
+        property: &brain_core::nodes::StateProperty,
+        lsn: Lsn,
+        at: u64,
+    ) -> Result<PredicateId, SpaceDerivationError> {
+        Ok(crate::schema::predicate::predicate_intern_property(
+            txn,
+            derivation.scope().space_id_bytes,
+            property,
             lsn.raw(),
             at,
         )?)
@@ -7790,4 +7902,5 @@ mod tests {
     mod batch;
     mod corrections;
     mod liveness;
+    mod supersession;
 }

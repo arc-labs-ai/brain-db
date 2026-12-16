@@ -43,7 +43,7 @@ impl Snapshot {
     fn full_weight(&self, id: MemoryId) -> Option<RecallWeight> {
         let memory = &self.memories[&id];
         memory.weight.map(|weight| RecallWeight {
-            stale: memory.stale,
+            withdrawn: f32::from(u8::from(memory.stale)),
             ..weight
         })
     }
@@ -72,7 +72,7 @@ impl CandidateReads for Snapshot {
     fn evidence(&mut self, memory: MemoryId, weight: RecallWeight) -> RecallResult<RecallWeight> {
         self.evidence.push(memory);
         Ok(RecallWeight {
-            stale: self.memories[&memory].stale,
+            withdrawn: f32::from(u8::from(self.memories[&memory].stale)),
             ..weight
         })
     }
@@ -99,7 +99,7 @@ fn weight(salience_now: f32, used: u32, not_used: u32, wrong: u32) -> RecallWeig
             wrong,
             ..SpaceMemoryUsage::default()
         },
-        stale: false,
+        withdrawn: 0.0,
     }
 }
 

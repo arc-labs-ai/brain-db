@@ -8,7 +8,7 @@ use brain_core::nodes::assertion_derivation::{
 };
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AssertionTime, Modality, Polarity, PredicateResolution,
-    Recurrence, StructuralSlot, Zone,
+    Recurrence, StateProperty, StructuralSlot, Zone,
 };
 use brain_core::time::{Span, TimePrecision, ZoneOffset};
 use brain_protocol::schema::{parse_schema, validator::validate_composed, SchemaItem};
@@ -232,6 +232,34 @@ impl<'a> FixtureExtraction<'a> {
         values: &[&str],
         timestamp: Option<&str>,
     ) {
+        self.candidate_with(kind, surface, values, timestamp, None);
+    }
+
+    /// An open candidate stating the value its subject holds for `property`.
+    pub fn stated_value(
+        &mut self,
+        surface: &str,
+        values: &[&str],
+        timestamp: Option<&str>,
+        property: StateProperty,
+    ) {
+        self.candidate_with(
+            AssertionKind::State,
+            surface,
+            values,
+            timestamp,
+            Some(property),
+        );
+    }
+
+    fn candidate_with(
+        &mut self,
+        kind: AssertionKind,
+        surface: &str,
+        values: &[&str],
+        timestamp: Option<&str>,
+        property: Option<StateProperty>,
+    ) {
         let span = citation(self.text, surface);
         let resolution = match self.vocabulary.resolve_predicate(surface) {
             PredicateMatch::Declared { definition, .. } => {
@@ -322,6 +350,7 @@ impl<'a> FixtureExtraction<'a> {
             polarity: Polarity::Positive,
             modality: Modality::Actual,
             recurrence: Recurrence::Single,
+            property,
             attribution: Vec::new(),
             links: Vec::new(),
             nested: false,
