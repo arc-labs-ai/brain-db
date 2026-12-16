@@ -121,7 +121,8 @@ Field-level validation is **one** code. `InvalidArgument` names the offending in
 | `SubscriptionLsnTooOld` | Subscription resumption LSN is past WAL retention |
 | `CardinalityViolation` (0x0065) | RELATION_CREATE would violate the declared cardinality (`one_to_one` / `many_to_one` / `one_to_many`). The existing edge must be explicitly `RELATION_SUPERSEDE`d first. |
 | `StaleInspectCursor` (0x0067) | The memory's derivation changed after the cursor was issued. Restart the inspection without cursors. `details.field` names the cursor input. |
-| `LlmCredentialMissing` (0x0066) | The write's namespace is **known** to have no usable LLM provider credential, so the write is refused up front rather than acked. See the note below. |
+| `LlmCredentialMissing` (0x0066) | The namespace has no usable LLM provider credential for a write, or no saved chat credential for VERIFY. |
+| `LlmCredentialBaseUrlKeyRequired` (0x0068) | A keyless credential PUT requires an installed row with the same dialect, provider label and API base URL. Supply a fresh key to register or change the provider identity or URL. |
 
 #### 3.7 Resource exhausted (Category: `ResourceExhausted`)
 
@@ -216,7 +217,7 @@ The cognitive primitives (the `0x00xx` namespace) are unaffected and work the sa
 
 `OperatorIntervention` is the one server-side category that is never retryable. `ShardStorageFaulted` covers a write-ahead log an operator restart recovers; `UnrecoverableInternal` covers an engine invariant or stored-state fault that a restart does not touch. `Internal` covers a bug that may not recur and `Unavailable` covers a condition expected to pass on its own; both are retryable, and a client that treats a permanent fault as either retries forever. A fault no amount of waiting clears is coded here so the client stops.
 
-`0x00A0`–`0x00A1` opens the block this category owns. The substrate tables above assign one `0x00N0` block per category, running `0x0001`–`0x000B`, `0x0020`–`0x0025`, `0x0030`–`0x0033`, `0x0040`–`0x004E`, `0x0050`–`0x0054`, `0x0060`–`0x0066`, `0x0070`–`0x0077`, `0x0080`–`0x0085` and `0x0090`–`0x0095` before the typed-graph namespace begins at `0x0120`.
+`0x00A0`–`0x00A1` opens the block this category owns. The substrate tables above assign one `0x00N0` block per category, running `0x0001`–`0x000B`, `0x0020`–`0x0025`, `0x0030`–`0x0033`, `0x0040`–`0x004E`, `0x0050`–`0x0054`, `0x0060`–`0x0068`, `0x0070`–`0x0077`, `0x0080`–`0x0085` and `0x0090`–`0x0095` before the typed-graph namespace begins at `0x0120`.
 
 ### 4. ErrorDetails
 

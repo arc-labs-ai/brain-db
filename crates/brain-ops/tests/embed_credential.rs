@@ -45,10 +45,10 @@ use brain_ops::{dispatch, OpError, OpsContext, RequestCaller};
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::ops::embed_credential::EmbedCredentialProbeOutcome;
 use brain_protocol::ops::embed_credential::{
     EmbedCredentialDeleteRequest, EmbedCredentialGetRequest, EmbedCredentialPutRequest,
 };
-use brain_protocol::ops::llm_credential::VerifyOutcome;
 use brain_protocol::{LlmCredentialGetRequest, LlmCredentialPutRequest};
 
 #[allow(dead_code)]
@@ -140,13 +140,16 @@ impl EmbedProviderRegistry for TestRegistry {
 /// anywhere.
 #[derive(Debug)]
 struct ScriptedProbe {
-    outcome: VerifyOutcome,
+    outcome: EmbedCredentialProbeOutcome,
     vector_space: Option<String>,
     calls: Arc<AtomicUsize>,
 }
 
 impl ScriptedProbe {
-    fn new(outcome: VerifyOutcome, vector_space: Option<&str>) -> (Arc<Self>, Arc<AtomicUsize>) {
+    fn new(
+        outcome: EmbedCredentialProbeOutcome,
+        vector_space: Option<&str>,
+    ) -> (Arc<Self>, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         (
             Arc::new(Self {
@@ -234,7 +237,7 @@ impl TenantEmbedderResolver for StoreBackedTenantEmbedder {
 #[test]
 fn store_backed_resolver_propagates_a_namespace_lookup_failure() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fixture = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let fixture = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         let tenant_calls = Arc::new(AtomicUsize::new(0));
         let resolver = StoreBackedTenantEmbedder {
             credentials: fixture.credentials.clone(),
@@ -268,7 +271,7 @@ struct Fixture {
     _dir: tempfile::TempDir,
 }
 
-fn build(probe_outcome: VerifyOutcome, measured: Option<&str>) -> Fixture {
+fn build(probe_outcome: EmbedCredentialProbeOutcome, measured: Option<&str>) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
@@ -366,7 +369,7 @@ async fn send(
 #[test]
 fn every_embed_credential_op_needs_the_llm_credential_bit() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         intern(&fix.metadata, NS);
 
         let without = bits::FULL & !bits::LLM_CREDENTIAL;
@@ -389,7 +392,7 @@ fn every_embed_credential_op_needs_the_llm_credential_bit() {
 #[test]
 fn a_plaintext_embedding_key_is_refused_over_a_cleartext_connection() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         intern(&fix.metadata, NS);
 
         let cleartext = RequestCaller::from_scope(
@@ -417,7 +420,7 @@ fn a_provider_in_another_vector_space_is_refused_naming_both() {
     // another space would build index edges out of cross-model distances and
     // degrade recall for every co-tenant.
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build(VerifyOutcome::Ok, Some(OTHER_SPACE));
+        let fix = build(EmbedCredentialProbeOutcome::Ok, Some(OTHER_SPACE));
         intern(&fix.metadata, NS);
 
         let err = send(
@@ -478,7 +481,8 @@ fn the_vector_space_check_now_needs_the_provider_to_have_been_called() {
                 executor.stores.catalog().clone(),
             )),
         ));
-        let (probe, probe_calls) = ScriptedProbe::new(VerifyOutcome::Ok, Some(OTHER_SPACE));
+        let (probe, probe_calls) =
+            ScriptedProbe::new(EmbedCredentialProbeOutcome::Ok, Some(OTHER_SPACE));
         let ctx = brain_ops::test_support::ops_context_for_tests(executor, dir.path())
             .with_llm_credentials(Some(credentials.clone()))
             .with_embed_provider_registry(Some(Arc::new(TestRegistry::new())))
@@ -508,7 +512,7 @@ fn the_vector_space_check_now_needs_the_provider_to_have_been_called() {
 fn equal_width_does_not_make_one_vector_space() {
     brain_ops::test_support::run_in_glommio(|| async {
         let fix = build(
-            VerifyOutcome::Ok,
+            EmbedCredentialProbeOutcome::Ok,
             Some("measured:some-other-384-lane-model"),
         );
         intern(&fix.metadata, NS);
@@ -538,7 +542,7 @@ fn equal_width_does_not_make_one_vector_space() {
 #[test]
 fn an_unknown_provider_is_refused_naming_the_configured_ones() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         intern(&fix.metadata, NS);
 
         let err = send(&fix.ctx, caller(NS, bits::FULL), put_body("whatever", KEY))
@@ -553,7 +557,7 @@ fn an_unknown_provider_is_refused_naming_the_configured_ones() {
 #[test]
 fn a_key_the_provider_rejected_is_refused_rather_than_stored() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build(VerifyOutcome::Unauthorized, None);
+        let fix = build(EmbedCredentialProbeOutcome::Unauthorized, None);
         intern(&fix.metadata, NS);
 
         let err = send(
@@ -577,7 +581,7 @@ fn a_key_the_provider_rejected_is_refused_rather_than_stored() {
 #[test]
 fn a_model_the_key_cannot_reach_is_refused_naming_the_model() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build(VerifyOutcome::ModelUnavailable, None);
+        let fix = build(EmbedCredentialProbeOutcome::ModelUnavailable, None);
         intern(&fix.metadata, NS);
 
         let err = send(
@@ -601,7 +605,7 @@ fn a_rate_limited_probe_is_refused_because_no_space_was_measured() {
     // alternative admits an unmeasured endpoint into an index every co-tenant
     // reads.
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build(VerifyOutcome::Unreachable, None);
+        let fix = build(EmbedCredentialProbeOutcome::Unreachable, None);
         intern(&fix.metadata, NS);
 
         let err = send(
@@ -634,7 +638,7 @@ fn a_rate_limited_probe_is_refused_because_no_space_was_measured() {
 #[test]
 fn a_chat_key_and_an_embedding_key_coexist_through_dispatch() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         intern(&fix.metadata, NS);
 
         send(
@@ -645,7 +649,7 @@ fn a_chat_key_and_an_embedding_key_coexist_through_dispatch() {
                 provider: "acme-chat".into(),
                 base_url: "https://api.anthropic.com/v1".into(),
                 model: "claude-haiku-4-5".into(),
-                api_key: "sk-chat-not-a-real-key".into(),
+                api_key: Some("sk-chat-not-a-real-key".into()),
                 act_as: None,
             }),
         )
@@ -702,7 +706,7 @@ fn a_chat_key_and_an_embedding_key_coexist_through_dispatch() {
 #[test]
 fn revoking_the_embedding_key_leaves_the_chat_key_standing() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         intern(&fix.metadata, NS);
 
         send(
@@ -713,7 +717,7 @@ fn revoking_the_embedding_key_leaves_the_chat_key_standing() {
                 provider: "acme-chat".into(),
                 base_url: "https://api.openai.com/v1".into(),
                 model: "gpt-4.1-mini".into(),
-                api_key: "sk-chat-not-a-real-key".into(),
+                api_key: Some("sk-chat-not-a-real-key".into()),
                 act_as: None,
             }),
         )
@@ -753,7 +757,7 @@ fn revoking_the_embedding_key_leaves_the_chat_key_standing() {
 #[test]
 fn a_read_never_returns_anything_a_key_can_be_rebuilt_from() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         intern(&fix.metadata, NS);
         send(
             &fix.ctx,
@@ -789,7 +793,7 @@ fn a_read_never_returns_anything_a_key_can_be_rebuilt_from() {
 #[test]
 fn resolution_prefers_the_spaces_own_row_over_the_namespace_base() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         let team = [7u8; 16];
 
         fix.credentials
@@ -853,7 +857,7 @@ fn resolution_prefers_the_spaces_own_row_over_the_namespace_base() {
 #[test]
 fn the_default_policy_bills_a_credential_free_tenant_to_the_operator() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         assert_eq!(
             fix.ctx.no_embed_credential_policy,
             NoEmbedCredentialPolicy::FallbackToOperator
@@ -871,7 +875,7 @@ fn the_refuse_policy_rejects_a_credential_free_write_naming_the_namespace() {
     brain_ops::test_support::run_in_glommio(|| async {
         use brain_ops::ErrorCode;
 
-        let mut fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let mut fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         fix.ctx = fix
             .ctx
             .with_no_embed_credential_policy(NoEmbedCredentialPolicy::RefuseWrite);
@@ -886,7 +890,7 @@ fn the_refuse_policy_rejects_a_credential_free_write_naming_the_namespace() {
 #[test]
 fn the_refuse_policy_admits_a_write_once_a_credential_is_registered() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let mut fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let mut fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         fix.credentials
             .put(
                 DeclScope::base(NS),
@@ -917,7 +921,7 @@ fn a_chat_credential_alone_does_not_satisfy_the_embedding_policy() {
     // The two tiers resolve independently. A tenant who registered a chat key
     // has not registered an embedding key.
     brain_ops::test_support::run_in_glommio(|| async {
-        let mut fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let mut fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         fix.credentials
             .put(
                 DeclScope::base(NS),
@@ -946,7 +950,7 @@ fn a_chat_credential_alone_does_not_satisfy_the_embedding_policy() {
 #[test]
 fn a_write_runs_through_the_tenants_embedder_when_one_resolves() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let mut fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let mut fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         let tenant_embeds = Arc::new(AtomicUsize::new(0));
         fix.ctx = fix
             .ctx
@@ -990,7 +994,7 @@ fn a_write_uses_the_operators_embedder_when_no_resolver_is_wired() {
     // Credential-free deployments and tests wire nothing, and must behave
     // exactly as they did before this tier existed.
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         let e = embedder_for(&fix.ctx, NS, SPACE_BASE, EmbedUse::Write)
             .await
             .unwrap();
@@ -1087,7 +1091,7 @@ fn per_write_resolution_costs_one_point_read() {
     // of milliseconds; this has to be in the microseconds, as the
     // `has_active_schema` point read on the same path is.
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         fix.credentials
             .put(
                 DeclScope::base(NS),
@@ -1220,7 +1224,7 @@ fn a_read_falls_back_to_the_operator_even_where_a_write_would_be_refused() {
 #[test]
 fn per_read_resolution_observes_credential_removal() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let mut fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let mut fix = build(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE));
         let ns_id = {
             let rtxn = fix.metadata.read_txn().unwrap();
             brain_metadata::namespace::namespace_lookup_by_name(&rtxn, NS)
@@ -1303,7 +1307,11 @@ impl Dispatcher for ByoDispatcher {
 }
 
 /// The fixture with a live cue cache of `entries` rows installed.
-fn build_cached(outcome: VerifyOutcome, measured: Option<&str>, entries: u64) -> Fixture {
+fn build_cached(
+    outcome: EmbedCredentialProbeOutcome,
+    measured: Option<&str>,
+    entries: u64,
+) -> Fixture {
     let mut fix = build(outcome, measured);
     let cache = brain_embed::CueCache::new(
         entries * brain_embed::ENTRY_BYTES as u64,
@@ -1379,7 +1387,7 @@ fn a_tenant_cue_is_served_from_the_cache_on_the_second_call() {
 #[test]
 fn a_cue_cached_for_one_namespace_is_not_served_to_another() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build_cached(VerifyOutcome::Ok, Some(HOUSE_SPACE), 16);
+        let fix = build_cached(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE), 16);
         cue(&fix.ctx, NS, "who owns billing").await;
         cue(&fix.ctx, "globex", "who owns billing").await;
         assert_eq!(
@@ -1399,7 +1407,7 @@ fn a_cue_cached_for_one_namespace_is_not_served_to_another() {
 #[test]
 fn rotation_purges_the_namespaces_cues() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build_cached(VerifyOutcome::Ok, Some(HOUSE_SPACE), 16);
+        let fix = build_cached(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE), 16);
         intern(&fix.metadata, NS);
         cue(&fix.ctx, NS, "who owns billing").await;
         cue(&fix.ctx, "globex", "who owns billing").await;
@@ -1431,7 +1439,7 @@ fn rotation_purges_the_namespaces_cues() {
 #[test]
 fn deletion_purges_the_namespaces_cues() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build_cached(VerifyOutcome::Ok, Some(HOUSE_SPACE), 16);
+        let fix = build_cached(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE), 16);
         intern(&fix.metadata, NS);
         send(
             &fix.ctx,
@@ -1466,7 +1474,7 @@ fn deletion_purges_the_namespaces_cues() {
 #[test]
 fn a_refused_registration_purges_nothing() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let fix = build_cached(VerifyOutcome::Unauthorized, None, 16);
+        let fix = build_cached(EmbedCredentialProbeOutcome::Unauthorized, None, 16);
         intern(&fix.metadata, NS);
         cue(&fix.ctx, NS, "who owns billing").await;
         send(
@@ -1490,7 +1498,7 @@ fn one_namespaces_selections_share_one_scoped_provider() {
     // allocation: every selection for one namespace and one provider must be
     // that one allocation, or each request opens a window of its own.
     brain_ops::test_support::run_in_glommio(|| async {
-        let mut fix = build_cached(VerifyOutcome::Ok, Some(HOUSE_SPACE), 16);
+        let mut fix = build_cached(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE), 16);
         fix.ctx = fix
             .ctx
             .with_tenant_embedder_resolver(Some(Arc::new(OneTenantEmbedder {
@@ -1586,7 +1594,7 @@ fn credential_store_ingress_parked_mutation_keeps_sibling_progress_and_revokes_c
     glommio::LocalExecutorBuilder::default()
         .blocking_thread_pool_placement(glommio::PoolPlacement::Unbound(2))
         .spawn(|| async {
-            let mut fixture = build_cached(VerifyOutcome::Ok, Some(HOUSE_SPACE), 16);
+            let mut fixture = build_cached(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE), 16);
             let tenant = fixture.ctx.executor.stores.admit_namespace(NS).unwrap();
             fixture.ctx.executor.stores.get(tenant).unwrap();
             let (release, wait) = std::sync::mpsc::channel();
@@ -1680,7 +1688,7 @@ fn credential_store_ingress_budget_refusal_preserves_cues_and_storage() {
     use std::num::{NonZeroU64, NonZeroUsize};
 
     brain_ops::test_support::run_in_glommio(|| async {
-        let mut fixture = build_cached(VerifyOutcome::Ok, Some(HOUSE_SPACE), 16);
+        let mut fixture = build_cached(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE), 16);
         let cache_bytes = brain_metadata::llm_credential::LlmCredentialDb::CACHE_BYTES;
         let budget = MemoryBudget::new(Ceiling::Sensed(
             NonZeroU64::new(cache_bytes as u64).unwrap(),

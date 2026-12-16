@@ -137,6 +137,9 @@ pub enum OpError {
     #[error("no LLM provider credential for namespace {namespace}: {detail}")]
     LlmCredentialMissing { namespace: String, detail: String },
 
+    #[error("a new API key is required to register or change the credential provider or Base URL")]
+    LlmCredentialBaseUrlKeyRequired,
+
     /// This shard's write-ahead log is terminally broken. Terminal for the
     /// life of the process: the fault latches and nothing clears it, so the
     /// client must stop rather than retry. `detail` holds the underlying
@@ -402,6 +405,7 @@ pub enum ErrorCode {
     /// Maps to wire `LlmCredentialMissing` (0x0066, category Conflict).
     /// Terminal — clients must not retry it.
     LlmCredentialMissing,
+    LlmCredentialBaseUrlKeyRequired,
     Overloaded,
     /// This shard's WAL is terminally broken. Maps to wire
     /// `ShardStorageFaulted` (0x00A0, category `OperatorIntervention`).
@@ -503,6 +507,7 @@ impl OpError {
             Self::Refused(refusal) => refusal_code(refusal),
             Self::Conflict(_) => ErrorCode::Conflict,
             Self::LlmCredentialMissing { .. } => ErrorCode::LlmCredentialMissing,
+            Self::LlmCredentialBaseUrlKeyRequired => ErrorCode::LlmCredentialBaseUrlKeyRequired,
             Self::ShardStorageFaulted { .. } => ErrorCode::ShardStorageFaulted,
             Self::NamespaceCustodyLost { .. } => ErrorCode::PermanentFault,
             // One namespace's store, not the shard's log: retryable, so it
@@ -610,6 +615,7 @@ impl OpError {
             | Self::NotFound { .. }
             | Self::SupersessionChainCycle { .. }
             | Self::LlmCredentialMissing { .. }
+            | Self::LlmCredentialBaseUrlKeyRequired
             | Self::RecallInterrupted(_)
             | Self::RecallInvariant { .. }
             | Self::RecallPlan(_)
@@ -1365,6 +1371,7 @@ impl From<brain_metadata::llm_credential::LlmCredentialError> for OpError {
     fn from(error: brain_metadata::llm_credential::LlmCredentialError) -> Self {
         use brain_metadata::llm_credential::LlmCredentialError;
         match error {
+            LlmCredentialError::BaseUrlKeyRequired => Self::LlmCredentialBaseUrlKeyRequired,
             LlmCredentialError::StoresBusy | LlmCredentialError::CacheBudget(_) => {
                 Self::Overloaded("credential store is temporarily unavailable; retry".into())
             }

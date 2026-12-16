@@ -158,6 +158,9 @@ pub enum ErrorCode {
     /// Collapsing the two would make an unreadable credential store look like
     /// a permanently unconfigured tenant and reject writes that should retry.
     LlmCredentialMissing,
+    /// Updating the stored provider identity or URL, or first registration,
+    /// requires a fresh key in the request.
+    LlmCredentialBaseUrlKeyRequired,
 
     // Resource exhausted
     OutOfSlots,
@@ -304,7 +307,8 @@ impl ErrorCode {
             | Self::StreamIdInUse
             | Self::SubscriptionLsnTooOld
             | Self::CardinalityViolation
-            | Self::LlmCredentialMissing => ErrorCategory::Conflict,
+            | Self::LlmCredentialMissing
+            | Self::LlmCredentialBaseUrlKeyRequired => ErrorCategory::Conflict,
 
             // Resource-exhausted codes.
             Self::OutOfSlots

@@ -28,7 +28,6 @@
 //! it: a read answers with the provider, the model, the vector space and a
 //! display fingerprint.
 
-use crate::ops::llm_credential::VerifyOutcome;
 use crate::ops::memory::ActAs;
 
 /// What a read reports about an installed embedding credential.
@@ -111,7 +110,18 @@ pub struct EmbedCredentialPutResponse {
     /// the key was proven and `Unreachable` when the provider could not be
     /// asked — a tenant seeing `Unreachable` has a credential installed that
     /// nothing has yet verified.
-    pub probe: VerifyOutcome,
+    pub probe: EmbedCredentialProbeOutcome,
+}
+
+/// How an embedding credential fared during registration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbedCredentialProbeOutcome {
+    Ok,
+    NoCredential,
+    Unauthorized,
+    ModelUnavailable,
+    Unreachable,
 }
 
 // ============================================================

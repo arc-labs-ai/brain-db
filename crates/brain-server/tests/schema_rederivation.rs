@@ -313,7 +313,7 @@ impl Native {
                     provider: "schema-script".into(),
                     base_url: provider.base_url.clone(),
                     model: "fixture-chat".into(),
-                    api_key: "sk-schema-fixture".into(),
+                    api_key: Some("sk-schema-fixture".into()),
                     act_as: None,
                 }),
                 None,

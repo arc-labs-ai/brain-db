@@ -1506,6 +1506,9 @@ fn wire_error(e: &OpError) -> (ErrorCode, Option<u32>) {
         OpCode::RelationTypeNotInSchema => (ErrorCode::RelationTypeNotInSchema, None),
         OpCode::CardinalityViolation => (ErrorCode::CardinalityViolation, None),
         OpCode::LlmCredentialMissing => (ErrorCode::LlmCredentialMissing, None),
+        OpCode::LlmCredentialBaseUrlKeyRequired => {
+            (ErrorCode::LlmCredentialBaseUrlKeyRequired, None)
+        }
         OpCode::Overloaded => (ErrorCode::Overloaded, e.retry_after_ms()),
         OpCode::ShardStorageFaulted => (ErrorCode::ShardStorageFaulted, None),
         OpCode::PermanentFault => (ErrorCode::UnrecoverableInternal, None),
@@ -3809,6 +3812,10 @@ mod tests {
                     detail: "no credential".into(),
                 },
                 ErrorCodeWire::LlmCredentialMissing,
+            ),
+            (
+                OpError::LlmCredentialBaseUrlKeyRequired,
+                ErrorCodeWire::LlmCredentialBaseUrlKeyRequired,
             ),
             (OpError::TxnStoreFull, ErrorCodeWire::Overloaded),
             (

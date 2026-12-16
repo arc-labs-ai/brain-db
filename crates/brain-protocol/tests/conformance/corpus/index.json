@@ -540,6 +540,12 @@
     "payload_len": 121
   },
   {
+    "name": "req_llm_credential_put_model",
+    "opcode": "0x0076",
+    "kind": "request",
+    "payload_len": 89
+  },
+  {
     "name": "resp_llm_credential_put",
     "opcode": "0x00F6",
     "kind": "response",
@@ -585,7 +591,49 @@
     "name": "resp_llm_credential_verify",
     "opcode": "0x00F9",
     "kind": "response",
-    "payload_len": 259
+    "payload_len": 265
+  },
+  {
+    "name": "resp_llm_credential_verify_ok",
+    "opcode": "0x00F9",
+    "kind": "response",
+    "payload_len": 206
+  },
+  {
+    "name": "resp_llm_credential_verify_not_found",
+    "opcode": "0x00F9",
+    "kind": "response",
+    "payload_len": 277
+  },
+  {
+    "name": "resp_llm_credential_verify_unreachable",
+    "opcode": "0x00F9",
+    "kind": "response",
+    "payload_len": 294
+  },
+  {
+    "name": "resp_llm_credential_verify_refused_by_policy",
+    "opcode": "0x00F9",
+    "kind": "response",
+    "payload_len": 288
+  },
+  {
+    "name": "resp_llm_credential_verify_tls_error",
+    "opcode": "0x00F9",
+    "kind": "response",
+    "payload_len": 256
+  },
+  {
+    "name": "resp_llm_credential_verify_timeout",
+    "opcode": "0x00F9",
+    "kind": "response",
+    "payload_len": 248
+  },
+  {
+    "name": "resp_llm_credential_verify_rate_limited",
+    "opcode": "0x00F9",
+    "kind": "response",
+    "payload_len": 260
   },
   {
     "name": "req_embed_credential_put",
@@ -778,6 +826,18 @@
     "opcode": "0x00FF",
     "kind": "response",
     "payload_len": 263
+  },
+  {
+    "name": "resp_error_llm_credential_base_url_key_required",
+    "opcode": "0x00FF",
+    "kind": "response",
+    "payload_len": 307
+  },
+  {
+    "name": "resp_error_llm_credential_missing",
+    "opcode": "0x00FF",
+    "kind": "response",
+    "payload_len": 317
   },
   {
     "name": "resp_error_encode_missing_subject",

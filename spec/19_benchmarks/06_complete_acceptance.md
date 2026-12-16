@@ -60,10 +60,10 @@ What "the typed graph is done" means, as concrete checks.
 
 ### Tenant LLM credentials
 
-- [ ] `LLM_CREDENTIAL_PUT`: registers at the named scope and nowhere else; a second PUT reports `replaced = true`.
+- [ ] `LLM_CREDENTIAL_PUT`: registers in the authenticated namespace. A keyless PUT keeps the seal when updating only the model, and refuses a different Base URL with `LlmCredentialBaseUrlKeyRequired`.
 - [ ] `LLM_CREDENTIAL_GET`: returns provider, model and fingerprint; never the key.
 - [ ] `LLM_CREDENTIAL_DELETE`: reports whether a row existed, so a revoke during an incident is distinguishable from a no-op.
-- [ ] `LLM_CREDENTIAL_VERIFY`: `Ok` / `Unauthorized` / `ModelUnavailable` / `Unreachable` / `NoCredential`, each reached.
+- [ ] `LLM_CREDENTIAL_VERIFY`: `ok`, `unauthorized`, `not_found`, `unreachable`, `refused_by_policy`, `tls_error`, `timeout`, and `rate_limited` each reached. An absent credential returns `LlmCredentialMissing`.
 - [ ] A key without the `LLM_CREDENTIAL` permission bit is refused on all four ops.
 - [ ] `LLM_CREDENTIAL` is not delegable: a delegated caller never holds it.
 - [ ] A plaintext key is refused over a transport that does not protect it.

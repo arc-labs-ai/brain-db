@@ -88,8 +88,8 @@ use brain_protocol::ops::capabilities::{
 };
 use brain_protocol::ops::embed_credential::{
     EmbedCredentialDeleteRequest, EmbedCredentialDeleteResponse, EmbedCredentialGetRequest,
-    EmbedCredentialGetResponse, EmbedCredentialPutRequest, EmbedCredentialPutResponse,
-    EmbedCredentialView,
+    EmbedCredentialGetResponse, EmbedCredentialProbeOutcome, EmbedCredentialPutRequest,
+    EmbedCredentialPutResponse, EmbedCredentialView,
 };
 #[cfg(test)]
 use brain_protocol::ops::memory::{
@@ -2900,13 +2900,23 @@ define predicate calibrated {
         provider: "acme-public".into(),
         base_url: "https://api.openai.com/v1".into(),
         model: "gpt-4.1-mini".into(),
-        api_key: "sk-test-not-a-real-key".into(),
+        api_key: Some("sk-test-not-a-real-key".into()),
         act_as: None,
     };
     cases.push(req_case(
         "req_llm_credential_put",
         RequestBody::LlmCredentialPut(llm_credential_put_req.clone()),
         &llm_credential_put_req,
+    ));
+    let llm_credential_model_req = LlmCredentialPutRequest {
+        model: "gpt-updated".into(),
+        api_key: None,
+        ..llm_credential_put_req
+    };
+    cases.push(req_case(
+        "req_llm_credential_put_model",
+        RequestBody::LlmCredentialPut(llm_credential_model_req.clone()),
+        &llm_credential_model_req,
     ));
     let llm_credential_put_resp = LlmCredentialPutResponse {
         kind: "openai".into(),
@@ -2976,19 +2986,56 @@ define predicate calibrated {
         RequestBody::LlmCredentialVerify(llm_credential_verify_req.clone()),
         &llm_credential_verify_req,
     ));
-    // The rejected-key arm: a verification that says the key is bad is a
-    // successful verification, so this outcome is pinned rather than Ok.
-    let llm_credential_verify_resp = LlmCredentialVerifyResponse {
-        outcome: VerifyOutcome::Unauthorized,
-        provider: Some("openai".into()),
-        model: Some("gpt-4.1-mini".into()),
-        detail: Some("provider `openai` rejected the key".into()),
-    };
-    cases.push(resp_case(
-        "resp_llm_credential_verify",
-        ResponseBody::LlmCredentialVerify(llm_credential_verify_resp.clone()),
-        &llm_credential_verify_resp,
-    ));
+    for (name, outcome, detail) in [
+        (
+            "resp_llm_credential_verify",
+            VerifyOutcome::Unauthorized,
+            Some("the provider rejected the registered key"),
+        ),
+        ("resp_llm_credential_verify_ok", VerifyOutcome::Ok, None),
+        (
+            "resp_llm_credential_verify_not_found",
+            VerifyOutcome::NotFound,
+            Some("the provider endpoint or registered model was not found"),
+        ),
+        (
+            "resp_llm_credential_verify_unreachable",
+            VerifyOutcome::Unreachable,
+            Some("the provider endpoint could not be reached or did not accept the check"),
+        ),
+        (
+            "resp_llm_credential_verify_refused_by_policy",
+            VerifyOutcome::RefusedByPolicy,
+            Some("the provider destination or redirect was refused by policy"),
+        ),
+        (
+            "resp_llm_credential_verify_tls_error",
+            VerifyOutcome::TlsError,
+            Some("the provider TLS connection failed"),
+        ),
+        (
+            "resp_llm_credential_verify_timeout",
+            VerifyOutcome::Timeout,
+            Some("the provider check timed out"),
+        ),
+        (
+            "resp_llm_credential_verify_rate_limited",
+            VerifyOutcome::RateLimited,
+            Some("the provider rate limited the check"),
+        ),
+    ] {
+        let response = LlmCredentialVerifyResponse {
+            outcome,
+            provider: "openai".into(),
+            model: "gpt-4.1-mini".into(),
+            detail: detail.map(String::from),
+        };
+        cases.push(resp_case(
+            name,
+            ResponseBody::LlmCredentialVerify(response.clone()),
+            &response,
+        ));
+    }
 
     // ---- Tenant embedding credentials (0x007A-0x007C) ----
     //
@@ -3032,7 +3079,7 @@ define predicate calibrated {
         fingerprint: "\u{2026}-key".into(),
         created_at_unix_nanos: 1_700_000_000_000_000_000,
         replaced: false,
-        probe: VerifyOutcome::Ok,
+        probe: EmbedCredentialProbeOutcome::Ok,
     };
     cases.push(resp_case(
         "resp_embed_credential_put",
@@ -3328,6 +3375,16 @@ define predicate calibrated {
             "resp_error_exact_space_unsupported",
             ErrorCode::ExactSpaceUnsupported,
             "command not supported on an exact space",
+        ),
+        (
+            "resp_error_llm_credential_base_url_key_required",
+            ErrorCode::LlmCredentialBaseUrlKeyRequired,
+            "a new API key is required to register or change the credential provider or Base URL",
+        ),
+        (
+            "resp_error_llm_credential_missing",
+            ErrorCode::LlmCredentialMissing,
+            "no LLM provider credential for namespace acme: register a chat credential before verifying it",
         ),
     ] {
         let err = ErrorResponse {

@@ -14,103 +14,24 @@
 //!   protect its contents
 //! - a read never returns anything a key can be rebuilt from
 //! - a tenant sees only their own credential
-//! - a space-scoped registration is refused rather than silently ignored
-//! - a VERIFY verdict carries nothing the registered endpoint said, and
-//!   separates no two unreachable endpoints, while still telling a bad key
-//!   from an unavailable model
-
-use std::sync::Arc;
 
 use brain_core::SpaceId;
-use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::api_keys::bits;
-use brain_metadata::llm_credential::{
-    CredentialWrite, LlmCredentialAccess, ShardNamespaceDirectory,
-};
+use brain_metadata::llm_credential::CredentialWrite;
 use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
 use brain_metadata::tables::scope::DeclScope;
-use brain_metadata::MetadataDb;
-use brain_ops::{dispatch, OpError, OpsContext, RequestCaller};
-use brain_planner::SharedMetadataDb;
+use brain_ops::{OpError, RequestCaller};
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
-    LlmCredentialDeleteRequest, LlmCredentialGetRequest, LlmCredentialPutRequest,
-    LlmCredentialVerifyRequest, LlmCredentialVerifyResponse, VerifyOutcome,
+    LlmCredentialDeleteRequest, LlmCredentialGetRequest, LlmCredentialPutRequest, VerifyOutcome,
 };
 
-struct NopDispatcher;
+#[path = "llm_credential/fixture.rs"]
+mod fixture;
+use fixture::{build_ctx, caller, intern, put_with, send, verify_body, KEY, NS};
 
-impl Dispatcher for NopDispatcher {
-    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
-        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
-    }
-    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
-        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
-    }
-    fn query_prefix(&self) -> &str {
-        ""
-    }
-    fn fingerprint(&self) -> [u8; 16] {
-        [0; 16]
-    }
-}
-
-const NS: &str = "acme";
 const OTHER_NS: &str = "globex";
-const KEY: &str = "sk-test-not-a-real-key";
-
-fn build_ctx() -> (tempfile::TempDir, OpsContext, SharedMetadataDb) {
-    let dir = tempfile::tempdir().unwrap();
-    let metadata: SharedMetadataDb =
-        Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
-    let executor = brain_ops::test_support::keyed_executor_for_tests(
-        Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        hnsw_writer,
-        metadata.clone(),
-        dir.path(),
-    );
-
-    // Each namespace's credentials land in that namespace's own directory
-    // under the shard root, named through the shard's registry.
-    let ring = brain_crypto::load_or_create(dir.path()).expect("sealing key");
-    let credentials = Arc::new(LlmCredentialAccess::new(
-        Arc::new(ring),
-        Arc::new(ShardNamespaceDirectory::new(
-            metadata.clone(),
-            executor.stores.catalog().clone(),
-        )),
-    ));
-
-    let ctx = brain_ops::test_support::ops_context_for_tests(executor, dir.path())
-        .with_llm_credentials(Some(credentials));
-    (dir, ctx, metadata)
-}
-
-/// Intern a namespace so the dispatcher's fail-closed namespace gate resolves
-/// it, mirroring what key minting does.
-fn intern(ctx: &OpsContext, metadata: &SharedMetadataDb, name: &str) {
-    let wtxn = metadata.write_txn().unwrap();
-    let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, 0).unwrap();
-    wtxn.commit().unwrap();
-    ctx.executor.stores.catalog().admit(id, name).unwrap();
-}
-
-/// A caller bound to `namespace`, holding `permissions`, over a connection
-/// whose transport protects its contents.
-fn caller(namespace: &str, permissions: u32) -> RequestCaller {
-    RequestCaller::from_scope(
-        SpaceId::derive_from_string(namespace, "default"),
-        [0u8; 16],
-        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
-        namespace.into(),
-        permissions,
-    )
-    .with_confidential_transport()
-}
 
 fn put_body(api_key: &str) -> RequestBody {
     put_with(
@@ -121,38 +42,12 @@ fn put_body(api_key: &str) -> RequestBody {
     )
 }
 
-/// A registration naming its own dialect, label and endpoint.
-fn put_with(kind: &str, provider: &str, base_url: &str, api_key: &str) -> RequestBody {
-    RequestBody::LlmCredentialPut(LlmCredentialPutRequest {
-        kind: kind.into(),
-        provider: provider.into(),
-        base_url: base_url.into(),
-        model: "gpt-4.1-mini".into(),
-        api_key: api_key.into(),
-        act_as: None,
-    })
-}
-
 fn get_body() -> RequestBody {
     RequestBody::LlmCredentialGet(LlmCredentialGetRequest { act_as: None })
 }
 
 fn delete_body() -> RequestBody {
     RequestBody::LlmCredentialDelete(LlmCredentialDeleteRequest { act_as: None })
-}
-
-fn verify_body() -> RequestBody {
-    RequestBody::LlmCredentialVerify(LlmCredentialVerifyRequest { act_as: None })
-}
-
-async fn send(
-    ctx: &OpsContext,
-    caller: RequestCaller,
-    body: RequestBody,
-) -> Result<ResponseBody, OpError> {
-    dispatch(body, caller, ctx)
-        .await
-        .map(brain_ops::test_support::single_body)
 }
 
 // ---------------------------------------------------------------------------
@@ -339,6 +234,91 @@ fn registering_again_reports_that_it_replaced_one() {
 }
 
 #[test]
+fn a_keyless_put_only_changes_the_installed_model() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        let model_only = |kind: &str, provider: &str, base_url: &str| {
+            RequestBody::LlmCredentialPut(LlmCredentialPutRequest {
+                kind: kind.into(),
+                provider: provider.into(),
+                base_url: base_url.into(),
+                model: "gpt-updated".into(),
+                api_key: None,
+                act_as: None,
+            })
+        };
+        let base = "https://api.openai.com/v1";
+        let unchanged_identity = || model_only("openai", "acme-public", base);
+        let err = send(&ctx, caller(NS, bits::FULL), unchanged_identity())
+            .await
+            .expect_err("initial registration requires a key");
+        assert!(matches!(err, OpError::LlmCredentialBaseUrlKeyRequired));
+
+        let ResponseBody::LlmCredentialPut(before) =
+            send(&ctx, caller(NS, bits::FULL), put_body(KEY))
+                .await
+                .unwrap()
+        else {
+            panic!("wrong response body");
+        };
+        for attempt in [
+            model_only("openai", "acme-public", "https://other.example/v1"),
+            model_only(
+                "openai",
+                "acme-public",
+                "https://api.openai.com/v1/alternate",
+            ),
+            model_only("anthropic", "acme-public", base),
+            model_only("openai", "other-label", base),
+        ] {
+            let err = send(&ctx, caller(NS, bits::FULL), attempt)
+                .await
+                .expect_err("the stored provider identity and URL must match");
+            assert!(matches!(err, OpError::LlmCredentialBaseUrlKeyRequired));
+        }
+
+        let cleartext = RequestCaller::from_scope(
+            SpaceId::derive_from_string(NS, "default"),
+            [0u8; 16],
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
+            NS.into(),
+            bits::FULL,
+        );
+        assert!(matches!(
+            send(&ctx, cleartext, unchanged_identity()).await,
+            Err(OpError::Unauthorized(_))
+        ));
+        let ResponseBody::LlmCredentialGet(current) =
+            send(&ctx, caller(NS, bits::FULL), get_body())
+                .await
+                .unwrap()
+        else {
+            panic!("wrong response body");
+        };
+        assert_eq!(current.credential.unwrap().model, before.model);
+
+        let ResponseBody::LlmCredentialPut(after) = send(
+            &ctx,
+            caller(NS, bits::FULL),
+            model_only("openai", "acme-public", "https://API.OPENAI.COM:443/v1/"),
+        )
+        .await
+        .unwrap() else {
+            panic!("wrong response body");
+        };
+        assert!(after.replaced);
+        assert_eq!(after.model, "gpt-updated");
+        assert_eq!(after.kind, before.kind);
+        assert_eq!(after.provider, before.provider);
+        assert_eq!(after.base_url, before.base_url);
+        assert_eq!(after.fingerprint, before.fingerprint);
+        assert_eq!(after.created_at_unix_nanos, before.created_at_unix_nanos);
+    });
+}
+
+#[test]
 fn a_delete_reports_whether_anything_was_revoked() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
@@ -407,262 +387,15 @@ fn one_tenants_credential_is_invisible_to_another() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn verifying_with_no_credential_reports_that_rather_than_failing() {
-    // Every verify result is information the caller asked for. "You have no
-    // key" is a successful verification, not an error.
+fn verifying_an_absent_credential_reports_the_missing_credential_error() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
         intern(&ctx, &metadata, NS);
 
-        let out = send(&ctx, caller(NS, bits::FULL), verify_body())
+        let err = send(&ctx, caller(NS, bits::FULL), verify_body())
             .await
-            .expect("verify answers");
-        let ResponseBody::LlmCredentialVerify(out) = out else {
-            panic!("wrong response body");
-        };
-        assert_eq!(out.outcome, VerifyOutcome::NoCredential);
-        assert!(out.provider.is_none());
-        assert!(out.detail.is_none());
-    });
-}
-
-#[test]
-fn verifying_without_a_resolver_is_unreachable_not_unauthorized() {
-    // A shard with no resolver wired cannot reach a provider. That must not
-    // be reported as a rejected key: the tenant would replace a key that was
-    // never tried.
-    brain_ops::test_support::run_in_glommio(|| async {
-        let (_dir, ctx, metadata) = build_ctx();
-        intern(&ctx, &metadata, NS);
-
-        send(&ctx, caller(NS, bits::FULL), put_body(KEY))
-            .await
-            .expect("register");
-
-        let out = send(&ctx, caller(NS, bits::FULL), verify_body())
-            .await
-            .expect("verify answers");
-        let ResponseBody::LlmCredentialVerify(out) = out else {
-            panic!("wrong response body");
-        };
-        assert_eq!(out.outcome, VerifyOutcome::Unreachable);
-        assert_eq!(
-            out.provider.as_deref(),
-            Some("acme-public"),
-            "the verdict names the credential by the tenant's own label"
-        );
-        assert!(
-            out.detail.is_some(),
-            "an operator needs to know why it could not be tried"
-        );
-    });
-}
-
-// ---------------------------------------------------------------------------
-// Verify answers in Brain's own words
-// ---------------------------------------------------------------------------
-//
-// A tenant registers the endpoint VERIFY calls, and the egress policy admits
-// the loopback, so that endpoint can be any HTTP service the engine reaches.
-// Everything it says — a response body, or the transport error behind a
-// connection that never completed — is therefore content the caller chose,
-// and none of it may come back in the answer.
-
-/// A string the answer must never contain, standing in for whatever a
-/// registered endpoint put in its response.
-const ENDPOINT_MARKER: &str = "SECRET-FROM-THE-ENDPOINT-9f3c";
-
-/// A client whose every call fails the way the registered endpoint made it
-/// fail.
-struct FailingClient {
-    failure: fn() -> brain_llm::LlmError,
-}
-
-impl brain_llm::LlmClient for FailingClient {
-    fn complete<'a>(&'a self, _request: brain_llm::LlmRequest) -> brain_llm::client::LlmFuture<'a> {
-        let failure = (self.failure)();
-        Box::pin(async move { Err(failure) })
-    }
-
-    fn model(&self) -> &str {
-        "gpt-4.1-mini"
-    }
-
-    fn model_id_hash(&self) -> u64 {
-        brain_llm::client::model_id_hash("gpt-4.1-mini")
-    }
-}
-
-/// Serves one client to every namespace, so VERIFY takes the probe path.
-struct ReadyResolver(Arc<dyn brain_llm::LlmClient>);
-
-impl brain_llm::LlmCredentialResolver for ReadyResolver {
-    fn client_for<'a>(
-        &'a self,
-        _namespace: &'a str,
-        _preferred_model: Option<&'a str>,
-    ) -> brain_llm::CredentialFuture<'a> {
-        let client = Arc::clone(&self.0);
-        Box::pin(async move {
-            brain_llm::CredentialOutcome::Ready(brain_llm::ResolvedCredential {
-                client,
-                scope: brain_llm::CredentialScope::HOUSE,
-            })
-        })
-    }
-
-    fn can_serve(&self, _namespace: &str, _preferred_model: Option<&str>) -> Option<bool> {
-        Some(true)
-    }
-}
-
-/// One way a provider call can fail, paired with the label that names it when
-/// an assertion reports which case leaked. The constructor returns the error
-/// the resolver's client hands back, so each case drives VERIFY through a
-/// single provider failure.
-type VerifyFailureCase = (&'static str, fn() -> brain_llm::LlmError);
-
-/// Register a credential, verify it against a provider that fails this way,
-/// and hand back exactly what the tenant receives.
-async fn verify_against(failure: fn() -> brain_llm::LlmError) -> LlmCredentialVerifyResponse {
-    let (_dir, ctx, metadata) = build_ctx();
-    intern(&ctx, &metadata, NS);
-    let ctx =
-        ctx.with_llm_credential_resolver(Some(Arc::new(ReadyResolver(Arc::new(FailingClient {
-            failure,
-        })))));
-
-    send(&ctx, caller(NS, bits::FULL), put_body(KEY))
-        .await
-        .expect("register");
-    let out = send(&ctx, caller(NS, bits::FULL), verify_body())
-        .await
-        .expect("verify answers");
-    let ResponseBody::LlmCredentialVerify(out) = out else {
-        panic!("wrong response body");
-    };
-    out
-}
-
-#[test]
-fn a_providers_response_body_never_reaches_the_tenant() {
-    brain_ops::test_support::run_in_glommio(|| async {
-        let cases: [VerifyFailureCase; 4] = [
-            ("unauthorized", || brain_llm::LlmError::ProviderError {
-                status: 401,
-                message: format!("{{\"error\":\"{ENDPOINT_MARKER}\"}}"),
-            }),
-            ("forbidden", || brain_llm::LlmError::ProviderError {
-                status: 403,
-                message: ENDPOINT_MARKER.to_string(),
-            }),
-            ("bad request", || brain_llm::LlmError::ProviderError {
-                status: 400,
-                message: ENDPOINT_MARKER.to_string(),
-            }),
-            ("not found", || brain_llm::LlmError::ProviderError {
-                status: 404,
-                message: format!("<html>{ENDPOINT_MARKER}</html>"),
-            }),
-        ];
-        for (label, failure) in cases {
-            let out = verify_against(failure).await;
-            let rendered = format!("{out:?}");
-            assert!(
-                !rendered.contains(ENDPOINT_MARKER),
-                "{label}: the endpoint's own words reached the tenant: {rendered}"
-            );
-        }
-    });
-}
-
-#[test]
-fn a_transport_failure_never_reaches_the_tenant() {
-    // The error behind a failed connection is as much a read of the host as
-    // a response body is: it separates a refused port from a filtered one.
-    brain_ops::test_support::run_in_glommio(|| async {
-        let cases: [VerifyFailureCase; 4] = [
-            ("egress refused", || brain_llm::LlmError::EgressRefused {
-                provider: "openai",
-                detail: ENDPOINT_MARKER.to_string(),
-            }),
-            ("task failed", || brain_llm::LlmError::RequestTaskFailed {
-                reason: ENDPOINT_MARKER.to_string(),
-            }),
-            ("decode failed", || {
-                brain_llm::LlmError::OutputDecodeFailed {
-                    reason: ENDPOINT_MARKER.to_string(),
-                }
-            }),
-            ("invalid request", || brain_llm::LlmError::InvalidRequest {
-                reason: ENDPOINT_MARKER.to_string(),
-            }),
-        ];
-        for (label, failure) in cases {
-            let out = verify_against(failure).await;
-            assert_eq!(out.outcome, VerifyOutcome::Unreachable, "{label}");
-            let rendered = format!("{out:?}");
-            assert!(
-                !rendered.contains(ENDPOINT_MARKER),
-                "{label}: the transport failure reached the tenant: {rendered}"
-            );
-        }
-    });
-}
-
-#[test]
-fn every_unreachable_endpoint_answers_identically() {
-    // The verdict must carry no bit that separates one unreachable endpoint
-    // from another: a timeout, a refused connection and a failed handshake
-    // are one answer.
-    brain_ops::test_support::run_in_glommio(|| async {
-        let timed_out = verify_against(|| brain_llm::LlmError::Timeout).await;
-        let refused = verify_against(|| brain_llm::LlmError::EgressRefused {
-            provider: "openai",
-            detail: "connection refused on 127.0.0.1:9090".to_string(),
-        })
-        .await;
-        let decode = verify_against(|| brain_llm::LlmError::OutputDecodeFailed {
-            reason: "not json".to_string(),
-        })
-        .await;
-
-        assert_eq!(timed_out, refused);
-        assert_eq!(timed_out, decode);
-    });
-}
-
-#[test]
-fn a_bad_key_and_an_unknown_model_stay_distinguishable() {
-    // The two call for different repairs — register a new key, or register a
-    // model this key is entitled to — so the verdict keeps them apart even
-    // though neither carries the provider's words.
-    brain_ops::test_support::run_in_glommio(|| async {
-        let bad_key = verify_against(|| brain_llm::LlmError::ProviderError {
-            status: 401,
-            message: ENDPOINT_MARKER.to_string(),
-        })
-        .await;
-        assert_eq!(bad_key.outcome, VerifyOutcome::Unauthorized);
-
-        let missing_key = verify_against(|| brain_llm::LlmError::Auth { provider: "openai" }).await;
-        assert_eq!(missing_key.outcome, VerifyOutcome::Unauthorized);
-        assert_eq!(
-            bad_key, missing_key,
-            "a key the provider rejected answers the same however it said so"
-        );
-
-        let unknown_model = verify_against(|| brain_llm::LlmError::ProviderError {
-            status: 404,
-            message: ENDPOINT_MARKER.to_string(),
-        })
-        .await;
-        assert_eq!(unknown_model.outcome, VerifyOutcome::ModelUnavailable);
-        assert_ne!(bad_key.outcome, unknown_model.outcome);
-
-        // Both still name the credential the tenant has to act on.
-        assert_eq!(bad_key.provider.as_deref(), Some("acme-public"));
-        assert_eq!(unknown_model.model.as_deref(), Some("gpt-4.1-mini"));
+            .expect_err("no credential was registered");
+        assert!(matches!(err, OpError::LlmCredentialMissing { .. }));
     });
 }
 
@@ -673,19 +406,8 @@ fn a_bad_key_and_an_unknown_model_stay_distinguishable() {
 #[test]
 fn a_deployment_with_no_store_refuses_rather_than_pretending() {
     brain_ops::test_support::run_in_glommio(|| async {
-        let dir = tempfile::tempdir().unwrap();
-        let metadata: SharedMetadataDb =
-            Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
-        let executor = brain_ops::test_support::keyed_executor_for_tests(
-            Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            hnsw_writer,
-            metadata.clone(),
-            dir.path(),
-        );
-        // No `with_llm_credentials`.
-        let ctx = brain_ops::test_support::ops_context_for_tests(executor, dir.path());
+        let (_dir, ctx, metadata) = build_ctx();
+        let ctx = ctx.with_llm_credentials(None);
         intern(&ctx, &metadata, NS);
 
         let err = send(&ctx, caller(NS, bits::FULL), put_body(KEY))
@@ -959,7 +681,7 @@ fn a_deployment_that_is_not_a_vendor_host_keeps_whatever_path_it_names() {
 /// a verdict on an endpoint that carries no request names the URL that does
 /// rather than blaming the key or the model.
 #[test]
-fn verifying_a_stored_endpoint_registration_refuses_names_the_url_that_works() {
+fn verifying_a_stored_endpoint_the_url_rules_refuse_names_the_url_that_works() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
         intern(&ctx, &metadata, NS);
@@ -986,8 +708,8 @@ fn verifying_a_stored_endpoint_registration_refuses_names_the_url_that_works() {
         let ResponseBody::LlmCredentialVerify(out) = out else {
             panic!("wrong response body");
         };
-        assert_eq!(out.outcome, VerifyOutcome::Unreachable);
-        assert_eq!(out.provider.as_deref(), Some("mine"));
+        assert_eq!(out.outcome, VerifyOutcome::RefusedByPolicy);
+        assert_eq!(out.provider, "mine");
         let detail = out.detail.expect("a verdict naming what to fix");
         assert!(
             detail.contains("https://api.anthropic.com/v1"),

@@ -43,11 +43,11 @@
 use brain_metadata::llm_credential::{CredentialStatus, CredentialWrite, LlmCredentialError};
 use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
 use brain_metadata::tables::scope::{DeclScope, SPACE_BASE};
+use brain_protocol::ops::embed_credential::EmbedCredentialProbeOutcome;
 use brain_protocol::ops::embed_credential::{
     EmbedCredentialDeleteResponse, EmbedCredentialGetResponse, EmbedCredentialPutRequest,
     EmbedCredentialPutResponse, EmbedCredentialView,
 };
-use brain_protocol::ops::llm_credential::VerifyOutcome;
 
 use crate::context::OpsContext;
 use crate::dispatch::{blocking_storage, RequestCaller};
@@ -201,7 +201,7 @@ pub async fn handle_embed_credential_put(
             provider.name,
             provider.model,
             match probe {
-                VerifyOutcome::ModelUnavailable =>
+                EmbedCredentialProbeOutcome::ModelUnavailable =>
                     "the key authenticated but cannot reach that model",
                 _ => "the key was rejected",
             }

@@ -500,6 +500,7 @@ pub enum ErrorCodeWire {
     CardinalityViolation = 0x0065,
     LlmCredentialMissing = 0x0066,
     StaleInspectCursor = 0x0067,
+    LlmCredentialBaseUrlKeyRequired = 0x0068,
     // Resource exhausted
     OutOfSlots = 0x0070,
     OutOfDisk = 0x0071,
@@ -584,6 +585,7 @@ impl From<ErrorCode> for ErrorCodeWire {
             ErrorCode::SubscriptionLsnTooOld => Self::SubscriptionLsnTooOld,
             ErrorCode::CardinalityViolation => Self::CardinalityViolation,
             ErrorCode::LlmCredentialMissing => Self::LlmCredentialMissing,
+            ErrorCode::LlmCredentialBaseUrlKeyRequired => Self::LlmCredentialBaseUrlKeyRequired,
             ErrorCode::StaleInspectCursor => Self::StaleInspectCursor,
             ErrorCode::OutOfSlots => Self::OutOfSlots,
             ErrorCode::OutOfDisk => Self::OutOfDisk,
@@ -664,6 +666,7 @@ impl From<ErrorCodeWire> for ErrorCode {
             ErrorCodeWire::SubscriptionLsnTooOld => Self::SubscriptionLsnTooOld,
             ErrorCodeWire::CardinalityViolation => Self::CardinalityViolation,
             ErrorCodeWire::LlmCredentialMissing => Self::LlmCredentialMissing,
+            ErrorCodeWire::LlmCredentialBaseUrlKeyRequired => Self::LlmCredentialBaseUrlKeyRequired,
             ErrorCodeWire::StaleInspectCursor => Self::StaleInspectCursor,
             ErrorCodeWire::OutOfSlots => Self::OutOfSlots,
             ErrorCodeWire::OutOfDisk => Self::OutOfDisk,
@@ -748,6 +751,7 @@ impl TryFrom<u16> for ErrorCodeWire {
             0x0065 => Ok(Self::CardinalityViolation),
             0x0066 => Ok(Self::LlmCredentialMissing),
             0x0067 => Ok(Self::StaleInspectCursor),
+            0x0068 => Ok(Self::LlmCredentialBaseUrlKeyRequired),
             0x0070 => Ok(Self::OutOfSlots),
             0x0071 => Ok(Self::OutOfDisk),
             0x0072 => Ok(Self::OutOfMemory),
@@ -927,6 +931,11 @@ mod tests {
             ErrorCode::LlmCredentialUnavailable.category(),
             "collapsing these two is the bug this split exists to prevent"
         );
+        assert_eq!(
+            ErrorCode::LlmCredentialBaseUrlKeyRequired.category(),
+            ErrorCategory::Conflict,
+            "a keyless change of provider or Base URL is terminal until a key is supplied"
+        );
     }
 
     /// Category discriminants are wire values, so moving one changes what
@@ -998,6 +1007,10 @@ mod tests {
         // category (0x006x = Conflict, 0x009x = Unavailable), so moving one
         // silently changes whether clients retry it.
         assert_eq!(ErrorCodeWire::LlmCredentialMissing as u16, 0x0066);
+        assert_eq!(
+            ErrorCodeWire::LlmCredentialBaseUrlKeyRequired as u16,
+            0x0068
+        );
         assert_eq!(ErrorCodeWire::LlmCredentialUnavailable as u16, 0x0095);
         // A faulted shard's code sits in its own 0x00Ax block because the
         // numeric block is what assigns the category; moving it would make
@@ -1027,6 +1040,7 @@ mod tests {
             ErrorCode::Cancelled,
             ErrorCode::RetrieverDegraded,
             ErrorCode::LlmCredentialMissing,
+            ErrorCode::LlmCredentialBaseUrlKeyRequired,
             ErrorCode::LlmCredentialUnavailable,
             ErrorCode::ShardStorageFaulted,
             ErrorCode::UnrecoverableInternal,

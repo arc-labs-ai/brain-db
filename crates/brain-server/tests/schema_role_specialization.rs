@@ -236,7 +236,7 @@ async fn register_provider(server: &Server, provider: &Provider) {
             provider: "user-role-fixture".into(),
             base_url: provider.base_url.clone(),
             model: "fixture-chat".into(),
-            api_key: "sk-user-role-fixture".into(),
+            api_key: Some("sk-user-role-fixture".into()),
             act_as: None,
         }))
         .await;

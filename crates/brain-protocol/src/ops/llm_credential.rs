@@ -51,7 +51,7 @@ pub struct LlmCredentialView {
 // ============================================================
 
 /// `LLM_CREDENTIAL_PUT_REQ`. Registers or replaces the authenticated
-/// namespace's key.
+/// namespace's key, or updates the model of the installed credential.
 ///
 /// The only wire shape that carries a plaintext provider key. Brain seals it
 /// on arrival, bound to the namespace and provider, and the plaintext is not
@@ -66,14 +66,15 @@ pub struct LlmCredentialPutRequest {
     /// them.
     pub provider: String,
     /// Everything a request path is appended to, e.g.
-    /// `https://acme-eu.openai.azure.example/openai/v1`. Required: this
-    /// build has no default host, so a tenant names their own endpoint —
-    /// their Azure deployment, a VPC proxy, or a public endpoint.
+    /// `https://acme-eu.openai.azure.example/openai/v1`.
+    /// A model-only update must identify the installed endpoint.
     pub base_url: String,
     /// Model this key should serve (e.g. `gpt-4.1-mini`, `claude-haiku-4-5`).
     pub model: String,
-    /// The provider key. Sealed on arrival and never returned.
-    pub api_key: String,
+    /// Omit to change only the model of the matching installed credential.
+    /// A supplied key is sealed on arrival and never returned.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub api_key: Option<String>,
     /// Optional effective identity, on behalf of the authenticated
     /// connection principal. See [`ActAs`].
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -108,8 +109,7 @@ pub struct LlmCredentialPutResponse {
     pub model: String,
     pub fingerprint: String,
     pub created_at_unix_nanos: u64,
-    /// `true` when this displaced a key already registered for this namespace,
-    /// so a caller can tell a first registration from a rotation.
+    /// `true` when an installed credential was rotated or updated.
     pub replaced: bool,
 }
 
@@ -160,21 +160,19 @@ pub struct LlmCredentialDeleteResponse {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerifyOutcome {
-    /// The provider accepted the key and serves the registered model.
+    /// The provider accepted the models request or fallback completion.
     Ok,
-    /// The namespace has no credential to verify.
-    NoCredential,
-    /// The provider rejected the key. The tenant must register a new one.
     Unauthorized,
-    /// The key authenticated but the registered model is not available to
-    /// it, which would otherwise surface only as failed extractions.
-    ModelUnavailable,
-    /// The provider could not be reached. Says nothing about the key.
+    NotFound,
     Unreachable,
+    RefusedByPolicy,
+    TlsError,
+    Timeout,
+    RateLimited,
 }
 
 /// `LLM_CREDENTIAL_VERIFY_REQ`. Exercises the registered key against its
-/// provider with the cheapest call that proves it works.
+/// provider using the models endpoint, with a completion fallback.
 ///
 /// This exists because the alternative first signal of a bad key is thin
 /// recall, several derivation stages downstream, where nobody is looking.
@@ -187,12 +185,9 @@ pub struct LlmCredentialVerifyRequest {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LlmCredentialVerifyResponse {
     pub outcome: VerifyOutcome,
-    /// The provider and model that were exercised. `None` when there was no
-    /// credential to verify.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub provider: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub model: Option<String>,
+    /// The installed provider and model used for this check.
+    pub provider: String,
+    pub model: String,
     /// Brain's own description of the failure, drawn from a fixed set. Never
     /// the provider's words and never key material.
     #[serde(skip_serializing_if = "Option::is_none", default)]

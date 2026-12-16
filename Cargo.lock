@@ -492,6 +492,7 @@ dependencies = [
  "jsonschema",
  "parking_lot",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

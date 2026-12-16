@@ -137,14 +137,14 @@ Sessions are created only through tenant-facing operations, explicitly by `SESSI
 
 | Opcode | Name | Direction | Purpose |
 |---|---|---|---|
-| 0x0076 | `LLM_CREDENTIAL_PUT_REQ` | C → S | Register (or replace) this namespace's provider key |
+| 0x0076 | `LLM_CREDENTIAL_PUT_REQ` | C → S | Register or rotate the provider key, or update the stored model |
 | 0x00F6 | `LLM_CREDENTIAL_PUT_RESP` | S → C | Provider, model, display fingerprint, `replaced` flag |
 | 0x0077 | `LLM_CREDENTIAL_GET_REQ` | C → S | What this namespace has installed |
 | 0x00F7 | `LLM_CREDENTIAL_GET_RESP` | S → C | A credential view, or absent when none is registered |
 | 0x0078 | `LLM_CREDENTIAL_DELETE_REQ` | C → S | Revoke this namespace's key |
 | 0x00F8 | `LLM_CREDENTIAL_DELETE_RESP` | S → C | Revoke ack (`existed`) |
-| 0x0079 | `LLM_CREDENTIAL_VERIFY_REQ` | C → S | Exercise the registered key against its provider |
-| 0x00F9 | `LLM_CREDENTIAL_VERIFY_RESP` | S → C | An outcome, with the provider's own reason on a failure |
+| 0x0079 | `LLM_CREDENTIAL_VERIFY_REQ` | C → S | Check the stored credential against its provider |
+| 0x00F9 | `LLM_CREDENTIAL_VERIFY_RESP` | S → C | A typed outcome, with optional Brain-authored failure detail |
 
 **Why these are substrate ops and not typed-graph ops.** A namespace registers
 a provider key on a fresh deployment, before any schema has been declared. The

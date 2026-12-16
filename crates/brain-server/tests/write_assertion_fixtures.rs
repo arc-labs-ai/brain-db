@@ -665,7 +665,7 @@ async fn start_fixtures(
             provider: "case-script".into(),
             base_url: provider.base_url.clone(),
             model: "fixture-chat".into(),
-            api_key: "fixture-placeholder".into(),
+            api_key: Some("fixture-placeholder".into()),
             act_as: None,
         }))
         .await;

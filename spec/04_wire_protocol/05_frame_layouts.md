@@ -767,82 +767,103 @@ off anything in the body, so a key can only ever act on its own tenant's
 credential.
 
 ```rust
-enum CredentialScope {                       // always encoded, never omitted
-    Namespace = 0,                           // the tenant's namespace-wide key
-    Space = 1,                               // refused at the op today — see below
-}
-
 struct LlmCredentialPutRequest {
-    provider: String,                        // "openai" | "anthropic"
-    model: String,                           // what this key should serve
-    api_key: String,                         // sealed on arrival; never returned
+    kind: String,                            // "openai" or "anthropic"
+    provider: String,                        // tenant's label
+    base_url: String,                        // API base URL, including any path prefix
+    model: String,
+    api_key: Option<String>,                 // omitted for a model-only update
     act_as: Option<ActAs>,
-    scope: CredentialScope,
 }
 
 struct LlmCredentialGetRequest {
     act_as: Option<ActAs>,
-    scope: CredentialScope,
 }
 
 struct LlmCredentialDeleteRequest {
     act_as: Option<ActAs>,
-    scope: CredentialScope,
 }
 
 struct LlmCredentialVerifyRequest {
     act_as: Option<ActAs>,
-    scope: CredentialScope,
 }
 ```
 
 ```rust
-struct LlmCredentialView {
+struct LlmCredentialPutResponse {
+    kind: String,
     provider: String,
+    base_url: String,
     model: String,
-    fingerprint: String,                     // display-safe tail, e.g. "…4f2a"
+    fingerprint: String,
     created_at_unix_nanos: u64,
-    inherited: bool,                         // always false today; turns true with space scope
+    replaced: bool,
+}
+
+struct LlmCredentialView {
+    kind: String,
+    provider: String,
+    base_url: String,
+    model: String,
+    fingerprint: String,
+    created_at_unix_nanos: u64,
+    inherited: bool,                         // always false for namespace chat credentials
 }
 
 struct LlmCredentialGetResponse {
-    credential: Option<LlmCredentialView>,   // absent until the tenant registers one
+    credential: Option<LlmCredentialView>,
 }
 
 struct LlmCredentialDeleteResponse {
-    existed: bool,                           // false when that scope owned nothing
+    existed: bool,
 }
 
-enum VerifyOutcome {
-    Ok,                                      // the provider accepts the key and serves the model
-    NoCredential,
-    Unauthorized,                            // the provider rejected it — register a new one
-    ModelUnavailable,                        // the key works, the registered model does not
-    Unreachable,                             // says nothing about the key
+struct LlmCredentialVerifyResponse {
+    outcome: VerifyOutcome,
+    provider: String,
+    model: String,
+    detail: Option<String>,
 }
 ```
 
-**`api_key` is the only plaintext key anywhere in this protocol.** The op is
-refused unless the connection is TLS, mTLS, or a loopback peer. Nothing a read
-returns can reconstruct it: `fingerprint` is a tail short enough not to narrow
-a search for the rest.
+All four operations address the authenticated namespace's chat credential.
+PUT requires TLS, mTLS, or a loopback peer. When `api_key` is supplied, Brain
+seals it, stores the canonical API prefix, and returns `replaced = true` if a
+row already existed. The key is never returned. GET returns a display-safe
+fingerprint and DELETE reports whether a row was revoked.
 
-`PUT` reports `replaced` so a first registration is distinguishable from a
-rotation. `DELETE` reports `existed` rather than always succeeding, because a
-caller revoking during an incident needs to tell "revoked" from "there was
-nothing there". `VERIFY` reports an outcome rather than failing — a key the
-provider rejects is a *successful* verification that says the key is bad — and
-resolves through the same path derivation uses, so a pass means the path
-extraction will take actually works.
+An omitted or null `api_key` requests a model-only update. The request must
+identify the installed credential's dialect, label and URL. The identity
+comparison and model write use one transaction. The update retains the
+original sealed key, endpoint, fingerprint and creation timestamp, and reports
+`replaced = true`. A missing row or different provider identity or URL requires
+a new key (`LlmCredentialBaseUrlKeyRequired`, `0x0068`). The submitted URL must
+also pass Brain's URL policy. A supplied empty string is an invalid key.
 
-Writes land at exactly the scope they name; reads walk narrowest-first in the
-storage layer. `Space` is **refused at the op** (`NOT_YET_IMPLEMENTED`) while
-derivation resolves credentials at the namespace base — a space-scoped key
-would seal successfully and then never be used, so accepting it would leave a
-tenant with a credential that silently does nothing. The asymmetry it will
-have matches schema declarations (§03/04): nearly every request names a space,
-so inferring the scope would turn every ordinary tenant-wide registration into
-a per-space override its sibling spaces cannot see.
+VERIFY checks a snapshot of the stored row using authenticated `GET <base>/models`.
+HTTP 404 or 405 on that route triggers one minimal completion against the
+stored model, using `POST <base>/chat/completions` for OpenAI or
+`POST <base>/messages` for Anthropic. The shared provider policy rejects
+redirects and checks resolved addresses before connection. One 10-second
+deadline covers admission and both requests. Successful provider responses
+are judged by status. The models route can establish key acceptance without
+exercising a completion.
+
+| Wire outcome | Meaning |
+|---|---|
+| `ok` | The models request or fallback completion returned 2xx. |
+| `unauthorized` | Provider HTTP 401 or 403, or the saved key cannot be used as an authentication header. |
+| `not_found` | The fallback completion returned HTTP 404 or 405. |
+| `unreachable` | Other network failures or provider statuses that could not establish the check. |
+| `refused_by_policy` | The saved API URL, a resolved address, or an HTTP redirect was refused. |
+| `tls_error` | The transport reported a TLS protocol or certificate error. |
+| `timeout` | The check or connection deadline elapsed, or the provider replied with HTTP 408 or 504. |
+| `rate_limited` | Provider HTTP 429. |
+
+The response identifies the checked provider and model. Optional `detail` is
+Brain-authored text drawn from the outcome and contains no provider response
+body or transport error text. With no stored chat credential, VERIFY returns
+the native `LlmCredentialMissing` error (`0x0066`).
 
 ### 34. EXTRACTOR_LIST_REQ (0x124)
 

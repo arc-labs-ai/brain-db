@@ -149,6 +149,15 @@ pub struct LlmCredentialRow {
     pub created_at_unix_nanos: u64,
 }
 
+impl LlmCredentialRow {
+    /// Replace the model while retaining the registered endpoint and seal.
+    #[must_use]
+    pub fn with_model(mut self, model: &str) -> Self {
+        self.model = model.to_owned();
+        self
+    }
+}
+
 /// Prints shape only, so a credential row cannot put tenant key material into
 /// a log line.
 impl std::fmt::Debug for LlmCredentialRow {

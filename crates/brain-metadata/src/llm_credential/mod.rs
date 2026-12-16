@@ -106,6 +106,9 @@ pub enum LlmCredentialError {
     #[error("this shard holds no namespace named `{0}`")]
     UnknownNamespace(String),
 
+    #[error("a new API key is required to register or change the credential provider or Base URL")]
+    BaseUrlKeyRequired,
+
     #[error("all credential store slots are busy; retry")]
     StoresBusy,
 
@@ -224,6 +227,15 @@ pub struct CredentialWrite<'a> {
 /// The key is in a wrapper that clears itself on drop, so it lives only as
 /// long as the call that signs a provider request with it.
 pub type OpenedCredential = (CredentialStatus, Zeroizing<Vec<u8>>);
+
+/// The provider identity to match when changing only the chat model.
+pub struct ChatModelUpdate<'a> {
+    pub kind: ProviderKind,
+    pub provider: &'a str,
+    /// The canonical endpoint; it must equal the stored one.
+    pub base_url: &'a str,
+    pub model: &'a str,
+}
 
 /// What a tenant sees about their installed credential: enough to tell which
 /// key is in place, never enough to use it.
@@ -1223,6 +1235,77 @@ mod tests {
     }
 
     #[test]
+    fn chat_model_update_keeps_the_exact_seal_and_other_row_fields() {
+        let deployment = Deployment::new();
+        let (access, _) = admission_access(&deployment, 1);
+        let key = "synthetic-fixture-key";
+        access.put(DeclScope::base(NS), chat_key(key), NOW).unwrap();
+        let row = || {
+            let store = access.store_for(NS).unwrap();
+            let reader = store.db().read();
+            let txn = reader.read_txn().unwrap();
+            let table = txn.open_table(LLM_CREDENTIALS_TABLE).unwrap();
+            let value = table.get(&(NS, SPACE_BASE, CHAT.as_u8())).unwrap().unwrap();
+            value.value()
+        };
+        let before = row();
+        let updated = access
+            .update_chat_model(
+                NS,
+                ChatModelUpdate {
+                    kind: ProviderKind::OpenAi,
+                    provider: "openai",
+                    base_url: "https://openai.example/v1",
+                    model: "gpt-updated",
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.model, "gpt-updated");
+        assert_eq!(row(), before.with_model("gpt-updated"));
+        let (_, opened) = access.open(NS, SPACE_BASE, CHAT).unwrap().unwrap();
+        assert_eq!(opened.as_slice(), key.as_bytes());
+    }
+
+    #[test]
+    fn chat_model_update_cannot_overwrite_a_concurrent_rotation() {
+        let deployment = Deployment::new();
+        let (access, _) = admission_access(&deployment, 1);
+        access
+            .put(DeclScope::base(NS), chat_key("old-fixture-key"), NOW)
+            .unwrap();
+
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let edit = scope.spawn(|| {
+                barrier.wait();
+                access.update_chat_model(
+                    NS,
+                    ChatModelUpdate {
+                        kind: ProviderKind::OpenAi,
+                        provider: "openai",
+                        base_url: "https://openai.example/v1",
+                        model: "gpt-edited",
+                    },
+                )
+            });
+            let mut rotate = chat_key("new-fixture-key");
+            rotate.base_url = "https://new.example/v1";
+            rotate.model = "gpt-rotated";
+            barrier.wait();
+            access.put(DeclScope::base(NS), rotate, NOW + 1).unwrap();
+            assert!(matches!(
+                edit.join().unwrap(),
+                Ok(_) | Err(LlmCredentialError::BaseUrlKeyRequired)
+            ));
+        });
+
+        let (status, opened) = access.open(NS, SPACE_BASE, CHAT).unwrap().unwrap();
+        assert_eq!(status.base_url, "https://new.example/v1");
+        assert_eq!(status.model, "gpt-rotated");
+        assert_eq!(opened.as_slice(), b"new-fixture-key");
+    }
+
+    #[test]
     fn a_deployment_holding_no_credential_audits_clean() {
         let d = Deployment::new();
         let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
@@ -1726,6 +1809,42 @@ impl LlmCredentialAccess {
         let status = llm_credential_put(&wtxn, &self.ring, scope, write, now_unix_nanos)?;
         wtxn.commit()?;
         Ok((status, replaced))
+    }
+
+    /// Update the namespace chat credential's model under the same transaction
+    /// that checks the identity of the saved credential.
+    ///
+    /// # Errors
+    /// Returns `BaseUrlKeyRequired` if the row is missing or its provider
+    /// identity or endpoint differs, or a store error if the write fails.
+    pub fn update_chat_model(
+        &self,
+        namespace: &str,
+        update: ChatModelUpdate<'_>,
+    ) -> Result<CredentialStatus, LlmCredentialError> {
+        let store = self.store_for(namespace)?;
+        let mut guard = store.db().write();
+        let wtxn = guard.write_txn()?;
+        let status = {
+            let mut table = wtxn.open_table(LLM_CREDENTIALS_TABLE)?;
+            let purpose = CredentialPurpose::Chat;
+            let key = (namespace, SPACE_BASE, purpose.as_u8());
+            let row = table
+                .get(&key)?
+                .ok_or(LlmCredentialError::BaseUrlKeyRequired)?
+                .value();
+            if row.kind != update.kind
+                || row.provider != update.provider
+                || row.base_url != update.base_url
+            {
+                return Err(LlmCredentialError::BaseUrlKeyRequired);
+            }
+            let row = row.with_model(update.model);
+            table.insert(&key, &row)?;
+            CredentialStatus::from_row(&row, SPACE_BASE, purpose)
+        };
+        wtxn.commit()?;
+        Ok(status)
     }
 
     /// The credential a caller in `space` resolves, walking narrowest-first.

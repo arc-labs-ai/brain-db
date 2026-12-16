@@ -50,6 +50,7 @@
 
 pub mod admission;
 pub mod client;
+mod credential_probe;
 pub mod egress;
 pub mod embedding;
 pub mod error;
@@ -63,6 +64,7 @@ pub mod router;
 pub mod types;
 
 pub use client::LlmClient;
+pub use credential_probe::{probe_chat_credential, ChatProbeDialect, CredentialProbeOutcome};
 pub use egress::{EgressDenied, EgressPolicy, EgressResolver};
 pub use embedding::{
     probe_endpoint, ApiDispatcher, AuthScheme, CheckedBaseUrl, EmbedEndpoint, EmbedTransport,

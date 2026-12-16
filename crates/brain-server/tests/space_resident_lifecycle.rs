@@ -2349,8 +2349,8 @@ mod byo_recall {
     use brain_ops::handlers::embed_credential::handle_embed_credential_put;
     use brain_ops::handlers::recall::ResidentRecall;
     use brain_ops::{OpsContext, RequestCaller};
+    use brain_protocol::ops::embed_credential::EmbedCredentialProbeOutcome;
     use brain_protocol::ops::embed_credential::EmbedCredentialPutRequest;
-    use brain_protocol::ops::llm_credential::VerifyOutcome;
     use brain_protocol::RecallRequest;
     use brain_server::shard::tenant_embedder::{EmbedTransportPool, StoreTenantEmbedderResolver};
 
@@ -2385,7 +2385,7 @@ mod byo_recall {
         fn probe<'a>(&'a self, _: &'a EmbedProvider, _: &'a str) -> ProbeFuture<'a> {
             Box::pin(async {
                 EmbedProbeResult {
-                    outcome: VerifyOutcome::Ok,
+                    outcome: EmbedCredentialProbeOutcome::Ok,
                     vector_space: Some(self.bound_vector_space()),
                 }
             })

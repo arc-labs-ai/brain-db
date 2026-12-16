@@ -114,7 +114,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("LlmCredentialGetRequest", &[]),
     (
         "LlmCredentialPutRequest",
-        &["kind", "provider", "base_url", "model", "api_key"],
+        &["kind", "provider", "base_url", "model"],
     ),
     ("LlmCredentialVerifyRequest", &[]),
     (

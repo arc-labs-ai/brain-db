@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use brain_embed::Dispatcher;
 use brain_metadata::llm_credential::LlmCredentialError;
-use brain_protocol::ops::llm_credential::VerifyOutcome;
+use brain_protocol::ops::embed_credential::EmbedCredentialProbeOutcome;
 
 /// One entry in the operator's embedding-provider registry.
 ///
@@ -165,7 +165,7 @@ pub type ProbeFuture<'a> = Pin<Box<dyn Future<Output = EmbedProbeResult> + Send 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmbedProbeResult {
     /// How the provider answered the credential.
-    pub outcome: VerifyOutcome,
+    pub outcome: EmbedCredentialProbeOutcome,
     /// The name of the vector space the endpoint's rows live in.
     ///
     /// A probe compares the endpoint's rows against this shard's bound
@@ -213,14 +213,16 @@ pub enum KeyVerdict {
 impl KeyVerdict {
     /// The verdict an outcome carries.
     #[must_use]
-    pub const fn of(outcome: VerifyOutcome) -> Self {
+    pub const fn of(outcome: EmbedCredentialProbeOutcome) -> Self {
         match outcome {
-            VerifyOutcome::Ok => Self::Usable,
-            VerifyOutcome::Unauthorized | VerifyOutcome::ModelUnavailable => Self::Refused,
+            EmbedCredentialProbeOutcome::Ok => Self::Usable,
+            EmbedCredentialProbeOutcome::Unauthorized
+            | EmbedCredentialProbeOutcome::ModelUnavailable => Self::Refused,
             // A probe is run on a key the caller supplied, so there is always
             // a credential to verify; `NoCredential` can only mean the probe
             // could not establish anything.
-            VerifyOutcome::Unreachable | VerifyOutcome::NoCredential => Self::Inconclusive,
+            EmbedCredentialProbeOutcome::Unreachable
+            | EmbedCredentialProbeOutcome::NoCredential => Self::Inconclusive,
         }
     }
 }
@@ -232,15 +234,15 @@ impl KeyVerdict {
 /// treating either as a rejection would refuse a working key because the
 /// provider was busy.
 #[must_use]
-pub const fn probe_outcome_for_status(status: u16) -> VerifyOutcome {
+pub const fn probe_outcome_for_status(status: u16) -> EmbedCredentialProbeOutcome {
     match status {
-        200..=299 => VerifyOutcome::Ok,
-        401 | 403 => VerifyOutcome::Unauthorized,
+        200..=299 => EmbedCredentialProbeOutcome::Ok,
+        401 | 403 => EmbedCredentialProbeOutcome::Unauthorized,
         // A provider reports an unknown or unentitled model as a bad request,
         // which is a different fix than a bad key: the operator's registry
         // entry names something this account cannot reach.
-        400 | 404 => VerifyOutcome::ModelUnavailable,
-        _ => VerifyOutcome::Unreachable,
+        400 | 404 => EmbedCredentialProbeOutcome::ModelUnavailable,
+        _ => EmbedCredentialProbeOutcome::Unreachable,
     }
 }
 
@@ -264,7 +266,10 @@ mod tests {
     fn a_rate_limit_does_not_condemn_a_key() {
         // The failure this prevents: a tenant installs a good key while their
         // provider account is busy and is told the key is bad.
-        assert_eq!(probe_outcome_for_status(429), VerifyOutcome::Unreachable);
+        assert_eq!(
+            probe_outcome_for_status(429),
+            EmbedCredentialProbeOutcome::Unreachable
+        );
         assert_eq!(
             KeyVerdict::of(probe_outcome_for_status(429)),
             KeyVerdict::Inconclusive
@@ -286,7 +291,7 @@ mod tests {
     fn an_unreachable_model_is_refused_rather_than_stored() {
         assert_eq!(
             probe_outcome_for_status(404),
-            VerifyOutcome::ModelUnavailable
+            EmbedCredentialProbeOutcome::ModelUnavailable
         );
         assert_eq!(
             KeyVerdict::of(probe_outcome_for_status(404)),
