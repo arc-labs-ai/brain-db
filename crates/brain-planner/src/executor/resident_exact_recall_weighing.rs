@@ -71,12 +71,32 @@ enum Visit {
     Weighed,
 }
 
+/// The candidates weighing removed: those under the salience floor in fused
+/// order, withheld summaries in weighted order.
+#[derive(Default)]
+pub struct WeighingDrops {
+    under_salience: Vec<MemoryId>,
+    trailing_summaries: Vec<MemoryId>,
+}
+
+impl WeighingDrops {
+    /// Candidates whose salience at the read time is below the recall's floor.
+    pub fn under_salience(&self) -> &[MemoryId] {
+        &self.under_salience
+    }
+
+    /// `Consolidated` candidates withheld because every source they hold
+    /// ranks ahead of them.
+    pub fn trailing_summaries(&self) -> &[MemoryId] {
+        &self.trailing_summaries
+    }
+}
+
 /// One recall's candidates in fused score order.
 pub struct BoundedWeighing {
     items: Vec<FusedItem>,
     ids: Vec<MemoryId>,
     visits: Vec<Visit>,
-    positions: HashMap<MemoryId, usize>,
     cursor: usize,
     weighed: Vec<usize>,
     page: TopScores,
@@ -91,7 +111,6 @@ impl BoundedWeighing {
             items: Vec::new(),
             ids: Vec::new(),
             visits: Vec::new(),
-            positions: HashMap::new(),
             cursor: 0,
             weighed: Vec::new(),
             page: TopScores::new(limit),
@@ -126,29 +145,38 @@ impl BoundedWeighing {
     }
 
     /// The weighed hits ordered by weighted score, ties in fused order, with
-    /// redundant summaries removed; then every hit not weighed, in fused
-    /// order. Returns them with each weighed hit's weight.
+    /// summaries that trail all their sources withheld; then every hit not
+    /// weighed, in fused order. Returns them with each weighed hit's weight
+    /// and every candidate weighing removed.
     pub fn finish(
         self,
         checkpoint: impl FnMut() -> RecallResult<()>,
-    ) -> RecallResult<(Vec<FusedItem>, HashMap<MemoryId, RecallWeight>)> {
+    ) -> RecallResult<(
+        Vec<FusedItem>,
+        HashMap<MemoryId, RecallWeight>,
+        WeighingDrops,
+    )> {
         let mut head = Vec::with_capacity(self.weighed.len());
         let mut tail = Vec::new();
-        for (item, visit) in self.items.into_iter().zip(self.visits) {
+        let mut under_salience = Vec::new();
+        for ((item, visit), id) in self.items.into_iter().zip(self.visits).zip(self.ids) {
             match visit {
                 Visit::Weighed => head.push(item),
-                Visit::Dropped => {}
+                Visit::Dropped => under_salience.push(id),
                 Visit::Unread | Visit::Deferred => tail.push(item),
             }
         }
         order_weighted(&mut head);
-        self.summaries.retain_novel(
-            &mut head,
-            |id| self.positions.contains_key(&id),
-            checkpoint,
-        )?;
+        let trailing_summaries = self.summaries.withhold_trailing(&mut head, checkpoint)?;
         head.extend(tail);
-        Ok((head, self.weights))
+        Ok((
+            head,
+            self.weights,
+            WeighingDrops {
+                under_salience,
+                trailing_summaries,
+            },
+        ))
     }
 
     fn append(
@@ -163,7 +191,6 @@ impl BoundedWeighing {
                 reads.check()?;
             }
             let id = memory_id_for_hydration(item.id)?;
-            self.positions.insert(id, at);
             self.ids.push(id);
             self.visits.push(Visit::Unread);
             self.items.push(item);

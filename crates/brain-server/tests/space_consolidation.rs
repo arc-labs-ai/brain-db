@@ -21,6 +21,9 @@ use brain_core::time::TimePrecision;
 use brain_metadata::api_keys::bits;
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::ops::memory::RecallTrace;
+use brain_protocol::ops::space_state::Known;
+use brain_protocol::shared::primitives::EdgeKindWire;
 use brain_protocol::{
     EncodeRequest, MemoryKindWire, MemoryResult, RecallRequest, SchemaScope, SchemaUploadRequest,
 };
@@ -196,6 +199,131 @@ async fn recall(
     }
 }
 
+/// RECALL for `cue` in `space` with its trace and each hit's edges.
+async fn traced_recall(
+    client: &mut Client,
+    space: Space,
+    cue: &str,
+    max_results: u32,
+) -> (Vec<MemoryResult>, Box<RecallTrace>) {
+    let request = RecallRequest {
+        scope: Default::default(),
+        trace: true,
+        cue_text: cue.into(),
+        subject_name: String::new(),
+        max_results,
+        confidence_threshold: 0.0,
+        session_filter: None,
+        age_bound_unix_nanos: None,
+        as_of_record_time_unix_nanos: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
+        salience_floor: 0.0,
+        include_edges: true,
+        include_graph: false,
+        include_text: true,
+        txn_id: None,
+        act_as: space.act_as(SUBJECT),
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
+        event_operator: None,
+    };
+    match client.call(RequestBody::Recall(request)).await {
+        (_, ResponseBody::Recall(response)) => (
+            response.memories,
+            response.trace.expect("a traced RECALL answers its trace"),
+        ),
+        (opcode, body) => panic!("traced RECALL in {space:?} failed: opcode={opcode} {body:?}"),
+    }
+}
+
+/// Every fused candidate is returned or named in exactly one drop list.
+fn assert_every_candidate_accounted(hits: &[MemoryResult], trace: &RecallTrace) {
+    let chain = &trace.filter_chain;
+    let dropped = [
+        &chain.dropped_by_salience,
+        &chain.dropped_by_supersession,
+        &chain.dropped_by_as_of,
+        &chain.dropped_by_summary,
+        &chain.dropped_by_limit,
+    ];
+    let plain = [
+        &chain.dropped_by_type,
+        &chain.dropped_by_temporal,
+        &chain.dropped_by_confidence,
+        &chain.dropped_by_tombstone,
+    ];
+    let mut ids: Vec<u128> = hits.iter().map(|hit| hit.memory_id).collect();
+    ids.extend(
+        dropped
+            .iter()
+            .flat_map(|list| list.iter().map(|drop| drop.id)),
+    );
+    ids.extend(plain.iter().flat_map(|list| list.iter().copied()));
+    let named = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), named, "a candidate is named twice: {chain:?}");
+    assert_eq!(chain.before as usize, named, "{chain:?} hits {hits:?}");
+    assert_eq!(chain.after_limit as usize, hits.len(), "{chain:?}");
+    assert_eq!(
+        chain.after_salience as usize,
+        chain.before as usize - chain.dropped_by_salience.len()
+    );
+    assert_eq!(
+        chain.after_summary as usize,
+        chain.after_as_of as usize - chain.dropped_by_summary.len()
+    );
+}
+
+/// A summary is returned when it ranks ahead of at least one of its sources,
+/// and withheld, named in the trace, only when all of them rank ahead of it.
+fn assert_summary_placement(
+    hits: &[MemoryResult],
+    trace: &RecallTrace,
+    summary: u128,
+    sources: &[u128],
+) {
+    let rank = |id: u128| hits.iter().position(|hit| hit.memory_id == id);
+    let withheld = trace
+        .filter_chain
+        .dropped_by_summary
+        .iter()
+        .any(|drop| drop.id == summary);
+    match rank(summary) {
+        Some(at) => {
+            assert!(!withheld);
+            assert!(
+                sources
+                    .iter()
+                    .any(|&source| rank(source).is_none_or(|r| r > at)),
+                "a returned summary leads one of its sources: {hits:?}"
+            );
+        }
+        None => assert!(
+            withheld
+                || trace
+                    .filter_chain
+                    .dropped_by_limit
+                    .iter()
+                    .any(|d| d.id == summary),
+            "a summary missing from the page is named in the trace: {:?}",
+            trace.filter_chain
+        ),
+    }
+    if withheld {
+        for &source in sources {
+            assert!(
+                rank(source).is_some(),
+                "a withheld summary's sources are returned: {hits:?}"
+            );
+        }
+    }
+}
+
 /// Whether `space`'s consolidation hint is set and how many memories its
 /// queue holds, read from copies of the running server's files.
 fn consolidation_backlog(data_dir: &std::path::Path, scratch: &std::path::Path) -> (bool, usize) {
@@ -346,7 +474,7 @@ async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_ev
         .iter()
         .all(|hit| hit.memory_id != summary.memory_id));
 
-    let evidence = recall(&mut svc, TARGET, "invoice", None, 20).await;
+    let (evidence, trace) = traced_recall(&mut svc, TARGET, "invoice", 20).await;
     for (encoded, time) in [(first, LATEST), (second, EARLIEST)] {
         let source = evidence
             .iter()
@@ -355,9 +483,8 @@ async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_ev
         assert_eq!(source.created_at, Some((&created_at(time)).into()));
         assert_eq!(source.ingested_at, encoded.ingested_at);
     }
-    assert!(evidence
-        .iter()
-        .all(|hit| hit.memory_id != summary.memory_id));
+    assert_every_candidate_accounted(&evidence, &trace);
+    assert_summary_placement(&evidence, &trace, summary.memory_id, &[a, b]);
 
     let on_boundary = recall(&mut svc, TARGET, "invoice", Some(LATEST), 20).await;
     assert!(on_boundary.iter().any(|hit| hit.memory_id == a));
@@ -631,5 +758,250 @@ async fn a_summary_cut_off_at_its_budget_fails_visibly_then_gives_the_cluster_up
         asked,
         "a given-up cluster is not retried"
     );
+    server.stop().await;
+}
+
+/// One domain's near-duplicate pair, the summary the provider writes for it,
+/// the named referent the summary's fact is about, and two cues: one only the
+/// summary matches lexically, and one only the sources match lexically while a
+/// synonym of the domain's keyword matches all three semantically.
+struct Domain {
+    name: &'static str,
+    sources: [&'static str; 2],
+    summary: &'static str,
+    referent: &'static str,
+    matter: &'static str,
+    summary_cue: &'static str,
+    source_cue: &'static str,
+}
+
+const DOMAINS: [Domain; 3] = [
+    Domain {
+        name: "ticket",
+        sources: [
+            "Dana Ortiz reports the export button fails on ticket 4821.",
+            "Dana Ortiz reports the export button still fails on ticket 4821.",
+        ],
+        summary: "Dana Ortiz escalated the failing export button on ticket 4821.",
+        referent: "Dana Ortiz",
+        matter: "ticket 4821",
+        summary_cue: "escalated export",
+        source_cue: "reports still defect",
+    },
+    Domain {
+        name: "clinical",
+        sources: [
+            "Amara Singh noted dizziness after the morning dose.",
+            "Amara Singh noted dizziness again after the morning dose.",
+        ],
+        summary: "Amara Singh has recurring dizziness following the morning dose.",
+        referent: "Amara Singh",
+        matter: "the morning dose",
+        summary_cue: "recurring dizziness",
+        source_cue: "noted again vertigo",
+    },
+    Domain {
+        name: "sensor",
+        sources: [
+            "Pump P-7 logged vibration above the limit at the north station.",
+            "Pump P-7 logged vibration above the limit again at the north station.",
+        ],
+        summary: "Pump P-7 vibration keeps exceeding the limit.",
+        referent: "Pump P-7",
+        matter: "the limit",
+        summary_cue: "exceeding vibration",
+        source_cue: "logged north tremor",
+    },
+];
+
+const REFERENT_SCHEMA: &str = r#"
+namespace tenant_space_consolidation
+define entity_type Referent {}
+define label_group referents {
+    kind: Entity
+    labels: [referent: "named referent" -> Referent]
+}
+define predicate bears_on {
+    kind: Event
+    subject: Entity<Referent>
+    object: Value<text>
+    roles: [subject: required Entity<Referent> slot subject, matter: required text slot object]
+    aliases: ["concern"]
+    description: "Be the state of a referent."
+}
+"#;
+
+/// The provider's answer: a summary for a consolidation request, one fact
+/// about the named referent for a summary's composition, none otherwise.
+fn domain_reply(request: &str) -> String {
+    if request.contains(CONSOLIDATION_PROMPT) {
+        return DOMAINS
+            .iter()
+            .find(|domain| request.contains(domain.sources[0]))
+            .map_or_else(|| NO_FACTS.into(), |domain| domain.summary.into());
+    }
+    let Some(domain) = DOMAINS
+        .iter()
+        .find(|domain| request.contains(domain.summary))
+    else {
+        return NO_FACTS.into();
+    };
+    serde_json::json!({"assertions": [{
+        "id": null, "quote": domain.summary,
+        "predicate": {"base_form": "concern", "definition": "Be the state of a referent."},
+        "roles": [
+            {"role": "subject", "quote": domain.referent},
+            {"role": "object", "quote": domain.matter}
+        ],
+        "circumstances": [], "polarity": "positive", "modality": "actual",
+        "recurrence": "single", "basis": "stated", "links": [],
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "source": {"who": "unknown creator", "relayed_by": null}
+    }]})
+    .to_string()
+}
+
+/// Consolidated memories in three unrelated domains are derived like any
+/// memory — their named referent becomes an entity — and RECALL returns each
+/// summary alongside its sources when it leads one of them, withholds it only
+/// when both sources rank ahead, reaches its sources through `DerivedFrom`
+/// edges, and accounts for every fused candidate in the trace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consolidated_summaries_are_derived_and_every_recall_candidate_is_accounted() {
+    let data_dir = tempfile::tempdir().expect("isolated data directory");
+    let provider = FixtureProvider::start(domain_reply).await;
+    let server = start_with_configured_provider(
+        data_dir.path(),
+        KeywordDispatcher::new(
+            &[
+                ("export", 0),
+                ("defect", 0),
+                ("dizziness", 1),
+                ("vertigo", 1),
+                ("vibration", 2),
+                ("tremor", 2),
+            ],
+            MODEL,
+        ),
+        ProviderKey {
+            namespace: NAMESPACE,
+            provider: "openai",
+            base_url: &provider.base_url,
+            model: "fixture-chat",
+            api_key: API_KEY,
+        },
+        |spawn| {
+            spawn.with_fixture_classifier(Arc::new(NamedDetections {
+                label: "named referent",
+                names: &["Dana Ortiz", "Amara Singh", "Pump P-7"],
+            }))
+        },
+    )
+    .await;
+    let grant = bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD;
+    let token = server.mint_with_may_act(
+        "svc",
+        TARGET.id(),
+        bits::ACT_AS | grant,
+        vec![NAMESPACE.into()],
+    );
+    let mut client = Client::connect_with_token(&server, &token).await;
+    client.create_space(TARGET, SUBJECT).await;
+    let mut schema_authority = TARGET.act_as(SUBJECT).expect("space authority");
+    schema_authority.grant = grant;
+    let (_, declared) = client
+        .call(RequestBody::SchemaUpload(SchemaUploadRequest {
+            schema_document: REFERENT_SCHEMA.into(),
+            dry_run: false,
+            act_as: Some(schema_authority),
+            scope: SchemaScope::Space,
+        }))
+        .await;
+    assert!(
+        matches!(&declared, ResponseBody::SchemaUpload(upload) if upload.validation_errors.is_empty()),
+        "{declared:?}"
+    );
+    let mut events = Subscription::open(&server, TARGET).await;
+    let mut sources = Vec::new();
+    for domain in &DOMAINS {
+        let mut pair = Vec::new();
+        for text in domain.sources {
+            let written = client.encode(TARGET, SUBJECT, text).await;
+            events.wait_for_settlement(written.lsn).await;
+            pair.push(written.memory_id);
+        }
+        sources.push(pair);
+    }
+
+    let shard = &server.handles[0];
+    let started = Instant::now();
+    let summaries: Vec<u128> = loop {
+        shard
+            .worker_control("space_consolidation".into(), WorkerAction::RunNow)
+            .await
+            .expect("the shard answers");
+        let mut found = Vec::new();
+        for domain in &DOMAINS {
+            let (hits, _) = traced_recall(&mut client, TARGET, domain.summary_cue, 20).await;
+            if let Some(hit) = hits.iter().find(|hit| {
+                hit.text == domain.summary
+                    && matches!(hit.counts, Known::Exact { value } if value.entities > 0)
+            }) {
+                found.push(hit.memory_id);
+            }
+        }
+        if found.len() == DOMAINS.len() {
+            break found;
+        }
+        assert!(
+            started.elapsed() < POLL_DEADLINE,
+            "not every domain answered a derived summary: {found:?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    };
+
+    for ((domain, summary), pair) in DOMAINS.iter().zip(&summaries).zip(&sources) {
+        let (hits, trace) = traced_recall(&mut client, TARGET, domain.summary_cue, 20).await;
+        assert_every_candidate_accounted(&hits, &trace);
+        assert_summary_placement(&hits, &trace, *summary, pair);
+        let hit = hits
+            .iter()
+            .find(|hit| hit.memory_id == *summary)
+            .unwrap_or_else(|| panic!("{}: the summary leads its cue: {hits:?}", domain.name));
+        assert_eq!(hit.kind, MemoryKindWire::Consolidated, "{}", domain.name);
+        let Known::Exact { value: counts } = hit.counts else {
+            panic!("{}: counts are exact: {hit:?}", domain.name);
+        };
+        assert!(counts.entities >= 1, "{}: {counts:?}", domain.name);
+        assert!(counts.statements >= 1, "{}: {counts:?}", domain.name);
+        let derived: Vec<u128> = hit
+            .edges
+            .iter()
+            .flatten()
+            .filter(|edge| edge.kind == EdgeKindWire::DerivedFrom)
+            .map(|edge| edge.target)
+            .collect();
+        for source in pair {
+            assert!(
+                derived.contains(source),
+                "{}: the summary reaches its source {source}: {derived:?}",
+                domain.name
+            );
+        }
+
+        let (hits, trace) = traced_recall(&mut client, TARGET, domain.source_cue, 20).await;
+        assert_every_candidate_accounted(&hits, &trace);
+        assert_summary_placement(&hits, &trace, *summary, pair);
+        assert!(
+            trace
+                .filter_chain
+                .dropped_by_summary
+                .iter()
+                .any(|drop| drop.id == *summary),
+            "{}: a summary behind both sources is withheld and named: {:?} {hits:?}",
+            domain.name,
+            trace.filter_chain
+        );
+    }
     server.stop().await;
 }

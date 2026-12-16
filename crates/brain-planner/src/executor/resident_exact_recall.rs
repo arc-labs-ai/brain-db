@@ -102,7 +102,7 @@ use statements::{
     StatementEvidencePair, StatementExhaustion, StatementLane, StatementLaneProbe, StatementLanes,
     StatementMatchRead, StatementProjection,
 };
-use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads};
+use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads, WeighingDrops};
 
 const CHECKPOINT_INTERVAL: usize = 64;
 const TRACE_SAMPLE: usize = 64;
@@ -925,8 +925,8 @@ fn overlay_refusal() -> QueryExecutionError {
 }
 
 /// One returned memory. Its ranking's fused score is the RRF score times the
-/// hit's [`RecallWeight::factor`]; a `Consolidated` hit ranks at the best such
-/// score among itself and the sources it replaced in the page.
+/// hit's [`RecallWeight::factor`]; a `Consolidated` hit ranks on its own score
+/// alongside its sources.
 pub struct ResidentMemoryHit {
     row_source: HitRowSource,
     created_at: Option<CreatedAt>,
@@ -1428,6 +1428,7 @@ pub struct ExactRecallMetrics {
     hydration: Option<OperatorMetrics>,
     fusion_details: Vec<FusedItem>,
     dropped_by_limit: Vec<RankedItemId>,
+    weighing: WeighingAccount,
     graph_only: Vec<RankedItemId>,
     occurrence: brain_protocol::ops::memory::RecallTraceOccurrence,
     diagnostics: RecallTraceDiagnostics,
@@ -1561,6 +1562,71 @@ impl ExactRecallMetrics {
     }
     pub fn dropped_by_limit(&self) -> &[RankedItemId] {
         &self.dropped_by_limit
+    }
+    /// What weighing kept and removed between fusion and the page limit.
+    pub fn weighing(&self) -> &WeighingAccount {
+        &self.weighing
+    }
+}
+
+/// The candidates fusion produced and those weighing removed before the page
+/// limit: under the salience floor, then summaries every source of which ranks
+/// ahead. Each removal list holds at most [`TRACE_SAMPLE`] ids; the counts are
+/// exact.
+#[derive(Default)]
+pub struct WeighingAccount {
+    fused: u64,
+    under_salience: u64,
+    trailing_summaries: u64,
+    dropped_by_salience: Vec<RankedItemId>,
+    dropped_by_summary: Vec<RankedItemId>,
+}
+
+impl WeighingAccount {
+    /// `fused` candidates, of which `under_salience` fell under the salience
+    /// floor and `trailing_summaries` were withheld behind their sources.
+    pub fn new(fused: u64, under_salience: &[MemoryId], trailing_summaries: &[MemoryId]) -> Self {
+        let sample = |ids: &[MemoryId]| {
+            ids.iter()
+                .take(TRACE_SAMPLE)
+                .map(|&id| RankedItemId::Memory(id))
+                .collect()
+        };
+        Self {
+            fused,
+            under_salience: under_salience.len() as u64,
+            trailing_summaries: trailing_summaries.len() as u64,
+            dropped_by_salience: sample(under_salience),
+            dropped_by_summary: sample(trailing_summaries),
+        }
+    }
+
+    fn of(fused: u64, drops: &WeighingDrops) -> Self {
+        Self::new(fused, drops.under_salience(), drops.trailing_summaries())
+    }
+
+    /// Every candidate fusion produced.
+    pub fn fused(&self) -> u64 {
+        self.fused
+    }
+
+    /// Candidates left after the salience floor.
+    pub fn after_salience(&self) -> u64 {
+        self.fused.saturating_sub(self.under_salience)
+    }
+
+    /// Candidates left after trailing summaries are withheld.
+    pub fn after_summary(&self) -> u64 {
+        self.after_salience()
+            .saturating_sub(self.trailing_summaries)
+    }
+
+    pub fn dropped_by_salience(&self) -> &[RankedItemId] {
+        &self.dropped_by_salience
+    }
+
+    pub fn dropped_by_summary(&self) -> &[RankedItemId] {
+        &self.dropped_by_summary
     }
 }
 
@@ -2852,6 +2918,7 @@ impl ResidentSpaceUse {
                         overlay: inputs.overlay.as_ref(),
                         edges: DerivedFromReads::new(txn, inputs.overlay.as_ref()),
                     };
+                    let candidates = ranks.len() as u64;
                     let mut weighing = BoundedWeighing::new(limit).require_complete(true);
                     weighing.weigh_candidates(&mut reads, ranks)?;
                     let fused = weighing.len() as u64;
@@ -2883,7 +2950,10 @@ impl ResidentSpaceUse {
                         }
                     }
 
-                    let (ranks, weights) = weighing.finish(|| Ok(context.check()?))?;
+                    let (ranks, weights, drops) = weighing.finish(|| Ok(context.check()?))?;
+                    if let Some(metrics) = &mut metrics {
+                        metrics.weighing = WeighingAccount::of(candidates, &drops);
+                    }
                     let limit_inputs = ranks.len() as u64;
                     let limit_start = metrics.is_some().then(Instant::now);
                     if let Some(trace) = trace.as_mut() {
