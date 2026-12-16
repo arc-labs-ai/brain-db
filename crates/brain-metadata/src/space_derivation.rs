@@ -9,9 +9,10 @@ use brain_core::nodes::assertion::MAX_SLOT_SPAN_BYTES;
 use brain_core::nodes::assertion_derivation::{
     nested_ordinals, AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition,
     AdmitReceiptRow, AssertionCandidate, AssertionId, AssertionSetRows, CandidateOutcome,
-    CandidateRef, CandidateSourceRole, DerivationAttemptContext, DerivationError,
-    DerivationGeneration, DerivationKey, DerivationReceipt, DetectionLabelId, FactLinkKind,
-    LabelGroupKind, SchemaGenerationId, StageState,
+    CandidateRef, CandidateSourceRole, ComposeReason, ComposeRefusal, DerivationAttemptContext,
+    DerivationError, DerivationGeneration, DerivationKey, DerivationReceipt, DetectionLabelId,
+    FactField, FactFieldPath, FactLinkKind, FactPathSegment, LabelGroupKind, SchemaGenerationId,
+    StageState,
 };
 use brain_core::nodes::relation::{GenericRelationSlot, OpenRelationLabel, RelationQualification};
 use brain_core::nodes::{
@@ -93,7 +94,9 @@ use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::relation::{RelationAttribution, RELATION_METADATA_TABLE};
 use crate::tables::scope::{DeclScope, RowScope, TypeScope};
 use crate::tables::statement::OpenStatementRows;
-use admission_bind::{AdmissionBindings, AdmissionResolver, EntityEvidence, ResolvedEntity};
+use admission_bind::{
+    names_known_entity, AdmissionBindings, AdmissionResolver, EntityEvidence, ResolvedEntity,
+};
 use admission_graph::ValidatedCandidateGraph;
 use assertion_projection::{
     decode_assertion_effects, project_assertions, EntityCreation, MentionEffect,
@@ -3450,12 +3453,16 @@ fn apply_prepared_assertion_set(
             );
             statement.asserted_by = derivation.subject;
             if property {
-                let said_at = source_context
-                    .as_ref()
-                    .and_then(|source| source.created_at_for(span))
-                    .and_then(|time| instant_nanos(time.value()));
+                // A time the fact only inherits from its memory, citing no
+                // words, does not date the value; the reference instant does.
+                let (cited_start, cited_end) =
+                    if assertion.time().is_some_and(|time| time.span().is_some()) {
+                        (time_start, time_end)
+                    } else {
+                        (None, None)
+                    };
                 statement.valid_from_unix_nanos =
-                    property_valid_from(time_start, time_end, said_at);
+                    property_valid_from(cited_start, cited_end, effect.reference_unix_nanos);
             } else {
                 statement.valid_from_unix_nanos = valid_from;
                 statement.valid_to_unix_nanos = valid_until;
@@ -3676,16 +3683,25 @@ fn apply_prepared_assertion_set(
 }
 
 /// When a stated property value starts to hold: the assertion's resolved
-/// start, or the memory's said-at when the resolved time is the said-at's own
+/// start, or the reference instant (the covering said-at, else the memory's
+/// recorded ingestion time) when the resolved time is the reference's own
 /// period at a coarser precision (a state dated "as of the creation date" was
-/// stated at the said-at instant), or the said-at when no time resolved.
-fn property_valid_from(start: Option<u64>, end: Option<u64>, said_at: Option<u64>) -> Option<u64> {
-    match (start, said_at) {
-        (Some(start), Some(said)) if start <= said && end.is_none_or(|end| said <= end) => {
-            Some(said)
+/// stated at that instant), or the reference instant when the fact cites no
+/// resolved time. A later write of the same property therefore supersedes an
+/// earlier one even when neither states a time.
+fn property_valid_from(
+    start: Option<u64>,
+    end: Option<u64>,
+    reference: Option<u64>,
+) -> Option<u64> {
+    match (start, reference) {
+        (Some(start), Some(reference))
+            if start <= reference && end.is_none_or(|end| reference <= end) =>
+        {
+            Some(reference)
         }
         (Some(start), _) => Some(start),
-        (None, said) => said,
+        (None, reference) => reference,
     }
 }
 
@@ -4253,10 +4269,27 @@ impl SpaceDerivation {
         let mut diagnostics = Vec::new();
         let mut repaired = BTreeMap::new();
         let mut link_diagnostics = Vec::new();
+        let mut noun_phrase_refusals = Vec::new();
         for row in candidates {
             let CandidateOutcome::Decoded(candidate) = &row.outcome else {
                 continue;
             };
+            if candidate.noun_phrase().is_some_and(|arguments| {
+                !arguments.joins_named_referents(|argument| {
+                    names_known_entity(input.text(), argument, &resolver)
+                })
+            }) {
+                let path = FactFieldPath::new(row.ordinal, &[])
+                    .and_then(|path| path.child(FactPathSegment::Field(FactField::Quote)))
+                    .map_err(|_| {
+                        OwnerRefusal::from(DerivationError::AssertionMembership(row.ordinal))
+                    })?;
+                noun_phrase_refusals.push((
+                    row.ordinal,
+                    ComposeRefusal::new(ComposeReason::NounPhraseDecomposition, path),
+                ));
+                continue;
+            }
             let mut faults: Vec<_> = candidate
                 .fact_link_targets()
                 .filter(|&(_, target)| bindings.reference(target).is_err())
@@ -4443,6 +4476,7 @@ impl SpaceDerivation {
         let receipt = receipts::complete_admission(
             input.findings(),
             input.composed(),
+            &noun_phrase_refusals,
             outcomes,
             downgrades,
             diagnostics,

@@ -19,8 +19,7 @@ use brain_core::nodes::assertion_derivation::{
 use brain_core::nodes::assertion_derivation::{DetectionLabelId, NamedMention, MAX_DETECTED_SPANS};
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, Modality, Polarity,
-    PredicateResolution, PropertyValues, Recurrence, SourceContext, StateProperty,
-    StructuralSlot,
+    PredicateResolution, PropertyValues, Recurrence, SourceContext, StateProperty, StructuralSlot,
 };
 use brain_core::time::Span;
 use serde::Deserialize;
@@ -32,7 +31,8 @@ use crate::framework::{
     fact_validation::{fact_path, ValidationPath},
 };
 use FactField::{
-    BaseForm, Circumstances, Definition, Links, Name, Predicate as PredicateField, Quote, RelayedBy, Roles, Source, Target, Time, Who,
+    BaseForm, Circumstances, Definition, Links, Name, Predicate as PredicateField, Quote,
+    RelayedBy, Roles, Source, Target, Time, Who,
 };
 
 pub fn response_schema() -> &'static Value {
@@ -181,8 +181,9 @@ fn decode_document(
         .iter()
         .filter(|finding| labels.kind(finding.label) == Some(LabelGroupKind::Entity))
         .map(|finding| finding.span)
+        .chain(names.iter().map(|name| name.span))
         .collect();
-    predication::refuse_noun_phrase_decompositions(
+    predication::defer_noun_phrase_decompositions(
         input.memory_text(),
         &mut candidates,
         input.followup().map_or(&[], |followup| followup.prior),

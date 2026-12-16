@@ -188,6 +188,7 @@ pub struct FixtureExtraction<'a> {
     findings: DetectedSpans,
     candidates: Vec<ComposedCandidate>,
     resolved_subject: Option<&'a str>,
+    ingested_at: u64,
 }
 
 impl<'a> FixtureExtraction<'a> {
@@ -212,6 +213,7 @@ impl<'a> FixtureExtraction<'a> {
             text,
             findings: DetectedSpans::new(matches, labels, text, names.len()).unwrap(),
             candidates: Vec::new(),
+            ingested_at: 0,
             resolved_subject: None,
         }
     }
@@ -236,6 +238,12 @@ impl<'a> FixtureExtraction<'a> {
     }
 
     /// An open candidate stating the value its subject holds for `property`.
+    /// Records the memory as accepted at `unix_nanos`, the reference its
+    /// relative and unstated times resolve against when it has no said-at.
+    pub fn ingested_at(&mut self, unix_nanos: u64) {
+        self.ingested_at = unix_nanos;
+    }
+
     pub fn stated_value(
         &mut self,
         surface: &str,
@@ -411,7 +419,7 @@ impl<'a> FixtureExtraction<'a> {
             DerivationKey::new(memory_id, DerivationGeneration::new(generation).unwrap()).unwrap(),
             1,
             None,
-            brain_core::nodes::IngestedAt::from_commit_clock(0),
+            brain_core::nodes::IngestedAt::from_commit_clock(self.ingested_at),
             Arc::clone(self.vocabulary.schema()),
         )
         .unwrap();

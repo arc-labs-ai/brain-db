@@ -626,7 +626,8 @@ fn an_invalid_time_degrades_to_its_cited_text_across_domains_and_keeps_every_rol
             Some(quote)
         );
         assert_eq!(
-            time.explanation().and_then(|explanation| explanation.anchor),
+            time.explanation()
+                .and_then(|explanation| explanation.anchor),
             case.time["anchor"].as_str()
         );
         assert_eq!(cited_fields(&output, 0, case.text), quotes, "{}", case.text);
@@ -634,7 +635,8 @@ fn an_invalid_time_degrades_to_its_cited_text_across_domains_and_keeps_every_rol
 }
 
 #[test]
-fn a_yearless_date_is_kept_unresolved_without_a_reference_time() {
+fn a_yearless_date_without_a_said_at_takes_its_year_from_the_ingestion_time() {
+    // No said-at: the reference is the recorded ingestion time, 2026-12-16.
     let text = "Acme Corp agreed to renew the contract; Maria Chen signed it on March 3.";
     let row = timed_fact(
         "Maria Chen signed it on March 3",
@@ -644,14 +646,28 @@ fn a_yearless_date_is_kept_unresolved_without_a_reference_time() {
     );
     let output = fixture_at(text, json!({"assertions": [row]}), Box::default(), None);
     let time = time_of(&output, 0);
-    assert_eq!(time.value(), Some("XXXX-03-03"));
+    assert_eq!(time.value(), Some("2026-03-03?"));
     assert_eq!(time.precision(), TimePrecision::Day);
     assert_eq!(time.text(), Some("March 3"));
     assert_eq!(
-        time.resolve(|_| None).start(),
-        brain_core::nodes::AssertionTimeBound::Unresolved
+        time.explanation().unwrap().reference,
+        Some(ReferenceBasis::IngestedAt)
     );
-    assert!(output.diagnostics().is_empty());
+    assert!(matches!(
+        time.resolve(|_| None).start(),
+        brain_core::nodes::AssertionTimeBound::Uncertain(_)
+    ));
+    assert_eq!(
+        output
+            .diagnostics()
+            .iter()
+            .map(|row| (row.kind, row.path.unwrap().to_string()))
+            .collect::<Vec<_>>(),
+        [(
+            AdmissionDiagnosticKind::TimeYearFromReference,
+            "facts[0].time.value".to_owned()
+        )]
+    );
     assert_eq!(cited_fields(&output, 0, text), ["Maria Chen", "it"]);
 }
 
@@ -1167,12 +1183,26 @@ fn predication(quote: &str, base_form: &str, roles: &[(&str, &str)]) -> Value {
     row
 }
 
+/// The facts decode keeps as standing: decoded and not left for admission to
+/// confirm as a noun-phrase relation.
 fn decoded_count(output: &ComposedAssertions) -> usize {
     output
         .as_slice()
         .iter()
-        .filter(|row| matches!(row.outcome, CandidateOutcome::Decoded(_)))
+        .filter(|row| {
+            matches!(&row.outcome, CandidateOutcome::Decoded(candidate) if candidate.noun_phrase().is_none())
+        })
         .count()
+}
+
+/// A noun-phrase internal fact decode could not confirm stays decoded and
+/// carries its arguments for admission, which refuses it unless the space
+/// knows the unnamed sides.
+fn assert_noun_phrase_deferred(output: &ComposedAssertions, index: usize) {
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[index].outcome else {
+        panic!("{:?}", output.as_slice()[index]);
+    };
+    assert!(candidate.noun_phrase().is_some(), "{candidate:?}");
 }
 
 /// A clause over `argument` plus a noun-phrase internal fact `part` joining `holder` and `held`.
@@ -1194,7 +1224,7 @@ fn inner_relation(
 }
 
 #[test]
-fn chat_possessive_with_a_pronoun_side_or_a_restated_phrase_is_refused() {
+fn chat_possessive_with_a_pronoun_side_or_a_restated_phrase_is_left_for_admission() {
     let text = "Our team standup is at 9:30, not 9:00.";
     let subject = ("subject", "Our team standup");
     let output = fixture_named(
@@ -1212,12 +1242,7 @@ fn chat_possessive_with_a_pronoun_side_or_a_restated_phrase_is_refused() {
         assert!(matches!(row.outcome, CandidateOutcome::Decoded(_)));
     }
     for index in [2, 3] {
-        assert_refusal(
-            &output,
-            index,
-            ComposeReason::NounPhraseDecomposition,
-            &format!("facts[{index}].quote"),
-        );
+        assert_noun_phrase_deferred(&output, index);
     }
 }
 
@@ -1253,7 +1278,7 @@ fn a_noun_phrase_relation_between_two_named_referents_stays_a_fact() {
 }
 
 #[test]
-fn a_noun_phrase_relation_with_a_generic_or_measured_side_is_refused() {
+fn a_noun_phrase_relation_with_a_generic_or_measured_side_is_left_for_admission() {
     let cases = [
         (
             "The checkout service's p99 latency rose to 900 ms.",
@@ -1290,16 +1315,8 @@ fn a_noun_phrase_relation_with_a_generic_or_measured_side_is_refused() {
     ];
     for (text, clause, argument, part, named) in cases {
         let output = inner_relation(text, clause, argument, part, named);
-        assert!(
-            matches!(output.as_slice()[0].outcome, CandidateOutcome::Decoded(_)),
-            "{text}"
-        );
-        assert_refusal(
-            &output,
-            1,
-            ComposeReason::NounPhraseDecomposition,
-            "facts[1].quote",
-        );
+        assert_eq!(decoded_count(&output), 1, "{text}");
+        assert_noun_phrase_deferred(&output, 1);
     }
 }
 
@@ -1522,4 +1539,54 @@ fn recomposing_with_the_recorded_ingestion_time_yields_identical_times() {
     let (first, _) = compose_relative(values, None);
     let (replayed, _) = compose_relative(values, None);
     assert_eq!(first, replayed);
+}
+
+#[test]
+fn a_noun_phrase_relation_between_listed_or_role_named_referents_stays_a_fact() {
+    // Detector-silent names the composer listed, in a flight log and a German plant notice.
+    for (text, clause, argument, part, names) in [
+        (
+            "Acme flight 12 landed in Oslo.",
+            "Acme flight 12 landed in Oslo",
+            "Acme flight 12",
+            ("Acme flight 12", "Acme", "flight 12"),
+            json!([{"name": "Acme", "kind": "organization"}, {"name": "flight 12", "kind": "thing"}]),
+        ),
+        (
+            "Das Siemens-Werk Erlangen schließt im Mai.",
+            "Das Siemens-Werk Erlangen schließt im Mai",
+            "Das Siemens-Werk Erlangen",
+            ("Siemens-Werk Erlangen", "Siemens", "Erlangen"),
+            json!([{"name": "Siemens", "kind": "organization"}, {"name": "Erlangen", "kind": "place"}]),
+        ),
+    ] {
+        let (part, holder, held) = part;
+        let output = fixture(
+            text,
+            json!({"assertions": [
+                predication(clause, "change", &[("subject", argument)]),
+                predication(part, "relate", &[("subject", holder), ("object", held)]),
+            ], "names": names}),
+        );
+        assert_eq!(decoded_count(&output), 2, "{text}");
+    }
+    // A bakery chat: both sides of the possessive are roles the composer named.
+    let text = "Leah's bakery Rise and Crumb opened today.";
+    let mut owns = predication(
+        "Leah's bakery Rise and Crumb",
+        "own",
+        &[("subject", "Leah"), ("object", "bakery Rise and Crumb")],
+    );
+    owns["roles"] = json!([
+        {"role": "subject", "quote": "Leah", "name": "Leah"},
+        {"role": "object", "quote": "bakery Rise and Crumb", "name": "Rise and Crumb"},
+    ]);
+    let output = fixture(
+        text,
+        json!({"assertions": [
+            predication("Leah's bakery Rise and Crumb opened", "open", &[("subject", "Leah's bakery Rise and Crumb")]),
+            owns,
+        ]}),
+    );
+    assert_eq!(decoded_count(&output), 2);
 }

@@ -449,7 +449,7 @@ fn a_value_dated_to_its_said_at_period_starts_at_the_said_at_instant() {
         property_valid_from(Some(day - DAY), Some(day), Some(said)),
         Some(day - DAY)
     );
-    // No resolved time: the said-at; neither: unknown.
+    // No resolved time: the reference instant; neither: unknown.
     assert_eq!(property_valid_from(None, None, Some(said)), Some(said));
     assert_eq!(property_valid_from(None, None, None), None);
 }
@@ -482,4 +482,39 @@ fn a_sealed_derivation_keeps_the_stated_property() {
     )
     .unwrap();
     assert_eq!(opened, derivation);
+}
+
+/// Two memories that state a value without any time and without a said-at:
+/// each value holds from its memory's recorded ingestion time, so the later
+/// write supersedes the earlier one instead of contesting it.
+#[test]
+fn an_undated_value_holds_from_its_ingestion_time_and_a_later_write_supersedes_it() {
+    let (earlier, later) = (nanos("2026-12-01T09:00:00Z"), nanos("2026-12-16T10:00:00Z"));
+    for domain in &DOMAINS {
+        let (_dir, db, first) = fixture();
+        let vocabulary = vocabulary(&db);
+        let one = || property(domain.property, PropertyValues::One);
+        let mut ids = Vec::new();
+        for (memory_id, lsn, stated, ingested) in [
+            (first, 10, &domain.earlier, earlier),
+            (memory(2), 11, &domain.later, later),
+        ] {
+            if memory_id != memory(1) {
+                seed_memory(&db, memory_id, Some(SUBJECT));
+            }
+            let mut input =
+                FixtureExtraction::new(&vocabulary, stated.text, &[(stated.subject, domain.label)]);
+            input.ingested_at(ingested);
+            input.stated_value(stated.surface, &[stated.subject, stated.value], None, one());
+            let (applied, _) = input.publish(&db, memory_id, lsn);
+            ids.push(applied.into_documents()[0].id);
+        }
+        let (old_row, new_row) = (statement(&db, ids[0]), statement(&db, ids[1]));
+        assert_eq!(old_row.currency, Currency::Superseded, "{}", domain.label);
+        assert_eq!(old_row.superseded_by, Some(ids[1]));
+        assert_eq!(old_row.valid_from_unix_nanos, Some(earlier));
+        assert_eq!(old_row.valid_to_unix_nanos, Some(later));
+        assert_eq!(new_row.currency, Currency::Current);
+        assert_eq!(new_row.valid_from_unix_nanos, Some(later));
+    }
 }

@@ -21,7 +21,11 @@ pub use default_assertion::{
     Attribution, AttributionAgent, AttributionBasis, AudienceMember, Circumstance, Citation,
     CitedValue, CreatedAt, Entity as AssertionEntity, EntityType as AssertionEntityType,
     EntityTypeResolution, Fallback, IngestedAt, Link, LinkKind, Modality, Polarity,
-    Predicate as AssertionPredicate, PredicateResolution, PropertyError, PropertyValues, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceTime, Role, SegmentSource, Source, SourceContext, SourceContextError, SourceContextParts, StateProperty, StructuralSlot, TimeAnchor, TimeExplanationRef, Value, ValueError, YearSide, Zone,
+    Predicate as AssertionPredicate, PredicateResolution, PropertyError, PropertyValues, Quantity,
+    QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question,
+    Recurrence, ReferenceBasis, ReferenceTime, Role, SegmentSource, Source, SourceContext,
+    SourceContextError, SourceContextParts, StateProperty, StructuralSlot, TimeAnchor,
+    TimeExplanationRef, Value, ValueError, YearSide, Zone,
 };
 pub use entity::{Entity, EntityAttributes, EntityKind, EntityType};
 pub use event::{

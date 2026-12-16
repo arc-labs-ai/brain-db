@@ -831,6 +831,22 @@ fn names_entity(field: &CandidateRole) -> bool {
     }
 }
 
+/// Whether some run of at most [`MAX_KNOWN_NAME_WORDS`] words inside `span`
+/// names exactly one entity the space knows (or this admission resolved).
+pub fn names_known_entity(text: &str, span: Span, resolver: &dyn AdmissionResolver) -> bool {
+    let Ok(argument) = span.slice(text) else {
+        return false;
+    };
+    let words = word_spans(argument);
+    (0..words.len()).any(|first| {
+        (first..words.len().min(first + MAX_KNOWN_NAME_WORDS)).any(|last| {
+            resolver
+                .known_entity(&argument[words[first].0..words[last].1])
+                .is_some()
+        })
+    })
+}
+
 /// Byte ranges of the word runs of `text`: maximal runs of letters and digits.
 /// A name spans from the start of one run to the end of a later one, so
 /// "payments-api" and "Dr. Imani" are each one candidate over two runs.

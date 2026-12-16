@@ -12,9 +12,10 @@ use brain_core::{
             CandidateSourceRole, MAX_DERIVATION_CANDIDATES,
         },
         statement::{StatementObject, StatementValue},
-        Assertion, AttributionAgent, Citation, CitedValue, EntityKind, PredicateResolution, Quantity, QuantityOf, QuantityValue, StructuralSlot, Value,
+        Assertion, AttributionAgent, Citation, CitedValue, EntityKind, PredicateResolution,
+        Quantity, QuantityOf, QuantityValue, StructuralSlot, Value,
     },
-    time::Span,
+    time::{Span, TimePoint},
     EntityId, EntityTypeId, PredicateId, RelationTypeId,
 };
 use brain_storage::wal::payload::MAX_DERIVATION_RECORD_BYTES;
@@ -71,6 +72,10 @@ pub struct StatementEffect {
     pub subject: EntityId,
     pub predicate: ProjectedPredicate,
     pub object: StatementObject,
+    /// The instant the fact's relative times resolve against (its covering
+    /// said-at, else the memory's recorded ingestion time), when it is one.
+    /// A property value whose fact cites no time holds from this instant.
+    pub reference_unix_nanos: Option<u64>,
 }
 
 /// The relation type a projected edge carries.
@@ -232,6 +237,15 @@ fn project_row<'a>(
         Some(PredicateResolution::Open) => project_open(assertion, input.text())?,
         None => (None, Vec::new()),
     };
+    let statement = statement.map(|statement| StatementEffect {
+        reference_unix_nanos: input
+            .reference_time_for(assertion.span())
+            .and_then(|reference| match reference.at().value() {
+                TimePoint::Instant(nanos) => u64::try_from(nanos).ok(),
+                TimePoint::Civil(_) => None,
+            }),
+        ..statement
+    });
     Ok(AssertionEffects {
         ordinal: assertion.id(),
         mentions,
@@ -256,18 +270,19 @@ fn project_predicate(
                 .then_some(filler)
         }))
     };
+    // A declared relation binds its endpoints by role; otherwise the subject
+    // is the one entity `subject_entity` names for every projection.
     let (subject, object) = if let Some(relation) = predicate.relation {
         (
-            bound_role(usize::from(relation.from_role.ordinal())),
+            bound_role(usize::from(relation.from_role.ordinal())).and_then(entity),
             bound_role(usize::from(relation.to_role.ordinal())),
         )
     } else {
         (
-            slot_filler(assertion, StructuralSlot::Subject),
+            subject_entity(assertion),
             slot_filler(assertion, StructuralSlot::Object),
         )
     };
-    let subject = subject.and_then(entity);
     let declared = predicate
         .relation
         .zip(subject)
@@ -291,6 +306,7 @@ fn project_predicate(
             subject,
             predicate: ProjectedPredicate::Declared(predicate.id),
             object,
+            reference_unix_nanos: None,
         });
     Ok((statement, edges))
 }
@@ -322,6 +338,7 @@ fn project_open(
             subject,
             predicate: ProjectedPredicate::Property,
             object,
+            reference_unix_nanos: None,
         })
     } else {
         match object {
@@ -332,6 +349,7 @@ fn project_open(
             subject,
             predicate: ProjectedPredicate::Open,
             object,
+            reference_unix_nanos: None,
         })
     };
     Ok((statement, edges))

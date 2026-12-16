@@ -706,6 +706,55 @@ pub struct AssertionCandidate {
     fact_link_paths: Vec<FactLinkCitation>,
     carried_parents: Vec<(u32, FactFieldPath)>,
     explicitly_nested: bool,
+    noun_phrase: Option<NounPhraseArguments>,
+}
+
+/// The quoted arguments of a noun-phrase internal fact: its whole quote lies
+/// inside a quoted argument of another fact of the same memory and has no
+/// wording outside its own arguments. Each argument records whether compose
+/// evidence (a detected referent, a listed name or a role the composer named)
+/// already names a referent inside it.
+///
+/// The fact stands only when two non-overlapping arguments each name a
+/// referent; admission confirms the remaining arguments against the names the
+/// space already knows.
+///
+/// - Flight log "Acme flight 12 landed", both names known → `Acme operates flight 12` stands.
+/// - Clinical note "The patient's left knee is swollen" → `patient has left knee` is refused.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NounPhraseArguments(Box<[(Span, bool)]>);
+
+impl NounPhraseArguments {
+    #[must_use]
+    pub fn new(arguments: impl IntoIterator<Item = (Span, bool)>) -> Self {
+        Self(arguments.into_iter().collect())
+    }
+
+    /// The argument spans compose evidence did not name.
+    pub fn unnamed(&self) -> impl Iterator<Item = Span> + '_ {
+        self.0
+            .iter()
+            .filter_map(|&(span, named)| (!named).then_some(span))
+    }
+
+    /// Whether two non-overlapping arguments each name a referent, counting
+    /// an argument compose evidence named or one `names` confirms.
+    pub fn joins_named_referents(&self, mut names: impl FnMut(Span) -> bool) -> bool {
+        let named: Vec<(Span, bool)> = self
+            .0
+            .iter()
+            .map(|&(span, named)| (span, named || names(span)))
+            .collect();
+        named
+            .iter()
+            .enumerate()
+            .any(|(index, &(left, left_named))| {
+                left_named
+                    && named[index + 1..].iter().any(|&(right, right_named)| {
+                        right_named && !(left.start() < right.end() && right.start() < left.end())
+                    })
+            })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -796,6 +845,7 @@ impl AssertionCandidate {
             replaced_propositions: Vec::new(),
             fact_link_paths: Vec::new(),
             carried_parents: Vec::new(),
+            noun_phrase: None,
         })
     }
 
@@ -837,6 +887,18 @@ impl AssertionCandidate {
     ) -> Result<(), ComposeReason> {
         self.parts = Self::new(parts)?.parts;
         Ok(())
+    }
+
+    /// Leaves a noun-phrase internal fact for admission to confirm its named
+    /// referents.
+    pub fn defer_noun_phrase(&mut self, arguments: NounPhraseArguments) {
+        self.noun_phrase = Some(arguments);
+    }
+
+    /// The arguments of a noun-phrase internal fact compose could not confirm.
+    #[must_use]
+    pub fn noun_phrase(&self) -> Option<&NounPhraseArguments> {
+        self.noun_phrase.as_ref()
     }
 
     pub fn mark_nested(&mut self) {
@@ -1271,6 +1333,16 @@ impl ComposedAssertions {
 
     /// A finding counts as used when a decoded candidate cites its ID.
     pub fn receipt_rows(&self, findings: &DetectedSpans) -> Result<ComposeRows, DerivationError> {
+        self.receipt_rows_refusing(findings, &[])
+    }
+
+    /// The compose rows with the compose refusals admission confirmed for
+    /// decoded rows (a noun-phrase internal fact without two named referents).
+    pub fn receipt_rows_refusing(
+        &self,
+        findings: &DetectedSpans,
+        refused: &[(u32, ComposeRefusal)],
+    ) -> Result<ComposeRows, DerivationError> {
         let mut used_ids = vec![false; findings.as_slice().len()];
         for row in self.as_slice() {
             if let CandidateOutcome::Decoded(candidate) = &row.outcome {
@@ -1293,7 +1365,15 @@ impl ComposedAssertions {
             unused,
             self.as_slice()
                 .iter()
-                .map(ComposedCandidate::receipt_row)
+                .map(|row| {
+                    let mut receipt = row.receipt_row();
+                    if let Some((_, refusal)) =
+                        refused.iter().find(|(ordinal, _)| *ordinal == row.ordinal)
+                    {
+                        receipt.outcome = ComposeDisposition::Refused(*refusal);
+                    }
+                    receipt
+                })
                 .collect(),
         )?
         .with_window_failures(self.window_failures.clone())

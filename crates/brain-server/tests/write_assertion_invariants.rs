@@ -1203,6 +1203,7 @@ fn wire_fact(quote: &str, base_form: &str, roles: &[(&str, &str)]) -> Value {
         "id": null, "quote": quote, "predicate": {"base_form": base_form, "definition": base_form},
         "roles": roles.iter().map(|(role, quote)| json!({"role": role, "quote": quote})).collect::<Vec<_>>(),
         "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
+        "property": null,
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
         "source": {"who": "unknown creator", "relayed_by": null}, "basis": "stated", "links": []
     })
@@ -1268,5 +1269,55 @@ async fn noun_phrase_decompositions_are_dropped_with_a_typed_receipt() {
             ))
         );
     }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_noun_phrase_relation_between_entities_the_space_knows_stands() {
+    const NAMED: &str = "Acme operates flight 12.";
+    const LANDED: &str = "Acme flight 12 landed in Oslo.";
+    let script = Script::new().await;
+    script.set(NAMED, &[], |_| {
+        vec![
+            wire_fact(
+                "Acme operates flight 12",
+                "operate",
+                &[("subject", "Acme"), ("object", "flight 12")],
+            ),
+            json!({"name": "Acme", "kind": "organization"}),
+            json!({"name": "flight 12", "kind": "thing"}),
+        ]
+    });
+    // No detection and no listed name: only the space's entities name the sides.
+    script.set(LANDED, &[], |_| {
+        vec![
+            wire_fact(
+                "Acme flight 12 landed in Oslo",
+                "land",
+                &[("subject", "Acme flight 12"), ("destination", "Oslo")],
+            ),
+            wire_fact(
+                "Acme flight 12",
+                "operate",
+                &[("subject", "Acme"), ("object", "flight 12")],
+            ),
+        ]
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut client, mut events) = script.start(dir.path()).await;
+    let named = encode(&mut client, NAMED, None).await;
+    settled(&mut client, &mut events, named).await;
+    let landed = encode(&mut client, LANDED, None).await;
+    let inspected = settled(&mut client, &mut events, landed).await;
+    let view = assertions(&inspected);
+    assert_eq!(view.assertions.total(), 2, "{view:?}");
+    let receipt = view.receipt.as_ref().unwrap();
+    let ComposeReceiptView::Completed { outcomes, .. } = &receipt.compose else {
+        panic!("{receipt:?}")
+    };
+    assert!(outcomes
+        .rows()
+        .iter()
+        .all(|row| row.outcome == ComposeDisposition::Decoded));
     server.stop().await;
 }

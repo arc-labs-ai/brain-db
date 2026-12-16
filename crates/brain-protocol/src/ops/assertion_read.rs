@@ -13,8 +13,9 @@ use brain_core::nodes::{
     AnchorOffset, AnchorRelation, AssertionKind, AssertionTime, AssertionTimeBound,
     AssertionTimeBounds, Attachment, AttributionAgent, AttributionBasis, AudienceMember,
     Circumstance, Citation, CitedValue, CreatedAt, Fallback, LinkKind, Modality, Polarity,
-    PredicateResolution, PropertyValues, Quantity, QuantityOf, QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis, Role, SegmentSource, Source, SourceContext,
-    SourceContextError, SourceContextParts, StructuralSlot, Value, Zone,
+    PredicateResolution, PropertyValues, Quantity, QuantityOf, QuantitySpans, QuantityUnit,
+    QuantityValue, Question, Recurrence, ReferenceBasis, Role, SegmentSource, Source,
+    SourceContext, SourceContextError, SourceContextParts, StructuralSlot, Value, Zone,
 };
 use brain_core::time::{Span, SpanError, TimePoint, TimePrecision, ZoneOffset};
 use serde::de::{self, SeqAccess, Visitor};

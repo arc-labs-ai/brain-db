@@ -637,15 +637,31 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
         serde_json::json!("null")
     );
     assert_eq!(
-        super::INSTRUCTION
-            .lines()
-            .filter(|line| {
-                line.split_once(". ")
-                    .is_some_and(|(number, _)| number.parse::<u32>().is_ok())
-            })
-            .count(),
-        16
+        schema["required"],
+        serde_json::json!(["assertions", "questions", "names"])
     );
+    assert_eq!(
+        schema["$defs"]["name"]["required"],
+        serde_json::json!(["name", "kind"])
+    );
+    assert!(schema["$defs"]["role"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|role| role["required"] == serde_json::json!(["role", "quote", "name"])));
+    let rules: Vec<u32> = super::INSTRUCTION
+        .lines()
+        .filter_map(|line| line.split_once(". "))
+        .filter_map(|(number, _)| number.parse::<u32>().ok())
+        .collect();
+    assert_eq!(
+        rules,
+        (1..=18).collect::<Vec<_>>(),
+        "rules are numbered in order"
+    );
+    for input in ["created_at_basis", "name_kinds", "XXXX"] {
+        assert!(super::INSTRUCTION.contains(input), "{input}");
+    }
 }
 
 #[test]

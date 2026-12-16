@@ -10,26 +10,28 @@
 //!   predicate. A mark joined to an argument by punctuation (`'s`, `l'`, `-`) belongs to that
 //!   argument.
 //!
-//! A noun-phrase internal fact is kept when two of its quoted arguments do not overlap and each
-//! contains a span the detector found in an entity label group (a named referent). Otherwise it
-//! is refused as `noun_phrase_decomposition`: one side is a pronoun, determiner, generic noun or
-//! measured attribute, or one side restates the other.
+//! A noun-phrase internal fact stands when two of its quoted arguments do not overlap and each
+//! names a referent: it contains a span detected in an entity label group or a proper name the
+//! composer listed, or it is a role the composer named. Decode keeps such a fact. Any other
+//! noun-phrase internal fact is left for admission, which also counts an argument naming an
+//! entity the space already knows and refuses the rest as `noun_phrase_decomposition`: one side
+//! is a pronoun, determiner, generic noun or measured attribute, or one side restates the other.
 //!
-//! "Acme flight 12 landed" keeps Acme operates flight 12 when both names are detected.
+//! "Acme flight 12 landed" keeps Acme operates flight 12 when both names are detected or listed.
 //! "Our team standup is at 9:30" refuses "Our team has Our team standup".
 //! "Our team owns the standup" is a clause: "owns" is wording outside its arguments.
 
 use brain_core::nodes::assertion_derivation::{
-    AssertionCandidate, CandidateOutcome, CitationRef, ComposeReason, ComposedCandidate,
+    AssertionCandidate, CandidateEntity, CandidateEntityRef, CandidateOutcome, CandidateSlot,
+    CitationRef, ComposedCandidate, NounPhraseArguments,
 };
 use brain_core::time::Span;
 
-use super::{fact_path, Quote, ValidationPath};
-
-/// Refuses every decoded candidate that only restates the inside of another fact's argument
-/// without joining two named referents. `prior` holds the facts already composed for this
-/// memory by an earlier call; `named` holds the spans detected as named referents.
-pub fn refuse_noun_phrase_decompositions(
+/// Marks every decoded candidate that only restates the inside of another fact's argument
+/// without joining two named referents, for admission to confirm or refuse. `prior` holds the
+/// facts already composed for this memory by an earlier call; `named` holds the spans of
+/// detected referents and listed proper names.
+pub fn defer_noun_phrase_decompositions(
     text: &str,
     candidates: &mut [ComposedCandidate],
     prior: &[ComposedCandidate],
@@ -44,7 +46,7 @@ pub fn refuse_noun_phrase_decompositions(
         .filter_map(decoded)
         .flat_map(quoted_arguments)
         .collect();
-    let refused: Vec<usize> = candidates
+    let deferred: Vec<usize> = candidates
         .iter()
         .enumerate()
         .filter(|(index, row)| {
@@ -58,20 +60,42 @@ pub fn refuse_noun_phrase_decompositions(
                 .flat_map(|(_, spans)| spans)
                 .chain(&prior_arguments)
                 .any(|argument| contains(*argument, quote));
-            inside_another
-                && !has_own_wording(text, quote, &arguments[*index])
-                && !joins_named_referents(&arguments[*index], named)
+            inside_another && !has_own_wording(text, quote, &arguments[*index])
         })
         .map(|(index, _)| index)
         .collect();
-    for index in refused {
-        let row = &mut candidates[index];
-        row.outcome = CandidateOutcome::Rejected(
-            fact_path(row.ordinal)
-                .field(Quote)
-                .refuse(ComposeReason::NounPhraseDecomposition),
-        );
+    for index in deferred {
+        let CandidateOutcome::Decoded(candidate) = &mut candidates[index].outcome else {
+            continue;
+        };
+        let roles = named_roles(candidate);
+        let arguments = NounPhraseArguments::new(arguments[index].iter().map(|&argument| {
+            let names = named
+                .iter()
+                .chain(&roles)
+                .any(|name| contains(argument, *name));
+            (argument, names)
+        }));
+        if !arguments.joins_named_referents(|_| false) {
+            candidate.defer_noun_phrase(arguments);
+        }
     }
+}
+
+/// The quotes of the roles the composer named as one identifiable referent.
+fn named_roles(candidate: &AssertionCandidate) -> Vec<Span> {
+    candidate
+        .fields()
+        .filter_map(|field| match field.value() {
+            CandidateSlot::Entity(
+                entity @ CandidateEntity {
+                    reference: CandidateEntityRef::Named(named),
+                    ..
+                },
+            ) if entity.resolved_name().is_some() => Some(named.span),
+            _ => None,
+        })
+        .collect()
 }
 
 fn decoded(row: &ComposedCandidate) -> Option<&AssertionCandidate> {
@@ -89,21 +113,6 @@ fn quoted_arguments(candidate: &AssertionCandidate) -> Vec<Span> {
             _ => None,
         })
         .collect()
-}
-
-/// Whether two non-overlapping arguments each contain a named referent span.
-fn joins_named_referents(arguments: &[Span], named: &[Span]) -> bool {
-    let names = |argument: &Span| named.iter().any(|name| contains(*argument, *name));
-    arguments.iter().enumerate().any(|(index, left)| {
-        names(left)
-            && arguments[index + 1..]
-                .iter()
-                .any(|right| !overlaps(*left, *right) && names(right))
-    })
-}
-
-const fn overlaps(left: Span, right: Span) -> bool {
-    left.start() < right.end() && right.start() < left.end()
 }
 
 const fn contains(outer: Span, inner: Span) -> bool {

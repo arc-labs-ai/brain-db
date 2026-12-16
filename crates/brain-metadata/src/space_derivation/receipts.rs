@@ -2,8 +2,8 @@
 
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AdmitRows,
-    AssertionSetRows, ComposeDisposition, ComposedAssertions, DerivationError, DerivationReceipt,
-    DetectedSpans, SchemaGenerationId, SlotDowngrade, StageState,
+    AssertionSetRows, ComposeDisposition, ComposeRefusal, ComposedAssertions, DerivationError,
+    DerivationReceipt, DetectedSpans, SchemaGenerationId, SlotDowngrade, StageState,
 };
 use brain_protocol::ops::assertion_read::{
     AdmissionDiagnosticView, AdmitReceiptRowView, AdmitReceiptView, AssertionReadError,
@@ -12,14 +12,17 @@ use brain_protocol::ops::assertion_read::{
     DERIVATION_RECEIPT_MAX_ROWS,
 };
 
+/// Completes the receipt; `refused` holds the compose refusals admission
+/// confirmed for decoded rows, which the compose stage reports as refused.
 pub fn complete_admission(
     findings: &DetectedSpans,
     composed: &ComposedAssertions,
+    refused: &[(u32, ComposeRefusal)],
     mut outcomes: Vec<AdmitReceiptRow>,
     downgrades: Vec<SlotDowngrade>,
     mut diagnostics: Vec<AdmissionDiagnostic>,
 ) -> Result<DerivationReceipt, DerivationError> {
-    let compose = composed.receipt_rows(findings)?;
+    let compose = composed.receipt_rows_refusing(findings, refused)?;
     outcomes.extend(compose.outcomes().iter().filter_map(|row| {
         let ComposeDisposition::Refused(refusal) = row.outcome else {
             return None;
