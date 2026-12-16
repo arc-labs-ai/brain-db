@@ -5465,6 +5465,40 @@ fn multihop_native_contract_roundtrip() {
     );
 }
 
+/// Every trace lane keeps the snake_case wire name the frame layouts list;
+/// the answered-question lane is `hype`, apart from `statement_vector`.
+#[test]
+fn recall_trace_lanes_keep_their_wire_names() {
+    use brain_protocol::ops::memory::RecallTraceLane;
+    for (lane, name) in [
+        (RecallTraceLane::Semantic, "semantic"),
+        (RecallTraceLane::MemoryLexical, "memory_lexical"),
+        (RecallTraceLane::StatementLexical, "statement_lexical"),
+        (RecallTraceLane::StatementVector, "statement_vector"),
+        (RecallTraceLane::Hype, "hype"),
+        (RecallTraceLane::StatementSubject, "statement_subject"),
+        (RecallTraceLane::ReverseIndex, "reverse_index"),
+        (RecallTraceLane::TypedGraph, "typed_graph"),
+        (RecallTraceLane::OccurrenceWalk, "occurrence_walk"),
+        (RecallTraceLane::Coverage, "coverage"),
+        (RecallTraceLane::Hydration, "hydration"),
+    ] {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&lane, &mut bytes).unwrap();
+        assert_eq!(wire_map_text(&bytes), name);
+        assert_eq!(
+            ciborium::from_reader::<RecallTraceLane, _>(bytes.as_slice()).unwrap(),
+            lane
+        );
+    }
+}
+
+#[cfg(test)]
+fn wire_map_text(bytes: &[u8]) -> String {
+    let value: Cbor = ciborium::from_reader(bytes).unwrap();
+    value.as_text().unwrap().to_owned()
+}
+
 #[test]
 fn inspect_continuations_round_trip_as_bytes_and_require_a_valid_token() {
     let request = golden_request(

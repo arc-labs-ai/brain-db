@@ -20,7 +20,7 @@ use brain_metadata::{
     read_space_derivation_receipt, AdmissionInput, DerivationOrigin, DerivationSettlement,
     DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys, ExtractionQueueError,
     MetadataDb, QualifiedName, SpaceAssertionTable, SpaceDerivation, SpaceDerivationApplied,
-    SpaceWork, TextReader, MAX_DERIVATIONS_PER_RECORD,
+    SpaceDerivationOutcome, SpaceWork, TextReader, MAX_DERIVATIONS_PER_RECORD,
 };
 use brain_metadata::{GenerationRootKeys, HypeQuestion, HypeVector, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
@@ -1318,7 +1318,7 @@ impl PendingRecord {
         match committed {
             Ok(applied) => {
                 ctx.measure_backlog();
-                publish_hype(ctx, &self.members);
+                publish_hype(ctx, &self.members, &applied);
                 (
                     Effect::Applied {
                         lsn,
@@ -1341,11 +1341,19 @@ impl PendingRecord {
     }
 }
 
-/// Makes each extracted member's committed questions the resident vectors of
-/// its source.
-fn publish_hype(ctx: &LaneCtx<'_>, members: &[SpaceDerivation]) {
+/// Makes each applied extracted member's committed questions the resident
+/// vectors of its source. A stale or repeated member changes nothing, so a
+/// source forgotten before its derivation committed never regains questions.
+fn publish_hype(
+    ctx: &LaneCtx<'_>,
+    members: &[SpaceDerivation],
+    applied: &[SpaceDerivationApplied],
+) {
     let hype = ctx.vectors().hype();
-    for derivation in members {
+    for (derivation, applied) in members.iter().zip(applied) {
+        if !matches!(applied.outcome(), SpaceDerivationOutcome::Applied(_)) {
+            continue;
+        }
         let DerivationOrigin::Extraction { memory_id } = derivation.origin() else {
             continue;
         };

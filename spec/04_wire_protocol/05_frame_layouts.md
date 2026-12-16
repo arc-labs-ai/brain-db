@@ -1365,6 +1365,13 @@ overlay and frontier of the admitted view. Optional sections are:
 | `slots` | Typed subject, relation, answer-type, time and shape resolutions with `unknown`, `ambiguous` or `resolved` status. |
 | `clauses` | Typed lane, field, occurrence and query clause kind, with optional normalized labels of at most 256 UTF-8 bytes. An admitted memory-kind filter is reported as `memory_kind`. |
 | `lanes` | Admitted work unit, ceiling, consumption and first stop, with statement bucket and read backend when applicable. The optional `lexical_fallback` field gives the typed reason the memory lexical lane used native postings for its full scan. |
+
+Trace lanes, written as snake_case strings in the `lane` field of clause, lane,
+disposition and rank rows, are `semantic`, `memory_lexical`,
+`statement_lexical`, `statement_vector`, `hype`, `statement_subject`,
+`reverse_index`, `typed_graph`, `occurrence_walk`, `coverage` and `hydration`.
+`hype` is the answered-question lane: the cue scored against the questions
+each memory answers, reported over the `generated_questions` statement bucket.
 | `dispositions` | Typed admission or refusal, outcome count and authorized evidence IDs. Scope refusals expose counts only. |
 | `ranks` | Available raw, fused and weighted ranks by memory ID. A sampled raw memory lexical rank can identify its scoring backend. |
 | `coverage` | The selected window anchor, coverage decision and sampled new evidence IDs. |

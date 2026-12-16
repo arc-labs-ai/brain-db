@@ -1198,7 +1198,21 @@ pub fn finish(
         });
         change.finish(retired, matches!(transition, MemoryTransition::Invalidate));
     }
+    if let Effect::Applied { lexical, .. } = &finished.effect {
+        evict_erased_questions(ctx, lexical);
+    }
     finished
+}
+
+/// A hard-forgotten memory's answered questions stop scoring with the commit
+/// that erased their stored rows.
+fn evict_erased_questions(ctx: &LaneCtx<'_>, changes: &[LexicalChange]) {
+    let hype = ctx.vectors().hype();
+    for change in changes {
+        if let LexicalChange::MemoryForgotten { id, hard: true, .. } = change {
+            hype.remove_source(*id);
+        }
+    }
 }
 
 fn derived_source_lexical_changes(

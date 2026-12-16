@@ -15,7 +15,10 @@
 use std::path::Path;
 use std::time::Instant;
 
-use brain_protocol::ops::memory::{RecallTraceLane, RecallTraceStatementBucket, RecallTraceWork};
+use brain_protocol::ops::memory::{
+    MultihopRecallTrace, RecallTraceAdmission, RecallTraceLane, RecallTraceStatementBucket,
+    RecallTraceWork,
+};
 use brain_protocol::{
     ForgetMode, ForgetRequest, RecallRequest, RecallResponseFrame, RecallScopeWire, RequestBody,
     ResponseBody,
@@ -139,24 +142,68 @@ async fn recall(client: &mut Client, space: Space, cue: &str) -> RecallResponseF
     frame
 }
 
-/// Candidates the answered-question lane read in this traced recall.
-fn hype_candidates(frame: &RecallResponseFrame) -> u64 {
+fn multihop(frame: &RecallResponseFrame) -> Option<&MultihopRecallTrace> {
     frame
         .trace
         .as_ref()
         .and_then(|trace| trace.diagnostics.multihop.as_ref())
+}
+
+/// Candidates the answered-question lane read in this traced recall. The
+/// statement-vector lane never reports the generated-question bucket.
+fn hype_candidates(frame: &RecallResponseFrame) -> u64 {
+    multihop(frame)
         .and_then(|multihop| multihop.lanes.as_ref())
         .map_or(0, |lanes| {
+            assert!(
+                lanes.rows.iter().all(|row| {
+                    row.lane != RecallTraceLane::StatementVector
+                        || row.statement_bucket
+                            != Some(RecallTraceStatementBucket::GeneratedQuestions)
+                }),
+                "answered questions are traced under the hype lane: {:?}",
+                lanes.rows
+            );
             lanes
                 .rows
                 .iter()
                 .filter(|row| {
-                    row.lane == RecallTraceLane::StatementVector
+                    row.lane == RecallTraceLane::Hype
                         && row.statement_bucket
                             == Some(RecallTraceStatementBucket::GeneratedQuestions)
                         && row.work == RecallTraceWork::Candidates
                 })
                 .map(|row| row.consumed)
+                .sum()
+        })
+}
+
+/// The raw rank the answered-question lane gave `memory`, if it ranked it.
+fn hype_rank(frame: &RecallResponseFrame, memory: u128) -> Option<u32> {
+    multihop(frame)
+        .and_then(|multihop| multihop.ranks.as_ref())
+        .and_then(|ranks| {
+            ranks.rows.iter().find_map(|row| {
+                (row.lane == Some(RecallTraceLane::Hype) && row.memory_id == memory)
+                    .then_some(row.raw_rank)
+                    .flatten()
+            })
+        })
+}
+
+/// Answered-question candidates the lane refused in this traced recall.
+fn hype_refusals(frame: &RecallResponseFrame) -> u64 {
+    multihop(frame)
+        .and_then(|multihop| multihop.dispositions.as_ref())
+        .map_or(0, |dispositions| {
+            dispositions
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.lane == RecallTraceLane::Hype
+                        && matches!(row.admission, RecallTraceAdmission::Refused { .. })
+                })
+                .map(|row| row.count)
                 .sum()
         })
 }
@@ -285,6 +332,54 @@ async fn forgetting_a_memory_withdraws_its_answered_questions() {
     hard_forget(&mut client, SPACE, notebook).await;
     assert_eq!(stored_questions(data.path(), SPACE, scratch.path()), 1);
     recall_by_question(&mut client, SPACE, "pedaling", journal).await;
+
+    drop(client);
+    server.stop().await;
+}
+
+/// A hard FORGET takes the memory's questions out of the resident set in the
+/// same commit, without a restart: the lane no longer reads them, and the
+/// next-best question takes the first rank.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hard_forgotten_memory_frees_its_answered_question_slots_at_once() {
+    support_harness::install_multi_namespace_bounds();
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let provider = composer().await;
+    let server = start(
+        data.path(),
+        &provider,
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+    )
+    .await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(SPACE, SUBJECT).await;
+
+    let mut events = Subscription::open(&server, SPACE).await;
+    let notebook = encode(&mut client, &mut events, SPACE, NOTEBOOK).await;
+    let journal = encode(&mut client, &mut events, SPACE, JOURNAL).await;
+    drop(events);
+    let before = recall_by_question(&mut client, SPACE, "fiddle", notebook).await;
+    assert_eq!(hype_candidates(&before), 2, "trace={:?}", before.trace);
+    assert_eq!(hype_rank(&before, notebook), Some(1));
+    assert_eq!(hype_rank(&before, journal), Some(2));
+
+    hard_forget(&mut client, SPACE, notebook).await;
+    let after = recall(&mut client, SPACE, "fiddle").await;
+    assert!(after.memories.iter().all(|hit| hit.memory_id != notebook));
+    assert_eq!(
+        hype_candidates(&after),
+        1,
+        "the forgotten memory's question no longer occupies a candidate slot: {:?}",
+        after.trace
+    );
+    assert_eq!(hype_refusals(&after), 0, "trace={:?}", after.trace);
+    assert_eq!(hype_rank(&after, notebook), None);
+    assert_eq!(
+        hype_rank(&after, journal),
+        Some(1),
+        "the weaker match fills the slot: {:?}",
+        after.trace
+    );
 
     drop(client);
     server.stop().await;

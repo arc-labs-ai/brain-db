@@ -66,7 +66,10 @@ The answered-question lane shares the statement allowance as one more
 statement lane over the generated-question bucket. The resident question set
 warms from the generation's stored rows on first use, holds at most the
 statement-vector row cap, and a generation above it scores no questions. Its
-trace rows use the statement-vector lane with the generated-question bucket.
+trace rows name the `hype` lane with the generated-question bucket. A hard
+FORGET removes the memory's questions from the resident set in the commit that
+erases their stored rows, so they stop scoring at once; a stale derivation never
+restores them. A retired generation releases its resident questions.
 
 Sequential stages yield to other tasks at their await points. Where a stage
 fans out — several lanes, or several shards for a namespace-scoped recall — it

@@ -3,9 +3,10 @@
 //! Each row is one question a source memory answers, quantized at the
 //! statement-vector width under one embedding model. The set warms once from
 //! the generation's stored rows; a source's questions are replaced or removed
-//! as its derivations commit or it is forgotten, and changes that arrive while
-//! the set warms are applied when it publishes. It holds at most the warm
-//! cap's rows; a generation with more is `OverCapacity` and scores nothing.
+//! as its derivations commit or it is hard-forgotten, and changes that arrive
+//! while the set warms are applied when it publishes. It holds at most the
+//! warm cap's rows; a generation with more is `OverCapacity` and scores
+//! nothing. A retired generation releases its rows and never warms again.
 //! Mutations and scoring run on the blocking pool; the executor only calls
 //! admission.
 
@@ -74,6 +75,7 @@ enum HypeSet {
     },
     Warm(HypeRows),
     OverCapacity,
+    Retired,
 }
 
 struct HypeRows {
@@ -240,9 +242,16 @@ impl ResidentHypeVectors {
         self.change(Change::Replace(source, rows));
     }
 
-    /// The source was forgotten or its questions withdrawn.
+    /// The source was hard-forgotten: its questions stop scoring at once.
     pub fn remove_source(&self, source: MemoryId) {
         self.change(Change::Remove(source));
+    }
+
+    /// The generation retired: its rows are released and it never warms
+    /// again.
+    pub fn retire(&self) {
+        let released = std::mem::replace(&mut *self.set.write(), HypeSet::Retired);
+        drop(released);
     }
 
     fn change(&self, change: Change) {
@@ -260,7 +269,7 @@ impl ResidentHypeVectors {
                     *set = HypeSet::Cold;
                 }
             }
-            HypeSet::Cold | HypeSet::OverCapacity => {}
+            HypeSet::Cold | HypeSet::OverCapacity | HypeSet::Retired => {}
         }
     }
 
@@ -440,6 +449,47 @@ mod tests {
         set.remove_source(memory(1));
         assert!(set.absorb(vec![row(1, 1, 0)]));
         assert_eq!(set.publish(), Some(0));
+    }
+
+    #[test]
+    fn a_hard_forgotten_source_yields_its_slot_to_a_weaker_match() {
+        let set = ResidentHypeVectors::cold();
+        let strong = axis(0);
+        let weak = {
+            let mut full = [0.0; VECTOR_DIM];
+            full[0] = 0.6;
+            full[1] = 0.8;
+            quantize(&reduce(&full, width()).unwrap())
+        };
+        warm(
+            &set,
+            vec![
+                HypeRow::new(memory(1), StatementId::from_bytes([1; 16]), MODEL, strong),
+                HypeRow::new(memory(2), StatementId::from_bytes([2; 16]), MODEL, weak),
+            ],
+        );
+        let (hits, _) = set.top_k(&axis(0), MODEL, 1);
+        assert_eq!(hits[0].source, memory(1));
+        set.remove_source(memory(1));
+        let (hits, scanned) = set.top_k(&axis(0), MODEL, 1);
+        assert_eq!(scanned, 1);
+        assert_eq!(hits[0].source, memory(2));
+    }
+
+    #[test]
+    fn a_retired_generation_releases_its_questions_and_never_warms_again() {
+        let set = ResidentHypeVectors::cold();
+        warm(&set, vec![row(1, 1, 0)]);
+        set.retire();
+        assert_eq!(set.len(), 0);
+        assert_eq!(set.bytes(), 0);
+        assert!(!set.is_cold());
+        assert!(!set.begin_warm(NonZeroUsize::new(8).unwrap(), width(), 1));
+        assert_eq!(
+            set.admission(Some(MODEL)),
+            HypeAdmission::NotWarm { warm_wanted: false }
+        );
+        assert!(set.top_k(&axis(0), MODEL, 1).0.is_empty());
     }
 
     #[test]
