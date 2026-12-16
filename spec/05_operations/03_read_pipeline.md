@@ -135,7 +135,10 @@ widens its snapshot across spaces.
 
 The resident trace reports two populations. Retriever diagnostics count
 predicate evaluations and rejections before fusion, and the semantic lane
-also counts confidence rejections. Each lane reports its full candidate count
+also counts confidence rejections. The answered-question lane (HyPE) reports
+its multihop lane, disposition and rank rows under the `hype` trace lane with
+the generated-question bucket, apart from the statement-vector lane. Each lane
+reports its full candidate count
 and samples up to 64 candidates in lane rank order, with IDs and scores and
 empty text. Semantic space reads report the measured frame and row counts.
 

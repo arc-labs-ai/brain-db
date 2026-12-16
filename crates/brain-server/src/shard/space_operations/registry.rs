@@ -767,6 +767,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// or its generation was already taken.
     pub fn drain_retired(&self, slot: &Slot<J>) -> Option<RetiringGeneration> {
         let (retirement, ready, published) = slot.drain_retiring()?;
+        published.vectors().hype().retire();
         self.withdraw(published);
         let (records, custody) = ready.into_parts();
         Some(RetiringGeneration {

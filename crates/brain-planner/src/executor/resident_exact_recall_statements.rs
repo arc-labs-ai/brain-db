@@ -682,11 +682,17 @@ impl StatementLane<'_> {
     }
 
     fn trace_lane(&self) -> RecallTraceLane {
-        match self.tag {
-            "statement_vector" | HYPE_LANE => RecallTraceLane::StatementVector,
-            "subject" => RecallTraceLane::StatementSubject,
-            _ => RecallTraceLane::StatementLexical,
-        }
+        statement_trace_lane(self.tag)
+    }
+}
+
+/// The trace lane that reports the statement lane tagged `tag`.
+pub fn statement_trace_lane(tag: &str) -> RecallTraceLane {
+    match tag {
+        "statement_vector" => RecallTraceLane::StatementVector,
+        HYPE_LANE => RecallTraceLane::Hype,
+        "subject" => RecallTraceLane::StatementSubject,
+        _ => RecallTraceLane::StatementLexical,
     }
 }
 
@@ -1085,7 +1091,8 @@ where
                         None => CandidateAdmission::Structured(view.slots),
                         Some(terms) => CandidateAdmission::RelevanceOnly {
                             terms: match (&lane.scorer, lane.trace_lane()) {
-                                (Scorer::Lexical(_), _) | (_, RecallTraceLane::StatementVector) => {
+                                (Scorer::Lexical(_), _)
+                                | (_, RecallTraceLane::StatementVector | RecallTraceLane::Hype) => {
                                     None
                                 }
                                 _ => Some(terms),

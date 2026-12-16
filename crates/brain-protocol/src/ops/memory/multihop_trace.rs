@@ -231,6 +231,9 @@ pub enum RecallTraceLane {
     MemoryLexical,
     StatementLexical,
     StatementVector,
+    /// The answered-question lane (HyPE): the cue scored against the questions
+    /// each memory answers, over the generated-question bucket.
+    Hype,
     StatementSubject,
     ReverseIndex,
     TypedGraph,

@@ -102,9 +102,9 @@ use lexical::{
 use occurrences::OccurrenceRead;
 use reverse::{reverse_candidates, ReverseSource};
 use statements::{
-    statement_matches, AdmittedStatementLane, ClaimEvidenceRanking, StatementEvidencePair,
-    StatementExhaustion, StatementLane, StatementLanes, StatementMatchRead, StatementProjection,
-    HYPE_LANE,
+    statement_matches, statement_trace_lane, AdmittedStatementLane, ClaimEvidenceRanking,
+    StatementEvidencePair, StatementExhaustion, StatementLane, StatementLanes, StatementMatchRead,
+    StatementProjection,
 };
 use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads};
 
@@ -2584,14 +2584,12 @@ impl ResidentSpaceUse {
                     for (lane, mut matches) in pipeline.statements.iter().zip(matches) {
                         let budget = lane.budget();
                         if let Some(trace) = trace.as_mut() {
-                            let family = match lane.tag() {
-                                "statement_vector" | HYPE_LANE => {
-                                    RecallTraceLane::StatementVector
-                                }
-                                "subject" => RecallTraceLane::StatementSubject,
-                                _ => RecallTraceLane::StatementLexical,
-                            };
-                            record_raw_ranks(trace, family, &matches.ranked, None);
+                            record_raw_ranks(
+                                trace,
+                                statement_trace_lane(lane.tag()),
+                                &matches.ranked,
+                                None,
+                            );
                         }
                         if let Some(metrics) = &mut metrics {
                             let work = LaneWork {
