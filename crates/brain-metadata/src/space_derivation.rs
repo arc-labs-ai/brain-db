@@ -4279,7 +4279,7 @@ impl SpaceDerivation {
                     names_known_entity(input.text(), argument, &resolver)
                 })
             }) {
-                let path = FactFieldPath::new(row.ordinal, &[])
+                let path = FactFieldPath::new(row.ordinal - 1, &[])
                     .and_then(|path| path.child(FactPathSegment::Field(FactField::Quote)))
                     .map_err(|_| {
                         OwnerRefusal::from(DerivationError::AssertionMembership(row.ordinal))
@@ -6288,13 +6288,17 @@ mod tests {
         let SpaceDerivationOutcome::Applied(receipt) = *applied.outcome() else {
             panic!("first apply writes rows");
         };
+        // The meeting fact's quote names the employer the employment fact
+        // resolved, so it holds the employer as a referent (one more mention)
+        // linked to its subject by a `related_to` relation beside the
+        // declared employment edge.
         assert_eq!(
             receipt.counts(),
             DerivedCounts {
                 entities: 2,
-                mentions: 3,
+                mentions: 4,
                 statements: 2,
-                relations: 1,
+                relations: 2,
                 ..DerivedCounts::default()
             }
         );
@@ -6303,10 +6307,9 @@ mod tests {
         let [alice, employer] = applied.entities() else {
             panic!("the two grounded roles have entity ids");
         };
-        let [relation] = applied.relations() else {
-            panic!("the declared relationship has one edge");
-        };
-        let (alice, employer, relation) = (*alice, *employer, *relation);
+        let (alice, employer) = (*alice, *employer);
+        let relation_ids = applied.relations().to_vec();
+        assert_eq!(relation_ids.len(), 2);
         assert_eq!(applied.search_documents().len(), 2);
         assert!(applied.search_documents().iter().any(|document| matches!(
             document.path(),
@@ -6329,7 +6332,7 @@ mod tests {
         assert_eq!(len(&db, ENTITIES_TABLE), 2);
         assert_eq!(len(&db, ENTITY_MENTIONS_TABLE), 2);
         assert_eq!(statement_len(&db), 2);
-        assert_eq!(len(&db, RELATION_METADATA_TABLE), 1);
+        assert_eq!(len(&db, RELATION_METADATA_TABLE), 2);
         assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 0);
 
         let rtxn = db.read_txn().unwrap();
@@ -6357,10 +6360,30 @@ mod tests {
         assert_eq!(event.subject, SubjectRef::Entity(alice));
         assert_eq!(event.asserted_by, Some(SUBJECT));
         assert_eq!(event.event_at_unix_nanos, Some(AT));
-        let edge = crate::relation::ops::relation_get(&rtxn, relation)
-            .unwrap()
-            .unwrap();
-        assert_eq!(edge.evidence, vec![memory_id]);
+        let edges: Vec<_> = relation_ids
+            .iter()
+            .map(|id| {
+                crate::relation::ops::relation_get(&rtxn, *id)
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        let referent = edges
+            .iter()
+            .filter_map(|edge| edge.open_label.as_ref())
+            .filter_map(|label| label.role.as_ref())
+            .map(|role| (role.slot(), role.name()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            referent,
+            [(
+                brain_core::nodes::relation::GenericRelationSlot::Qualifier,
+                Some("referent")
+            )]
+        );
+        for edge in &edges {
+            assert_eq!(edge.evidence, vec![memory_id]);
+        }
         assert_eq!(
             read_space_derivation_receipt(&rtxn, identity(), derivation.origin()).unwrap(),
             Some(receipt)

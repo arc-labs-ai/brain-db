@@ -1282,6 +1282,10 @@ async fn check_view(
     }
 }
 
+/// A projected relation: its type, endpoint names and, for a labelled
+/// `brain:related_to`, the role tag and name of its target.
+type ProjectedRelation = (String, String, String, Option<(u8, Option<String>)>);
+
 async fn verify_relations(
     client: &mut Client,
     scope: Space,
@@ -1298,35 +1302,65 @@ async fn verify_relations(
         })
         .collect();
     let memory = view.memory_id.to_be_bytes();
-    // Each open fact between two grounded entities also projects one
-    // labelled `brain:related_to` edge from its subject to its object.
-    let mut expected = case.script.relations.clone();
+    // A declared relation the script names keeps its type and pair; every
+    // other entity link of a fact's entity subject (an entity filler of a
+    // participant slot, a labelled qualifier or the location, named by its
+    // label or bound schema role) projects one `brain:related_to` relation
+    // labelled with that role. `brain:related_to` is symmetric, so listing
+    // from both endpoints meets one relation twice: relations are a set.
+    let mut expected: BTreeSet<ProjectedRelation> = case
+        .script
+        .relations
+        .iter()
+        .filter(|(kind, _, _)| kind != OPEN_RELATION)
+        .map(|(kind, from, to)| (kind.clone(), from.clone(), to.clone(), None))
+        .collect();
     for row in asserted(view).assertions() {
-        if row.nested || row.fallback != AssertionFallbackView::Open {
+        if row.nested {
             continue;
         }
-        let grounded = |slot| {
-            row.roles()
-                .iter()
-                .find_map(|filler| match (&filler.value, filler.slot == slot) {
-                    (AssertionValueView::Entity { id, .. }, true) => Some(*id),
-                    _ => None,
-                })
-        };
-        let (Some(from), Some(to)) = (
-            grounded(StructuralSlot::Subject),
-            grounded(StructuralSlot::Object),
-        ) else {
+        let Some(from) = row.roles().iter().find_map(|filler| match &filler.value {
+            AssertionValueView::Entity { id, .. } if filler.slot == StructuralSlot::Subject => {
+                Some(*id)
+            }
+            _ => None,
+        }) else {
             continue;
         };
-        expected.push((
-            OPEN_RELATION.to_owned(),
-            entity(client, scope, from).await.canonical_name.unwrap(),
-            entity(client, scope, to).await.canonical_name.unwrap(),
-        ));
+        let from_name = entity(client, scope, from).await.canonical_name.unwrap();
+        for filler in row.roles().iter().chain(row.circumstances()) {
+            let (AssertionValueView::Entity { id: to, .. }, Some(slot)) = (
+                &filler.value,
+                GenericRelationSlot::from_structural_slot(filler.slot),
+            ) else {
+                continue;
+            };
+            if *to == from {
+                continue;
+            }
+            let name = filler
+                .label
+                .as_deref()
+                .or(filler.schema_role.as_deref())
+                .map(str::to_owned);
+            let to_name = entity(client, scope, *to).await.canonical_name.unwrap();
+            let governed = case
+                .script
+                .relations
+                .iter()
+                .any(|(kind, a, b)| kind != OPEN_RELATION && (a, b) == (&from_name, &to_name));
+            if governed {
+                continue;
+            }
+            expected.insert((
+                OPEN_RELATION.to_owned(),
+                from_name.clone(),
+                to_name,
+                Some((slot.tag(), name)),
+            ));
+        }
     }
-    expected.sort();
-    let mut actual = Vec::new();
+    let mut actual = BTreeSet::new();
     for subject in subjects {
         let (_, reply) = client
             .call(RequestBody::RelationListFrom(RelationListFromRequest {
@@ -1353,12 +1387,22 @@ async fn verify_relations(
             if !evidence.contains(&memory) {
                 continue;
             }
-            if edge.identity.relation_type == OPEN_RELATION {
-                assert!(edge.identity.open_label.is_some(), "{edge:?}");
+            let role = if edge.identity.relation_type == OPEN_RELATION {
+                let label = edge
+                    .identity
+                    .open_label
+                    .as_ref()
+                    .expect("labelled related_to");
+                let role = label
+                    .role
+                    .as_ref()
+                    .expect("a projected edge names its role");
+                Some((role.slot().tag(), role.name().map(str::to_owned)))
             } else {
                 assert_eq!(edge.polarity, brain_core::nodes::Polarity::Positive);
                 assert_eq!(edge.modality, brain_core::nodes::Modality::Actual);
-            }
+                None
+            };
             let from = entity(client, scope, EntityId::from_bytes(edge.from_entity))
                 .await
                 .canonical_name
@@ -1367,10 +1411,9 @@ async fn verify_relations(
                 .await
                 .canonical_name
                 .unwrap();
-            actual.push((edge.identity.relation_type, from, to));
+            actual.insert((edge.identity.relation_type, from, to, role));
         }
     }
-    actual.sort();
     assert_eq!(actual, expected, "{} relations", case.oracle["id"]);
 }
 
@@ -1762,8 +1805,14 @@ async fn user_schema_preserves_declared_clinical_assertions() {
     }
     let from = entity_role(row, StructuralSlot::Subject);
     let to = entity_role(row, StructuralSlot::Recipient);
+    // The declared relation; the subject's other links are labelled
+    // `brain:related_to` relations.
     let edges = relations_from(&mut client, PRIMARY, from).await;
-    let [RelationView::Typed(edge)] = edges.as_slice() else {
+    let declared: Vec<_> = edges
+        .iter()
+        .filter(|edge| matches!(edge, RelationView::Typed(typed) if typed.identity.relation_type != OPEN_RELATION))
+        .collect();
+    let [RelationView::Typed(edge)] = declared.as_slice() else {
         panic!("declared projection: {edges:?}");
     };
     assert_eq!(

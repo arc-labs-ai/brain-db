@@ -1003,18 +1003,16 @@ async fn derivations_follow_assertion_lifecycle() {
             .get(),
         1
     );
-    assert_eq!(
-        before
-            .diagnostics
-            .as_ref()
-            .unwrap()
-            .relationships
-            .as_ref()
-            .unwrap()
-            .rows
-            .len(),
-        1
-    );
+    let relationships = &before
+        .diagnostics
+        .as_ref()
+        .unwrap()
+        .relationships
+        .as_ref()
+        .unwrap()
+        .rows;
+    // The movement and the ownership statement.
+    assert_eq!(relationships.len(), 2, "{relationships:#?}");
     server.stop().await;
     let (_, records) = support_derived::active_records(dir.path(), SPACE, None);
     let prior_records = dir.path().join("before-replace.redb");

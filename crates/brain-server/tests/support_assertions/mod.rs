@@ -716,7 +716,8 @@ pub fn replay_replacement(
     };
     let before = read();
     assert_eq!(before.0 .1.key().generation().get(), 1);
-    assert_eq!(before.1.len(), 1);
+    // The declared movement edge and the mover's labelled `related_to` links.
+    assert_eq!(before.1.len(), 4);
     assert!(!before.2.is_empty(), "initial statement evidence");
     assert!(!before.3.is_empty(), "initial search documents");
     assert_eq!(before.4.len(), 1);

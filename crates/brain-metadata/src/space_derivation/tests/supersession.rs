@@ -489,7 +489,8 @@ fn a_sealed_derivation_keeps_the_stated_property() {
 /// write supersedes the earlier one instead of contesting it.
 #[test]
 fn an_undated_value_holds_from_its_ingestion_time_and_a_later_write_supersedes_it() {
-    let (earlier, later) = (nanos("2026-12-01T09:00:00Z"), nanos("2026-12-16T10:00:00Z"));
+    // Both writes were accepted before the derivation clock reads them.
+    let (earlier, later) = (nanos("2023-11-01T09:00:00Z"), nanos("2023-11-10T10:00:00Z"));
     for domain in &DOMAINS {
         let (_dir, db, first) = fixture();
         let vocabulary = vocabulary(&db);
@@ -510,7 +511,12 @@ fn an_undated_value_holds_from_its_ingestion_time_and_a_later_write_supersedes_i
             ids.push(applied.into_documents()[0].id);
         }
         let (old_row, new_row) = (statement(&db, ids[0]), statement(&db, ids[1]));
-        assert_eq!(old_row.currency, Currency::Superseded, "{}", domain.label);
+        assert_eq!(
+            old_row.currency,
+            Currency::Superseded,
+            "{}: {old_row:#?} {new_row:#?}",
+            domain.label
+        );
         assert_eq!(old_row.superseded_by, Some(ids[1]));
         assert_eq!(old_row.valid_from_unix_nanos, Some(earlier));
         assert_eq!(old_row.valid_to_unix_nanos, Some(later));

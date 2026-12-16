@@ -868,7 +868,7 @@ fn cited_fact(
         "id": null, "quote": quote,
         "predicate": {"base_form": base_form, "definition": definition},
         "roles": roles, "circumstances": [], "polarity": "positive",
-        "modality": "actual", "recurrence": "single", "basis": "stated", "links": [],
+        "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [],
         "time": time, "source": {"who": "unknown creator", "relayed_by": null}
     })
 }
@@ -1096,8 +1096,8 @@ async fn a_subject_named_by_the_composer_projects_statements_in_every_domain_and
     expected.sort();
     assert_eq!(projected, expected);
 
-    // The standup's occurrences are the two schedule facts and the team
-    // having it.
+    // The standup's occurrences are the two schedule facts; the team
+    // "having" its own standup restates a noun phrase and is refused.
     let occurrences = tempfile::tempdir().expect("scratch for the occurrence copy");
     assert_eq!(
         occurrence_ordinals(
@@ -1107,7 +1107,7 @@ async fn a_subject_named_by_the_composer_projects_statements_in_every_domain_and
             memories[0],
             standup
         ),
-        [1, 2, 3]
+        [1, 2]
     );
 }
 
@@ -1182,7 +1182,7 @@ fn value_fact(quote: &str, roles: Value, time: Value) -> Value {
         "id": null, "quote": quote,
         "predicate": {"base_form": "be", "definition": "have a stated value"},
         "roles": roles, "circumstances": [], "polarity": "positive", "modality": "actual",
-        "recurrence": "recurring", "basis": "stated", "links": [], "time": time,
+        "recurrence": "recurring", "property": null, "basis": "stated", "links": [], "time": time,
         "source": {"who": "unknown creator", "relayed_by": null}
     })
 }
@@ -1483,7 +1483,7 @@ fn role_fact(
         "id": null, "quote": memory.trim_end_matches('.'),
         "predicate": {"base_form": base_form, "definition": definition},
         "roles": roles, "circumstances": circumstances, "polarity": "positive",
-        "modality": "actual", "recurrence": "single", "basis": "stated", "links": [],
+        "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [],
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
         "source": {"who": "unknown creator", "relayed_by": null}
     })

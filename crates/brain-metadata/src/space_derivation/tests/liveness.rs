@@ -548,7 +548,9 @@ fn extraction_follows_a_merge_to_the_survivor() {
     input.candidate(AssertionKind::Event, "arrived", &["Alison"]);
     let (applied, _) = input.publish(&db, memory(2), 11);
     assert_eq!(applied.entities()[0], alice);
-    assert_eq!(applied.relations().len(), 1);
+    // The declared employment edge, and the arrival fact's subject linked by
+    // `related_to` to the referents its quote names.
+    assert_eq!(applied.relations().len(), 3);
     let counts = applied.outcome().receipt().counts();
     assert_eq!((counts.statements, counts.dropped), (1, 0));
     let statements = stored(&db, &vocabulary, "works_at");

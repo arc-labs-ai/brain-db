@@ -786,6 +786,8 @@ fn quote_compose_grounds_ordered_roles_and_degrades_an_invalid_time() {
         json!([{"role": "subject", "quote": "Lúna"}, {"role": "object", "quote": "R7"}]);
     relation["time"] =
         json!({"value": "2040-03-10", "precision": "day", "anchor": null, "quote": "2040-03-10"});
+    // A supply dated after the memory's reference time is scheduled, not actual.
+    relation["modality"] = json!("scheduled");
     let mut malformed = relation.clone();
     malformed["time"]["value"] = json!("2040-02-30");
     malformed["time"] = json!(malformed["time"].to_string());
@@ -1482,7 +1484,9 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
     );
     let txn = owner.db.statement_write_txn().unwrap();
     let unpublished = apply_space_derivation_in_txn(&txn, &second, &owner.keys, Lsn(4)).unwrap();
-    assert_eq!(unpublished.relations().len(), 1);
+    // The declared supply edge, and the second fact's subject linked to the
+    // referent its quote names.
+    assert_eq!(unpublished.relations().len(), 2);
     assert_eq!(owner.snapshot(&owner.db.read_txn().unwrap()), original);
     drop(txn);
     assert_eq!(owner.snapshot(&owner.db.read_txn().unwrap()), original);
@@ -1501,15 +1505,41 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
     assert_eq!(rows.key().generation().get(), 2);
     assert_eq!(rows.assertions().len(), 2);
     assert_eq!(owner.snapshot(&before), original);
-    let [relation_id] = published.1.as_slice() else {
-        panic!("expected one canonical relation");
+    let mut published_relations = published.1.clone();
+    let mut applied_relations = applied.relations().to_vec();
+    published_relations.sort();
+    applied_relations.sort();
+    assert_eq!(applied_relations, published_relations);
+    let declared: Vec<_> = published
+        .1
+        .iter()
+        .map(|id| relation_get(&after, *id).unwrap().unwrap())
+        .filter(|relation| relation.open_label.is_none())
+        .collect();
+    let [relation] = declared.as_slice() else {
+        panic!("expected one declared relation: {declared:?}");
     };
-    assert_eq!(applied.relations(), &[*relation_id]);
+    let related: Vec<_> = published
+        .1
+        .iter()
+        .map(|id| relation_get(&after, *id).unwrap().unwrap())
+        .filter_map(|relation| relation.open_label)
+        .map(|label| {
+            let role = label.role.expect("a projected edge names its role");
+            (role.slot(), role.name().map(str::to_owned))
+        })
+        .collect();
+    assert_eq!(
+        related,
+        [(
+            brain_core::nodes::relation::GenericRelationSlot::Qualifier,
+            Some("referent".to_owned())
+        )]
+    );
     assert!(detected_only
         .entities()
         .iter()
         .all(|id| applied.entities().contains(id)));
-    let relation = relation_get(&after, *relation_id).unwrap().unwrap();
     let [from, to] = rows.assertions()[0].roles() else {
         panic!("expected two entity endpoints");
     };

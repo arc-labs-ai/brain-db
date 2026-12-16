@@ -305,7 +305,10 @@ fn derive(malformed: bool, organized: bool) -> Published {
         TURN,
         brain_extractors::framework::assertion_stages::MemoryOrigin {
             source: None,
-            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            // Recorded 2026-12-16; the turn's 2024 event is before it.
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(
+                1_797_415_200_000_000_000,
+            ),
         },
         &findings,
         schema,
@@ -482,10 +485,21 @@ fn question_and_relationship_evidence() {
         organized.applied.outcome().receipt().counts().statements,
         baseline.applied.outcome().receipt().counts().statements + 1
     );
-    assert!(baseline.relations.is_empty());
-    assert_eq!(organized.relations.len(), 1);
+    // Every relation beyond the declared one is a labelled `related_to` link
+    // of a fact's subject.
+    let declared = |published: &Published| {
+        published
+            .relations
+            .iter()
+            .filter(|relation| relation.open_label.is_none())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert!(declared(&baseline).is_empty());
+    let organized_declared = declared(&organized);
+    assert_eq!(organized_declared.len(), 1);
     assert!(organized.rows.assertions().len() > baseline.rows.assertions().len());
-    let edge = &organized.relations[0];
+    let edge = &organized_declared[0];
     assert_eq!(organized.entity_names[&edge.from_entity].0, "Alice");
     assert_eq!(organized.entity_names[&edge.to_entity].0, "Atlas");
     assert_eq!(edge.polarity, Polarity::Affirmed);
