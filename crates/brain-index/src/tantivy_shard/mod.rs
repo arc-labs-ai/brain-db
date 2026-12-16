@@ -427,30 +427,8 @@ pub fn memory_text_schema() -> Schema {
     sb.build()
 }
 
-/// Maximum UTF-8 length of an indexed speaker name.
-pub const MAX_SPEAKER_BYTES: usize = 256;
-
-/// Normalize a speaker name for exact lexical matching.
-pub fn normalize_speaker_name(name: &str) -> String {
-    let folded = fold_speaker_text(name);
-    for article in ["the ", "a ", "an ", "this ", "that "] {
-        if let Some(name) = folded.strip_prefix(article) {
-            return name.to_owned();
-        }
-    }
-    folded
-}
-
-fn fold_speaker_text(text: &str) -> String {
-    use unicode_normalization::UnicodeNormalization;
-
-    text.nfc()
-        .collect::<String>()
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
+use brain_core::nodes::source_context::fold_speaker_text;
+pub use brain_core::nodes::source_context::{normalize_speaker_name, MAX_SPEAKER_BYTES};
 
 /// A cue with its original word order, folded for exact speaker lookup.
 #[derive(Default)]

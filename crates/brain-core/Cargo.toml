@@ -15,6 +15,8 @@ uuid.workspace = true
 serde.workspace = true
 # SmallVec for inline evidence storage (≤ 8 entries) on Statement.
 smallvec.workspace = true
+# Creator names fold to NFC before exact matching.
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

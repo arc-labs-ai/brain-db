@@ -330,9 +330,6 @@ impl<'a> InspectArtifactSource<'a> {
             brain_metadata::MAX_OCCURRENCE_LOOKUP,
         )
         .map_err(inspect_storage)?;
-        let seeds =
-            brain_metadata::occurrence_seeds(self.txn, id, brain_metadata::MAX_OCCURRENCE_RECORDS)
-                .map_err(inspect_storage)?;
         for document_id in documents {
             let Some(document) = brain_metadata::read_derived_search_document(
                 self.txn,
@@ -380,17 +377,10 @@ impl<'a> InspectArtifactSource<'a> {
                         sample.record(Occurrences, occurrences, row);
                         continue;
                     }
-                    let seed = seeds.iter().find(|seed| seed.evidence == document.span());
-                    let row = match (seed, proof, span) {
-                        (_, _, None) => Err(MissingCitation),
-                        (Some(seed), Some(proof), Some(span)) => {
-                            self.occurrence(seed, Some(proof), span, created_at, sample)?
-                        }
-                        (Some(seed), None, Some(span)) if event.is_none() => {
-                            self.occurrence(seed, None, span, created_at, sample)?
-                        }
-                        (_, None, _) if !events.complete => Err(WorkLimit),
-                        (_, None, _) if event.is_some() => Err(NotLive),
+                    let row = match (proof, span) {
+                        (_, None) => Err(MissingCitation),
+                        (None, _) if !events.complete => Err(WorkLimit),
+                        (None, _) if event.is_some() => Err(NotLive),
                         _ => Err(Unresolved),
                     };
                     sample.record(Occurrences, occurrences, row);
@@ -579,110 +569,6 @@ impl<'a> InspectArtifactSource<'a> {
         }))
     }
 
-    fn occurrence(
-        &self,
-        seed: &brain_metadata::OccurrenceSeed,
-        proof: Option<&EventPosting>,
-        citation: TraceCitation,
-        created_at: Option<&CreatedAt>,
-        sample: &mut InspectSample,
-    ) -> Result<Result<InspectOccurrence, InspectSieveReason>, OpError> {
-        use brain_metadata::{OccurrenceKind, OccurrenceRole};
-        use InspectSieveReason::*;
-
-        let source = self.row.memory_id();
-        if seed.canonical.source != source {
-            let Some(canonical) = inspect_live_row(self.txn, self.scope, seed.canonical.source)?
-            else {
-                return Ok(Err(NotLive));
-            };
-            if canonical.subject() != self.row.subject() {
-                return Ok(Err(NotVisible));
-            }
-            let text = brain_metadata::TextReader::open(self.txn, Some(self.keys), self.scope)
-                .and_then(|reader| reader.get_string_of_row(&canonical))
-                .map_err(inspect_storage)?;
-            let seeds = brain_metadata::occurrence_seeds(
-                self.txn,
-                seed.canonical.source,
-                brain_metadata::MAX_OCCURRENCE_RECORDS,
-            )
-            .map_err(inspect_storage)?;
-            if !seeds.iter().any(|prior| {
-                prior.local_id == seed.canonical.local_id
-                    && text.as_deref().is_some_and(|text| {
-                        prior
-                            .evidence
-                            .in_memory(seed.canonical.source, text)
-                            .is_some()
-                    })
-            }) {
-                return Ok(Err(MissingCitation));
-            }
-        }
-        let mut mentions = TraceSection::default();
-        for cited in &seed.roles {
-            let Some(span) = cited.span.in_memory(source, self.text) else {
-                sample.omit(InspectProjection::Occurrences, MissingCitation, 1);
-                continue;
-            };
-            let role = match cited.role {
-                OccurrenceRole::Actor => InspectOccurrenceRole::Actor,
-                OccurrenceRole::Participant => InspectOccurrenceRole::Participant,
-                OccurrenceRole::Experiencer => InspectOccurrenceRole::Experiencer,
-                OccurrenceRole::Recipient => InspectOccurrenceRole::Recipient,
-                OccurrenceRole::Patient => InspectOccurrenceRole::Patient,
-                OccurrenceRole::Theme => InspectOccurrenceRole::Theme,
-                OccurrenceRole::Origin => InspectOccurrenceRole::Origin,
-                OccurrenceRole::Destination => InspectOccurrenceRole::Destination,
-                OccurrenceRole::Beneficiary => InspectOccurrenceRole::Beneficiary,
-                OccurrenceRole::Instrument => InspectOccurrenceRole::Instrument,
-                OccurrenceRole::Place => InspectOccurrenceRole::Place,
-                OccurrenceRole::Occasion => InspectOccurrenceRole::Occasion,
-            };
-            let mention = if mentions.rows.len() < TRACE_MAX_ROW_WITNESSES {
-                Ok(InspectMention {
-                    entity_id: cited.entity.to_bytes(),
-                    role,
-                    span: crate::memory_artifact::citation(span).span,
-                    extractor_id: None,
-                })
-            } else {
-                Err(RowLimit)
-            };
-            sample.record(InspectProjection::Occurrences, &mut mentions, mention);
-        }
-        let mut event_time = None;
-        let mut predicate_id = None;
-        if let Some(proof) = proof {
-            if let Some(reason) = self.occurrence_proof_refusal(proof, citation)? {
-                return Ok(Err(reason));
-            }
-            predicate_id = Some(proof.predicate().raw());
-            event_time = self.occurrence_time(proof)?;
-        }
-        Ok(Ok(InspectOccurrence {
-            citation,
-            local_id: seed.local_id,
-            canonical_id: TraceOccurrenceId {
-                memory_id: seed.canonical.source.raw(),
-                local_id: seed.canonical.local_id,
-            },
-            event_id: proof.map(|proof| proof.event_id().to_bytes()),
-            kind: match seed.kind {
-                OccurrenceKind::Occurrence => InspectOccurrenceKind::Occurrence,
-                OccurrenceKind::State => InspectOccurrenceKind::State,
-                OccurrenceKind::Preference => InspectOccurrenceKind::Preference,
-                OccurrenceKind::Plan => InspectOccurrenceKind::Plan,
-                OccurrenceKind::Attribute => InspectOccurrenceKind::Attribute,
-            },
-            predicate_id,
-            created_at: created_at.map(Into::into),
-            promoted_assertion: event_time,
-            mentions: (mentions.observed != 0).then_some(mentions),
-        }))
-    }
-
     fn occurrence_proof_refusal(
         &self,
         proof: &EventPosting,
@@ -706,19 +592,6 @@ impl<'a> InspectArtifactSource<'a> {
                 && span.end() == citation.span.end()
         });
         Ok((!cited).then_some(InspectSieveReason::MissingCitation))
-    }
-
-    fn occurrence_time(
-        &self,
-        proof: &EventPosting,
-    ) -> Result<Option<PromotedAssertionView>, OpError> {
-        let Some(time) = proof.assertion_time() else {
-            return Ok(None);
-        };
-        let id = time
-            .assertion_id(self.row.memory_id())
-            .map_err(inspect_storage)?;
-        project_promoted_assertion(id, time, Some(self.text)).map(Some)
     }
 
     fn neighbours(
@@ -897,7 +770,7 @@ impl<'a> InspectArtifactSource<'a> {
             None => Err(InspectSieveReason::WorkLimit),
         };
         if let Some(creator) = source_context.and_then(SourceContext::creator) {
-            let digest = key.speaker_digest(creator.name());
+            let digest = key.speaker_digest(&creator.lookup_name());
             let row = frequency(digest.as_bytes()).map(|count| InspectPostingMembership {
                 backend: TraceReadBackend::NativePostings,
                 key: InspectPostingKey::Speaker,

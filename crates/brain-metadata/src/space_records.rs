@@ -183,15 +183,15 @@ impl<'a> LexicalIndexing<'a> {
         space_id: SpaceId,
         memory_id: MemoryId,
         text: &str,
-        speaker: Option<&str>,
+        creator: Option<&brain_core::nodes::SourceIdentity>,
     ) -> Result<(), LexicalPostingsError> {
         let key = ensure_lexical_key(wtxn, Some(self.keys), namespace_id, space_id)?;
         let mut terms = Vec::new();
         self.analyzer.terms(text, &mut terms);
         let digests: Vec<TermDigest> = terms.iter().map(|t| key.digest(t)).collect();
         insert_terms(wtxn, memory_id, &digests)?;
-        if let Some(speaker) = speaker {
-            insert_speaker(wtxn, memory_id, key.speaker_digest(speaker))?;
+        if let Some(creator) = creator {
+            insert_speaker(wtxn, memory_id, key.speaker_digest(&creator.lookup_name()))?;
         }
         Ok(())
     }

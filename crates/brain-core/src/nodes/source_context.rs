@@ -29,6 +29,43 @@ impl SourceIdentity {
     pub fn name(&self) -> &str {
         &self.0
     }
+
+    /// The exact-match form every creator index files and every lookup probes.
+    #[must_use]
+    pub fn lookup_name(&self) -> String {
+        normalize_speaker_name(&self.0)
+    }
+}
+
+/// Maximum UTF-8 length of an indexed creator name.
+pub const MAX_SPEAKER_BYTES: usize = 256;
+
+/// The exact-match form of a creator name: the folded spelling without a
+/// leading article. Writers and readers of creator postings both use it, so a
+/// name matches under any case, composition or spacing.
+#[must_use]
+pub fn normalize_speaker_name(name: &str) -> String {
+    let folded = fold_speaker_text(name);
+    for article in ["the ", "a ", "an ", "this ", "that "] {
+        if let Some(name) = folded.strip_prefix(article) {
+            return name.to_owned();
+        }
+    }
+    folded
+}
+
+/// Unicode NFC, lower case and single spaces: the fold applied to creator
+/// names and to the cue words probed against them.
+#[must_use]
+pub fn fold_speaker_text(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+
+    text.nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl TryFrom<String> for SourceIdentity {
@@ -218,4 +255,18 @@ fn alphabetic(part: &str, min: usize, max: usize) -> bool {
 
 fn alphanumeric(part: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+#[cfg(test)]
+mod creator_lookup_tests {
+    use super::{normalize_speaker_name, SourceIdentity};
+
+    #[test]
+    fn creator_lookup_name_ignores_case_composition_and_spacing() {
+        let creator = SourceIdentity::new("Álice  Quinn".into()).expect("valid creator");
+        for spelling in ["álice quinn", "ÁLICE Quinn", "A\u{301}lice   quinn"] {
+            assert_eq!(normalize_speaker_name(spelling), creator.lookup_name());
+        }
+        assert_eq!(creator.lookup_name(), "álice quinn");
+    }
 }

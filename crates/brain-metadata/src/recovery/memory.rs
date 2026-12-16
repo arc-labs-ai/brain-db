@@ -2791,7 +2791,7 @@ impl MetadataDb {
                     scope.space(),
                     memory_id,
                     text,
-                    creator.map(|creator| creator.name()),
+                    creator,
                 )
                 .map_err(lexical_replay_error)?;
         }
