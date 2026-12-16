@@ -718,9 +718,10 @@ async fn subscribe_settled_matches_space_status() {
         member: failure.member,
         stage,
         cause,
+        at_unix_nanos: None,
+        memory_id: None,
     };
-    assert_eq!(status.first_failure, Some(detail.clone()));
-    assert_eq!(status.latest_failure, Some(detail));
+    assert_failure_details(&status, &detail);
     events.quiet().await;
     events.unsubscribe(stream, Some(failure.cursor)).await;
     drop((reader, events));
@@ -792,6 +793,136 @@ async fn subscribe_settled_matches_space_status() {
     events.unsubscribe(stream, Some(settled.cursor)).await;
     drop((reader, events));
     server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn space_status_reports_failure_time_and_memory_id() {
+    const FAILED_AT: u64 = 1_766_000_000_000_000_123;
+    const MEMORY_ID: u128 = 1 << 64;
+    let write_memories =
+        redb::TableDefinition::<(u64, u32), [u8; 16]>::new("__space_settlement_write_memories");
+    let memory_writes =
+        redb::TableDefinition::<[u8; 16], (u64, u32)>::new("__space_settlement_memory_writes");
+    let pipelines = redb::TableDefinition::<(u64, u32), &[u8]>::new("__settlement_pipelines");
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let server = start_with_real_keystore(dir.path()).await;
+    create(&server, &[TARGET]).await;
+    server.stop().await;
+    let root = WriteKey::new(1, 0);
+    let root_key = (root.lsn(), root.member());
+    let obligation = Obligation::new(Stage::Extraction, [1; 16], 1);
+    let (_, db) = recorded_space(dir.path());
+    let txn = db.write_txn().expect("failure fixture transaction");
+    transition(
+        &txn,
+        root,
+        root,
+        ProgressChange::Accept {
+            obligations: vec![obligation],
+        },
+    );
+    transition(
+        &txn,
+        root,
+        WriteKey::new(2, 0),
+        ProgressChange::Start(obligation),
+    );
+    apply_transition(
+        &txn,
+        Transition::new(
+            WriteKey::new(3, 0),
+            root,
+            ProgressChange::Fail {
+                obligation,
+                cause: FailureCause::RetryExhausted,
+            },
+        )
+        .with_event_time(FAILED_AT),
+    )
+    .expect("persist timed failure");
+    txn.open_table(write_memories)
+        .expect("open write identities")
+        .insert(root_key, MEMORY_ID.to_be_bytes())
+        .expect("seed write identity");
+    txn.open_table(memory_writes)
+        .expect("open memory identities")
+        .insert(MEMORY_ID.to_be_bytes(), root_key)
+        .expect("seed reverse identity");
+    txn.commit().expect("commit failed attempt");
+    drop(db);
+
+    let server = start_with_real_keystore(dir.path()).await;
+    let mut reader = Peer::direct(&server, TARGET, bits::RECALL).await;
+    let status = reader.status(None).await;
+    assert_eq!(status.failed_writes, 1);
+    assert!(!status.settled);
+    let detail = SpaceStatusFailure {
+        write_lsn: root.lsn(),
+        member: root.member(),
+        stage: LifecycleStage::Extraction,
+        cause: brain_protocol::LifecycleFailureCause::RetryExhausted,
+        at_unix_nanos: Some(FAILED_AT),
+        memory_id: Some(MEMORY_ID),
+    };
+    assert_failure_details(&status, &detail);
+    drop(reader);
+    server.stop().await;
+
+    let (_, db) = recorded_space(dir.path());
+    let txn = db.write_txn().expect("forget fixture transaction");
+    brain_metadata::remove_memory_write_identity(&txn, MEMORY_ID.into())
+        .expect("remove forgotten memory identity");
+    txn.commit().expect("commit forgotten memory identity");
+    drop(db);
+
+    let server = start_with_real_keystore(dir.path()).await;
+    let mut reader = Peer::direct(&server, TARGET, bits::RECALL).await;
+    assert_failure_details(
+        &reader.status(None).await,
+        &SpaceStatusFailure {
+            memory_id: None,
+            ..detail.clone()
+        },
+    );
+    drop(reader);
+    server.stop().await;
+
+    let (_, db) = recorded_space(dir.path());
+    let txn = db
+        .write_txn()
+        .expect("missing pipeline fixture transaction");
+    txn.open_table(write_memories)
+        .expect("open write identities")
+        .insert(root_key, MEMORY_ID.to_be_bytes())
+        .expect("restore write identity");
+    txn.open_table(memory_writes)
+        .expect("open memory identities")
+        .insert(MEMORY_ID.to_be_bytes(), root_key)
+        .expect("restore reverse identity");
+    txn.open_table(pipelines)
+        .expect("open pipelines")
+        .remove(root_key)
+        .expect("remove pipeline")
+        .expect("failed pipeline exists");
+    txn.commit().expect("commit missing pipeline");
+    drop(db);
+
+    let server = start_with_real_keystore(dir.path()).await;
+    let mut reader = Peer::direct(&server, TARGET, bits::RECALL).await;
+    assert_failure_details(
+        &reader.status(None).await,
+        &SpaceStatusFailure {
+            at_unix_nanos: None,
+            ..detail
+        },
+    );
+    drop(reader);
+    server.stop().await;
+}
+
+fn assert_failure_details(status: &SpaceStatusResponse, expected: &SpaceStatusFailure) {
+    assert_eq!(status.first_failure.as_ref(), Some(expected));
+    assert_eq!(status.latest_failure.as_ref(), Some(expected));
 }
 
 async fn read_attempt(

@@ -544,12 +544,16 @@ mod tests {
                 member: u32::MAX,
                 stage: LifecycleStage::StatementVectors,
                 cause: LifecycleFailureCause::RetryExhausted,
+                at_unix_nanos: None,
+                memory_id: None,
             }),
             latest_failure: Some(SpaceStatusFailure {
                 write_lsn: u64::MAX,
                 member: 24,
                 stage: LifecycleStage::LexicalPublication,
                 cause: LifecycleFailureCause::PublicationFailed,
+                at_unix_nanos: None,
+                memory_id: None,
             }),
         };
         let status_opcode = Opcode::from_u16(0x00e0).expect("status response opcode");

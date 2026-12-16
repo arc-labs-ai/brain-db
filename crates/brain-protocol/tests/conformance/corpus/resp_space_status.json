@@ -76,8 +76,20 @@
     "statement_vectors_in_flight": 1,
     "auto_edges_pending": 0,
     "temporal_edges_pending": 0,
-    "failed_writes": 0,
-    "first_failure": null,
-    "latest_failure": null
+    "failed_writes": 2,
+    "first_failure": {
+      "write_lsn": 41,
+      "member": 0,
+      "stage": 0,
+      "cause": 1,
+      "at_unix_nanos": 1766000000000000123,
+      "memory_id": 18446744073709551616
+    },
+    "latest_failure": {
+      "write_lsn": 42,
+      "member": 1,
+      "stage": 6,
+      "cause": 2
+    }
   }
 }

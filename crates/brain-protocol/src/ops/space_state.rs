@@ -52,6 +52,10 @@ pub struct SpaceStatusFailure {
     pub member: u32,
     pub stage: LifecycleStage,
     pub cause: LifecycleFailureCause,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_unix_nanos: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_id: Option<u128>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

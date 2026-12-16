@@ -232,6 +232,46 @@ struct FailureRow {
     failure: Failure,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StatusFailure {
+    failure: Failure,
+    at_unix_nanos: Option<u64>,
+    memory_id: Option<brain_core::MemoryId>,
+}
+
+impl StatusFailure {
+    pub fn failure(self) -> Failure {
+        self.failure
+    }
+
+    pub fn at_unix_nanos(self) -> Option<u64> {
+        self.at_unix_nanos
+    }
+
+    pub fn memory_id(self) -> Option<brain_core::MemoryId> {
+        self.memory_id
+    }
+}
+
+impl FailureRow {
+    fn status(self, txn: &ReadTransaction) -> Result<StatusFailure, SettlementError> {
+        let failure = self.failure;
+        let at_unix_nanos = read_pipeline(txn, failure.write)?
+            .filter(|pipeline| pipeline.failure() == Some(failure))
+            .and_then(|pipeline| pipeline.stages[failure.stage.index()])
+            .filter(|stage| {
+                stage.attempt == self.attempt
+                    && stage.state == PipelineStageState::Failed(failure.cause)
+            })
+            .and_then(PipelineStage::at_unix_nanos);
+        Ok(StatusFailure {
+            failure,
+            at_unix_nanos,
+            memory_id: failure.write.memory_id(txn)?,
+        })
+    }
+}
+
 pub enum ProgressChange {
     Accept {
         obligations: Vec<Obligation>,
@@ -626,8 +666,8 @@ impl StageCounts {
 pub struct SpaceSettlement {
     summary: Summary,
     settled_through_lsn: u64,
-    first_failure: Option<Failure>,
-    latest_failure: Option<Failure>,
+    first_failure: Option<FailureRow>,
+    latest_failure: Option<FailureRow>,
 }
 
 impl SpaceSettlement {
@@ -760,11 +800,34 @@ impl SpaceSettlement {
     }
 
     pub fn first_failure(&self) -> Option<Failure> {
-        self.first_failure
+        self.first_failure.map(|row| row.failure)
     }
 
     pub fn latest_failure(&self) -> Option<Failure> {
-        self.latest_failure
+        self.latest_failure.map(|row| row.failure)
+    }
+
+    pub fn failure_details(
+        &self,
+        txn: &ReadTransaction,
+    ) -> Result<(Option<StatusFailure>, Option<StatusFailure>), SettlementError> {
+        self.resolve_failure_details(|row| row.status(txn))
+    }
+
+    fn resolve_failure_details(
+        &self,
+        mut resolve: impl FnMut(FailureRow) -> Result<StatusFailure, SettlementError>,
+    ) -> Result<(Option<StatusFailure>, Option<StatusFailure>), SettlementError> {
+        let first = self.first_failure.map(&mut resolve).transpose()?;
+        let latest = match (self.first_failure, self.latest_failure) {
+            (Some(first_row), Some(latest_row))
+                if first_row.failure.write == latest_row.failure.write =>
+            {
+                first
+            }
+            (_, latest) => latest.map(resolve).transpose()?,
+        };
+        Ok((first, latest))
     }
 
     pub fn event_tail(&self) -> u64 {
@@ -891,20 +954,20 @@ pub fn read_status(txn: &ReadTransaction) -> Result<SpaceSettlement, SettlementE
     let failure_order = txn.open_table(FAILURE_ORDER)?;
     let first_failure = failed
         .first()?
-        .map(|(_, row)| decode_failure(row.value()).map(|row| row.failure))
+        .map(|(_, row)| decode_failure(row.value()))
         .transpose()?;
     let latest_failure = match failure_order.last()? {
         Some((key, _)) => {
             let (_, root) = key.value();
             let row = failed.get(root)?.ok_or(SettlementError::Inconsistent)?;
-            Some(decode_failure(row.value())?.failure)
+            Some(decode_failure(row.value())?)
         }
         None => None,
     };
     let earliest_pending = pending.first()?.map(|(key, _)| key.value().0);
     let earliest_blocking = earliest_pending
         .into_iter()
-        .chain(first_failure.map(|failure| failure.write.lsn))
+        .chain(first_failure.map(|row| row.failure.write.lsn))
         .min();
     let accepted = summary.accepted.map_or(0, WriteKey::lsn);
     let settled_through_lsn = match earliest_blocking {
@@ -1689,6 +1752,59 @@ mod tests {
         }
         txn.commit().unwrap();
         db
+    }
+
+    #[test]
+    fn status_failure_detail_lookup_count_is_independent_of_ledger_size() {
+        for (size, expected_resolutions) in [(1, 1), (2, 2), (128, 2)] {
+            let db = generation();
+            let txn = db.begin_write().unwrap();
+            let obligation = Obligation::new(Stage::Extraction, [1; 16], 1);
+            let cause = FailureCause::PermanentProviderFailure;
+            let root = |index| WriteKey::new(3 * index + 1, 0);
+            for index in 0..size {
+                let write = root(index);
+                for (offset, change) in [
+                    (
+                        0,
+                        ProgressChange::Accept {
+                            obligations: vec![obligation],
+                        },
+                    ),
+                    (1, ProgressChange::Start(obligation)),
+                    (2, ProgressChange::Fail { obligation, cause }),
+                ] {
+                    let operation = WriteKey::new(write.lsn() + offset, 0);
+                    apply_transition(
+                        &txn,
+                        Transition::new(operation, write, change)
+                            .with_event_time(100 + operation.lsn()),
+                    )
+                    .unwrap();
+                }
+            }
+            txn.commit().unwrap();
+
+            let txn = db.begin_read().unwrap();
+            let status = read_status(&txn).unwrap();
+            assert_eq!(status.failed_writes(), size);
+            let mut resolutions = 0;
+            let (first, latest) = status
+                .resolve_failure_details(|row| {
+                    resolutions += 1;
+                    row.status(&txn)
+                })
+                .unwrap();
+            assert_eq!(resolutions, expected_resolutions);
+            if size == 1 {
+                assert_eq!(first, latest);
+            }
+            for (detail, write) in [(first, root(0)), (latest, root(size - 1))] {
+                let detail = detail.unwrap();
+                assert_eq!(detail.failure().write(), write);
+                assert_eq!(detail.at_unix_nanos(), Some(102 + write.lsn()));
+            }
+        }
     }
 
     #[test]

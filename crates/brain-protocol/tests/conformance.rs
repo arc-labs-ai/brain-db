@@ -29,7 +29,10 @@
 //! built and encoded twice and the bytes are compared, so any nondeterministic
 //! field ordering surfaces as a failure rather than being papered over.
 
-use brain_protocol::{ExtractionMode, MemoryLifecycleWire, MemoryPipelineWire, MemoryRowCounts};
+use brain_protocol::{
+    ExtractionMode, LifecycleFailureCause, LifecycleStage, MemoryLifecycleWire, MemoryPipelineWire,
+    MemoryRowCounts,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -2696,9 +2699,23 @@ fn corpus() -> Vec<Case> {
         statement_vectors_in_flight: 1,
         auto_edges_pending: 0,
         temporal_edges_pending: 0,
-        failed_writes: 0,
-        first_failure: None,
-        latest_failure: None,
+        failed_writes: 2,
+        first_failure: Some(brain_protocol::ops::space_state::SpaceStatusFailure {
+            write_lsn: 41,
+            member: 0,
+            stage: LifecycleStage::Extraction,
+            cause: LifecycleFailureCause::RetryExhausted,
+            at_unix_nanos: Some(1_766_000_000_000_000_123),
+            memory_id: Some(1_u128 << 64),
+        }),
+        latest_failure: Some(brain_protocol::ops::space_state::SpaceStatusFailure {
+            write_lsn: 42,
+            member: 1,
+            stage: LifecycleStage::TemporalEdges,
+            cause: LifecycleFailureCause::PublicationFailed,
+            at_unix_nanos: None,
+            memory_id: None,
+        }),
     };
     cases.push(resp_case(
         "resp_space_status",
