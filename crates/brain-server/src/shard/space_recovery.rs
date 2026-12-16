@@ -6013,18 +6013,52 @@ mod tests {
     }
 
     mod derivation {
-        use brain_core::{ExtractorId, StatementId, StatementKind};
-        use brain_metadata::{
-            apply_space_derivation_in_txn, DerivationSettlement, DerivedGraph, DerivedNode,
-            DerivedObject, DerivedStatement, EntityKeys, QualifiedName, SpaceDerivationOutcome,
-            SpaceDerivationReceipt,
+        use brain_core::nodes::assertion_derivation::{
+            AssertionCandidate, AssertionCandidateParts, CandidateEntity, CandidateEntityRef,
+            CandidateOutcome, CandidatePredicate, CandidateRole, CandidateSlot, CitationRef,
+            ComposeLimits, ComposedAssertions, ComposedCandidate, DerivationAttemptContext,
+            DerivationGeneration, DerivationKey, DetectedMatch, DetectedSpans,
         };
-        use brain_storage::wal::payload::SpaceDerivationEntry;
+        use brain_core::nodes::{
+            AssertionKind, AssertionPredicate, Modality, Polarity, PredicateResolution, Recurrence,
+            StructuralSlot,
+        };
+        use brain_core::time::Span;
+        use brain_metadata::schema::declared::{ActiveVocabulary, PredicateMatch};
+        use brain_metadata::space_schema::{
+            apply_schema_activation, prepare_schema_activation, SchemaSnapshotLimits,
+            SpaceSchemaDecls, SpaceSchemaMode, SpaceSchemaOrigin, SpaceSchemaPreparation,
+            SpaceSchemaRequest,
+        };
+        use brain_metadata::system_schema::system_declarations;
+        use brain_metadata::{
+            apply_space_derivation_in_txn, AdmissionInput, DerivationSettlement, EntityKeys,
+            SpaceDerivationOutcome, SpaceDerivationReceipt,
+        };
+        use brain_protocol::schema::{parse_schema, validator::validate_composed};
+        use brain_storage::wal::payload::{SpaceDerivationEntry, SpaceSchemaPayload};
 
         use super::*;
 
         const DERIVED_AT: u64 = 40;
-        const DERIVATION_LSN: Lsn = Lsn(2);
+        const SCHEMA_LSN: Lsn = Lsn(2);
+        const DERIVATION_LSN: Lsn = Lsn(3);
+        const MEETING_TEXT: &str = "Ada met Grace at a meeting and again at a different meeting";
+        const MEETING_SCHEMA: &str = r#"
+namespace acme
+
+define entity_type Person {}
+
+define label_group people {
+    kind: Entity
+    labels: [attendee: "attendee" -> acme:Person]
+}
+define predicate met {
+    kind: Event
+    subject: Entity<acme:Person>
+    object: Value<text>
+}
+"#;
 
         /// Runs `f` against the target generation's records and entity keys.
         fn with_generation<T>(
@@ -6060,54 +6094,238 @@ mod tests {
             f(identity, &db, &keys)
         }
 
-        fn derivation(fixture: &Fixture, identity: SpaceIdentity, text: &str) -> SpaceDerivation {
-            let statement = DerivedStatement::new(
-                StatementId::from_bytes([0x52; 16]),
-                StatementKind::Event,
-                DerivedNode::Memory,
-                QualifiedName::parse("replay:met").unwrap(),
-                DerivedObject::Text(text.into()),
-                0.7,
-                ExtractorId::from(3),
-                false,
-                Some(30),
+        /// The generation's identity.
+        fn identity_of(fixture: &Fixture) -> SpaceIdentity {
+            with_generation(fixture, |identity, _, _| identity)
+        }
+
+        /// Activates a schema declaring `acme:met` between a person and a text,
+        /// as its SPACE_SCHEMA record at `SCHEMA_LSN` would.
+        fn declare_meeting_schema(fixture: &Fixture) {
+            let system = system_declarations().unwrap();
+            let declarations = SpaceSchemaDecls::from_schema(
+                validate_composed(
+                    &parse_schema(MEETING_SCHEMA).unwrap(),
+                    system.schema().as_schema(),
+                )
+                .unwrap(),
             )
             .unwrap();
+            with_generation(fixture, |identity, db, _| {
+                let request = SpaceSchemaRequest::new(
+                    SpaceSchemaOrigin {
+                        identity,
+                        namespace: fixture.namespace,
+                        request_id: RequestId::from([0x81; 16]),
+                        request_digest: [0x82; 32],
+                        at_unix_nanos: 30,
+                    },
+                    SpaceSchemaMode::Merge(declarations),
+                    1,
+                )
+                .unwrap();
+                let txn = db.statement_write_txn().unwrap();
+                let SpaceSchemaPreparation::Ready(prepared) = prepare_schema_activation(
+                    &txn,
+                    &request,
+                    SchemaSnapshotLimits::EMBEDDED,
+                    Lsn(1),
+                )
+                .unwrap() else {
+                    panic!("expected an uncommitted schema");
+                };
+                drop(txn);
+                let record = SpaceSchemaPayload::decode(&prepared.into_record().encode()).unwrap();
+                apply_schema_activation(
+                    db.statement_write_txn().unwrap(),
+                    &record,
+                    SCHEMA_LSN,
+                    SchemaSnapshotLimits::EMBEDDED,
+                )
+                .unwrap();
+            });
+        }
+
+        fn quote(text: &str, quoted: &str) -> Span {
+            let start = text.find(quoted).unwrap();
+            Span::new(
+                start.try_into().unwrap(),
+                (start + quoted.len()).try_into().unwrap(),
+            )
+            .unwrap()
+        }
+
+        /// The memory's extraction: Ada `met` the quoted `object`, admitted
+        /// as an assertion set under the declared schema. Preparation reads
+        /// the generation and writes nothing.
+        fn derivation(fixture: &Fixture, object: &str) -> SpaceDerivation {
+            let memory = fixture.memory();
+            with_generation(fixture, |identity, db, keys| {
+                let scope = RowScope::new(fixture.namespace, identity.space());
+                let read = db.read_txn().unwrap();
+                let source = read
+                    .open_table(MEMORIES_TABLE)
+                    .unwrap()
+                    .get(memory.to_be_bytes())
+                    .unwrap()
+                    .unwrap()
+                    .value();
+                let vocabulary = ActiveVocabulary::read_exact(
+                    &read,
+                    scope,
+                    identity,
+                    SchemaSnapshotLimits::EMBEDDED,
+                )
+                .unwrap();
+                drop(read);
+                let labels = vocabulary.detection_labels();
+                let person = labels
+                    .groups()
+                    .iter()
+                    .flat_map(|group| &group.labels)
+                    .find(|label| &*label.key == "attendee")
+                    .unwrap()
+                    .id;
+                let findings = DetectedSpans::new(
+                    vec![DetectedMatch {
+                        label: person,
+                        span: quote(MEETING_TEXT, "Ada"),
+                        score: 0.9,
+                    }],
+                    labels,
+                    MEETING_TEXT,
+                    1,
+                )
+                .unwrap();
+                let PredicateMatch::Declared { definition, .. } =
+                    vocabulary.resolve_predicate("met")
+                else {
+                    panic!("the schema declares met");
+                };
+                let predicate = quote(MEETING_TEXT, "met");
+                let candidate = AssertionCandidate::new(AssertionCandidateParts {
+                    id: 1,
+                    text: MEETING_TEXT.into(),
+                    span: CitationRef::Text(quote(MEETING_TEXT, MEETING_TEXT)),
+                    predicate: Some(CandidatePredicate {
+                        sense: AssertionPredicate::new(
+                            "met".into(),
+                            "a meeting between people".into(),
+                            Some("met".into()),
+                            Some(predicate),
+                            "en".into(),
+                            PredicateResolution::Declared(definition.id),
+                            MEETING_TEXT,
+                        )
+                        .unwrap(),
+                        citation: Some(CitationRef::Text(predicate)),
+                    }),
+                    kind: AssertionKind::Event,
+                    roles: vec![
+                        CandidateRole::Slot {
+                            slot: StructuralSlot::Subject,
+                            value: CandidateSlot::Entity(CandidateEntity::new(
+                                CandidateEntityRef::Finding(findings.as_slice()[0].id),
+                                None,
+                                false,
+                            )),
+                        },
+                        CandidateRole::Slot {
+                            slot: StructuralSlot::Object,
+                            value: CandidateSlot::Literal {
+                                citation: brain_core::nodes::assertion_derivation::CandidateCitation::Quote(
+                                    CitationRef::Text(quote(MEETING_TEXT, object)),
+                                ),
+                                text: object.into(),
+                            },
+                        },
+                    ],
+                    circumstances: Vec::new(),
+                    polarity: Polarity::Positive,
+                    modality: Modality::Actual,
+                    recurrence: Recurrence::Single,
+                    attribution: Vec::new(),
+                    links: Vec::new(),
+                    nested: false,
+                    schema_generation: vocabulary.schema().schema_generation_id(),
+                })
+                .unwrap();
+                let composed = ComposedAssertions::new(
+                    vec![ComposedCandidate {
+                        ordinal: 1,
+                        outcome: CandidateOutcome::Decoded(candidate),
+                    }],
+                    ComposeLimits {
+                        max_candidates: 4,
+                        max_roles: 8,
+                    },
+                )
+                .unwrap();
+                let attempt = DerivationAttemptContext::new(
+                    DerivationKey::new(memory, DerivationGeneration::new(1).unwrap()).unwrap(),
+                    source.encoded_at_lsn,
+                    source
+                        .open_source_context(Some(keys), MEETING_TEXT)
+                        .unwrap(),
+                    Arc::clone(vocabulary.schema()),
+                )
+                .unwrap();
+                let input = AdmissionInput::new(
+                    identity,
+                    scope,
+                    &attempt,
+                    MEETING_TEXT,
+                    &findings,
+                    &composed,
+                )
+                .unwrap();
+                let txn = db.statement_write_txn().unwrap();
+                let prepared =
+                    SpaceDerivation::prepare_assertions(&txn, keys, &vocabulary, input, &|_| None)
+                        .unwrap();
+                drop(txn);
+                SpaceDerivation::new(
+                    identity,
+                    fixture.namespace,
+                    DerivationOrigin::Extraction { memory_id: memory },
+                    source.subject(),
+                    source.session(),
+                    DERIVED_AT,
+                    DerivationSettlement::Assertions(prepared),
+                )
+                .unwrap()
+            })
+        }
+
+        /// A request-origin derivation authoring an empty graph.
+        fn request_derivation(
+            identity: SpaceIdentity,
+            namespace: NamespaceId,
+            tag: u8,
+        ) -> SpaceDerivation {
+            request_derivation_with_digest(identity, namespace, tag, tag)
+        }
+
+        /// Request `tag`'s empty authored graph under request digest `digest`.
+        fn request_derivation_with_digest(
+            identity: SpaceIdentity,
+            namespace: NamespaceId,
+            tag: u8,
+            digest: u8,
+        ) -> SpaceDerivation {
             SpaceDerivation::new(
                 identity,
-                fixture.namespace,
-                DerivationOrigin::Extraction {
-                    memory_id: fixture.memory(),
+                namespace,
+                DerivationOrigin::Request {
+                    request_id: RequestId::from([tag; 16]),
+                    request_digest: [digest; 32],
                 },
                 None,
                 SessionId(2),
                 DERIVED_AT,
                 DerivationSettlement::Graph(
-                    DerivedGraph::new(Vec::new(), vec![statement], Vec::new()).unwrap(),
+                    brain_metadata::DerivedGraph::new(Vec::new(), Vec::new(), Vec::new()).unwrap(),
                 ),
-            )
-            .unwrap()
-        }
-
-        /// A request-origin derivation that settles without a graph.
-        fn request_derivation(
-            fixture: &Fixture,
-            identity: SpaceIdentity,
-            tag: u8,
-        ) -> SpaceDerivation {
-            SpaceDerivation::new(
-                identity,
-                fixture.namespace,
-                DerivationOrigin::Request {
-                    request_id: RequestId::from([tag; 16]),
-                    request_digest: [tag; 32],
-                },
-                None,
-                SessionId(2),
-                DERIVED_AT,
-                DerivationSettlement::Abandoned {
-                    reason: "withdrawn".into(),
-                },
             )
             .unwrap()
         }
@@ -6128,12 +6346,9 @@ mod tests {
         }
 
         /// The WAL record the live owner would append for `members`.
-        fn record_of(
-            fixture: &Fixture,
-            members: impl FnOnce(SpaceIdentity) -> Vec<SpaceDerivation>,
-        ) -> SpaceDerivationPayload {
+        fn record_of(fixture: &Fixture, members: &[SpaceDerivation]) -> SpaceDerivationPayload {
             with_generation(fixture, |identity, _, keys| {
-                let entries = members(identity)
+                let entries = members
                     .iter()
                     .map(|member| {
                         SpaceDerivationEntry::new(
@@ -6149,24 +6364,18 @@ mod tests {
             })
         }
 
-        /// The WAL record the live owner would append for `text`.
-        fn derivation_payload(fixture: &Fixture, text: &str) -> SpaceDerivationPayload {
-            record_of(fixture, |identity| {
-                vec![derivation(fixture, identity, text)]
-            })
-        }
-
         /// The memory's extraction, then two requests tagged `first` and `second`.
         fn three(
             fixture: &Fixture,
-            identity: SpaceIdentity,
+            extraction: &SpaceDerivation,
             first: u8,
             second: u8,
         ) -> Vec<SpaceDerivation> {
+            let identity = extraction.identity();
             vec![
-                derivation(fixture, identity, "a meeting"),
-                request_derivation(fixture, identity, first),
-                request_derivation(fixture, identity, second),
+                extraction.clone(),
+                request_derivation(identity, fixture.namespace, first),
+                request_derivation(identity, fixture.namespace, second),
             ]
         }
 
@@ -6185,12 +6394,21 @@ mod tests {
             })
         }
 
-        /// A target generation holding one encoded memory at LSN 1, with its
-        /// extraction queue row pending.
+        /// A target generation holding one subject's encoded memory at LSN 1,
+        /// with its extraction queue row pending, and the meeting schema active
+        /// at LSN 2.
         fn seeded() -> Fixture {
             let fixture = Fixture::new();
-            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
-            drop(seed_fixture_target(&fixture, &encode));
+            let (encode, _, _) = fixture.subject_payload(DIRTY_TARGET, MEETING_TEXT, true);
+            {
+                let stores = stores_of(&fixture);
+                let recovery =
+                    SpaceRecovery::new(fixture.custody.clone(), Vec::new(), REPAIR_CAPACITY)
+                        .unwrap();
+                recovery.apply(&stores, Lsn(1), &encode).unwrap();
+                recovery.finish(&stores).unwrap();
+            }
+            declare_meeting_schema(&fixture);
             fixture
         }
 
@@ -6255,7 +6473,7 @@ mod tests {
         #[test]
         fn derivation_replay_applies_once() {
             let fixture = seeded();
-            let record = derivation_payload(&fixture, "a meeting");
+            let record = record_of(&fixture, &[derivation(&fixture, "a meeting")]);
             let before = derived_state(&fixture);
             assert!(before.queued, "the encoded memory awaits derivation");
             assert_eq!(before.receipt, None);
@@ -6280,33 +6498,57 @@ mod tests {
         #[test]
         fn derivation_replay_repeat_is_exact_repeat() {
             let fixture = seeded();
-            let record = derivation_payload(&fixture, "a meeting");
+            let extraction = derivation(&fixture, "a meeting");
+            let record = record_of(&fixture, std::slice::from_ref(&extraction));
             replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
             let committed = derived_state(&fixture).receipt.unwrap();
 
-            let outcome = with_generation(&fixture, |identity, db, keys| {
+            let outcome = with_generation(&fixture, |_, db, keys| {
                 let txn = db.statement_write_txn().unwrap();
-                let applied = apply_space_derivation_in_txn(
-                    &txn,
-                    &derivation(&fixture, identity, "a meeting"),
-                    keys,
-                    Lsn(5),
-                )
-                .unwrap();
+                let applied =
+                    apply_space_derivation_in_txn(&txn, &extraction, keys, Lsn(5)).unwrap();
                 *applied.outcome()
             });
             assert_eq!(outcome, SpaceDerivationOutcome::ExactRepeat(committed));
         }
 
         #[test]
-        fn derivation_replay_conflicting_digest_is_corruption() {
+        fn derivation_replay_of_another_set_for_a_published_generation_keeps_the_committed_set() {
             let fixture = seeded();
-            let record = derivation_payload(&fixture, "a meeting");
+            let record = record_of(&fixture, &[derivation(&fixture, "a meeting")]);
+            let other = record_of(&fixture, &[derivation(&fixture, "a different meeting")]);
             replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
             let applied = derived_state(&fixture);
 
-            let conflicting = derivation_payload(&fixture, "a different meeting");
-            let refused = replay(&fixture, None, Lsn(3), &conflicting).unwrap_err();
+            replay(&fixture, None, Lsn(4), &other).unwrap();
+            assert_eq!(
+                derived_state(&fixture),
+                applied,
+                "the derivation generation is published once; a later set for it writes nothing"
+            );
+        }
+
+        #[test]
+        fn derivation_replay_of_a_request_repeated_with_different_content_is_corruption() {
+            let fixture = seeded();
+            let identity = identity_of(&fixture);
+            let record = record_of(
+                &fixture,
+                &[request_derivation(identity, fixture.namespace, 0x61)],
+            );
+            let conflicting = record_of(
+                &fixture,
+                &[request_derivation_with_digest(
+                    identity,
+                    fixture.namespace,
+                    0x61,
+                    0x99,
+                )],
+            );
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            let applied = (derived_state(&fixture), request_receipt(&fixture, 0x61));
+
+            let refused = replay(&fixture, None, Lsn(4), &conflicting).unwrap_err();
             assert!(
                 matches!(
                     &refused,
@@ -6316,7 +6558,7 @@ mod tests {
                 "{refused:?}"
             );
             assert_eq!(
-                derived_state(&fixture),
+                (derived_state(&fixture), request_receipt(&fixture, 0x61)),
                 applied,
                 "a refusal commits nothing"
             );
@@ -6325,7 +6567,7 @@ mod tests {
         #[test]
         fn derivation_replay_verifies_pending_repair() {
             let fixture = seeded();
-            let record = derivation_payload(&fixture, "a meeting");
+            let record = record_of(&fixture, &[derivation(&fixture, "a meeting")]);
             replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
             let committed = derived_state(&fixture);
             let intent = record_intent(&fixture, DERIVATION_LSN);
@@ -6352,7 +6594,8 @@ mod tests {
         #[test]
         fn derivation_replay_of_a_three_entry_record_is_idempotent() {
             let fixture = seeded();
-            let record = record_of(&fixture, |identity| three(&fixture, identity, 0x61, 0x62));
+            let extraction = derivation(&fixture, "a meeting");
+            let record = record_of(&fixture, &three(&fixture, &extraction, 0x61, 0x62));
             assert_eq!(record.entries().len(), 3);
 
             replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
@@ -6379,10 +6622,10 @@ mod tests {
                 "a second replay writes nothing"
             );
 
-            let outcomes = with_generation(&fixture, |identity, db, keys| {
+            let outcomes = with_generation(&fixture, |_, db, keys| {
                 commit_space_derivations(
                     db.statement_write_txn().unwrap(),
-                    &three(&fixture, identity, 0x61, 0x62),
+                    &three(&fixture, &extraction, 0x61, 0x62),
                     keys,
                     Lsn(5),
                 )
@@ -6402,18 +6645,27 @@ mod tests {
         #[test]
         fn derivation_replay_of_a_record_commits_every_entry_or_none() {
             let fixture = seeded();
-            let record = derivation_payload(&fixture, "a meeting");
+            let extraction = derivation(&fixture, "a meeting");
+            let identity = extraction.identity();
+            let record = record_of(
+                &fixture,
+                &[
+                    extraction,
+                    request_derivation(identity, fixture.namespace, 0x61),
+                ],
+            );
+            // A fresh request before a request that conflicts with its receipt.
+            let conflicting = record_of(
+                &fixture,
+                &[
+                    request_derivation(identity, fixture.namespace, 0x63),
+                    request_derivation_with_digest(identity, fixture.namespace, 0x61, 0x99),
+                ],
+            );
             replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
             let committed = derived_state(&fixture);
 
-            // A fresh request before an extraction that conflicts with its receipt.
-            let conflicting = record_of(&fixture, |identity| {
-                vec![
-                    request_derivation(&fixture, identity, 0x63),
-                    derivation(&fixture, identity, "a different meeting"),
-                ]
-            });
-            let refused = replay(&fixture, None, Lsn(3), &conflicting).unwrap_err();
+            let refused = replay(&fixture, None, Lsn(4), &conflicting).unwrap_err();
             assert!(
                 matches!(&refused, MetadataSinkError::Corruption(_)),
                 "{refused:?}"
@@ -6429,7 +6681,8 @@ mod tests {
         #[test]
         fn derivation_replay_verifies_every_entry_of_a_pending_repair() {
             let fixture = seeded();
-            let record = record_of(&fixture, |identity| three(&fixture, identity, 0x61, 0x62));
+            let extraction = derivation(&fixture, "a meeting");
+            let record = record_of(&fixture, &three(&fixture, &extraction, 0x61, 0x62));
             replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
             let committed = derived_state(&fixture);
             let intent = record_intent(&fixture, DERIVATION_LSN);
@@ -6438,7 +6691,7 @@ mod tests {
             assert_eq!(derived_state(&fixture), committed);
 
             // The last entry was never committed.
-            let unproven = record_of(&fixture, |identity| three(&fixture, identity, 0x61, 0x64));
+            let unproven = record_of(&fixture, &three(&fixture, &extraction, 0x61, 0x64));
             let refused = replay(&fixture, Some(intent), DERIVATION_LSN, &unproven).unwrap_err();
             assert!(
                 matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
@@ -6455,7 +6708,7 @@ mod tests {
         #[test]
         fn derivation_replay_refuses_an_unsettled_pending_repair() {
             let fixture = seeded();
-            let record = derivation_payload(&fixture, "a meeting");
+            let record = record_of(&fixture, &[derivation(&fixture, "a meeting")]);
             let before = derived_state(&fixture);
             let intent = record_intent(&fixture, DERIVATION_LSN);
             let refused = replay(&fixture, Some(intent), DERIVATION_LSN, &record).unwrap_err();
@@ -6473,7 +6726,7 @@ mod tests {
 
         /// A claim correction of the statement a replayed extraction derived.
         mod edit {
-            use brain_core::TombstoneReason;
+            use brain_core::{StatementId, TombstoneReason};
             use brain_metadata::space_edit::{
                 SpaceEdit, SpaceEditAnswer, SpaceEditOp, SpaceEditOrigin, SpaceEditReceipt,
             };
@@ -6482,8 +6735,7 @@ mod tests {
             use super::super::super::super::space_operations::edit_record;
             use super::*;
 
-            const EDIT_LSN: Lsn = Lsn(3);
-            const DERIVED: [u8; 16] = [0x52; 16];
+            const EDIT_LSN: Lsn = Lsn(4);
 
             fn tombstone(fixture: &Fixture, request: u8, statement: [u8; 16]) -> SpaceEditPayload {
                 with_generation(fixture, |identity, _, keys| {
@@ -6535,19 +6787,22 @@ mod tests {
                 })
             }
 
-            /// A target generation holding the extraction's derived claim.
-            fn derived() -> Fixture {
+            /// A target generation holding the extraction's derived claim, and
+            /// the claim's statement id.
+            fn derived() -> (Fixture, [u8; 16]) {
                 let fixture = seeded();
-                let record = derivation_payload(&fixture, "a meeting");
+                let record = record_of(&fixture, &[derivation(&fixture, "a meeting")]);
                 replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
-                assert_eq!(derived_state(&fixture).statements, vec![DERIVED]);
-                fixture
+                let [derived] = derived_state(&fixture).statements[..] else {
+                    panic!("the replayed extraction derives one claim");
+                };
+                (fixture, derived)
             }
 
             #[test]
             fn edit_replay_commits_once_and_verifies_a_pending_repair() {
-                let fixture = derived();
-                let record = tombstone(&fixture, 0x91, DERIVED);
+                let (fixture, derived) = derived();
+                let record = tombstone(&fixture, 0x91, derived);
                 let decoded = SpaceEditPayload::decode(&record.encode()).unwrap();
                 replay_edit(&fixture, None, EDIT_LSN, &decoded).unwrap();
                 let committed = receipt(&fixture, 0x91).expect("replay wrote the receipt");
@@ -6555,7 +6810,7 @@ mod tests {
                 assert_eq!(
                     committed.answer(),
                     SpaceEditAnswer::Tombstoned {
-                        id: StatementId::from_bytes(DERIVED),
+                        id: StatementId::from_bytes(derived),
                         reason: TombstoneReason::UserRequest,
                     }
                 );
@@ -6569,7 +6824,7 @@ mod tests {
 
                 let intent = record_intent(&fixture, EDIT_LSN);
                 replay_edit(&fixture, Some(intent), EDIT_LSN, &record).unwrap();
-                let unproven = tombstone(&fixture, 0x93, DERIVED);
+                let unproven = tombstone(&fixture, 0x93, derived);
                 let refused = replay_edit(&fixture, Some(intent), EDIT_LSN, &unproven).unwrap_err();
                 assert!(
                     matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
@@ -6581,17 +6836,17 @@ mod tests {
 
             #[test]
             fn edit_replay_refuses_a_record_its_generation_cannot_commit() {
-                let fixture = derived();
+                let (fixture, derived) = derived();
                 let absent = tombstone(&fixture, 0x94, [0x5F; 16]);
                 let refused = replay_edit(&fixture, None, EDIT_LSN, &absent).unwrap_err();
                 assert!(
                     matches!(&refused, MetadataSinkError::Corruption(detail)
-                        if detail.starts_with("space edit at lsn 3")),
+                        if detail.starts_with("space edit at lsn 4")),
                     "{refused:?}"
                 );
                 assert_eq!(receipt(&fixture, 0x94), None);
 
-                let valid = tombstone(&fixture, 0x95, DERIVED);
+                let valid = tombstone(&fixture, 0x95, derived);
                 let mut body = valid.body().to_vec();
                 body[0] = 9;
                 let unreadable = SpaceEditPayload::new(
@@ -7424,17 +7679,68 @@ mod tests {
         }
     }
 
+    /// The extraction of `memory`, encoded at `source_revision`, settled as a
+    /// failed composition: the terminal settlement the live lane records when
+    /// its provider cannot answer. Built against the generation's active schema.
+    fn failed_extraction(
+        db: &MetadataDb,
+        identity: SpaceIdentity,
+        namespace: brain_core::NamespaceId,
+        memory: MemoryId,
+        subject: Option<brain_core::SubjectId>,
+        source_revision: u64,
+        derived_at: u64,
+    ) -> SpaceDerivation {
+        use brain_core::nodes::assertion_derivation::{
+            ComposeFailure, DerivationAttemptContext, DerivationGeneration, DerivationKey,
+            DerivationReceipt, StageState,
+        };
+        use brain_metadata::schema::declared::ActiveVocabulary;
+        use brain_metadata::space_schema::SchemaSnapshotLimits;
+
+        let txn = db.read_txn().unwrap();
+        let vocabulary = ActiveVocabulary::read_exact(
+            &txn,
+            RowScope::new(namespace, identity.space()),
+            identity,
+            SchemaSnapshotLimits::EMBEDDED,
+        )
+        .unwrap();
+        let attempt = DerivationAttemptContext::new(
+            DerivationKey::new(memory, DerivationGeneration::new(1).unwrap()).unwrap(),
+            source_revision,
+            None,
+            Arc::clone(vocabulary.schema()),
+        )
+        .unwrap();
+        let receipt = DerivationReceipt::new(
+            StageState::NotRun,
+            StageState::Failed(ComposeFailure::Provider),
+            StageState::NotRun,
+        )
+        .unwrap();
+        SpaceDerivation::new(
+            identity,
+            namespace,
+            DerivationOrigin::Extraction { memory_id: memory },
+            subject,
+            SessionId(2),
+            derived_at,
+            brain_metadata::DerivationSettlement::Failed { attempt, receipt },
+        )
+        .unwrap()
+    }
+
     /// Publishes space `number` and builds its six records: an ENCODE, a
     /// transaction encoding a second memory, a derivation settling the first
     /// memory's extraction and creating an entity, a link batch, the entity's
     /// vector and a usage report. Every space uses the same memory, entity,
     /// batch and request ids; only its text differs.
     fn interleaved_records(fixture: &Fixture, number: u8) -> (SpaceIdentity, Vec<SpaceRecord>) {
-        use brain_core::{EntityId, ExtractorId, StatementId, StatementKind};
+        use brain_core::EntityId;
         use brain_metadata::{
-            DerivationSettlement, DerivedEntity, DerivedGraph, DerivedNode, DerivedObject,
-            DerivedStatement, EmbedRequest, LinkStageOutcome, QualifiedName, SimilarLink,
-            SourceLinks, SpaceEntityVectors,
+            DerivationSettlement, DerivedEntity, DerivedGraph, EmbedRequest, LinkStageOutcome,
+            QualifiedName, SimilarLink, SourceLinks, SpaceEntityVectors,
         };
         use brain_storage::wal::payload::SpaceDerivationEntry;
 
@@ -7464,12 +7770,30 @@ mod tests {
         };
         let binding = GenerationBindingId::from_bytes(evidence.key_binding()).unwrap();
         let identity = placement.intent().identity();
-        drop(selected);
+        let first = fixture.memory();
+        let space = INTERLEAVED_SPACES
+            .iter()
+            .position(|&each| each == number)
+            .unwrap();
+        let extraction = {
+            let (db, _pin) = selected.pin().unwrap().open_clean_pinned(CACHE).unwrap();
+            let txn = db.write_txn().unwrap();
+            brain_metadata::test_support::fixture_entity_types(&txn, fixture.namespace.raw());
+            txn.commit().unwrap();
+            failed_extraction(
+                &db,
+                identity,
+                fixture.namespace,
+                first,
+                None,
+                interleaved_lsn(0, space).raw(),
+                40,
+            )
+        };
         let root = GenerationRootKeys::new(identity, keystore, ring).unwrap();
         let payload_key = root.replay_payload_key(binding, None).unwrap();
         let keys = root.entity_keys(binding).unwrap();
         let namespace = fixture.namespace;
-        let first = fixture.memory();
         let second = interleaved_second_memory(fixture);
 
         let second_encode = fixture.encode_payload(
@@ -7490,18 +7814,6 @@ mod tests {
         )
         .unwrap();
 
-        let statement = DerivedStatement::new(
-            StatementId::from_bytes([0x52; 16]),
-            StatementKind::Event,
-            DerivedNode::Memory,
-            QualifiedName::parse("replay:met").unwrap(),
-            DerivedObject::Text(first_text.clone()),
-            0.7,
-            ExtractorId::from(3),
-            false,
-            Some(30),
-        )
-        .unwrap();
         let entity = DerivedEntity::new(
             EntityId::from_bytes(INTERLEAVED_ENTITY),
             QualifiedName::parse("fixture:Concept").unwrap(),
@@ -7510,37 +7822,37 @@ mod tests {
             0.9,
         )
         .unwrap();
+        let created = SpaceDerivation::new(
+            identity,
+            namespace,
+            DerivationOrigin::Request {
+                request_id: INTERLEAVED_ENTITY_REQUEST,
+                request_digest: [0x44; 32],
+            },
+            None,
+            SessionId(2),
+            40,
+            DerivationSettlement::Graph(
+                DerivedGraph::new(vec![entity], Vec::new(), Vec::new()).unwrap(),
+            ),
+        )
+        .unwrap();
         let derivations = [
             (
                 SpaceDerivationOrigin::Extraction { memory_id: first },
-                DerivationOrigin::Extraction { memory_id: first },
-                DerivedGraph::new(Vec::new(), vec![statement], Vec::new()).unwrap(),
+                extraction,
             ),
             (
                 SpaceDerivationOrigin::Request {
                     request_id: INTERLEAVED_ENTITY_REQUEST,
                     request_hash: [0x44; 32],
                 },
-                DerivationOrigin::Request {
-                    request_id: INTERLEAVED_ENTITY_REQUEST,
-                    request_digest: [0x44; 32],
-                },
-                DerivedGraph::new(vec![entity], Vec::new(), Vec::new()).unwrap(),
+                created,
             ),
         ];
         let entries = derivations
             .into_iter()
-            .map(|(wal_origin, origin, graph)| {
-                let derivation = SpaceDerivation::new(
-                    identity,
-                    namespace,
-                    origin,
-                    None,
-                    SessionId(2),
-                    40,
-                    DerivationSettlement::Graph(graph),
-                )
-                .unwrap();
+            .map(|(wal_origin, derivation)| {
                 SpaceDerivationEntry::new(
                     wal_origin,
                     None,

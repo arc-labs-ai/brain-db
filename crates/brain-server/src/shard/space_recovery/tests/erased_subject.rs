@@ -3,7 +3,7 @@
 //! at boot to the state the live lane reaches with no crash, and the
 //! subject's erasure record completes.
 
-use brain_core::{EntityId, ExtractorId, StatementId, StatementKind};
+use brain_core::EntityId;
 use brain_metadata::space_edit::{
     read_space_edit_receipt, EntityMergeTerms, EntitySpelling, EntitySpellings, SpaceEdit,
     SpaceEditOp, SpaceEditOrigin,
@@ -13,8 +13,7 @@ use brain_metadata::tables::statement::OpenStatementRows;
 use brain_metadata::{
     entity_embed_queue, entity_vector_rows, link_queue, read_space_entity_vectors_receipt,
     read_space_link_receipt, DerivationSettlement, DerivedCounts, DerivedEntity, DerivedGraph,
-    DerivedNode, DerivedObject, DerivedStatement, EmbedCandidate, LinkStageOutcome, QualifiedName,
-    SimilarLink, SourceLinks, SpaceEntityVectors,
+    EmbedCandidate, LinkStageOutcome, QualifiedName, SimilarLink, SourceLinks, SpaceEntityVectors,
 };
 use brain_storage::wal::payload::ClaimWriter;
 use brain_storage::wal::payload::SpaceConsolidationPayload;
@@ -436,33 +435,18 @@ fn commit_next(fixture: &Fixture, records: &mut Vec<Sealed>, record: SpaceRecord
 /// The subject's memory's extraction, sealed under the subject's key, and a
 /// tenant request, sealed under the space payload key, in one record.
 fn mixed_derivation(fixture: &Fixture) -> SpaceRecord {
-    derivation_record(fixture, |identity| {
-        let statement = DerivedStatement::new(
-            StatementId::from_bytes([0x52; 16]),
-            StatementKind::Event,
-            DerivedNode::Memory,
-            QualifiedName::parse("replay:met").unwrap(),
-            DerivedObject::Text("a meeting".into()),
-            0.7,
-            ExtractorId::from(3),
-            false,
-            Some(30),
-        )
-        .unwrap();
-        let extraction = SpaceDerivation::new(
+    let extraction = with_target(fixture, |identity, db, _, _| {
+        failed_extraction(
+            db,
             identity,
             fixture.namespace,
-            DerivationOrigin::Extraction {
-                memory_id: fixture.memory(),
-            },
+            fixture.memory(),
             Some(subject()),
-            SessionId(2),
+            1,
             DERIVED_AT,
-            DerivationSettlement::Graph(
-                DerivedGraph::new(Vec::new(), vec![statement], Vec::new()).unwrap(),
-            ),
         )
-        .unwrap();
+    });
+    derivation_record(fixture, |identity| {
         let tenant = SpaceDerivation::new(
             identity,
             fixture.namespace,
@@ -470,9 +454,9 @@ fn mixed_derivation(fixture: &Fixture) -> SpaceRecord {
             None,
             SessionId(2),
             DERIVED_AT,
-            DerivationSettlement::Abandoned {
-                reason: "withdrawn".into(),
-            },
+            DerivationSettlement::Graph(
+                DerivedGraph::new(Vec::new(), Vec::new(), Vec::new()).unwrap(),
+            ),
         )
         .unwrap();
         vec![extraction, tenant]
