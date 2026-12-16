@@ -533,6 +533,9 @@ impl<'a> AdmissionBindings<'a> {
                 let quote = self.input.citation(CitationRef::Finding(id))?;
                 let citation = Citation::Span(quote.span());
                 let Some(finding) = self.input.entity_finding(quote) else {
+                    if let Some(known) = self.known_named(quote.text(), name, citation) {
+                        return Ok(known);
+                    }
                     return Ok(BoundEntity {
                         value: cited(Value::Literal(quote.text().into()), citation),
                         entity_type: None,
@@ -601,10 +604,41 @@ impl<'a> AdmissionBindings<'a> {
                 downgrade: None,
             });
         }
+        if let (Some(surface), Citation::Span(_)) = (mention, citation) {
+            if let Some(known) = self.known_named(surface, name, citation) {
+                return Ok(known);
+            }
+        }
         Ok(BoundEntity {
             value: cited(Value::Literal(spelling.into()), citation),
             entity_type: None,
             downgrade: Some(DowngradeReason::UnresolvedEntity),
+        })
+    }
+
+    /// The entity the space already knows by the cited `surface`, or by the
+    /// composer's `name` for it, whatever the evidence that proposed it.
+    fn known_named(
+        &self,
+        surface: &str,
+        name: Option<&str>,
+        citation: Citation,
+    ) -> Option<BoundEntity> {
+        let known = self
+            .resolver
+            .known_entity(surface)
+            .or_else(|| name.and_then(|name| self.resolver.known_entity(name)))?;
+        Some(BoundEntity {
+            value: cited(
+                Value::Entity {
+                    id: known.id,
+                    text: Some(surface.into()),
+                    open_type: None,
+                },
+                citation,
+            ),
+            entity_type: known.declared_type,
+            downgrade: None,
         })
     }
 
@@ -651,9 +685,14 @@ impl<'a> AdmissionBindings<'a> {
             }
             CandidateAttributionAgent::Literal(text) => AttributionAgent::Literal(text.clone()),
             CandidateAttributionAgent::Source(role) => {
-                self.input
-                    .source_identity(*role, agent_span)
-                    .ok_or(AdmissionReason::InvalidReference)?;
+                // The memory's creator states a fact whether or not the source
+                // context names the creator; every other source agent must be
+                // named there.
+                if *role != CandidateSourceRole::Creator {
+                    self.input
+                        .source_identity(*role, agent_span)
+                        .ok_or(AdmissionReason::InvalidReference)?;
+                }
                 match role {
                     CandidateSourceRole::Creator => AttributionAgent::Creator,
                     CandidateSourceRole::Audience => AttributionAgent::Audience,

@@ -323,7 +323,8 @@ fn project_predicate(
 /// - An assertion that states the value of a property of its subject files its
 ///   statement under that property instead of its sense, so every value of one
 ///   property of one subject meets in one cell whatever verb stated it. The
-///   value is the object, or the stated quantity when the object is absent.
+///   value is typed so two statements of one value compare equal however the
+///   source wrote it (see [`property_value`]).
 fn project_open(
     assertion: &Assertion,
     text: &str,
@@ -377,8 +378,18 @@ fn related_edges(
         .collect())
 }
 
-/// The value a property assertion states: its object, else its first stated
-/// quantity as amount and unit.
+/// The value a property assertion states, in the first form that applies:
+///
+/// - its object: an entity, a quantity as its canonical amount and unit, or a
+///   literal;
+/// - else its first stated quantity, as canonical amount and unit;
+/// - else the time it cites, as its normalized value — a fact whose value is a
+///   time keeps it as the fact's time, not as an object.
+///
+/// Examples:
+/// - Sensor "T-12 now reads 36.10 C" → `36.1 C`; "Flow 2–3 L/s" → `2–3 L/s`.
+/// - Contract "the renewal drops to $45,000 per year" → `45000 $`.
+/// - Chat "Our standup is at 9:30" (property `start time`) → `T09:30`.
 fn property_value(
     assertion: &Assertion,
     object: Option<&CitedValue>,
@@ -390,17 +401,25 @@ fn property_value(
     }) {
         return Some(value);
     }
-    fillers(assertion).find_map(|(slot, filler)| match (&filler.value, slot) {
-        (Value::Quantity(quantity), StructuralSlot::Quantity) => Some(quantity_text(quantity)),
-        _ => None,
-    })
+    fillers(assertion)
+        .find_map(|(slot, filler)| match (&filler.value, slot) {
+            (Value::Quantity(quantity), StructuralSlot::Quantity) => Some(quantity_text(quantity)),
+            _ => None,
+        })
+        .or_else(|| cited_time(assertion))
 }
 
-/// A quantity as the text a reader compares values by: `36.1 C`, `30–60 days`.
+/// A quantity as the text a reader compares values by: the canonical decimal
+/// amount (no sign `+`, no trailing fractional zeros) and the unit as written:
+/// `36.1 C`, `30–60 days`, `45000 $`.
 fn quantity_text(quantity: &Quantity) -> StatementObject {
     let mut text = match quantity.value() {
-        QuantityValue::Value(value) => value.to_string(),
-        QuantityValue::Range { low, high } => format!("{low}\u{2013}{high}"),
+        QuantityValue::Value(value) => canonical_decimal(value),
+        QuantityValue::Range { low, high } => format!(
+            "{}\u{2013}{}",
+            canonical_decimal(low),
+            canonical_decimal(high)
+        ),
     };
     let unit = quantity.unit().text.trim();
     if !unit.is_empty() {
@@ -408,6 +427,19 @@ fn quantity_text(quantity: &Quantity) -> StatementObject {
         text.push_str(unit);
     }
     StatementObject::Value(StatementValue::Text(text))
+}
+
+/// One decimal amount in the single form two equal amounts share: no `+`
+/// sign and no trailing fractional zeros (`+36.10` → `36.1`, `5.0` → `5`).
+fn canonical_decimal(decimal: &str) -> String {
+    let decimal = decimal.strip_prefix('+').unwrap_or(decimal);
+    if !decimal.contains('.') {
+        return decimal.to_owned();
+    }
+    decimal
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
 }
 
 /// The filler a projection reads from one structural slot.
@@ -548,4 +580,25 @@ pub fn decode_assertion_effects<'a>(
         return Err(OwnerRefusal::EffectsMismatch);
     }
     Ok(ReplayEffects { assertions: rows })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_decimal;
+
+    #[test]
+    fn amounts_differing_only_in_sign_or_trailing_zeros_project_one_value() {
+        for (written, canonical) in [
+            // Sensor reading, dose, price, count.
+            ("36.10", "36.1"),
+            ("+36.1", "36.1"),
+            ("5.0", "5"),
+            ("45000.00", "45000"),
+            ("45000", "45000"),
+            ("100", "100"),
+            ("-2.50", "-2.5"),
+        ] {
+            assert_eq!(canonical_decimal(written), canonical, "{written}");
+        }
+    }
 }

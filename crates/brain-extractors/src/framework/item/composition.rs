@@ -457,7 +457,9 @@ struct Predicate {
 
 #[derive(Deserialize)]
 struct Attribution {
-    who: Box<str>,
+    /// Who states the fact; null when the memory's creator states it and the
+    /// creator is unknown.
+    who: Option<Box<str>>,
     relayed_by: Option<Relay>,
 }
 
@@ -759,6 +761,12 @@ impl Fact {
             ),
         };
         let (mut alternates, paired_values) = resolved_role_spellings(declared, &self.roles);
+        let quoted_roles: HashSet<Box<str>> = self
+            .roles
+            .iter()
+            .filter(|role| matches!(role.surface, Surface::Quote(_)))
+            .map(|role| role.role.clone())
+            .collect();
         for (
             index,
             Role {
@@ -775,7 +783,31 @@ impl Fact {
                 .and_then(|definition| definition.roles.iter().find(|binding| binding.name == role))
                 .map(|role| role.structural_slot());
             let slot = role_slot(&role, declared_slot);
-            let mut value = match evidence.bind_slot(surface, path.field(Roles).item(index)?)? {
+            let role_path = path.field(Roles).item(index)?;
+            let grounded = match &surface {
+                Surface::Value(value) if holds_referent(slot) => {
+                    ground_participant_value(input, span, value, quoted_roles.contains(&role))
+                }
+                _ => ParticipantValue::Kept,
+            };
+            let bound = match grounded {
+                ParticipantValue::Kept => evidence.bind_slot(surface, role_path)?,
+                ParticipantValue::Mentioned(mention) => Ok(CandidateSlot::Literal {
+                    text: mention
+                        .slice(input.memory_text())
+                        .map_err(|_| role_path.refuse(ComposeReason::MalformedCitation))?
+                        .into(),
+                    citation: CandidateCitation::Quote(CitationRef::Text(mention)),
+                }),
+                ParticipantValue::Ungrounded => {
+                    evidence.diagnostics.push((
+                        AdmissionDiagnosticKind::UngroundedValue,
+                        role_path.field(FactField::Value),
+                    ));
+                    continue;
+                }
+            };
+            let mut value = match bound {
                 Ok(value) => value,
                 Err(refusal) => {
                     dropped.push((role, slot, refusal));
@@ -1180,6 +1212,122 @@ fn bind_role(
     }
 }
 
+/// Whether a role in `slot` holds a participant: a referent the memory names,
+/// never a value, proposition or label.
+fn holds_referent(slot: StructuralSlot) -> bool {
+    matches!(
+        slot,
+        StructuralSlot::Subject
+            | StructuralSlot::Object
+            | StructuralSlot::Recipient
+            | StructuralSlot::Participant
+            | StructuralSlot::Origin
+            | StructuralSlot::Destination
+            | StructuralSlot::Location
+    )
+}
+
+/// How a participant value the composer gave without a quote is stored.
+enum ParticipantValue {
+    /// It stays the composer's uncited value: a source agent's name, or the
+    /// resolution of a role the fact also quotes.
+    Kept,
+    /// It is cited at the memory's own words for it.
+    Mentioned(Span),
+    /// It names nothing the memory or its source says: a placeholder or a note.
+    Ungrounded,
+}
+
+/// A participant is a referent the source states. An uncited participant value
+/// that names a source agent, or resolves a role the fact also quotes, is kept;
+/// one the memory spells (whole words, case-insensitive; inside the fact's
+/// quote first, then anywhere in the memory) is cited there; anything else is a
+/// placeholder or a note and is never stored as the participant.
+/// - Clinical note "Patient reports chest pain. Started amlodipine." with
+///   subject value `Patient` on the second fact → cited at `Patient`.
+/// - Lease clause "Rent is due monthly." with subject value `unknown tenant`
+///   → ungrounded; the fact keeps no subject.
+/// - Chat by Nate "my first tournament" with subject quote `my first tournament`
+///   and value `Nate's first tournament` → kept as the quote's resolution.
+fn ground_participant_value(
+    input: ComposeInput<'_>,
+    fact: Span,
+    value: &str,
+    quoted: bool,
+) -> ParticipantValue {
+    let value = value.trim();
+    if value.is_empty() {
+        return ParticipantValue::Ungrounded;
+    }
+    if names_source_agent(input.source(), fact, value) {
+        return ParticipantValue::Kept;
+    }
+    let text = input.memory_text();
+    if let Some(mention) = first_mention(text, fact, value).or_else(|| memory_mention(text, value))
+    {
+        return ParticipantValue::Mentioned(mention);
+    }
+    if quoted {
+        ParticipantValue::Kept
+    } else {
+        ParticipantValue::Ungrounded
+    }
+}
+
+/// Whether `value` is the name of the memory's creator, the creator of the
+/// segment holding `fact`, or its one primary audience member.
+fn names_source_agent(source: Option<&SourceContext>, fact: Span, value: &str) -> bool {
+    let Some(source) = source else {
+        return false;
+    };
+    let key = value.trim().to_lowercase();
+    let matches = |name: &str| name.trim().to_lowercase() == key;
+    source.segments().iter().any(|segment| {
+        segment.span().start() <= fact.start()
+            && fact.end() <= segment.span().end()
+            && segment.creator().is_some_and(|agent| matches(agent.name()))
+    }) || source.creator().is_some_and(|agent| matches(agent.name()))
+        || source
+            .primary_audience()
+            .is_some_and(|agent| matches(agent.name()))
+}
+
+/// The first whole-word occurrence of `name` anywhere in the memory.
+fn memory_mention(text: &str, name: &str) -> Option<Span> {
+    first_mention(
+        text,
+        Span::new(0, u32::try_from(text.len()).ok()?).ok()?,
+        name,
+    )
+}
+
+/// The first whole-word occurrence of `name` inside `scope`, exact first, then
+/// ignoring letter case.
+fn first_mention(text: &str, scope: Span, name: &str) -> Option<Span> {
+    if let Some(span) = whole_word_occurrences(text, scope, name).next() {
+        return Some(span);
+    }
+    let window = text.get(scope.start() as usize..scope.end() as usize)?;
+    let folded = |part: &str| {
+        part.chars()
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let needle = folded(name);
+    window.char_indices().find_map(|(offset, _)| {
+        let from = scope.start() as usize + offset;
+        let to = from.checked_add(name.len())?;
+        let candidate = text.get(from..to).filter(|_| to <= scope.end() as usize)?;
+        let before = text[..from].chars().next_back();
+        let after = text[to..].chars().next();
+        (folded(candidate) == needle
+            && !before.is_some_and(char::is_alphanumeric)
+            && !after.is_some_and(char::is_alphanumeric))
+        .then(|| Span::new(u32::try_from(from).ok()?, u32::try_from(to).ok()?).ok())
+        .flatten()
+    })
+}
+
 impl Attribution {
     fn bind(
         self,
@@ -1190,10 +1338,38 @@ impl Attribution {
         path: FactFieldPath,
     ) -> Result<Vec<CandidateAttribution>, ComposeRefusal> {
         let normalized = |name: &str| name.trim().to_lowercase();
-        let who = normalized(&self.who);
-        if who.is_empty() {
-            return Err(path.field(Who).refuse(ComposeReason::InvalidSource));
-        }
+        let basis = match basis {
+            Basis::Stated => AttributionBasis::Stated,
+            Basis::Inferred => AttributionBasis::Inferred,
+        };
+        let relayed = match &self.relayed_by {
+            Some(Relay::Single(_)) => true,
+            Some(Relay::Chain(relays)) => !relays.is_empty(),
+            None => false,
+        };
+        let who = self
+            .who
+            .as_deref()
+            .map(normalized)
+            .filter(|who| !who.is_empty());
+        // Without a relay the creator states the fact; a speaker that is no
+        // source agent and that the memory never spells is the creator,
+        // unnamed.
+        let unnamed_creator = |who: &str| {
+            !relayed
+                && !names_source_agent(source, fact_span, who)
+                && memory_mention(evidence.text, who).is_none()
+        };
+        let (Some(who), Some(spoken)) = (who, self.who.filter(|who| !unnamed_creator(who))) else {
+            if relayed {
+                return Err(path.field(Who).refuse(ComposeReason::InvalidSource));
+            }
+            return Ok(vec![CandidateAttribution {
+                agent: CandidateAttributionAgent::Source(CandidateSourceRole::Creator),
+                span: None,
+                basis,
+            }]);
+        };
         let segments = source.map_or(&[][..], SourceContext::segments);
         let segment_creator = |citation: Span| {
             let mut creators = segments.iter().filter_map(|segment| {
@@ -1239,14 +1415,7 @@ impl Attribution {
                 basis,
             }
         };
-        let mut chain = vec![step(
-            self.who,
-            &who,
-            match basis {
-                Basis::Stated => AttributionBasis::Stated,
-                Basis::Inferred => AttributionBasis::Inferred,
-            },
-        )];
+        let mut chain = vec![step(spoken, &who, basis)];
         let relay_path = path.field(RelayedBy);
         let relays = match self.relayed_by {
             Some(Relay::Single(relay)) => vec![relay],

@@ -663,6 +663,15 @@ pub enum AdmissionDiagnosticKind {
     /// A date stated without a year took its year from the source reference time, as the
     /// nearest occurrence on the side the fact's modality allows.
     TimeYearFromReference,
+    /// A participant value the composer supplied without a quote names nothing
+    /// the memory or its source says (a placeholder or a note such as
+    /// "unknown", "unspecified" or "(inferred)"); the fact keeps its other
+    /// fillers and omits this one.
+    /// - Clinical note "Blood pressure 150/95." with subject value
+    ///   `Patient (inferred)` → the reading is kept without a subject.
+    /// - Ticket "Rolled back at 10:05." with subject value `unspecified
+    ///   initiator` → the rollback is kept without a subject.
+    UngroundedValue,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -686,6 +695,7 @@ impl AdmissionDiagnosticKind {
                 | Self::TimeActualAfterCreatedAt
                 | Self::TimeUnsplitRange
                 | Self::TimeYearFromReference
+                | Self::UngroundedValue
         )
     }
 }

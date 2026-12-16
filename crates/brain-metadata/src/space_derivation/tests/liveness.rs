@@ -173,7 +173,7 @@ pub fn vocabulary(db: &crate::MetadataDb) -> Arc<ActiveVocabulary> {
         .unwrap()
 }
 
-fn citation(text: &str, quote: &str) -> Span {
+pub fn citation(text: &str, quote: &str) -> Span {
     let start = text.find(quote).unwrap();
     Span::new(
         start.try_into().unwrap(),
@@ -268,13 +268,6 @@ impl<'a> FixtureExtraction<'a> {
         timestamp: Option<&str>,
         property: Option<StateProperty>,
     ) {
-        let span = citation(self.text, surface);
-        let resolution = match self.vocabulary.resolve_predicate(surface) {
-            PredicateMatch::Declared { definition, .. } => {
-                PredicateResolution::Declared(definition.id)
-            }
-            PredicateMatch::Unresolved => PredicateResolution::Open,
-        };
         let roles = [StructuralSlot::Subject, StructuralSlot::Object]
             .into_iter()
             .zip(values)
@@ -334,6 +327,26 @@ impl<'a> FixtureExtraction<'a> {
                 }
             })
             .collect();
+        self.push(kind, surface, roles, circumstances, property);
+    }
+
+    /// An open or declared candidate over the whole text, its predicate cited
+    /// at `surface`, with the given fillers.
+    pub fn push(
+        &mut self,
+        kind: AssertionKind,
+        surface: &str,
+        roles: Vec<CandidateRole>,
+        circumstances: Vec<CandidateRole>,
+        property: Option<StateProperty>,
+    ) {
+        let span = citation(self.text, surface);
+        let resolution = match self.vocabulary.resolve_predicate(surface) {
+            PredicateMatch::Declared { definition, .. } => {
+                PredicateResolution::Declared(definition.id)
+            }
+            PredicateMatch::Unresolved => PredicateResolution::Open,
+        };
         let ordinal = self.candidates.len() as u32 + 1;
         let assertion = AssertionCandidate::new(AssertionCandidateParts {
             id: ordinal,

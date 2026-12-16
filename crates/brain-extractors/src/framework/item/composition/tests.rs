@@ -1590,3 +1590,213 @@ fn a_noun_phrase_relation_between_listed_or_role_named_referents_stays_a_fact() 
     );
     assert_eq!(decoded_count(&output), 2);
 }
+
+fn decoded(output: &ComposedAssertions, index: usize) -> &AssertionCandidate {
+    match &output.as_slice()[index].outcome {
+        CandidateOutcome::Decoded(candidate) => candidate,
+        CandidateOutcome::Rejected(refusal) => panic!("fact {index} refused: {refusal:?}"),
+    }
+}
+
+fn diagnostics(output: &ComposedAssertions) -> Vec<(u32, AdmissionDiagnosticKind, String)> {
+    output
+        .diagnostics()
+        .iter()
+        .map(|row| (row.ordinal, row.kind, row.path.unwrap().to_string()))
+        .collect()
+}
+
+#[test]
+fn an_uncited_participant_the_memory_never_names_is_left_out_and_receipted() {
+    for (text, quote, placeholder, kept) in [
+        (
+            "Blood pressure 150/95.",
+            "Blood pressure 150/95",
+            "Patient (inferred)",
+            "150/95",
+        ),
+        (
+            "Rolled back to v3.8.1 at 10:05.",
+            "Rolled back to v3.8.1",
+            "unspecified initiator",
+            "v3.8.1",
+        ),
+        (
+            "Rent is due on the first of each month.",
+            "Rent is due on the first of each month",
+            "unknown tenant",
+            "Rent",
+        ),
+    ] {
+        let mut row = fact(quote);
+        row["roles"] = json!([
+            {"role": "subject", "value": placeholder},
+            {"role": "object", "quote": kept},
+        ]);
+        let output = fixture(text, json!({"assertions": [row]}));
+        let candidate = decoded(&output, 0);
+        let roles: Vec<_> = candidate
+            .parts()
+            .roles
+            .iter()
+            .map(|role| (role.slot(), role.value().citation()))
+            .collect();
+        let start = text.find(kept).unwrap() as u32;
+        assert_eq!(
+            roles,
+            [(
+                StructuralSlot::Object,
+                Some(CitationRef::Text(
+                    Span::new(start, start + kept.len() as u32).unwrap()
+                ))
+            )],
+            "{text}: the placeholder is never the subject"
+        );
+        assert_eq!(
+            diagnostics(&output),
+            [(
+                1,
+                AdmissionDiagnosticKind::UngroundedValue,
+                "facts[0].roles[0].value".to_owned()
+            )],
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn an_uncited_participant_the_memory_names_is_cited_at_the_memory_words() {
+    for (text, quote, value, cited) in [
+        (
+            "Patient reports chest pain. Started amlodipine 5 mg once daily.",
+            "Started amlodipine 5 mg once daily",
+            "patient",
+            "Patient",
+        ),
+        (
+            "The tenant signed the lease. Paid the deposit on Monday.",
+            "Paid the deposit on Monday",
+            "Tenant",
+            "tenant",
+        ),
+        (
+            "payments-api restarted at 10:04. Recovered by 10:05.",
+            "Recovered by 10:05",
+            "payments-api",
+            "payments-api",
+        ),
+    ] {
+        let mut row = fact(quote);
+        row["roles"] = json!([{"role": "subject", "value": value}]);
+        let output = fixture(text, json!({"assertions": [row]}));
+        let candidate = decoded(&output, 0);
+        let start = text.find(cited).unwrap() as u32;
+        let [CandidateRole::Slot {
+            slot: StructuralSlot::Subject,
+            value:
+                CandidateSlot::Literal {
+                    text: surface,
+                    citation,
+                },
+        }] = candidate.parts().roles.as_slice()
+        else {
+            panic!("{text}: one cited subject: {:?}", candidate.parts().roles);
+        };
+        assert_eq!(&**surface, cited);
+        assert_eq!(
+            *citation,
+            CandidateCitation::Quote(CitationRef::Text(
+                Span::new(start, start + cited.len() as u32).unwrap()
+            ))
+        );
+        assert!(diagnostics(&output).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn a_source_agent_or_the_resolution_of_a_quoted_role_stays_an_uncited_participant() {
+    let text = "Arrived late. My first tournament went well.";
+    let mut creator = fact("Arrived late");
+    creator["roles"] = json!([{"role": "subject", "value": "Ana"}]);
+    let mut resolved = fact("My first tournament went well");
+    resolved["roles"] = json!([
+        {"role": "subject", "quote": "My first tournament"},
+        {"role": "subject", "value": "Ana's first tournament"},
+    ]);
+    let output = fixture(text, json!({"assertions": [creator, resolved]}));
+    let uncited = |index| {
+        decoded(&output, index)
+            .parts()
+            .roles
+            .iter()
+            .filter_map(|role| match role.value() {
+                CandidateSlot::Literal {
+                    text,
+                    citation: CandidateCitation::Inferred,
+                } => Some(text.to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(uncited(0), ["Ana"]);
+    assert_eq!(uncited(1), ["Ana's first tournament"]);
+    assert!(diagnostics(&output).is_empty());
+}
+
+#[test]
+fn a_fact_with_no_relay_and_no_named_speaker_is_attributed_to_the_creator() {
+    let text = "The gate is open.";
+    let mut rows = Vec::new();
+    for who in [
+        json!(null),
+        json!("unknown creator"),
+        json!("the night guard"),
+    ] {
+        let mut row = fact("The gate is open");
+        row["source"] = json!({"who": who, "relayed_by": null});
+        row["basis"] = json!("inferred");
+        rows.push(row);
+    }
+    let mut reported = fact("The gate is open");
+    reported["source"] = json!({"who": "the night guard", "relayed_by": "Ana"});
+    let mut relayed_unknown = fact("The gate is open");
+    relayed_unknown["source"] = json!({"who": null, "relayed_by": "Ana"});
+    rows.extend([reported, relayed_unknown]);
+    let output = fixture(text, json!({"assertions": rows}));
+    for index in 0..3 {
+        assert_eq!(
+            decoded(&output, index).parts().attribution,
+            [CandidateAttribution {
+                agent: CandidateAttributionAgent::Source(CandidateSourceRole::Creator),
+                span: None,
+                basis: AttributionBasis::Inferred,
+            }],
+            "fact {index}: the creator states it"
+        );
+    }
+    let chain: Vec<_> = decoded(&output, 3)
+        .parts()
+        .attribution
+        .iter()
+        .map(|step| (step.agent.clone(), step.basis))
+        .collect();
+    assert_eq!(
+        chain,
+        [
+            (
+                CandidateAttributionAgent::Literal("the night guard".into()),
+                AttributionBasis::Stated
+            ),
+            (
+                CandidateAttributionAgent::Source(CandidateSourceRole::Creator),
+                AttributionBasis::Reported
+            ),
+        ]
+    );
+    assert_refusal(
+        &output,
+        4,
+        ComposeReason::InvalidSource,
+        "facts[4].source.who",
+    );
+}

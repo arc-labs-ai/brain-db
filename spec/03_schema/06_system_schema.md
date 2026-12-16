@@ -115,9 +115,12 @@ whatever verb stated it. The registry row is `brain:<stem>--<digest>` bound
 only in that space, with the digest over the normalized property name in a
 digest domain no sense shares, and the property name as its description. The
 first use declares the cardinality: a `one` property is stateful and
-volatile, a `many` property is neither. The statement's value is the
-assertion's object, or its first stated quantity as amount and unit when the
-object is absent. It is a standing claim (statement kind `Fact`, even for an
+volatile, a `many` property is neither. The statement's value is typed so
+that one value compares equal however the source wrote it: the assertion's
+object (an entity, a literal, or a quantity as its canonical amount — no `+`
+sign, no trailing fractional zeros — and its unit, `36.1 C`), else its first
+stated quantity in the same form, else the time the fact cites as its
+normalized value (`T09:30` for "the standup is at 9:30"). It is a standing claim (statement kind `Fact`, even for an
 event assertion) whose `valid_from` is the assertion's resolved start, or the
 memory's said-at when the resolved time is the said-at's own period at a
 coarser precision or when no time resolved; it carries no `valid_to` until a
