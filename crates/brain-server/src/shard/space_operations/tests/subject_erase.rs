@@ -7,8 +7,8 @@ use brain_core::VECTOR_DIM;
 use brain_metadata::legal_hold::{legal_hold_set, HoldScope};
 use brain_metadata::tables::entity_mention::{SubjectDataKeys, SubjectKeyState};
 use brain_metadata::{
-    work_pending_list, AutoEdgePolicy, LinkStageOutcome, RowScope, SpaceLinkPolicy,
-    SpaceSettlement, SpaceWork, Stage as SettlementStage,
+    work_pending_list, AutoEdgePolicy, LinkStageOutcome, ReportedStage, RowScope, SpaceLinkPolicy,
+    SpaceSettlement, SpaceWork,
 };
 use brain_ops::AdminRestoreOutcome;
 use brain_planner::executor::{with_vector_snapshot, SpaceVectorsError, WarmState};
@@ -62,6 +62,9 @@ async fn inspect(
                 cursors: Default::default(),
                 trace: false,
                 memory_id: memory.raw(),
+                section_limit: None,
+                as_of: None,
+                include: Vec::new(),
                 act_as: None,
             },
         )
@@ -464,14 +467,14 @@ fn warm_memory_index_readmits_a_restored_row() {
         drop(published);
 
         let pending = read_settlement(&owner, key).await;
-        assert_eq!(pending.counts(SettlementStage::AutoEdges).pending(), 2);
-        assert_eq!(pending.counts(SettlementStage::TemporalEdges).pending(), 2);
+        assert_eq!(pending.counts(ReportedStage::AutoEdges).pending(), 2);
+        assert_eq!(pending.counts(ReportedStage::TemporalEdges).pending(), 2);
 
         link_pass(&owner, &drain, target, &[one, two], 3).await;
         assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 2 });
         let linked = read_settlement(&owner, key).await;
-        assert_eq!(linked.counts(SettlementStage::AutoEdges).pending(), 0);
-        assert_eq!(linked.counts(SettlementStage::TemporalEdges).pending(), 0);
+        assert_eq!(linked.counts(ReportedStage::AutoEdges).pending(), 0);
+        assert_eq!(linked.counts(ReportedStage::TemporalEdges).pending(), 0);
 
         forget_for_linking(&owner, &drain, first, one, 4).await;
         assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 1 });
@@ -479,15 +482,15 @@ fn warm_memory_index_readmits_a_restored_row() {
         restore_for_linking(&owner, &drain, first, one, 5).await;
         assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 1 });
         let restored = read_settlement(&owner, key).await;
-        assert_eq!(restored.counts(SettlementStage::AutoEdges).pending(), 0);
-        assert_eq!(restored.counts(SettlementStage::TemporalEdges).pending(), 0);
+        assert_eq!(restored.counts(ReportedStage::AutoEdges).pending(), 0);
+        assert_eq!(restored.counts(ReportedStage::TemporalEdges).pending(), 0);
         assert_eq!(restored.event_tail(), linked.event_tail());
 
         link_pass(&owner, &drain, target, &[one], 6).await;
         assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 2 });
         let relinked = read_settlement(&owner, key).await;
-        assert_eq!(relinked.counts(SettlementStage::AutoEdges).pending(), 0);
-        assert_eq!(relinked.counts(SettlementStage::TemporalEdges).pending(), 0);
+        assert_eq!(relinked.counts(ReportedStage::AutoEdges).pending(), 0);
+        assert_eq!(relinked.counts(ReportedStage::TemporalEdges).pending(), 0);
         assert_eq!(relinked.accepted_write_lsn(), linked.accepted_write_lsn());
         assert_eq!(relinked.settled_through_lsn(), linked.settled_through_lsn());
         assert_eq!(relinked.event_tail(), restored.event_tail());
@@ -495,11 +498,8 @@ fn warm_memory_index_readmits_a_restored_row() {
         encode_as(&fixture, &owner, &drain, first, Some(ALICE), 3, 7).await;
         let next_write = read_settlement(&owner, key).await;
         assert_eq!(next_write.accepted_write_lsn(), 7);
-        assert_eq!(next_write.counts(SettlementStage::AutoEdges).pending(), 1);
-        assert_eq!(
-            next_write.counts(SettlementStage::TemporalEdges).pending(),
-            1
-        );
+        assert_eq!(next_write.counts(ReportedStage::AutoEdges).pending(), 1);
+        assert_eq!(next_write.counts(ReportedStage::TemporalEdges).pending(), 1);
         owner.close().await;
     });
 }

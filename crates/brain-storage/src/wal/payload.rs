@@ -51,7 +51,8 @@ pub use space_claim::{
     ClaimWriter, SpaceClaim, SpaceClaimPayload, SpaceClaimPayloadError, MAX_SPACE_CLAIM_EVIDENCE,
 };
 pub use space_derivation::{
-    SpaceDerivationBody, SpaceDerivationEntry, SpaceDerivationOrigin, SpaceDerivationPayload,
+    QuestionPublicationFailureCode, QuestionPublicationSettlementOutcome, SpaceDerivationBody,
+    SpaceDerivationEntry, SpaceDerivationOrigin, SpaceDerivationPayload,
     SpaceDerivationPayloadError, MAX_DERIVATIONS_PER_RECORD, MAX_DERIVATION_RECORD_BYTES,
 };
 pub use space_edit::{
@@ -71,9 +72,10 @@ pub use space_subject_erase::{
     SPACE_SUBJECT_ERASE_PAYLOAD_LEN,
 };
 pub use space_transaction::{
-    DerivationRequeuePayload, DerivationRequeueSelector, SessionDeleteState,
-    SpaceTransactionOperation, SpaceTransactionOperationPayload, SpaceTransactionPayload,
-    SpaceTransactionPayloadError, MAX_SPACE_TRANSACTION_OPS, SESSION_TITLE_MAX_BYTES,
+    BackfillMode, BackfillPayload, DerivationRequeuePayload, DerivationRequeueSelector,
+    SessionDeleteState, SpaceTransactionOperation, SpaceTransactionOperationPayload,
+    SpaceTransactionPayload, SpaceTransactionPayloadError, MAX_BACKFILL_EXTRACTORS,
+    MAX_SPACE_TRANSACTION_OPS, SESSION_TITLE_MAX_BYTES,
 };
 
 /// Opaque 16-byte fingerprint of an embedding model.
@@ -250,6 +252,7 @@ pub struct SpaceEncodePayload {
     native_request_id: RequestId,
     effects: SpaceEncodeEffects,
     body: EncodePayload,
+    sealed_source: Vec<u8>,
     encoded_len: usize,
 }
 
@@ -287,6 +290,7 @@ impl SpaceEncodePayload {
             native_request_id,
             effects: SpaceEncodeEffects::derivations(false),
             body,
+            sealed_source: Vec::new(),
             encoded_len,
         })
     }
@@ -297,6 +301,27 @@ impl SpaceEncodePayload {
     }
     pub const fn effects(&self) -> SpaceEncodeEffects {
         self.effects
+    }
+
+    /// Attach opaque, scope-sealed source attribution to this record.
+    pub fn with_sealed_source(
+        mut self,
+        sealed_source: Vec<u8>,
+    ) -> Result<Self, SpaceEncodePayloadError> {
+        let encoded_len = self.encoded_len - self.sealed_source.len() + sealed_source.len();
+        check_space_encode_size(encoded_len)?;
+        if sealed_source.len() > SEALED_PAYLOAD_MAX as usize {
+            return Err(SpaceEncodePayloadError::Source(
+                WalPayloadError::BadSealedLength(sealed_source.len() as u32),
+            ));
+        }
+        self.encoded_len = encoded_len;
+        self.sealed_source = sealed_source;
+        Ok(self)
+    }
+
+    pub fn sealed_source(&self) -> &[u8] {
+        &self.sealed_source
     }
 
     /// The full physical lookup key for locating a replay owner.
@@ -359,6 +384,7 @@ impl SpaceEncodePayload {
         put_uuid_bytes(&mut out, self.native_request_id.into());
         out.extend_from_slice(&self.effects.encoded());
         encode_encode(&self.body, &mut out);
+        put_sealed(&mut out, &self.sealed_source);
         debug_assert_eq!(out.len(), self.encoded_len);
         out
     }
@@ -379,10 +405,13 @@ impl SpaceEncodePayload {
         let native_request_id = reader.array16()?.into();
         let effects = SpaceEncodeEffects::from_encoded(reader.u8()?, reader.u8()?)?;
         let body = decode_encode(&mut reader)?;
+        let sealed_source = read_sealed(&mut reader).map_err(SpaceEncodePayloadError::Source)?;
         if !reader.is_at_end() {
             return Err(WalPayloadError::TrailingBytes(reader.remaining()).into());
         }
-        Ok(Self::new(identity, native_request_id, body)?.with_effects(effects))
+        Self::new(identity, native_request_id, body)?
+            .with_effects(effects)
+            .with_sealed_source(sealed_source)
     }
 }
 
@@ -410,6 +439,8 @@ pub enum SpaceEncodePayloadError {
     TooLarge(usize),
     #[error("space ENCODE contains {0} inline edges, exceeding the encoded count")]
     TooManyEdges(usize),
+    #[error("invalid sealed space ENCODE source: {0}")]
+    Source(#[source] WalPayloadError),
     #[error(transparent)]
     Body(#[from] WalPayloadError),
 }
@@ -429,37 +460,18 @@ pub struct EdgePayload {
     pub origin: EdgeOrigin,
 }
 
-/// FORGET WAL record.
-///
-/// `(namespace_id, space_id)` is the tenant the forget was issued by, and
-/// replay retires only a memory that same tenant owns.
+/// Forget member of an exact-space WAL transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForgetPayload {
     pub memory_id: MemoryId,
     pub request_id: RequestId,
-    /// Space the FORGET ran under. Carried in the WAL so subscribe-
-    /// replay can route Forgotten events through the same per-space
-    /// allowlist that filters live publishes — without it, a
-    /// multi-tenant subscriber filtering by `spaces` would silently
-    /// drop every replayed forget.
     pub space_id: SpaceId,
-    /// Namespace the FORGET ran under — the outer half of the scope key.
-    /// A space id is unique only inside its namespace (the `spaces`
-    /// registry is keyed on the pair, and the all-zero base space is
-    /// byte-identical in every namespace), so the namespace is what makes
-    /// the record's tenant nameable.
     pub namespace_id: NamespaceId,
     pub mode: ForgetMode,
     pub reason: ForgetReason,
 }
 
-/// RESTORE_MEMORY WAL record — the mirror of [`ForgetPayload`] for a
-/// soft-forget revert. Re-activates a soft-tombstoned memory: recovery
-/// clears the ACTIVE-cleared flag, drops `tombstoned_at`, re-inserts the
-/// timeline entry, and restores the dedup fingerprint. A hard-forgotten
-/// memory is never the subject of one of these (hard forget is
-/// irreversible), so recovery treats a restore against a hard-forgotten
-/// row as a defensive no-op.
+/// Restore member of an exact-space WAL transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestorePayload {
     pub memory_id: MemoryId,
@@ -481,14 +493,7 @@ pub enum ForgetMode {
     Hard = 1,
 }
 
-/// Why a FORGET record exists.
-///
-/// Every forget on disk carries `ClientRequest`: a memory leaves a shard
-/// only when a caller asks for it. `Eviction` decodes, so an old record
-/// carrying byte `1` still replays, but nothing in the engine writes it —
-/// there is no eviction of memories anywhere. No worker erases a memory,
-/// the consolidation worker stamps its sources and leaves them in place,
-/// and salience decay clamps at a floor instead of removing anything.
+/// Reason carried by a grouped forget member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ForgetReason {
@@ -748,7 +753,6 @@ impl PhaseBodyRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub enum WalPayload {
     Encode(EncodePayload),
-    Forget(ForgetPayload),
     Link(LinkPayload),
     Unlink(UnlinkPayload),
     Reclaim(ReclaimPayload),
@@ -767,9 +771,6 @@ pub enum WalPayload {
     RelationSupersede(RelationSupersedePayload),
     /// Typed-relation tombstone.
     RelationTombstone(RelationTombstonePayload),
-    /// Un-tombstone a soft-forgotten memory (FORGET soft-cascade revert).
-    /// First-class typed payload, the mirror of [`Self::Forget`].
-    RestoreMemory(RestorePayload),
     /// opaque-body record carried as an opaque body. Used for the
     /// entity / statement / schema / audit kinds whose typed body
     /// schemas are layered above; the framing layer transports them
@@ -783,7 +784,6 @@ impl WalPayload {
     pub fn kind(&self) -> WalRecordKind {
         match self {
             Self::Encode(_) => WalRecordKind::Encode,
-            Self::Forget(_) => WalRecordKind::Forget,
             Self::Link(_) => WalRecordKind::Link,
             Self::Unlink(_) => WalRecordKind::Unlink,
             Self::Reclaim(_) => WalRecordKind::Reclaim,
@@ -797,7 +797,6 @@ impl WalPayload {
             Self::RelationLink(_) => WalRecordKind::RelationCreate,
             Self::RelationSupersede(_) => WalRecordKind::RelationSupersede,
             Self::RelationTombstone(_) => WalRecordKind::RelationTombstone,
-            Self::RestoreMemory(_) => WalRecordKind::RestoreMemory,
             Self::PhaseBody(r) => r.kind,
         }
     }
@@ -808,7 +807,6 @@ impl WalPayload {
         let mut out = Vec::new();
         match self {
             Self::Encode(p) => encode_encode(p, &mut out),
-            Self::Forget(p) => encode_forget(p, &mut out),
             Self::Link(p) => encode_link(p, &mut out),
             Self::Unlink(p) => encode_unlink(p, &mut out),
             Self::Reclaim(p) => encode_reclaim(p, &mut out),
@@ -822,7 +820,6 @@ impl WalPayload {
             Self::RelationLink(p) => encode_relation_link(p, &mut out),
             Self::RelationSupersede(p) => encode_relation_supersede(p, &mut out),
             Self::RelationTombstone(p) => encode_relation_tombstone(p, &mut out),
-            Self::RestoreMemory(p) => encode_restore(p, &mut out),
             Self::PhaseBody(r) => {
                 // Layout: space_id (16 B) || opaque body.
                 put_uuid_bytes(&mut out, r.space_id.into());
@@ -853,7 +850,6 @@ impl WalPayload {
             WalRecordKind::SpaceRetire => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::SpaceSubjectErase => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::SpaceConsolidation => return Err(WalPayloadError::ExactSpaceDispatch),
-            WalRecordKind::Forget => Self::Forget(decode_forget(&mut r)?),
             WalRecordKind::Link => Self::Link(decode_link(&mut r)?),
             WalRecordKind::Unlink => Self::Unlink(decode_unlink(&mut r)?),
             WalRecordKind::Reclaim => Self::Reclaim(decode_reclaim(&mut r)?),
@@ -877,29 +873,12 @@ impl WalPayload {
             WalRecordKind::RelationTombstone => {
                 Self::RelationTombstone(decode_relation_tombstone(&mut r)?)
             }
-            WalRecordKind::RestoreMemory => Self::RestoreMemory(decode_restore(&mut r)?),
             // Remaining typed-graph kinds keep the opaque body. Their
             // typed schemas land in later phases; the framing layer
             // transports them unchanged. We early-return so the
             // trailing-bytes check below doesn't fire (the entire
             // payload IS the body).
-            WalRecordKind::EntityCreate
-            | WalRecordKind::EntityUpdate
-            | WalRecordKind::EntityMerge
-            | WalRecordKind::EntityTombstone
-            | WalRecordKind::EntityRename
-            | WalRecordKind::EntityUnmerge
-            | WalRecordKind::StatementCreate
-            | WalRecordKind::StatementSupersede
-            | WalRecordKind::StatementTombstone
-            | WalRecordKind::StatementResolveConflict
-            | WalRecordKind::StatementVoid
-            | WalRecordKind::StatementRetier
-            | WalRecordKind::SchemaUpdate
-            | WalRecordKind::Audit
-            | WalRecordKind::StageCompleted
-            | WalRecordKind::SpaceCreate
-            | WalRecordKind::SpaceDelete => {
+            kind if kind.has_opaque_body() => {
                 // Layout: space_id (16 B) || opaque body. The body
                 // remains opaque to the framing layer; phases 16+
                 // supply typed parsers via their own sinks.
@@ -911,10 +890,9 @@ impl WalPayload {
                     body,
                 }));
             }
+            _ => return Err(WalPayloadError::UnsupportedKind(kind.as_u8())),
         };
-        if !r.is_at_end() {
-            return Err(WalPayloadError::TrailingBytes(r.remaining()));
-        }
+        r.finish()?;
         Ok(payload)
     }
 
@@ -951,6 +929,9 @@ impl WalPayload {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum WalPayloadError {
+    #[error("WAL kind {0:#04x} has no standalone payload")]
+    UnsupportedKind(u8),
+
     #[error("space generation record requires exact-generation recovery")]
     ExactSpaceDispatch,
 
@@ -1084,6 +1065,13 @@ fn put_optional_memory(out: &mut Vec<u8>, memory: Option<MemoryId>) {
 impl<'a> Reader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, cursor: 0 }
+    }
+
+    fn finish(&self) -> Result<(), WalPayloadError> {
+        if !self.is_at_end() {
+            return Err(WalPayloadError::TrailingBytes(self.remaining()));
+        }
+        Ok(())
     }
 
     fn is_at_end(&self) -> bool {
@@ -1379,7 +1367,7 @@ fn space_encode_len(body: &EncodePayload) -> Result<usize, SpaceEncodePayloadErr
     }
     // Fixed fields include every length prefix and option tag.
     const ROW: usize = 16 + 16 + 16 + 4 + 8 + 1 + 4 + 16;
-    const SEALED: usize = 4 + 4 + 4 + 2 + 2 + 4;
+    const SEALED: usize = 4 + 4 + 4 + 2 + 2 + 4 + 4;
     const REQUEST_AND_METADATA: usize = 32 + 4 + 1 + 8 + 1 + 1 + 1;
     const EDGE_FIXED_BYTES: usize = 2 * NodeRef::BYTES + 4 + 1;
     let edge_bytes: usize = body
@@ -2050,14 +2038,6 @@ mod tests {
                 subject: None,
                 tier: brain_core::TrustTier::Observed as u8,
                 content_hash: None,
-            }),
-            WalPayload::Forget(ForgetPayload {
-                memory_id: mid(9),
-                request_id: rid(3),
-                space_id: aid(4),
-                namespace_id: NamespaceId::from(4),
-                mode: ForgetMode::Hard,
-                reason: ForgetReason::Eviction,
             }),
             WalPayload::Link(LinkPayload {
                 source: mnode(10),
@@ -3020,64 +3000,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn forget_payload_scope_round_trips() {
-        // The new `space_id` field on ForgetPayload must survive a
-        // full encode_to_bytes → decode round-trip so subscribe-
-        // replay can populate EventEnvelope.space_id from a
-        // non-default value (the live-publish path already stamps
-        // it from the writer; replay used to fall back to nil and
-        // silently drop forgets for any `spaces`-filtered
-        // subscriber).
-        let space = aid(0x42);
-        let namespace = NamespaceId::from(0x9003);
-        let payload = WalPayload::Forget(ForgetPayload {
-            memory_id: mid(99),
-            request_id: rid(7),
-            space_id: space,
-            namespace_id: namespace,
-            mode: ForgetMode::Hard,
-            reason: ForgetReason::ClientRequest,
-        });
-        let bytes = payload.encode_to_bytes();
-        match WalPayload::decode(WalRecordKind::Forget, &bytes).unwrap() {
-            WalPayload::Forget(p) => {
-                assert_eq!(p.space_id, space);
-                assert_eq!(p.namespace_id, namespace);
-                assert_eq!(p.memory_id, mid(99));
-                assert_eq!(p.mode, ForgetMode::Hard);
-                assert_eq!(p.reason, ForgetReason::ClientRequest);
-            }
-            other => panic!("expected Forget, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn restore_payload_round_trips() {
-        // The un-tombstone WAL record must survive a full
-        // encode_to_bytes → decode round-trip: recovery keys the
-        // idempotency replay off request_id and routes the re-activation
-        // by space_id, so both must reproduce byte-for-byte.
-        let space = aid(0x71);
-        let namespace = NamespaceId::from(0x9004);
-        let payload = WalPayload::RestoreMemory(RestorePayload {
-            memory_id: mid(123),
-            request_id: rid(9),
-            space_id: space,
-            namespace_id: namespace,
-        });
-        let bytes = payload.encode_to_bytes();
-        match WalPayload::decode(WalRecordKind::RestoreMemory, &bytes).unwrap() {
-            WalPayload::RestoreMemory(p) => {
-                assert_eq!(p.memory_id, mid(123));
-                assert_eq!(p.request_id, rid(9));
-                assert_eq!(p.space_id, space);
-                assert_eq!(p.namespace_id, namespace);
-            }
-            other => panic!("expected RestoreMemory, got {other:?}"),
-        }
-    }
-
     /// A minimal sealed ENCODE payload. The blobs are opaque to this layer, so
     /// any bytes serve — what matters is that they survive the round trip.
     fn encode_payload_fixture() -> EncodePayload {
@@ -3414,7 +3336,7 @@ mod tests {
             ));
         }
         assert!(matches!(
-            SpaceEncodePayload::decode(&valid[..valid.len() - 1]),
+            SpaceEncodePayload::decode(&valid[..valid.len() - 5]),
             Err(SpaceEncodePayloadError::Body(
                 WalPayloadError::Underrun { .. }
             ))
@@ -3427,6 +3349,33 @@ mod tests {
                 WalPayloadError::TrailingBytes(1)
             ))
         ));
+    }
+
+    #[test]
+    fn memories_source_wal_standalone() {
+        let (identity, body) = space_encode_fixture();
+        let plain = SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body).unwrap();
+        let plain_bytes = plain.encode_to_bytes();
+        assert!(SpaceEncodePayload::decode(&plain_bytes)
+            .unwrap()
+            .sealed_source()
+            .is_empty());
+        let source = vec![0xA1, 0xB2, 0xC3];
+        let bytes = plain
+            .with_sealed_source(source.clone())
+            .unwrap()
+            .encode_to_bytes();
+        assert_eq!(
+            SpaceEncodePayload::decode(&bytes).unwrap().sealed_source(),
+            source
+        );
+        let source_offset = plain_bytes.len() - 4;
+        for len in source_offset..bytes.len() {
+            assert!(matches!(
+                SpaceEncodePayload::decode(&bytes[..len]),
+                Err(SpaceEncodePayloadError::Source(_))
+            ));
+        }
     }
 
     #[test]

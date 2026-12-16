@@ -1,39 +1,48 @@
 //! `MEMORY_LIST` handler — paginated enumeration of the caller's memories.
 //!
-//! This is not RECALL. There is no cue, no ranking, no relevance
-//! suppression: it walks the caller's `(namespace, space)` timeline in a
-//! stable order and returns one keyset page plus an opaque resume cursor.
-//!
-//! Tombstone note: the timeline index drops a memory's row when it is
-//! tombstoned (so a dead memory never surfaces as a temporal
-//! predecessor), so enumeration returns only active memories. `include_tombstoned`
-//! is honored at the row level, but no tombstoned rows are in the index to
-//! surface — resurfacing them is a follow-up needing a tombstone-retaining
-//! secondary index. The exclude path is exact.
-//!
-//! The timeline sort uses Brain's `ingested_at` for keyset pagination over
-//! [`brain_metadata::tables::memory::MEMORIES_BY_SPACE_TIMELINE_TABLE`].
-//! Source `created_at` is optional and does not affect the cursor.
-//! The other sort axes (salience / occurred / last_accessed) and the
-//! `text_contains` filter have no tenant-scoped index yet and are
-//! rejected with a precise `InvalidRequest` rather than served by an
-//! O(N) full scan.
+//! A stable keyset page over the caller's `(namespace, space)` creation
+//! timeline, or over a bounded set of memory point reads.
 
-use brain_core::nodes::CreatedAt;
+use brain_core::nodes::{CreatedAt, SourceContext};
+use brain_core::{EntityId, MemoryId};
+use brain_index::tantivy_shard::{normalize_speaker_name, tokenizer::lexical_query_terms};
+use brain_metadata::cascade::ForgetGrace;
+use brain_metadata::space_stats::{
+    read_lifecycle_count, walk_lifecycle_timeline, DerivedReadiness, DerivedReadinessError,
+    LifecycleTimelinePosition, MemoryLifecycleState, RedbSpaceStats, StatsAnswer, StatsDimension,
+    StatsProvider,
+};
+use brain_metadata::tables::lexical_postings::{MemoryCandidateQueryError, MemoryCandidateReader};
 use brain_metadata::tables::memory::{
-    memory_timeline_page, space_timeline_prefix_space, MemoryMetadata, MemoryTimelineFilter,
+    space_timeline_created_at, space_timeline_key, space_timeline_memory_id,
+    space_timeline_prefix_space, walk_memory_timeline, MemoryMetadata, MemoryTimelineEnd,
     SPACE_TIMELINE_KEY_LEN,
 };
-use brain_metadata::RowScope;
+use brain_metadata::tables::memory_source::{get_memory_source, MemorySourceError};
+use brain_metadata::{read_memory_counts, MemoryCountError};
+use brain_metadata::{
+    read_pipeline, FailureCause, MemoryPipeline, PipelineSummary, ReportedStage, RowScope,
+    SettlementError, SpaceDerivationError, SubjectDataKeys, WriteKey,
+};
+use brain_planner::executor::{HitRowSource, QueryExecutionError, ResidentSpaceRecordsError};
+use brain_protocol::ops::memory::{
+    MemoryLifecycleWire, MemoryListPipelineWire, MemoryPipelineCauseWire, MemoryPipelineStageWire,
+    MemoryPipelineWire, MemoryRowCounts, MemorySourceWire,
+};
+use brain_protocol::ops::space_state::{Known, UnknownReason};
 use brain_protocol::{
     MemoryListDirWire, MemoryListItem, MemoryListRequest, MemoryListResponseFrame,
-    MemoryListSortWire, MemoryListTimeAxisWire,
+    MemoryListStateWire, MemoryListTotalWire,
 };
-use redb::ReadableTable;
+use brain_storage::recovery::MetadataSinkError;
+use brain_storage::SpaceIdentity;
+use std::{cell::OnceCell, num::NonZeroUsize, ops::ControlFlow};
 
 use crate::error::OpError;
 use crate::handlers::cursor::PageBudget;
 use crate::handlers::limits::{check_entry_count, MEMORY_LIST_KINDS_MAX_ENTRIES};
+use crate::handlers::memory_detail::{visible_memory_in, MemoryDetailError};
+use crate::index::text_indexer::memory::memory_candidate_query;
 
 /// Bytes of the cursor the integrity tag covers:
 /// `[sort(1)][dir(1)][filter_sig(8)][timeline_key(52)]`.
@@ -54,231 +63,827 @@ const CURSOR_KEY_OFFSET: usize = 1 + 1 + 8;
 
 const MAX_LIMIT: u32 = 100;
 
-// CBOR allowance for the item map and field names, fixed values, structured
-// source time and the text length prefix.
-const ITEM_OVERHEAD_BYTES: usize = 205 + 118 + 128 + 9;
+// CBOR allowance: 512 bytes for the full-width row map except text and speaker
+// contents, plus the maximum speaker bytes.
+const ITEM_OVERHEAD_BYTES: usize = 512 + brain_index::tantivy_shard::MAX_SPEAKER_BYTES;
 
-/// MEMORY_LIST answered from `rtxn` for a caller in `scope`: one keyset page
-/// of the scope's memory timeline. `source_of` opens a listed row's text
-/// and source time.
-///
-/// # Errors
-/// `InvalidRequest` or `InvalidField` for a limit, sort, axis, filter or
-/// cursor the listing does not serve; the refusal of `source_of` for an
-/// unreadable payload; `Internal` on a storage failure.
+/// Startup limits for exact-space list reads.
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryListSettings {
+    visits: NonZeroUsize,
+    grace: ForgetGrace,
+}
+
+impl Default for MemoryListSettings {
+    fn default() -> Self {
+        Self::new(
+            NonZeroUsize::new(4096).expect("positive default"),
+            ForgetGrace::DEFAULT,
+        )
+    }
+}
+
+impl MemoryListSettings {
+    pub fn new(visits: NonZeroUsize, grace: ForgetGrace) -> Self {
+        Self { visits, grace }
+    }
+}
+
 pub fn memory_list_in(
     rtxn: &redb::ReadTransaction,
     scope: RowScope,
+    generation: SpaceIdentity,
+    keys: &dyn SubjectDataKeys,
     req: MemoryListRequest,
-    mut source_of: impl FnMut(&MemoryMetadata) -> Result<(String, Option<CreatedAt>), OpError>,
+    text_of: impl FnMut(&MemoryMetadata) -> Result<Option<String>, OpError>,
+) -> Result<MemoryListResponseFrame, OpError> {
+    memory_list_with_settings(
+        rtxn,
+        scope,
+        generation,
+        keys,
+        req,
+        MemoryListSettings::default(),
+        text_of,
+    )
+}
+
+pub fn memory_list_with_settings(
+    txn: &redb::ReadTransaction,
+    scope: RowScope,
+    generation: SpaceIdentity,
+    keys: &dyn SubjectDataKeys,
+    mut req: MemoryListRequest,
+    settings: MemoryListSettings,
+    mut text_of: impl FnMut(&MemoryMetadata) -> Result<Option<String>, OpError>,
 ) -> Result<MemoryListResponseFrame, OpError> {
     if req.limit == 0 || req.limit > MAX_LIMIT {
         return Err(OpError::InvalidRequest(format!(
             "limit must be in 1..={MAX_LIMIT}"
         )));
     }
-    // Enumeration accepts the tenant-scoped timeline sort.
-    if req.sort != MemoryListSortWire::Created {
+    if matches!((req.ingested_from, req.ingested_to), (Some(from), Some(to)) if from > to) {
         return Err(OpError::InvalidRequest(
-            "sort not yet supported; use created".into(),
+            "ingested_from must be <= ingested_to".into(),
         ));
     }
-    // occurred_at has no memory index; a range on it would be a full scan.
-    if req.time_axis == MemoryListTimeAxisWire::Occurred {
-        return Err(OpError::InvalidRequest(
-            "occurred_at time axis not yet supported; use created".into(),
-        ));
-    }
-    if !req.text_contains.is_empty() {
-        return Err(OpError::InvalidRequest(
-            "text filter not yet supported".into(),
-        ));
-    }
-    for (field, value) in [
-        ("salience_min", req.salience_min),
-        ("salience_max", req.salience_max),
-    ] {
-        if !value.is_finite() {
-            return Err(OpError::InvalidField {
-                field: field.into(),
-                expected: Some("finite number".into()),
-                actual: Some(value.to_string()),
-                reason: format!("{field} must be finite"),
-            });
-        }
-    }
-    if req.salience_min > req.salience_max {
-        return Err(OpError::InvalidRequest(
-            "salience_min must be <= salience_max".into(),
-        ));
-    }
-    if req.from_unix_nanos != 0 && req.to_unix_nanos != 0 && req.from_unix_nanos > req.to_unix_nanos
-    {
-        return Err(OpError::InvalidRequest(
-            "from_unix_nanos must be <= to_unix_nanos".into(),
-        ));
-    }
-
+    check_entry_count("ids", req.ids.len(), 100)?;
     check_entry_count("kinds", req.kinds.len(), MEMORY_LIST_KINDS_MAX_ENTRIES)?;
+    req.ids.sort_unstable();
+    req.ids.dedup();
+    req.kinds.sort_unstable_by_key(|kind| *kind as u8);
+    req.kinds.dedup();
 
-    let descending = matches!(req.dir, MemoryListDirWire::Desc);
-    let filter = build_filter(&req);
+    let descending = req.dir == MemoryListDirWire::Desc;
+    let query = memory_candidate_query(
+        req.q.as_deref(),
+        req.speaker.as_deref(),
+        req.entity.map(EntityId::from_bytes),
+    )
+    .map_err(|error| {
+        invalid_filter(
+            match error {
+                MemoryCandidateQueryError::InvalidSpeaker => "speaker",
+                _ => "q",
+            },
+            error.to_string(),
+        )
+    })?;
     let filter_sig = filter_signature(&req);
-
-    // A non-empty cursor must match the current sort/dir/filters exactly,
-    // or the resumed page would silently belong to a different result set.
-    let after_key: Option<[u8; SPACE_TIMELINE_KEY_LEN]> = if req.cursor.is_empty() {
+    let after_key = if req.cursor.is_empty() {
         None
     } else {
         Some(decode_cursor(&req.cursor, scope, &req, &filter_sig)?)
     };
 
-    let page = memory_timeline_page(
-        rtxn,
+    let now = crate::clock::now_unix_nanos();
+    let lifecycle_state = match req.state {
+        MemoryListStateWire::Current => None,
+        MemoryListStateWire::Superseded => Some(MemoryLifecycleState::Superseded),
+        MemoryListStateWire::Forgotten => Some(MemoryLifecycleState::Forgotten),
+    };
+    let projector = MemoryRowProjector::new(generation);
+    let readiness = projector.readiness(txn, scope).map_err(list_read_error)?;
+    require_indexed_filters(&req, readiness)?;
+    let total = list_total(
+        txn,
         scope,
-        descending,
-        after_key.as_ref().map(|k| k.as_slice()),
-        req.limit as usize,
-        &filter,
-    )
-    .map_err(|e| OpError::Internal(format!("memory timeline scan: {e}")))?;
-
-    let mut items: Vec<MemoryListItem> = Vec::with_capacity(page.rows.len());
-    let mut fill = PageBudget::for_response(req.limit as usize).start();
-    let mut has_more = page.has_more;
-    let mut last_emitted_key = None;
-    for (key, row) in &page.rows {
-        if !fill.admit(row.text_size as usize + ITEM_OVERHEAD_BYTES) {
-            has_more = true;
-            break;
-        }
-        let (text, created_at) = source_of(row)?;
-        let (statement_count, entity_count, relation_count) =
-            graph_counts(rtxn, scope, row.memory_id_bytes);
-        let mut item = row_to_item(row, text, created_at.as_ref());
-        item.statement_count = statement_count;
-        item.entity_count = entity_count;
-        item.relation_count = relation_count;
-        items.push(item);
-        last_emitted_key = Some(key);
-    }
-
-    // The scan resumes exclusively after the last emitted timeline key.
-    let next_cursor = if has_more {
-        last_emitted_key
-            .map(|key| encode_cursor(&req, &filter_sig, key))
-            .unwrap_or_default()
+        &req,
+        readiness,
+        lifecycle_state,
+        now,
+        settings.grace,
+    )?;
+    let candidates = if req.q.is_some() || req.entity.is_some() || req.speaker.is_some() {
+        Some(
+            MemoryCandidateReader::open(txn, generation, scope, Some(keys), &query)
+                .map_err(list_read_error)?,
+        )
     } else {
-        Vec::new()
+        None
     };
 
-    let cumulative_count = items.len() as u32;
+    let mut items = Vec::with_capacity(req.limit as usize);
+    let mut fill = PageBudget::for_response(req.limit as usize).start();
+    let mut emit = |row: &MemoryMetadata, lifecycle| -> Result<ControlFlow<()>, OpError> {
+        let state = match lifecycle {
+            MemoryLifecycleWire::Current => MemoryListStateWire::Current,
+            MemoryLifecycleWire::Superseded { .. } => MemoryListStateWire::Superseded,
+            MemoryLifecycleWire::Forgotten { .. } => MemoryListStateWire::Forgotten,
+        };
+        if state != req.state
+            || (!req.kinds.is_empty() && !req.kinds.iter().any(|kind| *kind as u8 == row.kind))
+            || req.session.is_some_and(|session| session != row.session_id)
+            || req.ingested_from.is_some_and(|from| row.ingested_at < from)
+            || req.ingested_to.is_some_and(|to| row.ingested_at > to)
+        {
+            return Ok(ControlFlow::Continue(()));
+        }
+        if let Some(reader) = &candidates {
+            if !reader.matches(row.memory_id()).map_err(list_read_error)? {
+                return Ok(ControlFlow::Continue(()));
+            }
+        }
+        let pipeline = if let Some(expected) = req.pipeline {
+            let actual = read_row_pipeline(txn, row.memory_id()).map_err(list_read_error)?;
+            if !matches!(
+                (expected, actual.summary()),
+                (MemoryListPipelineWire::Settled, MemoryPipelineWire::Settled)
+                    | (
+                        MemoryListPipelineWire::Processing,
+                        MemoryPipelineWire::Processing { .. }
+                    )
+                    | (
+                        MemoryListPipelineWire::Failed,
+                        MemoryPipelineWire::Failed { .. }
+                    )
+            ) {
+                return Ok(ControlFlow::Continue(()));
+            }
+            Some(actual)
+        } else {
+            None
+        };
+        let memory = row.memory_id();
+        let source =
+            MemoryRowProjector::read_source(txn, scope, memory, keys).map_err(|error| {
+                OpError::NamespaceStorageUnavailable {
+                    detail: format!("memory {}: memory source: {error}", memory.raw()),
+                }
+            })?;
+        // CBOR field names, map and value headers, and the optional 16-byte key ID.
+        let source_bytes = source.as_ref().map_or(0, |source| {
+            7 + 1
+                + source
+                    .client_request_id
+                    .as_ref()
+                    .map_or(0, |id| 18 + 2 + id.as_str().len())
+                + source.key_id.as_ref().map_or(0, |_| 7 + 1 + 16)
+        });
+        if !fill.admit(row.text_size as usize + ITEM_OVERHEAD_BYTES + source_bytes) {
+            return Ok(ControlFlow::Break(()));
+        }
+        let mut projection = projector
+            .project_with_pipeline(txn, scope, memory, pipeline)
+            .map_err(list_read_error)?;
+        projection.source = source;
+        let text = text_of(row)?.unwrap_or_default();
+        let source = row_source(row, keys, &text).map_err(list_read_error)?;
+        items.push(projection.build_item(row, text, source, lifecycle).0);
+        Ok(ControlFlow::Continue(()))
+    };
+
+    let (resume, scanned_through) = if let Some(state) =
+        lifecycle_state.filter(|_| req.ids.is_empty())
+    {
+        let after = after_key.as_ref().map(|key| {
+            LifecycleTimelinePosition::new(
+                scope,
+                state,
+                space_timeline_created_at(key),
+                MemoryId::from_be_bytes(space_timeline_memory_id(key)),
+            )
+        });
+        let mut failure = None;
+        let page = walk_lifecycle_timeline(
+            txn,
+            scope,
+            state,
+            descending,
+            after,
+            settings.visits,
+            |position, _| {
+                let result = match visible_memory_in(
+                    txn,
+                    scope,
+                    position.memory_id(),
+                    now,
+                    settings.grace,
+                    keys,
+                ) {
+                    Ok(memory) => emit(memory.row(), memory.lifecycle()),
+                    Err(MemoryDetailError::NotFound) => Ok(ControlFlow::Continue(())),
+                    Err(error) => Err(list_read_error(error)),
+                };
+                match result {
+                    Ok(flow) => Ok(flow),
+                    Err(error) => {
+                        failure = Some(error);
+                        Ok(ControlFlow::Break(()))
+                    }
+                }
+            },
+        )
+        .map_err(list_read_error)?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let resume = page.last_processed().map(|position| {
+            space_timeline_key(
+                scope.namespace_id,
+                scope.space_id_bytes,
+                position.created_at(),
+                0,
+                position.memory_id().to_be_bytes(),
+            )
+        });
+        match page.end() {
+            MemoryTimelineEnd::Exhausted => (None, None),
+            MemoryTimelineEnd::VisitBudget => (resume, page.last_visited().map(|p| p.created_at())),
+            MemoryTimelineEnd::VisitorStopped => (resume, None),
+        }
+    } else if req.ids.is_empty() {
+        let mut failure = None;
+        let page = walk_memory_timeline(
+            txn,
+            scope,
+            descending,
+            after_key.as_ref(),
+            settings.visits,
+            |_, row| {
+                if !row.is_active() {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                let lifecycle =
+                    row.superseded_by()
+                        .map_or(MemoryLifecycleWire::Current, |replacement| {
+                            MemoryLifecycleWire::Superseded {
+                                superseded_by: replacement.raw(),
+                            }
+                        });
+                match emit(&row, lifecycle) {
+                    Ok(flow) => Ok(flow),
+                    Err(error) => {
+                        failure = Some(error);
+                        Ok(ControlFlow::Break(()))
+                    }
+                }
+            },
+        )
+        .map_err(list_read_error)?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        match page.end() {
+            MemoryTimelineEnd::Exhausted => (None, None),
+            MemoryTimelineEnd::VisitBudget => {
+                (page.last_processed_key().copied(), page.scanned_through())
+            }
+            MemoryTimelineEnd::VisitorStopped => (page.last_processed_key().copied(), None),
+        }
+    } else {
+        let mut rows = Vec::with_capacity(req.ids.len());
+        for &id in &req.ids {
+            match visible_memory_in(
+                txn,
+                scope,
+                MemoryId::from_raw(id),
+                now,
+                settings.grace,
+                keys,
+            ) {
+                Ok(memory) => {
+                    let key = space_timeline_key(
+                        scope.namespace_id,
+                        scope.space_id_bytes,
+                        memory.row().ingested_at,
+                        0,
+                        memory.row().memory_id_bytes,
+                    );
+                    if after_key
+                        .is_none_or(|after| if descending { key < after } else { key > after })
+                    {
+                        rows.push((key, memory));
+                    }
+                }
+                Err(MemoryDetailError::NotFound) => {}
+                Err(error) => return Err(list_read_error(error)),
+            }
+        }
+        rows.sort_unstable_by_key(|(key, _)| *key);
+        if descending {
+            rows.reverse();
+        }
+        let mut resume = None;
+        for (visited, (key, memory)) in rows.iter().enumerate() {
+            if visited == settings.visits.get() {
+                return Ok(MemoryListResponseFrame {
+                    items,
+                    next_cursor: encode_cursor(&req, &filter_sig, &rows[visited - 1].0),
+                    total,
+                    scanned_through: Some(rows[visited - 1].1.row().ingested_at),
+                });
+            }
+            if emit(memory.row(), memory.lifecycle())?.is_break() {
+                break;
+            }
+            resume = Some(*key);
+        }
+        if resume == rows.last().map(|(key, _)| *key) {
+            (None, None)
+        } else {
+            (resume, None)
+        }
+    };
     Ok(MemoryListResponseFrame {
         items,
-        next_cursor,
-        cumulative_count,
-        is_final: true,
+        next_cursor: resume
+            .map(|key| encode_cursor(&req, &filter_sig, &key))
+            .unwrap_or_default(),
+        total,
+        scanned_through,
     })
 }
 
-/// Per-memory typed-graph provenance counts — the "graph handles" a client
-/// uses to link a memory row into the graph explorer: how many statements
-/// and relations this memory produced, and how many entities it mentions.
-///
-/// Cheap reverse-index scans only (statements/relations `*_BY_EVIDENCE`, plus
-/// `Mentions` edges) — no full-row fetches. Counts include not-yet-reclaimed
-/// evidence rows for tombstoned artifacts; the timeline page is small
-/// (`limit <= 100`), so the per-row cost is bounded.
-fn graph_counts(
-    rtxn: &redb::ReadTransaction,
-    scope: RowScope,
-    memory_id_bytes: [u8; 16],
-) -> (u32, u32, u32) {
-    use brain_core::{EdgeKindRef, MemoryId, NodeRef};
-    use brain_metadata::tables::edge::walk_outgoing;
-    use brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
-
-    let memory_id = MemoryId::from_be_bytes(memory_id_bytes);
-
-    // Statements sourced by this memory (evidence reverse index).
-    let statements = rtxn
-        .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
-        .ok()
-        .and_then(|t| {
-            let lo = (
-                scope.namespace_id,
-                scope.space_id_bytes,
-                memory_id_bytes,
-                [0u8; 16],
-            );
-            let hi = (
-                scope.namespace_id,
-                scope.space_id_bytes,
-                memory_id_bytes,
-                [0xFFu8; 16],
-            );
-            t.range(lo..=hi).ok().map(Iterator::count)
-        })
-        .unwrap_or(0);
-
-    // Entities this memory mentions (Mentions edges out of the memory node).
-    let entities = walk_outgoing(
-        rtxn,
-        NodeRef::Memory(memory_id),
-        Some(EdgeKindRef::Mentions),
-    )
-    .map(|v| v.len())
-    .unwrap_or(0);
-
-    // Relations sourced by this memory (evidence reverse index).
-    let relations = brain_metadata::relations_with_evidence(rtxn, scope, memory_id)
-        .map(|v| v.len())
-        .unwrap_or(0);
-
-    (
-        u32::try_from(statements).unwrap_or(u32::MAX),
-        u32::try_from(entities).unwrap_or(u32::MAX),
-        u32::try_from(relations).unwrap_or(u32::MAX),
-    )
-}
-
-fn build_filter(req: &MemoryListRequest) -> MemoryTimelineFilter {
-    MemoryTimelineFilter {
-        // `MemoryKindWire` is `#[repr(u8)]` with the same discriminants
-        // the metadata layer stores, so the cast is the identity map.
-        kinds: req.kinds.iter().map(|k| *k as u8).collect(),
-        include_tombstoned: req.include_tombstoned,
-        ingested_from: (req.from_unix_nanos != 0).then_some(req.from_unix_nanos),
-        ingested_to: (req.to_unix_nanos != 0).then_some(req.to_unix_nanos),
-        salience_min: req.salience_min,
-        salience_max: req.salience_max,
+fn invalid_filter(field: &str, reason: String) -> OpError {
+    OpError::InvalidField {
+        field: field.into(),
+        expected: None,
+        actual: None,
+        reason,
     }
 }
 
-fn row_to_item(
+fn list_read_error(error: impl std::fmt::Display) -> OpError {
+    OpError::Internal(format!("memory list: {error}"))
+}
+
+fn require_indexed_filters(
+    req: &MemoryListRequest,
+    readiness: DerivedReadiness,
+) -> Result<(), OpError> {
+    if req.pipeline.is_some() && readiness == DerivedReadiness::Unpublished {
+        return Err(invalid_filter(
+            "pipeline",
+            "pipeline filter is unindexed".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn list_total(
+    txn: &redb::ReadTransaction,
+    scope: RowScope,
+    req: &MemoryListRequest,
+    readiness: DerivedReadiness,
+    lifecycle_state: Option<MemoryLifecycleState>,
+    now: u64,
+    grace: ForgetGrace,
+) -> Result<MemoryListTotalWire, OpError> {
+    use MemoryListTotalWire::{Estimate, Exact, Unknown};
+
+    let narrowed = req.q.is_some()
+        || req.speaker.is_some()
+        || req.entity.is_some()
+        || req.session.is_some()
+        || req.pipeline.is_some()
+        || !req.ids.is_empty()
+        || req.ingested_from.is_some()
+        || req.ingested_to.is_some();
+    let stats = RedbSpaceStats::new(txn, scope);
+    let state_only = !narrowed && req.kinds.is_empty();
+    if lifecycle_state == Some(MemoryLifecycleState::Forgotten) {
+        let StatsAnswer::Exact(count) = stats
+            .restorable_forgotten(now, grace.as_nanos())
+            .map_err(list_read_error)?
+        else {
+            return Ok(Unknown);
+        };
+        return Ok(lifecycle_total(req, state_only, count));
+    }
+    if lifecycle_state == Some(MemoryLifecycleState::Superseded) {
+        if !narrowed && !req.kinds.is_empty() {
+            let mut value = 0_u64;
+            for kind in &req.kinds {
+                let count =
+                    MemoryLifecycleState::read_superseded_kind_count(txn, scope, (*kind).into())
+                        .map_err(list_read_error)?;
+                value = value
+                    .checked_add(count)
+                    .ok_or_else(|| list_read_error("superseded kind total overflow"))?;
+            }
+            return Ok(Exact { value });
+        }
+        let count = read_lifecycle_count(txn, scope, MemoryLifecycleState::Superseded)
+            .map_err(list_read_error)?;
+        return Ok(lifecycle_total(req, state_only, count));
+    }
+    if state_only {
+        let superseded = read_lifecycle_count(txn, scope, MemoryLifecycleState::Superseded)
+            .map_err(list_read_error)?;
+        let live = stats.counts().map_err(list_read_error)?.live;
+        let value = live
+            .checked_sub(superseded)
+            .ok_or_else(|| list_read_error("superseded count exceeds live count"))?;
+        return Ok(Exact { value });
+    }
+    if readiness == DerivedReadiness::Unpublished {
+        return Ok(Unknown);
+    }
+
+    let mut bound = None;
+    if !req.kinds.is_empty() {
+        let mut sum = 0_u64;
+        for kind in &req.kinds {
+            let StatsAnswer::Exact(count) = stats
+                .cardinality(StatsDimension::Kind(*kind as u8))
+                .map_err(list_read_error)?
+            else {
+                return Ok(Unknown);
+            };
+            if narrowed {
+                sum = sum.saturating_add(count);
+            } else {
+                let superseded =
+                    MemoryLifecycleState::read_superseded_kind_count(txn, scope, (*kind).into())
+                        .map_err(list_read_error)?;
+                let current = count.checked_sub(superseded).ok_or_else(|| {
+                    list_read_error("superseded kind count exceeds active kind count")
+                })?;
+                sum = sum
+                    .checked_add(current)
+                    .ok_or_else(|| list_read_error("current kind total overflow"))?;
+            }
+        }
+        if !narrowed {
+            return Ok(Exact { value: sum });
+        }
+        bound = Some(sum);
+    }
+    for dimension in [
+        req.session.map(StatsDimension::Session),
+        match (req.ingested_from, req.ingested_to) {
+            (Some(from), Some(to))
+                if StatsDimension::day_of(from) == StatsDimension::day_of(to) =>
+            {
+                Some(StatsDimension::day_of(from))
+            }
+            _ => None,
+        },
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let StatsAnswer::Exact(count) = stats.cardinality(dimension).map_err(list_read_error)?
+        else {
+            return Ok(Unknown);
+        };
+        bound = Some(bound.map_or(count, |previous| previous.min(count)));
+    }
+    if !req.ids.is_empty() {
+        let count = req.ids.len() as u64;
+        bound = Some(bound.map_or(count, |previous| previous.min(count)));
+    }
+    Ok(bound.map_or(Unknown, |value| Estimate { value }))
+}
+
+fn lifecycle_total(req: &MemoryListRequest, state_only: bool, count: u64) -> MemoryListTotalWire {
+    if state_only {
+        MemoryListTotalWire::Exact { value: count }
+    } else {
+        let value = if req.ids.is_empty() {
+            count
+        } else {
+            count.min(req.ids.len() as u64)
+        };
+        MemoryListTotalWire::Estimate { value }
+    }
+}
+
+/// Projects derived fields from one exact-generation snapshot.
+pub struct MemoryRowProjector {
+    generation: SpaceIdentity,
+    readiness: OnceCell<DerivedReadiness>,
+}
+
+impl MemoryRowProjector {
+    pub fn new(generation: SpaceIdentity) -> Self {
+        Self {
+            generation,
+            readiness: OnceCell::new(),
+        }
+    }
+
+    pub fn project(
+        &self,
+        txn: &redb::ReadTransaction,
+        scope: RowScope,
+        memory: MemoryId,
+        source: HitRowSource,
+    ) -> Result<MemoryRowProjection, QueryExecutionError> {
+        if source.is_pending() {
+            return Ok(MemoryRowProjection::unknown(UnknownReason::Unavailable));
+        }
+        self.project_with_pipeline(txn, scope, memory, None)
+    }
+
+    pub fn read_source(
+        txn: &redb::ReadTransaction,
+        scope: RowScope,
+        memory: MemoryId,
+        keys: &dyn SubjectDataKeys,
+    ) -> Result<Option<MemorySourceWire>, MemorySourceError> {
+        get_memory_source(txn, Some(keys), scope, memory)
+    }
+
+    pub fn project_detail(
+        &self,
+        txn: &redb::ReadTransaction,
+        scope: RowScope,
+        memory: MemoryId,
+        source: Option<MemorySourceWire>,
+    ) -> Result<MemoryRowProjection, QueryExecutionError> {
+        let mut projection = self.project_with_pipeline(txn, scope, memory, None)?;
+        projection.source = source;
+        if matches!(
+            projection.settlement.pipeline,
+            Known::Unknown {
+                reason: UnknownReason::Rebuilding
+            }
+        ) {
+            projection.settlement.write = read_row_write_key(txn, memory)?;
+        }
+        Ok(projection)
+    }
+
+    fn readiness(
+        &self,
+        txn: &redb::ReadTransaction,
+        scope: RowScope,
+    ) -> Result<DerivedReadiness, QueryExecutionError> {
+        Ok(match self.readiness.get() {
+            Some(readiness) => *readiness,
+            None => {
+                #[cfg(test)]
+                count_row_point_read();
+                let readiness = RedbSpaceStats::new(txn, scope)
+                    .derived_readiness(self.generation.generation())
+                    .map_err(|error| {
+                        let cause = match error {
+                            DerivedReadinessError::Stats(error) => error.into(),
+                            other => MetadataSinkError::Corruption(other.to_string()),
+                        };
+                        ResidentSpaceRecordsError::StatsReadiness(cause)
+                    })?;
+                *self.readiness.get_or_init(|| readiness)
+            }
+        })
+    }
+
+    fn project_with_pipeline(
+        &self,
+        txn: &redb::ReadTransaction,
+        scope: RowScope,
+        memory: MemoryId,
+        settlement: Option<RowSettlement>,
+    ) -> Result<MemoryRowProjection, QueryExecutionError> {
+        if self.readiness(txn, scope)? == DerivedReadiness::Unpublished {
+            return Ok(MemoryRowProjection::unknown(UnknownReason::Rebuilding));
+        }
+
+        #[cfg(test)]
+        count_row_point_read();
+        let counts = read_memory_counts(txn, scope, self.generation, self.generation, memory)
+            .map_err(|error| match error {
+                MemoryCountError::Table(error) => ResidentSpaceRecordsError::from(error).into(),
+                MemoryCountError::Storage(error) => ResidentSpaceRecordsError::from(error).into(),
+                MemoryCountError::ForeignGeneration => QueryExecutionError::ScopeMismatch,
+                other => ResidentSpaceRecordsError::StatsReadiness(MetadataSinkError::Corruption(
+                    other.to_string(),
+                ))
+                .into(),
+            })?;
+        let settlement = match settlement {
+            Some(settlement) => settlement,
+            None => read_row_pipeline(txn, memory)?,
+        };
+
+        Ok(MemoryRowProjection {
+            counts: Known::Exact {
+                value: MemoryRowCounts {
+                    statements: counts.statements(),
+                    entities: counts.entities(),
+                    people: counts.people(),
+                    relations: counts.relations(),
+                    links_in: counts.links_in(),
+                    links_out: counts.links_out(),
+                },
+            },
+            settlement,
+            source: None,
+        })
+    }
+}
+
+fn settlement_error(error: SettlementError) -> ResidentSpaceRecordsError {
+    ResidentSpaceRecordsError::from(SpaceDerivationError::Settlement(error))
+}
+
+fn read_row_write_key(
+    txn: &redb::ReadTransaction,
+    memory: MemoryId,
+) -> Result<Option<WriteKey>, QueryExecutionError> {
+    #[cfg(test)]
+    count_row_point_read();
+    Ok(WriteKey::for_memory(txn, memory).map_err(settlement_error)?)
+}
+
+fn read_row_pipeline(
+    txn: &redb::ReadTransaction,
+    memory: MemoryId,
+) -> Result<RowSettlement, QueryExecutionError> {
+    let write = read_row_write_key(txn, memory)?;
+    let pipeline = match write {
+        Some(key) => {
+            #[cfg(test)]
+            count_row_point_read();
+            read_pipeline(txn, key).map_err(settlement_error)?
+        }
+        None => None,
+    };
+    Ok(RowSettlement {
+        write,
+        pipeline: pipeline.map_or(
+            Known::Unknown {
+                reason: UnknownReason::Unavailable,
+            },
+            |value| Known::Exact { value },
+        ),
+    })
+}
+
+struct RowSettlement {
+    write: Option<WriteKey>,
+    pipeline: Known<MemoryPipeline>,
+}
+
+impl RowSettlement {
+    fn summary(&self) -> MemoryPipelineWire {
+        let pipeline = match &self.pipeline {
+            Known::Exact { value } => value,
+            Known::Unknown { reason } => return MemoryPipelineWire::Unknown { reason: *reason },
+        };
+        match pipeline.summary() {
+            PipelineSummary::Settled => MemoryPipelineWire::Settled,
+            PipelineSummary::Processing => MemoryPipelineWire::Processing {
+                stage: pipeline.processing_stage().map(wire_stage),
+            },
+            PipelineSummary::Failed(failure) => MemoryPipelineWire::Failed {
+                stage: wire_stage(failure.stage()),
+                cause: match failure.cause() {
+                    FailureCause::PermanentProviderFailure => {
+                        MemoryPipelineCauseWire::PermanentProviderFailure
+                    }
+                    FailureCause::RetryExhausted => MemoryPipelineCauseWire::RetryExhausted,
+                    FailureCause::PublicationFailed => MemoryPipelineCauseWire::PublicationFailed,
+                    FailureCause::InvalidData => MemoryPipelineCauseWire::InvalidData,
+                },
+            },
+        }
+    }
+}
+
+pub struct MemoryRowProjection {
+    counts: Known<MemoryRowCounts>,
+    settlement: RowSettlement,
+    source: Option<MemorySourceWire>,
+}
+
+impl MemoryRowProjection {
+    fn unknown(reason: UnknownReason) -> Self {
+        Self {
+            counts: Known::Unknown { reason },
+            settlement: RowSettlement {
+                write: None,
+                pipeline: Known::Unknown { reason },
+            },
+            source: None,
+        }
+    }
+
+    pub fn into_fields(
+        self,
+    ) -> (
+        MemoryLifecycleWire,
+        Known<MemoryRowCounts>,
+        MemoryPipelineWire,
+    ) {
+        (
+            MemoryLifecycleWire::Current,
+            self.counts,
+            self.settlement.summary(),
+        )
+    }
+
+    pub fn build_item(
+        self,
+        row: &MemoryMetadata,
+        text: String,
+        (speaker, created_at): (Option<String>, Option<CreatedAt>),
+        lifecycle: MemoryLifecycleWire,
+    ) -> (MemoryListItem, Option<WriteKey>, Known<MemoryPipeline>) {
+        let item = MemoryListItem {
+            memory_id: u128::from_be_bytes(row.memory_id_bytes),
+            space_id: row.space_id_bytes,
+            session_id: row.session_id,
+            session_ordinal: row.session_ordinal(),
+            speaker,
+            text,
+            kind: row.kind,
+            lifecycle,
+            ingested_at: row.ingested_at,
+            created_at: created_at.as_ref().map(Into::into),
+            salience_now: row.salience,
+            salience_initial: row.salience_initial,
+            counts: self.counts,
+            pipeline: self.settlement.summary(),
+            source: self.source,
+        };
+        (item, self.settlement.write, self.settlement.pipeline)
+    }
+}
+
+/// The creator name and source creation time a row's sealed source context
+/// carries, opened against its utterance.
+pub fn row_source(
     row: &MemoryMetadata,
-    text: String,
-    created_at: Option<&CreatedAt>,
-) -> MemoryListItem {
-    MemoryListItem {
-        memory_id: u128::from_be_bytes(row.memory_id_bytes),
-        space_id: row.space_id_bytes,
-        session_id: row.session_id,
-        text,
-        kind: row.kind,
-        state: u8::from(!row.is_active()),
-        ingested_at: row.ingested_at,
-        created_at: created_at.map(Into::into),
-        last_accessed_at_unix_nanos: row.last_accessed_at_unix_nanos,
-        salience: row.salience,
-        access_count: row.access_count,
-        // Memory rows omit the originating request id.
-        source_request_id: [0u8; 16],
-        // The page loop fills these from the evidence indexes once the row's
-        // text is in hand.
-        statement_count: 0,
-        entity_count: 0,
-        relation_count: 0,
+    keys: &dyn brain_metadata::SubjectDataKeys,
+    text: &str,
+) -> Result<RowSource, brain_metadata::MemoryPayloadError> {
+    let source = row.open_source_context(Some(keys), text)?;
+    Ok((
+        source
+            .as_ref()
+            .and_then(SourceContext::creator)
+            .map(|creator| creator.name().to_owned()),
+        source.as_ref().and_then(SourceContext::created_at).cloned(),
+    ))
+}
+
+/// A row's creator name and source creation time.
+pub type RowSource = (Option<String>, Option<CreatedAt>);
+
+/// The row's text with its creator name and source creation time.
+pub fn row_text_source(
+    txn: &redb::ReadTransaction,
+    scope: RowScope,
+    keys: &dyn brain_metadata::SubjectDataKeys,
+    row: &MemoryMetadata,
+) -> Result<(String, RowSource), brain_metadata::MemoryPayloadError> {
+    let text = brain_metadata::TextReader::open(txn, Some(keys), scope)?
+        .get_string_of_row(row)?
+        .unwrap_or_default();
+    if text.len() != row.text_size as usize {
+        return Err(brain_metadata::MemoryPayloadError::Unreadable);
+    }
+    let source = row_source(row, keys, &text)?;
+    Ok((text, source))
+}
+
+#[cfg(test)]
+thread_local! {
+    static ROW_POINT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_row_point_read() {
+    ROW_POINT_READS.set(ROW_POINT_READS.get() + 1);
+}
+
+#[cfg(test)]
+pub fn take_row_point_reads() -> usize {
+    ROW_POINT_READS.replace(0)
+}
+
+fn wire_stage(stage: ReportedStage) -> MemoryPipelineStageWire {
+    match stage {
+        ReportedStage::Extraction => MemoryPipelineStageWire::Extraction,
+        ReportedStage::EntityResolution => MemoryPipelineStageWire::EntityResolution,
+        ReportedStage::StatementIndexing => MemoryPipelineStageWire::StatementIndexing,
+        ReportedStage::LexicalPublication => MemoryPipelineStageWire::LexicalPublication,
+        ReportedStage::StatementVectors => MemoryPipelineStageWire::StatementVectors,
+        ReportedStage::AutoEdges => MemoryPipelineStageWire::AutoEdges,
+        ReportedStage::TemporalEdges => MemoryPipelineStageWire::TemporalEdges,
     }
 }
 
@@ -288,19 +893,52 @@ fn row_to_item(
 /// flips it, invalidating an in-flight cursor.
 fn filter_signature(req: &MemoryListRequest) -> [u8; 8] {
     let mut h = blake3::Hasher::new();
-    h.update(&[req.sort as u8, req.dir as u8, req.time_axis as u8]);
-    h.update(&[u8::from(req.include_tombstoned)]);
-    for k in &req.kinds {
-        h.update(&[*k as u8]);
-    }
-    // Length-delimit the kinds list so `[0,1]` and `[1]`+something can't
-    // collide.
+    h.update(&[req.sort as u8, req.dir as u8, req.state as u8]);
     h.update(&(req.kinds.len() as u32).to_le_bytes());
-    h.update(&req.from_unix_nanos.to_le_bytes());
-    h.update(&req.to_unix_nanos.to_le_bytes());
-    h.update(&req.salience_min.to_le_bytes());
-    h.update(&req.salience_max.to_le_bytes());
-    h.update(req.text_contains.as_bytes());
+    for kind in &req.kinds {
+        h.update(&[*kind as u8]);
+    }
+    let speaker = req.speaker.as_deref().map(normalize_speaker_name);
+    let literal = req.q.as_deref().map(normalize_speaker_name);
+    let mut terms = req.q.as_deref().map_or_else(Vec::new, lexical_query_terms);
+    terms.sort_unstable();
+    terms.dedup();
+    h.update(&(terms.len() as u32).to_le_bytes());
+    for term in terms {
+        h.update(&(term.len() as u32).to_le_bytes());
+        h.update(term.as_bytes());
+    }
+    for field in [
+        literal.as_deref().map(str::as_bytes),
+        speaker.as_deref().map(str::as_bytes),
+        req.entity.as_ref().map(|id| id.as_slice()),
+        req.pipeline
+            .map(|pipeline| [pipeline as u8])
+            .as_ref()
+            .map(|tag| tag.as_slice()),
+        req.session
+            .map(u64::to_le_bytes)
+            .as_ref()
+            .map(|id| id.as_slice()),
+        req.ingested_from
+            .map(u64::to_le_bytes)
+            .as_ref()
+            .map(|time| time.as_slice()),
+        req.ingested_to
+            .map(u64::to_le_bytes)
+            .as_ref()
+            .map(|time| time.as_slice()),
+    ] {
+        h.update(&[u8::from(field.is_some())]);
+        if let Some(bytes) = field {
+            h.update(&(bytes.len() as u32).to_le_bytes());
+            h.update(bytes);
+        }
+    }
+    h.update(&(req.ids.len() as u32).to_le_bytes());
+    for id in &req.ids {
+        h.update(&id.to_le_bytes());
+    }
     let full = h.finalize();
     let mut out = [0u8; 8];
     out.copy_from_slice(&full.as_bytes()[..8]);
@@ -372,7 +1010,8 @@ fn decode_cursor(
         ));
     }
     if body[0] != req.sort as u8 || body[1] != req.dir as u8 || body[2..CURSOR_KEY_OFFSET] != *sig {
-        return Err(OpError::InvalidRequest(
+        return Err(invalid_filter(
+            "cursor",
             "stale_cursor: filters changed between pages".into(),
         ));
     }

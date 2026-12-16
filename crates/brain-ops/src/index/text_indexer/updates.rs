@@ -30,8 +30,7 @@ use super::statement::{
     StatementProjectionError, StatementPublicationError, StatementTextBatch,
     StatementTextDispatcher, StatementTextOp,
 };
-use crate::write::phase::TombstoneMode;
-use crate::write::{Phase, TombstoneTarget, Write};
+use crate::write::{Phase, Write};
 
 /// A committed change to the lexical documents of one space.
 #[derive(Debug, Clone, PartialEq)]
@@ -140,14 +139,6 @@ impl LexicalChange {
                 *ingested_at,
                 *session_id,
             )),
-            Phase::Tombstone {
-                target: TombstoneTarget::Memory { id, mode },
-                ..
-            } if id.namespace() == namespace => Some(Self::MemoryForgotten {
-                id: *id,
-                space,
-                hard: matches!(mode, TombstoneMode::Hard),
-            }),
             Phase::UpdateKind { id, .. } | Phase::UpdateSession { id, .. }
                 if id.namespace() == namespace =>
             {
@@ -189,6 +180,12 @@ impl LexicalChange {
             ingested_at,
             session: session.raw(),
         }
+    }
+
+    /// Remove a forgotten memory's document, purging its indexed text on hard forget.
+    #[must_use]
+    pub fn memory_forgotten(id: MemoryId, space: SpaceId, hard: bool) -> Self {
+        Self::MemoryForgotten { id, space, hard }
     }
 
     /// The space whose index the change lands in, when the change names it.

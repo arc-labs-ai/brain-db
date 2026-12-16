@@ -7,7 +7,7 @@ How Brain restricts ANN search to a subset of memories, and what the closed set 
 `SemanticFilters` is the whole vocabulary the vector lane admits. For a memory-scoped search the fields that bind are:
 
 - **`namespace_id`** — the tenant wall. Unconditional: a row from another namespace never surfaces, and there is no escape that widens recall across tenants.
-- **`include_tombstoned`** — `false` on the RECALL path, which excludes soft-forgotten rows at the source.
+- **Lifecycle** — exact-space RECALL uses `state` to select current, superseded, or restorable soft-forgotten rows.
 - **`space_ids`** — a set; empty admits every space on the shard.
 - **`memory_kind`** — one of Episodic, Semantic, Consolidated.
 - **`created_at_ms`** — an inclusive range of Unix-millisecond buckets for the
@@ -43,9 +43,9 @@ The beam is sized to the fetch, not to `k`: `ef_eff = max(ef, fetch_k)`, capped 
 The retriever opens one read transaction and one `memories` table handle, then builds a closure over it. Per candidate the closure does a point lookup and runs the predicate in a fixed order, bailing on the first refusal:
 
 1. `namespace_id` mismatch → refuse. The tenant wall is first and unconditional.
-2. Not active and `include_tombstoned` is false → refuse.
+2. Tombstoned row → admit under `state=forgotten` before the restore deadline and refuse otherwise.
 3. `space_filter` non-empty and the row's space is not in it → refuse.
-4. `kind_filter` set and the row's kind differs → refuse.
+4. `kinds` is nonempty and omits the row's kind → refuse. Exact-space RECALL also checks `speaker`, `entity` and `state` before ranking.
 5. `created_range` set and the row's ingestion millisecond falls outside → refuse.
 6. `session_filter` non-empty and the row's session is not in it → refuse.
 

@@ -83,7 +83,7 @@ Each WAL record carries:
 
 The record header is exactly 32 bytes and holds:
 - `lsn` (8 bytes)
-- `record_type` (1 byte) — encode, forget, link, etc.
+- `record_type` (1 byte) — encode, link, space transaction, etc.
 - `flags` (1 byte)
 - 2 reserved bytes
 - `payload_length` (4 bytes)
@@ -258,7 +258,7 @@ The `record_type` byte:
 |---|---|---|
 | 0 | Reserved | Never used |
 | 1 | ENCODE | A new memory was created |
-| 2 | FORGET | A memory was forgotten |
+| 2 (0x02) | Reserved | Retired standalone FORGET |
 | 3 | LINK | An edge was added |
 | 4 | UNLINK | An edge was removed |
 | 5 | UPDATE_SALIENCE | A memory's salience was updated |
@@ -329,21 +329,52 @@ The arena holds slot metadata only. The request digest and encoded reply
 restore idempotency, and the dedup decision and optional content hash restore
 the fingerprint index under the recorded scope.
 
-### 6. FORGET record payload
+After the ENCODE body, `SpaceEncodePayload` carries `sealed_source`: the
+caller attribution (client request ID and API key ID) sealed under the
+memory row's payload key, length-prefixed, with length zero when the write
+named neither. It is distinct from the source context inside the body.
+Recovery restores the attribution row from it. An ENCODE member of
+`SPACE_TRANSACTION` appends a predecessor presence byte and, when present,
+the 16-byte ID of the current memory it supersedes in the same space.
 
-```
-struct ForgetPayload {
-    memory_id: MemoryId,             // 16 bytes
-    request_id: RequestId,           // 16 bytes
-    space_id: SpaceId,               // 16 bytes
-    mode: ForgetMode,                // 0 = Soft, 1 = Hard
-    reason: ForgetReason,            // 0 = ClientRequest, 1 = Eviction
-}
-```
+### 6. Grouped memory lifecycle members
 
-`space_id` is carried so subscribe-replay can route a replayed `Forgotten` event through the same per-space allowlist that filters a live publish. Without it a multi-tenant subscriber filtering by `spaces` would silently drop every replayed forget.
+`SPACE_TRANSACTION` (`0x66`) carries an ordered set of typed members for one
+namespace, space and physical generation, identified by the transaction ID
+within that scope. The member wrapper carries its own request ID, request hash
+and operation timestamp. The nested request ID must match the wrapper. The
+nested namespace and space must match the group, and the memory ID must belong
+to that namespace.
+(`crates/brain-storage/src/wal/payload/space_transaction.rs:710–729,776–810,950–975,1085–1099`)
 
-`ForgetReason::Eviction` is a **decodable value no producer writes.** It exists in the enum and in the decoder's match, and nothing in the engine constructs it, because there is no eviction ([`01_arena.md`](01_arena.md) §6 under Growth). Every forget on disk carries `ClientRequest`.
+| Member tag | Member | Nested body in byte order |
+|---|---|---|
+| `0x01` | FORGET | Memory ID, request ID and space ID (16 bytes each), namespace ID (u32 LE), mode (u8), reason (u8) |
+| `0x04` | RESTORE | Memory ID, request ID and space ID (16 bytes each), namespace ID (u32 LE) |
+| `0x09` | SCHEMA_PAGE | One schema-rebuild page: owner, target, expected cursor and the page's sealed selection |
+| `0x0A` | BACKFILL | Namespace ID (u32 LE), space ID (16 bytes), memory ID (16 bytes), mode (`0` live, `1` dry run), extractor count (u8, 1–64), extractor IDs (u32 LE, strictly ascending) |
+
+The transaction record schema byte is `5`.
+
+FORGET mode is `0` for soft or `1` for hard. The reason byte is `0` for
+client request or `1` for eviction. The decoder requires complete consumption
+of each nested body.
+(`crates/brain-storage/src/wal/payload.rs:1480–1518`,
+`crates/brain-storage/src/wal/payload/space_transaction.rs:617–635,776–810`)
+
+The generation owner applies the members in order in one records transaction.
+FORGET applies the tombstone and cascade. RESTORE reactivates the soft-forgotten
+memory and reverses the applicable cascade effects. State changes, receipts and
+per-memory history at the group LSN commit together. A failed application
+commits none of these effects. Recovery uses the same grouped application path.
+A matching committed transaction receipt skips member application, so replay
+does not append lifecycle history a second time for that group LSN.
+(`crates/brain-metadata/src/recovery/memory.rs:2044–2054,2166–2180,2243–2275,2380–2412`)
+
+Raw WAL tags `0x02` and `0x64` are reserved. The raw record decoder rejects
+them as unknown record types (`crates/brain-storage/src/wal/kinds.rs:19`).
+The nested member tags are internal to the WAL. Public native FORGET and
+RESTORE use the [native opcode registry](../04_wire_protocol/03_opcodes.md).
 
 ### 7. LINK record payload
 
@@ -605,10 +636,10 @@ Entity / statement / relation / schema / audit mutations go through the same WAL
 | 0x51 | STAGE_COMPLETED | background-stage completion — **change feed only**, see below |
 | 0x60 | SPACE_CREATE | space registry row provisioned |
 | 0x61 | SPACE_DELETE | space scope-prefix delete (registry + cascade) |
-| 0x64 | RESTORE_MEMORY | un-tombstone a soft-forgotten memory |
+| 0x64 | Reserved | Retired standalone RESTORE_MEMORY |
 | 0x65 | SPACE_ENCODE | exact-space memory write (§5) |
-| 0x66 | SPACE_TRANSACTION | exact-space transaction, including source-aware ENCODE and schema-page requeue members |
-| 0x68 | SPACE_DERIVATION | generation-scoped assertion publication or settlement, or a separately authored graph write |
+| 0x66 | SPACE_TRANSACTION | exact-space transaction, including source-aware ENCODE, grouped memory lifecycle (§6), session, schema-page requeue and backfill members |
+| 0x68 | SPACE_DERIVATION | generation-scoped assertion publication or settlement, a separately authored graph write, or a question publication settlement |
 | 0x6C | SPACE_SCHEMA | checked schema activation and initial rebuild state |
 
 `SpaceDerivationPayload` is the sole WAL carrier that publishes assertion
@@ -617,7 +648,15 @@ checked fragment for WAL, checkpoint and owner storage. The entry also
 carries the resolved entity and projection mutations and the settlement or
 rebuild-ticket outcome. A terminal settlement has its own extraction body
 and leaves the last complete set intact. Request-origin graph writes use
-their own body. The encoder checks the origin/body pairing and the whole
+their own body. An abandoned extraction settlement records its failure cause
+(permanent provider failure, retry exhausted, publication failed or invalid
+data), which space status reports. The derivation record schema byte is `4`.
+Entry origin tag `0` is extraction and `1` is request; both carry a subject
+presence byte, a body tag (`0` assertion set, `1` terminal settlement, `2`
+authored graph) and the length-prefixed seal. Origin tag `2` is a question
+publication settlement: the 16-byte memory ID, the committed revision as
+`u64` LE and an outcome byte (`0` published, `1`–`4` the failure cause in the
+order above). It carries no subject and no body. The encoder checks the origin/body pairing and the whole
 encoded derivation record cap before append.
 
 #### 21.1 Canonical assertion-set fragment
@@ -719,11 +758,15 @@ kind to select entity or statement embeddings. Entity vector bodies use the
 `crates/brain-metadata/src/space_link.rs`,
 `crates/brain-metadata/src/space_entity_vectors.rs`).
 
-Most of these travel as an **opaque body**: the framing layer transports the bytes unchanged and the typed schema is layered above. Three do not, and are first-class typed payloads instead — relation create / supersede / tombstone, so recovery can rebuild the unified edge row and its sidecar atomically, and `RESTORE_MEMORY`, which is the exact mirror of `FORGET` and re-activates the row, clears `tombstoned_at`, re-inserts the timeline entry and restores the dedup fingerprint, idempotently.
+Most of these travel as an **opaque body**: the framing layer transports the bytes unchanged and the typed schema is layered above. Relation create, supersede and tombstone use typed payloads so recovery can rebuild the unified edge row and its sidecar atomically. `SPACE_TRANSACTION` uses the grouped member decoder for memory lifecycle mutations (§6).
 
 **`STAGE_COMPLETED` (0x51) is not state.** It is a subscribe-replay change-feed record — the durable backing for a `StageCompleted` event — and there is no table it hydrates, unlike every typed-graph write which has a durable counterpart. It is always flagged `FLAG_SUBSCRIBE_EVENT` and **recovery skips it**, exactly like the flagged typed-graph event records. A replay that applied it would be replaying a notification.
 
-Recovery: on startup, the WAL is replayed. Memory frames (§3) hydrate memory state; entity / statement / relation / registry frames hydrate the rest. Derived indexes (tantivy, entity / statement HNSW) are rebuilt from the authoritative redb tables (see [`../10_metadata/02_table_layout.md`](../10_metadata/02_table_layout.md) §14) if missing or corrupt.
+On startup, recovery replays standalone records by their supported kinds and
+dispatches `SPACE_TRANSACTION` records to the exact generation owner. Derived
+indexes (tantivy, entity / statement HNSW) are rebuilt from the authoritative
+redb tables (see [`../10_metadata/02_table_layout.md`](../10_metadata/02_table_layout.md)
+§14) if missing or corrupt.
 
 A replay failure caused by the **record's own illegality** — a create the API already refused — is a skip, not corruption; see [`04_recovery.md`](04_recovery.md) §5a. The distinction is what keeps one legitimately-refused request from making a shard permanently unbootable.
 

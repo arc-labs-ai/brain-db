@@ -28,7 +28,8 @@ use std::sync::Arc;
 
 use brain_core::MemoryId;
 use brain_embed::Dispatcher;
-use brain_index::hype_hnsw::HypeHnswIndex;
+use brain_index::hype_hnsw::{HypeHnswIndex, HypeQuestionId};
+use brain_index::semantic_retriever::SemanticRetrieval;
 use brain_index::statement_hnsw::StatementHnswIndex;
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{
@@ -39,15 +40,15 @@ use brain_index::{
 };
 use brain_metadata::registry::{scope_bound, ScopeBound};
 use brain_metadata::tables::memory::{
-    space_timeline_prefix_space, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
-    SPACE_TIMELINE_KEY_LEN,
+    space_timeline_memory_id, space_timeline_prefix_space, space_timeline_session_id,
+    MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE, SPACE_TIMELINE_KEY_LEN,
 };
 use brain_metadata::tables::memory_payload::MemoryPayloadError;
 use brain_metadata::tables::statement::OpenStatementRows;
 use brain_metadata::tables::vector_pointer::{
     SealedUnder, VectorPointer, MEMORY_VECTOR_POINTERS_TABLE,
 };
-use brain_metadata::FrameCrypto;
+use brain_metadata::{ArtifactReader, FrameCrypto, RowScope, SubjectDataKeys};
 use brain_planner::executor::context::{NamespaceStores, SharedMetadataDb};
 use brain_storage::frames::writer::FrameKey;
 use futures_lite::future::block_on;
@@ -380,6 +381,25 @@ impl SpaceGraphCache {
     }
 }
 
+fn committed_question_revision<'keys>(
+    id: MemoryId,
+    rtxn: &redb::ReadTransaction,
+    memories: &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
+    keys: Option<&'keys dyn SubjectDataKeys>,
+    readers: &mut HashMap<RowScope, Option<ArtifactReader<'keys>>>,
+) -> Option<u64> {
+    // A question with no readable committed revision is never a candidate.
+    let Ok(Some(row)) = memories.get(id.to_be_bytes()) else {
+        return None;
+    };
+    let row = row.value();
+    let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+    let reader = readers
+        .entry(scope)
+        .or_insert_with(|| ArtifactReader::open(rtxn, keys, scope).ok());
+    reader.as_ref()?.questions_revision(id).ok().flatten()
+}
+
 /// Production `SemanticRetriever` impl.
 ///
 /// Cheap to `Clone` — every field is `Arc`-like.
@@ -525,10 +545,10 @@ impl BrainSemanticRetriever {
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
         arena: Option<&dyn SpaceVectorSource>,
-    ) -> Result<Vec<RankedItem>, SemanticError> {
+    ) -> Result<SemanticRetrieval, SemanticError> {
         // The arena marks the shard read path. Each named space has its own
         // lane; the shared graph covers only spaces whose local lane declines.
-        let mut lanes: Vec<Vec<RankedItem>> = Vec::new();
+        let mut lanes = Vec::new();
         let mut shared_spaces = Vec::new();
         if arena.is_some() && !filters.space_ids.is_empty() {
             for &space in &filters.space_ids {
@@ -612,10 +632,17 @@ impl BrainSemanticRetriever {
         // the direct lane, and merge best-per-memory. Recall-additive — a
         // direct hit is never dropped; a memory found only via HyPE joins
         // the lane. Done while the read txn + table are still open so the
-        self.apply_hype_union(&mut direct, vector, config, filters, &table);
+        let matches = self.apply_hype_union(
+            &mut direct,
+            vector,
+            config,
+            filters,
+            &table,
+            (&rtxn, &store),
+        );
         drop(rtxn);
 
-        lanes.push(direct);
+        lanes.push(SemanticRetrieval::new(direct, matches));
         Ok(merge_space_lanes(lanes, config.top_k))
     }
 
@@ -677,7 +704,7 @@ impl BrainSemanticRetriever {
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
         rows: u64,
-    ) -> Result<Option<Vec<RankedItem>>, SemanticError> {
+    ) -> Result<Option<SemanticRetrieval>, SemanticError> {
         let namespace_id = filters.namespace_id;
         let space_bytes: [u8; 16] = Into::<[u8; 16]>::into(filters.space_ids[0]);
         let store = self.store(namespace_id)?;
@@ -726,10 +753,10 @@ impl BrainSemanticRetriever {
             let (key, _) =
                 entry.map_err(|e| SemanticError::Internal(format!("timeline entry: {e}")))?;
             let key = key.value();
-            if key.len() != SPACE_TIMELINE_KEY_LEN {
+            let Ok(key) = <&[u8; SPACE_TIMELINE_KEY_LEN]>::try_from(key) else {
                 continue;
-            }
-            let id = MemoryId::from_raw(u128::from_be_bytes(key[36..52].try_into().unwrap()));
+            };
+            let id = MemoryId::from_be_bytes(space_timeline_memory_id(key));
             if graph.index.contains(id) {
                 continue;
             }
@@ -811,10 +838,17 @@ impl BrainSemanticRetriever {
             .index
             .search(vector, config.top_k, Some(ef), id_passes);
         let mut direct = project_memory_hits(hits, config.similarity_threshold);
-        self.apply_hype_union(&mut direct, vector, config, filters, &memories);
+        let matches = self.apply_hype_union(
+            &mut direct,
+            vector,
+            config,
+            filters,
+            &memories,
+            (&rtxn, &store),
+        );
         drop(rtxn);
         drop(cache);
-        Ok(Some(direct))
+        Ok(Some(SemanticRetrieval::new(direct, matches)))
     }
 
     /// Fold vectors into the per-space graphs a query asked for, and report
@@ -881,11 +915,12 @@ impl BrainSemanticRetriever {
                     break;
                 };
                 let key = key.value().to_vec();
-                if key.len() != SPACE_TIMELINE_KEY_LEN {
+                let Ok(timeline_key) = <&[u8; SPACE_TIMELINE_KEY_LEN]>::try_from(key.as_slice())
+                else {
                     graph.warm_cursor = Some(key);
                     continue;
-                }
-                let id = MemoryId::from_raw(u128::from_be_bytes(key[36..52].try_into().unwrap()));
+                };
+                let id = MemoryId::from_be_bytes(space_timeline_memory_id(timeline_key));
                 if graph.index.contains(id) {
                     graph.warm_cursor = Some(key);
                     continue;
@@ -970,7 +1005,7 @@ impl BrainSemanticRetriever {
         vector: &[f32; VECTOR_DIM],
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
-    ) -> Result<Option<Vec<RankedItem>>, SemanticError> {
+    ) -> Result<Option<SemanticRetrieval>, SemanticError> {
         let namespace_id = filters.namespace_id;
         let space_bytes: [u8; 16] = Into::<[u8; 16]>::into(filters.space_ids[0]);
 
@@ -1024,21 +1059,18 @@ impl BrainSemanticRetriever {
             let (k, _v) =
                 entry.map_err(|e| SemanticError::Internal(format!("timeline entry: {e}")))?;
             let key = k.value();
-            if key.len() != SPACE_TIMELINE_KEY_LEN {
+            let Ok(key) = <&[u8; SPACE_TIMELINE_KEY_LEN]>::try_from(key) else {
+                continue;
+            };
+            // The timeline key supplies session scope without a row lookup.
+            if !filters.session_ids.is_empty()
+                && !filters
+                    .session_ids
+                    .contains(&space_timeline_session_id(key))
+            {
                 continue;
             }
-            // Session scope is carried inline in the key (bytes 28..36) —
-            // no extra row lookup needed to honour `session_ids`.
-            if !filters.session_ids.is_empty() {
-                let mut sid = [0u8; 8];
-                sid.copy_from_slice(&key[28..36]);
-                if !filters.session_ids.contains(&u64::from_be_bytes(sid)) {
-                    continue;
-                }
-            }
-            let mut idb = [0u8; 16];
-            idb.copy_from_slice(&key[36..52]);
-            let id = MemoryId::from_raw(u128::from_be_bytes(idb));
+            let id = MemoryId::from_be_bytes(space_timeline_memory_id(key));
 
             // Tombstone gate: a single-space read reaches live memories only
             // (see `SINGLE_SPACE_INCLUDE_TOMBSTONED`), so a soft-forgotten
@@ -1239,7 +1271,14 @@ impl BrainSemanticRetriever {
         let mut direct = project_memory_hits(hits, config.similarity_threshold);
 
         let hype_started = std::time::Instant::now();
-        self.apply_hype_union(&mut direct, vector, config, filters, &memories_t);
+        let matches = self.apply_hype_union(
+            &mut direct,
+            vector,
+            config,
+            filters,
+            &memories_t,
+            (&rtxn, &store),
+        );
         let hype_micros = hype_started.elapsed().as_micros();
 
         tracing::debug!(
@@ -1260,7 +1299,7 @@ impl BrainSemanticRetriever {
         );
         drop(rtxn);
 
-        Ok(Some(direct))
+        Ok(Some(SemanticRetrieval::new(direct, matches)))
     }
 
     /// Union HyPE question-vector hits into a memory lane's direct hits.
@@ -1275,9 +1314,10 @@ impl BrainSemanticRetriever {
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
         memories: &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
-    ) {
+        (rtxn, store): (&redb::ReadTransaction, &SharedMetadataDb),
+    ) -> HashMap<MemoryId, HypeQuestionId> {
         let Some(hype) = self.hype_index.as_ref() else {
-            return;
+            return HashMap::new();
         };
         let measure = tracing::enabled!(
             target: "brain_ops::semantic_retriever",
@@ -1292,9 +1332,12 @@ impl BrainSemanticRetriever {
         // otherwise it silently falls back to the index default (64) and
         // cannot widen its beam on large/low-selectivity shards the way the
         // sibling memory probe does.
+        let mut readers = HashMap::new();
         let raw = hype
             .read()
-            .search_with_ef(vector, config.top_k, Some(config.ef_search))
+            .search_with_ef(vector, config.top_k, Some(config.ef_search), |id| {
+                committed_question_revision(id, rtxn, memories, store.subject_keys(), &mut readers)
+            })
             .unwrap_or_default();
         let probe_nanos = probe_started
             .map(|started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
@@ -1311,9 +1354,10 @@ impl BrainSemanticRetriever {
         // Each returned memory is checked against its row's liveness and
         // the caller's metadata scope after clearing the score threshold.
         let mut resolve_nanos: u64 = 0;
-        let filtered: Vec<(MemoryId, f32)> = raw
+        let filtered: Vec<_> = raw
             .into_iter()
-            .filter(|(id, score)| {
+            .filter(|(question, score)| {
+                let id = question.memory_id();
                 let resolve_started = measure.then(std::time::Instant::now);
                 let passes = *score >= config.similarity_threshold
                     && memories
@@ -1343,7 +1387,7 @@ impl BrainSemanticRetriever {
         // Merge time includes best-per-memory reduction, direct score
         // lifting, ordering bridge-only memories, and the final top-k cut.
         let merge_started = measure.then(std::time::Instant::now);
-        let contribution = merge_memory_hits(direct, filtered, config.top_k);
+        let (contribution, matches) = merge_memory_hits(direct, filtered, config.top_k);
         if let (Some(probe_nanos), Some(filter_setup_nanos), Some(started)) =
             (probe_nanos, filter_setup_nanos, merge_started)
         {
@@ -1363,6 +1407,7 @@ impl BrainSemanticRetriever {
                 "hype union stage costs",
             );
         }
+        matches
     }
 
     fn search_statement(
@@ -1460,7 +1505,7 @@ impl SemanticRetriever for BrainSemanticRetriever {
         scope: SemanticScope,
         config: &SemanticRetrieverConfig,
         arena: Option<&dyn SpaceVectorSource>,
-    ) -> Result<Vec<RankedItem>, SemanticError> {
+    ) -> Result<SemanticRetrieval, SemanticError> {
         validate_semantic_filters(&config.filters.0, scope)?;
         // The cue must come from the model that produced the indexed
         // vectors. Checked before the embed and before any index read,
@@ -1484,11 +1529,13 @@ impl SemanticRetriever for BrainSemanticRetriever {
             // entity-anchored) keeps the shared-HNSW path, so it passes
             // `None` for the arena.
             SemanticScope::Memory => self.search_memory(&vector, config, &config.filters.0, arena),
-            SemanticScope::Statement => self.search_statement(&vector, config, &config.filters.0),
+            SemanticScope::Statement => self
+                .search_statement(&vector, config, &config.filters.0)
+                .map(|items| SemanticRetrieval::new(items, HashMap::new())),
             SemanticScope::Both => {
                 let memory = self.search_memory(&vector, config, &config.filters.0, None)?;
                 let statement = self.search_statement(&vector, config, &config.filters.0)?;
-                Ok(merge_and_rerank(memory, statement, config))
+                Ok(memory.map_items(|items| merge_and_rerank(items, statement, config)))
             }
         };
         let search_us = t_search.elapsed().as_micros();
@@ -1535,7 +1582,30 @@ impl SemanticRetriever for BrainSemanticRetriever {
         let Some(hype) = self.hype_index.as_ref() else {
             return Vec::new();
         };
-        hype.read().search(query, k).unwrap_or_default()
+        // The score-only probe serves already-admitted candidates and has no caller snapshot.
+        let stores: HashMap<_, _> = self.stores.sweep_namespaces().into_iter().collect();
+        let mut snapshots = HashMap::new();
+        let mut readers = HashMap::new();
+        hype.read()
+            .search(query, k, |id| {
+                let namespace = id.namespace();
+                let store = stores.get(&namespace)?;
+                let snapshot = snapshots.entry(namespace).or_insert_with(|| {
+                    let Ok(rtxn) = store.read_txn() else {
+                        return None;
+                    };
+                    let Ok(memories) = rtxn.open_table(MEMORIES_TABLE) else {
+                        return None;
+                    };
+                    Some((rtxn, memories))
+                });
+                let (rtxn, memories) = snapshot.as_ref()?;
+                committed_question_revision(id, rtxn, memories, store.subject_keys(), &mut readers)
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(question, score)| (question.memory_id(), score))
+            .collect()
     }
 
     fn statement_slot_hits_for_query(
@@ -1681,72 +1751,73 @@ fn merge_and_rerank(
 /// A single lane keeps its order, ranks, and payloads, truncated to `top_k`.
 /// Its order carries the direct / question-bridge structure
 /// [`merge_memory_hits`] built.
-fn merge_space_lanes(mut lanes: Vec<Vec<RankedItem>>, top_k: usize) -> Vec<RankedItem> {
+fn merge_space_lanes(mut lanes: Vec<SemanticRetrieval>, top_k: usize) -> SemanticRetrieval {
     if lanes.len() <= 1 {
-        let mut only = lanes.pop().unwrap_or_default();
-        only.truncate(top_k);
-        return only;
+        let only = lanes.pop().unwrap_or_default();
+        if only.items().len() <= top_k {
+            return only;
+        }
+        return only.map_items(|mut items| {
+            items.truncate(top_k);
+            items
+        });
     }
-    let lane_floor = top_k / lanes.len();
+    let lane_count = lanes.len();
+    let lane_floor = top_k / lane_count;
     // Equal scores retain first-seen lane and hit order.
     let mut seen: HashMap<RankedItemId, usize> = HashMap::new();
     // Each distinct hit belongs to the first lane that produced it.
-    let mut merged: Vec<(usize, RankedItem)> = Vec::new();
-    for (lane, item) in lanes
-        .iter()
-        .enumerate()
-        .flat_map(|(lane, hits)| hits.iter().map(move |hit| (lane, hit)))
-    {
-        match seen.get(&item.id) {
-            Some(&at) => {
-                if item.score > merged[at].1.score {
-                    merged[at].1.score = item.score;
+    let mut merged: Vec<(usize, RankedItem, Option<HypeQuestionId>)> = Vec::new();
+    for (lane, hits) in lanes.into_iter().enumerate() {
+        let (items, matches) = hits.into_parts();
+        for mut item in items {
+            let question = match item.id {
+                RankedItemId::Memory(id) => matches.get(&id).copied(),
+                _ => None,
+            };
+            match seen.get(&item.id) {
+                Some(&at) => {
+                    if item.score > merged[at].1.score {
+                        merged[at].1.score = item.score;
+                        merged[at].2 = question;
+                    }
                 }
-            }
-            None => {
-                seen.insert(item.id, merged.len());
-                merged.push((
-                    lane,
-                    RankedItem {
-                        id: item.id,
-                        rank: 0,
-                        score: item.score,
-                        snippet: None,
-                    },
-                ));
+                None => {
+                    seen.insert(item.id, merged.len());
+                    item.snippet = None;
+                    merged.push((lane, item, question));
+                }
             }
         }
     }
     merged.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
-    let mut lane_counts = vec![0; lanes.len()];
+    let mut lane_counts = vec![0; lane_count];
     let mut reserved = vec![false; merged.len()];
     let mut remaining = top_k;
     // Each lane reserves its best scores before the shared budget is spent.
-    for (at, (lane, _)) in merged.iter().enumerate() {
+    for (at, (lane, _, _)) in merged.iter().enumerate() {
         if lane_counts[*lane] < lane_floor {
             reserved[at] = true;
             lane_counts[*lane] += 1;
             remaining -= 1;
         }
     }
-    let mut merged: Vec<RankedItem> = merged
-        .into_iter()
-        .enumerate()
-        .filter_map(|(at, (_, item))| {
-            if reserved[at] {
-                return Some(item);
-            }
+    let mut items = Vec::new();
+    let mut matches = HashMap::new();
+    for (at, (_, mut item, question)) in merged.into_iter().enumerate() {
+        if !reserved[at] {
             if remaining == 0 {
-                return None;
+                continue;
             }
             remaining -= 1;
-            Some(item)
-        })
-        .collect();
-    for (i, item) in merged.iter_mut().enumerate() {
-        item.rank = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        }
+        if let Some(question) = question {
+            matches.insert(question.memory_id(), question);
+        }
+        item.rank = u32::try_from(items.len() + 1).unwrap_or(u32::MAX);
+        items.push(item);
     }
-    merged
+    SemanticRetrieval::new(items, matches)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1761,53 +1832,53 @@ struct HypeUnionContribution {
 
 fn merge_memory_hits(
     direct: &mut Vec<RankedItem>,
-    hype: Vec<(MemoryId, f32)>,
+    hype: Vec<(HypeQuestionId, f32)>,
     top_k: usize,
-) -> HypeUnionContribution {
+) -> (HypeUnionContribution, HashMap<MemoryId, HypeQuestionId>) {
     if hype.is_empty() {
         direct.truncate(top_k);
-        return HypeUnionContribution::default();
+        return (HypeUnionContribution::default(), HashMap::new());
     }
     // Best HyPE score per memory.
-    let mut hype_by_id: HashMap<MemoryId, f32> = HashMap::new();
-    for (id, score) in hype {
+    let mut hype_by_id: HashMap<MemoryId, (HypeQuestionId, f32)> =
+        HashMap::with_capacity(hype.len());
+    for (question, score) in hype {
         hype_by_id
-            .entry(id)
+            .entry(question.memory_id())
             .and_modify(|cur| {
-                if score > *cur {
-                    *cur = score;
+                if score > cur.1 {
+                    *cur = (question, score);
                 }
             })
-            .or_insert(score);
+            .or_insert((question, score));
     }
     let distinct_memories = hype_by_id.len();
-    // Collision: lift a direct hit's score to max(direct, hype) without
-    // moving it, and note which ids are already in the direct head.
-    let mut direct_ids: HashSet<MemoryId> = HashSet::new();
-    for item in direct.iter_mut() {
-        if let RankedItemId::Memory(m) = item.id {
-            direct_ids.insert(m);
-            if let Some(hs) = hype_by_id.get(&m) {
-                if *hs > item.score {
-                    item.score = *hs;
+    let mut matches = HashMap::with_capacity(top_k.min(distinct_memories));
+    // A question contributes to a direct hit only when it lifts the score.
+    for (index, item) in direct.iter_mut().enumerate() {
+        if let RankedItemId::Memory(id) = item.id {
+            if let Some((question, score)) = hype_by_id.remove(&id) {
+                if score > item.score {
+                    item.score = score;
+                    if index < top_k {
+                        matches.insert(id, question);
+                    }
                 }
             }
         }
     }
-    // HyPE-only memories (not already in the direct head), descending by
-    // HyPE score, appended after the direct hits.
-    let mut hype_only: Vec<(MemoryId, f32)> = hype_by_id
-        .into_iter()
-        .filter(|(id, _)| !direct_ids.contains(id))
-        .collect();
-    let new_memories = hype_only.len();
+    direct.truncate(top_k);
+    let new_memories = hype_by_id.len();
     let added_memories = new_memories.min(top_k.saturating_sub(direct.len()));
+    let mut hype_only: Vec<_> = hype_by_id.into_values().collect();
     hype_only.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.raw().cmp(&b.0.raw()))
+            .then_with(|| a.0.memory_id().raw().cmp(&b.0.memory_id().raw()))
     });
-    for (id, score) in hype_only {
+    for (question, score) in hype_only.into_iter().take(added_memories) {
+        let id = question.memory_id();
+        matches.insert(id, question);
         direct.push(RankedItem {
             id: RankedItemId::Memory(id),
             rank: 0,
@@ -1815,16 +1886,18 @@ fn merge_memory_hits(
             snippet: None,
         });
     }
-    direct.truncate(top_k);
     // Dense 1-based ranks in the new direct-first order.
     for (i, item) in direct.iter_mut().enumerate() {
         item.rank = (i as u32) + 1;
     }
-    HypeUnionContribution {
-        distinct_memories,
-        new_memories,
-        added_memories,
-    }
+    (
+        HypeUnionContribution {
+            distinct_memories,
+            new_memories,
+            added_memories,
+        },
+        matches,
+    )
 }
 
 /// Deploy-time gate for occupancy-scaled `ef_search`
@@ -1968,7 +2041,19 @@ mod tests;
 
 #[cfg(test)]
 mod hype_union_stage_cost_tests {
-    use super::{merge_memory_hits, HypeUnionContribution, MemoryId, RankedItem, RankedItemId};
+    use super::{HypeQuestionId, HypeUnionContribution, MemoryId, RankedItem, RankedItemId};
+
+    fn merge_memory_hits(
+        direct: &mut Vec<RankedItem>,
+        hits: Vec<(MemoryId, f32)>,
+        top_k: usize,
+    ) -> HypeUnionContribution {
+        let hits = hits
+            .into_iter()
+            .map(|(id, score)| (HypeQuestionId::new(id, 1, 0), score))
+            .collect();
+        super::merge_memory_hits(direct, hits, top_k).0
+    }
 
     #[must_use]
     fn direct_memory(id: MemoryId, score: f32) -> RankedItem {

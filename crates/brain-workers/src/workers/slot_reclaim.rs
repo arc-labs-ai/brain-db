@@ -1,8 +1,8 @@
 //! Slot reclamation worker.
 //!
-//! Scans for memories whose `tombstoned_at_unix_nanos + grace_period`
-//! is past, and reclaims them: delete the MEMORIES row + adjacent
-//! edges + the plaintext (TEXTS) + the write-artifact bundle (embedding
+//! Scans for memories at or beyond their restore deadline and reclaims them:
+//! delete the MEMORIES row, adjacent edges, plaintext (TEXTS), and the
+//! write-artifact bundle (embedding
 //! vector + derived graph) that a soft FORGET deferred to grace expiry —
 //! one wtxn per memory keeps lock duration small. The shard writer appends
 //! Reclaim before deletion and shares the teardown with WAL recovery.
@@ -34,9 +34,8 @@
 //!   dangling edges (`EDGES_OUT` where `target = id`) survive — the
 //!   edge-scrub worker cleans those up.
 //! - **HNSW node: tombstoned at forget, dropped at rebuild.** The
-//!   memory's HNSW node is marked tombstoned when the FORGET commits
-//!   (the writer's `Tombstone(Memory)` side-effect), so the semantic
-//!   lane already excludes it; the tombstoned node itself is dropped
+//!   grouped FORGET commit tombstones the memory's HNSW node, so the
+//!   semantic lane already excludes it. The tombstoned node is dropped
 //!   from the graph on the next HNSW maintenance rebuild. Reclamation
 //!   does not touch the HNSW.
 //! - **HyPE question-vectors purged here as a backstop.** FORGET
@@ -53,7 +52,8 @@ use std::pin::Pin;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brain_core::MemoryId;
-use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::cascade::ForgetGrace;
+use brain_metadata::tables::memory::{restore_deadline, MEMORIES_TABLE};
 use redb::ReadableTable;
 use tracing::trace;
 
@@ -62,13 +62,9 @@ use crate::context::WorkerContext;
 use crate::error::WorkerError;
 use crate::worker::Worker;
 
-/// The default FORGET grace window, the one a restore honours. Configurable
-/// per worker via [`SlotReclamationWorker::with_grace_period`].
-pub const DEFAULT_FORGET_GRACE: Duration = brain_metadata::cascade::FORGET_GRACE;
-
 pub struct SlotReclamationWorker {
     config: WorkerConfig,
-    grace_period: Duration,
+    grace_period: ForgetGrace,
 }
 
 impl SlotReclamationWorker {
@@ -76,7 +72,7 @@ impl SlotReclamationWorker {
     pub fn new() -> Self {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::SlotReclamation),
-            grace_period: DEFAULT_FORGET_GRACE,
+            grace_period: ForgetGrace::DEFAULT,
         }
     }
 
@@ -87,14 +83,31 @@ impl SlotReclamationWorker {
     }
 
     #[must_use]
-    pub fn with_grace_period(mut self, d: Duration) -> Self {
-        self.grace_period = d;
+    pub fn with_forget_grace(mut self, grace: ForgetGrace) -> Self {
+        self.grace_period = grace;
         self
+    }
+
+    fn tombstone_has_expired(grace_nanos: u64, tombstoned_at: u64, now_nanos: u64) -> bool {
+        now_nanos >= restore_deadline(tombstoned_at, grace_nanos)
+    }
+
+    fn grace_nanos(&self) -> u64 {
+        self.grace_period.as_nanos()
+    }
+
+    /// Run a cycle with one decision timestamp for scanning, rechecking and WAL.
+    pub async fn run_cycle_at(
+        &self,
+        ctx: &WorkerContext,
+        now_nanos: u64,
+    ) -> Result<usize, WorkerError> {
+        do_reclaim_cycle(self, ctx, now_nanos).await
     }
 
     #[must_use]
     pub fn grace_period(&self) -> Duration {
-        self.grace_period
+        self.grace_period.duration()
     }
 }
 
@@ -118,27 +131,24 @@ impl Worker for SlotReclamationWorker {
         &'a self,
         ctx: &'a WorkerContext,
     ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>> + 'a>> {
-        Box::pin(do_reclaim_cycle(self, ctx))
+        Box::pin(async move { self.run_cycle_at(ctx, now_unix_nanos()).await })
     }
 }
 
 async fn do_reclaim_cycle(
     worker: &SlotReclamationWorker,
     ctx: &WorkerContext,
+    now_nanos: u64,
 ) -> Result<usize, WorkerError> {
     let cfg = worker.config.clone();
     if cfg.batch_size == 0 {
         return Ok(0);
     }
-    let grace_nanos = u64::try_from(worker.grace_period.as_nanos()).unwrap_or(u64::MAX);
-    let now_nanos = now_unix_nanos();
-    let cutoff_nanos = now_nanos.saturating_sub(grace_nanos);
+    let grace_nanos = worker.grace_nanos();
     let started = Instant::now();
     let mut total_reclaimed = 0usize;
     for metadata in ctx.ops.executor.stores.sweep_targets() {
-        // ── Scan phase: collect candidates above the cutoff. Bounded by
-        //    batch_size + max_runtime. Reads run inside one read txn
-        //    with the mutex held; no .await crosses the lock. ─────────
+        // Scan tombstones that have reached their restore deadline.
         let candidates: Vec<MemoryId> = {
             let rtxn = metadata
                 .read_txn()
@@ -156,7 +166,7 @@ async fn do_reclaim_cycle(
                 let Some(ts) = meta.tombstoned_at_unix_nanos else {
                     continue;
                 };
-                if ts >= cutoff_nanos {
+                if !SlotReclamationWorker::tombstone_has_expired(grace_nanos, ts, now_nanos) {
                     continue;
                 }
                 out.push(MemoryId::from_be_bytes(key.value()));
@@ -190,7 +200,7 @@ async fn do_reclaim_cycle(
                     WorkerError::Ops("slot reclaim requires the durable shard writer".into())
                 })?;
             if writer
-                .reclaim_memory(id, cutoff_nanos, now_nanos)
+                .reclaim_memory(id, grace_nanos, now_nanos)
                 .await
                 .map_err(|e| WorkerError::Ops(format!("slot reclaim: {e}")))?
             {
@@ -215,7 +225,8 @@ async fn do_reclaim_cycle(
 fn reclaim_one(
     metadata: &brain_planner::SharedMetadataDb,
     id: MemoryId,
-    cutoff_nanos: u64,
+    grace_nanos: u64,
+    now_nanos: u64,
 ) -> Result<bool, WorkerError> {
     let Some(new_version) = id.version().checked_add(1) else {
         return Ok(false);
@@ -233,7 +244,7 @@ fn reclaim_one(
         row.is_some_and(|row| {
             row.value()
                 .tombstoned_at_unix_nanos
-                .is_some_and(|ts| ts < cutoff_nanos)
+                .is_some_and(|ts| now_nanos >= restore_deadline(ts, grace_nanos))
         })
     };
     if !eligible {
@@ -247,7 +258,7 @@ fn reclaim_one(
                 slot_id: id.slot(),
                 old_version: id.version(),
                 new_version,
-                at_unix_nanos: now_unix_nanos(),
+                at_unix_nanos: now_nanos,
             },
         )
         .map_err(|e| WorkerError::Ops(e.to_string()))?;
@@ -385,8 +396,8 @@ mod tests {
             .is_some());
         }
 
-        // Grace has expired: cutoff sits strictly after tombstoned_at.
-        let reclaimed = reclaim_one(&db, id, tombstoned_at + 1).unwrap();
+        // Reclamation begins at the restore deadline.
+        let reclaimed = reclaim_one(&db, id, 1, tombstoned_at + 1).unwrap();
         assert!(reclaimed, "an eligible tombstone must be reclaimed");
 
         // Reclamation removes the row, text, artifacts, and vector pointer.
@@ -481,7 +492,7 @@ mod tests {
             wtxn.commit().unwrap();
         }
 
-        let reclaimed = reclaim_one(&db, id, tombstoned_at + 1).unwrap();
+        let reclaimed = reclaim_one(&db, id, 1, tombstoned_at + 1).unwrap();
         assert!(reclaimed, "an eligible tombstone must be reclaimed");
 
         let rtxn = db.read_txn().unwrap();
@@ -553,7 +564,7 @@ mod tests {
         // The tombstone alone does not end membership: reclamation declines
         // before grace, and the entry is still there.
         assert!(
-            !reclaim_one(&db, id, tombstoned_at).unwrap(),
+            !reclaim_one(&db, id, 1, tombstoned_at).unwrap(),
             "must not reclaim before grace expiry"
         );
         assert!(
@@ -561,8 +572,8 @@ mod tests {
             "a tombstoned memory is still a memory the space holds"
         );
 
-        // Past grace the row goes, and the entry goes with it.
-        assert!(reclaim_one(&db, id, tombstoned_at + 1).unwrap());
+        // At the deadline the row and its membership entry are removed.
+        assert!(reclaim_one(&db, id, 1, tombstoned_at + 1).unwrap());
         assert!(
             !names(id),
             "no membership entry may outlive the memory row it addresses"
@@ -573,7 +584,28 @@ mod tests {
         );
     }
 
-    /// Reclamation is not eligible before grace expires (cutoff <= tombstoned).
+    #[test]
+    fn memories_forget_grace_reaches_workers() {
+        let configured_grace = ForgetGrace::new(Duration::from_secs(2)).unwrap();
+        let reclaim = SlotReclamationWorker::new().with_forget_grace(configured_grace);
+        let collect = crate::EntityCollectWorker::new().with_forget_grace(configured_grace);
+        assert_eq!(collect.grace_period(), configured_grace.duration());
+
+        let tombstoned_at = 10_000_000_000;
+        let deadline = 12_000_000_000;
+        assert!(!SlotReclamationWorker::tombstone_has_expired(
+            reclaim.grace_nanos(),
+            tombstoned_at,
+            deadline - 1,
+        ));
+        assert!(SlotReclamationWorker::tombstone_has_expired(
+            reclaim.grace_nanos(),
+            tombstoned_at,
+            deadline,
+        ));
+    }
+
+    /// Reclamation starts when grace expires.
     #[test]
     fn reclaim_skips_before_grace() {
         let (_dir, db) = open_shared();
@@ -581,8 +613,8 @@ mod tests {
         let tombstoned_at = 10_000u64;
         seed_soft_forgotten(&db, id, tombstoned_at);
 
-        // cutoff == tombstoned_at → not strictly past grace → skip.
-        let reclaimed = reclaim_one(&db, id, tombstoned_at).unwrap();
+        // One nanosecond remains in the restore window.
+        let reclaimed = reclaim_one(&db, id, 1, tombstoned_at).unwrap();
         assert!(!reclaimed, "must not reclaim before grace expiry");
 
         let rtxn = db.read_txn().unwrap();
@@ -639,7 +671,7 @@ mod tests {
         }
 
         // Grace expired → reclaim.
-        let reclaimed = reclaim_one(&db, id, tombstoned_at + 1).unwrap();
+        let reclaimed = reclaim_one(&db, id, 1, tombstoned_at + 1).unwrap();
         assert!(reclaimed);
 
         // Undo rows for this memory are gone.
@@ -666,7 +698,7 @@ mod tests {
         let tombstoned_at = 10_000u64;
         seed_soft_forgotten(&db, id, tombstoned_at);
 
-        assert!(reclaim_one(&db, id, tombstoned_at + 1).unwrap());
+        assert!(reclaim_one(&db, id, 1, tombstoned_at + 1).unwrap());
 
         let rtxn = db.read_txn().unwrap();
         let versions = rtxn.open_table(SLOT_VERSIONS_TABLE).unwrap();
@@ -697,7 +729,7 @@ mod tests {
                 .unwrap();
             wtxn.commit().unwrap();
         }
-        assert!(reclaim_one(&db, reclaimed, tombstoned_at + 1).unwrap());
+        assert!(reclaim_one(&db, reclaimed, 1, tombstoned_at + 1).unwrap());
 
         let next_slot = {
             let wtxn = db.write_txn().unwrap();
@@ -741,7 +773,7 @@ mod tests {
         let reclaimed = MemoryId::pack(1, 9, 1);
         let tombstoned_at = 10_000u64;
         seed_soft_forgotten(&db, reclaimed, tombstoned_at);
-        assert!(reclaim_one(&db, reclaimed, tombstoned_at + 1).unwrap());
+        assert!(reclaim_one(&db, reclaimed, 1, tombstoned_at + 1).unwrap());
 
         let rtxn = db.read_txn().unwrap();
         assert!(

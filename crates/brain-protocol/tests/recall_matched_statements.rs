@@ -1,9 +1,10 @@
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
-    AnswerShapeWire, MatchedStatement, MemoryKindWire, MemoryResult, RecallResponseFrame,
-    RetrieverNameWire, ShapeDispositionWire,
+    AnswerShapeWire, MatchedQuestion, MatchedQuestionSourceWire, MatchedStatement, MemoryKindWire,
+    MemoryResult, RecallResponseFrame, RetrieverNameWire, ShapeDispositionWire,
 };
+use brain_protocol::{Known, MemoryLifecycleWire, MemoryPipelineWire, UnknownReason};
 use ciborium::Value;
 
 fn hit(memory_id: u128) -> MemoryResult {
@@ -13,20 +14,27 @@ fn hit(memory_id: u128) -> MemoryResult {
         text: "Ana likes coffee.".into(),
         similarity_score: 0.5,
         confidence: 0.5,
-        salience: 0.5,
+        salience_now: 0.5,
         kind: MemoryKindWire::Episodic,
         space_id: [0x22; 16],
         session_id: 1,
+        session_ordinal: None,
+        lifecycle: MemoryLifecycleWire::Current,
+        counts: Known::Unknown {
+            reason: UnknownReason::Unavailable,
+        },
+        pipeline: MemoryPipelineWire::Unknown {
+            reason: UnknownReason::Unavailable,
+        },
         ingested_at: 1_700_000_000_000_000_000,
-        last_accessed_at_unix_nanos: 1_700_000_000_000_000_000,
         edges: None,
         contributing_retrievers: vec![RetrieverNameWire::Lexical],
         matched_statements: Vec::new(),
+        matched_question: None,
         exchange: Vec::new(),
         fused_score: 0.0,
         rerank_score: None,
         salience_initial: 0.5,
-        access_count: 0,
         lsn: 1,
         flags: 0x1,
         consolidated_at_unix_nanos: None,
@@ -69,6 +77,11 @@ fn recall_round_trips_populated_and_empty_statement_matches() {
     let expected = frame(vec![
         MemoryResult {
             contributing_retrievers: vec![RetrieverNameWire::Lexical, RetrieverNameWire::Statement],
+            matched_question: Some(MatchedQuestion {
+                ordinal: 3,
+                source: MatchedQuestionSourceWire::Hyde,
+                text: "What coffee did Ana try?".into(),
+            }),
             matched_statements: vec![
                 MatchedStatement {
                     text: "Ana tried espresso.".into(),

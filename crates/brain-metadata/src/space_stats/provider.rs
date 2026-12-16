@@ -4,11 +4,13 @@ use redb::{ReadTransaction, ReadableTable};
 use roaring::RoaringTreemap;
 
 use super::header::{SpaceStatsError, SpaceStatsHeader, StatsBank};
-use super::image::StatsDimension;
+use super::image::{StatsDimension, StatsFacet};
 use super::store::{
     bank_cardinality_key, decode_bitmap, decode_cardinality, decode_control, dimension_containers,
-    header_key, join_slot, SPACE_STATS_TABLE,
+    header_key, join_slot, rank_suffix, read_derived_readiness, DerivedReadiness,
+    DerivedReadinessError, SPACE_STATS_TABLE,
 };
+use crate::tables::memory::restore_deadline;
 use crate::tables::scope::RowScope;
 use crate::tables::space::{space_key, SPACES_TABLE};
 
@@ -47,7 +49,7 @@ pub trait StatsProvider {
         dimension: StatsDimension,
     ) -> Result<StatsAnswer<RoaringTreemap>, SpaceStatsError>;
 
-    /// The key and value bytes the space's containers occupy.
+    /// Accounted key and value bytes of bitmap containers and rank rows.
     fn bitmap_bytes(&self) -> Result<u64, SpaceStatsError>;
 }
 
@@ -64,6 +66,45 @@ impl<'txn> RedbSpaceStats<'txn> {
         Self { txn, scope }
     }
 
+    /// Read the publication marker for this exact scope and generation.
+    pub fn derived_readiness(
+        &self,
+        generation: uuid::Uuid,
+    ) -> Result<DerivedReadiness, DerivedReadinessError> {
+        read_derived_readiness(self.txn, self.scope, generation)
+    }
+
+    /// Count soft tombstones whose restore deadline is strictly after now.
+    pub fn restorable_forgotten(
+        &self,
+        now_unix_nanos: u64,
+        grace_nanos: u64,
+    ) -> Result<StatsAnswer<u64>, SpaceStatsError> {
+        let Some((header, bank)) = self.ready_index(Some(StatsFacet::Restorable))? else {
+            return Ok(StatsAnswer::Unindexed);
+        };
+        let table = self.txn.open_table(SPACE_STATS_TABLE)?;
+        match rank_suffix(
+            &table,
+            self.scope,
+            bank,
+            header.ranked_tombstones(),
+            |timestamp| restore_deadline(timestamp, grace_nanos) > now_unix_nanos,
+        ) {
+            Ok(count) => Ok(StatsAnswer::Exact(count)),
+            Err(error) if error.is_corrupt_index() => Ok(StatsAnswer::Unindexed),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Count current, readable statements from the census header.
+    pub fn statements(&self) -> Result<StatsAnswer<u64>, SpaceStatsError> {
+        Ok(match self.ready_index(None)? {
+            Some((header, _)) => StatsAnswer::Exact(header.graph_census().statements()),
+            None => StatsAnswer::Unindexed,
+        })
+    }
+
     fn header(&self) -> Result<Option<SpaceStatsHeader>, SpaceStatsError> {
         let table = match self.txn.open_table(SPACE_STATS_TABLE) {
             Ok(table) => table,
@@ -75,9 +116,14 @@ impl<'txn> RedbSpaceStats<'txn> {
         decode_control(&key, stored.as_ref().map(|row| row.value()))
     }
 
-    fn ready_bank(&self, dimension: StatsDimension) -> Result<Option<StatsBank>, SpaceStatsError> {
+    fn ready_index(
+        &self,
+        facet: Option<StatsFacet>,
+    ) -> Result<Option<(SpaceStatsHeader, StatsBank)>, SpaceStatsError> {
         match self.header() {
-            Ok(Some(header)) if !header.is_saturated(dimension.facet()) => Ok(header.ready_bank()),
+            Ok(Some(header)) if !facet.is_some_and(|facet| header.is_saturated(facet)) => {
+                Ok(header.ready_bank().map(|bank| (header, bank)))
+            }
             Ok(_) | Err(SpaceStatsError::CorruptHeader) => Ok(None),
             Err(error) => Err(error),
         }
@@ -97,7 +143,7 @@ impl StatsProvider for RedbSpaceStats<'_> {
     }
 
     fn cardinality(&self, dimension: StatsDimension) -> Result<StatsAnswer<u64>, SpaceStatsError> {
-        let Some(bank) = self.ready_bank(dimension)? else {
+        let Some((_, bank)) = self.ready_index(Some(dimension.facet()))? else {
             return Ok(StatsAnswer::Unindexed);
         };
         let table = self.txn.open_table(SPACE_STATS_TABLE)?;
@@ -114,7 +160,7 @@ impl StatsProvider for RedbSpaceStats<'_> {
         &self,
         dimension: StatsDimension,
     ) -> Result<StatsAnswer<RoaringTreemap>, SpaceStatsError> {
-        let Some(bank) = self.ready_bank(dimension)? else {
+        let Some((_, bank)) = self.ready_index(Some(dimension.facet()))? else {
             return Ok(StatsAnswer::Unindexed);
         };
         let table = self.txn.open_table(SPACE_STATS_TABLE)?;

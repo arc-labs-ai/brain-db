@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::RefCell;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use brain_core::nodes::assertion_derivation::AssertionId;
@@ -6,6 +8,7 @@ use brain_core::nodes::{CreatedAt, SourceContext};
 use brain_core::{EntityId, MemoryKind, PredicateId, StatementId};
 use brain_index::tantivy_shard::{tokenizer::lexical_terms, SpeakerCue};
 use brain_index::{LexicalGenerationIdentity, LexicalRetriever, RankedItem, RankedItemId};
+use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::space_usage::{
     salience_now, usage_prior, SpaceMemoryUsage, SpaceUsageError, SpaceUsageReader,
@@ -17,6 +20,7 @@ use brain_metadata::tables::edge::{
     derived_by as edge_derived_by, list_memory_edges_from_checked, origin as edge_origin, EdgeData,
     MemoryEdgePage,
 };
+use brain_metadata::tables::memory_artifacts::ArtifactQuestionSource;
 use brain_metadata::tables::statement::{
     subject_kind_byte, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
 };
@@ -33,7 +37,10 @@ use brain_protocol::ops::memory::{
     RecallTraceRanks, RecallTraceSlot, RecallTraceSlotEntity, RecallTraceSlotResolution,
     RecallTraceStop, RecallTraceWork, TraceReadBackend, TraceTimeBounds, WantWire,
 };
-use brain_protocol::{MatchedStatement, ServerRequestId, MAX_EXCHANGE_TEXT_BYTES};
+use brain_protocol::{
+    MatchedQuestion, MatchedQuestionSourceWire, MatchedStatement, ServerRequestId,
+    MAX_EXCHANGE_TEXT_BYTES,
+};
 
 use crate::config::StatementCandidateLimit;
 use crate::executor::{
@@ -111,6 +118,69 @@ const RECALL_FRAME_CACHE_BYTES: usize = 8 * 1024 * 1024;
 type RecallResult<T> = Result<T, QueryExecutionError>;
 type MemoryTable = redb::ReadOnlyTable<[u8; 16], MemoryMetadata>;
 type SourceTimeFilter<'a> = dyn Fn(Option<&CreatedAt>) -> bool + 'a;
+type CandidatePredicate<'a> =
+    dyn Fn(&redb::ReadTransaction, &MemoryMetadata) -> RecallResult<bool> + Sync + 'a;
+
+struct RecallEligibility<'a> {
+    generation: SpaceIdentity,
+    predicate: &'a CandidatePredicate<'a>,
+}
+
+impl RecallEligibility<'_> {
+    fn check_generation(&self, generation: SpaceIdentity) -> RecallResult<()> {
+        if self.generation != generation {
+            return Err(QueryExecutionError::ScopeMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// Carries the first predicate fault through lanes with a boolean predicate.
+struct CandidateCheck<'a> {
+    snapshot: &'a redb::ReadTransaction,
+    predicate: Option<&'a CandidatePredicate<'a>>,
+    fault: RefCell<Option<QueryExecutionError>>,
+}
+
+impl CandidateCheck<'_> {
+    fn evaluate(&self, row: &MemoryMetadata) -> RecallResult<bool> {
+        self.predicate
+            .map_or(Ok(true), |test| test(self.snapshot, row))
+    }
+
+    fn accepts(&self, row: &MemoryMetadata) -> bool {
+        if self.fault.borrow().is_some() {
+            return false;
+        }
+        match self.evaluate(row) {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                *self.fault.borrow_mut() = Some(error);
+                false
+            }
+        }
+    }
+
+    fn check(&self) -> RecallResult<()> {
+        self.fault.take().map_or(Ok(()), Err)
+    }
+}
+
+/// Whether a hydrated recall hit came from committed records or the transaction overlay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HitRowSource {
+    Committed,
+    Pending,
+}
+
+impl HitRowSource {
+    pub fn is_pending(self) -> bool {
+        self == Self::Pending
+    }
+}
+
+type HitRowProjector<'a> = dyn Fn(&redb::ReadTransaction, &MemoryMetadata, Option<&str>, HitRowSource) -> RecallResult<()>
+    + 'a;
 type QueryVector<'a> = ([u8; 16], &'a [f32; VECTOR_DIM]);
 
 #[derive(Clone, Copy)]
@@ -187,6 +257,10 @@ fn exchange_member(
 
 pub struct ExactRecallInputs<'a> {
     cue: &'a str,
+    eligibility: Option<RecallEligibility<'a>>,
+    restorable_tombstones: bool,
+    hit_row_projector: Option<&'a HitRowProjector<'a>>,
+    question_aids: Option<&'a brain_metadata::AidsCache>,
     statements: StatementLanes<'a>,
     statement_candidates: StatementCandidateLimit,
     vector: Option<QueryVector<'a>>,
@@ -259,6 +333,10 @@ impl<'a> ExactRecallInputs<'a> {
     ) -> Self {
         Self {
             cue,
+            eligibility: None,
+            restorable_tombstones: false,
+            hit_row_projector: None,
+            question_aids: None,
             statements: StatementLanes::default(),
             statement_candidates: StatementCandidateLimit::default(),
             vector,
@@ -280,6 +358,58 @@ impl<'a> ExactRecallInputs<'a> {
             include_text: true,
             source_time_filter: None,
         }
+    }
+
+    fn candidate_check<'s>(&'s self, snapshot: &'s redb::ReadTransaction) -> CandidateCheck<'s> {
+        CandidateCheck {
+            snapshot,
+            predicate: self
+                .eligibility
+                .as_ref()
+                .map(|eligibility| eligibility.predicate),
+            fault: RefCell::new(None),
+        }
+    }
+
+    /// Check candidate eligibility in the recall's pinned snapshot. The supplied
+    /// predicate must use bounded reads for each candidate in this generation.
+    #[must_use]
+    pub fn with_eligibility(
+        mut self,
+        generation: SpaceIdentity,
+        predicate: &'a (impl Fn(&redb::ReadTransaction, &MemoryMetadata) -> RecallResult<bool> + Sync),
+    ) -> Self {
+        self.eligibility = Some(RecallEligibility {
+            generation,
+            predicate,
+        });
+        self
+    }
+
+    /// The eligibility predicate admits restorable tombstones for vector scoring.
+    #[must_use]
+    pub fn with_restorable_tombstones(mut self) -> Self {
+        self.restorable_tombstones = true;
+        self
+    }
+
+    /// Calls the projector once per returned memory hit, in returned order,
+    /// after hydration, using the recall's pinned snapshot. Exchange members
+    /// are excluded. Transaction overlay rows are reported as pending.
+    /// A projector error fails the whole recall.
+    #[must_use]
+    pub fn with_hit_row_projector(mut self, project: &'a HitRowProjector<'a>) -> Self {
+        self.hit_row_projector = Some(project);
+        self
+    }
+
+    /// Name each semantic hit's best-matching generated question from the
+    /// space's question vectors. Without them every hit has no matched
+    /// question; the hits and their order are unchanged.
+    #[must_use]
+    pub fn with_question_aids(mut self, aids: &'a brain_metadata::AidsCache) -> Self {
+        self.question_aids = Some(aids);
+        self
     }
 
     #[must_use]
@@ -812,6 +942,7 @@ fn overlay_refusal() -> QueryExecutionError {
 /// hit's [`RecallWeight::factor`]; a `Consolidated` hit ranks at the best such
 /// score among itself and the sources it replaced in the page.
 pub struct ResidentMemoryHit {
+    row_source: HitRowSource,
     created_at: Option<CreatedAt>,
     assertion: Option<PromotedAssertion>,
     speaker: Option<String>,
@@ -1140,6 +1271,7 @@ fn usage_fault(error: SpaceUsageError) -> QueryExecutionError {
 
 pub struct ExactRecallOutput {
     hits: Vec<ResidentMemoryHit>,
+    matched_questions: HashMap<MemoryId, (MatchedQuestion, f32)>,
     claim: Option<ClaimOutcome>,
     metrics: Option<ExactRecallMetrics>,
 }
@@ -1147,6 +1279,11 @@ pub struct ExactRecallOutput {
 impl ExactRecallOutput {
     pub fn into_parts(self) -> (Vec<ResidentMemoryHit>, Option<ExactRecallMetrics>) {
         (self.hits, self.metrics)
+    }
+
+    /// Takes the winning committed questions and their exact similarity scores.
+    pub fn take_matched_questions(&mut self) -> HashMap<MemoryId, (MatchedQuestion, f32)> {
+        std::mem::take(&mut self.matched_questions)
     }
 
     /// The declared cell as the pinned generation holds it; present exactly when the plan carried a claim lane.
@@ -1591,6 +1728,42 @@ pub struct RecallRead<'a> {
     context: &'a ExecutionContext<'a>,
     snapshot: &'a RecordsPhaseSnapshot<'a>,
     table: &'a MemoryTable,
+    restorable_tombstones: bool,
+}
+
+impl RecallRead<'_> {
+    fn ranked_memory(
+        self,
+        resident: &ResidentSpaceUse,
+        id: MemoryId,
+    ) -> Result<Option<MemoryMetadata>, ResidentSpaceRecordsError> {
+        if self.restorable_tombstones {
+            resident.read_memory_row_from(self.table, id)
+        } else {
+            resident.read_memory_from(self.table, id)
+        }
+    }
+
+    /// Whether a ranked row may be scored: active, or a restorable tombstone
+    /// when the recall asked for forgotten memories.
+    fn admits_row(self, row: &MemoryMetadata) -> bool {
+        row.is_active() || (self.restorable_tombstones && !row.is_hard_forgotten())
+    }
+}
+
+impl RecordsPhaseSnapshot<'_> {
+    fn project_hit_rows(
+        &self,
+        hits: &[ResidentMemoryHit],
+        project: &HitRowProjector<'_>,
+        check: impl Fn() -> Result<(), crate::executor::QueryInterrupted>,
+    ) -> RecallResult<()> {
+        for hit in hits {
+            check()?;
+            project(self.txn, &hit.row, hit.speaker.as_deref(), hit.row_source)?;
+        }
+        Ok(())
+    }
 }
 
 /// The payload key for the current row's subject. Rows sharing a subject reuse the key fetched
@@ -1971,8 +2144,15 @@ impl ResidentSpaceRead {
             ExecutionContext::new(scope, resident, deadline.clone(), exact_recall_budget())
                 .map_err(&map_error)?;
         let retrieval_end = inputs.retrieval_end.take();
+        if let Some(eligibility) = &inputs.eligibility {
+            eligibility
+                .check_generation(self.identity())
+                .map_err(&map_error)?;
+        }
         context
             .with_snapshot(|snapshot| {
+                let check = inputs.candidate_check(snapshot.txn);
+                let accepts = |row: &MemoryMetadata| accepts(row) && check.accepts(row);
                 let stats = snapshot.stats_with(|txn| {
                     super::postings::cue_document_frequency(
                         txn,
@@ -1996,6 +2176,7 @@ impl ResidentSpaceRead {
                     keys,
                     capture_trace,
                 )?;
+                check.check()?;
                 Ok(Ok(output))
             })
             .map_err(map_error)?
@@ -2036,15 +2217,24 @@ impl ResidentSpaceUse {
     ) -> RecallResult<ExactRecallOutput> {
         let context =
             ExecutionContext::new(plan.scope(), self, deadline.clone(), exact_recall_budget())?;
+        if let Some(eligibility) = &inputs.eligibility {
+            eligibility.check_generation(context.scope().identity())?;
+        }
         let retrieval_end = inputs.retrieval_end.take();
-        self.execute_recall(
-            (&context, &deadline),
-            (plan, None),
-            (&inputs, None, retrieval_end),
-            &accepts,
-            keys,
-            capture_trace,
-        )
+        context.with_snapshot(|snapshot| {
+            let check = inputs.candidate_check(snapshot.txn);
+            let accepts = |row: &MemoryMetadata| accepts(row) && check.accepts(row);
+            let output = self.execute_recall(
+                (&context, &deadline),
+                (plan, None),
+                (&inputs, None, retrieval_end),
+                &accepts,
+                keys,
+                capture_trace,
+            )?;
+            check.check()?;
+            Ok(output)
+        })
     }
 
     fn execute_recall<K: SubjectDataKeys>(
@@ -2089,6 +2279,7 @@ impl ResidentSpaceUse {
         };
         let mut trace = new_trace()?;
         let mut hits = Vec::new();
+        let mut matched_questions = HashMap::new();
         if let (Some(metrics), Some(claim)) = (&mut metrics, plan.claim()) {
             metrics.register(claim.leaf());
         }
@@ -2138,6 +2329,8 @@ impl ResidentSpaceUse {
                         context,
                         snapshot,
                         table: &table,
+                        restorable_tombstones: inputs.restorable_tombstones
+                            && inputs.eligibility.is_some(),
                     };
                     let visible = |row: &MemoryMetadata| {
                         admitted.map_or_else(
@@ -2811,6 +3004,29 @@ impl ResidentSpaceUse {
                             )?;
                         }
                     }
+                    if let Some(project) = inputs.hit_row_projector {
+                        snapshot.project_hit_rows(&hits, project, || context.check())?;
+                    }
+                    if let (Some(lane), Some(aids)) = (&pipeline.semantic, inputs.question_aids) {
+                        let vectors = aids.read_txn().map_err(ResidentSpaceRecordsError::from)?;
+                        let scope = RowScope::new(self.records.namespace, self.identity().space());
+                        for hit in &hits {
+                            context.check()?;
+                            if hit.row_source.is_pending()
+                                || hit.ranking.contributing.iter().all(|contribution| {
+                                    contribution.retriever == Retriever::Statement
+                                })
+                            {
+                                continue;
+                            }
+                            let keys = payload_keys.for_subject(context, hit.row.subject())?;
+                            let questions =
+                                committed_recall_questions(&vectors, txn, scope, &hit.row, keys)?;
+                            if let Some(winner) = best_recall_question(questions, lane.vector.1) {
+                                matched_questions.insert(hit.row.memory_id(), winner);
+                            }
+                        }
+                    }
                     Ok(hits)
                 })?;
             } else if let (Some(metrics), Some(elapsed)) = (&mut metrics, tokenize_elapsed) {
@@ -2841,6 +3057,7 @@ impl ResidentSpaceUse {
         context.check()?;
         Ok(ExactRecallOutput {
             hits,
+            matched_questions,
             claim,
             metrics,
         })
@@ -2931,6 +3148,7 @@ impl ResidentSpaceUse {
             context,
             snapshot,
             table,
+            ..
         } = read;
         let (model, vector) = lane.vector;
         let threshold = lane.threshold;
@@ -2955,7 +3173,7 @@ impl ResidentSpaceUse {
                     if let Some(work) = work.as_deref_mut() {
                         work.visit_vector_row(row.is_active());
                     }
-                    if !row.is_active() || row.embedding_model_fp != model {
+                    if !read.admits_row(&row) || row.embedding_model_fp != model {
                         continue;
                     }
                     let accepted = match work.as_deref_mut() {
@@ -2972,14 +3190,13 @@ impl ResidentSpaceUse {
                         .map_err(ResidentSpaceRecordsError::from)?;
                     context.check()?;
                     if let Some(candidate) = candidate {
-                        let score = crate::vsa::cosine(vector, &candidate);
-                        let retained = score.is_finite() && score > 0.0 && score >= threshold;
+                        let score = exact_vector_score(vector, &candidate, threshold);
                         if let Some(work) = work.as_deref_mut() {
-                            work.score_vector_row(retained);
+                            work.score_vector_row(score.is_some());
                         }
-                        if retained {
+                        if let Some(score) = score {
                             enforce_ceiling(candidates.len() as u64 + 1, lane.budget.candidates())?;
-                            candidates.push(ranked(id, score.min(1.0)));
+                            candidates.push(ranked(id, score));
                         }
                     }
                 }
@@ -3012,6 +3229,7 @@ impl ResidentSpaceUse {
             context,
             snapshot,
             table,
+            ..
         } = read;
         let started = metrics.is_some().then(Instant::now);
         let budget = pipeline.hydration;
@@ -3092,6 +3310,9 @@ impl ResidentSpaceUse {
                 .get(&id)
                 .ok_or(QueryExecutionError::InvalidRecallPlan)?;
             let mut hit = hit.hydrate(edges, weight);
+            if overlay.is_some_and(|overlay| overlay.encodes.contains_key(&id)) {
+                hit.row_source = HitRowSource::Pending;
+            }
             hit.assertion = promotions
                 .get(&id)
                 .map(occurrences::AssertionPromotion::assertion);
@@ -3204,7 +3425,7 @@ impl ResidentSpaceUse {
         if let Some((_, text)) = overlay.and_then(|overlay| overlay.pending(id)) {
             return Ok(Some(trace_text(text)));
         }
-        let Some(row) = self.read_memory_from(read.table, id)? else {
+        let Some(row) = read.ranked_memory(self, id)? else {
             return Ok(None);
         };
         let Some(remaining) = text_bytes_left.checked_sub(u64::from(row.text_size)) else {
@@ -3416,8 +3637,8 @@ impl CandidateReads for SnapshotReads<'_> {
             Some((row, _)) => (row, true),
             None => {
                 committed = self
-                    .space
-                    .read_memory_from(self.read.table, memory)?
+                    .read
+                    .ranked_memory(self.space, memory)?
                     .ok_or(ResidentSpaceRecordsError::RankedMemoryMissing)?;
                 (&committed, false)
             }
@@ -3477,6 +3698,197 @@ fn admit_fusion(
 /// fused order.
 fn order_weighted(items: &mut [FusedItem]) {
     items.sort_by(|left, right| right.fused_score.total_cmp(&left.fused_score));
+}
+
+pub struct ExactVectorPeers {
+    pub hits: Vec<(MemoryId, f32)>,
+    pub rows_visited: u64,
+    pub incomplete: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct VectorPeer {
+    id: MemoryId,
+    score: f32,
+}
+
+impl Eq for VectorPeer {}
+
+impl Ord for VectorPeer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.id.cmp(&self.id))
+    }
+}
+
+impl PartialOrd for VectorPeer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl ResidentSpaceRead {
+    /// The configured restore window for this read's generation.
+    pub fn recall_forget_grace(&self) -> ForgetGrace {
+        self.resident.records.db.forget_grace()
+    }
+
+    /// Visit and rank exact-space vector peers in the caller's pinned snapshot.
+    /// Mark the result incomplete when the space exceeds the row budget.
+    /// The budget counts even rows excluded from scoring.
+    pub fn exact_vector_peers(
+        &self,
+        txn: &redb::ReadTransaction,
+        seed: &MemoryMetadata,
+        keys: &dyn SubjectDataKeys,
+        deadline: &QueryDeadline,
+        limits: (u64, usize, f32),
+        eligible: impl Fn(&MemoryMetadata) -> RecallResult<bool>,
+    ) -> Result<ExactVectorPeers, QueryExecutionError> {
+        let (row_budget, limit, min_score) = limits;
+        let row_budget = row_budget.min(SCAN_ROWS);
+        let generation = self.identity();
+        let scope = RowScope::new(seed.namespace(), generation.space());
+        PublishedSpaceRecords::require_snapshot_owner(txn, generation)
+            .map_err(ResidentSpaceRecordsError::from)?;
+        deadline.check()?;
+        let table = txn
+            .open_table(MEMORIES_TABLE)
+            .map_err(ResidentSpaceRecordsError::from)?;
+        let incomplete = table.len().map_err(ResidentSpaceRecordsError::from)? > row_budget;
+        let (result, _) = self.with_frame_reader(txn, RECALL_FRAME_CACHE_BYTES, |reader| {
+            deadline.check()?;
+            let Some(vector) = reader
+                .read(seed, keys)
+                .map_err(ResidentSpaceRecordsError::from)?
+            else {
+                deadline.check()?;
+                return Ok(ExactVectorPeers {
+                    hits: Vec::new(),
+                    rows_visited: 0,
+                    incomplete,
+                });
+            };
+            let mut candidates = BinaryHeap::new();
+            let visited = visit_exact_vector_rows(
+                &table,
+                row_budget,
+                || Ok(deadline.check()?),
+                |id, row| {
+                    if id != row.memory_id() {
+                        return Err(ResidentSpaceRecordsError::MemoryKeyMismatch.into());
+                    }
+                    if id.namespace() != scope.namespace()
+                        || row.namespace() != scope.namespace()
+                        || row.space_id() != scope.space()
+                    {
+                        return Err(ResidentSpaceRecordsError::MemoryOwnerMismatch.into());
+                    }
+                    if id == seed.memory_id()
+                        || !row.is_active()
+                        || row.superseded_by().is_some()
+                        || row.embedding_model_fp != seed.embedding_model_fp
+                        || !eligible(row)?
+                    {
+                        return Ok(());
+                    }
+                    let candidate = reader
+                        .read(row, keys)
+                        .map_err(ResidentSpaceRecordsError::from)?;
+                    deadline.check()?;
+                    if let Some(candidate) = candidate {
+                        if let Some(score) = exact_vector_score(&vector, &candidate, min_score) {
+                            let peer = Reverse(VectorPeer { id, score });
+                            if candidates.len() < limit {
+                                candidates.push(peer);
+                            } else if let Some(mut worst) = candidates.peek_mut() {
+                                if peer < *worst {
+                                    *worst = peer;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            let hits = candidates
+                .into_sorted_vec()
+                .into_iter()
+                .map(|Reverse(peer)| (peer.id, peer.score))
+                .collect();
+            deadline.check()?;
+            Ok(ExactVectorPeers {
+                hits,
+                rows_visited: visited,
+                incomplete,
+            })
+        });
+        result
+    }
+}
+
+/// Visit at most the admitted row budget, including rows rejected before scoring.
+fn visit_exact_vector_rows(
+    table: &MemoryTable,
+    row_budget: u64,
+    checkpoint: impl Fn() -> RecallResult<()>,
+    mut visit: impl FnMut(MemoryId, &MemoryMetadata) -> RecallResult<()>,
+) -> RecallResult<u64> {
+    let mut visited = 0;
+    for entry in table
+        .iter()
+        .map_err(ResidentSpaceRecordsError::from)?
+        .take(row_budget as usize)
+    {
+        if visited % CHECKPOINT_INTERVAL as u64 == 0 {
+            checkpoint()?;
+        }
+        let (id, value) = entry.map_err(ResidentSpaceRecordsError::from)?;
+        visit(MemoryId::from_be_bytes(id.value()), &value.value())?;
+        visited += 1;
+    }
+    checkpoint()?;
+    Ok(visited)
+}
+
+fn best_recall_question(
+    questions: Vec<brain_metadata::HypeStoredQuestion>,
+    query: &[f32; VECTOR_DIM],
+) -> Option<(MatchedQuestion, f32)> {
+    questions
+        .into_iter()
+        .filter_map(|question| {
+            let source = match question.source {
+                ArtifactQuestionSource::Hyde => MatchedQuestionSourceWire::Hyde,
+                ArtifactQuestionSource::Turn => MatchedQuestionSourceWire::Turn,
+                ArtifactQuestionSource::Templated => return None,
+            };
+            let score = crate::vsa::cosine(query, &question.vector);
+            score.is_finite().then_some((
+                MatchedQuestion {
+                    ordinal: u32::from(question.ordinal),
+                    source,
+                    text: question.text,
+                },
+                score,
+            ))
+        })
+        .max_by(|(a, score_a), (b, score_b)| {
+            score_a
+                .partial_cmp(score_b)
+                .expect("question scores are finite")
+                .then_with(|| b.ordinal.cmp(&a.ordinal))
+        })
+}
+
+fn exact_vector_score(
+    query: &[f32; VECTOR_DIM],
+    candidate: &[f32; VECTOR_DIM],
+    threshold: f32,
+) -> Option<f32> {
+    let score = crate::vsa::cosine(query, candidate);
+    (score.is_finite() && score > 0.0 && score >= threshold).then(|| score.min(1.0))
 }
 
 pub fn ranked(id: MemoryId, score: f32) -> RankedItem {

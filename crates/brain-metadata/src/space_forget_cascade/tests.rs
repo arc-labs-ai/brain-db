@@ -18,6 +18,8 @@ use crate::tables::scope::DeclScope;
 use crate::tables::statement::{tombstone_reason, OpenStatementRows, StatementMetadata};
 use crate::MetadataDb;
 
+const HISTORY_OBJECT: &str = "retained-statement-object-erasure-probe";
+
 const NOW: u64 = 1_700_000_000_000_000_000;
 const FORGOT_AT: u64 = NOW + 10;
 const RESTORED_AT: u64 = NOW + 20;
@@ -153,7 +155,7 @@ fn statement(
         StatementKind::Fact,
         SubjectRef::Entity(subject),
         predicate,
-        StatementObject::Value(StatementValue::Text("platform".into())),
+        StatementObject::Value(StatementValue::Text(HISTORY_OBJECT.into())),
         brain_core::Polarity::Affirmed,
         TrustTier::Observed,
         brain_core::WriterChannel::first_party(1),
@@ -243,7 +245,15 @@ fn mention_count(db: &MetadataDb, id: EntityId) -> Option<u32> {
 fn forget(db: &MetadataDb, id: MemoryId, transition: SpaceForgetTransition) -> SpaceForgetCascade {
     set_active(db, id, false);
     let wtxn = db.statement_write_txn().unwrap();
-    let cascade = apply_space_forget_cascade(&wtxn, scope(), id, transition, FORGOT_AT).unwrap();
+    let cascade = apply_space_forget_cascade(
+        &wtxn,
+        scope(),
+        id,
+        transition,
+        FORGOT_AT,
+        ForgetGrace::DEFAULT,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     cascade
 }
@@ -293,6 +303,35 @@ fn fixture() -> Fixture {
         shared,
         sole_relation,
         shared_relation,
+    }
+}
+
+#[test]
+fn memories_forget_cascade_uses_configured_grace() {
+    const DAY_NANOS: u64 = 86_400_000_000_000;
+    let fixture = fixture();
+    let grace = ForgetGrace::new(std::time::Duration::from_secs(86_400)).unwrap();
+    set_active(&fixture.db, fixture.only, false);
+    let wtxn = fixture.db.statement_write_txn().unwrap();
+    apply_space_forget_cascade(
+        &wtxn,
+        scope(),
+        fixture.only,
+        SpaceForgetTransition::SoftFromActive,
+        FORGOT_AT,
+        grace,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = fixture.db.read_txn().unwrap();
+    let table = rtxn.open_table(FORGET_UNDO_LOG_TABLE).unwrap();
+    let (lo, hi) = forget_undo_memory_bounds(scope(), fixture.only.to_be_bytes());
+    let mut rows = table.range(lo..=hi).unwrap().peekable();
+    assert!(rows.peek().is_some(), "soft forget must journal undo rows");
+    for row in rows {
+        let (_, undo) = row.unwrap();
+        assert_eq!(undo.value().grace_expiry_unix_nanos, FORGOT_AT + DAY_NANOS);
     }
 }
 
@@ -445,4 +484,134 @@ fn space_hard_forget_of_a_soft_forgotten_memory_makes_its_cascade_final() {
     assert_eq!(undo_rows(&f.db, f.only), 0);
     assert!(statement_row(&f.db, f.sole).is_tombstoned());
     assert!(relation_tombstoned(&f.db, f.sole_relation));
+}
+
+#[test]
+fn memories_history_cascade_events() {
+    use crate::space_history::{HistoryChange, HistoryEvidence};
+
+    let f = fixture();
+    let original = statement_row(&f.db, f.sole);
+    let dropped = forget(&f.db, f.only, SpaceForgetTransition::SoftFromActive);
+    let events = &dropped.history_events[&f.only];
+    assert_eq!(events.len(), 6);
+    assert!(events.iter().all(|event| event.by_memory == Some(f.only)));
+    assert!(events.iter().any(|event| matches!(
+        &event.change,
+        HistoryChange::FactRetracted(before)
+            if before.id == f.sole.to_bytes()
+                && before.confidence == original.confidence
+                && before.valid_from == original.valid_from_unix_nanos
+                && before.tombstoned_at.is_none()
+                && before.evidence == [original.evidence_inline[0].to_entry()]
+    )));
+    let archived = events
+        .iter()
+        .find_map(|event| match &event.change {
+            HistoryChange::RelationArchived(before) if before.id == f.sole_relation.to_bytes() => {
+                Some(*before)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(archived.source, brain_core::NodeRef::Entity(f.priya));
+    assert_ne!(archived.source, archived.target);
+    assert!(events
+        .iter()
+        .any(|event| event.change == HistoryChange::RelationTombstoned(archived)));
+
+    let other = &dropped.history_events[&f.other];
+    assert_eq!(other.len(), 3);
+    assert!(other.iter().any(|event| matches!(
+        &event.change,
+        HistoryChange::EvidenceDropped(HistoryEvidence::Relation { before, evidence })
+            if before.id == f.shared_relation.to_bytes() && *evidence == f.only
+    )));
+
+    let restored = restore(&f.db, f.only);
+    let events = &restored.history_events[&f.only];
+    assert_eq!(events.len(), 6);
+    assert!(events.iter().any(|event| matches!(
+        &event.change,
+        HistoryChange::EvidenceReadded(HistoryEvidence::Statement { before, evidence })
+            if before.id == f.sole.to_bytes()
+                && before.confidence == 0.0
+                && before.tombstoned_at == Some(FORGOT_AT)
+                && *evidence == original.evidence_inline[0].to_entry()
+    )));
+    assert!(events
+        .iter()
+        .any(|event| event.change == HistoryChange::RelationUntombstoned(archived)));
+    assert!(events
+        .iter()
+        .any(|event| event.change == HistoryChange::RelationRestored(archived)));
+    assert_eq!(restored.history_events[&f.other].len(), 3);
+    assert!(restore(&f.db, f.only).history_events.is_empty());
+
+    forget(&f.db, f.only, SpaceForgetTransition::SoftFromActive);
+    assert!(forget(&f.db, f.only, SpaceForgetTransition::HardFromSoft)
+        .history_events
+        .is_empty());
+}
+
+#[test]
+fn memories_history_statement_erasure() {
+    use std::num::NonZeroUsize;
+
+    use crate::space_history::{append_history, HistorySnapshot};
+
+    const HISTORY: redb::TableDefinition<&[u8], &[u8]> =
+        redb::TableDefinition::new("__memory_history");
+
+    let f = fixture();
+    let dropped = forget(&f.db, f.only, SpaceForgetTransition::SoftFromActive);
+    let restored = restore(&f.db, f.only);
+    let txn = f.db.write_txn().unwrap();
+    let retention = f.db.history_retention();
+    for (lsn, at, events_by_memory) in [
+        (1, FORGOT_AT, &dropped.history_events),
+        (2, RESTORED_AT, &restored.history_events),
+    ] {
+        for (&memory, events) in events_by_memory {
+            append_history(&txn, memory, at, lsn, events, retention).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+
+    forget(&f.db, f.only, SpaceForgetTransition::SoftFromActive);
+    assert!(forget(&f.db, f.only, SpaceForgetTransition::HardFromSoft)
+        .history_events
+        .is_empty());
+
+    let read = f.db.read_txn().unwrap();
+    let raw = read.open_table(HISTORY).unwrap();
+    let mut count = 0;
+    for entry in raw.iter().unwrap() {
+        let (_, value) = entry.unwrap();
+        assert!(!value
+            .value()
+            .windows(HISTORY_OBJECT.len())
+            .any(|bytes| bytes == HISTORY_OBJECT.as_bytes()));
+        count += 1;
+    }
+    assert_eq!(count, 18);
+
+    let snapshot = HistorySnapshot::open(&read, retention, RESTORED_AT + 1).unwrap();
+    for memory in [f.only, f.other] {
+        let page = snapshot
+            .page(memory, None, NonZeroUsize::new(16).unwrap())
+            .unwrap();
+        let expected: Vec<_> = dropped.history_events[&memory]
+            .iter()
+            .chain(&restored.history_events[&memory])
+            .collect();
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|item| &item.event)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(!format!("{:?}", page.items).contains(HISTORY_OBJECT));
+    }
 }

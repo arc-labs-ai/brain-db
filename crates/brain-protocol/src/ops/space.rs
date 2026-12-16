@@ -25,6 +25,22 @@ pub struct SpaceView {
 // SPACE_CREATE
 // ============================================================
 
+/// Extraction setting selected when provisioning a space.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractionMode {
+    #[default]
+    Enabled,
+    Disabled,
+}
+
+impl ExtractionMode {
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
 /// `SPACE_CREATE_REQ`. Provisions the caller's effective space explicitly;
 /// idempotent (a create for an existing space returns the existing row).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -35,6 +51,8 @@ pub struct SpaceCreateRequest {
     pub metadata: Option<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
+    #[serde(default, skip_serializing_if = "ExtractionMode::is_enabled")]
+    pub extraction: ExtractionMode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

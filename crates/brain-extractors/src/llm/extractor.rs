@@ -34,8 +34,8 @@ use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::{JudgeError, JudgeVerdict};
 use brain_metadata::tables::entity_mention::EntityKeys;
 use brain_metadata::{
-    CandidateRefusal, LlmCacheDb, LlmCacheRequest, SourceSpan, MAX_DERIVATION_CANDIDATES,
-    MAX_DERIVED_QUESTIONS,
+    CandidateRefusal, LlmCacheDb, LlmCacheRequest, SourceSpan, MAX_ARTIFACT_QUESTION_BYTES,
+    MAX_DERIVATION_CANDIDATES, MAX_DERIVED_QUESTIONS,
 };
 use brain_protocol::schema::ast::{StatementKindAst, TriggerExpr};
 use brain_protocol::schema::ExtractorTarget;
@@ -268,6 +268,8 @@ fn remaining(deadline: Instant) -> Result<Duration, ComposeFailure> {
 }
 
 impl LlmExtractor {
+    pub const MAX_HYDE_QUESTIONS: usize = 8;
+
     /// Fully-wired extractor.
     pub fn new(
         id: ExtractorId,
@@ -617,6 +619,36 @@ impl LlmExtractor {
             }
             projection.skip(values.len().saturating_sub(limit));
         }
+        self.project_hypothetical_questions(parsed, projection);
+    }
+
+    /// Hypothetical questions carry no answer span. Blank entries are not
+    /// candidates; the first [`Self::MAX_HYDE_QUESTIONS`] others are judged
+    /// and the rest are counted as overflow.
+    fn project_hypothetical_questions(&self, parsed: &Value, projection: &mut ProviderProjection) {
+        let Some(section) = parsed.get("hyde_questions") else {
+            return;
+        };
+        let Some(values) = section.as_array() else {
+            projection.admit(|| Err(CandidateRefusal::InvalidShape));
+            return;
+        };
+        let mut candidates = values
+            .iter()
+            .filter(|value| value.as_str().is_none_or(|text| !text.trim().is_empty()));
+        for value in candidates.by_ref().take(Self::MAX_HYDE_QUESTIONS) {
+            projection.admit(|| {
+                let text = value.as_str().ok_or(CandidateRefusal::InvalidShape)?.trim();
+                if text.len() > MAX_ARTIFACT_QUESTION_BYTES {
+                    return Err(CandidateRefusal::InvalidQuestion);
+                }
+                Ok(ExtractedItem::HypotheticalQuestion {
+                    text: text.to_owned(),
+                    extractor_id: self.id.raw(),
+                })
+            });
+        }
+        projection.skip(candidates.count());
     }
 
     fn project_one(&self, v: &Value) -> Option<ExtractedItem> {
@@ -2122,9 +2154,15 @@ fn tracks_members(schema: &ResponseSchema) -> bool {
 }
 
 fn has_sections(value: &Value) -> bool {
-    ["entities", "statements", "relations", "questions"]
-        .iter()
-        .any(|section| value.get(section).is_some())
+    [
+        "entities",
+        "statements",
+        "relations",
+        "questions",
+        "hyde_questions",
+    ]
+    .iter()
+    .any(|section| value.get(section).is_some())
 }
 
 fn cite_item(item: &mut ExtractedItem, turn: &str) -> Result<(), CandidateRefusal> {
@@ -2146,7 +2184,9 @@ fn project_question(
     let text = value["question"]
         .as_str()
         .map(str::trim)
-        .filter(|text| text.len() > 1 && text.len() <= 256 && text.ends_with('?'))
+        .filter(|text| {
+            text.len() > 1 && text.len() <= MAX_ARTIFACT_QUESTION_BYTES && text.ends_with('?')
+        })
         .ok_or(CandidateRefusal::InvalidQuestion)?;
     let quote = value["answer"]
         .as_str()

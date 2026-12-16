@@ -17,10 +17,13 @@
 //! [`EntityVectorResolve`] decides from the space's own entity vectors;
 //! without one the answer is NotFound.
 
+use brain_core::{MemoryId, SessionId};
+use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::tables::entity_mention::EntityKeys;
-use brain_metadata::{RowScope, TextReader};
+use brain_metadata::{PublishedSpaceRecords, RowScope, SubjectDataKeys, TextReader};
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::ops::{memory::MemoryGetRequest, session::SessionGetRequest};
 use brain_protocol::{
     EntityGetRequest, EntityListRequest, EntityResolveRequest, EntityTypeListRequest,
     GraphFetchRequest, MaterializeProceduralRequest, MemoryListRequest, RelationGetRequest,
@@ -29,25 +32,114 @@ use brain_protocol::{
     StatementListRequest,
 };
 
+use brain_storage::SpaceIdentity;
+
 use crate::dispatch::{authorize_native_request, RequestCaller};
 use crate::error::OpError;
 use crate::handlers::entity::{
     entity_get_in, entity_list_in, entity_resolve_in, entity_type_list_in, EntityVectorResolve,
 };
 use crate::handlers::graph_fetch::graph_fetch_in;
-use crate::handlers::memory_list::memory_list_in;
+use crate::handlers::memory_list::{memory_list_in, memory_list_with_settings, MemoryListSettings};
 use crate::handlers::procedural::materialize_procedural_in;
 use crate::handlers::relation::{
     relation_get_in, relation_list_from_in, relation_list_to_in, relation_traverse_in,
 };
 use crate::handlers::schema::{namespace_schema_get, schema_get_in, schema_list_in};
-use crate::handlers::session::session_list_in;
+use crate::handlers::session::{session_get_in, session_list_in};
 use crate::handlers::statement::{statement_get_in, statement_history_in, statement_list_in};
+
+use crate::handlers::{memory_detail_in, MemoryDetailError, MemorySimilar};
+
+/// An authorized similarity query for a resident generation.
+pub struct AuthorizedMemorySimilar(MemorySimilar);
+
+impl AuthorizedMemorySimilar {
+    /// Hand the query to the resident vector reader.
+    #[must_use]
+    pub fn into_query(self) -> MemorySimilar {
+        self.0
+    }
+}
+
+/// The instant and restore grace used to evaluate memory visibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadClock {
+    now_unix_nanos: u64,
+    grace: ForgetGrace,
+}
+
+impl ReadClock {
+    pub const fn new(now_unix_nanos: u64, grace: ForgetGrace) -> Self {
+        Self {
+            now_unix_nanos,
+            grace,
+        }
+    }
+
+    pub const fn now_unix_nanos(self) -> u64 {
+        self.now_unix_nanos
+    }
+
+    pub const fn grace(self) -> ForgetGrace {
+        self.grace
+    }
+}
+
+impl From<(u64, ForgetGrace)> for ReadClock {
+    fn from((now_unix_nanos, grace): (u64, ForgetGrace)) -> Self {
+        Self::new(now_unix_nanos, grace)
+    }
+}
+
+/// An authorized memory point read from a scoped snapshot.
+pub struct AuthorizedMemoryGet(MemoryId);
+
+impl AuthorizedMemoryGet {
+    pub fn read(
+        self,
+        txn: &redb::ReadTransaction,
+        scope: RowScope,
+        generation: SpaceIdentity,
+        keys: &dyn EntityKeys,
+        clock: ReadClock,
+    ) -> Result<ResponseBody, OpError> {
+        let memory = self.0;
+        let detail = memory_detail_in(
+            txn,
+            scope,
+            generation,
+            memory,
+            clock.now_unix_nanos(),
+            clock.grace(),
+            keys,
+        )
+        .map_err(|error| match error {
+            MemoryDetailError::NotFound => OpError::NotFound {
+                what: "memory",
+                detail: format!("memory {} does not exist", memory.raw()),
+            },
+            MemoryDetailError::ScopeMismatch | MemoryDetailError::Records(_) => {
+                OpError::NamespaceStorageUnavailable {
+                    detail: error.to_string(),
+                }
+            }
+            MemoryDetailError::Source(_) => OpError::NamespaceStorageUnavailable {
+                detail: format!("memory {}: {error}", memory.raw()),
+            },
+            error => OpError::Internal(format!("memory detail: {error}")),
+        })?;
+        Ok(ResponseBody::MemoryGet(detail.into_response()))
+    }
+}
 
 /// An authorized read of the caller's memories, claims, typed graph,
 /// sessions or schema.
 #[derive(Clone, Debug)]
-pub struct NativeSpaceRead(SpaceRead);
+pub struct NativeSpaceRead {
+    operation: SpaceRead,
+    list_settings: Option<MemoryListSettings>,
+}
 
 #[derive(Clone, Debug)]
 enum SpaceRead {
@@ -66,6 +158,7 @@ enum SpaceRead {
     RelationListFrom(RelationListFromRequest),
     RelationListTo(RelationListToRequest),
     RelationTraverse(RelationTraverseRequest),
+    SessionGet(SessionId),
     SessionList(SessionListRequest),
     MaterializeProcedural(MaterializeProceduralRequest),
     /// The caller's namespace name decides which namespaces are readable.
@@ -74,6 +167,33 @@ enum SpaceRead {
 }
 
 impl NativeSpaceRead {
+    fn new(operation: SpaceRead) -> Self {
+        Self {
+            operation,
+            list_settings: None,
+        }
+    }
+
+    /// Prepare a memory point read for the effective caller.
+    pub fn memory_get(
+        caller: &RequestCaller,
+        request: MemoryGetRequest,
+    ) -> Result<AuthorizedMemoryGet, OpError> {
+        caller.require(brain_metadata::api_keys::bits::RECALL, "MEMORY_GET")?;
+        Ok(AuthorizedMemoryGet(MemoryId::from_raw(request.memory_id)))
+    }
+
+    /// Prepare a session point read for the effective caller.
+    pub fn session_get(
+        caller: &RequestCaller,
+        request: SessionGetRequest,
+    ) -> Result<Self, OpError> {
+        caller.require(brain_metadata::api_keys::bits::RECALL, "SESSION_GET")?;
+        Ok(Self::new(SpaceRead::SessionGet(SessionId(
+            request.session_id,
+        ))))
+    }
+
     /// Authorize `body` for the effective caller: the RECALL permission and
     /// the caller's own namespace.
     ///
@@ -82,7 +202,7 @@ impl NativeSpaceRead {
     /// type does not serve.
     pub fn prepare(caller: &RequestCaller, body: RequestBody) -> Result<Self, OpError> {
         authorize_native_request(caller, &body)?;
-        Ok(Self(match body {
+        let read = match body {
             RequestBody::MemoryList(request) => SpaceRead::MemoryList(request),
             RequestBody::StatementGet(request) => SpaceRead::StatementGet(request),
             RequestBody::StatementHistory(request) => SpaceRead::StatementHistory(request),
@@ -120,7 +240,24 @@ impl NativeSpaceRead {
                         .into(),
                 ))
             }
-        }))
+        };
+        Ok(Self::new(read))
+    }
+
+    /// Authorize the typed similarity read before its resident generation is opened.
+    pub fn memory_similar(
+        caller: &RequestCaller,
+        request: MemorySimilar,
+    ) -> Result<AuthorizedMemorySimilar, OpError> {
+        caller.require(brain_metadata::api_keys::bits::RECALL, "MEMORY_SIMILAR")?;
+        Ok(AuthorizedMemorySimilar(request))
+    }
+
+    /// Bind the list limits resolved at shard startup.
+    #[must_use]
+    pub fn with_memory_list_settings(mut self, settings: MemoryListSettings) -> Self {
+        self.list_settings = Some(settings);
+        self
     }
 
     /// The embedding tier this read continues with when its answer is a
@@ -128,13 +265,14 @@ impl NativeSpaceRead {
     /// before [`Self::read`], which consumes the read.
     #[must_use]
     pub fn vector_resolve(&self) -> Option<EntityVectorResolve> {
-        match &self.0 {
+        match &self.operation {
             SpaceRead::EntityResolve(request) => EntityVectorResolve::of(request.clone()),
             _ => None,
         }
     }
 
     /// Answer from one read transaction of the generation that owns `scope`.
+    /// MEMORY_LIST verifies the records owner against the pinned `generation`.
     /// `keys` holds the generation's name tags and opens every sealed text
     /// and name under its own subject's payload key.
     ///
@@ -143,14 +281,16 @@ impl NativeSpaceRead {
     /// entity, relation or schema, InvalidRequest for a bad limit, cursor,
     /// filter, predicate, candidate name or procedural request, and Internal
     /// for a listed memory whose text does not open or an unreadable session
-    /// registry.
+    /// registry. MEMORY_LIST returns NamespaceStorageUnavailable when the
+    /// snapshot cannot establish ownership by the pinned generation.
     pub fn read(
         self,
         txn: &redb::ReadTransaction,
         scope: RowScope,
+        generation: SpaceIdentity,
         keys: &dyn EntityKeys,
     ) -> Result<ResponseBody, OpError> {
-        self.read_with_namespace_schema(txn, scope, keys, |namespace, version| {
+        self.read_snapshot(txn, scope, generation, keys, |namespace, version| {
             namespace_schema_get(txn, namespace, version)
         })
     }
@@ -161,34 +301,30 @@ impl NativeSpaceRead {
         self,
         txn: &redb::ReadTransaction,
         scope: RowScope,
+        generation: SpaceIdentity,
         keys: &dyn EntityKeys,
         namespace_schema: impl FnOnce(&str, u32) -> Result<brain_protocol::SchemaGetResponse, OpError>,
     ) -> Result<ResponseBody, OpError> {
-        Ok(match self.0 {
-            SpaceRead::MemoryList(request) => {
-                // Unreadable source payloads refuse the page.
-                let texts = TextReader::open(txn, Some(keys), scope)
-                    .map_err(|e| OpError::Internal(format!("text read: {e}")))?;
-                ResponseBody::MemoryList(memory_list_in(txn, scope, request, |row| {
-                    let text = texts
-                        .get_string_of_row(row)
-                        .map_err(|e| OpError::Internal(format!("text read: {e}")))?
-                        .unwrap_or_default();
-                    if text.len() != row.text_size as usize {
-                        return Err(OpError::Internal(
-                            "text read: source length does not match the memory row".into(),
-                        ));
-                    }
-                    let source = row
-                        .open_source_context(Some(keys), &text)
-                        .map_err(|e| OpError::Internal(format!("source context read: {e}")))?;
-                    let created_at = source
-                        .as_ref()
-                        .and_then(brain_core::nodes::SourceContext::created_at)
-                        .cloned();
-                    Ok((text, created_at))
-                })?)
-            }
+        self.read_snapshot(txn, scope, generation, keys, namespace_schema)
+    }
+
+    fn read_snapshot(
+        self,
+        txn: &redb::ReadTransaction,
+        scope: RowScope,
+        generation: SpaceIdentity,
+        keys: &dyn EntityKeys,
+        namespace_schema: impl FnOnce(&str, u32) -> Result<brain_protocol::SchemaGetResponse, OpError>,
+    ) -> Result<ResponseBody, OpError> {
+        Ok(match self.operation {
+            SpaceRead::MemoryList(request) => ResponseBody::MemoryList(read_memory_list(
+                txn,
+                scope,
+                generation,
+                keys,
+                request,
+                self.list_settings,
+            )?),
             SpaceRead::StatementGet(request) => {
                 ResponseBody::StatementGet(statement_get_in(txn, scope, request)?)
             }
@@ -225,6 +361,15 @@ impl NativeSpaceRead {
             SpaceRead::RelationTraverse(request) => {
                 ResponseBody::RelationTraverse(relation_traverse_in(txn, scope, keys, request)?)
             }
+            SpaceRead::SessionGet(session) => {
+                if generation.space() != scope.space() {
+                    return Err(OpError::NamespaceStorageUnavailable {
+                        detail: "session generation is outside the requested space".into(),
+                    });
+                }
+                require_snapshot_owner(txn, generation)?;
+                ResponseBody::SessionGet(session_get_in(txn, scope, session)?)
+            }
             SpaceRead::SessionList(request) => {
                 ResponseBody::SessionList(session_list_in(txn, scope, request)?)
             }
@@ -245,5 +390,184 @@ impl NativeSpaceRead {
     }
 }
 
+fn read_memory_list(
+    txn: &redb::ReadTransaction,
+    scope: RowScope,
+    generation: SpaceIdentity,
+    keys: &dyn SubjectDataKeys,
+    request: MemoryListRequest,
+    settings: Option<MemoryListSettings>,
+) -> Result<brain_protocol::ops::memory::MemoryListResponseFrame, OpError> {
+    require_snapshot_owner(txn, generation)?;
+    let texts = TextReader::open(txn, Some(keys), scope)
+        .map_err(|error| OpError::Internal(format!("text read: {error}")))?;
+    let text_of = |row: &brain_metadata::tables::memory::MemoryMetadata| {
+        texts
+            .get_string_of_row(row)
+            .map_err(|error| OpError::Internal(format!("text read: {error}")))
+    };
+    match settings {
+        Some(settings) => {
+            memory_list_with_settings(txn, scope, generation, keys, request, settings, text_of)
+        }
+        None => memory_list_in(txn, scope, generation, keys, request, text_of),
+    }
+}
+
+fn require_snapshot_owner(
+    txn: &redb::ReadTransaction,
+    generation: SpaceIdentity,
+) -> Result<(), OpError> {
+    PublishedSpaceRecords::require_snapshot_owner(txn, generation).map_err(|error| {
+        OpError::NamespaceStorageUnavailable {
+            detail: error.to_string(),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn memories_source_native_fill() {
+    use brain_core::{MemoryKind, NamespaceId, SpaceId, TrustTier};
+    use brain_metadata::db::SPACE_RECORDS_OWNER_TABLE;
+    use brain_metadata::recovery::memory::decode_sealed_payload;
+    use brain_metadata::space_stats::initialize_empty_derived_stats;
+    use brain_metadata::tables::entity_mention::fixture_entity_keys;
+    use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+    use brain_metadata::tables::memory_payload::{put_text_keyed, MemoryKeying};
+    use brain_metadata::tables::memory_source::{seal_encode_source, MEMORY_SOURCE_TABLE};
+    use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+    use brain_metadata::MetadataDb;
+    use brain_protocol::ops::memory::MemorySourceWire;
+    use brain_storage::NamespaceUuid;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let scope = RowScope::new(NamespaceId::from(7u32), SpaceId::from([7; 16]));
+    let generation = SpaceIdentity::new(
+        NamespaceUuid::from_bytes([1; 16]),
+        scope.space(),
+        uuid::Uuid::from_bytes([2; 16]),
+    )
+    .unwrap();
+    let keys = fixture_entity_keys();
+    let attributed = MemoryId::pack(scope.namespace_id, 1, 1);
+    let engine_originated = MemoryId::pack(scope.namespace_id, 2, 1);
+    let source = MemorySourceWire {
+        client_request_id: Some("request-42".to_owned().try_into().unwrap()),
+        key_id: Some([3; 16]),
+    };
+    let sealed = seal_encode_source(Some(&keys), scope, attributed, None, &source).unwrap();
+    let payload = decode_sealed_payload(&sealed).unwrap();
+
+    let txn = db.write_txn().unwrap();
+    let mut owner = [0; 64];
+    owner[..16].copy_from_slice(generation.namespace().as_bytes());
+    owner[16..32].copy_from_slice(generation.space().0.as_bytes());
+    owner[32..48].copy_from_slice(generation.generation().as_bytes());
+    txn.open_table(SPACE_RECORDS_OWNER_TABLE)
+        .unwrap()
+        .insert("generation", owner.as_slice())
+        .unwrap();
+    txn.open_table(SPACES_TABLE)
+        .unwrap()
+        .insert(
+            &space_key(scope.namespace_id, scope.space_id_bytes),
+            &SpaceMetadata::new(0, "source".into(), None),
+        )
+        .unwrap();
+    initialize_empty_derived_stats(&txn, scope, generation).unwrap();
+    brain_metadata::initialize_settlement(&txn).unwrap();
+    {
+        let mut rows = txn.open_table(MEMORIES_TABLE).unwrap();
+        for slot in 1..=10 {
+            let id = MemoryId::pack(scope.namespace_id, slot, 1);
+            let text = b"fixture memory";
+            let row = MemoryMetadata::new_active(
+                id,
+                scope.namespace(),
+                scope.space(),
+                SessionId(1),
+                slot,
+                1,
+                None,
+                TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                text.len() as u32,
+                11,
+            );
+            let keying = MemoryKeying::of_row(scope, &row).unwrap();
+            put_text_keyed(&txn, Some(&keys), &keying, id, text).unwrap();
+            rows.insert(id.to_be_bytes(), &row).unwrap();
+        }
+    }
+    txn.open_table(MEMORY_SOURCE_TABLE)
+        .unwrap()
+        .insert(attributed.to_be_bytes(), &payload)
+        .unwrap();
+    txn.commit().unwrap();
+
+    let caller = RequestCaller::from_scope(
+        scope.space(),
+        [0; 16],
+        [0; 16],
+        String::new(),
+        brain_metadata::api_keys::bits::RECALL,
+    );
+    let get = |id: MemoryId| {
+        let snapshot = db.read_txn().unwrap();
+        NativeSpaceRead::memory_get(
+            &caller,
+            MemoryGetRequest {
+                memory_id: id.raw(),
+                act_as: None,
+            },
+        )
+        .unwrap()
+        .read(
+            &snapshot,
+            scope,
+            generation,
+            &keys,
+            ReadClock::new(20, ForgetGrace::DEFAULT),
+        )
+    };
+    let ResponseBody::MemoryGet(detail) = get(attributed).unwrap() else {
+        panic!("expected MEMORY_GET response");
+    };
+    assert!(
+        detail.memory.source == Some(source),
+        "stored source must round-trip"
+    );
+    let ResponseBody::MemoryGet(detail) = get(engine_originated).unwrap() else {
+        panic!("expected MEMORY_GET response");
+    };
+    assert!(
+        detail.memory.source.is_none(),
+        "engine memory has no attribution"
+    );
+
+    let txn = db.write_txn().unwrap();
+    // An otherwise valid source seal cannot open for another memory.
+    txn.open_table(MEMORY_SOURCE_TABLE)
+        .unwrap()
+        .insert(engine_originated.to_be_bytes(), &payload)
+        .unwrap();
+    txn.commit().unwrap();
+
+    let Err(OpError::NamespaceStorageUnavailable { detail }) = get(engine_originated) else {
+        panic!("expected a typed storage error for unreadable attribution");
+    };
+    assert_eq!(
+        detail,
+        format!(
+            "memory {}: memory source: payload did not open",
+            engine_originated.raw()
+        )
+    );
+}

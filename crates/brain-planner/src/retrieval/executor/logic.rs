@@ -35,6 +35,7 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use brain_core::EntityId;
+use brain_index::semantic_retriever::SemanticRetrieval;
 use brain_index::{
     GraphAnchor, GraphQuery, GraphRetriever, GraphRetrieverConfig, LexicalFilters, LexicalQuery,
     LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItem, RankedItemId,
@@ -1241,6 +1242,7 @@ fn invoke_semantic(
     };
     handle
         .retrieve(&query, scope, &config, ctx.space_vectors.as_deref())
+        .map(SemanticRetrieval::into_items)
         .map_err(|e| RetrieverInvocationError::Failure(e.to_string()))
 }
 

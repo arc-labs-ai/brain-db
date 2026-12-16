@@ -22,11 +22,12 @@ pub mod edge_scrub;
 pub mod entity_collect;
 pub mod entity_gc;
 pub mod extractor;
-pub mod forget_cascade;
 pub mod frame_reclaim;
+pub mod history_expiry;
 pub mod hnsw_maint;
 pub mod idempotency_cleanup;
 pub mod llm_cache_sweeper;
+mod placements;
 pub mod predicate_gc;
 mod question_bridge;
 mod residency;
@@ -50,9 +51,9 @@ pub use residency::{
 };
 /// The scheduler's port for pinned attempts and durable settlement.
 pub use space_derivation::{
-    DerivationMemberOutcome, PortFuture, SpaceDerivationCommitted, SpaceDerivationInput,
-    SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationStages,
-    SpaceDerivationTarget, SPACE_TARGETS_PER_CYCLE,
+    DerivationMemberOutcome, PortFuture, QuestionPublicationSettled, SpaceDerivationCommitted,
+    SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError,
+    SpaceDerivationStages, SpaceDerivationTarget, SPACE_TARGETS_PER_CYCLE,
 };
 
 /// A row's owning tenant scope: `(namespace_id, space_id_bytes)`.

@@ -11,42 +11,52 @@
 //! never await.
 
 use std::convert::Infallible;
+use std::sync::Arc;
 
-use brain_core::{NamespaceId, RequestId};
+use brain_core::{MemoryId, NamespaceId, RequestId};
 use brain_crypto::GenerationBindingId;
+use brain_index::hype_hnsw::HypeHnswIndex;
+use brain_metadata::tables::memory_payload::ArtifactReader;
 use brain_metadata::{
-    GenerationReadKeys, SpaceEncodeReceipt, SpaceEntityVectorsApplied, SpaceLinkApplied,
-    SpacePlacement, SpaceStatementVectorsApplied, SpaceWork,
+    BackfillVisit, GenerationReadKeys, SpaceEncodeReceipt, SpaceEntityVectorsApplied,
+    SpaceLinkApplied, SpacePlacement, SpaceStatementVectorsApplied, SpaceWork,
 };
+use brain_ops::handlers::{HypeCleanup, HypeWorkerError};
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
 use brain_ops::{AdminRestoreOutcome, OpError};
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::{ResidentSpaceRead, ResidentSpaceUse, ResidentSpaceVectors};
 use brain_protocol::envelope::response::{MemoryFeedbackResponse, ResponseBody, TxnCommitResponse};
-use brain_protocol::StatementCreateResponse;
+use brain_protocol::{ReextractResponse, StatementCreateResponse};
 use brain_storage::layout::SpacePaths;
-use brain_storage::wal::{Lsn, WalRecord};
+use brain_storage::wal::{
+    payload::{SpaceTransactionOperationPayload, SpaceTransactionPayload},
+    Lsn, WalRecord,
+};
 use brain_storage::{SpaceGenerationPaths, SpaceIdentity};
 use brain_workers::workers::space_consolidation::ConsolidationApplied;
 use brain_workers::workers::space_link::LinkCommit;
 use brain_workers::workers::SpaceDerivationTarget;
+use parking_lot::RwLock;
 
 use super::admin::{
-    PendingRequeue, PendingRestore, PendingSchemaPage, RequeueWrite, RestoreWrite, SchemaPageWrite,
+    BackfillWrite, PendingBackfill, PendingReextract, PendingRequeue, PendingRestore,
+    PendingSchemaPage, ReextractWrite, RequeueWrite, RestoreWrite, SchemaPageWrite,
 };
 use super::backlog::SpaceDerivationBacklog;
 use super::consolidation::{ConsolidationWrite, PendingConsolidation};
 use super::custody::NamespaceCustody;
 use super::derivation::{
     BatchAnswer, ClaimWrite, DerivationBatch, GraphWrite, HintClear, PendingClaim,
-    PendingDerivations, PendingGraph,
+    PendingDerivations, PendingGraph, PendingQuestionPublication, QuestionPublicationWrite,
 };
 use super::derived_index::{EntityVectorsWrite, LinkWrite, PendingEntityVectors, PendingLinks};
 use super::edit::{EditWrite, PendingEdit};
 use super::encode::{ContentHitWrite, EncodeAnswer, EncodeStages, EncodeWrite, PendingEncode};
 use super::erasure::{PendingSubjectErase, SpaceSubjectErasure, SubjectEraseWrite};
 use super::errors::{owner_faulted, unavailable};
+use super::history_expiry::HistoryExpiry;
 use super::now_unix_nanos;
 use super::registry::{
     HintObservation, LaneWork, PublishedRead, SlotKey, SlotRead, SpaceWorkHints,
@@ -104,6 +114,7 @@ pub enum SlotWrite {
     Edit(EditWrite, LaneReply<ResponseBody>),
     /// An extractor batch: one derivation record of up to 16 members.
     Derivations(DerivationBatch, LaneReply<BatchAnswer>),
+    QuestionPublication(QuestionPublicationWrite, LaneReply<()>),
     /// Clear a work hint when the exact-space writer sees no work for it.
     ClearHint(HintClear, LaneReply<bool>),
     /// MEMORY_FEEDBACK: one usage record counting the caller's verdicts.
@@ -119,11 +130,15 @@ pub enum SlotWrite {
     /// An operator requeue of memories for derivation.
     Requeue(RequeueWrite, LaneReply<SpaceRequeueOutcome>),
     SchemaPage(SchemaPageWrite, LaneReply<()>),
+    Backfill(BackfillWrite, LaneReply<Option<BackfillVisit>>),
+    Reextract(ReextractWrite, LaneReply<ReextractResponse>),
     /// One batch of a SESSION_DELETE: a session FORGET of up to 1000 memories.
     SessionCreate(SessionCreateWrite, LaneReply<SessionCreateResponse>),
     SessionForget(SessionForgetWrite, LaneReply<SessionForgetBatch>),
     /// A planned link batch: one record of similarity and temporal edges.
     Links(LinkWrite, LaneReply<LinkCommit<SpaceLinkApplied>>),
+    /// One records-only page of expired memory history.
+    HistoryExpiry(HistoryExpiry, LaneReply<usize>),
     /// A batch of entity vectors: one record of sealed vectors.
     EntityVectors(EntityVectorsWrite, LaneReply<SpaceEntityVectorsApplied>),
     StatementVectors(
@@ -199,6 +214,14 @@ impl SlotJob for DerivationBatch {
     }
 }
 
+impl SlotJob for QuestionPublicationWrite {
+    type Output = ();
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::QuestionPublication(self, reply)
+    }
+}
+
 impl SlotJob for HintClear {
     type Output = bool;
 
@@ -231,6 +254,22 @@ impl SlotJob for RestoreWrite {
     }
 }
 
+impl SlotJob for ReextractWrite {
+    type Output = ReextractResponse;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::Reextract(self, reply)
+    }
+}
+
+impl SlotJob for BackfillWrite {
+    type Output = Option<BackfillVisit>;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::Backfill(self, reply)
+    }
+}
+
 impl SlotJob for RequeueWrite {
     type Output = SpaceRequeueOutcome;
 
@@ -260,6 +299,14 @@ impl SlotJob for SessionForgetWrite {
 
     fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
         SlotWrite::SessionForget(self, reply)
+    }
+}
+
+impl SlotJob for HistoryExpiry {
+    type Output = usize;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::HistoryExpiry(self, reply)
     }
 }
 
@@ -305,16 +352,20 @@ impl SlotWrite {
             Self::Graph(_, reply) => Reply::Graph(reply, Err(refusal)),
             Self::Edit(_, reply) => Reply::Edit(reply, Err(refusal)),
             Self::Derivations(_, reply) => Reply::Derivations(reply, Err(refusal)),
+            Self::QuestionPublication(_, reply) => Reply::QuestionPublication(reply, Err(refusal)),
             Self::ClearHint(_, reply) => Reply::ClearHint(reply, Err(refusal)),
             Self::Usage(_, reply) => Reply::Usage(reply, Err(refusal)),
             Self::RecallUsage(_, reply) => Reply::RecallUsage(reply, Err(refusal)),
             Self::Schema(_, reply) => Reply::Schema(reply, Err(refusal)),
             Self::Restore(_, reply) => Reply::Restore(reply, Err(refusal)),
             Self::SubjectErase(_, reply) => Reply::SubjectErase(reply, Err(refusal)),
+            Self::Reextract(_, reply) => Reply::Reextract(reply, Err(refusal)),
             Self::Requeue(_, reply) => Reply::Requeue(reply, Err(refusal)),
             Self::SchemaPage(_, reply) => Reply::SchemaPage(reply, Err(refusal)),
+            Self::Backfill(_, reply) => Reply::Backfill(reply, Err(refusal)),
             Self::SessionCreate(_, reply) => Reply::SessionCreate(reply, Err(refusal)),
             Self::SessionForget(_, reply) => Reply::SessionForget(reply, Err(refusal)),
+            Self::HistoryExpiry(_, reply) => Reply::HistoryExpiry(reply, Err(refusal)),
             Self::Links(_, reply) => Reply::Links(reply, Err(refusal)),
             Self::EntityVectors(_, reply) => Reply::EntityVectors(reply, Err(refusal)),
             Self::StatementVectors(_, reply) => Reply::StatementVectors(reply, Err(refusal)),
@@ -528,13 +579,13 @@ impl<'s> LaneCtx<'s> {
     /// Clear the hint `observation` saw after the queue read since was
     /// empty. Returns `false`, clearing nothing, when the space was marked
     /// since.
-    pub fn clear_hint(&mut self, observation: HintObservation) -> Result<bool, OpError> {
+    pub fn clear_hint(&self, observation: HintObservation) -> Result<bool, OpError> {
         self.env.hints.clear(self.env.stores, observation)
     }
 
     /// Forget this space's derivation backlog once its derivation hint
     /// cleared.
-    pub fn clear_backlog(&mut self) {
+    pub fn clear_backlog(&self) {
         self.env.backlog.clear(SpaceDerivationTarget::new(
             self.namespace(),
             self.identity().space(),
@@ -669,8 +720,10 @@ enum Reply {
     Graph(LaneReply<ResponseBody>, Result<Box<ResponseBody>, OpError>),
     Edit(LaneReply<ResponseBody>, Result<Box<ResponseBody>, OpError>),
     Derivations(LaneReply<BatchAnswer>, Result<BatchAnswer, OpError>),
+    QuestionPublication(LaneReply<()>, Result<(), OpError>),
     ClearHint(LaneReply<bool>, Result<bool, OpError>),
     RecallUsage(LaneReply<usize>, Result<usize, OpError>),
+    HistoryExpiry(LaneReply<usize>, Result<usize, OpError>),
     Usage(
         LaneReply<MemoryFeedbackResponse>,
         Result<MemoryFeedbackResponse, OpError>,
@@ -683,6 +736,14 @@ enum Reply {
     SubjectErase(
         LaneReply<SpaceSubjectErasure>,
         Result<SpaceSubjectErasure, OpError>,
+    ),
+    Reextract(
+        LaneReply<ReextractResponse>,
+        Result<ReextractResponse, OpError>,
+    ),
+    Backfill(
+        LaneReply<Option<BackfillVisit>>,
+        Result<Option<BackfillVisit>, OpError>,
     ),
     Requeue(
         LaneReply<SpaceRequeueOutcome>,
@@ -716,6 +777,30 @@ enum Reply {
 }
 
 impl Answer {
+    fn restored_memory(&self) -> bool {
+        matches!(
+            &self.0,
+            Reply::Restore(_, Ok(AdminRestoreOutcome::Restored))
+        )
+    }
+
+    pub fn question_update_failed(&mut self, error: HypeWorkerError) {
+        let error = unavailable(error);
+        match &mut self.0 {
+            Reply::Transaction(_, result) if result.is_ok() => *result = Err(error),
+            Reply::Single(_, result) if result.is_ok() => *result = Err(error),
+            Reply::SessionForget(_, result) if result.is_ok() => *result = Err(error),
+            Reply::Restore(_, result) if result.is_ok() => *result = Err(error),
+            _ => {}
+        }
+    }
+
+    pub fn publish_replacement(&mut self, events: &brain_ops::EventBus) {
+        if let Reply::Encode(_, Ok(answer)) = &mut self.0 {
+            answer.publish_replacement(events);
+        }
+    }
+
     pub fn record_encode_stages(&mut self, stages: EncodeStages) {
         if let Reply::Encode(_, Ok(answer)) = &mut self.0 {
             answer.record_stages(stages);
@@ -732,14 +817,18 @@ impl Answer {
             Reply::Graph(reply, result) => reply.send(result.map(|body| *body)),
             Reply::Edit(reply, result) => reply.send(result.map(|body| *body)),
             Reply::Derivations(reply, result) => reply.send(result),
+            Reply::QuestionPublication(reply, result) => reply.send(result),
             Reply::ClearHint(reply, result) => reply.send(result),
             Reply::Usage(reply, result) => reply.send(result),
             Reply::RecallUsage(reply, result) => reply.send(result),
+            Reply::HistoryExpiry(reply, result) => reply.send(result),
             Reply::Schema(reply, result) => reply.send(result.map(|body| *body)),
             Reply::Restore(reply, result) => reply.send(result),
             Reply::SubjectErase(reply, result) => reply.send(result),
+            Reply::Reextract(reply, result) => reply.send(result),
             Reply::Requeue(reply, result) => reply.send(result),
             Reply::SchemaPage(reply, result) => reply.send(result),
+            Reply::Backfill(reply, result) => reply.send(result),
             Reply::SessionCreate(reply, result) => reply.send(result),
             Reply::SessionForget(reply, result) => reply.send(result),
             Reply::Links(reply, result) => reply.send(result),
@@ -773,13 +862,16 @@ pub enum PendingWrite {
     Graph(PendingGraph, LaneReply<ResponseBody>),
     Edit(Box<PendingEdit>, LaneReply<ResponseBody>),
     Derivations(PendingDerivations, LaneReply<BatchAnswer>),
+    QuestionPublication(PendingQuestionPublication, LaneReply<()>),
     Usage(Box<PendingUsage>, LaneReply<MemoryFeedbackResponse>),
     RecallUsage(PendingRecallUsage, LaneReply<usize>),
     Schema(Box<PendingSchema>, LaneReply<ResponseBody>),
     Restore(Box<PendingRestore>, LaneReply<AdminRestoreOutcome>),
     SubjectErase(Box<PendingSubjectErase>, LaneReply<SpaceSubjectErasure>),
+    Reextract(Box<PendingReextract>, LaneReply<ReextractResponse>),
     Requeue(Box<PendingRequeue>, LaneReply<SpaceRequeueOutcome>),
     SchemaPage(Box<PendingSchemaPage>, LaneReply<()>),
+    Backfill(Box<PendingBackfill>, LaneReply<Option<BackfillVisit>>),
     SessionCreate(Box<PendingSessionCreate>, LaneReply<SessionCreateResponse>),
     SessionForget(Box<PendingSessionForget>, LaneReply<SessionForgetBatch>),
     Links(Box<PendingLinks>, LaneReply<LinkCommit<SpaceLinkApplied>>),
@@ -803,6 +895,9 @@ impl PendingWrite {
     fn memory_transition(&self) -> Option<MemoryTransition> {
         match self {
             Self::Restore(..) | Self::SubjectErase(..) => Some(MemoryTransition::Invalidate),
+            Self::Encode(pending, _) if pending.predecessor().is_some() => {
+                Some(MemoryTransition::Retire)
+            }
             Self::Transaction(pending, _) | Self::Single(pending, _)
                 if pending.retires_memories() =>
             {
@@ -810,6 +905,124 @@ impl PendingWrite {
             }
             Self::SessionForget(pending, _) if pending.retires_memories() => {
                 Some(MemoryTransition::Retire)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Updates the shard's recall graph from committed space writes.
+pub struct QuestionLifecycle {
+    owner: Arc<HypeCleanup>,
+    index: Arc<RwLock<HypeHnswIndex>>,
+}
+
+impl QuestionLifecycle {
+    pub fn new(owner: Arc<HypeCleanup>, index: Arc<RwLock<HypeHnswIndex>>) -> Self {
+        Self { owner, index }
+    }
+
+    pub async fn apply(
+        &self,
+        change: QuestionChange,
+        lexical: &[LexicalChange],
+        stores: &NamespaceStores,
+        published: &Arc<PublishedRead>,
+    ) -> Result<(), HypeWorkerError> {
+        match change {
+            QuestionChange::Retire => {
+                let retired: Vec<_> = lexical
+                    .iter()
+                    .filter_map(|change| match change {
+                        LexicalChange::MemoryForgotten { id, .. } => Some(*id),
+                        _ => None,
+                    })
+                    .collect();
+                if !retired.is_empty() {
+                    self.owner
+                        .retire_question_points(Arc::clone(&self.index), retired)
+                        .await?;
+                }
+            }
+            QuestionChange::Restore(memory) => {
+                let stores = stores.clone();
+                let published = Arc::clone(published);
+                self.owner
+                    .restore_question_points(Arc::clone(&self.index), memory, move || {
+                        let read = published.read().map_err(question_storage)?;
+                        read.records()
+                            .with_scoped_snapshot(question_storage, |txn, scope| {
+                                let artifacts = ArtifactReader::open(txn, Some(read.keys()), scope)
+                                    .map_err(question_storage)?;
+                                let Some(revision) = artifacts
+                                    .questions_revision(memory)
+                                    .map_err(question_storage)?
+                                else {
+                                    return Ok(None);
+                                };
+                                let store = stores
+                                    .get(published.namespace())
+                                    .map_err(question_storage)?;
+                                let Some(aids) = store.aids() else {
+                                    return Ok(None);
+                                };
+                                let txn = aids.read_txn().map_err(question_storage)?;
+                                let questions = brain_metadata::hype_question_vectors_by_memory(
+                                    &txn, &artifacts, memory, revision,
+                                )
+                                .map_err(question_storage)?;
+                                Ok(Some((
+                                    revision,
+                                    questions
+                                        .into_iter()
+                                        .map(|q| (q.ordinal, q.vector))
+                                        .collect(),
+                                )))
+                            })
+                    })
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn question_storage(error: impl std::fmt::Display) -> HypeWorkerError {
+    HypeWorkerError::Storage(error.to_string())
+}
+
+pub enum QuestionChange {
+    Retire,
+    Restore(MemoryId),
+}
+
+impl QuestionChange {
+    pub fn applies_to(&self, answer: &Answer) -> bool {
+        match self {
+            Self::Retire => true,
+            Self::Restore(_) => answer.restored_memory(),
+        }
+    }
+}
+
+impl PendingWrite {
+    pub fn question_change(&self, record: &WalRecord) -> Option<QuestionChange> {
+        match self {
+            Self::Restore(..) => {
+                let restore = SpaceTransactionPayload::decode(&record.payload)
+                    .expect("a staged restore encodes a space transaction");
+                let [member] = restore.members() else {
+                    unreachable!("a staged restore has one WAL member");
+                };
+                let SpaceTransactionOperationPayload::Restore(restore) = member.payload() else {
+                    unreachable!("a staged restore has a restore WAL member");
+                };
+                Some(QuestionChange::Restore(restore.memory_id))
+            }
+            Self::Transaction(..) | Self::Single(..) | Self::SessionForget(..)
+                if matches!(self.memory_transition(), Some(MemoryTransition::Retire)) =>
+            {
+                Some(QuestionChange::Retire)
             }
             _ => None,
         }
@@ -838,18 +1051,22 @@ fn marks_statement_vectors(write: &SlotWrite) -> bool {
         | SlotWrite::Restore(..)
         | SlotWrite::SubjectErase(..)
         | SlotWrite::Requeue(..)
+        | SlotWrite::Backfill(..)
         | SlotWrite::Graph(..)
         | SlotWrite::Single(..)
         | SlotWrite::SessionForget(..) => true,
-        SlotWrite::Encode(..)
+        SlotWrite::Reextract(..)
+        | SlotWrite::Encode(..)
         | SlotWrite::ContentHit(..)
         | SlotWrite::ClearHint(..)
+        | SlotWrite::QuestionPublication(..)
         | SlotWrite::Usage(..)
         | SlotWrite::RecallUsage(..)
         | SlotWrite::Schema(..)
         | SlotWrite::SchemaPage(..)
         | SlotWrite::SessionCreate(..)
         | SlotWrite::Links(..)
+        | SlotWrite::HistoryExpiry(..)
         | SlotWrite::Consolidation(..)
         | SlotWrite::EntityVectors(..)
         | SlotWrite::StatementVectors(..) => false,
@@ -913,6 +1130,12 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
             Reply::Derivations,
             PendingWrite::Derivations,
         ),
+        SlotWrite::QuestionPublication(job, reply) => attach(
+            job.stage(ctx),
+            reply,
+            Reply::QuestionPublication,
+            PendingWrite::QuestionPublication,
+        ),
         SlotWrite::ClearHint(job, reply) => attach(
             job.stage(ctx),
             reply,
@@ -947,6 +1170,11 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
             Reply::SubjectErase,
             |pending, reply| PendingWrite::SubjectErase(Box::new(pending), reply),
         ),
+        SlotWrite::Reextract(job, reply) => {
+            attach(job.stage(ctx), reply, Reply::Reextract, |pending, reply| {
+                PendingWrite::Reextract(Box::new(pending), reply)
+            })
+        }
         SlotWrite::Requeue(job, reply) => {
             attach(job.stage(ctx), reply, Reply::Requeue, |pending, reply| {
                 PendingWrite::Requeue(Box::new(pending), reply)
@@ -958,6 +1186,11 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
             Reply::SchemaPage,
             |pending, reply| PendingWrite::SchemaPage(Box::new(pending), reply),
         ),
+        SlotWrite::Backfill(job, reply) => {
+            attach(job.stage(ctx), reply, Reply::Backfill, |pending, reply| {
+                PendingWrite::Backfill(Box::new(pending), reply)
+            })
+        }
         SlotWrite::SessionCreate(job, reply) => attach(
             job.stage(ctx),
             reply,
@@ -970,6 +1203,9 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
             Reply::SessionForget,
             |pending, reply| PendingWrite::SessionForget(Box::new(pending), reply),
         ),
+        SlotWrite::HistoryExpiry(job, reply) => {
+            Staged::Answered(Answer(Reply::HistoryExpiry(reply, job.commit(ctx))))
+        }
         SlotWrite::Links(job, reply) => {
             attach(job.stage(ctx), reply, Reply::Links, |pending, reply| {
                 PendingWrite::Links(Box::new(pending), reply)
@@ -1069,6 +1305,13 @@ pub fn finish(
                 answer: Answer(Reply::Derivations(reply, result)),
             }
         }
+        PendingWrite::QuestionPublication(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::QuestionPublication(reply, result)),
+            }
+        }
         PendingWrite::Usage(pending, reply) => {
             let (effect, result) = pending.finish(ctx, outcome);
             Finished {
@@ -1104,6 +1347,13 @@ pub fn finish(
                 answer: Answer(Reply::SubjectErase(reply, result)),
             }
         }
+        PendingWrite::Reextract(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::Reextract(reply, result)),
+            }
+        }
         PendingWrite::Requeue(pending, reply) => {
             let (effect, result) = pending.finish(ctx, outcome);
             Finished {
@@ -1116,6 +1366,13 @@ pub fn finish(
             Finished {
                 effect,
                 answer: Answer(Reply::SchemaPage(reply, result)),
+            }
+        }
+        PendingWrite::Backfill(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::Backfill(reply, result)),
             }
         }
         PendingWrite::SessionCreate(pending, reply) => {

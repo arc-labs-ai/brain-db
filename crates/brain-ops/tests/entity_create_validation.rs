@@ -74,14 +74,15 @@ fn registered_type_is_available_for_entity_creation() {
         RequestBody::EntityTypeList(EntityTypeListRequest { act_as: None }),
     )
     .unwrap();
-    let response = fixture
-        .read(space)
+    let resident = fixture.read(space);
+    let response = resident
         .with_scoped_snapshot(
             |error| OpError::Internal(error.to_string()),
             |txn, scope| {
                 list.read(
                     txn,
                     scope,
+                    resident.identity(),
                     &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 )
             },

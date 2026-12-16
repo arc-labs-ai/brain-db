@@ -1,6 +1,6 @@
 //! Apply functions for memory-shaped phases.
 //!
-//! Covers: UpsertMemory, UpdateKind, UpdateSession, and Tombstone(Memory).
+//! Covers: UpsertMemory, UpdateKind, and UpdateSession.
 
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_metadata::extraction::queue::ExtractionQueueError;
@@ -15,7 +15,7 @@ use brain_planner::executor::writer::WriteRefusal;
 use redb::{ReadableTable, WriteTransaction};
 
 use super::ApplyError;
-use crate::write::{Phase, PhaseAck, TombstoneTarget, Write};
+use crate::write::{Phase, PhaseAck, Write};
 
 /// Apply [`Phase::UpsertMemory`]. Inserts the memory row + writes the
 /// per-space timeline index entry inside the same wtxn.
@@ -249,173 +249,6 @@ pub fn apply_upsert_memory(
     Ok(PhaseAck::UpsertedMemory(*id))
 }
 
-/// Apply [`Phase::Tombstone`] when the target is a Memory.
-pub fn apply_tombstone_memory(
-    wtxn: &WriteTransaction,
-    phase: &Phase,
-    write: &Write,
-) -> Result<PhaseAck, ApplyError> {
-    let Phase::Tombstone {
-        target,
-        reason: _,
-        at_unix_nanos,
-    } = phase
-    else {
-        return Err(ApplyError::PhaseMisShape("expected Tombstone"));
-    };
-    let TombstoneTarget::Memory { id, mode } = target else {
-        return Err(ApplyError::PhaseMisShape("expected Tombstone(Memory)"));
-    };
-
-    let mut row = {
-        let memories_t = wtxn
-            .open_table(MEMORIES_TABLE)
-            .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
-        let row_guard = memories_t
-            .get(&id.to_be_bytes())
-            .map_err(|e| ApplyError::storage("MEMORIES get", &e))?;
-        let Some(guard) = row_guard else {
-            return Err(ApplyError::NotFound {
-                what: "memory",
-                detail: format!("{id:?}"),
-            });
-        };
-        guard.value()
-    };
-
-    // Tenant wall (authoritative, inside the write txn). A MemoryId is an
-    // enumerable packed u128, so without this guard any caller holding the
-    // FORGET bit could delete rows across every tenant by id. A write retires
-    // only a memory its own `(namespace, space)` owns — both halves, because a
-    // space id names one space inside one namespace and the same id under
-    // another namespace is another tenant's row. A row owned by anyone else is
-    // indistinguishable from a missing one: FORGET is lenient, so this reads
-    // as NotFound and the handler maps it to a no-op success (no existence
-    // leak).
-    if !brain_metadata::RowScope::new(write.namespace, write.space_id)
-        .owns(row.namespace_id, row.space_id_bytes)
-    {
-        return Err(ApplyError::NotFound {
-            what: "memory",
-            detail: format!("{id:?}"),
-        });
-    }
-
-    // Stamp tombstoned_at + clear the ACTIVE flag. After the grace period,
-    // the slot-reclamation worker (brain-workers/src/workers/slot_reclaim.rs)
-    // tears down the memory and its artifacts keyed by memory id.
-    let was_active = row.flags & brain_metadata::tables::memory::flags::ACTIVE != 0;
-    row.tombstoned_at_unix_nanos = Some(*at_unix_nanos);
-    row.flags &= !brain_metadata::tables::memory::flags::ACTIVE;
-
-    // Hard forget sets the HARD_FORGOTTEN flag + forgot_at so the state is
-    // irreversible and self-describing: the FORGET-revert path checks this
-    // bit to refuse resurrecting a memory whose plaintext + artifacts have
-    // been purged (invariant #6). This converges the live apply with the
-    // recovery replay (crates/brain-metadata apply_forget), which already
-    // stamps the same fields, so a crash mid-forget replays identically.
-    if matches!(mode, crate::write::phase::TombstoneMode::Hard) {
-        row.set_flag(brain_metadata::tables::memory::flags::HARD_FORGOTTEN, true);
-        row.forgot_at_unix_nanos = Some(*at_unix_nanos);
-    }
-
-    let ingested_at = row.ingested_at;
-    let namespace_id = row.namespace_id;
-    let space_bytes = row.space_id_bytes;
-    let ctx_raw = row.session_id;
-    let mid_bytes = row.memory_id_bytes;
-    let dedup_hash = row.content_hash;
-    let row_subject = row.subject();
-
-    // Persist the tombstone-stamped row.
-    {
-        let after = StatsImage::of(&row);
-        let mut memories_t = wtxn
-            .open_table(MEMORIES_TABLE)
-            .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
-        let displaced = memories_t
-            .insert(&id.to_be_bytes(), row)
-            .map_err(|e| ApplyError::storage("MEMORIES insert (tombstone)", &e))?
-            .map(|old| StatsImage::of(&old.value()));
-        drop(memories_t);
-        record_stats(wtxn, displaced, after)?;
-    }
-    if was_active {
-        brain_metadata::registry::tombstone_space_memory(wtxn, namespace_id, space_bytes).map_err(
-            |e| match e {
-                RegistryError::Storage(e) => ApplyError::storage("registry tombstone", &e),
-                RegistryError::Table(e) => ApplyError::storage("registry tombstone", &e),
-                RegistryError::SpaceKey(e) => ApplyError::Metadata(e.to_string()),
-            },
-        )?;
-        brain_metadata::registry::tombstone_session_memory(
-            wtxn,
-            namespace_id,
-            space_bytes,
-            ctx_raw,
-        )
-        .map_err(|e| match e {
-            RegistryError::Storage(e) => ApplyError::storage("registry tombstone", &e),
-            RegistryError::Table(e) => ApplyError::storage("registry tombstone", &e),
-            RegistryError::SpaceKey(e) => ApplyError::Metadata(e.to_string()),
-        })?;
-    }
-
-    // Remove the timeline-index entry — a tombstoned memory must not
-    // surface as a temporal predecessor for future encodes.
-    {
-        let mut timeline_t = wtxn
-            .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
-            .map_err(|e| ApplyError::storage("open TIMELINE", &e))?;
-        let key = space_timeline_key(namespace_id, space_bytes, ingested_at, ctx_raw, mid_bytes);
-        let _ = timeline_t
-            .remove(key.as_slice())
-            .map_err(|e| ApplyError::storage("TIMELINE remove", &e))?;
-    }
-
-    // Evict the fingerprint row in the same wtxn as the tombstone —
-    // a re-encode of the same text after FORGET must miss the dedup
-    // index, otherwise the new write would silently fold into a
-    // dead memory. Only present when the original encode opted in.
-    if let Some(digest) = dedup_hash {
-        use brain_metadata::tables::fingerprint::{fingerprint_key, FINGERPRINTS_TABLE};
-        let mut fp_t = wtxn
-            .open_table(FINGERPRINTS_TABLE)
-            .map_err(|e| ApplyError::storage("open FINGERPRINTS", &e))?;
-        let key = fingerprint_key(brain_core::SpaceId::from(space_bytes), row_subject, &digest);
-        let _ = fp_t
-            .remove(&key)
-            .map_err(|e| ApplyError::storage("FINGERPRINTS remove", &e))?;
-    }
-
-    // Hard FORGET is the privacy escape hatch: the spec promises the
-    // plaintext is "no longer recoverable from the file" once the OS
-    // flushes. The text lives in the metadata (redb) TEXTS_TABLE, so
-    // drop that row in the same wtxn as the tombstone — a soft forget
-    // keeps it (reclamation handles it after grace), a hard forget
-    // purges it now. The arena-side vector (only present for a memory
-    // recovered from a prior run — the live encode path never writes the
-    // arena) is zeroed live at the shard/storage boundary via
-    // `ArenaFile::hard_forget_slot`, which this apply layer cannot reach
-    // (it holds only the redb wtxn); the recovery replay re-zeroes it too
-    // so the guarantee also holds across a crash before writeback.
-    if matches!(mode, crate::write::phase::TombstoneMode::Hard) {
-        memory_payload::remove_text(wtxn, *id)
-            .map_err(|e| ApplyError::Metadata(format!("TEXTS remove (hard forget): {e}")))?;
-
-        // The derived graph and the stored embedding are recoverable
-        // information about the memory, so a hard forget purges the artifact
-        // bundle and vector pointer in the same transaction as the text.
-        crate::memory_artifact::delete_memory_artifact(wtxn, id.to_be_bytes())
-            .map_err(|e| ApplyError::storage("artifact remove (hard forget)", &e))?;
-    }
-
-    Ok(PhaseAck::Tombstoned {
-        target: *target,
-        tombstoned_at_unix_nanos: *at_unix_nanos,
-    })
-}
-
 /// Apply [`Phase::UpdateKind`].
 pub fn apply_update_kind(
     wtxn: &WriteTransaction,
@@ -541,7 +374,6 @@ fn memory_kind_to_u8(k: MemoryKind) -> u8 {
 mod tests {
     use super::*;
     use brain_embed::VECTOR_DIM;
-    use brain_metadata::tables::text::TEXTS_TABLE;
     use brain_metadata::MetadataDb;
     use tempfile::TempDir;
 
@@ -592,188 +424,6 @@ mod tests {
             phases: Vec::new(),
             request_hash: None,
         }
-    }
-
-    // -----------------------------------------------------------------
-    // Tenant wall: FORGET reaches only a memory the write's own
-    // `(namespace, space)` owns.
-    //
-    // The scopes below differ in exactly one half per case, so a wall that
-    // consulted only the namespace, only the space, or treated the system
-    // namespace or the all-zero space as a wildcard would admit at least one
-    // of them. Every owner row is written through the real apply path, so the
-    // row's scope is the one the writer stamps rather than a fixture's idea
-    // of it.
-    // -----------------------------------------------------------------
-
-    /// Tenant A. A real interned namespace, never the system one.
-    fn ns_a() -> brain_core::NamespaceId {
-        brain_core::NamespaceId::from(5)
-    }
-
-    /// Tenant B. The probe that found this hole drove rows into namespaces
-    /// 5 and 7 at one space id.
-    fn ns_b() -> brain_core::NamespaceId {
-        brain_core::NamespaceId::from(7)
-    }
-
-    /// The all-zero space: a legitimate owner, not a wildcard.
-    fn base_space() -> SpaceId {
-        SpaceId::from(brain_metadata::tables::scope::SPACE_BASE)
-    }
-
-    fn real_space() -> SpaceId {
-        SpaceId::from([0xA1_u8; 16])
-    }
-
-    fn seed_active(db: &MetadataDb, id: MemoryId, owner: &Write) {
-        let wtxn = db.write_txn().unwrap();
-        apply_upsert_memory(
-            &wtxn,
-            &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
-            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            &fixture_phase(id),
-            owner,
-        )
-        .unwrap();
-        wtxn.commit().unwrap();
-    }
-
-    fn row_of(db: &MetadataDb, id: MemoryId) -> MemoryMetadata {
-        let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
-        let guard = t.get(&id.to_be_bytes()).unwrap().unwrap();
-        guard.value()
-    }
-
-    fn is_active(db: &MetadataDb, id: MemoryId) -> bool {
-        row_of(db, id).flags & brain_metadata::tables::memory::flags::ACTIVE != 0
-    }
-
-    type Scope = (brain_core::NamespaceId, SpaceId);
-
-    /// `(name, owner scope, caller scope)` for every scope pair that must be
-    /// refused. Each pair differs from its owner in exactly one half.
-    fn foreign_cases() -> Vec<(&'static str, Scope, Scope)> {
-        vec![
-            (
-                "another namespace at the same base space",
-                (ns_a(), base_space()),
-                (ns_b(), base_space()),
-            ),
-            (
-                "another namespace at the same real space",
-                (ns_a(), real_space()),
-                (ns_b(), real_space()),
-            ),
-            (
-                "the system namespace reaching a tenant row",
-                (ns_a(), real_space()),
-                (brain_core::NamespaceId::SYSTEM, real_space()),
-            ),
-            (
-                "a tenant reaching a system-namespace row",
-                (brain_core::NamespaceId::SYSTEM, real_space()),
-                (ns_a(), real_space()),
-            ),
-            (
-                "the base space reaching a real space in its own namespace",
-                (ns_a(), real_space()),
-                (ns_a(), base_space()),
-            ),
-            (
-                "a real space reaching the base space in its own namespace",
-                (ns_a(), base_space()),
-                (ns_a(), real_space()),
-            ),
-        ]
-    }
-
-    #[test]
-    fn forget_reaches_only_a_memory_the_write_owns() {
-        for (name, owner, caller) in foreign_cases() {
-            let (_dir, db) = open_db();
-            let id = MemoryId::pack(0, 1, 0);
-            seed_active(&db, id, &write_in(owner.0, owner.1));
-
-            let wtxn = db.write_txn().unwrap();
-            let err =
-                apply_tombstone_memory(&wtxn, &soft_tombstone(id), &write_in(caller.0, caller.1))
-                    .unwrap_err();
-            assert!(
-                matches!(err, ApplyError::NotFound { what: "memory", .. }),
-                "{name}: expected NotFound, got {err:?}"
-            );
-            wtxn.commit().unwrap();
-
-            assert!(
-                is_active(&db, id),
-                "{name}: a refused FORGET must leave the memory active"
-            );
-        }
-    }
-
-    /// The owner still gets through, at the base space and at a real one —
-    /// so the wall above is an ownership test, not a blanket refusal.
-    #[test]
-    fn the_owning_scope_can_forget_its_own_memory() {
-        for (name, scope) in [
-            ("base space", (ns_a(), base_space())),
-            ("real space", (ns_a(), real_space())),
-            (
-                "system namespace",
-                (brain_core::NamespaceId::SYSTEM, real_space()),
-            ),
-        ] {
-            let (_dir, db) = open_db();
-            let id = MemoryId::pack(0, 1, 0);
-            let owner = write_in(scope.0, scope.1);
-            seed_active(&db, id, &owner);
-
-            {
-                let wtxn = db.write_txn().unwrap();
-                apply_tombstone_memory(&wtxn, &soft_tombstone(id), &owner)
-                    .unwrap_or_else(|e| panic!("{name}: owner's FORGET refused: {e:?}"));
-                wtxn.commit().unwrap();
-            }
-            assert!(!is_active(&db, id), "{name}: owner's FORGET must land");
-        }
-    }
-
-    /// A refusal tells a caller exactly what an id that was never written
-    /// tells it — same error, same detail — so FORGET cannot be used to
-    /// enumerate another tenant's memory ids.
-    #[test]
-    fn a_refused_forget_is_the_answer_an_absent_memory_gets() {
-        // One id, two stores: in the first it names tenant A's memory, in
-        // the second it names nothing. Tenant B asks about it in both, and
-        // the two answers must be indistinguishable down to the detail
-        // string — otherwise the refusal is an existence oracle.
-        let id = MemoryId::pack(0, 1, 0);
-        let caller = write_in(ns_b(), base_space());
-
-        let (_dir_owned, owned) = open_db();
-        seed_active(&owned, id, &write_in(ns_a(), base_space()));
-        let (_dir_empty, empty) = open_db();
-
-        let on_owned = {
-            let wtxn = owned.write_txn().unwrap();
-            format!(
-                "{:?}",
-                apply_tombstone_memory(&wtxn, &soft_tombstone(id), &caller).unwrap_err()
-            )
-        };
-        let on_empty = {
-            let wtxn = empty.write_txn().unwrap();
-            format!(
-                "{:?}",
-                apply_tombstone_memory(&wtxn, &soft_tombstone(id), &caller).unwrap_err()
-            )
-        };
-        assert_eq!(
-            on_owned, on_empty,
-            "FORGET distinguishes another tenant's memory from an absent one"
-        );
     }
 
     #[test]
@@ -851,72 +501,6 @@ mod tests {
             .is_some());
     }
 
-    /// A soft forget leaves the space holding the memory, so an erase of the
-    /// space takes its metadata row and its plaintext.
-    #[test]
-    fn a_live_soft_forget_leaves_the_memory_erasable_with_its_space() {
-        let (_dir, db) = open_db();
-        let id = MemoryId::pack(0, 1, 0);
-        let space = SpaceId::new();
-        let write = fresh_write_for(space);
-        {
-            let wtxn = db.write_txn().unwrap();
-            apply_upsert_memory(
-                &wtxn,
-                &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
-                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                &fixture_phase(id),
-                &write,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-        {
-            let wtxn = db.write_txn().unwrap();
-            apply_tombstone_memory(
-                &wtxn,
-                &Phase::Tombstone {
-                    target: TombstoneTarget::Memory {
-                        id,
-                        mode: crate::write::phase::TombstoneMode::Soft,
-                    },
-                    reason: 1,
-                    at_unix_nanos: 1_700_000_001_000,
-                },
-                &write,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-        let wtxn = db.statement_write_txn().unwrap();
-        let report = brain_metadata::space_delete_registry(
-            &wtxn,
-            db.aids(),
-            &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
-            None,
-            brain_core::NamespaceId::SYSTEM.raw(),
-            space_id_bytes(space),
-            0,
-        )
-        .unwrap();
-        assert!(report.existed);
-        assert_eq!(report.memories, 1);
-        wtxn.commit().unwrap();
-        let rtxn = db.read_txn().unwrap();
-        assert!(rtxn
-            .open_table(MEMORIES_TABLE)
-            .unwrap()
-            .get(&id.to_be_bytes())
-            .unwrap()
-            .is_none());
-        assert!(rtxn
-            .open_table(TEXTS_TABLE)
-            .unwrap()
-            .get(&id.to_be_bytes())
-            .unwrap()
-            .is_none());
-    }
-
     /// Invariant guard: the timeline index key and the memory row must agree
     /// on `ingested_at` (and every other key component). If they
     /// diverge — e.g. a future refactor reads the clock twice, once for the
@@ -971,336 +555,6 @@ mod tests {
     }
 
     #[test]
-    fn tombstone_memory_clears_active_flag_and_timeline() {
-        let (_dir, db) = open_db();
-        let id = MemoryId::pack(0, 1, 0);
-        let space = SpaceId::new();
-        let write = fresh_write_for(space);
-
-        // Set up: upsert first.
-        {
-            let wtxn = db.write_txn().unwrap();
-            apply_upsert_memory(
-                &wtxn,
-                &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
-                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                &fixture_phase(id),
-                &write,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        // Tombstone.
-        let tombstone_phase = Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id,
-                mode: crate::write::phase::TombstoneMode::Soft,
-            },
-            reason: 1,
-            at_unix_nanos: 1_700_000_001_000,
-        };
-        {
-            let wtxn = db.write_txn().unwrap();
-            let ack = apply_tombstone_memory(&wtxn, &tombstone_phase, &write).unwrap();
-            assert!(matches!(ack, PhaseAck::Tombstoned { .. }));
-            wtxn.commit().unwrap();
-        }
-
-        // Row still exists but inactive + tombstoned_at stamped.
-        let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
-        let row = t.get(&id.to_be_bytes()).unwrap().unwrap().value();
-        assert_eq!(row.flags & brain_metadata::tables::memory::flags::ACTIVE, 0);
-        assert_eq!(row.tombstoned_at_unix_nanos, Some(1_700_000_001_000));
-
-        // Timeline entry gone.
-        let timeline_t = rtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
-        let key = space_timeline_key(
-            brain_core::NamespaceId::SYSTEM.raw(),
-            space_id_bytes(space),
-            1_700_000_000_000,
-            7,
-            id.to_be_bytes(),
-        );
-        assert!(timeline_t.get(key.as_slice()).unwrap().is_none());
-    }
-
-    /// The dedup fingerprint index is partitioned per space, so forgetting a
-    /// memory in one space cannot unindex an identical-content memory in another.
-    #[test]
-    fn forget_evicts_only_the_matching_space_fingerprint() {
-        use crate::write::phase::TombstoneMode;
-        use brain_core::{MemoryId, MemoryKind, SessionId};
-        use brain_metadata::tables::fingerprint::{
-            content_hash, fingerprint_key, FingerprintEntry, FINGERPRINTS_TABLE,
-        };
-        use brain_metadata::tables::memory::MemoryMetadata;
-        use uuid::Uuid;
-
-        for mode in [TombstoneMode::Soft, TombstoneMode::Hard] {
-            let (_dir, db) = open_db();
-            let space_a = SpaceId(Uuid::from_bytes([1u8; 16]));
-            let space_b = SpaceId(Uuid::from_bytes([2u8; 16]));
-            let ctx = SessionId(7);
-            let hash = content_hash("identical text stored under two spaces");
-
-            let mem_a = MemoryMetadata::new_active(
-                MemoryId::pack(0, 100, 1),
-                brain_core::NamespaceId::SYSTEM,
-                space_a,
-                ctx,
-                100,
-                1,
-                None,
-                brain_core::TrustTier::Observed,
-                MemoryKind::Episodic,
-                [0u8; 16],
-                1.0,
-                8,
-                1,
-            )
-            .with_content_hash(hash);
-            let mem_b = MemoryMetadata::new_active(
-                MemoryId::pack(0, 200, 1),
-                brain_core::NamespaceId::SYSTEM,
-                space_b,
-                ctx,
-                200,
-                1,
-                None,
-                brain_core::TrustTier::Observed,
-                MemoryKind::Episodic,
-                [0u8; 16],
-                1.0,
-                8,
-                1,
-            )
-            .with_content_hash(hash);
-
-            let key_a = fingerprint_key(space_a, None, &hash);
-            let key_b = fingerprint_key(space_b, None, &hash);
-
-            {
-                let wtxn = db.write_txn().unwrap();
-                {
-                    let mut mt = wtxn.open_table(MEMORIES_TABLE).unwrap();
-                    mt.insert(&mem_a.memory_id_bytes, &mem_a).unwrap();
-                    mt.insert(&mem_b.memory_id_bytes, &mem_b).unwrap();
-                    let mut fp = wtxn.open_table(FINGERPRINTS_TABLE).unwrap();
-                    fp.insert(&key_a, &FingerprintEntry::new(mem_a.memory_id(), 1))
-                        .unwrap();
-                    fp.insert(&key_b, &FingerprintEntry::new(mem_b.memory_id(), 1))
-                        .unwrap();
-                }
-                wtxn.commit().unwrap();
-            }
-
-            let mut write = fresh_write_for(space_a);
-            let phase = Phase::Tombstone {
-                target: TombstoneTarget::Memory {
-                    id: mem_a.memory_id(),
-                    mode,
-                },
-                reason: 1,
-                at_unix_nanos: 1_700_000_001_000,
-            };
-            write.phases.push(phase.clone());
-            {
-                let wtxn = db.write_txn().unwrap();
-                apply_tombstone_memory(&wtxn, &phase, &write).unwrap();
-                wtxn.commit().unwrap();
-            }
-
-            let rtxn = db.read_txn().unwrap();
-            let fp = rtxn.open_table(FINGERPRINTS_TABLE).unwrap();
-            assert!(
-                fp.get(&key_a).unwrap().is_none(),
-                "forgotten space's fingerprint must be evicted"
-            );
-            assert!(
-                fp.get(&key_b).unwrap().is_some(),
-                "other space's same-hash fingerprint must survive"
-            );
-        }
-    }
-
-    #[test]
-    fn hard_forget_purges_text_row_soft_keeps_it() {
-        let (_dir, db) = open_db();
-        let space = SpaceId::new();
-        let write = fresh_write_for(space);
-        let soft_id = MemoryId::pack(0, 1, 0);
-        let hard_id = MemoryId::pack(0, 2, 0);
-
-        // Upsert both — fixture text is "hello world".
-        {
-            let wtxn = db.write_txn().unwrap();
-            apply_upsert_memory(
-                &wtxn,
-                &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
-                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                &fixture_phase(soft_id),
-                &write,
-            )
-            .unwrap();
-            let mut hard_phase = fixture_phase(hard_id);
-            if let Phase::UpsertMemory { id, .. } = &mut hard_phase {
-                *id = hard_id;
-            }
-            apply_upsert_memory(
-                &wtxn,
-                &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
-                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                &hard_phase,
-                &write,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let tombstone = |id, mode| Phase::Tombstone {
-            target: TombstoneTarget::Memory { id, mode },
-            reason: 1,
-            at_unix_nanos: 1_700_000_001_000,
-        };
-        {
-            let wtxn = db.write_txn().unwrap();
-            apply_tombstone_memory(
-                &wtxn,
-                &tombstone(soft_id, crate::write::phase::TombstoneMode::Soft),
-                &write,
-            )
-            .unwrap();
-            apply_tombstone_memory(
-                &wtxn,
-                &tombstone(hard_id, crate::write::phase::TombstoneMode::Hard),
-                &write,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        let texts = rtxn.open_table(TEXTS_TABLE).unwrap();
-        assert!(
-            texts.get(&soft_id.to_be_bytes()).unwrap().is_some(),
-            "soft forget must retain the plaintext text row"
-        );
-        assert!(
-            texts.get(&hard_id.to_be_bytes()).unwrap().is_none(),
-            "hard forget must purge the plaintext text row"
-        );
-    }
-
-    /// Hard forget must leave no plaintext-derived embedding at rest in
-    /// redb: the write-time embedding must be gone (invariant #6). Soft
-    /// forget keeps it until grace.
-    #[test]
-    fn hard_forget_purges_artifact_vector_soft_keeps_it() {
-        let (_dir, db) = open_db();
-        let space = SpaceId::new();
-        let write = fresh_write_for(space);
-        let soft_id = MemoryId::pack(0, 1, 0);
-        let hard_id = MemoryId::pack(0, 2, 0);
-
-        // Upsert both with a recognizably non-zero embedding.
-        let mut nonzero = Box::new([0.0_f32; VECTOR_DIM]);
-        for (i, x) in nonzero.iter_mut().enumerate() {
-            *x = (i as f32) * 0.001 + 0.5;
-        }
-        {
-            let wtxn = db.write_txn().unwrap();
-            for id in [soft_id, hard_id] {
-                let mut p = fixture_phase(id);
-                if let Phase::UpsertMemory {
-                    source_context: None,
-                    id: pid,
-                    vector,
-                    ..
-                } = &mut p
-                {
-                    *pid = id;
-                    *vector = nonzero.clone();
-                }
-                apply_upsert_memory(
-                    &wtxn,
-                    &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
-                    &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                    &p,
-                    &write,
-                )
-                .unwrap();
-            }
-            wtxn.commit().unwrap();
-        }
-
-        {
-            let wtxn = db.write_txn().unwrap();
-            for id in [soft_id, hard_id] {
-                brain_metadata::memory_frames::append_memory_frame(
-                    &db,
-                    &wtxn,
-                    id,
-                    nonzero.as_ref(),
-                )
-                .unwrap();
-            }
-            wtxn.commit().unwrap();
-        }
-        // Both artifact vectors present pre-forget.
-        {
-            let rtxn = db.read_txn().unwrap();
-            assert!(
-                brain_metadata::memory_frames::read_memory_frame(&db, &rtxn, soft_id,)
-                    .expect("the vector opens")
-                    .is_some()
-            );
-            assert!(
-                brain_metadata::memory_frames::read_memory_frame(&db, &rtxn, hard_id,)
-                    .expect("the vector opens")
-                    .is_some()
-            );
-        }
-
-        let tombstone = |id, mode| Phase::Tombstone {
-            target: TombstoneTarget::Memory { id, mode },
-            reason: 1,
-            at_unix_nanos: 1_700_000_001_000,
-        };
-        {
-            let wtxn = db.write_txn().unwrap();
-            apply_tombstone_memory(
-                &wtxn,
-                &tombstone(soft_id, crate::write::phase::TombstoneMode::Soft),
-                &write,
-            )
-            .unwrap();
-            apply_tombstone_memory(
-                &wtxn,
-                &tombstone(hard_id, crate::write::phase::TombstoneMode::Hard),
-                &write,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        assert!(
-            brain_metadata::memory_frames::read_memory_frame(&db, &rtxn, soft_id,)
-                .expect("the vector opens")
-                .is_some(),
-            "soft forget must retain the artifact embedding until grace"
-        );
-        assert!(
-            brain_metadata::memory_frames::read_memory_frame(&db, &rtxn, hard_id,)
-                .expect("the vector read does not fault")
-                .is_none(),
-            "hard forget must purge the artifact embedding at rest"
-        );
-    }
-
-    #[test]
     fn update_kind_persists() {
         let (_dir, db) = open_db();
         let id = MemoryId::pack(0, 1, 0);
@@ -1331,146 +585,6 @@ mod tests {
         let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
         let row = t.get(&id.to_be_bytes()).unwrap().unwrap().value();
         assert_eq!(row.kind, 1); // Semantic
-    }
-
-    #[test]
-    fn tombstone_missing_memory_returns_not_found() {
-        let (_dir, db) = open_db();
-        let phase = Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id: MemoryId::pack(0, 999, 0),
-                mode: crate::write::phase::TombstoneMode::Soft,
-            },
-            reason: 1,
-            at_unix_nanos: 0,
-        };
-        let wtxn = db.write_txn().unwrap();
-        let err = apply_tombstone_memory(&wtxn, &phase, &fresh_write_for(SpaceId::default()))
-            .unwrap_err();
-        assert!(matches!(err, ApplyError::NotFound { what: "memory", .. }));
-    }
-
-    /// Tenant B tombstoning tenant A's MemoryId must NOT touch A's row: the
-    /// apply tenant-wall reads a foreign-space row as NotFound (FORGET's
-    /// lenient no-op), while A's own tombstone still works.
-    #[test]
-    fn tombstone_refuses_cross_tenant_memory() {
-        let (_dir, db) = open_db();
-        let id = MemoryId::pack(0, 1, 0);
-        let space_a = SpaceId::new();
-        let space_b = SpaceId::new();
-        let write_a = fresh_write_for(space_a);
-
-        // A writes the memory.
-        {
-            let wtxn = db.write_txn().unwrap();
-            apply_upsert_memory(
-                &wtxn,
-                &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
-                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                &fixture_phase(id),
-                &write_a,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let tombstone = Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id,
-                mode: crate::write::phase::TombstoneMode::Soft,
-            },
-            reason: 1,
-            at_unix_nanos: 1_700_000_001_000,
-        };
-
-        // B tries to forget A's id — rejected as NotFound, no mutation.
-        {
-            let wtxn = db.write_txn().unwrap();
-            let err =
-                apply_tombstone_memory(&wtxn, &tombstone, &fresh_write_for(space_b)).unwrap_err();
-            assert!(matches!(err, ApplyError::NotFound { what: "memory", .. }));
-            wtxn.commit().unwrap();
-        }
-        {
-            let rtxn = db.read_txn().unwrap();
-            let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
-            let row = t.get(&id.to_be_bytes()).unwrap().unwrap().value();
-            assert!(
-                row.flags & brain_metadata::tables::memory::flags::ACTIVE != 0,
-                "cross-tenant FORGET must leave A's row ACTIVE"
-            );
-            assert_eq!(row.tombstoned_at_unix_nanos, None);
-        }
-
-        // A's own FORGET works.
-        {
-            let wtxn = db.write_txn().unwrap();
-            apply_tombstone_memory(&wtxn, &tombstone, &write_a).unwrap();
-            wtxn.commit().unwrap();
-        }
-        {
-            let rtxn = db.read_txn().unwrap();
-            let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
-            let row = t.get(&id.to_be_bytes()).unwrap().unwrap().value();
-            assert_eq!(row.flags & brain_metadata::tables::memory::flags::ACTIVE, 0);
-            assert_eq!(row.tombstoned_at_unix_nanos, Some(1_700_000_001_000));
-        }
-    }
-
-    fn soft_tombstone(id: MemoryId) -> Phase {
-        Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id,
-                mode: crate::write::phase::TombstoneMode::Soft,
-            },
-            reason: 1,
-            at_unix_nanos: 1_700_000_001_000,
-        }
-    }
-
-    #[test]
-    fn forget_moves_space_counts_only_when_active_changes() {
-        let (_dir, db) = open_db();
-        let id = MemoryId::pack(0, 1, 0);
-        let space = SpaceId::new();
-        let write = fresh_write_for(space);
-        let assert_counts = |live, tombstoned, scanned| {
-            let rtxn = db.read_txn().unwrap();
-            let meta =
-                brain_metadata::space_get(&rtxn, write.namespace.raw(), space_id_bytes(space))
-                    .unwrap()
-                    .unwrap();
-            let session =
-                brain_metadata::session_get(&rtxn, write.namespace.raw(), space_id_bytes(space), 7)
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(
-                (meta.memory_count, meta.tombstone_count, meta.rows_scanned()),
-                (live, tombstoned, scanned)
-            );
-            assert_eq!(u64::from(session.memory_count), live);
-        };
-        {
-            let wtxn = db.write_txn().unwrap();
-            apply_upsert_memory(
-                &wtxn,
-                &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
-                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                &fixture_phase(id),
-                &write,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-        assert_counts(1, 0, 1);
-
-        for _ in 0..2 {
-            let wtxn = db.write_txn().unwrap();
-            apply_tombstone_memory(&wtxn, &soft_tombstone(id), &write).unwrap();
-            wtxn.commit().unwrap();
-            assert_counts(0, 1, 1);
-        }
     }
 
     /// A WAL replay of an ENCODE whose memory the store already holds leaves the
@@ -1561,6 +675,14 @@ mod tests {
         (dir, db)
     }
 
+    fn ns_a() -> brain_core::NamespaceId {
+        brain_core::NamespaceId::from(5)
+    }
+
+    fn real_space() -> SpaceId {
+        SpaceId::from([0xA1_u8; 16])
+    }
+
     fn stats_write() -> Write {
         write_in(ns_a(), real_space())
     }
@@ -1592,17 +714,6 @@ mod tests {
         }
     }
 
-    fn stats_tombstone(slot: u64, mode: crate::write::phase::TombstoneMode) -> Phase {
-        Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id: stats_id(slot),
-                mode,
-            },
-            reason: 1,
-            at_unix_nanos: 1_700_000_001_000,
-        }
-    }
-
     /// Apply one phase in its own transaction; a refused phase commits
     /// nothing.
     fn stats_apply(
@@ -1620,7 +731,6 @@ mod tests {
                 phase,
                 &write,
             ),
-            Phase::Tombstone { .. } => apply_tombstone_memory(&wtxn, phase, &write),
             Phase::UpdateKind { .. } => apply_update_kind(&wtxn, phase, &write),
             Phase::UpdateSession { .. } => apply_update_session(&wtxn, phase, &write),
             _ => panic!("not a memory phase"),
@@ -1688,8 +798,8 @@ mod tests {
     }
 
     #[test]
-    fn stats_follow_upsert_kind_session_and_tombstone() {
-        use brain_metadata::space_stats::StatsDimension::{Day, Kind, Session, Tombstoned};
+    fn stats_follow_upsert_kind_and_session() {
+        use brain_metadata::space_stats::StatsDimension::{Day, Kind, Session};
         let (_dir, db) = open_indexed_stats_db();
         let keys = brain_metadata::registry::keys::InMemorySpaceKeys::new();
         let slot = 3;
@@ -1719,28 +829,12 @@ mod tests {
         assert_eq!(stats_cardinality(&db, Session(8)), 1);
         assert_eq!(stats_cardinality(&db, Kind(1)), 1);
         assert_stats_match_recount(&db, "update session");
-
-        let soft = stats_tombstone(slot, crate::write::phase::TombstoneMode::Soft);
-        stats_apply(&db, &keys, &soft).unwrap();
-        for dimension in [Kind(1), Session(8), Day(4)] {
-            assert_eq!(stats_cardinality(&db, dimension), 0, "{dimension:?}");
-        }
-        assert_eq!(stats_cardinality(&db, Tombstoned), 1);
-        assert_stats_match_recount(&db, "soft tombstone");
-
-        stats_apply(&db, &keys, &stats_upsert(4, MemoryKind::Semantic, 8, 4)).unwrap();
-        let hard = stats_tombstone(4, crate::write::phase::TombstoneMode::Hard);
-        stats_apply(&db, &keys, &hard).unwrap();
-        assert_eq!(stats_cardinality(&db, Tombstoned), 2);
-        assert_eq!(stats_cardinality(&db, Kind(1)), 0);
-        assert_stats_match_recount(&db, "hard tombstone");
     }
 
     /// A seeded sequence of the real memory applies over a small pool of
     /// slots. After every committed phase the index equals a recount.
     #[test]
     fn stats_equal_a_recount_after_every_memory_apply() {
-        use crate::write::phase::TombstoneMode;
         let kinds = [
             MemoryKind::Episodic,
             MemoryKind::Semantic,
@@ -1761,7 +855,7 @@ mod tests {
                 let roll = next();
                 let slot = roll % 6;
                 let pick = |n: u64| ((roll >> 8) % n) as usize;
-                let phase = match (roll >> 4) % 5 {
+                let phase = match (roll >> 4) % 3 {
                     _ if !written[slot as usize] => {
                         stats_upsert(slot, kinds[pick(3)], (roll >> 16) % 3, (roll >> 24) % 2)
                     }
@@ -1773,8 +867,6 @@ mod tests {
                         id: stats_id(slot),
                         new_session_id: SessionId((roll >> 16) % 3),
                     },
-                    2 => stats_tombstone(slot, TombstoneMode::Soft),
-                    3 => stats_tombstone(slot, TombstoneMode::Hard),
                     _ => stats_upsert(slot, kinds[pick(3)], (roll >> 16) % 3, (roll >> 24) % 2),
                 };
                 stats_apply(&db, &keys, &phase)

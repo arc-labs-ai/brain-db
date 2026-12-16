@@ -1,4 +1,5 @@
 use super::*;
+use crate::space_settlement::ReportedStage;
 
 fn named(
     db: &crate::MetadataDb,
@@ -240,8 +241,8 @@ fn folded_derivation_round_trip_queues_one_vector_per_write() {
     ));
     let txn = db.write_txn().unwrap();
     crate::space_settlement::initialize_settlement(&txn).unwrap();
-    admit_memory_write(&txn, first, Lsn(1), 0).unwrap();
-    admit_memory_write(&txn, second, Lsn(2), 0).unwrap();
+    admit_memory_write(&txn, first, Lsn(1), 0, AT).unwrap();
+    admit_memory_write(&txn, second, Lsn(2), 0, AT).unwrap();
     crate::space_statement_vectors::statement_embed_enqueue(&txn, stored, AT).unwrap();
     txn.commit().unwrap();
     assert_eq!(statement_len(&db), 0);
@@ -274,7 +275,10 @@ fn folded_derivation_round_trip_queues_one_vector_per_write() {
     assert_eq!(statement_len(&db), 1);
     let read = db.read_txn().unwrap();
     let settlement = crate::space_settlement::read_status(&read).unwrap();
-    assert_eq!(settlement.counts(Stage::StatementVectors).queued(), 2);
+    assert_eq!(
+        settlement.counts(ReportedStage::StatementVectors).queued(),
+        2
+    );
     assert_eq!(next_lsn(&db), Some(2566));
 }
 
@@ -305,9 +309,13 @@ proptest::proptest! {
                 ),
             )
         } else {
-            (DerivationOrigin::Extraction { memory_id: memory(1) }, DerivationSettlement::Abandoned {
-                reason: text,
-            })
+            (
+                DerivationOrigin::Extraction { memory_id: memory(1) },
+                DerivationSettlement::Abandoned {
+                    cause: FailureCause::InvalidData,
+                    reason: text,
+                },
+            )
         };
         let entry = SpaceDerivation::new(
             identity(),

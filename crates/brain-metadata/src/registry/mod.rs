@@ -571,18 +571,17 @@ pub use session_receipt::{
 #[cfg(target_os = "linux")]
 pub use session_receipt::{record_session_create, record_session_delete};
 
-/// Read one session registry row.
+/// Read the authoritative session row by its exact namespace, space, and id.
+///
+/// # Errors
+/// Returns an error if the registry table or row cannot be read.
 pub fn session_get(
     rtxn: &ReadTransaction,
     namespace_id: u32,
     space_id: [u8; 16],
     session_id: u64,
 ) -> Result<Option<SessionMetadata>, RegistryError> {
-    let t = match rtxn.open_table(SESSIONS_TABLE) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
+    let t = rtxn.open_table(SESSIONS_TABLE)?;
     let row = t
         .get(&session_key(namespace_id, space_id, session_id))?
         .map(|g| g.value());

@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use brain_core::{MemoryId, StatementId, StatementKind};
 use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
-use brain_protocol::ops::space_state::{Known, SpaceStateRequest, SpaceStateResponse};
-use brain_protocol::{ErrorCodeWire, SpaceDeleteRequest};
+use brain_protocol::ops::space_state::{
+    Count, Known, MemoryKindCounts, SpaceStateRequest, SpaceStateResponse,
+};
+use brain_protocol::{ErrorCodeWire, ExtractionMode, SpaceCreateRequest, SpaceDeleteRequest};
 use brain_server::config;
 
 mod support_derived;
@@ -18,6 +20,10 @@ const NAMESPACE: &str = "tenant_space_state";
 const SPACE: Space = Space::new(NAMESPACE, "state");
 const SUBJECT: &str = "state-subject";
 
+fn exact(value: u64) -> Count {
+    Count::Exact { value }
+}
+
 fn state_request() -> RequestBody {
     RequestBody::SpaceState(SpaceStateRequest {
         act_as: SPACE.act_as(SUBJECT),
@@ -28,11 +34,19 @@ async fn exact_state(client: &mut Client) -> SpaceStateResponse {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match client.call(state_request()).await.1 {
-                ResponseBody::SpaceState(state) => match (&state.counts, &state.stored_bytes) {
-                    (Known::Exact { .. }, Known::Exact { .. }) => return state,
-                    (Known::Unknown { .. }, Known::Unknown { .. }) => {}
-                    _ => panic!("inconsistent SPACE_STATE availability: {state:?}"),
-                },
+                ResponseBody::SpaceState(state) => {
+                    match (&state.counts, &state.by_kind, &state.stored_bytes) {
+                        (Known::Exact { .. }, Known::Exact { .. }, Known::Exact { .. }) => {
+                            return state
+                        }
+                        (
+                            Known::Unknown { reason },
+                            Known::Unknown { reason: kind },
+                            Known::Unknown { reason: bytes },
+                        ) if reason == kind && reason == bytes => {}
+                        _ => panic!("inconsistent SPACE_STATE availability: {state:?}"),
+                    }
+                }
                 response => panic!("expected SPACE_STATE, got {response:?}"),
             }
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -43,6 +57,45 @@ async fn exact_state(client: &mut Client) -> SpaceStateResponse {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_reports_extraction_mode() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_with_real_keystore_drain_disabled(data.path()).await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    for (space, mode) in [
+        (SPACE, ExtractionMode::default()),
+        (Space::new(NAMESPACE, "disabled"), ExtractionMode::Disabled),
+    ] {
+        let act_as = space.act_as(SUBJECT);
+        let (_, created) = client
+            .call(RequestBody::SpaceCreate(SpaceCreateRequest {
+                metadata: None,
+                act_as: act_as.clone(),
+                extraction: mode,
+            }))
+            .await;
+        assert!(matches!(created, ResponseBody::SpaceCreate(value) if value.created));
+        for index in 0..5 {
+            client
+                .encode(space, SUBJECT, &format!("Space health fixture {index}"))
+                .await;
+        }
+        let (_, response) = client
+            .call(RequestBody::SpaceState(SpaceStateRequest { act_as }))
+            .await;
+        let ResponseBody::SpaceState(state) = response else {
+            panic!("expected SPACE_STATE, got {response:?}");
+        };
+        let expected = if space.id() == SPACE.id() {
+            ExtractionMode::Enabled
+        } else {
+            ExtractionMode::Disabled
+        };
+        assert_eq!(state.extraction, expected);
+    }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn space_state_wire_drops_deleted_generation() {
     let data = tempfile::tempdir().unwrap();
     let server = start_with_real_keystore_drain_disabled(data.path()).await;
@@ -50,7 +103,7 @@ async fn space_state_wire_drops_deleted_generation() {
     client.create_space(SPACE, SUBJECT).await;
     client.encode(SPACE, SUBJECT, "one stored memory").await;
     let before = exact_state(&mut client).await;
-    assert!(matches!(before.counts, Known::Exact { value } if value.memories == 1));
+    assert!(matches!(before.counts, Known::Exact { value } if value.memories == exact(1)));
     assert!(
         matches!(before.stored_bytes, Known::Exact { value } if value.vectors == brain_storage::frames::VECTOR_BYTES as u64)
     );
@@ -72,10 +125,12 @@ async fn space_state_wire_drops_deleted_generation() {
         after.counts,
         Known::Exact {
             value: SpaceCounts {
-                memories: 0,
-                entities: 0,
-                relations: 0,
-                sessions: 0
+                memories: exact(0),
+                entities: exact(0),
+                relations: exact(0),
+                sessions: exact(0),
+                statements: exact(0),
+                forgotten: exact(0),
             }
         }
     );
@@ -222,9 +277,12 @@ async fn space_state_wire_matches_mixed_write_recount() {
         ResponseBody::SessionCreate(session) if session.created
     ));
     let populated = exact_state(&mut client).await;
+    let Count::Exact { value: sessions } = before_session.sessions else {
+        panic!("expected an exact session count");
+    };
     assert!(matches!(populated.counts, Known::Exact { value }
-        if value.memories == 2 && value.entities == 2 && value.relations == 1
-            && value.sessions == before_session.sessions + 1));
+        if value.memories == exact(2) && value.entities == exact(2) && value.relations == exact(1)
+            && value.sessions == exact(sessions + 1)));
     assert_recount(
         &records,
         &populated,
@@ -280,7 +338,7 @@ async fn space_state_wire_matches_mixed_write_recount() {
     ));
     let final_state = exact_state(&mut client).await;
     assert!(matches!(final_state.counts, Known::Exact { value }
-        if value.memories == 1 && value.sessions == before_session.sessions));
+        if value.memories == exact(1) && value.sessions == before_session.sessions));
     server.stop().await;
     assert_recount(
         &records,
@@ -309,12 +367,8 @@ fn assert_recount(
     let scratch = tempfile::tempdir().unwrap();
     let db = support_derived::open_copy(path, scratch.path()).expect("open generation snapshot");
     let read = db.read_txn().unwrap();
-    let mut counts = SpaceCounts {
-        memories: 0,
-        entities: 0,
-        relations: 0,
-        sessions: 0,
-    };
+    let (mut memories, mut entities, mut relations, mut sessions, mut forgotten) = (0, 0, 0, 0, 0);
+    let mut kinds = [0; 3];
     let mut bytes = StoreClassBytes {
         records: 0,
         vectors: 0,
@@ -325,16 +379,19 @@ fn assert_recount(
         let (_, cell) = entry.unwrap();
         let row = cell.value();
         if row.is_active() {
-            counts.memories += 1;
+            memories += 1;
+            kinds[usize::from(row.kind)] += 1;
             bytes.records += encoded_size(&row);
             bytes.lexical += u64::from(row.text_size);
+        } else if row.is_tombstoned() && !row.is_hard_forgotten() {
+            forgotten += 1;
         }
     }
     for entry in read.open_table(ENTITIES_TABLE).unwrap().iter().unwrap() {
         let (_, cell) = entry.unwrap();
         let row = cell.value();
         if !row.is_tombstoned() && !row.is_orphaned() && row.merged_into().is_none() {
-            counts.entities += 1;
+            entities += 1;
             bytes.graph += encoded_size(&row);
         }
     }
@@ -347,7 +404,7 @@ fn assert_recount(
         let (_, cell) = entry.unwrap();
         let row = cell.value();
         if row.is_current() && !row.is_tombstoned() {
-            counts.relations += 1;
+            relations += 1;
             bytes.graph += encoded_size(&row);
         }
     }
@@ -372,9 +429,11 @@ fn assert_recount(
         brain_metadata::read_space_search_documents(&read, scope, retained_memory).unwrap(),
         [StatementId::from_bytes(id)]
     );
+    // Relation search documents are not statement rows; the count is the live claims.
+    let statements = claims;
     for entry in read.open_table(SESSIONS_TABLE).unwrap().iter().unwrap() {
         let (_key, _row) = entry.expect("read session");
-        counts.sessions += 1;
+        sessions += 1;
     }
     bytes.vectors = read
         .open_table(MEMORY_VECTOR_POINTERS_TABLE)
@@ -385,7 +444,25 @@ fn assert_recount(
         .fold(0, |total, _row| {
             total + brain_storage::frames::VECTOR_BYTES as u64
         });
+    let counts = SpaceCounts {
+        memories: exact(memories),
+        entities: exact(entities),
+        relations: exact(relations),
+        sessions: exact(sessions),
+        statements: exact(statements),
+        forgotten: exact(forgotten),
+    };
     assert_eq!(state.counts, Known::Exact { value: counts });
+    assert_eq!(
+        state.by_kind,
+        Known::Exact {
+            value: MemoryKindCounts {
+                episodic: exact(kinds[0]),
+                semantic: exact(kinds[1]),
+                consolidated: exact(kinds[2]),
+            },
+        }
+    );
     assert_eq!(state.stored_bytes, Known::Exact { value: bytes });
 
     fn encoded_size<T: for<'a> Value<SelfType<'a> = T>>(row: &T) -> u64 {
@@ -521,7 +598,7 @@ mod settlement {
 
             let after = read_status(&db.read_txn().unwrap()).unwrap();
             if let Some(next) = successor {
-                assert_eq!(after.counts(next.stage()).queued(), 1);
+                assert_eq!(after.counts(next.stage().reported()).queued(), 1);
                 assert!(!after.settled());
                 assert_eq!(after.settled_through_lsn(), 0);
                 let write = db.write_txn().unwrap();
@@ -529,7 +606,7 @@ mod settlement {
                 write.commit().unwrap();
                 let running = read_status(&db.read_txn().unwrap()).unwrap();
                 assert!(!running.settled());
-                assert_eq!(running.counts(next.stage()).running(), 1);
+                assert_eq!(running.counts(next.stage().reported()).running(), 1);
             } else {
                 assert!(after.settled());
                 assert_eq!(after.settled_through_lsn(), 1);

@@ -68,16 +68,58 @@
     "counts": {
       "state": "exact",
       "value": {
-        "memories": 42,
-        "entities": 7,
-        "relations": 3,
-        "sessions": 2
+        "memories": {
+          "state": "exact",
+          "value": 42
+        },
+        "entities": {
+          "state": "exact",
+          "value": 7
+        },
+        "relations": {
+          "state": "exact",
+          "value": 3
+        },
+        "sessions": {
+          "state": "exact",
+          "value": 2
+        },
+        "statements": {
+          "state": "exact",
+          "value": 5
+        },
+        "forgotten": {
+          "state": "unindexed"
+        }
+      }
+    },
+    "by_kind": {
+      "state": "exact",
+      "value": {
+        "episodic": {
+          "state": "exact",
+          "value": 35
+        },
+        "semantic": {
+          "state": "exact",
+          "value": 7
+        },
+        "consolidated": {
+          "state": "exact",
+          "value": 0
+        }
       }
     },
     "stored_bytes": {
-      "state": "unknown",
-      "reason": "rebuilding"
+      "state": "exact",
+      "value": {
+        "records": 4096,
+        "vectors": 8192,
+        "lexical": 1024,
+        "graph": 512
+      }
     },
-    "stats_epoch": 9
+    "stats_epoch": 9,
+    "extraction": "enabled"
   }
 }

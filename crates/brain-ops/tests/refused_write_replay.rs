@@ -30,13 +30,19 @@ use brain_metadata::tables::entity::flags as entity_flags;
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
 use brain_metadata::{DeclScope, MetadataDb, RowScope};
 use brain_ops::test_support::run_in_glommio;
-use brain_ops::writer::wal_sink::RecordingWalSink;
+use brain_ops::writer::wal_sink::{RecordingWalSink, WalSink};
 use brain_ops::{Phase, PhaseAck, RealWriterHandle, TombstoneTarget, Write, WriteId};
 use brain_planner::WriterError;
 use brain_storage::arena::ArenaFile;
-use brain_storage::recovery::{recover, MetadataSink, RecoverySinks, SinkRouteError};
+use brain_storage::recovery::{
+    recover, replay_held, MetadataSink, MetadataSinkError, RecoveryError, RecoverySinks,
+    SinkRouteError,
+};
 use brain_storage::wal::kinds::WalRecordKind;
-use brain_storage::wal::record::WalRecord;
+use brain_storage::wal::payload::{
+    ForgetMode, ForgetPayload, ForgetReason, SpaceTransactionOperation, SpaceTransactionPayload,
+};
+use brain_storage::wal::record::{Lsn, WalRecord};
 use brain_storage::wal::wal::Wal;
 
 const SHARD_UUID: [u8; 16] = [0x5A; 16];
@@ -80,6 +86,14 @@ fn replay_into_fresh_store(
     dir: &std::path::Path,
     records: Vec<WalRecord>,
 ) -> (Arc<MetadataDb>, u64) {
+    let replayed = Arc::new(keyed_replay_store(
+        MetadataDb::open(dir.join("replayed.redb")).unwrap(),
+    ));
+    let replayed_count = replay_into_store(dir, records, &OneStore::of(&replayed));
+    (replayed, replayed_count)
+}
+
+fn replay_into_store(dir: &std::path::Path, records: Vec<WalRecord>, sinks: &OneStore) -> u64 {
     let wal_dir = dir.join("wal");
     std::fs::create_dir_all(&wal_dir).unwrap();
     let wal_dir_for_write = wal_dir.clone();
@@ -91,75 +105,345 @@ fn replay_into_fresh_store(
         wal.shutdown().await.unwrap();
     });
 
-    // Keyed, because replay re-executes the writes: a keyless store refuses
-    // every entity write and mints no space key, so recovery would fail the
-    // boot for want of a key rather than for the refusal under test.
-    let mut replayed = MetadataDb::open(dir.join("replayed.redb")).unwrap();
-    replayed.set_entity_keys(std::sync::Arc::new(
-        brain_metadata::tables::entity_mention::fixture_entity_keys(),
-    ));
-    replayed.set_space_keys(std::sync::Arc::new(
-        brain_metadata::registry::keys::InMemorySpaceKeys::new(),
-    ));
     let mut arena =
         ArenaFile::open(dir.join("arena.bin"), SHARD_UUID, ARENA_CAPACITY_SLOTS).unwrap();
-    // One store, standing in for both the shard store and the tenant a record
-    // names. Routing is by the namespace the record's own field carries, and a
-    // refused cross-tenant record names a tenant on purpose: it routes to the
-    // issuer's store, finds no row that tenant owns, and is refused there —
-    // which is the whole subject of this file.
-    let replayed: Arc<MetadataDb> = Arc::new(replayed);
-    let (report, _allocator) = recover(&mut arena, &wal_dir, SHARD_UUID, &OneStore::of(&replayed))
+    let (report, _allocator) = recover(&mut arena, &wal_dir, SHARD_UUID, sinks)
         .expect("a refused record must not fail the boot");
-    let replayed_count = report.records_replayed;
-    (replayed, replayed_count)
+    report.records_replayed
 }
 
-fn memory_upsert_phase(id: MemoryId, arena_slot: u64) -> Phase {
-    Phase::UpsertMemory {
-        source_context: None,
-        id,
-        text: format!("memory {arena_slot}"),
-        vector: Box::new([0.0; brain_embed::VECTOR_DIM]),
-        kind: MemoryKind::Episodic,
-        salience: brain_core::Salience::default(),
-        session_id: SessionId::DEFAULT,
-        subject: None,
-        tier: brain_core::TrustTier::Observed,
-        ingested_at: NOW + arena_slot,
-        arena_slot,
-        embedding_model_fp: [0; 16],
-        content_hash: None,
-        deduplicate: false,
+fn keyed_replay_store(db: MetadataDb) -> MetadataDb {
+    db.with_entity_keys(Arc::new(
+        brain_metadata::tables::entity_mention::fixture_entity_keys(),
+    ))
+    .with_space_keys(Arc::new(
+        brain_metadata::registry::keys::InMemorySpaceKeys::new(),
+    ))
+}
+
+struct GroupedRecords {
+    db: Arc<MetadataDb>,
+    owner: brain_metadata::PublishedSpaceRecords,
+    placement: brain_metadata::SpacePlacement,
+}
+
+impl GroupedRecords {
+    fn open(root: &std::path::Path) -> Self {
+        use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
+        use brain_metadata::{
+            GenerationKeyState, GenerationRootKeys, PublishedSpaceRecords, SpacePlacements,
+            SpaceProvisionOutcome, SpacePublicationContinuation, StagedSpaceRegistration,
+        };
+        use brain_storage::{NamespaceCatalog, SpaceGenerationPaths};
+        use std::num::{NonZeroU64, NonZeroUsize};
+
+        let namespace = NamespaceId::from(OWNER_NAMESPACE);
+        std::fs::create_dir_all(root).unwrap();
+        let catalog =
+            NamespaceCatalog::reconcile(root, &[(namespace.raw(), OWNER_NAMESPACE_NAME.into())])
+                .unwrap();
+        let paths = catalog.lookup(namespace).unwrap();
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let control = MetadataDb::open(paths.metadata_db()).unwrap();
+        let placement_limit = NonZeroU64::MIN;
+        let cache = NonZeroUsize::new(1024 * 1024).unwrap();
+        SpacePlacements::new(control.db(), paths.uuid(), placement_limit)
+            .unwrap()
+            .initialize()
+            .unwrap();
+        let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+        let signer = LogSigner::generate().unwrap();
+        let mut custody = GenerationKeystore::create(
+            &root.join("custody"),
+            Arc::new(MemoryReplica::new()),
+            signer.verifier(),
+        )
+        .unwrap();
+        let mut publication = SpacePublicationContinuation::new(
+            &control,
+            &catalog,
+            namespace,
+            &mut custody,
+            &ring,
+            cache,
+            placement_limit,
+        )
+        .unwrap();
+        let registration = StagedSpaceRegistration::new(
+            paths.uuid(),
+            SpaceId::from(SPACE),
+            [4; 16],
+            NOW,
+            "replay".into(),
+            None,
+        )
+        .unwrap();
+        let SpaceProvisionOutcome::Published(receipt) =
+            publication.provision_first(registration).unwrap()
+        else {
+            panic!("the fixture space must be published");
+        };
+        let placement = publication
+            .active_after_publication(receipt)
+            .unwrap()
+            .placement();
+        let identity = placement.intent().identity();
+        let generation = SpaceGenerationPaths::new(root, &paths, identity).unwrap();
+        let GenerationKeyState::Live(snapshot) =
+            GenerationRootKeys::new(identity, &mut custody, &ring)
+                .unwrap()
+                .lookup_existing()
+                .unwrap()
+        else {
+            panic!("the fixture space must have a live generation key");
+        };
+        let owner = PublishedSpaceRecords::pin(&generation, placement, snapshot).unwrap();
+        let (db, owner) = owner.open_for_replay(cache).unwrap();
+        Self {
+            db: Arc::new(keyed_replay_store(db)),
+            owner,
+            placement,
+        }
     }
+
+    /// Commit one group as the records owner does: an ENCODE member is
+    /// committed under the store's payload keys, any other group without them.
+    fn apply(&self, lsn: Lsn, group: &SpaceTransactionPayload) -> Result<(), MetadataSinkError> {
+        let namespace = NamespaceId::from(OWNER_NAMESPACE);
+        match self
+            .db
+            .subject_keys()
+            .filter(|_| !group.operations().is_empty())
+        {
+            Some(keys) => self.owner.commit_space_transaction_with_keys(
+                &self.db,
+                namespace,
+                self.placement,
+                lsn,
+                group,
+                keys,
+            )?,
+            None => self.owner.commit_space_transaction_without_keys(
+                &self.db,
+                namespace,
+                self.placement,
+                lsn,
+                group,
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Seed active memory rows owned by the fixture space.
+    fn seed(&self, ids: &[MemoryId]) {
+        let seed = self.db.write_txn().unwrap();
+        for id in ids {
+            brain_metadata::test_support::write_memory(
+                &seed,
+                RowScope::from_bytes(OWNER_NAMESPACE, SPACE),
+                *id,
+            )
+            .unwrap();
+        }
+        seed.commit().unwrap();
+    }
+
+    /// The peers `anchor` has a visible built-in link with, in `direction`.
+    fn visible_peers(
+        &self,
+        anchor: MemoryId,
+        direction: brain_metadata::tables::edge::MemoryLinkDirection,
+    ) -> Vec<MemoryId> {
+        let rtxn = self.db.read_txn().unwrap();
+        let (rows, _, _) = brain_metadata::tables::edge::page_inspect_links(
+            &rtxn,
+            RowScope::from_bytes(OWNER_NAMESPACE, SPACE),
+            self.owner.identity(),
+            anchor,
+            direction,
+            None,
+            std::num::NonZeroUsize::new(16).unwrap(),
+        )
+        .unwrap()
+        .into_parts();
+        rows.into_iter().map(|(_, peer, _)| peer).collect()
+    }
+
+    fn sinks(&self) -> OneStore<'_> {
+        OneStore {
+            db: Arc::clone(&self.db),
+            grouped: Some(self),
+        }
+    }
+}
+
+fn forget_group(
+    identity: brain_storage::SpaceIdentity,
+    memory: MemoryId,
+    mode: ForgetMode,
+) -> SpaceTransactionPayload {
+    let request = WriteId::new();
+    let at = NOW + 20;
+    let member = SpaceTransactionOperation::forget(
+        ForgetPayload {
+            memory_id: memory,
+            request_id: brain_core::RequestId(request.as_uuid()),
+            space_id: identity.space(),
+            namespace_id: memory.namespace(),
+            mode,
+            reason: ForgetReason::ClientRequest,
+        },
+        [1; 32],
+        at,
+    )
+    .unwrap();
+    SpaceTransactionPayload::new_group(
+        identity,
+        brain_core::TxnId(request.as_uuid()),
+        at,
+        vec![member],
+    )
+    .unwrap()
+}
+
+/// A grouped LINK member joining `from` to `to` in the fixture space.
+fn link_member(
+    identity: brain_storage::SpaceIdentity,
+    from: MemoryId,
+    to: MemoryId,
+    at: u64,
+) -> SpaceTransactionOperation {
+    SpaceTransactionOperation::link(
+        brain_storage::wal::payload::LinkPayload {
+            source: NodeRef::Memory(from),
+            target: NodeRef::Memory(to),
+            edge_kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+            weight: 0.5,
+            origin: brain_core::EdgeOrigin::Explicit,
+            space_id: identity.space(),
+            namespace_id: NamespaceId::from(OWNER_NAMESPACE),
+        },
+        brain_core::RequestId(WriteId::new().as_uuid()),
+        [2; 32],
+        at,
+    )
+    .unwrap()
+}
+
+/// A grouped ENCODE member creating `id`, sealed under `db`'s payload keys.
+fn encode_member(
+    db: &MetadataDb,
+    identity: brain_storage::SpaceIdentity,
+    id: MemoryId,
+    at: u64,
+) -> SpaceTransactionOperation {
+    use brain_metadata::recovery::memory::seal_encode_payloads;
+    use brain_storage::wal::payload::{EncodePayload, SpaceEncodePayload};
+
+    let sealed = seal_encode_payloads(
+        db.subject_keys(),
+        RowScope::from_bytes(OWNER_NAMESPACE, SPACE),
+        id,
+        None,
+        "sibling memory",
+        &[],
+    )
+    .unwrap();
+    let request = brain_core::RequestId(WriteId::new().as_uuid());
+    let body = EncodePayload {
+        sealed_source_context: Vec::new(),
+        memory_id: id,
+        request_id: request,
+        space_id: identity.space(),
+        namespace_id: NamespaceId::from(OWNER_NAMESPACE),
+        session_id: SessionId::DEFAULT,
+        kind: MemoryKind::Episodic,
+        salience_initial: 0.5,
+        embedding_model_fp: [0; 16],
+        sealed_text: sealed.sealed_text,
+        text_len: sealed.text_len,
+        sealed_vector: sealed.sealed_vector,
+        vector_dims: sealed.vector_dims,
+        edges: Vec::new(),
+        request_hash: [3; 32],
+        response_payload: Vec::new(),
+        deduplicate: false,
+        content_hash: None,
+        created_at_unix_nanos: at,
+        subject: None,
+        tier: 2,
+    };
+    SpaceTransactionOperation::encode(SpaceEncodePayload::new(identity, request, body).unwrap())
+        .unwrap()
+}
+
+fn transaction_group(
+    identity: brain_storage::SpaceIdentity,
+    at: u64,
+    members: Vec<SpaceTransactionOperation>,
+) -> SpaceTransactionPayload {
+    SpaceTransactionPayload::new_group(
+        identity,
+        brain_core::TxnId(WriteId::new().as_uuid()),
+        at,
+        members,
+    )
+    .unwrap()
+}
+
+/// Durable records for `groups`, in order, as the WAL holds them.
+fn journal(groups: &[SpaceTransactionPayload]) -> Vec<WalRecord> {
+    let sink = RecordingWalSink::new();
+    futures_lite::future::block_on(async {
+        for group in groups {
+            sink.append(group.wal_record()).await.unwrap();
+        }
+    });
+    sink.appended()
 }
 
 /// One store, reached by routing.
 ///
 /// Holds a shared handle rather than opening its own: redb takes an exclusive
 /// lock per file, so the router cannot open a store the test already has open.
-struct OneStore(Arc<MetadataDb>);
+struct OneStore<'a> {
+    db: Arc<MetadataDb>,
+    grouped: Option<&'a GroupedRecords>,
+}
 
-impl OneStore {
+impl OneStore<'_> {
     fn of(store: &Arc<MetadataDb>) -> Self {
-        Self(Arc::clone(store))
+        Self {
+            db: Arc::clone(store),
+            grouped: None,
+        }
     }
 }
 
-impl RecoverySinks for OneStore {
+impl RecoverySinks for OneStore<'_> {
     fn durable_lsn(&self) -> u64 {
-        MetadataSink::durable_lsn(self.0.as_ref())
+        MetadataSink::durable_lsn(self.db.as_ref())
     }
 
     fn namespace_sink(
         &self,
         _namespace: brain_core::NamespaceId,
     ) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
-        Ok(Arc::clone(&self.0) as Arc<dyn MetadataSink>)
+        Ok(Arc::clone(&self.db) as Arc<dyn MetadataSink>)
     }
 
     fn shard_sink(&self) -> Arc<dyn MetadataSink> {
-        Arc::clone(&self.0) as Arc<dyn MetadataSink>
+        Arc::clone(&self.db) as Arc<dyn MetadataSink>
+    }
+
+    fn apply_space_transaction(
+        &self,
+        lsn: Lsn,
+        record: &SpaceTransactionPayload,
+    ) -> Result<(), MetadataSinkError> {
+        self.grouped
+            .expect("the replay fixture must provision an exact records owner")
+            .apply(lsn, record)
     }
 
     fn phase_body_namespace(
@@ -383,111 +667,46 @@ fn a_relation_create_refused_at_write_time_leaves_no_row_after_replay() {
     );
 }
 
+/// A LINK replayed after a grouped FORGET of one endpoint leaves no visible
+/// edge to the forgotten memory; a later LINK to a live sibling still joins.
 #[test]
 fn direct_link_after_tombstone_stays_absent_after_replay() {
+    use brain_metadata::tables::edge::MemoryLinkDirection::{Incoming, Outgoing};
+
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
-    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
-    let sink = Arc::new(RecordingWalSink::new());
-    let writer = RealWriterHandle::new(
-        brain_ops::test_support::keyed_stores_for_tests(db.clone(), dir.path()),
-        hnsw_writer,
-    )
-    .with_wal_sink(sink.clone());
+    let replay = GroupedRecords::open(dir.path());
+    let source = MemoryId::pack(OWNER_NAMESPACE, 11, 0);
+    let target = MemoryId::pack(OWNER_NAMESPACE, 12, 0);
+    let sibling = MemoryId::pack(OWNER_NAMESPACE, 13, 0);
+    replay.seed(&[source, target, sibling]);
 
-    let source = MemoryId::pack(0, 11, 0);
-    let target = MemoryId::pack(0, 12, 0);
-    for (id, slot) in [(source, 11), (target, 12)] {
-        let write = Write::single(
-            WriteId::new(),
-            SpaceId::from(SPACE),
-            memory_upsert_phase(id, slot),
-        )
-        .with_namespace(NamespaceId::SYSTEM);
-        futures_lite::future::block_on(writer.submit(write))
-            .expect("memory fixture write is accepted");
-    }
-
-    futures_lite::future::block_on(
-        writer.submit(
-            Write::single(
-                WriteId::new(),
-                SpaceId::from(SPACE),
-                Phase::Tombstone {
-                    target: TombstoneTarget::Memory {
-                        id: target,
-                        mode: brain_ops::write::phase::TombstoneMode::Soft,
-                    },
-                    reason: 0,
-                    at_unix_nanos: NOW + 20,
-                },
-            )
-            .with_namespace(NamespaceId::SYSTEM),
+    let identity = replay.owner.identity();
+    let records = journal(&[
+        forget_group(identity, target, ForgetMode::Soft),
+        transaction_group(
+            identity,
+            NOW + 30,
+            vec![link_member(identity, source, target, NOW + 30)],
         ),
-    )
-    .expect("the target memory is tombstoned");
-
-    let link = Phase::Link {
-        from: NodeRef::Memory(source),
-        to: NodeRef::Memory(target),
-        kind: EdgeKindRef::Builtin(EdgeKind::Caused),
-        weight: 0.5,
-        origin: 0,
-        derived_by: 0,
-        disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
-        created_at_unix_nanos: NOW + 30,
-    };
-    futures_lite::future::block_on(
-        writer.submit(
-            Write::single(WriteId::new(), SpaceId::from(SPACE), link)
-                .with_namespace(NamespaceId::SYSTEM),
+        transaction_group(
+            identity,
+            NOW + 31,
+            vec![link_member(identity, source, sibling, NOW + 31)],
         ),
-    )
-    .expect("a stale LINK record is accepted as a replay-safe no-op");
+    ]);
+    assert!(records
+        .iter()
+        .all(|record| record.kind == WalRecordKind::SpaceTransaction));
 
-    let records = sink.appended();
+    assert_eq!(replay_held(&replay.sinks(), &records).unwrap(), 3);
+    assert!(!memory_is_active(&replay.db, target));
+    assert!(memory_is_active(&replay.db, sibling));
     assert_eq!(
-        records.iter().map(|record| record.kind).collect::<Vec<_>>(),
-        vec![
-            WalRecordKind::Encode,
-            WalRecordKind::Encode,
-            WalRecordKind::Forget,
-            WalRecordKind::Link,
-        ],
-        "the captured WAL contains memory creation, tombstone, then direct LINK",
+        replay.visible_peers(source, Outgoing),
+        vec![sibling],
+        "replay joins the live sibling and exposes no edge to the forgotten memory",
     );
-
-    let (replayed, replayed_count) = replay_into_fresh_store(dir.path(), records);
-    assert_eq!(replayed_count, 4);
-    let rtxn = replayed.read_txn().unwrap();
-    let forward = brain_metadata::tables::edge::EdgeKey {
-        from: NodeRef::Memory(source),
-        kind: EdgeKindRef::Builtin(EdgeKind::Caused),
-        to: NodeRef::Memory(target),
-        disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
-    }
-    .encode();
-    let reverse = brain_metadata::tables::edge::EdgeKey {
-        from: NodeRef::Memory(target),
-        kind: EdgeKindRef::Builtin(EdgeKind::Caused),
-        to: NodeRef::Memory(source),
-        disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
-    }
-    .encode();
-    let edges = rtxn
-        .open_table(brain_metadata::tables::edge::EDGES_TABLE)
-        .unwrap();
-    let reverse_edges = rtxn
-        .open_table(brain_metadata::tables::edge::EDGES_REVERSE_TABLE)
-        .unwrap();
-    assert!(
-        edges.get(forward.as_slice()).unwrap().is_none(),
-        "replay must not recreate the forward edge to a tombstoned memory",
-    );
-    assert!(
-        reverse_edges.get(reverse.as_slice()).unwrap().is_none(),
-        "replay must not recreate the reverse edge to a tombstoned memory",
-    );
+    assert!(replay.visible_peers(target, Incoming).is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1445,10 +1664,8 @@ fn a_statement_supersede_from_another_namespace_leaves_the_row_current_after_rep
 // The tenant wall on memory and edge replay.
 //
 // A memory is named by an enumerable packed u128, and an edge by a pair of
-// them. The live apply refuses a FORGET and a LINK that reach into another
-// space, and the record is durable all the same. Replay refuses each on the
-// scope the record carries: the owner's memory stays active, and no edge is
-// forged over it.
+// them. A grouped FORGET must match the records generation. A LINK
+// can only join endpoints in its own scope.
 // ---------------------------------------------------------------------------
 
 fn upsert_memory_phase(id: brain_core::MemoryId) -> Phase {
@@ -1484,79 +1701,56 @@ fn memory_is_active(db: &MetadataDb, id: brain_core::MemoryId) -> bool {
         != 0
 }
 
-/// A memory forget issued by another SPACE in the owner's namespace. The
-/// owner's own forget, submitted in the same run, still retires its memory.
+/// A grouped forget presented to another space's records owner is refused.
+/// Replay still commits the owner's own forget.
 #[test]
 fn a_memory_forget_from_another_space_leaves_the_owners_row_active_after_replay() {
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
-    let (writer, sink) = fresh_writer(db.clone(), dir.path());
-
-    let retired = brain_core::MemoryId::pack(0, 1, 0);
-    let defended = brain_core::MemoryId::pack(0, 2, 0);
+    let replay = GroupedRecords::open(dir.path());
+    let scope = RowScope::from_bytes(OWNER_NAMESPACE, SPACE);
+    let retired = MemoryId::pack(OWNER_NAMESPACE, 1, 0);
+    let defended = MemoryId::pack(OWNER_NAMESPACE, 2, 0);
+    let seed = replay.db.write_txn().unwrap();
     for id in [retired, defended] {
-        futures_lite::future::block_on(writer.submit(write_as(
-            OWNER_NAMESPACE,
-            SPACE,
-            upsert_memory_phase(id),
-        )))
-        .expect("the owner's encode is accepted");
+        brain_metadata::test_support::write_memory(&seed, scope, id).unwrap();
     }
+    seed.commit().unwrap();
 
-    futures_lite::future::block_on(writer.submit(write_as(
-        OWNER_NAMESPACE,
-        SPACE,
-        tombstone_phase(TombstoneTarget::Memory {
-            id: retired,
-            mode: brain_ops::write::phase::TombstoneMode::Soft,
-        }),
-    )))
-    .expect("the owner may forget its own memory");
+    let identity = replay.owner.identity();
+    let sibling = brain_storage::SpaceIdentity::new(
+        identity.namespace(),
+        SpaceId::from(OTHER_SPACE),
+        uuid::Uuid::new_v4(),
+    )
+    .unwrap();
+    let foreign = forget_group(sibling, defended, ForgetMode::Hard);
+    assert!(matches!(
+        replay.apply(Lsn(2), &foreign),
+        Err(MetadataSinkError::ScopeMismatch(_))
+    ));
+    assert!(memory_is_active(&replay.db, defended));
 
-    let refusal = futures_lite::future::block_on(writer.submit(write_as(
-        OWNER_NAMESPACE,
-        OTHER_SPACE,
-        tombstone_phase(TombstoneTarget::Memory {
-            id: defended,
-            mode: brain_ops::write::phase::TombstoneMode::Hard,
-        }),
-    )))
-    .expect_err("a forget naming another space's memory is refused");
-    assert!(
-        format!("{refusal}").contains("memory"),
-        "the caller is told the memory is not there, got: {refusal}",
-    );
-    assert!(
-        // The LIVE check reads the owner namespace's own store; `db` is the
-        // shard store and holds no memory row.
-        memory_is_active(
-            &writer
-                .store_for_tests(brain_core::NamespaceId::from(OWNER_NAMESPACE))
-                .unwrap(),
-            defended,
-        ),
-        "the refused forget left the live row alone",
-    );
-
-    let appended: Vec<WalRecord> = sink.appended();
-    assert_eq!(
-        appended
-            .iter()
-            .filter(|r| r.kind == WalRecordKind::Forget)
-            .count(),
-        2,
-        "both forgets are durable before the apply rules on them",
-    );
-
-    let (replayed, _) = replay_into_fresh_store(dir.path(), appended);
-    assert!(
-        memory_is_active(&replayed, defended),
-        "replay must not retire a memory the record's tenant does not own",
-    );
-    assert!(
-        !memory_is_active(&replayed, retired),
-        "the owner's own forget still applies on replay",
-    );
+    let sink = RecordingWalSink::new();
+    futures_lite::future::block_on(async {
+        sink.append(forget_group(identity, retired, ForgetMode::Soft).wal_record())
+            .await
+            .unwrap();
+        sink.append(foreign.wal_record()).await.unwrap();
+    });
+    let records = sink.appended();
+    assert_eq!(records.len(), 2);
+    assert!(records
+        .iter()
+        .all(|record| record.kind == WalRecordKind::SpaceTransaction));
+    assert!(matches!(
+        replay_held(&replay.sinks(), &records),
+        Err(RecoveryError::SinkError {
+            lsn: 2,
+            source: MetadataSinkError::ScopeMismatch(_)
+        })
+    ));
+    assert!(memory_is_active(&replay.db, defended));
+    assert!(!memory_is_active(&replay.db, retired));
 }
 
 /// A link issued by another space over the owner's memories forges no edge,
@@ -1709,48 +1903,54 @@ fn assert_link_envelope_rows(
     );
 }
 
+/// One ENCODE + LINK group whose LINK names a forgotten endpoint commits its
+/// sibling ENCODE and the sibling's edge, live and on replay, and exposes no
+/// edge to the forgotten memory.
 #[test]
 fn link_envelope_with_forgotten_endpoint_keeps_its_sibling_on_apply_and_replay() {
+    use brain_metadata::tables::edge::MemoryLinkDirection::{Incoming, Outgoing};
+
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
-    let (writer, sink) = fresh_writer(db, dir.path());
-    let source = MemoryId::pack(0, 1, 0);
-    let target = MemoryId::pack(0, 2, 0);
-    let sibling = MemoryId::pack(0, 3, 0);
-    for id in [source, target] {
-        futures_lite::future::block_on(writer.submit(write_as(
-            OWNER_NAMESPACE,
-            SPACE,
-            upsert_memory_phase(id),
-        )))
-        .unwrap();
+    let live = GroupedRecords::open(&dir.path().join("live"));
+    let replay = GroupedRecords::open(&dir.path().join("replay"));
+    let source = MemoryId::pack(OWNER_NAMESPACE, 1, 0);
+    let target = MemoryId::pack(OWNER_NAMESPACE, 2, 0);
+    let sibling = MemoryId::pack(OWNER_NAMESPACE, 3, 1);
+    let history = |records: &GroupedRecords| {
+        let identity = records.owner.identity();
+        records.seed(&[source, target]);
+        vec![
+            forget_group(identity, target, ForgetMode::Soft),
+            transaction_group(
+                identity,
+                NOW + 30,
+                vec![
+                    encode_member(&records.db, identity, sibling, NOW + 30),
+                    link_member(identity, source, target, NOW + 30),
+                    link_member(identity, source, sibling, NOW + 30),
+                ],
+            ),
+        ]
+    };
+    let assert_rows = |records: &GroupedRecords| {
+        assert!(!memory_is_active(&records.db, target));
+        assert!(memory_is_active(&records.db, sibling));
+        assert_eq!(
+            records.visible_peers(source, Outgoing),
+            vec![sibling],
+            "the group joins its sibling and exposes no edge to the forgotten memory",
+        );
+        assert!(records.visible_peers(target, Incoming).is_empty());
+    };
+
+    for (lsn, group) in (1..).zip(history(&live)) {
+        live.apply(Lsn(lsn), &group).unwrap();
     }
-    let live = writer
-        .store_for_tests(NamespaceId::from(OWNER_NAMESPACE))
-        .unwrap();
-    assert!(memory_is_active(&live, target));
-    let pending = link_envelope(sibling, source, target, 1.0);
-    futures_lite::future::block_on(writer.submit(write_as(
-        OWNER_NAMESPACE,
-        SPACE,
-        tombstone_phase(TombstoneTarget::Memory {
-            id: target,
-            mode: brain_ops::write::phase::TombstoneMode::Soft,
-        }),
-    )))
-    .unwrap();
+    assert_rows(&live);
 
-    let ack = futures_lite::future::block_on(writer.submit(pending)).unwrap();
-    assert!(matches!(
-        ack.phase_acks.as_slice(),
-        [PhaseAck::UpsertedMemory(id), PhaseAck::Linked] if *id == sibling
-    ));
-    assert!(!memory_is_active(&live, target));
-    assert_link_envelope_rows(&live, sibling, source, target, true, false);
-
-    let (replayed, _) = replay_into_fresh_store(dir.path(), sink.appended());
-    assert!(!memory_is_active(&replayed, target));
-    assert_link_envelope_rows(&replayed, sibling, source, target, true, false);
+    let records = journal(&history(&replay));
+    assert_eq!(replay_held(&replay.sinks(), &records).unwrap(), 2);
+    assert_rows(&replay);
 }
 
 #[test]

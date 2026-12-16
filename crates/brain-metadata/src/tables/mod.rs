@@ -30,7 +30,13 @@ pub mod llm_credential;
 pub mod llm_spend;
 pub mod memory;
 pub mod memory_artifacts;
+mod memory_counts;
+pub use memory_counts::{
+    apply_memory_count_delta, read_memory_counts, read_memory_counts_with_dirty,
+    recount_memory_counts, MemoryCountDelta, MemoryCountError, MemoryCounts,
+};
 pub mod memory_payload;
+pub mod memory_source;
 pub mod merge;
 pub mod merge_review_queue;
 pub mod namespace;
@@ -179,8 +185,8 @@ macro_rules! impl_redb_rkyv_value {
 /// [`crate::MetadataDb::open`].
 ///
 /// Not every table in the main database is listed. `entity_types_by_scope`,
-/// `memory_artifacts`, `predicate_review_queue`, `space_residency` and
-/// `resident_budget` are created by their first write, so every
+/// `memory_artifact_sections`, `predicate_review_queue`, `space_residency`,
+/// `resident_budget` and `current_relations_by_memory` are created by their first write, so every
 /// read-transaction reader of one keeps a `TableDoesNotExist` arm and reads an
 /// absent table as an empty one. `arena_slot_cursor_witness` is created by its
 /// first write too and needs no arm: the only thing that opens it is the write
@@ -209,7 +215,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     use checkpoint::CHECKPOINTS_TABLE;
     use contradiction::STATEMENT_CONTRADICTION_AUDIT_TABLE;
     use counter_reconcile_cursor::COUNTER_RECONCILE_CURSOR_TABLE;
-    use edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
+    use edge::{EDGES_REVERSE_TABLE, EDGES_TABLE, INSPECT_LINKS_TABLE};
     use entity::{
         ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE,
         ENTITY_MERGED_FROM_TABLE, ENTITY_TRIGRAMS_TABLE, ENTITY_VECTORS_TABLE,
@@ -276,6 +282,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(SESSION_BY_SCOPE_TABLE)?;
     let _ = wtxn.open_table(EDGES_TABLE)?;
     let _ = wtxn.open_table(EDGES_REVERSE_TABLE)?;
+    let _ = wtxn.open_table(INSPECT_LINKS_TABLE)?;
     let _ = wtxn.open_table(ENTITY_TYPES_TABLE)?;
     let _ = wtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?;
     let _ = wtxn.open_table(ENTITY_TYPE_ID_CURSOR_TABLE)?;
@@ -314,6 +321,8 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(KINDS_TABLE)?;
     let _ = wtxn.open_table(LLM_SPEND_TABLE)?;
     let _ = wtxn.open_table(MEMORIES_TABLE)?;
+    drop(wtxn.open_table(memory_source::MEMORY_SOURCE_TABLE)?);
+    memory_counts::materialize(wtxn)?;
     let _ = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
     let _ = wtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
     let _ = wtxn.open_table(MERGE_LOG_TABLE)?;

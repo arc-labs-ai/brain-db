@@ -5,6 +5,7 @@ use redb::Value;
 use super::header::{
     checked_payload, row_checksum, SpaceStatsError, StatsBank, StatsKey, CHECKSUM_LEN,
 };
+use super::lifecycle::LifecycleEntry;
 use super::store::{CARDINALITY, HEADER, JOURNAL};
 use crate::tables::{
     entity::EntityMetadata, memory::MemoryMetadata, relation::RelationMetadata, scope::RowScope,
@@ -106,10 +107,17 @@ pub enum StatsFacet {
     Session,
     Day,
     Tombstoned,
+    Restorable,
 }
 
 impl StatsFacet {
-    pub const ALL: [Self; 4] = [Self::Kind, Self::Session, Self::Day, Self::Tombstoned];
+    pub const ALL: [Self; 5] = [
+        Self::Kind,
+        Self::Session,
+        Self::Day,
+        Self::Tombstoned,
+        Self::Restorable,
+    ];
 
     pub const fn bit(self) -> u8 {
         match self {
@@ -117,6 +125,7 @@ impl StatsFacet {
             Self::Session => 1 << 1,
             Self::Day => 1 << 2,
             Self::Tombstoned => 1 << 3,
+            Self::Restorable => 1 << 4,
         }
     }
 }
@@ -237,6 +246,15 @@ pub struct StatsImage {
     slot: u64,
     entries: Entries,
     census: MemoryCensus,
+    tombstone: Option<TombstoneContribution>,
+    lifecycle: Option<LifecycleEntry>,
+}
+
+/// A soft tombstone's ordered timestamp and immutable memory identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TombstoneContribution {
+    pub timestamp: u64,
+    pub id: [u8; 16],
 }
 
 /// At most three dimensions, inline.
@@ -301,9 +319,15 @@ pub struct StatsDelta {
     pub added: Option<(u64, Entries)>,
     before: MemoryCensus,
     after: MemoryCensus,
+    slot: u64,
+    tombstones: [Option<TombstoneContribution>; 2],
 }
 
 impl StatsDelta {
+    pub fn tombstone_change(&self) -> Option<(u64, [Option<TombstoneContribution>; 2])> {
+        (self.tombstones[0] != self.tombstones[1]).then_some((self.slot, self.tombstones))
+    }
+
     pub fn apply_census(&self, census: MemoryCensus) -> Result<MemoryCensus, SpaceStatsError> {
         census.replace(self.before, self.after)
     }
@@ -328,10 +352,19 @@ impl StatsImage {
         } else {
             Entries::one(StatsDimension::Tombstoned)
         };
+        let tombstone = row
+            .tombstoned_at_unix_nanos
+            .filter(|_| row.is_tombstoned() && !row.is_hard_forgotten())
+            .map(|timestamp| TombstoneContribution {
+                timestamp,
+                id: row.memory_id_bytes,
+            });
         Self {
             scope: RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
             slot: row.slot_id,
             entries,
+            tombstone,
+            lifecycle: LifecycleEntry::of(row, tombstone.is_some()),
             census: if row.is_active() {
                 MemoryCensus {
                     rows: 1,
@@ -359,6 +392,10 @@ impl StatsImage {
         &self.entries
     }
 
+    pub const fn lifecycle(&self) -> Option<LifecycleEntry> {
+        self.lifecycle
+    }
+
     /// The point updates that take a space's index from holding `before` to
     /// holding `after`. `None` is a row that does not exist on that side.
     pub fn diff(
@@ -373,6 +410,8 @@ impl StatsImage {
                 added: None,
                 before: gone.census,
                 after: MemoryCensus::default(),
+                slot: gone.slot,
+                tombstones: [gone.tombstone, None],
             })),
             (None, Some(new)) => Ok(Some(StatsDelta {
                 scope: new.scope,
@@ -380,6 +419,8 @@ impl StatsImage {
                 added: Some((new.slot, new.entries)),
                 before: MemoryCensus::default(),
                 after: new.census,
+                slot: new.slot,
+                tombstones: [None, new.tombstone],
             })),
             (Some(old), Some(new)) => {
                 if old.scope != new.scope || old.slot != new.slot {
@@ -387,7 +428,11 @@ impl StatsImage {
                 }
                 let removed = old.entries.without(&new.entries);
                 let added = new.entries.without(&old.entries);
-                if removed.is_empty() && added.is_empty() && old.census == new.census {
+                if removed.is_empty()
+                    && added.is_empty()
+                    && old.census == new.census
+                    && old.tombstone == new.tombstone
+                {
                     return Ok(None);
                 }
                 Ok(Some(StatsDelta {
@@ -396,6 +441,8 @@ impl StatsImage {
                     added: (!added.is_empty()).then_some((new.slot, added)),
                     before: old.census,
                     after: new.census,
+                    slot: new.slot,
+                    tombstones: [old.tombstone, new.tombstone],
                 }))
             }
         }
@@ -431,14 +478,22 @@ impl JournalEntry {
                 return Err(SpaceStatsError::SlotOutOfRange(image.slot));
             }
         }
-        Ok(Self { before, after })
+        // The journal replays bitmap banks. Lifecycle changes commit with the records.
+        let bitmap_image = |mut image: StatsImage| {
+            image.lifecycle = None;
+            image
+        };
+        Ok(Self {
+            before: before.map(bitmap_image),
+            after: after.map(bitmap_image),
+        })
     }
 
     pub const fn images(self) -> (Option<StatsImage>, Option<StatsImage>) {
         (self.before, self.after)
     }
 
-    const MAX_ENCODED_BYTES: usize = 2 * (1 + 8 + 1 + 3 * 9 + 16) + CHECKSUM_LEN;
+    const MAX_ENCODED_BYTES: usize = 2 * (1 + 8 + 1 + 3 * 9 + 16 + 1 + 24) + CHECKSUM_LEN;
 
     pub fn encode(&self, key: &StatsKey) -> Result<Vec<u8>, SpaceStatsError> {
         let scope = Self::scope_for_key(key)?;
@@ -461,6 +516,11 @@ impl JournalEntry {
                     }
                     bytes.extend_from_slice(&image.census.records.to_be_bytes());
                     bytes.extend_from_slice(&image.census.lexical.to_be_bytes());
+                    bytes.push(u8::from(image.tombstone.is_some()));
+                    if let Some(tombstone) = image.tombstone {
+                        bytes.extend_from_slice(&tombstone.timestamp.to_be_bytes());
+                        bytes.extend_from_slice(&tombstone.id);
+                    }
                 }
             }
         }
@@ -536,11 +596,29 @@ impl JournalEntry {
         if (rows == 0 && (records != 0 || lexical != 0)) || (rows == 1 && records == 0) {
             return None;
         }
+        let (&presence, tail) = tail.split_first()?;
+        let (tombstone, tail) = match presence {
+            0 => (None, tail),
+            1 if rows == 0 => {
+                let (timestamp, tail) = tail.split_first_chunk::<8>()?;
+                let (id, tail) = tail.split_first_chunk::<16>()?;
+                (
+                    Some(TombstoneContribution {
+                        timestamp: u64::from_be_bytes(*timestamp),
+                        id: *id,
+                    }),
+                    tail,
+                )
+            }
+            _ => return None,
+        };
         *bytes = tail;
         Some(Some(StatsImage {
             scope,
             slot,
             entries,
+            tombstone,
+            lifecycle: None,
             census: MemoryCensus {
                 rows,
                 records,
@@ -572,7 +650,7 @@ mod tests {
             let bytes = entry.encode(&key).unwrap();
             assert_eq!(
                 JournalEntry::decode(&key, &bytes).unwrap().images(),
-                (before, after)
+                entry.images()
             );
             let other = super::super::store::journal_key(live.scope(), 9, 1);
             assert!(matches!(

@@ -154,9 +154,10 @@ fn read(
     body: RequestBody,
 ) -> Result<ResponseBody, OpError> {
     let request = NativeSpaceRead::prepare(&fixture.caller(space, FULL), body)?;
-    fixture.read(space).with_scoped_snapshot(
+    let resident = fixture.read(space);
+    resident.with_scoped_snapshot(
         |error| OpError::Internal(error.to_string()),
-        |txn, scope| request.read(txn, scope, &fixture_entity_keys()),
+        |txn, scope| request.read(txn, scope, resident.identity(), &fixture_entity_keys()),
     )
 }
 

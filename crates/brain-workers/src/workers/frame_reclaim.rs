@@ -594,13 +594,14 @@ impl Worker for FrameReclaimWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::RequestId;
     use brain_core::{MemoryId, MemoryKind, SessionId, TrustTier, VECTOR_DIM};
     use brain_embed::Dispatcher;
     use brain_metadata::frames::reclaim::reclaim_memory_frames_tracked;
     use brain_metadata::tables::space::SpaceMetadata;
-    use brain_ops::write::phase::TombstoneMode;
-    use brain_ops::write::{Phase, TombstoneTarget, Write, WriteId};
+    use brain_ops::write::{Phase, Write, WriteId};
     use brain_storage::frames::segment::read_tip;
+    use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
     use std::rc::Rc;
     use std::sync::atomic::AtomicBool;
 
@@ -949,24 +950,7 @@ mod tests {
         let old_tip = read_tip(&paths).unwrap();
         let old_path = paths.vector_segment(old_tip.sequence);
         let old_len = std::fs::metadata(&old_path).unwrap().len();
-        writer
-            .submit(
-                Write::from_phases(
-                    WriteId::new(),
-                    space,
-                    vec![Phase::Tombstone {
-                        target: TombstoneTarget::Memory {
-                            id: MemoryId::pack(0, 1, 0),
-                            mode: TombstoneMode::Hard,
-                        },
-                        reason: 0,
-                        at_unix_nanos: 1_700_000_000_001,
-                    }],
-                )
-                .with_namespace(namespace),
-            )
-            .await
-            .unwrap();
+        forget_memory(&store, namespace, space, 1);
         assert!(brain_metadata::memory_vector_pointer_get(
             &store.read_txn().unwrap(),
             MemoryId::pack(0, 1, 0),
@@ -1063,30 +1047,26 @@ mod tests {
             .unwrap();
     }
 
-    async fn forget_memory(
-        writer: &RealWriterHandle,
+    fn forget_memory(
+        store: &brain_metadata::MetadataDb,
         namespace: NamespaceId,
         space: SpaceId,
         n: u64,
     ) {
-        writer
-            .submit(
-                Write::from_phases(
-                    WriteId::new(),
-                    space,
-                    vec![Phase::Tombstone {
-                        target: TombstoneTarget::Memory {
-                            id: MemoryId::pack(0, n, 0),
-                            mode: TombstoneMode::Hard,
-                        },
-                        reason: 0,
-                        at_unix_nanos: 1_700_000_000_001,
-                    }],
-                )
-                .with_namespace(namespace),
-            )
-            .await
+        let payload = ForgetPayload {
+            memory_id: MemoryId::pack(0, n, 0),
+            request_id: RequestId::new(),
+            namespace_id: namespace,
+            space_id: space,
+            mode: ForgetMode::Hard,
+            reason: ForgetReason::ClientRequest,
+        };
+        let txn = store.write_txn().unwrap();
+        let prior = store
+            .forget_memory_in_txn(&txn, 0, 1_700_000_000_001, &payload)
             .unwrap();
+        assert_eq!(prior, brain_metadata::SpaceMemoryState::Active);
+        txn.commit().unwrap();
     }
 
     fn pointer(store: &brain_metadata::MetadataDb, n: u64) -> brain_metadata::VectorPointer {
@@ -1164,7 +1144,7 @@ mod tests {
         let segment = VectorSegment::open_read_only(&paths, space, forgotten.segment).unwrap();
         let (_, seal) = segment.read_at(forgotten.frame_offset).unwrap();
         drop(segment);
-        forget_memory(&writer, namespace, space, 1).await;
+        forget_memory(&store, namespace, space, 1);
 
         let tip = read_tip(&paths).unwrap();
         let successor = tip.sequence.checked_add(1).unwrap();
@@ -1227,7 +1207,7 @@ mod tests {
         let segment = VectorSegment::open_read_only(&paths, space, forgotten.segment).unwrap();
         let (_, seal) = segment.read_at(forgotten.frame_offset).unwrap();
         drop(segment);
-        forget_memory(&writer, namespace, space, 3).await;
+        forget_memory(&store, namespace, space, 3);
         assert!(old_path.exists());
 
         let worker = bounded_worker(writer.clone(), 1);
@@ -1295,7 +1275,7 @@ mod tests {
         let segment = VectorSegment::open_read_only(&paths, space, p.segment).unwrap();
         let (_, forgotten_seal) = segment.read_at(p.frame_offset).unwrap();
         drop(segment);
-        forget_memory(&writer, namespace, space, 4).await;
+        forget_memory(&store, namespace, space, 4);
         assert_ne!(read_tip(&paths).unwrap(), tip);
         assert_eq!(
             [pointer(&store, 1), pointer(&store, 2), pointer(&store, 3)],
@@ -1470,7 +1450,7 @@ mod tests {
         let forgotten_path = paths.vector_segment(forgotten.segment);
         assert!(forgotten.frame_offset < std::fs::metadata(&forgotten_path).unwrap().len());
         let second = pointer(&store, 2);
-        forget_memory(&writer, namespace, space, 1).await;
+        forget_memory(&store, namespace, space, 1);
         assert_eq!(read_tip(&paths).unwrap(), tip);
 
         worker.run_cycle(&ctx).await.unwrap();
@@ -1494,7 +1474,7 @@ mod tests {
         assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 0);
         let tip = read_tip(&paths).unwrap();
         let old_path = paths.vector_segment(tip.sequence);
-        forget_memory(&writer, namespace, space, 1).await;
+        forget_memory(&store, namespace, space, 1);
         assert_eq!(read_tip(&paths).unwrap(), tip);
         assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 1);
         finish_space(&worker, &ctx, (namespace, space)).await;

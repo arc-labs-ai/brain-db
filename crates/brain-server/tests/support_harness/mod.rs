@@ -1094,3 +1094,29 @@ pub fn is_subscription_opener(frame: &brain_protocol::Frame) -> bool {
     );
     true
 }
+
+/// The source context of a memory whose only stated source fact is its creator.
+pub fn creator_context(
+    creator: &str,
+    text: &str,
+) -> brain_protocol::ops::assertion_read::SourceContextView {
+    use brain_core::nodes::source_context::SourceIdentity;
+    use brain_core::nodes::{SourceContext, SourceContextParts};
+
+    (&SourceContext::new(
+        SourceContextParts {
+            created_at: None,
+            creator: Some(SourceIdentity::new(creator.into()).expect("valid creator")),
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        text,
+    )
+    .expect("valid source context"))
+        .into()
+}

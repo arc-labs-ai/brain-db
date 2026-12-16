@@ -9,7 +9,7 @@ The tables in the metadata store. Each table is a typed B-tree maintained by red
 | `memories` | `MemoryId` (16 B, BE) | `MemoryMetadata` | Per-memory metadata and optional source context (§9b) |
 | `texts` | `MemoryId` | `Vec<u8>` | Utterance content (UTF-8) |
 | `memory_vectors` | `MemoryId` | vector bytes | The memory's embedding — its one durable home |
-| `memory_artifacts` | `MemoryId` | `&str` (JSON) | Durable per-memory write-artifact bundle for `MEMORY_INSPECT` (§9a) |
+| `memory_artifact_sections` | memory ID + section byte | `MemoryPayload` | Independently sealed write artifacts (§9a) |
 | `edges` | `(from, kind, to, disambiguator)` (§3) | `EdgeData` | Forward edges — every edge in Brain, not just memory→memory |
 | `edges_reverse` | `(to, kind, from, disambiguator)` | `EdgeData` | The same edges keyed by target |
 | `memories_by_space_timeline` | scope-prefixed composite (§4) | `()` | Per-tenant memory timeline for temporal-edge derivation |
@@ -29,7 +29,7 @@ The tables in the metadata store. Each table is a typed B-tree maintained by red
 | `slot_versions` | `u64` (slot_id) | `u32` (version) | Per-slot versions, for lazy reclaim |
 | `worker_checkpoints` | `(worker_id, item)` | checkpoint | Per-item resume state for backfill and the sweepers |
 | `extraction_queue` | `MemoryId` | queue entry | Durable trigger the ExtractorWorker drains |
-| `hype_question_vectors` | `MemoryId` | vectors | Write-time hypothetical-question embeddings |
+| `hype_question_vectors` | memory ID (16) + revision (8) + ordinal (1) | vector | Question embedding keyed by 25 bytes |
 | `hype_neighborhood_hash` | `MemoryId` | hash | Guards redundant HyPE regeneration |
 | `extractor_pipeline_audit` | `MemoryId` (16 B, BE) | `ExtractorPipelineAuditEntry` | Per-memory extraction outcome; the idempotency probe and the durable retry counters ([`05_failure_and_audit.md`](05_failure_and_audit.md) §3) |
 | `llm_spend` | `(namespace, stage)` | `u64` micro-USD | Running spend for model-backed stages that write no audit row ([`05_failure_and_audit.md`](05_failure_and_audit.md) §3a) |
@@ -55,7 +55,7 @@ Counting, exactly:
 
 The crate also declares tables for the credential stores and extraction cache.
 
-Of the 74 in `metadata.redb`, `materialize_all_tables` opens 68 inside the open-time write transaction. Six are opened lazily by their own modules on first use instead: `memory_vectors`, `memory_artifacts`, `hype_question_vectors`, `hype_neighborhood_hash`, `entity_types_by_scope` and `predicate_review_queue`. They are in the same file; they just are not materialized at open, so a read path touching one must tolerate `TableDoesNotExist` on a database that has never written to it.
+Artifact section reads tolerate a missing section table. Question vectors are stored in the namespace aid cache.
 
 The table count is intentional: each table has a single, focused purpose. Brain does not pack multiple types into one table.
 
@@ -141,7 +141,7 @@ Several tables use composite keys for efficient range queries:
 - `sessions: (namespace_id, space_id, session_id)` — 28 bytes; one scope's sessions are contiguous.
 - `session_by_scope: (namespace_id, space_id, last_active, session_id)` — 36 bytes; a reverse range scan over the 20-byte `(namespace, space)` prefix yields `SESSION_LIST`'s newest-first order without sorting at read time.
 - `spaces: (namespace_id, space_id)` — 20 bytes; one namespace's spaces are contiguous, so `SPACE_LIST` is a range scan over the 4-byte namespace prefix.
-- `memories_by_space_timeline: (namespace_id, space_id, created_at, session_id, memory_id)` — the per-tenant memory timeline. The key is **52 bytes** (`namespace_id(4) || space_id(16) || created_at(8) || session_id(8) || memory_id(16)`); `created_at` is big-endian so a lexicographic range scan yields chronological order, and the trailing `memory_id` disambiguates same-nanosecond writes. The leading `(namespace_id, space_id)` makes each tenant's timeline a contiguous keyspace, so a scan for one `(namespace, space)` can never traverse another tenant's rows.
+- `memories_by_space_timeline: (namespace_id, space_id, created_at, memory_id, session_id)` — the per-tenant memory timeline. The key is **52 bytes** (`namespace_id(4) || space_id(16) || created_at(8) || memory_id(16) || session_id(8)`); `created_at` is big-endian so a lexicographic range scan yields chronological order, and `memory_id` disambiguates same-nanosecond writes. The leading `(namespace_id, space_id)` makes each tenant's timeline a contiguous keyspace, so a scan for one `(namespace, space)` can never traverse another tenant's rows.
 
 Scalar key components are encoded **big-endian** precisely so that redb's lexicographic byte order matches logical order — a timestamp written little-endian would sort by its least significant byte and make the range scans above meaningless.
 
@@ -168,7 +168,7 @@ For variable-length values (text, edge lists), rkyv handles the indirection via 
 
 That is a deliberate trade, and the consequence worth knowing is the cost model: a metadata read is O(value size) in deserialization work, not O(1) in pointer arithmetic. It is why a filtered search's per-candidate row read is a real cost bounded by HNSW visits rather than a free one ([09.05](../09_indexing/05_filtering.md) §3).
 
-Two tables are exceptions to the encoding, by design: `texts` stores raw UTF-8 bytes, and `memory_artifacts` stores a JSON string (§9a). Both are read-mostly, human-facing payloads whose consumers want the plain form — the inspection bundle in particular is denormalized precisely so it can be handed to a UI as-is.
+Artifact sections store sealed payloads (§9a).
 
 ## 6. Store admission
 
@@ -208,53 +208,24 @@ Text is read on demand:
 
 Detailed in [`03_substrate_tables.md`](03_substrate_tables.md) § Text Storage.
 
-## 9a. The memory_artifacts table
+## 9a. The memory artifact sections
 
-The `memory_artifacts` table holds a durable, denormalized **write-artifact
-bundle** per memory — the friendly, per-stage view `MEMORY_INSPECT` returns for
-*any* memory, not just the one just written via the live ENCODE trace.
+`ARTIFACT_SECTIONS_TABLE` (`memory_artifact_sections`) stores independently
+sealed `MemoryPayload` values. The 17-byte key encodes the 16-byte memory ID
+followed by the section byte: Record (0), Keywords (1), Graph (2) or
+Questions (3). The Questions section carries the committed revision.
+Inspection can read sections individually and fetch the embedding separately.
+([Section keys](../../crates/brain-metadata/src/tables/memory_artifacts.rs#L64),
+[section reader](../../crates/brain-metadata/src/tables/memory_payload.rs#L967).)
 
-- Key: MemoryId.
-- Value: JSON text of the wire `EncodeStageArtifact` — `{ record,
-  keyword_fields, graph }`.
-
-The bundle exists because most stages' derived data is otherwise discarded
-once consumed: the analyzed lexical terms are dropped after indexing (only
-their tokens survive), and the
-graph is scattered across the entity/statement/relation tables.
-`memory_artifacts` keeps one renderable copy.
-
-**The embedding is not in the bundle.** The wire type carries a `vector` field
-and `MEMORY_INSPECT` still answers with it, but it is read from
-`memory_vectors` at inspect time, not stored here. A second copy would put a
-384-float JSON array on the ack path — the largest field in the bundle by far,
-serialized on every write — for a reader that is better served by a point
-lookup on a flat byte run.
-
-**Incremental population, one row, no lost update.** Several producers write
-different portions at different times. The async ones each do a
-read-modify-write inside a single redb write txn (redb's exclusive write lock
-serializes them); the sync producer writes the row outright, because the write
-it runs under reserved a fresh MemoryId and so has no bundle to preserve:
-
-- **Sync**, on the ENCODE ack txn (`apply_upsert_memory`): `record` and
-  `keyword_fields` (the exact terms the shared `memory_text` analyzer
-  produces), plus the embedding into `memory_vectors`. Committed atomically
-  with the memory row — no extra transaction on the ack path.
-- **Async**, off the ack path: the owner publishes the assertion generation's
-  graph projection with the set. The edge workers merge their memory edges
-  into the artifact separately.
-
-`MEMORY_INSPECT` returns the sync fields immediately. The graph fills in as
-workers settle. Traced inspection reads [assertion and receipt pages](../04_wire_protocol/05_frame_layouts.md#63-memory_inspect_resp-0xa8)
+Record and Keywords are written on the ENCODE ack transaction. The owner
+publishes the Graph section with the assertion generation's projection; the
+edge workers add memory edges separately. Exact-space assertion-set
+extraction currently writes no Questions section, so no question vectors are
+published for it. `MEMORY_INSPECT` returns the sync sections immediately and
+lists unfinished sections in `pending`. Traced inspection reads
+[assertion and receipt pages](../04_wire_protocol/05_frame_layouts.md#63-memory_inspect_resp-0xa8)
 from the published derivation in the authorized records snapshot.
-
-**Lifecycle.** The bundle's derived graph and the memory's stored embedding are
-recoverable information about the memory, so both rows are purged alongside the
-text on hard FORGET, and alongside the memory row on slot reclamation
-(soft-forget after grace). `record.lsn` is `0` in the durable bundle (the WAL position isn't
-assigned until the ENCODE `submit` append); the live ENCODE trace's `persist`
-stage carries the real LSN.
 
 ### 9b. Exact-space source metadata
 
@@ -456,7 +427,15 @@ Maintained **only** by the `StatementEmbed` worker, which drains the per-shard `
 
 #### HyPE question pool
 
-Hypothetical-question embeddings, probed alongside the direct memory lane. Rebuilt from `hype_question_vectors`, which the write path populates.
+Each shard builds its question index once at boot from stored question
+vectors whose revision matches the committed Questions revision. A namespace
+whose aid cache cannot be opened or read contributes no points and gets one
+WARN naming the namespace. An absent vector table contributes no points.
+A table read or decode failure during vector iteration refuses shard boot
+and identifies the shard. The ready summary records `question_index_points`.
+([Index load](../../crates/brain-server/src/shard/mod.rs#L5078),
+[boot and summary](../../crates/brain-server/src/shard/mod.rs#L5439),
+[namespace opener](../../crates/brain-planner/src/executor/context.rs#L1078).)
 
 `M=16, ef_construction=100, ef_search=64, ef_search_max=500`, capacity hint 4096 — larger than entity's because a memory contributes several questions.
 

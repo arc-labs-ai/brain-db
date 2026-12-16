@@ -1,6 +1,8 @@
 //! Checked input for one ENCODE against a caller-selected space generation.
 
 use brain_core::{MemoryId, NamespaceId, RequestId};
+use brain_metadata::api_keys::KeyId;
+use brain_protocol::ops::memory::ClientRequestId;
 use brain_storage::{NamespaceCatalog, SpaceIdentity};
 
 use super::{Phase, Write, WriteId};
@@ -48,6 +50,41 @@ pub enum SpaceEncodeIntentError {
     MissingRequestHash,
 }
 
+/// Attribution for an ENCODE issued by an authenticated caller.
+#[derive(Clone)]
+pub struct EncodeSource {
+    client_request_id: Option<ClientRequestId>,
+    key_id: KeyId,
+}
+
+impl std::fmt::Debug for EncodeSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EncodeSource")
+            .finish_non_exhaustive()
+    }
+}
+
+impl EncodeSource {
+    #[must_use]
+    pub const fn new(client_request_id: Option<ClientRequestId>, key_id: KeyId) -> Self {
+        Self {
+            client_request_id,
+            key_id,
+        }
+    }
+
+    #[must_use]
+    pub const fn client_request_id(&self) -> Option<&ClientRequestId> {
+        self.client_request_id.as_ref()
+    }
+
+    #[must_use]
+    pub const fn key_id(&self) -> KeyId {
+        self.key_id
+    }
+}
+
 /// Owns a validated write and its exact request scope. The consuming owner
 /// must independently hold current placement, file and key authority.
 /// The write carries the accepted ingestion stamp and optional source provenance.
@@ -56,6 +93,7 @@ pub struct SpaceEncodeIntent {
     memory_id: MemoryId,
     request_hash: [u8; 32],
     write: Write,
+    source: Option<EncodeSource>,
 }
 
 impl SpaceEncodeIntent {
@@ -110,7 +148,19 @@ impl SpaceEncodeIntent {
             memory_id,
             request_hash,
             write,
+            source: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_source(mut self, source: EncodeSource) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    #[must_use]
+    pub const fn source(&self) -> Option<&EncodeSource> {
+        self.source.as_ref()
     }
 
     #[must_use]

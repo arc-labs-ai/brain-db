@@ -197,6 +197,9 @@ fn inspect(space: Space, memory_id: u128, trace: bool) -> RequestBody {
         memory_id,
         act_as: space.act_as(SUBJECT),
         trace,
+        section_limit: None,
+        as_of: None,
+        include: Vec::new(),
     })
 }
 

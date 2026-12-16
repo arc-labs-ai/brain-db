@@ -20,7 +20,6 @@ use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
     MemoryListDirWire, MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire,
-    MemoryListTimeAxisWire,
 };
 use brain_storage::SpaceGenerationPaths;
 
@@ -86,9 +85,10 @@ fn read(
 ) -> Result<ResponseBody, OpError> {
     let space = caller.space_id;
     let request = NativeSpaceRead::prepare(&caller, body)?;
-    fixture.read(space).with_scoped_snapshot(
+    let resident = fixture.read(space);
+    resident.with_scoped_snapshot(
         |error| OpError::Internal(error.to_string()),
-        |txn, scope| request.read(txn, scope, &fixture_entity_keys()),
+        |txn, scope| request.read(txn, scope, resident.identity(), &fixture_entity_keys()),
     )
 }
 
@@ -165,13 +165,15 @@ fn list_req() -> MemoryListRequest {
         limit: 100,
         cursor: Vec::new(),
         kinds: Vec::new(),
-        include_tombstoned: false,
-        time_axis: MemoryListTimeAxisWire::Created,
-        from_unix_nanos: 0,
-        to_unix_nanos: 0,
-        salience_min: 0.0,
-        salience_max: 1.0,
-        text_contains: String::new(),
+        q: None,
+        state: Default::default(),
+        pipeline: None,
+        speaker: None,
+        entity: None,
+        session: None,
+        ids: Vec::new(),
+        ingested_from: None,
+        ingested_to: None,
         act_as: None,
     }
 }
@@ -208,7 +210,6 @@ fn paginates_full_corpus_without_dup_or_skip() {
         req.limit = 7;
         req.cursor = cursor.clone();
         let frame = list(&fix, caller(), req);
-        assert!(frame.is_final, "each MEMORY_LIST frame is final");
         assert!(frame.items.len() <= 7, "page must not exceed limit");
         for it in &frame.items {
             seen.push(it.memory_id);
@@ -334,11 +335,11 @@ fn stale_cursor_rejected_on_filter_change() {
     assert!(!frame.next_cursor.is_empty(), "expected a non-empty cursor");
     let cursor = frame.next_cursor;
 
-    // Resume with a DIFFERENT filter (salience floor changed) → stale.
+    // Resume with a DIFFERENT filter (creation lower bound changed) → stale.
     let mut changed = list_req();
     changed.limit = 3;
     changed.cursor = cursor.clone();
-    changed.salience_min = 0.4;
+    changed.ingested_from = Some(1);
     let outcome = read(&fix, caller(), RequestBody::MemoryList(changed));
     let err = outcome.expect_err("filter change must reject the cursor");
     assert!(
@@ -419,8 +420,8 @@ fn created_time_range_filter() {
     let to = times[4];
     let mut req = list_req();
     req.dir = MemoryListDirWire::Asc;
-    req.from_unix_nanos = from;
-    req.to_unix_nanos = to;
+    req.ingested_from = Some(from);
+    req.ingested_to = Some(to);
     let frame = list(&fix, caller(), req);
     for it in &frame.items {
         assert!(
@@ -434,58 +435,6 @@ fn created_time_range_filter() {
     let got: std::collections::BTreeSet<u128> = frame.items.iter().map(|it| it.memory_id).collect();
     for id in want {
         assert!(got.contains(&id), "windowed row {id} missing");
-    }
-}
-
-/// The salience-range filter excludes rows outside `[min, max]`.
-#[test]
-fn salience_range_filter() {
-    let fix = build_fixture();
-    let caller = || fix.caller(fix.space(SPACE_A), FULL);
-
-    let texts: Vec<_> = (0..4).map(|i| format!("sal {i}")).collect();
-    seed_memories(&fix, fix.space(SPACE_A), &texts, None);
-
-    let all = list(&fix, caller(), list_req());
-    assert_eq!(all.items.len(), 4);
-    let sal = all.items[0].salience;
-
-    // A floor just above the assigned salience empties the result.
-    let mut high = list_req();
-    high.salience_min = (sal + 0.1).min(1.0);
-    let none = list(&fix, caller(), high);
-    assert!(
-        none.items.is_empty(),
-        "floor above salience {sal} must be empty"
-    );
-
-    // A ceiling just below empties it too.
-    let mut low = list_req();
-    low.salience_max = (sal - 0.1).max(0.0);
-    let none = list(&fix, caller(), low);
-    assert!(
-        none.items.is_empty(),
-        "ceiling below salience must be empty"
-    );
-}
-
-#[test]
-fn rejects_non_finite_salience_bounds() {
-    let fix = build_fixture();
-    let caller = || fix.caller(fix.space(SPACE_A), FULL);
-
-    for (min, max, expected_field) in [
-        (f32::NAN, 1.0, "salience_min"),
-        (0.0, f32::NAN, "salience_max"),
-        (f32::NEG_INFINITY, 1.0, "salience_min"),
-        (0.0, f32::INFINITY, "salience_max"),
-    ] {
-        let mut req = list_req();
-        req.salience_min = min;
-        req.salience_max = max;
-        let err = read(&fix, caller(), RequestBody::MemoryList(req))
-            .expect_err("non-finite salience must be rejected");
-        assert!(matches!(err, OpError::InvalidField { field, .. } if field == expected_field));
     }
 }
 
@@ -544,8 +493,6 @@ fn empty_result_when_no_memories() {
         frame.next_cursor.is_empty(),
         "empty page → exhausted cursor"
     );
-    assert_eq!(frame.cumulative_count, 0);
-    assert!(frame.is_final);
 }
 
 /// Rejects an out-of-range limit.

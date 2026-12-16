@@ -1,9 +1,7 @@
 //! Frame envelope: the 31-byte [`Header`] together with its raw payload bytes.
 //!
-//! This module gives the wire-protocol codec for a single frame. It does NOT
-//! interpret the payload — that's the job of higher layers (CBOR decoders for
-//! structured data, `bytemuck` views over raw vector bytes).
-//! Here, the payload is simply `Vec<u8>`.
+//! The frame codec stores the payload as `Vec<u8>`. Typed payload codecs
+//! interpret structured data and raw vector bytes.
 //!
 //! [`Frame::encode`] is the canonical sealing point: it recomputes
 //! `payload_len`, `payload_crc32c`, and `header_crc32c` so callers don't have
@@ -159,6 +157,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::codec::opcode::Opcode;
     use crate::MAGIC;
 
     const REQ_SPACE_STATUS_IMPLICIT: &str =
@@ -214,57 +213,61 @@ mod tests {
     );
 
     const SUBSCRIBE_ACCEPTED: &str = concat!(
-        "42524e4600b0005072b6b00000000700013100d540284b0000000000000000ae6a6576656e745f747970651822696d65",
-        "6d6f72795f6964006a73657373696f6e5f696400647465787460646b696e64006873616c69656e6365f900007474696d",
-        "657374616d705f756e69785f6e616e6f7300636c736e006d67726170685f7061796c6f6164f66c656467655f7061796c",
-        "6f6164f66a73746167655f6b696e64f66d73746167655f6f7574636f6d65f66d73746167655f7061796c6f6164f6676a",
-        "6f75726e616ca26474797065696c6966656379636c656464617461a566637572736f72a26a67656e65726174696f6e50",
-        "1111111111111111111111111111111168706f736974696f6e1b00200000000000016977726974655f6c736e1b002000",
-        "0000000001666d656d6265721affffffff67617474656d707401657374617465a1657374617465686163636570746564",
+        "42524e4600b00052f4bb7d0000000700015e001a3f9db70000000000000000ae6a6576656e745f747970651822696d65",
+        "6d6f72795f6964c250fffffffffffffffffffffffffffffffe6a73657373696f6e5f696400647465787460646b696e64",
+        "006873616c69656e6365f900007474696d657374616d705f756e69785f6e616e6f7300636c736e006d67726170685f70",
+        "61796c6f6164f66c656467655f7061796c6f6164f66a73746167655f6b696e64f66d73746167655f6f7574636f6d65f6",
+        "6d73746167655f7061796c6f6164f6676a6f75726e616ca26474797065696c6966656379636c656464617461a6666375",
+        "72736f72a26a67656e65726174696f6e501111111111111111111111111111111168706f736974696f6e1b0020000000",
+        "000001696d656d6f72795f6964c250fffffffffffffffffffffffffffffffe6977726974655f6c736e1b002000000000",
+        "0001666d656d6265721affffffff67617474656d707401657374617465a1657374617465686163636570746564",
     );
 
     const SUBSCRIBE_STARTED: &str = concat!(
-        "42524e4600b0000c6fb0ff00000007000168004a0ba9cb0000000000000000ae6a6576656e745f747970651822696d65",
-        "6d6f72795f6964006a73657373696f6e5f696400647465787460646b696e64006873616c69656e6365f900007474696d",
-        "657374616d705f756e69785f6e616e6f7300636c736e006d67726170685f7061796c6f6164f66c656467655f7061796c",
-        "6f6164f66a73746167655f6b696e64f66d73746167655f6f7574636f6d65f66d73746167655f7061796c6f6164f6676a",
-        "6f75726e616ca26474797065696c6966656379636c656464617461a566637572736f72a26a67656e65726174696f6e50",
-        "1111111111111111111111111111111168706f736974696f6e1b00200000000000026977726974655f6c736e1b002000",
-        "0000000001666d656d6265721affffffff67617474656d707401657374617465a265737461746567737461727465646a",
-        "6f626c69676174696f6ea365737461676500646974656d502222222222222222222222222222222265746f6b656e1bff",
-        "ffffffffffffff",
+        "42524e4600b00029ed4485000000070001950067f81e130000000000000000ae6a6576656e745f747970651822696d65",
+        "6d6f72795f6964c250fffffffffffffffffffffffffffffffe6a73657373696f6e5f696400647465787460646b696e64",
+        "006873616c69656e6365f900007474696d657374616d705f756e69785f6e616e6f7300636c736e006d67726170685f70",
+        "61796c6f6164f66c656467655f7061796c6f6164f66a73746167655f6b696e64f66d73746167655f6f7574636f6d65f6",
+        "6d73746167655f7061796c6f6164f6676a6f75726e616ca26474797065696c6966656379636c656464617461a6666375",
+        "72736f72a26a67656e65726174696f6e501111111111111111111111111111111168706f736974696f6e1b0020000000",
+        "000002696d656d6f72795f6964c250fffffffffffffffffffffffffffffffe6977726974655f6c736e1b002000000000",
+        "0001666d656d6265721affffffff67617474656d707401657374617465a265737461746567737461727465646a6f626c",
+        "69676174696f6ea365737461676500646974656d502222222222222222222222222222222265746f6b656e1bffffffff",
+        "ffffffff",
     );
 
     const SUBSCRIBE_COMPLETED: &str = concat!(
-        "42524e4600b00045992def00000007000179005e0dad7a0000000000000000ae6a6576656e745f747970651822696d65",
-        "6d6f72795f6964006a73657373696f6e5f696400647465787460646b696e64006873616c69656e6365f900007474696d",
-        "657374616d705f756e69785f6e616e6f7300636c736e006d67726170685f7061796c6f6164f66c656467655f7061796c",
-        "6f6164f66a73746167655f6b696e64f66d73746167655f6f7574636f6d65f66d73746167655f7061796c6f6164f6676a",
-        "6f75726e616ca26474797065696c6966656379636c656464617461a566637572736f72a26a67656e65726174696f6e50",
-        "1111111111111111111111111111111168706f736974696f6e1b00200000000000036977726974655f6c736e1b002000",
-        "0000000001666d656d6265721affffffff67617474656d707401657374617465a365737461746569636f6d706c657465",
-        "646a6f626c69676174696f6ea365737461676500646974656d502222222222222222222222222222222265746f6b656e",
-        "1bffffffffffffffff65636f756e741b0020000000000001",
+        "42524e4600b000e74af0db000000070001a60043db52000000000000000000ae6a6576656e745f747970651822696d65",
+        "6d6f72795f6964c250fffffffffffffffffffffffffffffffe6a73657373696f6e5f696400647465787460646b696e64",
+        "006873616c69656e6365f900007474696d657374616d705f756e69785f6e616e6f7300636c736e006d67726170685f70",
+        "61796c6f6164f66c656467655f7061796c6f6164f66a73746167655f6b696e64f66d73746167655f6f7574636f6d65f6",
+        "6d73746167655f7061796c6f6164f6676a6f75726e616ca26474797065696c6966656379636c656464617461a6666375",
+        "72736f72a26a67656e65726174696f6e501111111111111111111111111111111168706f736974696f6e1b0020000000",
+        "000003696d656d6f72795f6964c250fffffffffffffffffffffffffffffffe6977726974655f6c736e1b002000000000",
+        "0001666d656d6265721affffffff67617474656d707401657374617465a365737461746569636f6d706c657465646a6f",
+        "626c69676174696f6ea365737461676500646974656d502222222222222222222222222222222265746f6b656e1bffff",
+        "ffffffffffff65636f756e741b0020000000000001",
     );
 
     const SUBSCRIBE_LAGGED: &str = concat!(
-        "42524e4600b00031bbcbc40000000700011b002eb700270000000000000000ae6a6576656e745f747970651823696d65",
-        "6d6f72795f6964006a73657373696f6e5f696400647465787460646b696e64006873616c69656e6365f900007474696d",
-        "657374616d705f756e69785f6e616e6f7300636c736e006d67726170685f7061796c6f6164f66c656467655f7061796c",
-        "6f6164f66a73746167655f6b696e64f66d73746167655f6f7574636f6d65f66d73746167655f7061796c6f6164f6676a",
-        "6f75726e616ca26474797065666c61676765646464617461a366637572736f72a26a67656e65726174696f6e50111111",
-        "1111111111111111111111111168706f736974696f6e1b00200000000000056c66697273745f6d69737365641b002000",
-        "00000000046b6c6173745f6d69737365641b0020000000000005",
+        "42524e4600b0008bd94d3b000000070001100079d6f4c10000000000000000ad6a6576656e745f7479706518236a7365",
+        "7373696f6e5f696400647465787460646b696e64006873616c69656e6365f900007474696d657374616d705f756e6978",
+        "5f6e616e6f7300636c736e006d67726170685f7061796c6f6164f66c656467655f7061796c6f6164f66a73746167655f",
+        "6b696e64f66d73746167655f6f7574636f6d65f66d73746167655f7061796c6f6164f6676a6f75726e616ca264747970",
+        "65666c61676765646464617461a366637572736f72a26a67656e65726174696f6e501111111111111111111111111111",
+        "111168706f736974696f6e1b00200000000000056c66697273745f6d69737365641b00200000000000046b6c6173745f",
+        "6d69737365641b0020000000000005",
     );
 
     const SUBSCRIBE_SETTLED: &str = concat!(
-        "42524e4600b0000127a363000000070001300079dfb14d0000000000000000ae6a6576656e745f747970651822696d65",
-        "6d6f72795f6964006a73657373696f6e5f696400647465787460646b696e64006873616c69656e6365f900007474696d",
-        "657374616d705f756e69785f6e616e6f7300636c736e006d67726170685f7061796c6f6164f66c656467655f7061796c",
-        "6f6164f66a73746167655f6b696e64f66d73746167655f6f7574636f6d65f66d73746167655f7061796c6f6164f6676a",
-        "6f75726e616ca26474797065696c6966656379636c656464617461a566637572736f72a26a67656e65726174696f6e50",
-        "1111111111111111111111111111111168706f736974696f6e1b00200000000000066977726974655f6c736e1b002000",
-        "0000000001666d656d6265721affffffff67617474656d707401657374617465a165737461746567736574746c6564",
+        "42524e4600b000d249e7320000000700015d00583a49360000000000000000ae6a6576656e745f747970651822696d65",
+        "6d6f72795f6964c250fffffffffffffffffffffffffffffffe6a73657373696f6e5f696400647465787460646b696e64",
+        "006873616c69656e6365f900007474696d657374616d705f756e69785f6e616e6f7300636c736e006d67726170685f70",
+        "61796c6f6164f66c656467655f7061796c6f6164f66a73746167655f6b696e64f66d73746167655f6f7574636f6d65f6",
+        "6d73746167655f7061796c6f6164f6676a6f75726e616ca26474797065696c6966656379636c656464617461a6666375",
+        "72736f72a26a67656e65726174696f6e501111111111111111111111111111111168706f736974696f6e1b0020000000",
+        "000006696d656d6f72795f6964c250fffffffffffffffffffffffffffffffe6977726974655f6c736e1b002000000000",
+        "0001666d656d6265721affffffff67617474656d707401657374617465a165737461746567736574746c6564",
     );
 
     const SUBSCRIBE_EOS: &str = "42524e4600b080174e5c380000000700000000000000000000000000000000";
@@ -376,6 +379,180 @@ mod tests {
     }
 
     #[test]
+    fn memories_lifecycle_opcode() {
+        use crate::envelope::request::act_as_of;
+        use crate::envelope::response::{
+            ErrorCategoryWire, ErrorCodeWire, ErrorResponse, ResponseBody,
+        };
+        use crate::ops::memory::*;
+        use crate::receipt::ReceiptOutcome;
+        use crate::RequestBody;
+
+        const EOS: u8 = 0x80;
+        let memory_id = 1 << 16;
+        let selector = ActAs {
+            namespace: "acme".into(),
+            space: "acme:u1".into(),
+            subject: String::new(),
+            grant: 1 << 4,
+        };
+        let error_code = ErrorCodeWire::InvalidArgument;
+        let error = ResponseBody::Error(ErrorResponse {
+            code: error_code,
+            category: ErrorCategoryWire::Validation,
+            message: "memory not found".into(),
+            details: None,
+            retry_after_ms: None,
+        });
+        let cases = [
+            (
+                0x0035,
+                0x00B5,
+                RequestBody::MemoryHistory(MemoryHistoryRequest {
+                    memory_id,
+                    limit: 50,
+                    cursor: vec![],
+                    act_as: Some(selector.clone()),
+                }),
+                ResponseBody::MemoryHistory(MemoryHistoryResponse {
+                    items: vec![],
+                    next_cursor: vec![],
+                    truncated_before: None,
+                }),
+            ),
+            (
+                0x0036,
+                0x00B6,
+                RequestBody::MemoryRelated(MemoryRelatedRequest {
+                    memory_id,
+                    limit: 5,
+                    group: None,
+                    cursor: vec![],
+                    act_as: Some(selector.clone()),
+                }),
+                ResponseBody::MemoryRelated(MemoryRelatedResponse { groups: vec![] }),
+            ),
+            (
+                0x0037,
+                0x00B7,
+                RequestBody::MemorySupersede(MemorySupersedeRequest {
+                    memory_id,
+                    text: "replacement".into(),
+                    session_id: 0,
+                    source_context: None,
+                    act_as: Some(selector.clone()),
+                }),
+                ResponseBody::MemorySupersede(MemorySupersedeResponse {
+                    memory_id: 2 << 16,
+                    superseded_id: memory_id,
+                    lsn: 1,
+                    pending_stages: vec![],
+                }),
+            ),
+            (
+                0x0038,
+                0x00B8,
+                RequestBody::Restore(RestoreRequest {
+                    memory_id,
+                    act_as: Some(selector.clone()),
+                }),
+                ResponseBody::Restore(RestoreResponse {
+                    memory_id,
+                    outcome: RestoreOutcome::Restored,
+                }),
+            ),
+            (
+                0x0039,
+                0x00B9,
+                RequestBody::Reextract(ReextractRequest {
+                    memory_id,
+                    act_as: Some(selector.clone()),
+                }),
+                ResponseBody::Reextract(ReextractResponse {
+                    memory_id,
+                    outcome: ReextractOutcome::Queued,
+                    write_lsn: 2,
+                }),
+            ),
+        ];
+
+        for (req, resp, request, response) in cases {
+            let request_opcode = Opcode::from_u16(req).unwrap();
+            assert_eq!(request.opcode(), request_opcode);
+            assert_eq!(request.opcode().as_u16(), req);
+            assert_eq!(act_as_of(&request), Some(&selector), "{request_opcode:?}");
+            let decoded = RequestBody::decode(request_opcode, &request.encode()).unwrap();
+            assert_eq!(decoded, request);
+            assert_eq!(act_as_of(&decoded), Some(&selector));
+            assert_eq!(response.opcode().as_u16(), resp);
+            assert_eq!(response.opcode(), Opcode::from_u16(resp).unwrap());
+            assert_eq!(request.is_read_only(), req <= 0x0036);
+
+            let envelope = settlement_envelope(req);
+            let mut payload = Vec::new();
+            envelope.encode_into(&mut payload);
+            let envelope_len = payload.len();
+            response.encode_into(&mut payload);
+            let wire = Frame::new(resp, EOS, 7, payload.clone()).encode();
+            let (frame, tail) = Frame::decode(&wire).unwrap();
+            assert!(tail.is_empty());
+            assert_eq!(
+                ResponseBody::decode_memory_lifecycle_response(&frame, request_opcode).unwrap(),
+                (envelope, response)
+            );
+
+            let other_response = if resp == 0x00B8 { 0x00B9 } else { 0x00B8 };
+            let mismatched = Frame::new(other_response, EOS, 7, payload.clone());
+            assert!(matches!(
+                ResponseBody::decode_memory_lifecycle_response(&mismatched, request_opcode),
+                Err(ProtocolError::BadFrame(message)) if message.starts_with("expected reply opcode")
+            ));
+
+            let unassigned = Frame::new(0x0200, EOS, 7, payload);
+            assert!(matches!(
+                ResponseBody::decode_memory_lifecycle_response(&unassigned, request_opcode),
+                Err(ProtocolError::UnknownOpcode(0x0200))
+            ));
+
+            let mut wrong_receipt = Vec::new();
+            settlement_envelope(other_response - 0x80).encode_into(&mut wrong_receipt);
+            wrong_receipt.extend_from_slice(&frame.payload[envelope_len..]);
+            let mismatched = Frame::new(resp, EOS, 7, wrong_receipt);
+            assert!(matches!(
+                ResponseBody::decode_memory_lifecycle_response(&mismatched, request_opcode),
+                Err(ProtocolError::BadFrame(message)) if message.starts_with("expected receipt opcode")
+            ));
+
+            let mut error_envelope = settlement_envelope(req);
+            error_envelope.receipt.outcome = ReceiptOutcome::Refused {
+                code: error_code as u16,
+            };
+            let mut error_payload = Vec::new();
+            error_envelope.encode_into(&mut error_payload);
+            let error_envelope_len = error_payload.len();
+            error.encode_into(&mut error_payload);
+
+            let wire = Frame::new(Opcode::Error.as_u16(), EOS, 7, error_payload).encode();
+            let (frame, tail) = Frame::decode(&wire).unwrap();
+            assert!(tail.is_empty());
+            let (decoded, body) =
+                ResponseBody::decode_memory_lifecycle_response(&frame, request_opcode).unwrap();
+            assert_eq!(decoded, error_envelope);
+            assert_eq!(body, error);
+
+            error_envelope.receipt.op = other_response - 0x80;
+            let mut wrong_receipt = Vec::new();
+            error_envelope.encode_into(&mut wrong_receipt);
+            wrong_receipt.extend_from_slice(&frame.payload[error_envelope_len..]);
+            let mismatched = Frame::new(Opcode::Error.as_u16(), EOS, 7, wrong_receipt);
+            assert!(matches!(
+                ResponseBody::decode_memory_lifecycle_response(&mismatched, request_opcode),
+                Err(ProtocolError::BadFrame(message)) if message.starts_with("expected receipt opcode")
+            ));
+        }
+    }
+
+    #[test]
     fn space_status_wire_contract() {
         use brain_core::nodes::assertion_derivation::SchemaGenerationId;
 
@@ -468,12 +645,16 @@ mod tests {
                 member: u32::MAX,
                 stage: LifecycleStage::StatementVectors,
                 cause: LifecycleFailureCause::RetryExhausted,
+                at_unix_nanos: None,
+                memory_id: None,
             }),
             latest_failure: Some(SpaceStatusFailure {
                 write_lsn: u64::MAX,
                 member: 24,
                 stage: LifecycleStage::LexicalPublication,
                 cause: LifecycleFailureCause::PublicationFailed,
+                at_unix_nanos: None,
+                memory_id: None,
             }),
             schema_rederivation: SchemaRederivationStatus::new(
                 SchemaGenerationId::from_bytes([0xa5; 32]),
@@ -584,6 +765,7 @@ mod tests {
         let lifecycle = |position, state| {
             SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
                 cursor: cursor(position),
+                memory_id: Some(u128::MAX - 1),
                 write_lsn: BIG,
                 member: u32::MAX,
                 attempt: 1,
@@ -659,6 +841,57 @@ mod tests {
         assert_eq!(eos.header.flags_u8(), EOS);
         assert!(eos.payload.is_empty());
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn memories_lifecycle_event_skipped_roundtrip() {
+        use crate::{
+            LifecycleEvent, LifecycleObligation, LifecycleStage, LifecycleState, ResponseBody,
+            SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent,
+        };
+
+        let obligation = LifecycleObligation {
+            stage: LifecycleStage::Extraction,
+            item: [0x22; 16],
+            token: u64::MAX,
+        };
+        let skipped = LifecycleState::Skipped { obligation };
+        assert_eq!(
+            serde_json::to_value(skipped).expect("serialize skipped lifecycle state"),
+            serde_json::json!({ "state": "skipped", "obligation": obligation })
+        );
+
+        let roundtrip = |state| {
+            let body = ResponseBody::SubscribeEvent(SubscriptionEvent::from_journal(
+                SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+                    cursor: SubscriptionCursor {
+                        generation: [0x11; 16],
+                        position: (1 << 53) + 1,
+                    },
+                    memory_id: Some(u128::MAX - 1),
+                    write_lsn: (1 << 53) + 2,
+                    member: 0,
+                    attempt: 1,
+                    state,
+                }),
+            ));
+            let opcode = body.opcode();
+            let wire = Frame::new(opcode.as_u16(), 0, 7, body.encode()).encode();
+            let (frame, rest) = Frame::decode(&wire).expect("decode subscription event frame");
+            assert!(rest.is_empty());
+            assert_eq!(
+                ResponseBody::decode(opcode, &frame.payload).expect("decode subscription event"),
+                body
+            );
+            wire
+        };
+        assert_ne!(
+            roundtrip(skipped),
+            roundtrip(LifecycleState::Completed {
+                obligation,
+                count: 0,
+            })
+        );
     }
 
     fn sample_frame() -> Frame {

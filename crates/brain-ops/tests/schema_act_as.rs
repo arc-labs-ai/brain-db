@@ -151,7 +151,7 @@ fn delegated_schema_ops_with_grant_are_scoped_to_the_tenant() {
         let result = read
             .with_scoped_snapshot(
                 |error| OpError::Internal(error.to_string()),
-                |txn, scope| prepared.read(txn, scope, &keys),
+                |txn, scope| prepared.read(txn, scope, read.identity(), &keys),
             )
             .expect("delegated RECALL can read the system schema in its generation");
         assert!(matches!(

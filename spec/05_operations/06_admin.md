@@ -78,7 +78,7 @@ Specified in this section and **not built**:
 | `ADMIN_PROMOTE_TO_CONSOLIDATED` | No route or opcode |
 | `ADMIN_HEALTH_CHECK`'s detailed report | `/healthz` and `/readyz` answer yes/no; the per-check report below does not exist |
 | Per-space statistics and space routes | The admin plane registers no `/v1/spaces` route; `GET` and `DELETE` answer 404. Spaces are managed on the data plane (§9) |
-| Moving memories, reclassifying memories, and listing tombstones | No operator routes. The closest live paths are `POST /v1/extract/backfill` for re-extraction, and `MEMORY_LIST`, whose `include_tombstoned` flag is honoured at the row level while the timeline index holds no tombstoned rows to surface |
+| Moving and reclassifying memories | No operator routes. Use `MEMORY_LIST` with `state: forgotten` to page the forgotten lifecycle timeline |
 | Token inspection | No operator route |
 
 ## 3. Statistics — `GET /metrics` and the debug snapshot
@@ -266,7 +266,7 @@ Undoes a Soft FORGET within the grace period. It un-tombstones the memory (makin
 
 Fails if:
 - The memory was hard-forgotten (no undo log was written — the data is gone).
-- The grace period has expired (slot reclamation already reaped the undo rows; a post-grace forget is irreversible).
+- The current time is at or after the forget time plus the configured `[memory] forget_grace`, including when reclamation has yet to run.
 
 This is admin-only because it can resurrect data the agent expected to be gone. Compliance-sensitive.
 

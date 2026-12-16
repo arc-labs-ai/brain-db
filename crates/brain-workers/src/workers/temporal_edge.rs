@@ -48,8 +48,9 @@ use brain_core::{
 };
 use brain_metadata::tables::edge::{derived_by, origin, zero_disambiguator, EdgeKey};
 use brain_metadata::tables::memory::{
-    space_timeline_prefix_space, space_timeline_prefix_space_time,
-    MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE, SPACE_TIMELINE_KEY_LEN,
+    space_timeline_created_at, space_timeline_memory_id, space_timeline_prefix_space,
+    space_timeline_prefix_space_time, space_timeline_session_id, MEMORIES_BY_SPACE_TIMELINE_TABLE,
+    MEMORIES_TABLE, SPACE_TIMELINE_KEY_LEN,
 };
 use brain_ops::{
     EventEnvelope, Phase, RealWriterHandle, TemporalEdgeEnqueue, TemporalEdgeMetrics,
@@ -627,12 +628,8 @@ fn lookup_predecessor_in_store(
         }
     };
 
-    // Range scan: from the start of this (namespace, space)'s rows up to
-    // (but not including) the new memory's key. The last entry in that
-    // range is the most recent predecessor. The timeline key is:
-    //   [namespace(4)] [space(16)] [created_at_be(8)] [session(8)] [memory_id(16)]
-    // so a prefix `[namespace(4)] [space(16)] [new_ts_be(8)]` and a `..`
-    // exclusive upper bound is exactly what we want.
+    // Exclude all rows at the new memory's timestamp by ending the scan
+    // at the exclusive time prefix for this namespace and space.
     let lower = space_timeline_prefix_space(namespace_id, space_id.0.into_bytes());
     let upper_24 = space_timeline_prefix_space_time(namespace_id, space_id.0.into_bytes(), new_ts);
 
@@ -657,17 +654,13 @@ fn lookup_predecessor_in_store(
     let Some(last_key_bytes) = last_key else {
         return PredecessorOutcome::Skip(TemporalSkipReason::NoPrev);
     };
-    if last_key_bytes.len() != SPACE_TIMELINE_KEY_LEN {
-        // Corrupt key length — treat as no predecessor.
+    let Ok(last_key) = <&[u8; SPACE_TIMELINE_KEY_LEN]>::try_from(last_key_bytes.as_slice()) else {
         return PredecessorOutcome::Skip(TemporalSkipReason::NoPrev);
-    }
+    };
 
-    // Decode the key (namespace-prefixed layout: ns(4) space(16)
-    // ts(8) session(8) memory_id(16)).
-    let prev_ts = u64::from_be_bytes(last_key_bytes[20..28].try_into().unwrap_or([0; 8]));
-    let prev_session = u64::from_be_bytes(last_key_bytes[28..36].try_into().unwrap_or([0; 8]));
-    let mut prev_mem_bytes = [0u8; 16];
-    prev_mem_bytes.copy_from_slice(&last_key_bytes[36..52]);
+    let prev_ts = space_timeline_created_at(last_key);
+    let prev_session = space_timeline_session_id(last_key);
+    let prev_mem_bytes = space_timeline_memory_id(last_key);
     let prev_id = MemoryId::from_be_bytes(prev_mem_bytes);
 
     // Order check — the range scan is upper-exclusive on the
@@ -710,6 +703,79 @@ fn lookup_predecessor_in_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memories_temporal_predecessor_same_nanos() {
+        use brain_metadata::tables::memory::{space_timeline_key, MemoryMetadata};
+        use brain_metadata::MetadataDb;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::new();
+        let session = SessionId(9);
+        let created_at = 17_000_000_001;
+        let probe_at = created_at + 2;
+
+        let wtxn = db.write_txn().unwrap();
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            let mut timeline = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
+            for slot in [2u64, 1] {
+                let id = MemoryId::from_raw(u128::from(slot));
+                let row = MemoryMetadata::new_active(
+                    id,
+                    namespace,
+                    space,
+                    session,
+                    slot,
+                    1,
+                    None,
+                    brain_core::TrustTier::Observed,
+                    MemoryKind::Episodic,
+                    [0; 16],
+                    1.0,
+                    16,
+                    created_at,
+                );
+                memories.insert(id.to_be_bytes(), row).unwrap();
+                let key = space_timeline_key(
+                    namespace.raw(),
+                    space.0.into_bytes(),
+                    created_at,
+                    session.0,
+                    id.to_be_bytes(),
+                );
+                timeline.insert(key.as_slice(), ()).unwrap();
+            }
+        }
+        wtxn.commit().unwrap();
+
+        let probe = || {
+            lookup_predecessor_in_store(&db, space, session, probe_at, MemoryId::from_raw(3), false)
+        };
+        let PredecessorOutcome::Found(id, timestamp) = probe() else {
+            panic!("expected a predecessor from the two tied memories");
+        };
+        assert_eq!(id, MemoryId::from_raw(2));
+        assert_eq!(timestamp, created_at);
+
+        let wtxn = db.write_txn().unwrap();
+        {
+            let mut timeline = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
+            let malformed = space_timeline_prefix_space_time(
+                namespace.raw(),
+                space.0.into_bytes(),
+                probe_at - 1,
+            );
+            timeline.insert(malformed.as_slice(), ()).unwrap();
+        }
+        wtxn.commit().unwrap();
+        assert!(matches!(
+            probe(),
+            PredecessorOutcome::Skip(TemporalSkipReason::NoPrev)
+        ));
+    }
 
     #[test]
     fn default_knobs_match_constants() {

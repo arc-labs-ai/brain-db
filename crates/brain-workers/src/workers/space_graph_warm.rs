@@ -267,6 +267,7 @@ mod tests {
                 Some(&EmptyArena),
             )
             .expect("retrieve")
+            .items()
             .len()
     }
 

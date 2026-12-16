@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn crc_mismatch_on_header_corruption() {
-        let rec = sample(WalRecordKind::Forget, vec![9; 16]);
+        let rec = sample(WalRecordKind::Link, vec![9; 16]);
         let mut buf = rec.encode();
         // Flip a bit in the timestamp field (offset 16..24).
         buf[20] ^= 0x10;
@@ -432,6 +432,21 @@ mod tests {
             WalRecord::decode_one(&buf),
             Err(WalRecordError::UnknownRecordType(0x7F))
         );
+    }
+
+    #[test]
+    fn memories_retired_lifecycle_wal_kinds() {
+        for tag in [0x02, 0x64] {
+            let mut buf = sample(WalRecordKind::Encode, vec![]).encode();
+            buf[8] = tag;
+            let crc = crc32c::crc32c(&buf[..HEADER_LEN]);
+            buf[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&crc.to_le_bytes());
+
+            assert_eq!(
+                WalRecord::decode_one(&buf),
+                Err(WalRecordError::UnknownRecordType(tag))
+            );
+        }
     }
 
     #[test]
@@ -479,7 +494,7 @@ mod tests {
     #[test]
     fn back_to_back_records_decode_in_sequence() {
         let r1 = sample(WalRecordKind::Encode, vec![1; 10]);
-        let r2 = sample(WalRecordKind::Forget, vec![2; 30]);
+        let r2 = sample(WalRecordKind::Link, vec![2; 30]);
         let r3 = sample(WalRecordKind::CheckpointEnd, vec![]);
         let mut buf = Vec::new();
         r1.encode_into(&mut buf);

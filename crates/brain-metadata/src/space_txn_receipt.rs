@@ -2,21 +2,163 @@
 //!
 //! Receipts live in one generation's records file and are keyed by
 //! transaction id, with `__space_txn_receipts_by_lsn` ordering them by
-//! `lsn | transaction id`. Both tables together hold at most
-//! [`MAX_SPACE_TXN_RECEIPTS`] rows. The records file holds one space, so its
-//! receipts go with the file and no per-space erase reaches them.
+//! `lsn | transaction id`. The store retains at most
+//! [`MAX_SPACE_TXN_RECEIPTS`] transactions. A keyed admin response expires
+//! with the transaction that recorded it. The records file holds one space.
 
-use brain_core::{SpaceId, TxnId};
+use brain_core::{MemoryId, RequestId, SpaceId, TxnId};
 use brain_storage::wal::payload::SpaceTransactionPayload;
 use brain_storage::{wal::Lsn, SpaceIdentity};
 use redb::{
-    ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction,
+    MultimapTableDefinition, ReadTransaction, ReadableTable, ReadableTableMetadata,
+    TableDefinition, WriteTransaction,
 };
 use std::ops::Range;
 
 const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("__space_txn_receipts");
 const ORDER: TableDefinition<&[u8; 24], [u8; 16]> =
     TableDefinition::new("__space_txn_receipts_by_lsn");
+const ADMIN_RECEIPTS: TableDefinition<&[u8; 16], [u8; 57]> =
+    TableDefinition::new("__space_admin_receipts");
+const ADMIN_BY_TRANSACTION: MultimapTableDefinition<&[u8; 16], [u8; 16]> =
+    MultimapTableDefinition::new("__space_admin_receipts_by_transaction");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpaceAdminOperation {
+    Restore,
+    Reextract,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpaceAdminResponse {
+    Restored(MemoryId),
+    AlreadyActive(MemoryId),
+    Queued { memory_id: MemoryId, write_lsn: u64 },
+    AlreadyExtracted { memory_id: MemoryId, write_lsn: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpaceAdminReceiptLookup {
+    Match(SpaceAdminResponse),
+    Mismatch,
+    Absent,
+}
+
+#[cfg(target_os = "linux")]
+impl SpaceAdminResponse {
+    fn encode(self, hash: [u8; 32]) -> [u8; 57] {
+        let (tag, memory, lsn) = match self {
+            Self::Restored(id) => (0, id, 0),
+            Self::AlreadyActive(id) => (1, id, 0),
+            Self::Queued {
+                memory_id,
+                write_lsn,
+            } => (2, memory_id, write_lsn),
+            Self::AlreadyExtracted {
+                memory_id,
+                write_lsn,
+            } => (3, memory_id, write_lsn),
+        };
+        let mut bytes = [0; 57];
+        bytes[0] = tag;
+        bytes[1..33].copy_from_slice(&hash);
+        bytes[33..49].copy_from_slice(&memory.to_be_bytes());
+        bytes[49..].copy_from_slice(&lsn.to_le_bytes());
+        bytes
+    }
+}
+
+fn match_admin_receipt(
+    bytes: [u8; 57],
+    operation: SpaceAdminOperation,
+    hash: [u8; 32],
+) -> Result<SpaceAdminReceiptLookup, SpaceTxnReceiptError> {
+    let memory_id = MemoryId::from_be_bytes(bytes[33..49].try_into().unwrap());
+    let write_lsn = u64::from_le_bytes(bytes[49..].try_into().unwrap());
+    let (stored_op, response) = match bytes[0] {
+        0 if write_lsn == 0 => (
+            SpaceAdminOperation::Restore,
+            SpaceAdminResponse::Restored(memory_id),
+        ),
+        1 if write_lsn == 0 => (
+            SpaceAdminOperation::Restore,
+            SpaceAdminResponse::AlreadyActive(memory_id),
+        ),
+        2 => (
+            SpaceAdminOperation::Reextract,
+            SpaceAdminResponse::Queued {
+                memory_id,
+                write_lsn,
+            },
+        ),
+        3 => (
+            SpaceAdminOperation::Reextract,
+            SpaceAdminResponse::AlreadyExtracted {
+                memory_id,
+                write_lsn,
+            },
+        ),
+        _ => return Err(SpaceTxnReceiptError::InvalidEncoding),
+    };
+    Ok(if operation == stored_op && bytes[1..33] == hash {
+        SpaceAdminReceiptLookup::Match(response)
+    } else {
+        SpaceAdminReceiptLookup::Mismatch
+    })
+}
+
+/// Look up an admin response in the read snapshot of its exact generation.
+pub fn read_space_admin_receipt(
+    txn: &ReadTransaction,
+    key: RequestId,
+    operation: SpaceAdminOperation,
+    hash: [u8; 32],
+) -> Result<SpaceAdminReceiptLookup, SpaceTxnReceiptError> {
+    match txn.open_table(ADMIN_RECEIPTS)?.get(key.0.as_bytes())? {
+        Some(value) => match_admin_receipt(value.value(), operation, hash),
+        None => Ok(SpaceAdminReceiptLookup::Absent),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn admin_receipt_already_applied(
+    txn: &WriteTransaction,
+    key: RequestId,
+    operation: SpaceAdminOperation,
+    hash: [u8; 32],
+) -> Result<bool, SpaceTxnReceiptError> {
+    let table = txn.open_table(ADMIN_RECEIPTS)?;
+    let Some(value) = table.get(key.0.as_bytes())? else {
+        return Ok(false);
+    };
+    match match_admin_receipt(value.value(), operation, hash)? {
+        SpaceAdminReceiptLookup::Match(_) => Ok(true),
+        SpaceAdminReceiptLookup::Mismatch => Err(SpaceTxnReceiptError::Conflict),
+        SpaceAdminReceiptLookup::Absent => Ok(false),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn insert_space_admin_receipt(
+    txn: &WriteTransaction,
+    parent: TxnId,
+    key: RequestId,
+    hash: [u8; 32],
+    response: SpaceAdminResponse,
+) -> Result<(), SpaceTxnReceiptError> {
+    if txn
+        .open_table(RECEIPTS)?
+        .get(parent.0.as_bytes())?
+        .is_some()
+    {
+        txn.open_table(ADMIN_RECEIPTS)?
+            .insert(key.0.as_bytes(), response.encode(hash))?;
+        txn.open_multimap_table(ADMIN_BY_TRANSACTION)?
+            .insert(parent.0.as_bytes(), *key.0.as_bytes())?;
+    }
+    Ok(())
+}
+
 const TAG: [u8; 4] = *b"BTXR";
 const ENCODED_LENGTH: usize = 4 + 16 + 16 + 16 + 16 + 32 + 8 + 8 + 4;
 const NAMESPACE: Range<usize> = 4..20;
@@ -296,11 +438,12 @@ pub fn space_txn_receipt_eviction_floor(
     Ok(Some(Lsn(u64::from_be_bytes(lsn))))
 }
 
-/// Creates the receipt table and its LSN order, so a read transaction finds
-/// both on a store no transaction has reached yet.
+/// Creates the receipt tables and indexes for a new generation.
 pub fn materialize_space_txn_receipts(txn: &WriteTransaction) -> Result<(), redb::TableError> {
     txn.open_table(RECEIPTS)?;
     txn.open_table(ORDER)?;
+    txn.open_table(ADMIN_RECEIPTS)?;
+    txn.open_multimap_table(ADMIN_BY_TRANSACTION)?;
     Ok(())
 }
 
@@ -342,6 +485,11 @@ pub fn insert_space_txn_receipt(
             ordered.remove(&old_order)?;
             drop(ordered);
             transaction.open_table(RECEIPTS)?.remove(&old_transaction)?;
+            let mut index = transaction.open_multimap_table(ADMIN_BY_TRANSACTION)?;
+            let mut admin = transaction.open_table(ADMIN_RECEIPTS)?;
+            for key in index.remove_all(&old_transaction)? {
+                admin.remove(&key?.value())?;
+            }
             ordered = transaction.open_table(ORDER)?;
         }
     }
@@ -371,6 +519,52 @@ mod tests {
             3,
         )
         .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_keyed_admin_receipt_expires_with_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let owner = identity(1, 2);
+        let parent = receipt(owner, 3);
+        let key = RequestId::from([4; 16]);
+        let hash = [0xA5; 32];
+        let response = SpaceAdminResponse::AlreadyExtracted {
+            memory_id: MemoryId::pack(7, 1, 1),
+            write_lsn: 5,
+        };
+        let write = db.write_txn().unwrap();
+        insert_space_txn_receipt(&write, parent).unwrap();
+        insert_space_admin_receipt(&write, parent.transaction_id(), key, hash, response).unwrap();
+        write.commit().unwrap();
+
+        let lookup = || {
+            read_space_admin_receipt(
+                &db.read_txn().unwrap(),
+                key,
+                SpaceAdminOperation::Reextract,
+                hash,
+            )
+            .unwrap()
+        };
+        assert_eq!(lookup(), SpaceAdminReceiptLookup::Match(response));
+
+        let write = db.write_txn().unwrap();
+        for index in 0..MAX_SPACE_TXN_RECEIPTS {
+            let newer = SpaceTxnReceipt::new(
+                owner,
+                TxnId(uuid::Uuid::from_u128(index as u128 + 1)),
+                [0xB2; 32],
+                Lsn(8 + index as u64),
+                100,
+                1,
+            )
+            .unwrap();
+            insert_space_txn_receipt(&write, newer).unwrap();
+        }
+        write.commit().unwrap();
+        assert_eq!(lookup(), SpaceAdminReceiptLookup::Absent);
     }
 
     #[test]

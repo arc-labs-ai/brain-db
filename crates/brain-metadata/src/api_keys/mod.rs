@@ -254,6 +254,25 @@ pub fn api_key_list_for_space(
 // Scope projection helpers
 // ---------------------------------------------------------------------------
 
+/// Stable identifier for an authenticated API key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeyId([u8; 16]);
+
+impl KeyId {
+    #[must_use]
+    pub fn derive(key_hash: &[u8; 32]) -> Self {
+        let derived = blake3::derive_key("brain api key id", key_hash);
+        let mut id = [0; 16];
+        id.copy_from_slice(&derived[..16]);
+        Self(id)
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
 /// Resolved scope a connection inherits from its AUTH credential. The
 /// connection-layer's auth path constructs one of these and stores it
 /// on `ConnPhase::Established`; every subsequent request reads from
@@ -274,6 +293,12 @@ pub struct ResolvedScope {
 }
 
 impl ResolvedScope {
+    /// Identifier of the key that authenticated this scope.
+    #[must_use]
+    pub fn key_id(&self) -> KeyId {
+        KeyId::derive(&self.key_hash)
+    }
+
     /// Build a scope from a key row.
     #[must_use]
     pub fn from_row(row: &ApiKeyRow) -> Self {

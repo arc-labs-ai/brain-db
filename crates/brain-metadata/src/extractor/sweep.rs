@@ -4,6 +4,8 @@
 //! Individual sweepers live in `brain-workers::workers::*` and
 //! call into this module for the metadata-side scan-and-delete.
 
+#[cfg(all(test, not(miri)))]
+use crate::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
 use crate::StatementWriteTransaction;
 use redb::{ReadableTable, WriteTransaction};
 
@@ -21,10 +23,9 @@ use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     confidence_bucket, statement_from_metadata, tombstone_reason, OpenStatementRows,
-    StatementMetadata, STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
-    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
-    STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
-    STATEMENT_CHAIN_TABLE,
+    StatementMetadata, STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
+    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
 };
 
 /// Shared summary returned by every sweeper.
@@ -456,10 +457,11 @@ fn reclaim_one(
                 overflow_memory_ids(wtxn, row.scope(), &stmt.evidence)?
             }
         };
-        {
-            let mut t = wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
+        if !evidence_memory_ids.is_empty() {
+            let mut removed = row.clone();
+            removed.tombstoned = 1;
             for mid in evidence_memory_ids {
-                t.remove(&(ns, ag, mid, id_bytes))?;
+                wtxn.set_statement_evidence(&removed, mid, false)?;
             }
         }
 
@@ -925,6 +927,59 @@ mod reclaim_tests {
         assert_eq!(s.deleted, 0, "within TTL, nothing is tombstoned");
         let rtxn = db.read_txn().unwrap();
         assert!(statement_get(&rtxn, id).unwrap().is_some());
+    }
+
+    #[test]
+    fn memories_count_statements_sweep() {
+        use crate::cascade::statement_cascade_overflow_tests::{
+            assert_statement_counts, count_fixture, statement_row,
+        };
+        use crate::tables::MemoryCounts;
+        use brain_core::SessionId;
+
+        let (_dir, db, identity, memories, id) = count_fixture(10);
+        let row = statement_row(&db, id);
+        let scope = row.scope();
+        let mut replacement = statement_from_metadata(&row).unwrap();
+        replacement.id = StatementId::new();
+        replacement.evidence = EvidenceRef::default();
+        let txn = db.statement_write_txn().unwrap();
+        crate::statement::statement_supersede(
+            &txn,
+            scope,
+            SessionId::DEFAULT,
+            id,
+            &replacement,
+            T0 + 1,
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        assert_statement_counts(&db, identity, &memories, |i| u64::from(i < 10));
+        assert!(
+            MemoryCounts::dirty_memories(&db.read_txn().unwrap(), scope, 1)
+                .unwrap()
+                .is_empty()
+        );
+
+        let txn = db.statement_write_txn().unwrap();
+        let summary = sweep_superseded_statements(&txn, 1, T0 + 2_000_000_000, 10, false).unwrap();
+        txn.commit().unwrap();
+        assert_eq!(summary.deleted, 1);
+        assert_statement_counts(&db, identity, &memories, |_| 0);
+        let txn = db.read_txn().unwrap();
+        assert!(MemoryCounts::dirty_memories(&txn, scope, 1)
+            .unwrap()
+            .is_empty());
+        let evidence = txn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).unwrap();
+        for memory in &memories[..10] {
+            assert!(evidence
+                .get(crate::tables::statement::statement_evidence_key(
+                    &row,
+                    memory.to_be_bytes()
+                ))
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[test]

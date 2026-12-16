@@ -68,6 +68,12 @@ pub enum Opcode {
     MemoryFeedbackResp = 0x00A9,
     EncodeVectorDirectReq = 0x002A,
     EncodeVectorDirectResp = 0x00AA,
+    MemoryGetReq = 0x002B,
+    MemoryGetResp = 0x00AB,
+    SessionGetReq = 0x002C,
+    SessionGetResp = 0x00AC,
+    MemorySimilarReq = 0x002D,
+    MemorySimilarResp = 0x00AD,
 
     // Subscription
     SubscribeReq = 0x0030,
@@ -80,6 +86,18 @@ pub enum Opcode {
     /// Available to every authenticated client; not admin-only.
     GetCapabilitiesReq = 0x0032,
     GetCapabilitiesResp = 0x00B2,
+
+    // Memory lifecycle (0x0035–0x0039 / 0x00B5–0x00B9)
+    MemoryHistoryReq = 0x0035,
+    MemoryHistoryResp = 0x00B5,
+    MemoryRelatedReq = 0x0036,
+    MemoryRelatedResp = 0x00B6,
+    MemorySupersedeReq = 0x0037,
+    MemorySupersedeResp = 0x00B7,
+    RestoreReq = 0x0038,
+    RestoreResp = 0x00B8,
+    ReextractReq = 0x0039,
+    ReextractResp = 0x00B9,
 
     // Transactions
     TxnBegin = 0x0040,
@@ -271,6 +289,19 @@ pub enum Opcode {
 }
 
 impl Opcode {
+    /// Successful reply opcode for a memory lifecycle request.
+    #[must_use]
+    pub const fn memory_lifecycle_reply(self) -> Option<Self> {
+        match self {
+            Self::MemoryHistoryReq => Some(Self::MemoryHistoryResp),
+            Self::MemoryRelatedReq => Some(Self::MemoryRelatedResp),
+            Self::MemorySupersedeReq => Some(Self::MemorySupersedeResp),
+            Self::RestoreReq => Some(Self::RestoreResp),
+            Self::ReextractReq => Some(Self::ReextractResp),
+            _ => None,
+        }
+    }
+
     /// Decode a u16 opcode value. Returns [`ProtocolError::UnknownOpcode`]
     /// for values not assigned in the wire table.
     pub fn from_u16(v: u16) -> Result<Self, ProtocolError> {
@@ -308,6 +339,12 @@ impl Opcode {
             0x00A9 => Self::MemoryFeedbackResp,
             0x002A => Self::EncodeVectorDirectReq,
             0x00AA => Self::EncodeVectorDirectResp,
+            0x002B => Self::MemoryGetReq,
+            0x00AB => Self::MemoryGetResp,
+            0x002C => Self::SessionGetReq,
+            0x00AC => Self::SessionGetResp,
+            0x002D => Self::MemorySimilarReq,
+            0x00AD => Self::MemorySimilarResp,
 
             0x0030 => Self::SubscribeReq,
             0x00B0 => Self::SubscribeEvent,
@@ -315,6 +352,18 @@ impl Opcode {
             0x00B1 => Self::UnsubscribeResp,
             0x0032 => Self::GetCapabilitiesReq,
             0x00B2 => Self::GetCapabilitiesResp,
+
+            // Memory lifecycle (0x0035–0x0039 / 0x00B5–0x00B9)
+            0x0035 => Self::MemoryHistoryReq,
+            0x00B5 => Self::MemoryHistoryResp,
+            0x0036 => Self::MemoryRelatedReq,
+            0x00B6 => Self::MemoryRelatedResp,
+            0x0037 => Self::MemorySupersedeReq,
+            0x00B7 => Self::MemorySupersedeResp,
+            0x0038 => Self::RestoreReq,
+            0x00B8 => Self::RestoreResp,
+            0x0039 => Self::ReextractReq,
+            0x00B9 => Self::ReextractResp,
 
             0x0040 => Self::TxnBegin,
             0x00C0 => Self::TxnBeginResp,
@@ -588,6 +637,12 @@ mod tests {
         (0x00A9, Opcode::MemoryFeedbackResp),
         (0x002A, Opcode::EncodeVectorDirectReq),
         (0x00AA, Opcode::EncodeVectorDirectResp),
+        (0x002B, Opcode::MemoryGetReq),
+        (0x00AB, Opcode::MemoryGetResp),
+        (0x002C, Opcode::SessionGetReq),
+        (0x00AC, Opcode::SessionGetResp),
+        (0x002D, Opcode::MemorySimilarReq),
+        (0x00AD, Opcode::MemorySimilarResp),
         // Subscription
         (0x0030, Opcode::SubscribeReq),
         (0x00B0, Opcode::SubscribeEvent),
@@ -596,6 +651,17 @@ mod tests {
         // Capability introspection
         (0x0032, Opcode::GetCapabilitiesReq),
         (0x00B2, Opcode::GetCapabilitiesResp),
+        // Memory lifecycle (0x0035–0x0039 / 0x00B5–0x00B9)
+        (0x0035, Opcode::MemoryHistoryReq),
+        (0x00B5, Opcode::MemoryHistoryResp),
+        (0x0036, Opcode::MemoryRelatedReq),
+        (0x00B6, Opcode::MemoryRelatedResp),
+        (0x0037, Opcode::MemorySupersedeReq),
+        (0x00B7, Opcode::MemorySupersedeResp),
+        (0x0038, Opcode::RestoreReq),
+        (0x00B8, Opcode::RestoreResp),
+        (0x0039, Opcode::ReextractReq),
+        (0x00B9, Opcode::ReextractResp),
         // Transactions
         (0x0040, Opcode::TxnBegin),
         (0x00C0, Opcode::TxnBeginResp),

@@ -2,15 +2,17 @@
 //!
 //! Covers:
 //! - [`EncodePayload`] — insert memory + text + idempotency + fingerprint + edges
-//! - [`ForgetPayload`] — tombstone (clear ACTIVE + stamp tombstoned_at),
+//! - Grouped [`ForgetPayload`] — tombstone (clear ACTIVE + stamp tombstoned_at),
 //!   drop timeline + dedup fingerprint; hard mode also sets HARD_FORGOTTEN
 //!   and purges text + artifacts and removes the vector pointer
+//! - Grouped [`RestorePayload`] — reactivate a soft-forgotten memory
 //! - [`UpdateKindPayload`] — change a memory's kind
 //! - [`UpdateSessionPayload`] — change a memory's session_id and refile its
 //!   timeline entry under the new session
 //!
-//! Every helper opens its own write txn, applies, calls
-//! `MetadataDb::bump_next_lsn_in_txn`, then commits.
+//! Standalone replay paths own their write transactions and advance the LSN
+//! before committing. Grouped lifecycle members use the group transaction,
+//! which commits state changes, receipts and history together.
 //!
 //! ENCODE copies sealed text and opens its WAL embedding to append a sealed frame.
 //! Each vector produces one frame and a pointer committed with its memory row.
@@ -28,9 +30,13 @@
 //! already made, so replay reproducing them is a skip — one warning, and
 //! the boot completes.
 
+use crate::space_history::{
+    append_history, HistoryChange, HistoryEvent, HistoryLinkKey, HistoryLinkState,
+    HistoryStoreError,
+};
 use crate::StatementWriteTransaction;
 use brain_core::nodes::SourceContext;
-use brain_protocol::envelope::response::{EncodeStageArtifact, EncodeStageRecord};
+use brain_protocol::envelope::response::EncodeStageRecord;
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{
     EncodePayload, ForgetMode, ForgetPayload, RestorePayload, UpdateKindPayload,
@@ -42,25 +48,33 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 #[cfg(target_os = "linux")]
+use crate::cascade::{CascadeHistory, ForgetGrace};
+#[cfg(target_os = "linux")]
 use crate::space_derivation::{admit_memory_write, apply_schema_page};
+use crate::space_derivation::{remove_memory_write_identity, remove_question_publication};
 #[cfg(target_os = "linux")]
 use crate::space_session_index::refile_session_memory;
 #[cfg(target_os = "linux")]
 use crate::space_txn_receipt::{
-    read_space_txn_receipt_for_repair, space_txn_receipt_eviction_floor,
+    admin_receipt_already_applied, insert_space_admin_receipt, read_space_txn_receipt_for_repair,
+    space_txn_receipt_eviction_floor,
+};
+pub use crate::space_txn_receipt::{
+    read_space_admin_receipt, SpaceAdminOperation, SpaceAdminReceiptLookup, SpaceAdminResponse,
 };
 #[cfg(target_os = "linux")]
 use {
     crate::{
         apply_space_derivation_requeue, apply_space_forget_cascade, insert_space_encode_receipt,
-        insert_space_txn_receipt, read_space_encode_receipt, revert_space_forget, LexicalIndexing,
-        PublishedSpaceRecords, SpaceEncodeReceipt, SpaceEncodeReceiptInsert, SpaceForgetTransition,
-        SpacePlacement, SpaceTxnReceipt, SpaceTxnReceiptInsert,
+        insert_space_txn_receipt, read_space_encode_receipt, revert_space_forget,
+        DerivationRequeueOutcome, LexicalIndexing, PublishedSpaceRecords, SpaceEncodeReceipt,
+        SpaceEncodeReceiptInsert, SpaceForgetTransition, SpacePlacement, SpaceTxnReceipt,
+        SpaceTxnReceiptInsert, WriteKey,
     },
     brain_core::{MemoryId, NamespaceId, SessionId, SpaceId},
     brain_storage::{
         wal::payload::{
-            ForgetReason, SpaceEncodePayload, SpaceTransactionOperation,
+            DerivationRequeueSelector, ForgetReason, SpaceEncodePayload, SpaceTransactionOperation,
             SpaceTransactionOperationPayload, SpaceTransactionPayload,
         },
         wal::Lsn,
@@ -84,11 +98,14 @@ use crate::tables::memory::{
     flags, memory_scope_index_put, space_timeline_key, MemoryMetadata, MEMORIES_BY_SCOPE_TABLE,
     MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
 };
-use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
+use crate::tables::memory_artifacts::{ArtifactSection, ArtifactSectionData};
 use crate::tables::memory_payload::{
-    open_source_context, seal_source_context, MemoryKeying, MemoryPayload, MemoryPayloadClass,
-    MemoryPayloadError,
+    decode_scoped_wal_payload, encode_sealed_payload, keying_before_the_row, open_source_context,
+    remove_artifacts, seal_source_context, ArtifactReader, MemoryKeying, MemoryPayload,
+    MemoryPayloadClass, MemoryPayloadError,
 };
+#[cfg(target_os = "linux")]
+use crate::tables::memory_source::{purge_memory_source, MEMORY_SOURCE_TABLE};
 use crate::tables::scope::RowScope;
 use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
 use crate::tables::text::TEXTS_TABLE;
@@ -352,7 +369,13 @@ fn verify_range_transaction(
                         "pending repair ENCODE proof is missing its pinned generation".into(),
                     )
                 })?;
-                verify_transaction_encode(proof, generation, record, fate)?;
+                verify_transaction_encode(
+                    proof,
+                    generation,
+                    record,
+                    fate,
+                    member.expected_predecessor(),
+                )?;
             }
             SpaceTransactionOperationPayload::Link(_)
             | SpaceTransactionOperationPayload::Unlink(_)
@@ -360,13 +383,14 @@ fn verify_range_transaction(
             | SpaceTransactionOperationPayload::Restore(_)
             | SpaceTransactionOperationPayload::Requeue(_)
             | SpaceTransactionOperationPayload::SchemaPage(_)
+            | SpaceTransactionOperationPayload::Backfill(_)
             | SpaceTransactionOperationPayload::ForgetSession { .. }
             | SpaceTransactionOperationPayload::CreateSession { .. }
             | SpaceTransactionOperationPayload::DeleteSession { .. } => {}
         }
     }
 
-    fingerprints.fold(read, identity, namespace, transaction, effects, keys)
+    fingerprints.fold(read, identity, namespace, lsn, transaction, effects, keys)
 }
 
 /// The net effect of WAL transactions folded in LSN order: the last operation
@@ -538,6 +562,7 @@ impl SpaceTransactionEffects {
                 }
                 SpaceTransactionOperationPayload::Requeue(_)
                 | SpaceTransactionOperationPayload::SchemaPage(_)
+                | SpaceTransactionOperationPayload::Backfill(_)
                 | SpaceTransactionOperationPayload::CreateSession { .. }
                 | SpaceTransactionOperationPayload::DeleteSession { .. } => {}
             }
@@ -558,6 +583,86 @@ fn project_space_transaction(
     let mut effects = SpaceTransactionEffects::new(identity, namespace);
     effects.fold(lsn, transaction)?;
     Ok(effects)
+}
+
+#[cfg(target_os = "linux")]
+fn decode_encode_source(
+    body: &EncodePayload,
+    sealed_source: &[u8],
+) -> Result<Option<MemoryPayload>, MetadataSinkError> {
+    if sealed_source.is_empty() {
+        return Ok(None);
+    }
+    let scope = RowScope::new(body.namespace_id, body.space_id);
+    let source = decode_payload_in_scope(sealed_source, scope)?;
+    if matches!(source, MemoryPayload::Subject(_)) != body.subject.is_some() {
+        return Err(MetadataSinkError::Corruption(
+            "sealed ENCODE source does not match the record's subject".into(),
+        ));
+    }
+    Ok(Some(source))
+}
+
+#[cfg(target_os = "linux")]
+fn require_encode_source_match(
+    stored: Option<MemoryPayload>,
+    expected: Option<MemoryPayload>,
+) -> Result<(), MetadataSinkError> {
+    if stored != expected {
+        return Err(MetadataSinkError::Corruption(
+            "scoped ENCODE found conflicting memory source attribution".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn write_encode_source(
+    txn: &redb::WriteTransaction,
+    body: &EncodePayload,
+    sealed_source: &[u8],
+    keys: &dyn SubjectDataKeys,
+    repeat: bool,
+) -> Result<(), MetadataSinkError> {
+    let source = decode_encode_source(body, sealed_source)?;
+    let id = body.memory_id.to_be_bytes();
+    let mut table = txn.open_table(MEMORY_SOURCE_TABLE).map_err(transient)?;
+    let stored = table.get(id).map_err(transient)?.map(|row| row.value());
+    if repeat {
+        return require_encode_source_match(stored, source);
+    }
+    if stored.is_some() {
+        return Err(MetadataSinkError::Corruption(
+            "scoped ENCODE found conflicting memory source attribution".into(),
+        ));
+    }
+    if let Some(source) = source {
+        let scope = RowScope::new(body.namespace_id, body.space_id);
+        let subject = body
+            .subject
+            .map(|bytes| crate::tables::memory::MemorySubject::new(SubjectId::from_bytes(bytes)))
+            .transpose()
+            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+        let keying = keying_before_the_row(scope, body.memory_id, subject)
+            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+        let plaintext = crate::tables::memory_payload::open(
+            Some(keys),
+            &keying,
+            MemoryPayloadClass::Source,
+            &source,
+        )
+        .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+        let mut bytes = plaintext.as_slice();
+        ciborium::de::from_reader::<brain_protocol::ops::memory::MemorySourceWire, _>(&mut bytes)
+            .map_err(|_| MetadataSinkError::Corruption("invalid ENCODE source attribution".into()))?;
+        if !bytes.is_empty() {
+            return Err(MetadataSinkError::Corruption(
+                "trailing bytes in ENCODE source attribution".into(),
+            ));
+        }
+        table.insert(id, source).map_err(transient)?;
+    }
+    Ok(())
 }
 
 fn space_encode_memory_row(
@@ -652,6 +757,7 @@ fn verify_transaction_encode(
     generation: &PinnedSpaceGeneration,
     record: &SpaceEncodePayload,
     fate: EncodeFate,
+    predecessor: Option<MemoryId>,
 ) -> Result<(), MetadataSinkError> {
     let TransactionProof {
         read,
@@ -694,6 +800,7 @@ fn verify_transaction_encode(
             && row.salience_initial == expected_row.salience_initial
             && row.embedding_model_fp == expected_row.embedding_model_fp
             && row.encoded_at_lsn == expected_row.encoded_at_lsn
+            && row.supersedes() == predecessor
             && encode_lifecycle_matches(row, forgotten)
     });
     if receipt != Some(expected) {
@@ -707,7 +814,15 @@ fn verify_transaction_encode(
         ));
     }
     let row = row.expect("row match checked above");
-    let scope = crate::tables::scope::RowScope::new(namespace, identity.space());
+    let scope = RowScope::new(namespace, identity.space());
+    if let Some(predecessor) = predecessor {
+        require_successor(
+            &read.open_table(MEMORIES_TABLE).map_err(transient)?,
+            scope,
+            predecessor,
+            body.memory_id,
+        )?;
+    }
     let id = body.memory_id.to_be_bytes();
     let timeline_key = space_timeline_key(
         expected_row.namespace_id,
@@ -729,6 +844,14 @@ fn verify_transaction_encode(
         ));
     }
     if !erased {
+        let source = decode_encode_source(body, record.sealed_source())?;
+        let stored = read
+            .open_table(MEMORY_SOURCE_TABLE)
+            .map_err(transient)?
+            .get(id)
+            .map_err(transient)?
+            .map(|row| row.value());
+        require_encode_source_match(stored, source)?;
         let key = keys.ok_or_else(|| {
             MetadataSinkError::Corruption(
                 "pending repair ENCODE proof is missing its scoped payload key".into(),
@@ -755,20 +878,19 @@ fn verify_transaction_encode(
                 "pending repair requires the exact committed ENCODE text payload".into(),
             ));
         }
-        let artifact = crate::tables::memory_payload::ArtifactReader::open(read, Some(key), scope)
-            .and_then(|reader| reader.get(body.memory_id))
-            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?
-            .ok_or_else(|| {
-                MetadataSinkError::Corruption(
-                    "pending repair requires the committed ENCODE artifact".into(),
-                )
-            })?;
-        let artifact: EncodeStageArtifact = serde_json::from_slice(artifact.as_slice())
+        let reader = ArtifactReader::open(read, Some(key), scope)
+            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+        let record = reader
+            .section(body.memory_id, ArtifactSection::Record, 1)
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
         let text = encode_text(&expected_text, body.text_len)?;
         let source =
             open_encode_source_context(Some(key), &keying, row.sealed_source_context(), text)?;
-        if artifact.record.as_ref() != Some(&encode_stage_record(body, &row, source.as_ref())) {
+        if !matches!(
+            record.map(|page| page.data),
+            Some(ArtifactSectionData::Record(Some(record)))
+                if record == encode_stage_record(body, &row, source.as_ref())
+        ) {
             return Err(MetadataSinkError::Corruption(
                 "pending repair requires the WAL-derived ENCODE artifact record".into(),
             ));
@@ -1007,22 +1129,26 @@ impl FingerprintChange {
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct FingerprintLedger {
+    superseded: HashSet<MemoryId>,
     memory_keys: HashMap<MemoryId, [u8; 64]>,
     expected: HashMap<[u8; 64], Option<FingerprintEntry>>,
 }
 
 #[cfg(target_os = "linux")]
 impl FingerprintLedger {
+    #[allow(clippy::too_many_arguments)]
     fn fold(
         &mut self,
         read: &redb::ReadTransaction,
         identity: brain_storage::SpaceIdentity,
         namespace: NamespaceId,
+        lsn: Lsn,
         transaction: &SpaceTransactionPayload,
         effects: &SpaceTransactionEffects,
         keys: Option<&dyn SubjectDataKeys>,
     ) -> Result<(), MetadataSinkError> {
         let Self {
+            superseded,
             memory_keys,
             expected,
         } = self;
@@ -1030,6 +1156,24 @@ impl FingerprintLedger {
         for member in transaction.members() {
             match member.payload() {
                 SpaceTransactionOperationPayload::Encode(record) => {
+                    if let Some(id) = member.expected_predecessor() {
+                        let previous = load_predecessor(
+                            &rows,
+                            RowScope::new(namespace, identity.space()),
+                            id,
+                        )?;
+                        superseded.insert(id);
+                        memory_keys.remove(&id);
+                        if let Some(change) = FingerprintChange::forget(&previous) {
+                            let current = match expected.get(&change.key) {
+                                Some(entry) => *entry,
+                                None => final_entry(read, &change.key)?,
+                            };
+                            if FingerprintChange::removes(current.as_ref(), id) {
+                                expected.insert(change.key, None);
+                            }
+                        }
+                    }
                     let body = record
                         .body_for(identity, namespace)
                         .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
@@ -1158,8 +1302,18 @@ impl FingerprintLedger {
                             "pending repair fingerprint RESTORE row has the wrong owner".into(),
                         ));
                     }
-                    if row.flags & flags::HARD_FORGOTTEN != 0 {
+                    if row.is_hard_forgotten() || superseded.contains(&payload.memory_id) {
                         continue;
+                    }
+                    if let Some(successor) = row.superseded_by() {
+                        let successor = load_predecessor(
+                            &rows,
+                            RowScope::new(namespace, identity.space()),
+                            successor,
+                        )?;
+                        if successor.encoded_at_lsn < lsn.raw() {
+                            continue;
+                        }
                     }
                     let Some(digest) = row.content_hash else {
                         continue;
@@ -1215,6 +1369,7 @@ impl FingerprintLedger {
                 | SpaceTransactionOperationPayload::Unlink(_)
                 | SpaceTransactionOperationPayload::Requeue(_)
                 | SpaceTransactionOperationPayload::SchemaPage(_)
+                | SpaceTransactionOperationPayload::Backfill(_)
                 | SpaceTransactionOperationPayload::CreateSession { .. }
                 | SpaceTransactionOperationPayload::DeleteSession { .. } => {}
             }
@@ -1327,7 +1482,9 @@ fn verify_transaction_forgets(
                 .map_err(transient)?
                 .is_some()
                 || table_has_memory_key(read, TEXTS_TABLE, &key)?
-                || table_has_memory_key(read, MEMORY_ARTIFACTS_TABLE, &key)?
+                || ArtifactReader::open(read, None, RowScope::new(namespace, identity.space()))
+                    .and_then(|reader| reader.present(*memory_id))
+                    .map_err(transient)?
             {
                 return Err(MetadataSinkError::Corruption(
                     "pending repair requires hard-FORGET payload erasure".into(),
@@ -1562,35 +1719,6 @@ pub fn vector_to_plaintext(vector: &[f32]) -> Vec<u8> {
     bytes
 }
 
-/// A WAL payload and the scope its producer sealed it under.
-///
-/// The scope remains readable when authentication refuses a relocated payload.
-/// It must agree with the replayed record before any payload is reconstructed.
-/// The ciphertext also authenticates this scope through its associated data.
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-struct ScopedWalPayload {
-    namespace_id: u32,
-    space_id_bytes: [u8; 16],
-    payload: MemoryPayload,
-}
-
-/// A sealed payload and its sealing scope as the WAL carries them.
-///
-/// The WAL layer treats these bytes as opaque and links no cryptographic
-/// implementation; this is the one place that renders them, so the producer
-/// and replay share an encoding by construction rather than by convention.
-#[must_use]
-pub fn encode_sealed_payload(scope: RowScope, payload: &MemoryPayload) -> Vec<u8> {
-    let stored = ScopedWalPayload {
-        namespace_id: scope.namespace_id,
-        space_id_bytes: scope.space_id_bytes,
-        payload: payload.clone(),
-    };
-    rkyv::to_bytes::<rkyv::rancor::Error>(&stored)
-        .expect("ScopedWalPayload is rkyv-serializable")
-        .into_vec()
-}
-
 /// The sealed payload a WAL record carries.
 ///
 /// # Errors
@@ -1598,14 +1726,7 @@ pub fn encode_sealed_payload(scope: RowScope, payload: &MemoryPayload) -> Vec<u8
 /// — which, inside a CRC-checked WAL record, is corruption and not a wrong
 /// key.
 pub fn decode_sealed_payload(bytes: &[u8]) -> Result<MemoryPayload, MemoryPayloadError> {
-    Ok(decode_scoped_wal_payload(bytes)?.payload)
-}
-
-fn decode_scoped_wal_payload(bytes: &[u8]) -> Result<ScopedWalPayload, MemoryPayloadError> {
-    let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
-    buf.extend_from_slice(bytes);
-    rkyv::from_bytes::<ScopedWalPayload, rkyv::rancor::Error>(&buf)
-        .map_err(|_| MemoryPayloadError::Unreadable)
+    Ok(decode_scoped_wal_payload(bytes)?.1)
 }
 
 /// Refuse another scope's payload before copying or opening it for reconstruction.
@@ -1613,50 +1734,19 @@ fn decode_payload_in_scope(
     bytes: &[u8],
     scope: RowScope,
 ) -> Result<MemoryPayload, MetadataSinkError> {
-    let stored = decode_scoped_wal_payload(bytes)
+    let (stored_scope, payload) = decode_scoped_wal_payload(bytes)
         .map_err(|e| MetadataSinkError::Corruption(format!("sealed WAL payload: {e}")))?;
-    if stored.namespace_id != scope.namespace_id || stored.space_id_bytes != scope.space_id_bytes {
+    if stored_scope != scope {
         return Err(MetadataSinkError::ScopeMismatch(format!(
             "payload sealed for namespace {} space {:02x?}; \
              replay names namespace {} space {:02x?}",
-            stored.namespace_id, stored.space_id_bytes, scope.namespace_id, scope.space_id_bytes,
+            stored_scope.namespace_id,
+            stored_scope.space_id_bytes,
+            scope.namespace_id,
+            scope.space_id_bytes,
         )));
     }
-    Ok(stored.payload)
-}
-
-/// The keying a memory's payloads seal under, before the memory row exists.
-///
-/// [`MemoryKeying::of_row`] is the one place the associated data is rendered,
-/// and it reads exactly four things off a row: the namespace, the space, the
-/// memory id and the subject column. So the row this builds carries those
-/// four and leaves everything else at a placeholder — the timestamps are
-/// deliberately outside the binding, and nothing else reaches it.
-///
-/// It exists because the encode path seals BEFORE it writes the row, and the
-/// seal must bind the row the write is about to commit. A second rendering of
-/// the binding here instead would be a second place for it to drift.
-fn keying_before_the_row(
-    scope: RowScope,
-    memory_id: brain_core::MemoryId,
-    subject: Option<crate::tables::memory::MemorySubject>,
-) -> Result<MemoryKeying, MemoryPayloadError> {
-    let row = MemoryMetadata::new_active(
-        memory_id,
-        brain_core::NamespaceId::from(scope.namespace_id),
-        brain_core::SpaceId::from(scope.space_id_bytes),
-        brain_core::SessionId(0),
-        memory_id.slot(),
-        memory_id.version(),
-        subject,
-        brain_core::TrustTier::Asserted,
-        brain_core::MemoryKind::Episodic,
-        [0u8; 16],
-        0.0,
-        0,
-        0,
-    );
-    MemoryKeying::of_row(scope, &row)
+    Ok(payload)
 }
 
 /// Seal source context under the same scope and subject as its utterance.
@@ -1834,6 +1924,15 @@ impl PublishedSpaceRecords {
         let txn = db.write_txn().map_err(transient)?;
         self.require_encode_owner(db, &txn, namespace, active)?;
         let receipt = self.write_space_encode(db, &txn, namespace, lsn, record, keys, lexical)?;
+        append_history(
+            &txn,
+            receipt.memory_id(),
+            receipt.ingested_at(),
+            lsn.raw(),
+            &[memory_history_event(HistoryChange::Stored)],
+            db.history_retention(),
+        )
+        .map_err(history_replay_error)?;
         txn.commit().map_err(transient)?;
         Ok(receipt)
     }
@@ -1890,7 +1989,10 @@ impl PublishedSpaceRecords {
             }
         };
         match (status, row_exists) {
-            (SpaceEncodeReceiptInsert::ExactRepeat, true) => return Ok(receipt),
+            (SpaceEncodeReceiptInsert::ExactRepeat, true) => {
+                write_encode_source(txn, body, record.sealed_source(), keys, true)?;
+                return Ok(receipt);
+            }
             (SpaceEncodeReceiptInsert::Inserted, false) => {}
             _ => {
                 return Err(MetadataSinkError::Corruption(
@@ -1898,13 +2000,16 @@ impl PublishedSpaceRecords {
                 ))
             }
         }
-        admit_memory_write(txn, body.memory_id, lsn, 0).map_err(transient)?;
+        write_encode_source(txn, body, record.sealed_source(), keys, false)?;
+        admit_memory_write(txn, body.memory_id, lsn, 0, body.created_at_unix_nanos)
+            .map_err(transient)?;
         db.apply_new_encode(
             txn,
             lsn.raw(),
             body.created_at_unix_nanos,
             body,
             EncodeTarget::Published(self.generation(), keys, lexical),
+            None,
         )?;
         refile_session_memory(txn, body.memory_id).map_err(transient)?;
         db.bump_next_lsn_in_txn(txn, lsn.raw())?;
@@ -1927,10 +2032,11 @@ impl PublishedSpaceRecords {
         self.commit_space_transaction(db, namespace, active, lsn, transaction, Some(keys), None)
     }
 
-    /// As [`Self::commit_space_transaction_with_keys`], filing each new
-    /// ENCODE member's text under `lexical` in the transaction that commits
-    /// its row. FORGET members remove their memory's postings whether or not
-    /// `lexical` is supplied. A replayed transaction touches no postings.
+    /// As [`Self::commit_space_transaction_with_keys`], filing postings for
+    /// new ENCODE and eligible RESTORE members under `lexical` in the same
+    /// transaction as their rows. FORGET and replacement members retire the
+    /// affected memory's postings without a term key. A replayed transaction
+    /// touches no postings.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_space_transaction_indexed(
         &self,
@@ -1983,6 +2089,7 @@ impl PublishedSpaceRecords {
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
         let mut receipts = Vec::with_capacity(transaction.operations().len());
         if commit_status == SpaceTxnReceiptInsert::Inserted {
+            let mut history = HashMap::<MemoryId, Vec<HistoryEvent>>::new();
             for (ordinal, member) in (0u32..).zip(transaction.members()) {
                 match member.payload() {
                     SpaceTransactionOperationPayload::Encode(record) => {
@@ -2021,10 +2128,19 @@ impl PublishedSpaceRecords {
                                     || row.space_id_bytes != <[u8; 16]>::from(identity.space())
                                     || row.encoded_at_lsn != lsn.raw()
                                     || row.ingested_at != body.created_at_unix_nanos
+                                    || row.supersedes() != member.expected_predecessor()
                                 {
                                     return Err(MetadataSinkError::Corruption(
                                         "space transaction found a conflicting memory row".into(),
                                     ));
+                                }
+                                if let Some(predecessor) = member.expected_predecessor() {
+                                    require_successor(
+                                        &rows,
+                                        RowScope::new(namespace, identity.space()),
+                                        predecessor,
+                                        body.memory_id,
+                                    )?;
                                 }
                                 true
                             } else {
@@ -2032,18 +2148,52 @@ impl PublishedSpaceRecords {
                             }
                         };
                         match (status, row_exists) {
-                            (SpaceEncodeReceiptInsert::ExactRepeat, true) => receipts.push(receipt),
+                            (SpaceEncodeReceiptInsert::ExactRepeat, true) => {
+                                write_encode_source(
+                                    &txn,
+                                    body,
+                                    record.sealed_source(),
+                                    keys,
+                                    true,
+                                )?;
+                                receipts.push(receipt);
+                            }
                             (SpaceEncodeReceiptInsert::Inserted, false) => {
-                                admit_memory_write(&txn, body.memory_id, lsn, ordinal)
-                                    .map_err(transient)?;
+                                write_encode_source(
+                                    &txn,
+                                    body,
+                                    record.sealed_source(),
+                                    keys,
+                                    false,
+                                )?;
+                                admit_memory_write(
+                                    &txn,
+                                    body.memory_id,
+                                    lsn,
+                                    ordinal,
+                                    body.created_at_unix_nanos,
+                                )
+                                .map_err(transient)?;
                                 db.apply_new_encode(
                                     &txn,
                                     lsn.raw(),
                                     body.created_at_unix_nanos,
                                     body,
                                     EncodeTarget::Published(self.generation(), keys, lexical),
+                                    member.expected_predecessor(),
                                 )?;
+                                if let Some(predecessor) = member.expected_predecessor() {
+                                    history.entry(predecessor).or_default().push(HistoryEvent {
+                                        change: HistoryChange::Superseded,
+                                        by_memory: Some(body.memory_id),
+                                        actor: None,
+                                    });
+                                }
                                 refile_session_memory(&txn, body.memory_id).map_err(transient)?;
+                                history
+                                    .entry(body.memory_id)
+                                    .or_default()
+                                    .push(memory_history_event(HistoryChange::Stored));
                                 receipts.push(receipt);
                             }
                             _ => {
@@ -2060,7 +2210,14 @@ impl PublishedSpaceRecords {
                             member.timestamp_ns(),
                             payload,
                         )?;
-                        cascade_space_forget(&txn, payload, prior, member.timestamp_ns())?;
+                        let events = cascade_space_forget(
+                            &txn,
+                            payload,
+                            prior,
+                            member.timestamp_ns(),
+                            db.forget_grace(),
+                        )?;
+                        merge_cascade_history(&mut history, events);
                     }
                     SpaceTransactionOperationPayload::CreateSession {
                         namespace_id,
@@ -2115,20 +2272,41 @@ impl PublishedSpaceRecords {
                             mode: *mode,
                             memories,
                         }
-                        .apply(db, &txn, lsn.raw(), member)?;
+                        .apply(
+                            db,
+                            &txn,
+                            lsn.raw(),
+                            member,
+                            &mut history,
+                        )?;
                     }
                     SpaceTransactionOperationPayload::Restore(payload) => {
+                        if admin_receipt_already_applied(
+                            &txn,
+                            member.request_id(),
+                            SpaceAdminOperation::Restore,
+                            member.request_hash(),
+                        )
+                        .map_err(admin_receipt_error)?
+                        {
+                            continue;
+                        }
                         let restored = MetadataDb::apply_restore_in_txn(
                             &txn,
                             lsn.raw(),
                             member.timestamp_ns(),
                             payload,
                             true,
+                            keys.zip(lexical),
                         )?;
                         refile_session_memory(&txn, payload.memory_id).map_err(transient)?;
                         if restored {
                             let scope = restore_scope(payload);
-                            revert_space_forget(
+                            history
+                                .entry(payload.memory_id)
+                                .or_default()
+                                .push(memory_history_event(HistoryChange::Restored));
+                            let reverted = revert_space_forget(
                                 &txn,
                                 scope,
                                 payload.memory_id,
@@ -2148,16 +2326,41 @@ impl PublishedSpaceRecords {
                                 payload.memory_id,
                             )
                             .map_err(source_cleanup_error)?;
+                            merge_cascade_history(&mut history, reverted.history_events);
+                        }
+                        let response = if restored {
+                            Some(SpaceAdminResponse::Restored(payload.memory_id))
+                        } else {
+                            let rows = txn.open_table(MEMORIES_TABLE).map_err(transient)?;
+                            let active = rows
+                                .get(payload.memory_id.to_be_bytes())
+                                .map_err(transient)?
+                                .filter(|row| {
+                                    let row = row.value();
+                                    RowScope::from_bytes(row.namespace_id, row.space_id_bytes)
+                                        == restore_scope(payload)
+                                        && row.flags & (flags::ACTIVE | flags::HARD_FORGOTTEN)
+                                            == flags::ACTIVE
+                                })
+                                .is_some();
+                            active.then_some(SpaceAdminResponse::AlreadyActive(payload.memory_id))
+                        };
+                        if let Some(response) = response {
+                            insert_space_admin_receipt(
+                                &txn,
+                                transaction.transaction_id(),
+                                member.request_id(),
+                                member.request_hash(),
+                                response,
+                            )
+                            .map_err(admin_receipt_error)?;
                         }
                     }
-                    SpaceTransactionOperationPayload::Requeue(payload) => {
-                        apply_space_derivation_requeue(
+                    SpaceTransactionOperationPayload::Backfill(payload) => {
+                        MetadataDb::apply_backfill(
                             &txn,
-                            RowScope::from_bytes(
-                                payload.namespace_id.raw(),
-                                <[u8; 16]>::from(payload.space_id),
-                            ),
-                            payload.selector,
+                            RowScope::new(namespace, identity.space()),
+                            payload,
                             member.timestamp_ns(),
                         )
                         .map_err(transient)?;
@@ -2166,21 +2369,106 @@ impl PublishedSpaceRecords {
                         apply_schema_page(&txn, page, member.timestamp_ns())
                             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
                     }
+                    SpaceTransactionOperationPayload::Requeue(payload) => {
+                        let scope = RowScope::new(namespace, identity.space());
+                        match payload.selector {
+                            DerivationRequeueSelector::Memory(memory) => {
+                                if admin_receipt_already_applied(
+                                    &txn,
+                                    member.request_id(),
+                                    SpaceAdminOperation::Reextract,
+                                    member.request_hash(),
+                                )
+                                .map_err(admin_receipt_error)?
+                                {
+                                    continue;
+                                }
+                                let outcome = MetadataDb::apply_positioned_reextract(
+                                    &txn,
+                                    scope,
+                                    memory,
+                                    WriteKey::new(lsn.raw(), ordinal),
+                                    member.timestamp_ns(),
+                                )
+                                .map_err(transient)?;
+                                if let DerivationRequeueOutcome::Selected(selected) = outcome {
+                                    if let Some(response) = selected
+                                        .memory()
+                                        .and_then(|outcome| outcome.admin_response(memory))
+                                    {
+                                        insert_space_admin_receipt(
+                                            &txn,
+                                            transaction.transaction_id(),
+                                            member.request_id(),
+                                            member.request_hash(),
+                                            response,
+                                        )
+                                        .map_err(admin_receipt_error)?;
+                                    }
+                                    for queued in selected.newly_queued {
+                                        history
+                                            .entry(queued)
+                                            .or_default()
+                                            .push(memory_history_event(HistoryChange::Reextracted));
+                                    }
+                                }
+                            }
+                            DerivationRequeueSelector::All
+                            | DerivationRequeueSelector::CreatedSince { .. } => {
+                                apply_space_derivation_requeue(
+                                    &txn,
+                                    scope,
+                                    payload.selector,
+                                    member.timestamp_ns(),
+                                )
+                                .map_err(transient)?;
+                            }
+                        }
+                    }
                     SpaceTransactionOperationPayload::Link(payload) => {
                         MetadataDb::apply_space_transaction_link(
                             &txn,
+                            identity,
                             member.timestamp_ns(),
                             payload,
+                            &mut history,
                         )?;
                     }
                     SpaceTransactionOperationPayload::Unlink(payload) => {
-                        MetadataDb::apply_space_transaction_unlink(&txn, payload)?;
+                        MetadataDb::apply_space_transaction_unlink(
+                            &txn,
+                            identity,
+                            payload,
+                            &mut history,
+                        )?;
                     }
                 }
+            }
+            for (memory, events) in history {
+                append_history(
+                    &txn,
+                    memory,
+                    transaction.committed_at_unix_nanos(),
+                    lsn.raw(),
+                    &events,
+                    txn.history_retention(),
+                )
+                .map_err(history_replay_error)?;
             }
         } else {
             for member in transaction.members() {
                 if let SpaceTransactionOperationPayload::Encode(record) = member.payload() {
+                    let body = record
+                        .body_for(identity, namespace)
+                        .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
+                    let source = decode_encode_source(body, record.sealed_source())?;
+                    let stored = txn
+                        .open_table(MEMORY_SOURCE_TABLE)
+                        .map_err(transient)?
+                        .get(body.memory_id.to_be_bytes())
+                        .map_err(transient)?
+                        .map(|row| row.value());
+                    require_encode_source_match(stored, source)?;
                     let expected = SpaceEncodeReceipt::from_payload(namespace, lsn, record)
                         .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
                     receipts.push(expected);
@@ -2190,6 +2478,26 @@ impl PublishedSpaceRecords {
         db.bump_next_lsn_in_txn(&txn, lsn.raw())?;
         txn.commit().map_err(transient)?;
         Ok(receipts)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn admin_receipt_error(error: crate::SpaceTxnReceiptError) -> MetadataSinkError {
+    match error {
+        crate::SpaceTxnReceiptError::Table(_) | crate::SpaceTxnReceiptError::Storage(_) => {
+            transient(error)
+        }
+        _ => MetadataSinkError::Corruption(error.to_string()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn merge_cascade_history(
+    history: &mut HashMap<MemoryId, Vec<HistoryEvent>>,
+    cascade: CascadeHistory,
+) {
+    for (memory, events) in cascade {
+        history.entry(memory).or_default().extend(events);
     }
 }
 
@@ -2207,19 +2515,17 @@ struct SessionForget<'a> {
 #[cfg(target_os = "linux")]
 impl SessionForget<'_> {
     /// Forgets each listed memory that is active in `txn` and belongs to the
-    /// session in this space, with its FORGET cascade, and answers the
-    /// memories it forgot in list order. Any other listed memory is left as
-    /// it is. The member's request is answered by the transaction receipt,
-    /// not by a per-memory entry.
+    /// session in this space, collecting its FORGET and cascade events in
+    /// member order. The transaction receipt answers the member request.
     fn apply(
         self,
         db: &MetadataDb,
         txn: &StatementWriteTransaction,
         lsn: u64,
         member: &SpaceTransactionOperation,
-    ) -> Result<Vec<MemoryId>, MetadataSinkError> {
+        history: &mut HashMap<MemoryId, Vec<HistoryEvent>>,
+    ) -> Result<(), MetadataSinkError> {
         let timestamp_ns = member.timestamp_ns();
-        let mut forgotten = Vec::with_capacity(self.memories.len());
         for &memory_id in self.memories {
             if !self.selects(txn, memory_id)? {
                 continue;
@@ -2233,10 +2539,11 @@ impl SessionForget<'_> {
                 reason: ForgetReason::ClientRequest,
             };
             let prior = db.forget_memory_in_txn(txn, lsn, timestamp_ns, &forget)?;
-            cascade_space_forget(txn, &forget, prior, timestamp_ns)?;
-            forgotten.push(memory_id);
+            let events =
+                cascade_space_forget(txn, &forget, prior, timestamp_ns, db.forget_grace())?;
+            merge_cascade_history(history, events);
         }
-        Ok(forgotten)
+        Ok(())
     }
 
     /// Whether `memory_id` is an active memory of the session in this space.
@@ -2261,16 +2568,18 @@ impl SessionForget<'_> {
 }
 
 /// Files a forgotten memory's session entry by its new state and runs the
-/// FORGET cascade its transition calls for, in the FORGET's transaction.
+/// FORGET cascade in the same transaction. Returns history events for the
+/// caller to append at the committing WAL position.
 #[cfg(target_os = "linux")]
 pub fn cascade_space_forget(
     txn: &StatementWriteTransaction,
     payload: &ForgetPayload,
     prior: SpaceMemoryState,
     timestamp_ns: u64,
-) -> Result<(), MetadataSinkError> {
+    grace: ForgetGrace,
+) -> Result<CascadeHistory, MetadataSinkError> {
     if prior == SpaceMemoryState::Absent {
-        return Ok(());
+        return Ok(CascadeHistory::new());
     }
     let scope = forget_scope(payload);
     let hard = payload.mode == ForgetMode::Hard;
@@ -2303,13 +2612,30 @@ pub fn cascade_space_forget(
         crate::space_occurrence::forget(txn, payload.memory_id, hard)
             .map_err(source_cleanup_error)?;
     }
+    let mut history = CascadeHistory::new();
     if let Some(transition) = SpaceForgetTransition::of(prior, hard) {
-        apply_source_forget(txn, scope, payload.memory_id, transition, timestamp_ns)?;
+        let mut cascade = apply_source_forget(
+            txn,
+            scope,
+            payload.memory_id,
+            transition,
+            timestamp_ns,
+            grace,
+        )?;
+        cascade
+            .history_events
+            .entry(payload.memory_id)
+            .or_default()
+            .insert(
+                0,
+                memory_history_event(HistoryChange::Forgotten(payload.mode.into())),
+            );
+        history = cascade.history_events;
     }
     if hard {
         erase_source_derivation(txn, scope, payload.memory_id)?;
     }
-    Ok(())
+    Ok(history)
 }
 
 #[cfg(target_os = "linux")]
@@ -2320,13 +2646,14 @@ fn apply_source_forget(
     source: MemoryId,
     transition: SpaceForgetTransition,
     timestamp_ns: u64,
-) -> Result<(), MetadataSinkError> {
-    apply_space_forget_cascade(txn, scope, source, transition, timestamp_ns)
-        .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-    Ok(())
+    grace: ForgetGrace,
+) -> Result<crate::SpaceForgetCascade, MetadataSinkError> {
+    apply_space_forget_cascade(txn, scope, source, transition, timestamp_ns, grace)
+        .map_err(|error| MetadataSinkError::Corruption(error.to_string()))
 }
 
 /// Permanently retire a source and its projections in its owner's mutation.
+/// A hard retirement writes no undo, so no grace period applies.
 #[cfg(target_os = "linux")]
 pub fn purge_source_derivation(
     txn: &StatementWriteTransaction,
@@ -2344,7 +2671,14 @@ pub fn purge_source_derivation(
         } else {
             SpaceForgetTransition::HardFromSoft
         };
-        apply_source_forget(txn, scope, source, transition, timestamp_ns)?;
+        apply_source_forget(
+            txn,
+            scope,
+            source,
+            transition,
+            timestamp_ns,
+            ForgetGrace::DEFAULT,
+        )?;
     }
     erase_source_derivation(txn, scope, source)
 }
@@ -2383,30 +2717,17 @@ fn records_generation(
     txn: &redb::WriteTransaction,
     scope: RowScope,
 ) -> Result<Option<brain_storage::SpaceIdentity>, MetadataSinkError> {
-    let owners = txn
-        .open_table(crate::db::SPACE_RECORDS_OWNER_TABLE)
-        .map_err(transient)?;
-    let Some(owner) = owners.get("generation").map_err(transient)? else {
+    let Some(identity) = crate::PublishedSpaceRecords::read_records_owner(txn)
+        .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?
+    else {
         return Ok(None);
     };
-    let (fields, tail) = owner.value().as_chunks::<16>();
-    let ([namespace, space, generation, _binding], []) = (fields, tail) else {
-        return Err(MetadataSinkError::Corruption(
-            "invalid records owner".into(),
-        ));
-    };
-    if *space != scope.space_id_bytes {
+    if <[u8; 16]>::from(identity.space()) != scope.space_id_bytes {
         return Err(MetadataSinkError::Corruption(
             "source scope disagrees with records owner".into(),
         ));
     }
-    brain_storage::SpaceIdentity::new(
-        brain_storage::NamespaceUuid::from_bytes(*namespace),
-        scope.space(),
-        uuid::Uuid::from_bytes(*generation),
-    )
-    .map(Some)
-    .map_err(|error| MetadataSinkError::Corruption(error.to_string()))
+    Ok(Some(identity))
 }
 
 #[cfg(target_os = "linux")]
@@ -2426,38 +2747,6 @@ impl MemoryReplay for MetadataDb {
             p.space_id,
         );
         self.apply_encode_with_frames(lsn, timestamp_ns, p, &paths)
-    }
-
-    /// Tombstone a memory owned by the record's scope and purge its payloads in hard mode.
-    ///
-    /// Hard mode removes the vector pointer; an absent pointer is a no-op. This does
-    /// not reclaim frame bytes: the frame retains the row's sealed vector until
-    /// compaction rewrites it. Erasure relies on destroying the sealing key, not
-    /// overwriting the frame.
-    fn apply_forget(
-        &self,
-        lsn: u64,
-        timestamp_ns: u64,
-        p: &ForgetPayload,
-    ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db().begin_write().map_err(transient)?;
-        self.apply_forget_in_txn(&wtxn, lsn, timestamp_ns, p)?;
-        self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        wtxn.commit().map_err(transient)?;
-        Ok(())
-    }
-
-    fn apply_restore_memory(
-        &self,
-        lsn: u64,
-        timestamp_ns: u64,
-        p: &RestorePayload,
-    ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db().begin_write().map_err(transient)?;
-        Self::apply_restore_in_txn(&wtxn, lsn, timestamp_ns, p, false)?;
-        self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        wtxn.commit().map_err(transient)?;
-        Ok(())
     }
 
     fn apply_update_kind(
@@ -2626,7 +2915,17 @@ impl MetadataDb {
                 timestamp_ns,
                 p,
                 EncodeTarget::Shard(frame_paths),
+                None,
             )?;
+            append_history(
+                &wtxn,
+                p.memory_id,
+                timestamp_ns,
+                lsn,
+                &[memory_history_event(HistoryChange::Stored)],
+                self.history_retention(),
+            )
+            .map_err(history_replay_error)?;
         }
         self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         wtxn.commit().map_err(transient)?;
@@ -2640,6 +2939,7 @@ impl MetadataDb {
         timestamp_ns: u64,
         p: &EncodePayload,
         target: EncodeTarget<'_>,
+        expected_predecessor: Option<brain_core::MemoryId>,
     ) -> Result<(), MetadataSinkError> {
         let memory_id = p.memory_id;
         let slot_id = memory_id.slot();
@@ -2669,6 +2969,9 @@ impl MetadataDb {
         // at whatever tier that identity may write — the two things the
         // record pins precisely so replay cannot decide them (I3).
         let mut mem = space_encode_memory_row(p, lsn)?;
+        if let Some(predecessor) = expected_predecessor {
+            apply_replacement(wtxn, predecessor, &mut mem)?;
+        }
         // The dedup index digest, under the `(space, subject)`
         // partition's own MAC key (§4c r1), minted here when the
         // partition has none — a replay into a fresh store is that
@@ -2824,20 +3127,44 @@ impl MetadataDb {
 
         // edges
         if !p.edges.is_empty() {
-            let mut out = wtxn.open_table(EDGES_TABLE).map_err(transient)?;
-            let mut rev = wtxn.open_table(EDGES_REVERSE_TABLE).map_err(transient)?;
-            for e in &p.edges {
-                let data = edge_payload_to_data(e, timestamp_ns);
-                edge::link(
-                    &mut out,
-                    &mut rev,
-                    e.source,
-                    e.kind,
-                    e.target,
-                    zero_disambiguator(),
-                    &data,
-                )
-                .map_err(transient)?;
+            match target {
+                #[cfg(target_os = "linux")]
+                EncodeTarget::Published(pin, ..) => {
+                    let writer = edge::ScopedEdgeWriter::new(
+                        wtxn,
+                        RowScope::new(p.namespace_id, p.space_id),
+                        pin.identity(),
+                    )
+                    .map_err(super::edge::scoped_edge_replay_error)?;
+                    for e in &p.edges {
+                        writer
+                            .link(
+                                e.source,
+                                e.kind,
+                                e.target,
+                                zero_disambiguator(),
+                                &edge_payload_to_data(e, timestamp_ns),
+                            )
+                            .map_err(super::edge::scoped_edge_replay_error)?;
+                    }
+                }
+                EncodeTarget::Shard(_) => {
+                    let mut out = wtxn.open_table(EDGES_TABLE).map_err(transient)?;
+                    let mut rev = wtxn.open_table(EDGES_REVERSE_TABLE).map_err(transient)?;
+                    for e in &p.edges {
+                        let data = edge_payload_to_data(e, timestamp_ns);
+                        edge::link(
+                            &mut out,
+                            &mut rev,
+                            e.source,
+                            e.kind,
+                            e.target,
+                            zero_disambiguator(),
+                            &data,
+                        )
+                        .map_err(transient)?;
+                    }
+                }
             }
         }
 
@@ -2881,32 +3208,18 @@ impl MetadataDb {
             self.append_encode_frame(wtxn, lsn, p, &payload_keying, target)?;
         }
 
-        // The recovered artifact records the same write position as the source row.
+        // Replay derives the record from the WAL. A rebuild can retain the
+        // memory row when its payload key has been destroyed.
         {
-            let artifact = EncodeStageArtifact {
-                record: Some(encode_stage_record(p, &mem, source.as_ref())),
-                ..Default::default()
-            };
-            let json = serde_json::to_string(&artifact).map_err(|e| {
-                MetadataSinkError::Corruption(format!("encode artifact serialization: {e}"))
-            })?;
-            // The bundle is replay's OWN artifact, not a copy of one, so
-            // it has to be sealed and therefore needs a key. Two keys,
-            // one outcome, and the refusal names which was missing: a
-            // subject whose data key is destroyed, or a space whose
-            // payload key is purged or was never attached. §2 settles
-            // both — "a record whose subject has been erased fails to
-            // decrypt on replay, which is the correct outcome rather than
-            // an error" — so the memory ROW stands, the bundle is left
-            // out, and one warning says so. Every other error is
-            // corruption and propagates: one erased subject must not make
-            // a shard unbootable.
-            match crate::tables::memory_payload::put_artifacts_keyed(
+            match crate::tables::memory_payload::put_artifact_sections(
                 wtxn,
                 payload_keys,
                 &payload_keying,
-                memory_id,
-                json.as_bytes(),
+                [ArtifactSectionData::Record(Some(encode_stage_record(
+                    p,
+                    &mem,
+                    source.as_ref(),
+                )))],
             ) {
                 Ok(()) => {}
                 Err(e @ crate::MemoryPayloadError::NoSubjectKey)
@@ -2918,7 +3231,7 @@ impl MetadataDb {
                         memory_id = ?memory_id,
                         refusal = %e,
                         "replayed ENCODE rebuilt its memory row and copied its sealed text \
-                         and embedding, but sealed no write-artifact bundle; the subject's \
+                         and embedding, but sealed no artifact record; the subject's \
                          key is gone",
                     );
                 }
@@ -2929,7 +3242,7 @@ impl MetadataDb {
                         memory_id = ?memory_id,
                         refusal = %e,
                         "replayed ENCODE rebuilt its memory row and copied its sealed text \
-                         and embedding, but sealed no write-artifact bundle; the \
+                         and embedding, but sealed no artifact record; the \
                          space-level payload key is gone",
                     );
                 }
@@ -2937,9 +3250,26 @@ impl MetadataDb {
             }
         }
 
-        // This keyed upsert is the source of truth for pending extraction;
-        // replaying the same WAL record therefore cannot duplicate work.
-        crate::extraction_queue_enqueue(wtxn, memory_id, timestamp_ns).map_err(transient)?;
+        let extraction = {
+            use crate::tables::space::{space_key, SPACES_TABLE};
+
+            let spaces = wtxn.open_table(SPACES_TABLE).map_err(transient)?;
+            let key = space_key(p.namespace_id.raw(), p.space_id.into());
+            let row = spaces.get(&key).map_err(transient)?;
+            row.map_or(brain_protocol::ExtractionMode::Enabled, |row| {
+                row.value().extraction
+            })
+        };
+        match extraction {
+            brain_protocol::ExtractionMode::Enabled => {
+                crate::extraction_queue_enqueue(wtxn, memory_id, timestamp_ns)
+                    .map_err(transient)?;
+            }
+            brain_protocol::ExtractionMode::Disabled => {
+                crate::space_derivation::skip_memory_extraction(wtxn, memory_id, timestamp_ns)
+                    .map_err(transient)?;
+            }
+        }
         // A generation write's link promise is the same kind of keyed upsert,
         // committed in this transaction so the ack never outlives its work row.
         if target.derives_links() {
@@ -3134,21 +3464,10 @@ impl MetadataDb {
         };
         let is_hard = transition.erases_payload();
 
-        // Converge on the exact redb end-state the live tombstone apply
-        // produces (crates/brain-ops apply_tombstone_memory), so replay is
-        // idempotent and indistinguishable from the live write:
-        //
-        //   Both modes: clear ACTIVE, stamp tombstoned_at, drop the
-        //   timeline-index entry, evict the dedup FINGERPRINTS row.
-        //   Hard mode only: additionally set HARD_FORGOTTEN and purge the
-        //   text row + write-artifact bundle + stored embedding.
-        //
-        // The prior implementation set HARD_FORGOTTEN + forgot_at
-        // unconditionally and never cleared ACTIVE — a crash before
-        // checkpoint replayed the FORGET but left the row ACTIVE, so every
-        // is_active()-filtered read resurrected the forgotten memory and
-        // the never-stamped tombstoned_at blocked slot reclamation.
-        //
+        // Both modes clear ACTIVE, stamp tombstoned_at, and remove the
+        // timeline and fingerprint entries. Hard forget also marks
+        // HARD_FORGOTTEN and purges text, artifacts, source attribution, and
+        // the stored embedding.
         // Capture the timeline/fingerprint coordinates while the row is in
         // hand so the follow-up index deletes run in this same write txn.
         struct RowCoords {
@@ -3208,12 +3527,7 @@ impl MetadataDb {
                 transition.apply(&mut mem);
                 t.insert(&key, &mem).map_err(transient)?;
                 drop(t);
-                let _work = record_transition(
-                    wtxn,
-                    &StatsBudget::PER_SPACE,
-                    Some(before),
-                    Some(StatsImage::of(&mem)),
-                )?;
+                record_lifecycle_transition(wtxn, p.memory_id, before, was_active, &mem)?;
                 if was_active {
                     crate::registry::tombstone_space_memory(
                         wtxn,
@@ -3248,6 +3562,8 @@ impl MetadataDb {
         };
 
         if let Some(c) = coords {
+            remove_question_publication(wtxn, p.memory_id).map_err(transient)?;
+
             // Drop the timeline-index entry — a tombstoned memory must not
             // surface as a temporal predecessor for future encodes.
             {
@@ -3284,7 +3600,8 @@ impl MetadataDb {
                 (ForgetMode::Soft, _) => {}
             }
 
-            // Hard FORGET removes text, artifacts, and the vector pointer.
+            // Hard FORGET removes text, artifacts, source attribution, the write identity,
+            // and the vector pointer.
             // Sealed frame bytes remain until compaction. Soft FORGET retains
             // the pointer until slot reclamation after grace.
             if is_hard {
@@ -3292,10 +3609,9 @@ impl MetadataDb {
                     let mut t = wtxn.open_table(TEXTS_TABLE).map_err(transient)?;
                     let _ = t.remove(&key).map_err(transient)?;
                 }
-                {
-                    let mut t = wtxn.open_table(MEMORY_ARTIFACTS_TABLE).map_err(transient)?;
-                    let _ = t.remove(&key).map_err(transient)?;
-                }
+                remove_artifacts(wtxn, p.memory_id).map_err(transient)?;
+                purge_memory_source(wtxn, p.memory_id).map_err(transient)?;
+                remove_memory_write_identity(wtxn, p.memory_id).map_err(transient)?;
                 memory_vector_pointer_remove(wtxn, p.memory_id).map_err(transient)?;
             }
         }
@@ -3305,8 +3621,10 @@ impl MetadataDb {
 
     fn apply_space_transaction_link(
         transaction: &redb::WriteTransaction,
+        identity: brain_storage::SpaceIdentity,
         timestamp_ns: u64,
         payload: &brain_storage::wal::payload::LinkPayload,
+        history: &mut HashMap<MemoryId, Vec<HistoryEvent>>,
     ) -> Result<(), MetadataSinkError> {
         let scope = RowScope::from_bytes(payload.namespace_id.raw(), payload.space_id.into());
         if MetadataDb::names_space_transaction_foreign_memory(
@@ -3322,28 +3640,32 @@ impl MetadataDb {
             payload.origin as u8,
             timestamp_ns,
         );
-        let mut edges = transaction
-            .open_table(crate::tables::edge::EDGES_TABLE)
-            .map_err(transient)?;
-        let mut reverse = transaction
-            .open_table(crate::tables::edge::EDGES_REVERSE_TABLE)
-            .map_err(transient)?;
-        crate::tables::edge::link(
-            &mut edges,
-            &mut reverse,
+        collect_link_history(
+            transaction,
             payload.source,
-            payload.edge_kind,
             payload.target,
-            crate::tables::edge::zero_disambiguator(),
-            &data,
-        )
-        .map_err(transient)?;
+            payload.edge_kind,
+            false,
+            history,
+        )?;
+        edge::ScopedEdgeWriter::new(transaction, scope, identity)
+            .map_err(super::edge::scoped_edge_replay_error)?
+            .link(
+                payload.source,
+                payload.edge_kind,
+                payload.target,
+                crate::tables::edge::zero_disambiguator(),
+                &data,
+            )
+            .map_err(super::edge::scoped_edge_replay_error)?;
         Ok(())
     }
 
     fn apply_space_transaction_unlink(
         transaction: &redb::WriteTransaction,
+        identity: brain_storage::SpaceIdentity,
         payload: &brain_storage::wal::payload::UnlinkPayload,
+        history: &mut HashMap<MemoryId, Vec<HistoryEvent>>,
     ) -> Result<(), MetadataSinkError> {
         let scope = RowScope::from_bytes(payload.namespace_id.raw(), payload.space_id.into());
         if MetadataDb::names_space_transaction_foreign_memory(
@@ -3354,21 +3676,23 @@ impl MetadataDb {
         )? {
             return Ok(());
         }
-        let mut edges = transaction
-            .open_table(crate::tables::edge::EDGES_TABLE)
-            .map_err(transient)?;
-        let mut reverse = transaction
-            .open_table(crate::tables::edge::EDGES_REVERSE_TABLE)
-            .map_err(transient)?;
-        crate::tables::edge::unlink(
-            &mut edges,
-            &mut reverse,
+        collect_link_history(
+            transaction,
             payload.source,
-            payload.edge_kind,
             payload.target,
-            crate::tables::edge::zero_disambiguator(),
-        )
-        .map_err(transient)?;
+            payload.edge_kind,
+            true,
+            history,
+        )?;
+        edge::ScopedEdgeWriter::new(transaction, scope, identity)
+            .map_err(super::edge::scoped_edge_replay_error)?
+            .unlink(
+                payload.source,
+                payload.edge_kind,
+                payload.target,
+                crate::tables::edge::zero_disambiguator(),
+            )
+            .map_err(super::edge::scoped_edge_replay_error)?;
         Ok(())
     }
 
@@ -3405,20 +3729,21 @@ impl MetadataDb {
         timestamp_ns: u64,
         p: &RestorePayload,
         derives_links: bool,
+        indexing: Option<(&dyn SubjectDataKeys, &LexicalIndexing<'_>)>,
     ) -> Result<bool, MetadataSinkError> {
         let mut restored = false;
         {
             let key = p.memory_id.to_be_bytes();
 
             // Invert exactly what the soft-FORGET redb end-state produced
-            // (see `apply_forget`): re-set ACTIVE, drop `tombstoned_at`,
+            // (see `forget_memory_in_txn`): re-set ACTIVE, drop `tombstoned_at`,
             // re-insert the timeline-index entry, and re-insert the dedup
             // FINGERPRINTS row exactly as the ENCODE wrote it. All of these
             // are idempotent, so a replay or a second restore of the same
             // memory changes nothing.
             //
-            // A hard-forgotten row is never the subject of a RestoreMemory
-            // record (hard forget is irreversible and purges the text +
+            // A hard-forgotten row is never the subject of a restore
+            // request (hard forget is irreversible and purges the text +
             // artifact), so if we ever see one here we leave it untouched:
             // resurrecting the flags over purged data would be a zombie.
             struct RowCoords {
@@ -3467,7 +3792,9 @@ impl MetadataDb {
                             session_id: mem.session_id,
                             memory_id_bytes: mem.memory_id_bytes,
                             subject: mem.subject(),
-                            content_hash: mem.content_hash,
+                            content_hash: mem
+                                .content_hash
+                                .filter(|_| mem.superseded_by().is_none()),
                             encoded_at_lsn: mem.encoded_at_lsn,
                         };
                         let was_active = mem.flags & flags::ACTIVE != 0;
@@ -3477,12 +3804,51 @@ impl MetadataDb {
                         mem.tombstoned_at_unix_nanos = None;
                         t.insert(&key, &mem).map_err(transient)?;
                         drop(t);
-                        let _work = record_transition(
-                            wtxn,
-                            &StatsBudget::PER_SPACE,
-                            Some(before),
-                            Some(StatsImage::of(&mem)),
-                        )?;
+                        if restored && mem.superseded_by().is_none() {
+                            if let Some((keys, lexical)) = indexing {
+                                let text = crate::tables::memory_payload::open_text_in_write(
+                                    wtxn,
+                                    Some(keys),
+                                    p.memory_id,
+                                )
+                                .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?
+                                .ok_or_else(|| {
+                                    MetadataSinkError::Corruption(
+                                        "restored memory is missing its text payload".into(),
+                                    )
+                                })?;
+                                let text = std::str::from_utf8(&text).map_err(|error| {
+                                    MetadataSinkError::Corruption(error.to_string())
+                                })?;
+                                let keying = MemoryKeying::of_row(
+                                    RowScope::from_bytes(mem.namespace_id, mem.space_id_bytes),
+                                    &mem,
+                                )
+                                .map_err(|error| {
+                                    MetadataSinkError::Corruption(error.to_string())
+                                })?;
+                                let source = open_encode_source_context(
+                                    Some(keys),
+                                    &keying,
+                                    mem.sealed_source_context(),
+                                    text,
+                                )?;
+                                let speaker = source.as_ref().and_then(SourceContext::creator);
+                                lexical
+                                    .file(
+                                        wtxn,
+                                        mem.namespace_id,
+                                        p.space_id,
+                                        p.memory_id,
+                                        text,
+                                        speaker,
+                                    )
+                                    .map_err(|error| {
+                                        MetadataSinkError::Corruption(error.to_string())
+                                    })?;
+                            }
+                        }
+                        record_lifecycle_transition(wtxn, p.memory_id, before, was_active, &mem)?;
                         if !was_active {
                             crate::registry::restore_space_memory(
                                 wtxn,
@@ -3577,7 +3943,34 @@ impl MetadataDb {
     }
 }
 
-/// The tenant a FORGET record was issued by: the `(namespace, space)` scope
+fn record_lifecycle_transition(
+    txn: &redb::WriteTransaction,
+    memory: brain_core::MemoryId,
+    before: StatsImage,
+    was_active: bool,
+    row: &MemoryMetadata,
+) -> Result<(), MetadataSinkError> {
+    record_transition(
+        txn,
+        &StatsBudget::PER_SPACE,
+        Some(before),
+        Some(StatsImage::of(row)),
+    )?;
+    let visible = row.is_active();
+    if was_active == visible {
+        return Ok(());
+    }
+
+    let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+    if let Some(writer) = super::edge::records_edge_writer(txn, scope)? {
+        writer
+            .refresh_memory_link_visibility(memory)
+            .map_err(super::edge::scoped_edge_replay_error)?;
+    }
+    Ok(())
+}
+
+/// The `(namespace, space)` scope of the grouped forget member: the scope
 /// the write ran under. A forget reaches only the memories that scope owns.
 ///
 /// Both halves are load-bearing. A space id is unique only inside its
@@ -3588,10 +3981,152 @@ fn forget_scope(p: &ForgetPayload) -> RowScope {
     RowScope::from_bytes(p.namespace_id.raw(), <[u8; 16]>::from(p.space_id))
 }
 
-/// The tenant a RESTORE record was issued by, with the same meaning the
-/// scope carries on a FORGET.
+/// The `(namespace, space)` scope of the grouped restore member.
 fn restore_scope(p: &RestorePayload) -> RowScope {
     RowScope::from_bytes(p.namespace_id.raw(), <[u8; 16]>::from(p.space_id))
+}
+
+fn load_predecessor(
+    rows: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    scope: RowScope,
+    id: brain_core::MemoryId,
+) -> Result<MemoryMetadata, MetadataSinkError> {
+    rows.get(id.to_be_bytes())
+        .map_err(transient)?
+        .map(|row| row.value())
+        .filter(|row| {
+            row.memory_id() == id
+                && row.namespace_id == scope.namespace_id
+                && row.space_id_bytes == scope.space_id_bytes
+        })
+        .ok_or(MetadataSinkError::PredecessorNotFound(id))
+}
+
+#[cfg(target_os = "linux")]
+fn require_successor(
+    rows: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    scope: RowScope,
+    predecessor: MemoryId,
+    replacement: MemoryId,
+) -> Result<(), MetadataSinkError> {
+    let previous = load_predecessor(rows, scope, predecessor)?;
+    if previous.superseded_by() != Some(replacement) {
+        return Err(MetadataSinkError::Corruption(
+            "committed ENCODE successor pointer differs from the WAL".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn apply_replacement(
+    wtxn: &redb::WriteTransaction,
+    id: brain_core::MemoryId,
+    replacement: &mut MemoryMetadata,
+) -> Result<(), MetadataSinkError> {
+    let mut rows = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
+    let scope = RowScope::new(replacement.namespace(), replacement.space_id());
+    let mut predecessor = load_predecessor(&rows, scope, id)?;
+    let before = StatsImage::of(&predecessor);
+    if !predecessor.link_replacement(replacement) {
+        return Err(
+            if predecessor.is_tombstoned() || predecessor.is_hard_forgotten() {
+                MetadataSinkError::PredecessorForgotten(id)
+            } else {
+                MetadataSinkError::PredecessorConflict(id)
+            },
+        );
+    }
+    rows.insert(id.to_be_bytes(), &predecessor)
+        .map_err(transient)?;
+    drop(rows);
+    record_transition(
+        wtxn,
+        &StatsBudget::PER_SPACE,
+        Some(before),
+        Some(StatsImage::of(&predecessor)),
+    )?;
+    if let Some(change) = FingerprintChange::forget(&predecessor) {
+        change.apply(wtxn)?;
+    }
+    crate::tables::lexical_postings::remove_memory(wtxn, id)
+        .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+    Ok(())
+}
+
+fn memory_history_event(change: HistoryChange) -> HistoryEvent {
+    HistoryEvent {
+        change,
+        by_memory: None,
+        actor: None,
+    }
+}
+
+pub fn history_replay_error(error: HistoryStoreError) -> MetadataSinkError {
+    match error {
+        HistoryStoreError::Table(_) | HistoryStoreError::Storage(_) => transient(error),
+        other => MetadataSinkError::Corruption(other.to_string()),
+    }
+}
+
+/// Captures the state of a logical memory link before its rows are written.
+pub fn collect_link_history(
+    txn: &redb::WriteTransaction,
+    source: brain_core::NodeRef,
+    target: brain_core::NodeRef,
+    kind: brain_core::EdgeKindRef,
+    unlink: bool,
+    history: &mut HashMap<MemoryId, Vec<HistoryEvent>>,
+) -> Result<(), MetadataSinkError> {
+    use brain_core::{EdgeOrigin, NodeRef};
+
+    let (NodeRef::Memory(source_id), NodeRef::Memory(target_id)) = (source, target) else {
+        return Ok(());
+    };
+    let table = txn.open_table(EDGES_TABLE).map_err(transient)?;
+    let key = edge::EdgeKey {
+        from: source,
+        to: target,
+        kind,
+        disambiguator: zero_disambiguator(),
+    };
+    let before = table
+        .get(key.encode().as_slice())
+        .map_err(transient)?
+        .map(|value| {
+            let data = value.value();
+            let origin = match data.origin {
+                edge::origin::EXPLICIT => EdgeOrigin::Explicit,
+                edge::origin::AUTO_DERIVED => EdgeOrigin::AutoDerived,
+                _ => {
+                    return Err(MetadataSinkError::Corruption(
+                        "invalid memory link origin".into(),
+                    ))
+                }
+            };
+            Ok(HistoryLinkState {
+                weight: data.weight,
+                origin,
+                created_at: data.created_at_unix_nanos,
+                valid_from: None,
+                valid_to: None,
+            })
+        })
+        .transpose()?;
+    let link = HistoryLinkKey {
+        source: source_id,
+        target: target_id,
+        kind,
+    };
+    let change = if unlink {
+        let Some(before) = before else { return Ok(()) };
+        HistoryChange::Unlinked { link, before }
+    } else {
+        HistoryChange::Linked { link, before }
+    };
+    crate::space_link::LinkHistory::record_endpoints(link, change, |memory, event| {
+        history.entry(memory).or_default().push(event);
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3608,6 +4143,18 @@ mod tests {
     };
     use brain_storage::wal::{payload::ForgetReason, Lsn};
     use brain_storage::{NamespaceUuid, SpaceIdentity};
+
+    fn seed_forget(db: &MetadataDb, lsn: u64, at: u64, payload: &ForgetPayload) {
+        let txn = db.write_txn().unwrap();
+        db.apply_forget_in_txn(&txn, lsn, at, payload).unwrap();
+        txn.commit().unwrap();
+    }
+
+    fn seed_restore(db: &MetadataDb, lsn: u64, at: u64, payload: &RestorePayload) {
+        let txn = db.write_txn().unwrap();
+        MetadataDb::apply_restore_in_txn(&txn, lsn, at, payload, false, None).unwrap();
+        txn.commit().unwrap();
+    }
 
     fn repair_forget_fixture() -> (
         tempfile::TempDir,
@@ -3662,6 +4209,1927 @@ mod tests {
         )
         .unwrap();
         (namespace, space, identity)
+    }
+
+    const ONE_DAY: std::time::Duration = std::time::Duration::from_secs(86_400);
+
+    fn seed_statement_with_evidence(
+        db: &MetadataDb,
+        scope: RowScope,
+        session_id: SessionId,
+        subject_id: MemoryId,
+        memory_id: MemoryId,
+        created_at: u64,
+    ) {
+        use crate::schema::predicate::predicate_intern;
+        use crate::statement::{evidence::pack_evidence_ids, statement_create};
+        use crate::tables::scope::DeclScope;
+        use brain_core::{
+            ExtractorId, Polarity, SourceGroup, Statement, StatementId, StatementKind,
+            StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+        };
+
+        let txn = db.statement_write_txn().unwrap();
+        let predicate = predicate_intern(
+            &txn,
+            DeclScope::space("fixture", scope.space_id_bytes),
+            "color",
+            Some(StatementKind::Fact),
+            2,
+            0,
+            "",
+            false,
+            created_at,
+        )
+        .unwrap();
+        let evidence = pack_evidence_ids(
+            &txn,
+            scope,
+            vec![memory_id],
+            SourceGroup::from_group_id(1),
+            0.9,
+            created_at,
+            ExtractorId::from(0),
+        )
+        .unwrap();
+        let statement = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Memory(subject_id),
+            predicate,
+            StatementObject::Value(StatementValue::Text("blue".into())),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
+            0.9,
+            evidence,
+            ExtractorId::from(0),
+            created_at,
+            1,
+        );
+        statement_create(&txn, scope, session_id, &statement, created_at).unwrap();
+        txn.commit().unwrap();
+    }
+
+    fn assert_one_day_undo_rows(
+        db: &MetadataDb,
+        scope: RowScope,
+        memory_id: MemoryId,
+        forgot_at: u64,
+    ) {
+        use crate::tables::forget_undo::{forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE};
+
+        let read = db.read_txn().unwrap();
+        let table = read.open_table(FORGET_UNDO_LOG_TABLE).unwrap();
+        let (low, high) = forget_undo_memory_bounds(scope, memory_id.to_be_bytes());
+        let mut rows = table.range(low..=high).unwrap().peekable();
+        assert!(
+            rows.peek().is_some(),
+            "soft forget replay must journal undo rows"
+        );
+        for row in rows {
+            let (_, undo) = row.unwrap();
+            assert_eq!(
+                undo.value().grace_expiry_unix_nanos,
+                forgot_at + ONE_DAY.as_nanos() as u64
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod published_link_replay {
+        use super::*;
+        use crate::{
+            GenerationKeyState, GenerationRootKeys, SpacePlacements, SpaceProvisionOutcome,
+            SpacePublicationContinuation, StagedSpaceRegistration,
+        };
+        use brain_core::{EdgeKind, EdgeKindRef, EdgeOrigin, NodeRef};
+        use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
+        use brain_storage::wal::payload::{EdgePayload, LinkPayload, UnlinkPayload};
+        use brain_storage::{NamespaceCatalog, SpaceGenerationPaths};
+        use std::num::{NonZeroU64, NonZeroUsize};
+        use std::sync::Arc;
+
+        const NAMESPACE: NamespaceId = NamespaceId(7);
+        const CACHE: NonZeroUsize = NonZeroUsize::new(1024 * 1024).unwrap();
+        const KIND: EdgeKindRef = EdgeKindRef::Builtin(EdgeKind::SimilarTo);
+
+        fn open_records(
+            seeded: u64,
+        ) -> (
+            tempfile::TempDir,
+            MetadataDb,
+            PublishedSpaceRecords,
+            SpacePlacement,
+        ) {
+            let root = tempfile::tempdir().unwrap();
+            let catalog =
+                NamespaceCatalog::reconcile(root.path(), &[(NAMESPACE.raw(), "fixture".into())])
+                    .unwrap();
+            let paths = catalog.lookup(NAMESPACE).unwrap();
+            std::fs::create_dir_all(paths.root()).unwrap();
+            let control = MetadataDb::open(paths.metadata_db()).unwrap();
+            let limit = NonZeroU64::MIN;
+            SpacePlacements::new(control.db(), paths.uuid(), limit)
+                .unwrap()
+                .initialize()
+                .unwrap();
+            let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+            let signer = LogSigner::generate().unwrap();
+            let mut custody = GenerationKeystore::create(
+                &root.path().join("custody"),
+                Arc::new(MemoryReplica::new()),
+                signer.verifier(),
+            )
+            .unwrap();
+            let active = {
+                let mut publication = SpacePublicationContinuation::new(
+                    &control,
+                    &catalog,
+                    NAMESPACE,
+                    &mut custody,
+                    &ring,
+                    CACHE,
+                    limit,
+                )
+                .unwrap();
+                let registration = StagedSpaceRegistration::new(
+                    paths.uuid(),
+                    SpaceId::from([7; 16]),
+                    [4; 16],
+                    19,
+                    "fixture".into(),
+                    None,
+                )
+                .unwrap();
+                let SpaceProvisionOutcome::Published(receipt) =
+                    publication.provision_first(registration).unwrap()
+                else {
+                    panic!("fixture must publish its generation");
+                };
+                publication
+                    .active_after_publication(receipt)
+                    .unwrap()
+                    .placement()
+            };
+            let identity = active.intent().identity();
+            let generation = SpaceGenerationPaths::new(root.path(), &paths, identity).unwrap();
+            let GenerationKeyState::Live(snapshot) =
+                GenerationRootKeys::new(identity, &mut custody, &ring)
+                    .unwrap()
+                    .lookup_existing()
+                    .unwrap()
+            else {
+                panic!("published fixture must have a live root");
+            };
+            let (db, pin) = PublishedSpaceRecords::pin(&generation, active, snapshot)
+                .unwrap()
+                .open_for_replay(CACHE)
+                .unwrap();
+            let write = db.statement_write_txn().unwrap();
+            for slot in 1..=seeded {
+                crate::test_support::write_memory(
+                    &write,
+                    RowScope::new(NAMESPACE, identity.space()),
+                    memory(slot),
+                )
+                .unwrap();
+            }
+            write.commit().unwrap();
+            (root, db, pin, active)
+        }
+
+        fn memory(slot: u64) -> MemoryId {
+            MemoryId::pack(NAMESPACE.raw(), slot, 1)
+        }
+
+        fn assert_counts(
+            db: &MetadataDb,
+            identity: SpaceIdentity,
+            ids: [MemoryId; 2],
+            expected: u64,
+        ) {
+            let read = db.read_txn().unwrap();
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            for id in ids {
+                let counts =
+                    crate::read_memory_counts(&read, scope, identity, identity, id).unwrap();
+                assert_eq!(
+                    (counts.links_in(), counts.links_out()),
+                    (expected, expected),
+                    "{id:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn memories_count_links_replay_published_transaction() {
+            let (_root, db, pin, active) = open_records(10);
+            let identity = pin.identity();
+            let ids = [memory(1), memory(2)];
+            let [source, target] = ids.map(NodeRef::Memory);
+            let link = SpaceTransactionOperation::link(
+                LinkPayload {
+                    source,
+                    target,
+                    edge_kind: KIND,
+                    weight: 0.5,
+                    origin: EdgeOrigin::Explicit,
+                    space_id: identity.space(),
+                    namespace_id: NAMESPACE,
+                },
+                RequestId::from([10; 16]),
+                [10; 32],
+                100,
+            )
+            .unwrap();
+            let unlink = SpaceTransactionOperation::unlink(
+                UnlinkPayload {
+                    source,
+                    target,
+                    edge_kind: KIND,
+                    edge_seq: 0,
+                    space_id: identity.space(),
+                    namespace_id: NAMESPACE,
+                },
+                RequestId::from([11; 16]),
+                [11; 32],
+                101,
+            )
+            .unwrap();
+
+            for (tag, lsn, member, expected) in [(12, Lsn(40), link, 1), (13, Lsn(41), unlink, 0)] {
+                let transaction = SpaceTransactionPayload::new_group(
+                    identity,
+                    TxnId(uuid::Uuid::from_bytes([tag; 16])),
+                    102,
+                    vec![member],
+                )
+                .unwrap();
+                let transaction =
+                    SpaceTransactionPayload::decode(&transaction.encode_to_bytes()).unwrap();
+                for _ in 0..2 {
+                    pin.commit_space_transaction_without_keys(
+                        &db,
+                        NAMESPACE,
+                        active,
+                        lsn,
+                        &transaction,
+                    )
+                    .unwrap();
+                    assert_counts(&db, identity, ids, expected);
+                }
+            }
+        }
+
+        #[test]
+        fn memories_lifecycle_link_visibility_hook_fires_once() {
+            check_grouped_link_visibility(false);
+        }
+
+        #[test]
+        fn memories_lifecycle_link_visibility_failure_rolls_back() {
+            check_grouped_link_visibility(true);
+        }
+
+        fn check_grouped_link_visibility(inject_failure: bool) {
+            const AT: u64 = 1_700_000_000_000_000_010;
+            let (_root, db, pin, active) = open_records(10);
+            let identity = pin.identity();
+            let space_id = identity.space();
+            let scope = RowScope::new(NAMESPACE, space_id);
+            let [id, peer] = [memory(1), memory(2)];
+            let [source, target] = [id, peer].map(NodeRef::Memory);
+            let link = SpaceTransactionOperation::link(
+                LinkPayload {
+                    source,
+                    target,
+                    edge_kind: KIND,
+                    weight: 0.5,
+                    origin: EdgeOrigin::Explicit,
+                    space_id,
+                    namespace_id: NAMESPACE,
+                },
+                RequestId::from([10; 16]),
+                [10; 32],
+                AT,
+            )
+            .unwrap();
+            let forget = SpaceTransactionOperation::forget(
+                ForgetPayload {
+                    memory_id: id,
+                    request_id: RequestId::from([11; 16]),
+                    space_id,
+                    namespace_id: NAMESPACE,
+                    mode: ForgetMode::Soft,
+                    reason: ForgetReason::ClientRequest,
+                },
+                [11; 32],
+                AT + 1,
+            )
+            .unwrap();
+            let restore = SpaceTransactionOperation::restore(
+                RestorePayload {
+                    memory_id: id,
+                    request_id: RequestId::from([12; 16]),
+                    space_id,
+                    namespace_id: NAMESPACE,
+                },
+                [12; 32],
+                AT + 2,
+            )
+            .unwrap();
+            let expected_keys: Vec<_> =
+                edge::link_key_pairs(source, KIND, target, zero_disambiguator())
+                    .map(|pair| pair.forward())
+                    .collect();
+            let assert_visibility = |visible: bool| {
+                let read = db.read_txn().unwrap();
+                let memories = read.open_table(MEMORIES_TABLE).unwrap();
+                assert_eq!(
+                    memories
+                        .get(id.to_be_bytes())
+                        .unwrap()
+                        .unwrap()
+                        .value()
+                        .is_active(),
+                    visible
+                );
+                for (anchor, other) in [(id, peer), (peer, id)] {
+                    let (rows, total, next) = edge::page_inspect_links(
+                        &read,
+                        scope,
+                        identity,
+                        anchor,
+                        edge::MemoryLinkDirection::Outgoing,
+                        None,
+                        NonZeroUsize::MIN,
+                    )
+                    .unwrap()
+                    .into_parts();
+                    assert_eq!(total, Some(u64::from(visible)));
+                    assert!(next.is_none());
+                    assert_eq!(
+                        rows.iter().map(|(_, peer, _)| *peer).collect::<Vec<_>>(),
+                        visible.then_some(other).into_iter().collect::<Vec<_>>()
+                    );
+                }
+            };
+
+            for (tag, member, expected_visibility) in [
+                (10, link, None),
+                (11, forget, Some(false)),
+                (12, restore, Some(true)),
+            ] {
+                let group = SpaceTransactionPayload::new_group(
+                    identity,
+                    TxnId(uuid::Uuid::from_bytes([tag; 16])),
+                    member.timestamp_ns(),
+                    vec![member],
+                )
+                .unwrap();
+                let replay = SpaceTransactionPayload::decode(&group.encode_to_bytes()).unwrap();
+                let lsn = Lsn(u64::from(tag) + 30);
+                if inject_failure && expected_visibility == Some(false) {
+                    let valid = expected_keys
+                        .iter()
+                        .find(|key| key.from == source)
+                        .unwrap()
+                        .encode();
+                    // The malformed key sorts immediately after the valid incident row.
+                    let mut malformed = valid.clone();
+                    malformed.push(0);
+                    let write = db.statement_write_txn().unwrap();
+                    {
+                        let mut edges = write.open_table(edge::EDGES_TABLE).unwrap();
+                        let data = edges.get(valid.as_slice()).unwrap().unwrap().value();
+                        edges.insert(malformed.as_slice(), &data).unwrap();
+                    }
+                    write.commit().unwrap();
+                    let error = pin
+                        .commit_space_transaction_without_keys(&db, NAMESPACE, active, lsn, &group)
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            error,
+                            MetadataSinkError::Transient(ref cause) if cause.contains("trailing 1 byte")
+                        ),
+                        "{error:?}"
+                    );
+                    assert_visibility(true);
+                    let write = db.statement_write_txn().unwrap();
+                    assert!(write
+                        .open_table(edge::EDGES_TABLE)
+                        .unwrap()
+                        .remove(malformed.as_slice())
+                        .unwrap()
+                        .is_some());
+                    write.commit().unwrap();
+                }
+                let apply = |payload| {
+                    pin.commit_space_transaction_without_keys(&db, NAMESPACE, active, lsn, payload)
+                        .unwrap();
+                };
+                apply(&group);
+                assert_visibility(expected_visibility.unwrap_or(true));
+                apply(&replay);
+                assert_visibility(expected_visibility.unwrap_or(true));
+            }
+        }
+
+        #[test]
+        fn memories_settlement_producer_encode_accept_time() {
+            use crate::space_settlement::{read_pipeline, PipelineStageState, Stage, WriteKey};
+
+            const WRITE_AT: u64 = 1_700_000_000_000_001_000;
+            let (_root, db, pin, active) = open_records(8);
+            let identity = pin.identity();
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let keys = InMemoryEntityKeys::new([9; 32]);
+            let encode = |slot, request| {
+                let id = memory(slot);
+                let sealed =
+                    seal_encode_payloads(Some(&keys), scope, id, None, "accept time", &[]).unwrap();
+                let mut body =
+                    fingerprint_test_body(id, NAMESPACE, identity.space(), request, [0; 32]);
+                body.deduplicate = false;
+                body.content_hash = None;
+                body.sealed_text = sealed.sealed_text;
+                body.text_len = sealed.text_len;
+                body.created_at_unix_nanos = WRITE_AT;
+                SpaceEncodePayload::new(identity, body.request_id, body).unwrap()
+            };
+            let assert_accepted_at = |id| {
+                let read = db.read_txn().unwrap();
+                let write = WriteKey::for_memory(&read, id).unwrap().unwrap();
+                let pipeline = read_pipeline(&read, write).unwrap().unwrap();
+                for stage in [Stage::Extraction, Stage::AutoEdges, Stage::TemporalEdges] {
+                    let stage = pipeline.stage(stage).unwrap();
+                    assert_eq!(stage.state(), PipelineStageState::Queued);
+                    assert_eq!(stage.at_unix_nanos(), Some(WRITE_AT));
+                }
+            };
+
+            let live = encode(9, 14);
+            pin.commit_space_encode_with_keys(&db, NAMESPACE, active, Lsn(42), &live, &keys)
+                .unwrap();
+            assert_accepted_at(memory(9));
+
+            let group = SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([17; 16])),
+                WRITE_AT + 1,
+                vec![SpaceTransactionOperation::encode(encode(10, 15)).unwrap()],
+            )
+            .unwrap();
+            let replay = SpaceTransactionPayload::decode(&group.encode_to_bytes()).unwrap();
+            assert_eq!(
+                WriteKey::for_memory(&db.read_txn().unwrap(), memory(10)).unwrap(),
+                None
+            );
+            pin.commit_space_transaction_with_keys(&db, NAMESPACE, active, Lsn(43), &replay, &keys)
+                .unwrap();
+            assert_accepted_at(memory(10));
+
+            let replay = SpaceEncodePayload::decode(&live.encode_to_bytes()).unwrap();
+            pin.commit_space_encode_with_keys(&db, NAMESPACE, active, Lsn(42), &replay, &keys)
+                .unwrap();
+            assert_accepted_at(memory(9));
+        }
+
+        #[test]
+        fn memories_journal_write_identity() {
+            use crate::space_settlement::WriteKey;
+
+            const AT: u64 = 1_700_000_000_000_001_000;
+            let (_root, db, pin, active) = open_records(9);
+            let identity = pin.identity();
+            let keys = InMemoryEntityKeys::new([9; 32]);
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let encode = |slot, request| {
+                let id = memory(slot);
+                let sealed =
+                    seal_encode_payloads(Some(&keys), scope, id, None, "write identity", &[])
+                        .unwrap();
+                let mut body =
+                    fingerprint_test_body(id, NAMESPACE, identity.space(), request, [0; 32]);
+                body.deduplicate = false;
+                body.content_hash = None;
+                body.sealed_text = sealed.sealed_text;
+                body.text_len = sealed.text_len;
+                body.created_at_unix_nanos = AT;
+                SpaceEncodePayload::new(identity, body.request_id, body).unwrap()
+            };
+            let lookup = |lsn, member| {
+                WriteKey::new(lsn, member)
+                    .memory_id(&db.read_txn().unwrap())
+                    .unwrap()
+            };
+            assert_eq!(lookup(42, 0), None);
+            let live = encode(10, 14);
+            pin.commit_space_encode_with_keys(&db, NAMESPACE, active, Lsn(42), &live, &keys)
+                .unwrap();
+            assert_eq!(lookup(42, 0), Some(memory(10)));
+
+            let group = SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([17; 16])),
+                AT,
+                vec![
+                    SpaceTransactionOperation::encode(encode(11, 15)).unwrap(),
+                    SpaceTransactionOperation::encode(encode(12, 16)).unwrap(),
+                ],
+            )
+            .unwrap();
+            let replay = SpaceTransactionPayload::decode(&group.encode_to_bytes()).unwrap();
+            for _ in 0..2 {
+                pin.commit_space_transaction_with_keys(
+                    &db,
+                    NAMESPACE,
+                    active,
+                    Lsn(43),
+                    &replay,
+                    &keys,
+                )
+                .unwrap();
+                assert_eq!(lookup(42, 0), Some(memory(10)));
+                assert_eq!(lookup(43, 0), Some(memory(11)));
+                assert_eq!(lookup(43, 1), Some(memory(12)));
+                assert_eq!(lookup(43, 2), None);
+            }
+
+            let forget = ForgetPayload {
+                memory_id: memory(12),
+                request_id: RequestId::from([18; 16]),
+                space_id: identity.space(),
+                namespace_id: NAMESPACE,
+                mode: ForgetMode::Hard,
+                reason: ForgetReason::ClientRequest,
+            };
+            let transaction = SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([19; 16])),
+                AT + 1,
+                vec![SpaceTransactionOperation::forget(forget, [18; 32], AT + 1).unwrap()],
+            )
+            .unwrap();
+            pin.commit_space_transaction_without_keys(
+                &db,
+                NAMESPACE,
+                active,
+                Lsn(44),
+                &transaction,
+            )
+            .unwrap();
+            assert_eq!(lookup(43, 1), None);
+            assert_eq!(lookup(43, 0), Some(memory(11)));
+        }
+
+        #[test]
+        fn space_link_history_apply_encode_grouped_replay() {
+            use crate::space_history::HistorySnapshot;
+            const AT: u64 = 1_700_000_000_000_001_000;
+
+            let (_root, db, pin, active) = open_records(10);
+            let identity = pin.identity();
+            let keys = InMemoryEntityKeys::new([9; 32]);
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let encoded = memory(11);
+            let target = memory(1);
+            let sealed =
+                seal_encode_payloads(Some(&keys), scope, encoded, None, "history", &[]).unwrap();
+            let mut body = fingerprint_test_body(encoded, NAMESPACE, identity.space(), 14, [0; 32]);
+            body.deduplicate = false;
+            body.content_hash = None;
+            body.sealed_text = sealed.sealed_text;
+            body.text_len = sealed.text_len;
+            body.created_at_unix_nanos = AT;
+            let record = SpaceEncodePayload::new(identity, body.request_id, body).unwrap();
+            let [source, to] = [encoded, target].map(NodeRef::Memory);
+            let kind = EdgeKindRef::Builtin(EdgeKind::SimilarTo);
+            let link = |tag, at, weight| {
+                SpaceTransactionOperation::link(
+                    LinkPayload {
+                        source,
+                        target: to,
+                        edge_kind: kind,
+                        weight,
+                        origin: EdgeOrigin::Explicit,
+                        space_id: identity.space(),
+                        namespace_id: NAMESPACE,
+                    },
+                    RequestId::from([tag; 16]),
+                    [tag; 32],
+                    at,
+                )
+                .unwrap()
+            };
+            let unlink = SpaceTransactionOperation::unlink(
+                UnlinkPayload {
+                    source,
+                    target: to,
+                    edge_kind: kind,
+                    edge_seq: 0,
+                    space_id: identity.space(),
+                    namespace_id: NAMESPACE,
+                },
+                RequestId::from([17; 16]),
+                [17; 32],
+                AT + 3,
+            )
+            .unwrap();
+            let group = |tag, members| {
+                SpaceTransactionPayload::new_group(
+                    identity,
+                    TxnId(uuid::Uuid::from_bytes([tag; 16])),
+                    AT + 4,
+                    members,
+                )
+                .unwrap()
+            };
+
+            for _ in 0..2 {
+                pin.commit_space_encode_with_keys(&db, NAMESPACE, active, Lsn(40), &record, &keys)
+                    .unwrap();
+            }
+            let failed = group(
+                20,
+                vec![
+                    link(15, AT + 1, 0.5),
+                    SpaceTransactionOperation::encode(record).unwrap(),
+                ],
+            );
+            assert!(matches!(
+                pin.commit_space_transaction_with_keys(
+                    &db,
+                    NAMESPACE,
+                    active,
+                    Lsn(41),
+                    &failed,
+                    &keys
+                ),
+                Err(MetadataSinkError::Corruption(_))
+            ));
+            {
+                let read = db.read_txn().unwrap();
+                let history = HistorySnapshot::open(&read, db.history_retention(), AT + 4).unwrap();
+                assert!(history
+                    .page(target, None, NonZeroUsize::MIN)
+                    .unwrap()
+                    .items
+                    .is_empty());
+                assert!(
+                    edge::edge_get(&read, source, kind, to, zero_disambiguator())
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            let good = group(21, vec![link(16, AT + 2, 0.5), unlink]);
+            for _ in 0..2 {
+                pin.commit_space_transaction_without_keys(&db, NAMESPACE, active, Lsn(41), &good)
+                    .unwrap();
+            }
+            let path = db.path().to_owned();
+            drop(db);
+            let db = MetadataDb::open(path).unwrap();
+            let read = db.read_txn().unwrap();
+            let history = HistorySnapshot::open(&read, db.history_retention(), AT + 4).unwrap();
+            let page = |memory| {
+                history
+                    .page(memory, None, NonZeroUsize::new(10).unwrap())
+                    .unwrap()
+                    .items
+            };
+            let entries = page(encoded);
+            let other = page(target);
+            assert_eq!(entries.len(), 3);
+            assert_eq!(other.len(), 2);
+            assert_eq!(entries[0].position.parts(), (AT, 40, 0));
+            assert_eq!(entries[0].event.change, HistoryChange::Stored);
+            for (ordinal, entry) in other.iter().enumerate() {
+                assert_eq!(entry.position.parts(), (AT + 4, 41, ordinal as u32));
+                assert_eq!(entries[ordinal + 1].position, entry.position);
+                assert_eq!(entries[ordinal + 1].event.change, entry.event.change);
+                assert_eq!(entries[ordinal + 1].event.by_memory, Some(target));
+                assert_eq!(entry.event.by_memory, Some(encoded));
+            }
+            assert!(matches!(
+                other[0].event.change,
+                HistoryChange::Linked { before: None, .. }
+            ));
+            assert!(
+                matches!(other[1].event.change, HistoryChange::Unlinked { before, .. }
+                if before.weight == 0.5 && before.created_at == AT + 2)
+            );
+        }
+
+        #[test]
+        fn memories_backfill_member_replays_once() {
+            use brain_storage::wal::{
+                payload::{BackfillMode, BackfillPayload},
+                record::WalRecord,
+            };
+            use redb::ReadableTableMetadata;
+
+            use crate::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
+            use crate::tables::extractor_audit::{
+                pipeline_status, tier_status, ExtractorItemCounts, ExtractorPipelineAuditEntry,
+                EXTRACTOR_PIPELINE_AUDIT_TABLE,
+            };
+            use crate::tables::worker_checkpoints::{self, CheckpointSubject};
+
+            const AT: u64 = 1_700_000_000_000_001_000;
+            let (_root, db, pin, active) = open_records(12);
+            let identity = pin.identity();
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let id = memory(2);
+            let key = id.to_be_bytes();
+            let ids = [3, 8];
+            let txn = db.statement_write_txn().unwrap();
+            let audit = ExtractorPipelineAuditEntry::new(
+                id,
+                AT - 1,
+                pipeline_status::SUCCESS,
+                String::new(),
+                tier_status::RAN,
+                tier_status::RAN,
+                tier_status::RAN,
+                ExtractorItemCounts::zero(),
+                0,
+            );
+            txn.open_table(EXTRACTOR_PIPELINE_AUDIT_TABLE)
+                .unwrap()
+                .insert(key, &audit)
+                .unwrap();
+            txn.commit().unwrap();
+
+            let wal = |tag, mode, at, lsn| {
+                let payload =
+                    BackfillPayload::new(NAMESPACE, identity.space(), id, ids.to_vec(), mode)
+                        .unwrap();
+                let member = SpaceTransactionOperation::backfill(
+                    payload,
+                    RequestId::from([tag; 16]),
+                    [tag; 32],
+                    at,
+                )
+                .unwrap();
+                let transaction = SpaceTransactionPayload::new_group(
+                    identity,
+                    TxnId(uuid::Uuid::from_bytes([tag; 16])),
+                    at,
+                    vec![member],
+                )
+                .unwrap();
+                let mut record = transaction.wal_record();
+                record.lsn = Lsn(lsn);
+                record
+            };
+            let replay = |record: &WalRecord| {
+                let transaction = SpaceTransactionPayload::decode(&record.payload).unwrap();
+                pin.commit_space_transaction_without_keys(
+                    &db,
+                    NAMESPACE,
+                    active,
+                    record.lsn,
+                    &transaction,
+                )
+                .unwrap();
+            };
+            let inspect = |queued, live_time, dry_time| {
+                let read = db.read_txn().unwrap();
+                let queue = read.open_table(EXTRACTION_QUEUE_TABLE).unwrap();
+                assert_eq!(queue.len().unwrap(), u64::from(queued));
+                assert_eq!(queue.get(key).unwrap().is_some(), queued);
+                let saved_audit = read.open_table(EXTRACTOR_PIPELINE_AUDIT_TABLE).unwrap();
+                assert_eq!(saved_audit.get(key).unwrap().unwrap().value(), audit);
+                for extractor_id in ids {
+                    let subject = CheckpointSubject::MemoryExtractor {
+                        memory: key,
+                        extractor_id,
+                    };
+                    for (worker, at) in [("backfill", live_time), ("backfill.dry_run", dry_time)] {
+                        let row = worker_checkpoints::get(&read, worker, &subject).unwrap();
+                        if let Some(at) = at {
+                            let row = row.unwrap();
+                            assert!(row.is_completed());
+                            assert_eq!(row.started_at_unix_nanos, at);
+                            assert_eq!(row.completed_at_unix_nanos, at);
+                        } else {
+                            assert!(row.is_none());
+                        }
+                    }
+                }
+            };
+            let preview = |mode| {
+                MetadataDb::preview_backfill(
+                    &db.read_txn().unwrap(),
+                    scope,
+                    Some(memory(1)),
+                    memory(2),
+                    &ids,
+                    mode,
+                )
+                .unwrap()
+                .unwrap()
+            };
+            let dry = wal(1, BackfillMode::DryRun, AT, 41);
+            let live = wal(2, BackfillMode::Live, AT + 1, 42);
+            inspect(false, None, None);
+            assert_eq!(preview(BackfillMode::DryRun).pairs.completed, 2);
+            replay(&dry);
+            inspect(false, None, Some(AT));
+            let visit = preview(BackfillMode::Live);
+            assert_eq!(visit.memory_id, id);
+            assert!(visit.writes);
+            assert_eq!(visit.pairs.completed, 2);
+
+            replay(&live);
+            inspect(true, Some(AT + 1), Some(AT));
+            replay(&live);
+            inspect(true, Some(AT + 1), Some(AT));
+            let visit = preview(BackfillMode::Live);
+            assert!(!visit.writes);
+            assert_eq!(visit.pairs.skipped, 2);
+            assert_eq!(visit.pairs.completed, 0);
+
+            // A different record for the same pairs also preserves their checkpoints.
+            replay(&wal(3, BackfillMode::Live, AT + 2, 43));
+            inspect(true, Some(AT + 1), Some(AT));
+        }
+
+        #[test]
+        fn memories_keyed_admin_receipt() {
+            use crate::space_history::HistorySnapshot;
+            use crate::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
+            use brain_storage::wal::payload::DerivationRequeuePayload;
+
+            const AT: u64 = 1_700_000_000_000_001_000;
+            let (_root, db, pin, active) = open_records(2);
+            let identity = pin.identity();
+            let key = |tag| RequestId::from([tag; 16]);
+            let restore = |tag, id, hash| {
+                SpaceTransactionOperation::restore(
+                    RestorePayload {
+                        memory_id: id,
+                        request_id: key(tag),
+                        space_id: identity.space(),
+                        namespace_id: NAMESPACE,
+                    },
+                    [hash; 32],
+                    AT + 1,
+                )
+                .unwrap()
+            };
+            let reextract = |tag, id| {
+                SpaceTransactionOperation::requeue(
+                    DerivationRequeuePayload {
+                        namespace_id: NAMESPACE,
+                        space_id: identity.space(),
+                        selector: DerivationRequeueSelector::Memory(id),
+                    },
+                    key(tag),
+                    [tag; 32],
+                    AT + 1,
+                )
+                .unwrap()
+            };
+            let group = |tag, members| {
+                SpaceTransactionPayload::new_group(
+                    identity,
+                    TxnId(uuid::Uuid::from_bytes([tag; 16])),
+                    AT + 2,
+                    members,
+                )
+                .unwrap()
+            };
+            let apply = |lsn, transaction| {
+                pin.commit_space_transaction_without_keys(
+                    &db,
+                    NAMESPACE,
+                    active,
+                    Lsn(lsn),
+                    transaction,
+                )
+            };
+            let id = memory(1);
+            let other = memory(2);
+            let forget = ForgetPayload {
+                memory_id: id,
+                request_id: key(1),
+                space_id: identity.space(),
+                namespace_id: NAMESPACE,
+                mode: ForgetMode::Soft,
+                reason: ForgetReason::ClientRequest,
+            };
+            let transaction = group(
+                10,
+                vec![
+                    SpaceTransactionOperation::forget(forget, [1; 32], AT).unwrap(),
+                    restore(2, id, 2),
+                    restore(3, id, 3),
+                    reextract(4, id),
+                    reextract(5, id),
+                ],
+            );
+            let replay = SpaceTransactionPayload::decode(&transaction.encode_to_bytes()).unwrap();
+
+            for transaction in [&transaction, &replay, &replay] {
+                apply(42, transaction).unwrap();
+                let read = db.read_txn().unwrap();
+                for (tag, operation, response) in [
+                    (
+                        2,
+                        SpaceAdminOperation::Restore,
+                        SpaceAdminResponse::Restored(id),
+                    ),
+                    (
+                        3,
+                        SpaceAdminOperation::Restore,
+                        SpaceAdminResponse::AlreadyActive(id),
+                    ),
+                    (
+                        4,
+                        SpaceAdminOperation::Reextract,
+                        SpaceAdminResponse::Queued {
+                            memory_id: id,
+                            write_lsn: 42,
+                        },
+                    ),
+                    (
+                        5,
+                        SpaceAdminOperation::Reextract,
+                        SpaceAdminResponse::Queued {
+                            memory_id: id,
+                            write_lsn: 42,
+                        },
+                    ),
+                ] {
+                    assert_eq!(
+                        read_space_admin_receipt(&read, key(tag), operation, [tag; 32]).unwrap(),
+                        SpaceAdminReceiptLookup::Match(response),
+                    );
+                }
+                let history = HistorySnapshot::open(&read, db.history_retention(), AT + 2).unwrap();
+                let events = history
+                    .page(id, None, NonZeroUsize::new(10).unwrap())
+                    .unwrap()
+                    .items;
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|entry| entry.event.change == HistoryChange::Restored)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|entry| entry.event.change == HistoryChange::Reextracted)
+                        .count(),
+                    1
+                );
+            }
+
+            let refused = group(11, vec![reextract(6, other), restore(2, other, 7)]);
+            assert!(matches!(
+                apply(43, &refused),
+                Err(MetadataSinkError::Corruption(_))
+            ));
+            let read = db.read_txn().unwrap();
+            assert!(read
+                .open_table(EXTRACTION_QUEUE_TABLE)
+                .unwrap()
+                .get(other.to_be_bytes())
+                .unwrap()
+                .is_none());
+            for (tag, operation, hash, expected) in [
+                (
+                    2,
+                    SpaceAdminOperation::Restore,
+                    7,
+                    SpaceAdminReceiptLookup::Mismatch,
+                ),
+                (
+                    2,
+                    SpaceAdminOperation::Reextract,
+                    2,
+                    SpaceAdminReceiptLookup::Mismatch,
+                ),
+                (
+                    6,
+                    SpaceAdminOperation::Reextract,
+                    6,
+                    SpaceAdminReceiptLookup::Absent,
+                ),
+            ] {
+                assert_eq!(
+                    read_space_admin_receipt(&read, key(tag), operation, [hash; 32]).unwrap(),
+                    expected
+                );
+            }
+        }
+
+        #[test]
+        fn memories_reextract_replay() {
+            use crate::space_history::HistorySnapshot;
+            use crate::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
+            use brain_storage::wal::payload::DerivationRequeuePayload;
+
+            const AT: u64 = 1_700_000_000_000_001_000;
+            let (_root, db, pin, active) = open_records(10);
+            let identity = pin.identity();
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let forgotten = memory(10);
+            let forget = ForgetPayload {
+                memory_id: forgotten,
+                request_id: RequestId::from([14; 16]),
+                space_id: identity.space(),
+                namespace_id: NAMESPACE,
+                mode: ForgetMode::Soft,
+                reason: ForgetReason::ClientRequest,
+            };
+            let requeue = |tag, selector| {
+                SpaceTransactionOperation::requeue(
+                    DerivationRequeuePayload {
+                        namespace_id: NAMESPACE,
+                        space_id: identity.space(),
+                        selector,
+                    },
+                    RequestId::from([tag; 16]),
+                    [tag; 32],
+                    AT + 1,
+                )
+                .unwrap()
+            };
+            let mut members =
+                vec![SpaceTransactionOperation::forget(forget, [14; 32], AT).unwrap()];
+            members.extend((1..=10u8).map(|slot| {
+                requeue(
+                    15 + slot,
+                    DerivationRequeueSelector::Memory(memory(u64::from(slot))),
+                )
+            }));
+            let transaction = SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([15; 16])),
+                AT + 2,
+                members,
+            )
+            .unwrap();
+            let replay = SpaceTransactionPayload::decode(&transaction.encode_to_bytes()).unwrap();
+
+            for transaction in [&transaction, &replay] {
+                pin.commit_space_transaction_without_keys(
+                    &db,
+                    NAMESPACE,
+                    active,
+                    Lsn(42),
+                    transaction,
+                )
+                .unwrap();
+                let read = db.read_txn().unwrap();
+                let queue = read.open_table(EXTRACTION_QUEUE_TABLE).unwrap();
+                let history = HistorySnapshot::open(&read, db.history_retention(), AT + 2).unwrap();
+                for slot in 1..=10 {
+                    let id = memory(slot);
+                    let queued_at = queue.get(id.to_be_bytes()).unwrap().map(|row| row.value());
+                    let events = history
+                        .page(id, None, NonZeroUsize::new(10).unwrap())
+                        .unwrap()
+                        .items;
+                    let reextracted: Vec<_> = events
+                        .iter()
+                        .filter(|entry| entry.event.change == HistoryChange::Reextracted)
+                        .collect();
+                    if id == forgotten {
+                        assert_eq!(queued_at, None);
+                        assert!(reextracted.is_empty());
+                    } else {
+                        assert_eq!(queued_at, Some(AT + 1));
+                        assert_eq!(reextracted.len(), 1);
+                        assert_eq!(reextracted[0].position.parts(), (AT + 2, 42, 0));
+                        let DerivationRequeueOutcome::Selected(selected) =
+                            MetadataDb::preview_positioned_reextract(&read, scope, id).unwrap()
+                        else {
+                            panic!("fixture must hold the queued memory");
+                        };
+                        assert_eq!(
+                            selected.memory().and_then(|outcome| outcome.write_lsn()),
+                            Some(42)
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn memories_forget_cascade_replay_uses_store_grace() {
+            const FORGOT_AT: u64 = 1_700_000_000_000_000_010;
+            let (_root, db, pin, active) = open_records(10);
+            let db = db.with_forget_grace(ForgetGrace::new(ONE_DAY).unwrap());
+            let identity = pin.identity();
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let memory_id = memory(1);
+            seed_statement_with_evidence(
+                &db,
+                scope,
+                SessionId::DEFAULT,
+                memory(2),
+                memory_id,
+                FORGOT_AT - 1,
+            );
+
+            let forget = ForgetPayload {
+                memory_id,
+                request_id: RequestId::from([14; 16]),
+                space_id: identity.space(),
+                namespace_id: NAMESPACE,
+                mode: ForgetMode::Soft,
+                reason: ForgetReason::ClientRequest,
+            };
+            let transaction = SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([15; 16])),
+                FORGOT_AT + 1,
+                vec![SpaceTransactionOperation::forget(forget, [14; 32], FORGOT_AT).unwrap()],
+            )
+            .unwrap();
+            let transaction =
+                SpaceTransactionPayload::decode(&transaction.encode_to_bytes()).unwrap();
+            pin.commit_space_transaction_without_keys(
+                &db,
+                NAMESPACE,
+                active,
+                Lsn(42),
+                &transaction,
+            )
+            .unwrap();
+
+            assert_one_day_undo_rows(&db, scope, memory_id, FORGOT_AT);
+        }
+
+        #[test]
+        fn memories_history_apply_cascade() {
+            use crate::entity::ops::{entity_put_named, normalize_name};
+            use crate::relation::{ops::relation_create, types::relation_type_intern};
+            use crate::space_history::HistorySnapshot;
+            use crate::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+            use crate::tables::{relation::RelationAttribution, scope::DeclScope};
+            use brain_core::{
+                Cardinality, Entity, EntityId, EntityType, ExtractorId, Relation, RelationId,
+            };
+
+            const AT: u64 = 1_700_000_000_000_000_010;
+            let (_root, db, pin, active) = open_records(10);
+            let identity = pin.identity();
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let memory_id = memory(1);
+            seed_statement_with_evidence(&db, scope, SessionId::DEFAULT, memory(2), memory_id, AT);
+            let write = db.write_txn().unwrap();
+            let relation_type = relation_type_intern(
+                &write,
+                DeclScope::space("fixture", scope.space_id_bytes),
+                "knows",
+                None,
+                None,
+                Cardinality::ManyToMany,
+                false,
+                1,
+                "",
+                AT,
+            )
+            .unwrap();
+            let [from, to] = ["Ada", "Grace"].map(|name| {
+                let id = EntityId::new();
+                let entity = Entity::new_active(
+                    id,
+                    EntityType::PERSON_ID,
+                    name.into(),
+                    normalize_name(name),
+                    AT,
+                );
+                entity_put_named(
+                    &write,
+                    &fixture_entity_keys(),
+                    scope,
+                    &entity,
+                    Some(FIXTURE_SUBJECT),
+                    SessionId::DEFAULT,
+                    memory(2),
+                    AT,
+                )
+                .unwrap();
+                id
+            });
+            let relation = Relation::new_root(
+                RelationId::new(),
+                relation_type,
+                from,
+                to,
+                0.8,
+                vec![memory_id],
+                ExtractorId::from(0),
+                AT,
+                false,
+            );
+            let relation_id = relation_create(
+                &write,
+                scope,
+                &RelationAttribution::Unattributed,
+                SessionId::DEFAULT,
+                &relation,
+                AT,
+            )
+            .unwrap();
+            write.commit().unwrap();
+
+            let forget = SpaceTransactionOperation::forget(
+                ForgetPayload {
+                    memory_id,
+                    request_id: RequestId::from([14; 16]),
+                    space_id: identity.space(),
+                    namespace_id: NAMESPACE,
+                    mode: ForgetMode::Soft,
+                    reason: ForgetReason::ClientRequest,
+                },
+                [14; 32],
+                AT + 1,
+            )
+            .unwrap();
+            let restore = SpaceTransactionOperation::restore(
+                RestorePayload {
+                    memory_id,
+                    request_id: RequestId::from([16; 16]),
+                    space_id: identity.space(),
+                    namespace_id: NAMESPACE,
+                },
+                [16; 32],
+                AT + 2,
+            )
+            .unwrap();
+            for (position, tag, at, member) in [(42, 15, AT + 1, forget), (43, 17, AT + 2, restore)]
+            {
+                let group = SpaceTransactionPayload::new_group(
+                    identity,
+                    TxnId(uuid::Uuid::from_bytes([tag; 16])),
+                    at,
+                    vec![member],
+                )
+                .unwrap();
+                for _ in 0..2 {
+                    pin.commit_space_transaction_without_keys(
+                        &db,
+                        NAMESPACE,
+                        active,
+                        Lsn(position),
+                        &group,
+                    )
+                    .unwrap();
+                }
+            }
+
+            let path = db.path().to_owned();
+            drop(db);
+            let db = MetadataDb::open(path).unwrap();
+            let read = db.read_txn().unwrap();
+            let history = HistorySnapshot::open(&read, db.history_retention(), AT + 2).unwrap();
+            let page = history
+                .page(memory_id, None, NonZeroUsize::new(20).unwrap())
+                .unwrap();
+            let forgotten = page
+                .items
+                .iter()
+                .filter(|item| item.position.parts().1 == 42)
+                .map(|item| &item.event.change)
+                .collect::<Vec<_>>();
+            assert!(
+                matches!(
+                    forgotten.as_slice(),
+                    [
+                        HistoryChange::Forgotten(_),
+                        HistoryChange::FactRetracted(fact),
+                        HistoryChange::RelationArchived(archived),
+                        HistoryChange::RelationTombstoned(edge),
+                    ] if fact.tombstoned_at.is_none()
+                        && fact.evidence.len() == 1
+                        && archived.id == relation_id.to_bytes()
+                        && edge.id == relation_id.to_bytes()
+                ),
+                "{forgotten:?}"
+            );
+            let restored = page
+                .items
+                .iter()
+                .filter(|item| item.position.parts().1 == 43)
+                .map(|item| &item.event.change)
+                .collect::<Vec<_>>();
+            assert_eq!(restored.first(), Some(&&HistoryChange::Restored));
+            assert_eq!(restored.iter().filter(|change| matches!(
+                change,
+                HistoryChange::RelationUntombstoned(edge) if edge.id == relation_id.to_bytes()
+            )).count(), 1);
+            assert!(restored.iter().any(|change| matches!(
+                change,
+                HistoryChange::EvidenceReadded(crate::space_history::HistoryEvidence::Statement { before, .. })
+                    if before.tombstoned_at == Some(AT + 1)
+            )));
+        }
+
+        #[test]
+        fn memories_restore_refiles_lexical_postings() {
+            use crate::tables::lexical_postings::{lexical_key, PostingsReader};
+            use crate::LexicalAnalyzer;
+
+            struct Words;
+            impl LexicalAnalyzer for Words {
+                fn terms(&self, text: &str, out: &mut Vec<String>) {
+                    out.extend(text.split_whitespace().map(str::to_owned));
+                }
+            }
+
+            const AT: u64 = 1_700_000_000_000_002_000;
+            let (_root, db, pin, active) = open_records(0);
+            let identity = pin.identity();
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let keys = InMemoryEntityKeys::new([9; 32]);
+            let lexical = LexicalIndexing::new(&Words, &keys);
+            let target = memory(1);
+            let group = |tag, members| {
+                let transaction = SpaceTransactionPayload::new_group(
+                    identity,
+                    TxnId(uuid::Uuid::from_bytes([tag; 16])),
+                    AT + u64::from(tag),
+                    members,
+                )
+                .unwrap();
+                SpaceTransactionPayload::decode(&transaction.encode_to_bytes()).unwrap()
+            };
+            let apply = |lsn, transaction: &SpaceTransactionPayload| {
+                pin.commit_space_transaction_indexed(
+                    &db,
+                    NAMESPACE,
+                    active,
+                    Lsn(lsn),
+                    transaction,
+                    &keys,
+                    Some(&lexical),
+                )
+                .unwrap();
+            };
+            let encodes = (1..=10)
+                .map(|request| {
+                    let id = memory(u64::from(request));
+                    let text = if id == target { "cedar cedar" } else { "birch" };
+                    let speaker = (id == target).then_some("Ada");
+                    let sealed =
+                        seal_encode_payloads(Some(&keys), scope, id, None, text, &[]).unwrap();
+                    let mut body = fingerprint_test_body(
+                        id,
+                        NAMESPACE,
+                        identity.space(),
+                        request,
+                        *blake3::hash(text.as_bytes()).as_bytes(),
+                    );
+                    body.deduplicate = false;
+                    body.created_at_unix_nanos = AT;
+                    body.sealed_text = sealed.sealed_text;
+                    body.text_len = sealed.text_len;
+                    let source = speaker.map(|name| {
+                        brain_core::nodes::SourceContext::new(
+                            brain_core::nodes::SourceContextParts {
+                                created_at: None,
+                                creator: Some(
+                                    brain_core::nodes::SourceIdentity::new(name.into()).unwrap(),
+                                ),
+                                submitter: None,
+                                audience: Vec::new(),
+                                source: None,
+                                attachments: Vec::new(),
+                                lang: None,
+                                region: None,
+                                segments: Vec::new(),
+                            },
+                            text,
+                        )
+                        .unwrap()
+                    });
+                    body.sealed_source_context =
+                        seal_encode_source_context(Some(&keys), scope, id, None, source.as_ref())
+                            .unwrap();
+                    let record = SpaceEncodePayload::new(identity, body.request_id, body).unwrap();
+                    SpaceTransactionOperation::encode_replacing(record, None).unwrap()
+                })
+                .collect();
+            let assert_postings = |expected: &[MemoryId], length| {
+                let read = db.read_txn().unwrap();
+                let key =
+                    lexical_key(&read, Some(&keys), NAMESPACE.raw(), identity.space()).unwrap();
+                let reader = PostingsReader::open(&read).unwrap();
+                for digest in [key.digest("cedar"), key.speaker_digest("Ada")] {
+                    let ids = reader
+                        .memories(&digest)
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
+                    assert_eq!(ids, expected);
+                }
+                assert_eq!(
+                    reader
+                        .corpus(&read)
+                        .unwrap()
+                        .indexed_length(target)
+                        .unwrap(),
+                    length
+                );
+            };
+
+            apply(40, &group(1, encodes));
+            assert_postings(&[target], Some(2));
+            let forget = SpaceTransactionOperation::forget(
+                ForgetPayload {
+                    memory_id: target,
+                    request_id: RequestId::from([31; 16]),
+                    space_id: identity.space(),
+                    namespace_id: NAMESPACE,
+                    mode: ForgetMode::Soft,
+                    reason: ForgetReason::ClientRequest,
+                },
+                [31; 32],
+                AT + 2,
+            )
+            .unwrap();
+            apply(41, &group(2, vec![forget]));
+            assert_postings(&[], None);
+            let restore = SpaceTransactionOperation::restore(
+                RestorePayload {
+                    memory_id: target,
+                    request_id: RequestId::from([32; 16]),
+                    space_id: identity.space(),
+                    namespace_id: NAMESPACE,
+                },
+                [32; 32],
+                AT + 3,
+            )
+            .unwrap();
+            let transaction = group(3, vec![restore]);
+            for _ in 0..2 {
+                apply(42, &transaction);
+                assert_postings(&[target], Some(2));
+            }
+        }
+
+        #[test]
+        fn memories_supersede_apply() {
+            use crate::space_history::HistorySnapshot;
+            use crate::tables::lexical_postings::PostingsReader;
+            use crate::LexicalAnalyzer;
+
+            struct Words;
+            impl LexicalAnalyzer for Words {
+                fn terms(&self, text: &str, out: &mut Vec<String>) {
+                    out.extend(text.split_whitespace().map(str::to_owned));
+                }
+            }
+
+            const AT: u64 = 1_700_000_000_000_002_000;
+            let (_root, db, pin, active) = open_records(8);
+            let identity = pin.identity();
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let keys = InMemoryEntityKeys::new([9; 32]);
+            let lexical = LexicalIndexing::new(&Words, &keys);
+            let [previous, forgotten, successor, rejected] = [9, 10, 11, 12].map(memory);
+            let encode = |id, request, predecessor| {
+                let text = if id == forgotten {
+                    "forgotten"
+                } else {
+                    "shared text"
+                };
+                let sealed = seal_encode_payloads(Some(&keys), scope, id, None, text, &[]).unwrap();
+                let mut body = fingerprint_test_body(
+                    id,
+                    NAMESPACE,
+                    identity.space(),
+                    request,
+                    *blake3::hash(text.as_bytes()).as_bytes(),
+                );
+                body.created_at_unix_nanos = AT;
+                body.sealed_text = sealed.sealed_text;
+                body.text_len = sealed.text_len;
+                let record = SpaceEncodePayload::new(identity, body.request_id, body).unwrap();
+                SpaceTransactionOperation::encode_replacing(record, predecessor).unwrap()
+            };
+            let group = |tag, members| {
+                let transaction = SpaceTransactionPayload::new_group(
+                    identity,
+                    TxnId(uuid::Uuid::from_bytes([tag; 16])),
+                    AT + u64::from(tag),
+                    members,
+                )
+                .unwrap();
+                SpaceTransactionPayload::decode(&transaction.encode_to_bytes()).unwrap()
+            };
+            let apply = |lsn, transaction: &SpaceTransactionPayload| {
+                pin.commit_space_transaction_indexed(
+                    &db,
+                    NAMESPACE,
+                    active,
+                    Lsn(lsn),
+                    transaction,
+                    &keys,
+                    Some(&lexical),
+                )
+            };
+            let forget = |id, request, at| {
+                SpaceTransactionOperation::forget(
+                    ForgetPayload {
+                        memory_id: id,
+                        request_id: RequestId::from([request; 16]),
+                        space_id: identity.space(),
+                        namespace_id: NAMESPACE,
+                        mode: ForgetMode::Soft,
+                        reason: ForgetReason::ClientRequest,
+                    },
+                    [request; 32],
+                    at,
+                )
+                .unwrap()
+            };
+            let row = |id: MemoryId| {
+                db.read_txn()
+                    .unwrap()
+                    .open_table(MEMORIES_TABLE)
+                    .unwrap()
+                    .get(id.to_be_bytes())
+                    .unwrap()
+                    .map(|row| row.value())
+            };
+            let history = |id| {
+                let read = db.read_txn().unwrap();
+                HistorySnapshot::open(&read, db.history_retention(), AT + 30)
+                    .unwrap()
+                    .page(id, None, NonZeroUsize::new(10).unwrap())
+                    .unwrap()
+                    .items
+            };
+            let indexed_length = |id| {
+                let read = db.read_txn().unwrap();
+                PostingsReader::open(&read)
+                    .unwrap()
+                    .corpus(&read)
+                    .unwrap()
+                    .indexed_length(id)
+                    .unwrap()
+            };
+
+            apply(
+                40,
+                &group(
+                    1,
+                    vec![encode(previous, 31, None), encode(forgotten, 32, None)],
+                ),
+            )
+            .unwrap();
+            apply(41, &group(2, vec![forget(forgotten, 33, AT + 2)])).unwrap();
+            let interrupted = group(
+                3,
+                vec![
+                    encode(successor, 34, Some(previous)),
+                    encode(rejected, 35, Some(forgotten)),
+                ],
+            );
+            assert!(matches!(
+                apply(42, &interrupted),
+                Err(MetadataSinkError::PredecessorForgotten(id)) if id == forgotten
+            ));
+            assert_eq!(row(previous).unwrap().superseded_by(), None);
+            assert!(row(successor).is_none());
+            assert!(row(rejected).is_none());
+            assert_eq!(indexed_length(previous), Some(2));
+            assert_eq!(indexed_length(successor), None);
+            assert_eq!(history(previous).len(), 1);
+            assert!(history(successor).is_empty());
+            assert!(history(rejected).is_empty());
+
+            let winner = group(3, vec![encode(successor, 34, Some(previous))]);
+            for _ in 0..2 {
+                assert_eq!(apply(42, &winner).unwrap()[0].memory_id(), successor);
+            }
+            let competing = group(4, vec![encode(rejected, 36, Some(previous))]);
+            for _ in 0..2 {
+                assert!(matches!(
+                    apply(43, &competing),
+                    Err(MetadataSinkError::PredecessorConflict(id)) if id == previous
+                ));
+            }
+            assert!(row(rejected).is_none());
+            assert!(history(rejected).is_empty());
+            assert_eq!(row(previous).unwrap().superseded_by(), Some(successor));
+            assert_eq!(row(successor).unwrap().supersedes(), Some(previous));
+            assert_eq!(indexed_length(previous), None);
+            assert_eq!(indexed_length(successor), Some(2));
+            assert_eq!(history(successor).len(), 1);
+            let events = history(previous);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].event.change, HistoryChange::Superseded);
+            assert_eq!(events[1].event.by_memory, Some(successor));
+
+            apply(43, &group(5, vec![forget(previous, 37, AT + 5)])).unwrap();
+            assert!(row(previous).unwrap().is_tombstoned());
+            assert_eq!(row(previous).unwrap().superseded_by(), Some(successor));
+            let restore = SpaceTransactionOperation::restore(
+                RestorePayload {
+                    memory_id: previous,
+                    namespace_id: NAMESPACE,
+                    space_id: identity.space(),
+                    request_id: RequestId::from([38; 16]),
+                },
+                [38; 32],
+                AT + 6,
+            )
+            .unwrap();
+            apply(44, &group(6, vec![restore])).unwrap();
+            let restored = row(previous).unwrap();
+            assert!(restored.is_active());
+            assert_eq!(restored.superseded_by(), Some(successor));
+            assert_eq!(indexed_length(previous), None);
+            let read = db.read_txn().unwrap();
+            let key = fingerprint_key(identity.space(), None, &restored.content_hash.unwrap());
+            assert_eq!(
+                final_entry(&read, &key).unwrap().unwrap().memory_id(),
+                successor
+            );
+            assert_eq!(apply(42, &winner).unwrap()[0].memory_id(), successor);
+            let events = history(previous);
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|entry| entry.event.change.clone())
+                    .collect::<Vec<_>>(),
+                [
+                    HistoryChange::Stored,
+                    HistoryChange::Superseded,
+                    HistoryChange::Forgotten(crate::space_history::HistoryForgetMode::Soft),
+                    HistoryChange::Restored
+                ]
+            );
+        }
+
+        #[test]
+        fn memories_source_erase_on_replay_and_reclaim() {
+            use crate::tables::memory_source::put_memory_source;
+            use brain_protocol::ops::memory::MemorySourceWire;
+            use brain_storage::wal::payload::ReclaimPayload;
+
+            const AT: u64 = 1_700_000_000_000_000_010;
+            let (_root, db, pin, active) = open_records(10);
+            let identity = pin.identity();
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let keys = InMemoryEntityKeys::new([9; 32]);
+            let source = MemorySourceWire {
+                client_request_id: None,
+                key_id: Some([0x47; 16]),
+            };
+            let [hard, soft] = [memory(1), memory(2)];
+            let write = db.statement_write_txn().unwrap();
+            for id in [hard, soft] {
+                put_memory_source(&write, Some(&keys), scope, id, &source).unwrap();
+            }
+            write.commit().unwrap();
+
+            let has_source = |id: MemoryId| {
+                db.read_txn()
+                    .unwrap()
+                    .open_table(MEMORY_SOURCE_TABLE)
+                    .unwrap()
+                    .get(id.to_be_bytes())
+                    .unwrap()
+                    .is_some()
+            };
+            assert!(has_source(hard));
+            assert!(has_source(soft));
+
+            let forget = |memory_id, mode, request| {
+                SpaceTransactionOperation::forget(
+                    ForgetPayload {
+                        memory_id,
+                        request_id: RequestId::from([request; 16]),
+                        space_id: identity.space(),
+                        namespace_id: NAMESPACE,
+                        mode,
+                        reason: ForgetReason::ClientRequest,
+                    },
+                    [request; 32],
+                    AT,
+                )
+                .unwrap()
+            };
+            let group = SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([17; 16])),
+                AT + 1,
+                vec![
+                    forget(hard, ForgetMode::Hard, 14),
+                    forget(soft, ForgetMode::Soft, 15),
+                ],
+            )
+            .unwrap();
+            let group = SpaceTransactionPayload::decode(&group.encode_to_bytes()).unwrap();
+            for _ in 0..2 {
+                pin.commit_space_transaction_without_keys(&db, NAMESPACE, active, Lsn(42), &group)
+                    .unwrap();
+                assert!(
+                    !has_source(hard),
+                    "hard forget must erase source attribution"
+                );
+                assert!(
+                    has_source(soft),
+                    "soft forget must retain source attribution"
+                );
+            }
+
+            let reclaim = ReclaimPayload {
+                slot_id: soft.slot(),
+                old_version: soft.version(),
+                new_version: soft.version() + 1,
+                memory_id: soft,
+                at_unix_nanos: AT + 2,
+            };
+            db.apply_reclaim(43, &reclaim).unwrap();
+            assert!(!has_source(soft), "reclaim must erase source attribution");
+        }
+
+        #[test]
+        fn memories_source_wal_replay() {
+            use crate::tables::memory_source::seal_encode_source;
+            use brain_protocol::ops::memory::MemorySourceWire;
+
+            let (_root, db, pin, active) = open_records(8);
+            let identity = pin.identity();
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let keys = InMemoryEntityKeys::new([9; 32]);
+            let source = MemorySourceWire {
+                client_request_id: Some("caller-id".to_owned().try_into().unwrap()),
+                key_id: Some([0x47; 16]),
+            };
+            let record = |slot, request| {
+                let id = memory(slot);
+                let sealed =
+                    seal_encode_payloads(Some(&keys), scope, id, None, "text", &[]).unwrap();
+                let mut body =
+                    fingerprint_test_body(id, NAMESPACE, identity.space(), request, [0; 32]);
+                body.deduplicate = false;
+                body.content_hash = None;
+                body.sealed_text = sealed.sealed_text;
+                body.text_len = sealed.text_len;
+                SpaceEncodePayload::new(identity, body.request_id, body).unwrap()
+            };
+            let standalone = record(9, 14)
+                .with_sealed_source(
+                    seal_encode_source(Some(&keys), scope, memory(9), None, &source).unwrap(),
+                )
+                .unwrap();
+            let member = record(10, 15)
+                .with_sealed_source(
+                    seal_encode_source(Some(&keys), scope, memory(10), None, &source).unwrap(),
+                )
+                .unwrap();
+            let group = |members| {
+                SpaceTransactionPayload::new(
+                    identity,
+                    TxnId(uuid::Uuid::from_bytes([17; 16])),
+                    members,
+                )
+                .unwrap()
+            };
+            // A seal bound to a different memory must roll back the entire group.
+            let invalid = record(11, 16)
+                .with_sealed_source(member.sealed_source().to_vec())
+                .unwrap();
+            let bad_group = group(vec![member.clone(), invalid]);
+            assert!(matches!(
+                pin.commit_space_transaction_with_keys(
+                    &db,
+                    NAMESPACE,
+                    active,
+                    Lsn(43),
+                    &bad_group,
+                    &keys
+                ),
+                Err(MetadataSinkError::Corruption(_))
+            ));
+            {
+                let read = db.read_txn().unwrap();
+                let rows = read.open_table(MEMORIES_TABLE).unwrap();
+                let sources = read.open_table(MEMORY_SOURCE_TABLE).unwrap();
+                for slot in [10, 11] {
+                    assert!(rows.get(memory(slot).to_be_bytes()).unwrap().is_none());
+                    assert!(sources.get(memory(slot).to_be_bytes()).unwrap().is_none());
+                }
+            }
+            let invalid = standalone.clone().with_sealed_source(vec![0]).unwrap();
+            assert!(matches!(
+                pin.commit_space_encode_with_keys(&db, NAMESPACE, active, Lsn(42), &invalid, &keys),
+                Err(MetadataSinkError::Corruption(_))
+            ));
+            let group = group(vec![member.clone()]);
+            for _ in 0..2 {
+                pin.commit_space_encode_with_keys(
+                    &db,
+                    NAMESPACE,
+                    active,
+                    Lsn(42),
+                    &standalone,
+                    &keys,
+                )
+                .unwrap();
+                pin.commit_space_transaction_with_keys(
+                    &db,
+                    NAMESPACE,
+                    active,
+                    Lsn(43),
+                    &group,
+                    &keys,
+                )
+                .unwrap();
+            }
+            // A different seal must be refused, even with the same decoded attribution.
+            let other = standalone
+                .clone()
+                .with_sealed_source(
+                    seal_encode_source(Some(&keys), scope, memory(9), None, &source).unwrap(),
+                )
+                .unwrap();
+            assert!(matches!(
+                pin.commit_space_encode_with_keys(&db, NAMESPACE, active, Lsn(42), &other, &keys),
+                Err(MetadataSinkError::Corruption(_))
+            ));
+            let read = db.read_txn().unwrap();
+            let sources = read.open_table(MEMORY_SOURCE_TABLE).unwrap();
+            for (slot, record) in [(9, standalone), (10, member)] {
+                let id = memory(slot);
+                assert_eq!(
+                    sources.get(id.to_be_bytes()).unwrap().unwrap().value(),
+                    decode_sealed_payload(record.sealed_source()).unwrap(),
+                );
+                assert_eq!(
+                    crate::tables::memory_source::get_memory_source(&read, Some(&keys), scope, id)
+                        .unwrap(),
+                    Some(source.clone()),
+                );
+            }
+        }
+
+        #[test]
+        fn memories_count_links_replay_published_encode() {
+            let (_root, db, pin, active) = open_records(9);
+            let identity = pin.identity();
+            let ids = [memory(10), memory(1)];
+            let [source, target] = ids.map(NodeRef::Memory);
+            let keys = InMemoryEntityKeys::new([9; 32]);
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let sealed =
+                seal_encode_payloads(Some(&keys), scope, ids[0], None, "edge", &[]).unwrap();
+            let mut body = fingerprint_test_body(ids[0], NAMESPACE, identity.space(), 14, [0; 32]);
+            body.deduplicate = false;
+            body.content_hash = None;
+            body.sealed_text = sealed.sealed_text;
+            body.text_len = sealed.text_len;
+            body.edges.push(EdgePayload {
+                source,
+                target,
+                kind: KIND,
+                weight: 0.5,
+                origin: EdgeOrigin::Explicit,
+            });
+            let record = SpaceEncodePayload::new(identity, body.request_id, body).unwrap();
+            let record = SpaceEncodePayload::decode(&record.encode_to_bytes()).unwrap();
+
+            // Published receipts reject inline edges (space_encode_receipt.rs:280).
+            let lsn = Lsn(42);
+            let result =
+                pin.commit_space_encode_with_keys(&db, NAMESPACE, active, lsn, &record, &keys);
+            assert!(matches!(
+                result,
+                Err(MetadataSinkError::Corruption(reason))
+                    if reason == "space ENCODE insert receipts require no inline edges or opaque response"
+            ));
+            let body = record.body_for(identity, NAMESPACE).unwrap();
+            for _ in 0..2 {
+                let write = db.statement_write_txn().unwrap();
+                db.apply_new_encode(
+                    &write,
+                    lsn.raw(),
+                    body.created_at_unix_nanos,
+                    body,
+                    EncodeTarget::Published(pin.generation(), &keys, None),
+                    None,
+                )
+                .unwrap();
+                write.commit().unwrap();
+                assert_counts(&db, identity, ids, 1);
+            }
+        }
     }
 
     fn seed_fingerprint_test_row(
@@ -3752,7 +6220,15 @@ mod tests {
         let effects = project_space_transaction(Lsn(1), transaction, identity, namespace)?;
         let read = db.read_txn().unwrap();
         let mut ledger = FingerprintLedger::default();
-        ledger.fold(&read, identity, namespace, transaction, &effects, keys)?;
+        ledger.fold(
+            &read,
+            identity,
+            namespace,
+            Lsn(1),
+            transaction,
+            &effects,
+            keys,
+        )?;
         ledger.verify(&read)
     }
 
@@ -3824,17 +6300,28 @@ mod tests {
             panic!("expected a session FORGET member");
         };
         let write = db.statement_write_txn().unwrap();
-        let forgotten = SessionForget {
+        let mut history = HashMap::new();
+        SessionForget {
             namespace_id: *namespace_id,
             space_id: *space_id,
             session_id: *session_id,
             mode: *mode,
             memories,
         }
-        .apply(db, &write, lsn, member)
+        .apply(db, &write, lsn, member, &mut history)
         .unwrap();
         write.commit().unwrap();
-        forgotten
+        memories
+            .iter()
+            .copied()
+            .filter(|memory| {
+                history.get(memory).is_some_and(|events| {
+                    events
+                        .iter()
+                        .any(|event| matches!(event.change, HistoryChange::Forgotten(_)))
+                })
+            })
+            .collect()
     }
 
     fn session_row(db: &MetadataDb, memory_id: MemoryId) -> MemoryMetadata {
@@ -3879,6 +6366,7 @@ mod tests {
                 namespace_id: SESSION_NS,
             },
             true,
+            None,
         )
         .unwrap();
         refile_session_memory(&write, memory_id).unwrap();
@@ -3953,6 +6441,29 @@ mod tests {
         assert!(session_row(&db, memories[0]).is_active());
         assert_eq!(session_index(&db, 5), vec![memories[0]]);
         assert!(!session_row(&db, memories[1]).is_active());
+    }
+
+    #[test]
+    fn memories_forget_cascade_session_replay_uses_store_grace() {
+        let (_dir, db) = session_db();
+        let db = db.with_forget_grace(ForgetGrace::new(ONE_DAY).unwrap());
+        let space = session_space();
+        let scope = RowScope::new(SESSION_NS, space);
+        let memory_id = seed_session_memory(&db, space, 1, 5);
+        let subject_id = seed_session_memory(&db, space, 2, 5);
+        let member = session_forget_member(5, ForgetMode::Soft, vec![memory_id], 0x44);
+        let forgot_at = member.timestamp_ns();
+        seed_statement_with_evidence(
+            &db,
+            scope,
+            SessionId(5),
+            subject_id,
+            memory_id,
+            forgot_at - 1,
+        );
+
+        assert_eq!(apply_session_forget(&db, 30, &member), vec![memory_id]);
+        assert_one_day_undo_rows(&db, scope, memory_id, forgot_at);
     }
 
     /// A session FORGET moves every listed memory's slot from its live
@@ -4601,7 +7112,8 @@ mod tests {
             (foreign, ForgetMode::Soft),
         ] {
             let slot = memory_id.slot();
-            db.apply_forget(
+            seed_forget(
+                &db,
                 slot,
                 100 + slot,
                 &ForgetPayload {
@@ -4612,8 +7124,7 @@ mod tests {
                     mode,
                     reason: ForgetReason::ClientRequest,
                 },
-            )
-            .unwrap();
+            );
         }
         let payload = |memory_id, namespace_id: NamespaceId, request| RestorePayload {
             memory_id,
@@ -4623,7 +7134,8 @@ mod tests {
         };
         let apply = |lsn, at, payload: &RestorePayload| {
             let txn = db.write_txn().unwrap();
-            let changed = MetadataDb::apply_restore_in_txn(&txn, lsn, at, payload, true).unwrap();
+            let changed =
+                MetadataDb::apply_restore_in_txn(&txn, lsn, at, payload, true, None).unwrap();
             txn.commit().unwrap();
             changed
         };
@@ -4649,8 +7161,7 @@ mod tests {
         assert!(!apply(12, 202, &payload(active, SESSION_NS, 12)));
         assert!(!apply(13, 203, &payload(hard, SESSION_NS, 13)));
         assert!(!apply(14, 204, &payload(foreign, NamespaceId(2), 14)));
-        db.apply_restore_memory(15, 205, &payload(shard, SESSION_NS, 15))
-            .unwrap();
+        seed_restore(&db, 15, 205, &payload(shard, SESSION_NS, 15));
         assert!(session_row(&db, shard).is_active());
         assert!(!session_row(&db, foreign).is_active());
         assert_queue();
@@ -4683,7 +7194,7 @@ mod tests {
             mode: ForgetMode::Soft,
             reason: ForgetReason::ClientRequest,
         };
-        db.apply_forget(2, 300, &forget).unwrap();
+        seed_forget(&db, 2, 300, &forget);
         assert_eq!(fingerprint(&db), None);
 
         // Both restores were admitted while the memory was forgotten; only
@@ -4695,7 +7206,7 @@ mod tests {
                 space_id: space,
                 namespace_id: namespace,
             };
-            db.apply_restore_memory(lsn, at, &payload).unwrap();
+            seed_restore(&db, lsn, at, &payload);
             SpaceTransactionPayload::new_group(
                 identity,
                 TxnId(uuid::Uuid::from_bytes([request; 16])),
@@ -4720,6 +7231,7 @@ mod tests {
                         &read,
                         identity,
                         namespace,
+                        Lsn(offset),
                         transaction,
                         &effects,
                         Some(&keys),
@@ -4803,8 +7315,7 @@ mod tests {
     #[test]
     fn forget_stale_fingerprint_key_stays_with_its_owner() {
         let (_dir, db, _forgotten, key, forget) = forget_fingerprint_fixture(2);
-        db.apply_forget(2, 1_700_000_000_000_000_001, &forget)
-            .unwrap();
+        seed_forget(&db, 2, 1_700_000_000_000_000_001, &forget);
         let entry = forget_fingerprint_entry(&db, &key).expect("another memory's key stays");
         assert_ne!(entry.memory_id(), forget.memory_id);
 
@@ -4825,8 +7336,7 @@ mod tests {
     #[test]
     fn forget_fingerprint_key_is_removed_for_its_owner() {
         let (_dir, db, _forgotten, key, forget) = forget_fingerprint_fixture(1);
-        db.apply_forget(2, 1_700_000_000_000_000_001, &forget)
-            .unwrap();
+        seed_forget(&db, 2, 1_700_000_000_000_000_001, &forget);
         assert!(forget_fingerprint_entry(&db, &key).is_none());
     }
 
@@ -4877,8 +7387,8 @@ mod tests {
         };
         let earlier = 1_700_000_000_000_000_001;
         let restamp = earlier + 10;
-        db.apply_forget(2, earlier, &forget).unwrap();
-        db.apply_forget(3, restamp, &forget).unwrap();
+        seed_forget(&db, 2, earlier, &forget);
+        seed_forget(&db, 3, restamp, &forget);
         let transaction = SpaceTransactionPayload::new_group(
             identity,
             TxnId(uuid::Uuid::from_bytes([5; 16])),
@@ -4953,7 +7463,7 @@ mod tests {
             vec![SpaceTransactionOperation::forget(forget, [6; 32], timestamp).unwrap()],
         )
         .unwrap();
-        db.apply_forget(2, timestamp, &forget).unwrap();
+        seed_forget(&db, 2, timestamp, &forget);
         let receipt = SpaceTxnReceipt::new(
             identity,
             transaction.transaction_id(),
@@ -5198,7 +7708,7 @@ mod tests {
             vec![SpaceTransactionOperation::forget(forget, [13; 32], timestamp).unwrap()],
         )
         .unwrap();
-        db.apply_forget(3, timestamp, &forget).unwrap();
+        seed_forget(&db, 3, timestamp, &forget);
         {
             let read = db.read_txn().unwrap();
             let row = read
@@ -5503,7 +8013,8 @@ mod tests {
                 pointer,
             );
 
-            db.apply_forget(
+            seed_forget(
+                &db,
                 1,
                 1_700_000_000_000_000_001,
                 &ForgetPayload {
@@ -5514,8 +8025,7 @@ mod tests {
                     mode: ForgetMode::Hard,
                     reason: ForgetReason::ClientRequest,
                 },
-            )
-            .unwrap();
+            );
 
             let rtxn = db.read_txn().unwrap();
             assert!(memory_vector_pointer_get(&rtxn, id).unwrap().is_none());

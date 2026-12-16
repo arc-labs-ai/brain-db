@@ -14,31 +14,31 @@ use brain_metadata::{
 };
 use brain_ops::handlers::encode::{encode_ack, PreparedNativeEncode, ValidatedNativeEncode};
 use brain_ops::index::text_indexer::LexicalChange;
-#[cfg(test)]
-use brain_ops::write::Phase;
-use brain_ops::write::SpaceEncodeIntent;
+use brain_ops::write::{EncodeSource, Phase, SpaceEncodeIntent, SpaceEncodeIntentError, Write};
 use brain_ops::writer::{wal_map::space_encode_to_wal_payload, WalSinkError};
 use brain_ops::{OpError, OpsContext, RealWriterHandle, RequestCaller};
 use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::executor::ResidentSpaceUse;
+use brain_protocol::error::MemoryLifecycleReason;
 use brain_protocol::ops::memory::{
     EncodeStageArtifact, EncodeTrace, EncodeTraceArtifacts, EncodeTraceDedup, EncodeTraceStage,
     EncodeTraceStageStatus,
 };
+use brain_protocol::ops::memory::{MemorySupersedeRequest, MemorySupersedeResponse};
 use brain_protocol::receipt::Stage as ReceiptStage;
 use brain_protocol::{EncodeRequest, EncodeResponse, StageKind, WaitMode};
 use brain_storage::wal::{
     payload::{SpaceEncodeEffects, SpaceEncodePayload},
     Lsn,
 };
-use brain_storage::SpaceIdentity;
+use brain_storage::{NamespaceCatalog, SpaceIdentity};
 use brain_telemetry::StageClock;
 use redb::ReadableTable;
 
 use super::custody::CustodyError;
 use super::errors::{custody_refusal, unavailable};
 use super::registry::JobClass;
-use super::transaction::{buffered_encode_ack, transaction_authority};
+use super::transaction::{buffered_encode_ack, replacement_transaction, transaction_authority};
 use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError, WriteFault};
 use super::{now_unix_nanos, ContentHitQuery, PayloadKeys, SpaceOperations};
 #[cfg(test)]
@@ -54,6 +54,7 @@ pub enum EncodeWrite {
         prepared: Box<PreparedNativeEncode>,
         vector: Box<[f32; VECTOR_DIM]>,
         writer: Arc<RealWriterHandle>,
+        predecessor: Option<MemoryId>,
     },
     /// A built intent, already authorized for its actor, whose memory
     /// identifier the caller allocated; refused when that slot's identifier
@@ -62,6 +63,7 @@ pub enum EncodeWrite {
     Intent {
         intent: SpaceEncodeIntent,
         subject: Option<SubjectId>,
+        predecessor: Option<MemoryId>,
     },
 }
 
@@ -89,18 +91,24 @@ pub struct EncodeFacts {
     subject: Option<MemorySubject>,
     tier: TrustTier,
     query: Option<ContentHitQuery>,
+    predecessor: Option<MemoryId>,
 }
 
 impl EncodeFacts {
-    pub fn of(prepared: &PreparedNativeEncode) -> Self {
+    fn of(prepared: &PreparedNativeEncode, predecessor: Option<MemoryId>) -> Self {
         Self {
             identity: prepared.identity(),
             namespace: prepared.namespace(),
             request_id: prepared.request_id(),
-            request_digest: *prepared.request_digest(),
+            request_digest: operation_digest(*prepared.request_digest(), predecessor),
             subject: prepared.subject(),
             tier: prepared.tier(),
-            query: ContentHitQuery::from_prepared(prepared),
+            query: if predecessor.is_none() {
+                ContentHitQuery::from_prepared(prepared)
+            } else {
+                None
+            },
+            predecessor,
         }
     }
 }
@@ -109,10 +117,19 @@ impl EncodeFacts {
 /// lexical changes it makes once applied.
 pub struct PendingEncode {
     keys: PayloadKeys,
-    payload: SpaceEncodePayload,
+    payload: EncodeCommit,
     request_id: RequestId,
     lexical: Vec<LexicalChange>,
     schema: EncodeSchema,
+}
+
+enum EncodeCommit {
+    Standalone(Box<SpaceEncodePayload>),
+    Replacement {
+        predecessor: MemoryId,
+        payload: brain_storage::wal::payload::SpaceTransactionPayload,
+        event: Box<brain_ops::EventEnvelope>,
+    },
 }
 
 /// A terminal ENCODE result with the stage boundaries reached on its lane.
@@ -126,6 +143,14 @@ impl EncodeAnswer {
         Self {
             result,
             stages: None,
+        }
+    }
+
+    pub fn publish_replacement(&mut self, events: &brain_ops::EventBus) {
+        if let Ok(applied) = &mut self.result {
+            if let Some(event) = applied.take_replacement_event() {
+                events.publish_prestamped(*event);
+            }
         }
     }
 
@@ -191,6 +216,7 @@ pub enum AppliedEncode {
     Inserted {
         receipt: SpaceEncodeReceipt,
         schema_version: Option<u32>,
+        replacement_event: Option<Box<brain_ops::EventEnvelope>>,
     },
 }
 
@@ -201,7 +227,17 @@ impl AppliedEncode {
             Self::Inserted {
                 receipt,
                 schema_version,
+                ..
             } => (encode_ack(&receipt), Some(1), schema_version.map(u64::from)),
+        }
+    }
+
+    fn take_replacement_event(&mut self) -> Option<Box<brain_ops::EventEnvelope>> {
+        match self {
+            Self::Inserted {
+                replacement_event, ..
+            } => replacement_event.take(),
+            Self::Existing(_) => None,
         }
     }
 
@@ -294,6 +330,54 @@ impl SpaceOperations {
         writer: Arc<RealWriterHandle>,
         clock: &StageClock,
     ) -> Result<(EncodeResponse, Option<u64>, Option<u64>), OpError> {
+        self.encode_operation(caller, request, ctx, writer, clock, None)
+            .await
+    }
+
+    /// Replace a memory in the caller's exact space and identify both members of the chain.
+    pub async fn supersede(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: MemorySupersedeRequest,
+        ctx: &OpsContext,
+        writer: Arc<RealWriterHandle>,
+        clock: &StageClock,
+    ) -> Result<(MemorySupersedeResponse, Option<u64>, Option<u64>), OpError> {
+        caller.require(brain_metadata::api_keys::bits::FORGET, "MEMORY_SUPERSEDE")?;
+        let predecessor = MemoryId::from_raw(request.memory_id);
+        let replacement = EncodeRequest {
+            text: request.text,
+            session_id: request.session_id,
+            source_context: request.source_context,
+            act_as: request.act_as,
+            txn_id: None,
+            wait: WaitMode::Ack,
+            allow_duplicates: true,
+        };
+        let (ack, writes, schema) = self
+            .encode_operation(caller, replacement, ctx, writer, clock, Some(predecessor))
+            .await?;
+        Ok((
+            MemorySupersedeResponse {
+                memory_id: ack.memory_id,
+                superseded_id: request.memory_id,
+                lsn: ack.lsn,
+                pending_stages: ack.pending_stages,
+            },
+            writes,
+            schema,
+        ))
+    }
+
+    async fn encode_operation(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: EncodeRequest,
+        ctx: &OpsContext,
+        writer: Arc<RealWriterHandle>,
+        clock: &StageClock,
+        predecessor: Option<MemoryId>,
+    ) -> Result<(EncodeResponse, Option<u64>, Option<u64>), OpError> {
         let (txn_id, wait) = (request.txn_id, request.wait);
         let validated = ValidatedNativeEncode::new(request, &caller, &ctx.planner_ctx)?;
         if wait == WaitMode::Derived && txn_id.is_some() {
@@ -313,7 +397,7 @@ impl SpaceOperations {
         }
         let probe = ContentHitWrite::Native {
             caller: caller.clone(),
-            facts: Box::new(EncodeFacts::of(&prepared)),
+            facts: Box::new(EncodeFacts::of(&prepared, predecessor)),
         };
         if let Some(receipt) = self.submit(key, probe, JobClass::Foreground, None).await? {
             let mut response = AppliedEncode::Existing(receipt).response();
@@ -344,6 +428,7 @@ impl SpaceOperations {
             prepared: Box::new(prepared),
             vector: Box::new(vector?),
             writer,
+            predecessor,
         };
         let answer = self.submit(key, write, JobClass::Foreground, None).await?;
         let mut response = answer.timed(clock)?.response();
@@ -454,7 +539,7 @@ impl SpaceOperations {
             };
             let status = match &settlement {
                 WriteSettlement::Complete => EncodeTraceStageStatus::Ok,
-                WriteSettlement::Failed(failure) if failure.stage() == stage => {
+                WriteSettlement::Failed(failure) if failure.stage() == stage.reported() => {
                     EncodeTraceStageStatus::Failed
                 }
                 WriteSettlement::Failed(_) => EncodeTraceStageStatus::Skipped,
@@ -621,7 +706,11 @@ impl SpaceOperations {
         let subject = authorize_encode(&caller, key.namespace(), &intent)?;
         self.submit(
             key,
-            EncodeWrite::Intent { intent, subject },
+            EncodeWrite::Intent {
+                intent,
+                subject,
+                predecessor: None,
+            },
             JobClass::Foreground,
             None,
         )
@@ -664,8 +753,9 @@ impl EncodeWrite {
                 prepared,
                 vector,
                 writer,
+                predecessor,
             } => {
-                let schema = match probe(ctx, &caller, &EncodeFacts::of(&prepared))? {
+                let schema = match probe(ctx, &caller, &EncodeFacts::of(&prepared, predecessor))? {
                     Probe::Receipt(receipt) => {
                         return Ok(Stage::Answer(Ok(AppliedEncode::Existing(receipt))));
                     }
@@ -682,20 +772,35 @@ impl EncodeWrite {
                 let identity = prepared.identity();
                 let subject = prepared.subject().map(MemorySubject::subject);
                 let ingested_at = now_unix_nanos()?;
-                let write = prepared.into_write(memory_id, *vector, ingested_at)?;
-                let intent =
-                    SpaceEncodeIntent::new(identity, ctx.stores().catalog(), request_id, write)
-                        .map_err(unavailable)?;
-                stage_intent(ctx, &intent, subject, schema)
+                let digest = operation_digest(*prepared.request_digest(), predecessor);
+                let write = prepared
+                    .into_write(memory_id, *vector, ingested_at)?
+                    .with_request_hash(digest);
+                let intent = direct_encode_intent(
+                    &caller,
+                    identity,
+                    ctx.stores().catalog(),
+                    request_id,
+                    write,
+                )
+                .map_err(unavailable)?;
+                stage_intent(ctx, &intent, subject, schema, predecessor)
             }
             #[cfg(test)]
-            Self::Intent { intent, subject } => {
+            Self::Intent {
+                intent,
+                subject,
+                predecessor,
+            } => {
                 let request = intent.request_key();
                 require_generation(ctx, request.identity())?;
                 if let Some(receipt) =
                     repeated_encode(ctx.records(), request.request_id(), intent.request_hash())?
                 {
                     return Ok(Stage::Answer(Ok(AppliedEncode::Existing(receipt))));
+                }
+                if let Some(predecessor) = predecessor {
+                    require_current_predecessor(ctx, predecessor, subject)?;
                 }
                 let candidate = ctx
                     .records()
@@ -707,7 +812,7 @@ impl EncodeWrite {
                     );
                 }
                 let schema = encode_schema(ctx.reader())?;
-                stage_intent(ctx, &intent, subject, schema)
+                stage_intent(ctx, &intent, subject, schema, predecessor)
             }
         }
     }
@@ -744,6 +849,13 @@ impl ContentHitWrite {
 }
 
 impl PendingEncode {
+    pub fn predecessor(&self) -> Option<MemoryId> {
+        match &self.payload {
+            EncodeCommit::Standalone(_) => None,
+            EncodeCommit::Replacement { predecessor, .. } => Some(*predecessor),
+        }
+    }
+
     /// Apply the ENCODE at its synced LSN. An unresolved append or a failed
     /// apply faults the space; a storage fault is answered as the shard's.
     pub fn finish(
@@ -762,14 +874,37 @@ impl PendingEncode {
             Ok(lsn) => lsn,
             Err(error) => return unresolved("space ENCODE", request_id, error),
         };
-        match ctx.records().commit_stamped_encode(
-            ctx.placement(),
-            lsn,
-            &payload,
-            &keys,
-            schema.generation,
-        ) {
-            Ok(receipt) => {
+        let applied = match payload {
+            EncodeCommit::Standalone(payload) => ctx
+                .records()
+                .commit_stamped_encode(ctx.placement(), lsn, &payload, &keys, schema.generation)
+                .map(|receipt| (receipt, None))
+                .map_err(unavailable),
+            EncodeCommit::Replacement {
+                payload, mut event, ..
+            } => ctx
+                .records()
+                .commit_transaction(ctx.placement(), lsn, &payload, Some(&keys))
+                .map_err(unavailable)
+                .and_then(|mut receipts| {
+                    let receipt = receipts
+                        .pop()
+                        .filter(|receipt| {
+                            receipts.is_empty()
+                                && receipt.request_id() == request_id
+                                && receipt.memory_id() == event.memory_id
+                        })
+                        .ok_or_else(|| {
+                            OpError::Internal(
+                                "replacement commit omitted its encode receipt".into(),
+                            )
+                        })?;
+                    event.lsn = receipt.lsn().raw();
+                    Ok((receipt, Some(event)))
+                }),
+        };
+        match applied {
+            Ok((receipt, replacement_event)) => {
                 ctx.measure_backlog();
                 (
                     Effect::Applied {
@@ -779,6 +914,7 @@ impl PendingEncode {
                     Ok(AppliedEncode::Inserted {
                         receipt,
                         schema_version: schema.revision,
+                        replacement_event,
                     }),
                 )
             }
@@ -814,6 +950,9 @@ fn probe(
     {
         return Ok(Probe::Receipt(receipt));
     }
+    if let Some(predecessor) = facts.predecessor {
+        require_current_predecessor(ctx, predecessor, facts.subject.map(MemorySubject::subject))?;
+    }
     let schema = encode_schema(ctx.reader())?;
     if let Some(query) = facts.query {
         if let Some(receipt) = bind_content(ctx, &query.with_schema(schema.has_user_declarations))?
@@ -822,6 +961,57 @@ fn probe(
         }
     }
     Ok(Probe::Insert(schema))
+}
+
+fn operation_digest(encode_digest: [u8; 32], predecessor: Option<MemoryId>) -> [u8; 32] {
+    let Some(predecessor) = predecessor else {
+        return encode_digest;
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"brain.memory.supersede.operation\0");
+    hash.update(&predecessor.to_be_bytes());
+    hash.update(&encode_digest);
+    *hash.finalize().as_bytes()
+}
+
+fn require_current_predecessor(
+    ctx: &LaneCtx<'_>,
+    id: MemoryId,
+    subject: Option<SubjectId>,
+) -> Result<(), OpError> {
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    let row = ctx
+        .records()
+        .with_scoped_snapshot(unavailable, |txn, scope| {
+            let table = match txn.open_table(MEMORIES_TABLE) {
+                Ok(table) => table,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+                Err(error) => return Err(unavailable(error)),
+            };
+            let row = table
+                .get(id.to_be_bytes())
+                .map_err(unavailable)?
+                .map(|row| row.value());
+            Ok(row.filter(|row| {
+                row.memory_id() == id
+                    && row.namespace_id == scope.namespace_id
+                    && row.space_id_bytes == scope.space_id_bytes
+                    && row.subject() == subject
+            }))
+        })?
+        .ok_or_else(|| OpError::NotFound {
+            what: "memory",
+            detail: "memory not found".into(),
+        })?;
+    if row.is_tombstoned() || row.is_hard_forgotten() {
+        return Err(OpError::MemoryLifecycle(MemoryLifecycleReason::Forgotten));
+    }
+    if row.superseded_by().is_some() {
+        return Err(OpError::MemoryLifecycle(
+            MemoryLifecycleReason::AlreadySuperseded,
+        ));
+    }
+    Ok(())
 }
 
 fn require_generation(ctx: &LaneCtx<'_>, identity: SpaceIdentity) -> Result<(), OpError> {
@@ -886,6 +1076,23 @@ fn bind_content(
     }
 }
 
+fn direct_encode_intent(
+    caller: &RequestCaller,
+    identity: SpaceIdentity,
+    catalog: &NamespaceCatalog,
+    request_id: RequestId,
+    write: Write,
+) -> Result<SpaceEncodeIntent, SpaceEncodeIntentError> {
+    let intent = SpaceEncodeIntent::new(identity, catalog, request_id, write)?;
+    Ok(match caller.key_id() {
+        Some(key_id) => intent.with_source(EncodeSource::new(
+            caller.client_request_id().cloned(),
+            key_id,
+        )),
+        None => intent,
+    })
+}
+
 /// Admit the request's payload key, mark the space for derivation and yield
 /// the ENCODE's WAL record. A custody publication whose outcome is unknown
 /// faults the space.
@@ -894,6 +1101,7 @@ fn stage_intent(
     intent: &SpaceEncodeIntent,
     subject: Option<SubjectId>,
     schema: EncodeSchema,
+    predecessor: Option<MemoryId>,
 ) -> Result<Stage<AppliedEncode, PendingEncode>, StageError> {
     let request = intent.request_key();
     let identity = request.identity();
@@ -921,7 +1129,30 @@ fn stage_intent(
         .with_effects(SpaceEncodeEffects::derivations(
             schema.has_user_declarations,
         ));
-    let record = payload.wal_record();
+    let mut lexical = LexicalChange::of_write(intent.write());
+    let (record, payload) = match predecessor {
+        Some(predecessor) => {
+            let event = replacement_event(intent.write())?;
+            let payload = replacement_transaction(payload, predecessor)?;
+            lexical.push(LexicalChange::MemoryForgotten {
+                id: predecessor,
+                space: identity.space(),
+                hard: false,
+            });
+            (
+                payload.wal_record(),
+                EncodeCommit::Replacement {
+                    predecessor,
+                    payload,
+                    event,
+                },
+            )
+        }
+        None => (
+            payload.wal_record(),
+            EncodeCommit::Standalone(Box::new(payload)),
+        ),
+    };
     ctx.mark_derivation()?;
     ctx.mark_links()?;
     Ok(Stage::Append {
@@ -930,10 +1161,45 @@ fn stage_intent(
             keys,
             payload,
             request_id: request.request_id(),
-            lexical: LexicalChange::of_write(intent.write()),
+            lexical,
             schema,
         },
     })
+}
+
+fn replacement_event(write: &Write) -> Result<Box<brain_ops::EventEnvelope>, OpError> {
+    let [Phase::UpsertMemory {
+        id,
+        text,
+        vector,
+        kind,
+        salience,
+        session_id,
+        ingested_at,
+        ..
+    }] = write.phases.as_slice()
+    else {
+        return Err(OpError::Internal(
+            "replacement must encode one memory".into(),
+        ));
+    };
+    Ok(Box::new(brain_ops::EventEnvelope {
+        lsn: 0,
+        event_type: brain_protocol::shared::enums::EventType::Encoded,
+        memory_id: *id,
+        session_id: *session_id,
+        kind: *kind,
+        salience: salience.raw(),
+        timestamp_unix_nanos: *ingested_at,
+        text: Some(text.clone()),
+        graph_payload: None,
+        edge_payload: None,
+        stage_kind: None,
+        stage_outcome: None,
+        stage_payload: None,
+        space_id: write.space_id,
+        vector: Some(Arc::from(vector.clone())),
+    }))
 }
 
 /// The generation stamp and user declaration receipt fields share one owner snapshot.
@@ -1018,4 +1284,220 @@ fn authorize_encode(
         ));
     }
     Ok(expected.map(MemorySubject::subject))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brain_core::{MemoryId, MemoryKind, Salience, SessionId, SpaceId};
+    use brain_metadata::api_keys::KeyId;
+    use brain_ops::write::WriteId;
+    use brain_protocol::ops::memory::ClientRequestId;
+
+    #[test]
+    fn memories_supersede_owner() {
+        use crate::shard::WalReplyDisposition;
+        use brain_metadata::MetadataDb;
+        use brain_ops::writer::{channel_wal_sink, WalAppendMessage};
+        use brain_ops::RedbCommittedWatermark;
+        use brain_planner::executor::context::NamespaceStores;
+        use brain_storage::wal::payload::SpaceTransactionPayload;
+        use brain_storage::ShardPaths;
+
+        fn deliver(message: WalAppendMessage, owner: &SpaceOperations, lsn: Lsn) {
+            WalReplyDisposition::for_records(&message.records).complete(
+                &owner.watermark,
+                message.reply,
+                Ok(vec![lsn]),
+            );
+        }
+
+        let (root, keys, caller) = super::super::published_encode_fixture();
+        glommio::LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                glommio::timer::timeout(std::time::Duration::from_secs(10), async move {
+                    let shard = root.path().join("0");
+                    let db =
+                        Arc::new(MetadataDb::open(ShardPaths::at(&shard).metadata_db()).unwrap());
+                    let stores = NamespaceStores::try_new(db, &shard).unwrap();
+                    let (wal, drain) = channel_wal_sink();
+                    let events = Arc::new(brain_ops::EventBus::default());
+                    let mut observer = events.receiver();
+                    let owner = Arc::new(
+                        SpaceOperations::new(
+                            stores,
+                            Some(keys),
+                            wal,
+                            RedbCommittedWatermark::new(),
+                        )
+                        .unwrap()
+                        .with_events(events),
+                    );
+                    let key = owner.slot_key(&caller).await.unwrap();
+                    let identity = owner.published(key, None).await.unwrap().identity();
+                    let namespace = key.namespace();
+                    let memory = |slot| MemoryId::pack(namespace.raw(), slot, 1);
+                    let make = |slot, request: u8, inputs: u8, predecessor| {
+                        let request_id = RequestId::from([request; 16]);
+                        let write = Write::single(
+                            WriteId::from_request(request_id, identity.space()),
+                            identity.space(),
+                            Phase::UpsertMemory {
+                                source_context: None,
+                                id: memory(slot),
+                                text: "identical replacement text".into(),
+                                vector: Box::new([0.25; VECTOR_DIM]),
+                                kind: MemoryKind::Episodic,
+                                salience: Salience::default(),
+                                session_id: SessionId::DEFAULT,
+                                subject: None,
+                                tier: caller.trust_tier(),
+                                ingested_at: 100,
+                                arena_slot: slot,
+                                embedding_model_fp: [1; 16],
+                                content_hash: None,
+                                deduplicate: false,
+                            },
+                        )
+                        .with_namespace(namespace)
+                        .with_request_hash(operation_digest([inputs; 32], predecessor));
+                        let intent = direct_encode_intent(
+                            &caller,
+                            identity,
+                            owner.stores.catalog(),
+                            request_id,
+                            write,
+                        )
+                        .unwrap();
+                        EncodeWrite::Intent {
+                            intent,
+                            subject: None,
+                            predecessor,
+                        }
+                    };
+                    let submit = |job| {
+                        let owner = owner.clone();
+                        glommio::spawn_local(async move {
+                            owner
+                                .submit(key, job, JobClass::Foreground, None)
+                                .await
+                                .and_then(EncodeAnswer::into_receipt)
+                        })
+                    };
+
+                    for slot in 1..=10 {
+                        let seed = submit(make(slot, slot as u8, 1, None));
+                        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(slot));
+                        assert_eq!(seed.await.unwrap().memory_id(), memory(slot));
+                    }
+
+                    let predecessor = Some(memory(1));
+                    let winner = submit(make(11, 11, 2, predecessor));
+                    let append = drain.recv_async().await.unwrap();
+                    let [record] = append.records.as_slice() else {
+                        panic!("replacement must append one record");
+                    };
+                    let transaction = SpaceTransactionPayload::decode(&record.payload).unwrap();
+                    assert_eq!(transaction.members()[0].expected_predecessor(), predecessor);
+                    let rival = submit(make(12, 12, 2, predecessor));
+                    let replay = submit(make(13, 11, 2, predecessor));
+                    assert!(observer.try_recv().is_err());
+
+                    deliver(append, &owner, Lsn(11));
+                    let receipt = winner.await.unwrap();
+                    assert_eq!(receipt.memory_id(), memory(11));
+                    assert_eq!(receipt.lsn(), Lsn(11));
+                    assert_eq!(replay.await.unwrap(), receipt);
+                    assert!(matches!(
+                        rival.await,
+                        Err(OpError::MemoryLifecycle(
+                            MemoryLifecycleReason::AlreadySuperseded
+                        ))
+                    ));
+                    let event = observer.try_recv().unwrap();
+                    assert_eq!(event.memory_id, receipt.memory_id());
+                    assert_eq!(event.lsn, receipt.lsn().raw());
+                    assert!(observer.try_recv().is_err());
+                    assert!(matches!(
+                        submit(make(13, 11, 3, predecessor)).await,
+                        Err(OpError::Conflict(_))
+                    ));
+                    assert!(matches!(
+                        submit(make(13, 11, 2, Some(memory(2)))).await,
+                        Err(OpError::Conflict(_))
+                    ));
+
+                    let faulted = submit(make(14, 14, 2, Some(memory(2))));
+                    let append = drain.recv_async().await.unwrap();
+                    drop(append.reply);
+                    assert!(matches!(faulted.await, Err(OpError::PermanentFault(_))));
+                    assert_eq!(owner.watermark.load(), 11);
+                    assert!(observer.try_recv().is_err());
+                    assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+                    owner.close().await;
+                    Ok(())
+                })
+                .await
+                .expect("replacement lane timed out");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn memories_source_context_reaches_intent() {
+        let root = tempfile::tempdir().unwrap();
+        let namespace = NamespaceId::from(17);
+        let catalog =
+            NamespaceCatalog::reconcile(root.path(), &[(0, "brain".into()), (17, "acme".into())])
+                .unwrap();
+        let space = SpaceId::from([1; 16]);
+        let identity = SpaceIdentity::new(
+            catalog.lookup(namespace).unwrap().uuid(),
+            space,
+            uuid::Uuid::from_bytes([2; 16]),
+        )
+        .unwrap();
+        let request_id = RequestId::from([3; 16]);
+        let write = Write::single(
+            WriteId::from_request(request_id, space),
+            space,
+            Phase::UpsertMemory {
+                source_context: None,
+                id: MemoryId::pack(17, 1, 1),
+                text: "quarterly garden plans".into(),
+                vector: Box::new([0.25; VECTOR_DIM]),
+                kind: MemoryKind::Episodic,
+                salience: Salience::default(),
+                session_id: SessionId::DEFAULT,
+                subject: None,
+                tier: TrustTier::Observed,
+                ingested_at: 100,
+                arena_slot: 1,
+                embedding_model_fp: [1; 16],
+                content_hash: None,
+                deduplicate: false,
+            },
+        )
+        .with_namespace(namespace)
+        .with_request_hash([4; 32]);
+
+        let key_id = KeyId::derive(&[5; 32]);
+        let caller = RequestCaller::for_tests().with_key_id(key_id);
+        let client_request_id =
+            ClientRequestId::try_from(String::from("caller-request-42")).unwrap();
+        for expected in [Some(client_request_id), None] {
+            let caller = caller.clone().with_client_request_id(expected.clone());
+            let intent =
+                direct_encode_intent(&caller, identity, &catalog, request_id, write.clone())
+                    .unwrap();
+            let source = intent.source().expect("authenticated encode source");
+            assert_eq!(source.client_request_id(), expected.as_ref());
+            assert_eq!(source.key_id(), key_id);
+        }
+
+        let intent = SpaceEncodeIntent::new(identity, &catalog, request_id, write).unwrap();
+        assert!(intent.source().is_none());
+    }
 }

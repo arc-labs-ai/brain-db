@@ -24,6 +24,46 @@ pub fn materialize_session_ordinals(txn: &redb::WriteTransaction) -> Result<(), 
     Ok(())
 }
 
+/// Remove the append-order tails owned by one space.
+pub fn purge_session_ordinals(
+    txn: &redb::WriteTransaction,
+    scope: super::scope::RowScope,
+) -> Result<(), redb::TableError> {
+    let (lo, hi) = session_range_bounds(scope.namespace_id, scope.space_id_bytes);
+    let mut table = txn.open_table(SESSION_ORDINALS)?;
+    for entry in table.extract_if(lo..=hi, |_, _| true)? {
+        entry?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub mod ordinal_fixture {
+    use super::SESSION_ORDINALS;
+    use redb::{
+        ReadTransaction, ReadableTable, ReadableTableMetadata, TableError, WriteTransaction,
+    };
+
+    pub fn insert(txn: &WriteTransaction, key: [u8; 28], tail: (u64, [u8; 16])) {
+        txn.open_table(SESSION_ORDINALS)
+            .expect("open session ordinals")
+            .insert(key, tail)
+            .expect("insert session ordinal");
+    }
+
+    pub fn get(txn: &ReadTransaction, key: [u8; 28]) -> Option<(u64, [u8; 16])> {
+        txn.open_table(SESSION_ORDINALS)
+            .expect("open session ordinals")
+            .get(key)
+            .expect("read session ordinal")
+            .map(|tail| tail.value())
+    }
+
+    pub fn count(txn: &ReadTransaction) -> Result<u64, TableError> {
+        Ok(txn.open_table(SESSION_ORDINALS)?.len()?)
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn append_session_turn(
     txn: &redb::WriteTransaction,

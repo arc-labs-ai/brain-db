@@ -684,6 +684,7 @@ impl CoverageHit {
 
     pub fn hydrate(self, edges: Option<MemoryEdgePage>, weight: RecallWeight) -> ResidentMemoryHit {
         ResidentMemoryHit {
+            row_source: HitRowSource::Committed,
             assertion: None,
             created_at: None,
             row: self.row,

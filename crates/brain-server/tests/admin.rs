@@ -2217,6 +2217,7 @@ async fn create_space(shard: &ShardHandle, caller: RequestCaller) {
     let req = WireRequestBody::SpaceCreate(SpaceCreateRequest {
         metadata: None,
         act_as: None,
+        extraction: brain_protocol::ExtractionMode::Enabled,
     });
     match dispatch_single(shard, caller, req).await {
         WireResponseBody::SpaceCreate(created) => assert!(created.created),

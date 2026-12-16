@@ -199,7 +199,7 @@ metadata.forgot_at = Some(now());
 metadata.tombstoned_at = Some(now());
 ```
 
-The row stays for the grace period. After grace, the slot is reclaimed and the row is deleted.
+The soft-forgotten row is eligible for restore until its restore deadline, computed from the forget time and the configured `[memory] forget_grace` (default seven days). Slot reclamation may retire the slot and delete the row at or after that deadline.
 
 ### 6. Reclamation
 

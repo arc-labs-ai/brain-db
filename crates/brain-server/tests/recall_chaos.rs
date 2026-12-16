@@ -134,6 +134,7 @@ async fn create_space(client: &mut TcpStream) {
     let body = RequestBody::SpaceCreate(SpaceCreateRequest {
         metadata: None,
         act_as: None,
+        extraction: brain_protocol::ExtractionMode::Enabled,
     });
     let opcode = body.opcode().as_u16();
     send_frame(client, Frame::new(opcode, FLAG_EOS, 99, body.encode()))
@@ -172,7 +173,10 @@ fn recall_request() -> RecallRequest {
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,

@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use brain_core::SpaceId;
-use brain_metadata::api_keys::{bits, hash_secret, ResolvedScope};
+use brain_metadata::api_keys::{bits, hash_secret, KeyId, ResolvedScope};
 use brain_metadata::tables::api_keys::API_KEYS_TABLE;
 use brain_metadata::{
     api_key_create, api_key_list_for_space, api_key_lookup_by_hash, api_key_lookup_by_secret,
@@ -57,12 +57,14 @@ pub struct RequestScope {
     /// live revocation re-check resolves the key row by this hash, so a
     /// key revoked mid-session stops the connection it authenticated.
     pub key_hash: [u8; 32],
+    pub key_id: KeyId,
 }
 
 impl RequestScope {
     /// Project a resolved row onto the connection scope.
     #[must_use]
     pub fn from_resolved(resolved: ResolvedScope, space_name: Option<String>) -> Self {
+        let key_id = resolved.key_id();
         Self {
             space_id: SpaceId(uuid::Uuid::from_bytes(resolved.space_id)),
             org_id: resolved.org_id,
@@ -72,6 +74,7 @@ impl RequestScope {
             permissions: resolved.permissions,
             may_act: resolved.may_act,
             key_hash: resolved.key_hash,
+            key_id,
         }
     }
 
@@ -108,6 +111,7 @@ impl RequestScope {
             self.permissions,
         )
         .with_session_id(connection_id)
+        .with_key_id(self.key_id)
         .with_space_string(self.space_name.clone().unwrap_or_default())
     }
 
@@ -190,6 +194,7 @@ impl RequestScope {
             bits::delegated_permissions(self.permissions, act_as.grant),
         )
         .with_session_id(connection_id)
+        .with_key_id(self.key_id)
         .with_space_string(space_name)
         .delegated(subject))
     }
@@ -789,6 +794,63 @@ mod tests {
         assert_eq!(scope.space_id, SpaceId(uuid::Uuid::from_bytes(key_space)));
     }
 
+    #[test]
+    fn memories_caller_key_id() {
+        let (_dir, store) = store();
+        let mint = |namespace: &str, space_id, permissions, may_act| {
+            store
+                .mint(
+                    space(2),
+                    [0; 16],
+                    namespace.into(),
+                    space_id,
+                    permissions,
+                    may_act,
+                    1_700_000_000_000_000_000,
+                )
+                .expect("mint fixture key")
+        };
+        let target = selector(bits::STANDARD_SPACE);
+        let principal = mint(
+            "svc",
+            space(9),
+            bits::ACT_AS | bits::STANDARD_SPACE,
+            vec![target.namespace.clone()],
+        );
+        let target_key = mint(
+            &target.namespace,
+            SpaceId::derive_from_string(&target.namespace, &target.space)
+                .0
+                .into_bytes(),
+            bits::STANDARD_SPACE,
+            Vec::new(),
+        );
+        let authenticate = |key: &MintedKey| {
+            derive_scope_from_handshake(&auth_token(key.secret_bytes.to_vec()), &store)
+                .expect("authenticate fixture key")
+        };
+        let scope = authenticate(&principal);
+        let id = scope.to_caller([1; 16]).key_id().expect("principal key ID");
+        assert_eq!(
+            authenticate(&principal).to_caller([2; 16]).key_id(),
+            Some(id)
+        );
+        let target_id = authenticate(&target_key)
+            .to_caller([3; 16])
+            .key_id()
+            .expect("target key ID");
+        assert_ne!(id, target_id);
+        let delegated = scope
+            .to_effective_caller(&target, [1; 16])
+            .expect("build delegated caller");
+        assert_eq!(delegated.namespace, target.namespace);
+        assert_eq!(delegated.key_id(), Some(id));
+        let expected = blake3::derive_key("brain api key id", &principal.key_hash);
+        assert_eq!(id.as_bytes(), &expected[..16]);
+        assert_ne!(id.as_bytes(), &principal.key_hash[..16]);
+        assert_eq!(brain_ops::RequestCaller::for_tests().key_id(), None);
+    }
+
     fn delegator(permissions: u32) -> RequestScope {
         RequestScope {
             space_id: SpaceId(uuid::Uuid::from_bytes(space(9))),
@@ -799,6 +861,7 @@ mod tests {
             permissions,
             may_act: vec!["*".into()],
             key_hash: [0u8; 32],
+            key_id: KeyId::derive(&[0; 32]),
         }
     }
 

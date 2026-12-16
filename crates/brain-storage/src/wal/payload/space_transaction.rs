@@ -9,15 +9,16 @@ use super::super::kinds::WalRecordKind;
 use super::super::record::{Lsn, WalRecord, MAX_PAYLOAD};
 use super::schema_page::{decode_schema_page, encode_schema_page, SchemaPage, SchemaPageError};
 use super::{
-    ForgetMode, ForgetPayload, LinkPayload, Reader, RestorePayload, SpaceEncodePayload,
-    UnlinkPayload, WalPayload,
+    decode_forget, decode_restore, encode_forget, encode_restore, ForgetMode, ForgetPayload,
+    LinkPayload, Reader, RestorePayload, SpaceEncodePayload, UnlinkPayload, WalPayload,
 };
 
 const MARKER: &[u8] = b"space-native-transaction\0";
-const SCHEMA: u8 = 4;
+const SCHEMA: u8 = 5;
 const MEMBER_HEADER_BYTES: usize = 1 + 16 + 32 + 8 + 4;
 pub const SESSION_TITLE_MAX_BYTES: usize = 256;
 pub const MAX_SPACE_TRANSACTION_OPS: usize = 1_000;
+pub const MAX_BACKFILL_EXTRACTORS: usize = 64;
 
 /// Ordered payload carried by one exact-space transaction member.
 #[derive(Debug, PartialEq)]
@@ -33,6 +34,8 @@ pub enum SpaceTransactionOperationPayload {
     Requeue(DerivationRequeuePayload),
     /// Advances the active rebuild cursor and queues the page's sealed selection.
     SchemaPage(SchemaPage),
+    /// Visits one memory of this space for the listed extractors; a live visit also queues them.
+    Backfill(BackfillPayload),
     /// Forgets the listed memories of one session of this space, each as a
     /// FORGET in `mode`. The owner selects `memories` when it stages the
     /// record, so a replay forgets exactly the same set. The apply forgets a
@@ -320,6 +323,111 @@ impl DerivationRequeuePayload {
     }
 }
 
+/// Whether a backfill visit also queues extraction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BackfillMode {
+    Live = 0,
+    DryRun = 1,
+}
+
+/// One exact-space memory visit and its requested extractor pairs.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BackfillPayload {
+    namespace_id: NamespaceId,
+    space_id: SpaceId,
+    memory_id: MemoryId,
+    extractor_ids: Vec<u32>,
+    mode: BackfillMode,
+}
+
+impl BackfillPayload {
+    pub fn new(
+        namespace_id: NamespaceId,
+        space_id: SpaceId,
+        memory_id: MemoryId,
+        extractor_ids: Vec<u32>,
+        mode: BackfillMode,
+    ) -> Result<Self, SpaceTransactionPayloadError> {
+        Self::validate_count(extractor_ids.len())?;
+        if !extractor_ids.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(SpaceTransactionPayloadError::Invalid(
+                "BACKFILL extractor IDs must be strictly ascending",
+            ));
+        }
+        Ok(Self {
+            namespace_id,
+            space_id,
+            memory_id,
+            extractor_ids,
+            mode,
+        })
+    }
+
+    pub fn memory_id(&self) -> MemoryId {
+        self.memory_id
+    }
+
+    pub fn extractor_ids(&self) -> &[u32] {
+        &self.extractor_ids
+    }
+
+    pub fn mode(&self) -> BackfillMode {
+        self.mode
+    }
+
+    fn validate_count(count: usize) -> Result<(), SpaceTransactionPayloadError> {
+        if !(1..=MAX_BACKFILL_EXTRACTORS).contains(&count) {
+            return Err(SpaceTransactionPayloadError::Invalid(
+                "invalid BACKFILL extractor count",
+            ));
+        }
+        Ok(())
+    }
+
+    fn encode_to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(38 + self.extractor_ids.len() * 4);
+        bytes.extend_from_slice(&self.namespace_id.raw().to_le_bytes());
+        bytes.extend_from_slice(&<[u8; 16]>::from(self.space_id));
+        bytes.extend_from_slice(&self.memory_id.to_be_bytes());
+        bytes.push(self.mode as u8);
+        bytes.push(self.extractor_ids.len() as u8);
+        for extractor_id in &self.extractor_ids {
+            bytes.extend_from_slice(&extractor_id.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, SpaceTransactionPayloadError> {
+        let truncated = |_| SpaceTransactionPayloadError::Truncated;
+        let mut reader = Reader::new(bytes);
+        let namespace_id = NamespaceId::from(reader.u32_le().map_err(truncated)?);
+        let space_id = SpaceId::from(reader.array16().map_err(truncated)?);
+        let memory_id = MemoryId::from_be_bytes(reader.array16().map_err(truncated)?);
+        let mode = match reader.u8().map_err(truncated)? {
+            0 => BackfillMode::Live,
+            1 => BackfillMode::DryRun,
+            _ => {
+                return Err(SpaceTransactionPayloadError::Invalid(
+                    "unknown BACKFILL mode",
+                ))
+            }
+        };
+        let count = usize::from(reader.u8().map_err(truncated)?);
+        Self::validate_count(count)?;
+        let mut extractor_ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            extractor_ids.push(reader.u32_le().map_err(truncated)?);
+        }
+        if !reader.is_at_end() {
+            return Err(SpaceTransactionPayloadError::Invalid(
+                "trailing BACKFILL bytes",
+            ));
+        }
+        Self::new(namespace_id, space_id, memory_id, extractor_ids, mode)
+    }
+}
+
 /// One operation and its native idempotency identity within a transaction.
 #[derive(Debug, PartialEq)]
 pub struct SpaceTransactionOperation {
@@ -327,19 +435,42 @@ pub struct SpaceTransactionOperation {
     request_hash: [u8; 32],
     timestamp_ns: u64,
     payload: SpaceTransactionOperationPayload,
+    expected_predecessor: Option<MemoryId>,
 }
 
 impl SpaceTransactionOperation {
     pub fn encode(payload: SpaceEncodePayload) -> Result<Self, SpaceTransactionPayloadError> {
+        Self::encode_replacing(payload, None)
+    }
+
+    /// Encode a memory with an optional current predecessor in the same space.
+    pub fn encode_replacing(
+        payload: SpaceEncodePayload,
+        expected_predecessor: Option<MemoryId>,
+    ) -> Result<Self, SpaceTransactionPayloadError> {
         let body = payload
             .body_for(payload.identity(), payload.local_namespace())
             .map_err(|error| SpaceTransactionPayloadError::Nested(error.to_string()))?;
-        Self::new(
+        if expected_predecessor.is_some_and(|id| {
+            id.is_null() || id == body.memory_id || id.namespace() != payload.local_namespace()
+        }) {
+            return Err(SpaceTransactionPayloadError::Invalid(
+                "invalid ENCODE predecessor",
+            ));
+        }
+        let mut member = Self::new(
             payload.native_request_id(),
             body.request_hash,
             body.created_at_unix_nanos,
             SpaceTransactionOperationPayload::Encode(Box::new(payload)),
-        )
+        )?;
+        member.expected_predecessor = expected_predecessor;
+        Ok(member)
+    }
+
+    #[must_use]
+    pub fn expected_predecessor(&self) -> Option<MemoryId> {
+        self.expected_predecessor
     }
 
     pub fn forget(
@@ -393,6 +524,20 @@ impl SpaceTransactionOperation {
             schema_page_request_hash(request_id, &encode_schema_page(&page)),
             timestamp_ns,
             SpaceTransactionOperationPayload::SchemaPage(page),
+        )
+    }
+
+    pub fn backfill(
+        payload: BackfillPayload,
+        request_id: RequestId,
+        request_hash: [u8; 32],
+        timestamp_ns: u64,
+    ) -> Result<Self, SpaceTransactionPayloadError> {
+        Self::new(
+            request_id,
+            request_hash,
+            timestamp_ns,
+            SpaceTransactionOperationPayload::Backfill(payload),
         )
     }
 
@@ -558,6 +703,7 @@ impl SpaceTransactionOperation {
             request_hash,
             timestamp_ns,
             payload,
+            expected_predecessor: None,
         })
     }
 
@@ -591,6 +737,7 @@ impl SpaceTransactionOperation {
             SpaceTransactionOperationPayload::Restore(payload) => payload.namespace_id,
             SpaceTransactionOperationPayload::Requeue(payload) => payload.namespace_id,
             SpaceTransactionOperationPayload::SchemaPage(page) => page.namespace(),
+            SpaceTransactionOperationPayload::Backfill(payload) => payload.namespace_id,
             SpaceTransactionOperationPayload::ForgetSession { namespace_id, .. }
             | SpaceTransactionOperationPayload::CreateSession { namespace_id, .. }
             | SpaceTransactionOperationPayload::DeleteSession { namespace_id, .. } => *namespace_id,
@@ -606,6 +753,7 @@ impl SpaceTransactionOperation {
             SpaceTransactionOperationPayload::Restore(payload) => payload.space_id,
             SpaceTransactionOperationPayload::Requeue(payload) => payload.space_id,
             SpaceTransactionOperationPayload::SchemaPage(page) => page.identity().space(),
+            SpaceTransactionOperationPayload::Backfill(payload) => payload.space_id,
             SpaceTransactionOperationPayload::ForgetSession { space_id, .. }
             | SpaceTransactionOperationPayload::CreateSession { space_id, .. }
             | SpaceTransactionOperationPayload::DeleteSession { space_id, .. } => *space_id,
@@ -616,7 +764,9 @@ impl SpaceTransactionOperation {
         let (tag, nested) = match &self.payload {
             SpaceTransactionOperationPayload::Encode(payload) => (0, payload.encode_to_bytes()),
             SpaceTransactionOperationPayload::Forget(payload) => {
-                (1, WalPayload::Forget(*payload).encode_to_bytes())
+                let mut bytes = Vec::new();
+                encode_forget(payload, &mut bytes);
+                (1, bytes)
             }
             SpaceTransactionOperationPayload::Link(payload) => {
                 (2, WalPayload::Link(*payload).encode_to_bytes())
@@ -625,10 +775,13 @@ impl SpaceTransactionOperation {
                 (3, WalPayload::Unlink(*payload).encode_to_bytes())
             }
             SpaceTransactionOperationPayload::Restore(payload) => {
-                (4, WalPayload::RestoreMemory(*payload).encode_to_bytes())
+                let mut bytes = Vec::new();
+                encode_restore(payload, &mut bytes);
+                (4, bytes)
             }
             SpaceTransactionOperationPayload::Requeue(payload) => (5, payload.encode_to_bytes()),
             SpaceTransactionOperationPayload::SchemaPage(page) => (9, encode_schema_page(page)),
+            SpaceTransactionOperationPayload::Backfill(payload) => (10, payload.encode_to_bytes()),
             SpaceTransactionOperationPayload::DeleteSession {
                 namespace_id,
                 space_id,
@@ -684,13 +837,21 @@ impl SpaceTransactionOperation {
                 encode_forget_session(*namespace_id, *space_id, *session_id, *mode, memories),
             ),
         };
-        let mut bytes = Vec::with_capacity(MEMBER_HEADER_BYTES + nested.len());
+        let predecessor_bytes =
+            usize::from(tag == 0) + 16 * usize::from(self.expected_predecessor.is_some());
+        let mut bytes = Vec::with_capacity(MEMBER_HEADER_BYTES + nested.len() + predecessor_bytes);
         bytes.push(tag);
         bytes.extend_from_slice(self.request_id.0.as_bytes());
         bytes.extend_from_slice(&self.request_hash);
         bytes.extend_from_slice(&self.timestamp_ns.to_le_bytes());
         bytes.extend_from_slice(&(nested.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&nested);
+        if tag == 0 {
+            bytes.push(u8::from(self.expected_predecessor.is_some()));
+            if let Some(id) = self.expected_predecessor {
+                bytes.extend_from_slice(&id.to_be_bytes());
+            }
+        }
         bytes
     }
 
@@ -722,6 +883,22 @@ impl SpaceTransactionOperation {
         let nested = reader
             .take(nested_len)
             .map_err(|_| SpaceTransactionPayloadError::Truncated)?;
+        let expected_predecessor = if tag == 0 {
+            let truncated = |_| SpaceTransactionPayloadError::Truncated;
+            match reader.u8().map_err(truncated)? {
+                0 => None,
+                1 => Some(MemoryId::from_be_bytes(
+                    reader.array16().map_err(truncated)?,
+                )),
+                _ => {
+                    return Err(SpaceTransactionPayloadError::Invalid(
+                        "invalid ENCODE predecessor tag",
+                    ))
+                }
+            }
+        } else {
+            None
+        };
         if !reader.is_at_end() {
             return Err(SpaceTransactionPayloadError::Invalid(
                 "trailing nested operation bytes",
@@ -742,20 +919,20 @@ impl SpaceTransactionOperation {
                         "ENCODE wrapper differs from its nested request facts",
                     ));
                 }
-                SpaceTransactionOperationPayload::Encode(Box::new(payload))
+                return Self::encode_replacing(payload, expected_predecessor);
             }
-            1 => match WalPayload::decode(WalRecordKind::Forget, nested)
-                .map_err(|error| SpaceTransactionPayloadError::Nested(error.to_string()))?
-            {
-                WalPayload::Forget(payload) if payload.request_id == request_id => {
-                    SpaceTransactionOperationPayload::Forget(payload)
-                }
-                _ => {
+            1 => {
+                let mut reader = Reader::new(nested);
+                let payload = decode_forget(&mut reader)
+                    .and_then(|payload| reader.finish().map(|()| payload))
+                    .map_err(|error| SpaceTransactionPayloadError::Nested(error.to_string()))?;
+                if payload.request_id != request_id {
                     return Err(SpaceTransactionPayloadError::Invalid(
                         "FORGET wrapper differs from its nested request identity",
                     ));
                 }
-            },
+                SpaceTransactionOperationPayload::Forget(payload)
+            }
             2 => match WalPayload::decode(WalRecordKind::Link, nested)
                 .map_err(|error| SpaceTransactionPayloadError::Nested(error.to_string()))?
             {
@@ -768,18 +945,18 @@ impl SpaceTransactionOperation {
                 WalPayload::Unlink(payload) => SpaceTransactionOperationPayload::Unlink(payload),
                 _ => return Err(SpaceTransactionPayloadError::Invalid("bad UNLINK member")),
             },
-            4 => match WalPayload::decode(WalRecordKind::RestoreMemory, nested)
-                .map_err(|error| SpaceTransactionPayloadError::Nested(error.to_string()))?
-            {
-                WalPayload::RestoreMemory(payload) if payload.request_id == request_id => {
-                    SpaceTransactionOperationPayload::Restore(payload)
-                }
-                _ => {
+            4 => {
+                let mut reader = Reader::new(nested);
+                let payload = decode_restore(&mut reader)
+                    .and_then(|payload| reader.finish().map(|()| payload))
+                    .map_err(|error| SpaceTransactionPayloadError::Nested(error.to_string()))?;
+                if payload.request_id != request_id {
                     return Err(SpaceTransactionPayloadError::Invalid(
                         "RESTORE wrapper differs from its nested request identity",
                     ));
                 }
-            },
+                SpaceTransactionOperationPayload::Restore(payload)
+            }
             5 => {
                 SpaceTransactionOperationPayload::Requeue(DerivationRequeuePayload::decode(nested)?)
             }
@@ -797,6 +974,7 @@ impl SpaceTransactionOperation {
                 }
                 SpaceTransactionOperationPayload::SchemaPage(page)
             }
+            10 => SpaceTransactionOperationPayload::Backfill(BackfillPayload::decode(nested)?),
             _ => {
                 return Err(SpaceTransactionPayloadError::Invalid(
                     "unknown operation tag",
@@ -981,6 +1159,19 @@ impl SpaceTransactionPayload {
                     if page.identity() != identity {
                         return Err(SpaceTransactionPayloadError::Invalid(
                             "schema page belongs to another physical generation",
+                        ));
+                    }
+                }
+                SpaceTransactionOperationPayload::Backfill(payload) => {
+                    validate_operation_scope(
+                        payload.space_id,
+                        payload.namespace_id,
+                        identity.space(),
+                        local_namespace,
+                    )?;
+                    if payload.memory_id.namespace() != local_namespace {
+                        return Err(SpaceTransactionPayloadError::Invalid(
+                            "BACKFILL memory belongs to another namespace",
                         ));
                     }
                 }
@@ -1272,6 +1463,26 @@ mod tests {
         )
     }
 
+    #[test]
+    fn memories_source_wal_grouped() {
+        let identity = fixture_identity(4, 5);
+        let source = vec![0xA1, 0xB2, 0xC3];
+        let group = SpaceTransactionPayload::new(
+            identity,
+            TxnId(Uuid::from_bytes([7; 16])),
+            vec![
+                operation(identity, 1, 8, 48)
+                    .with_sealed_source(source.clone())
+                    .unwrap(),
+                operation(identity, 2, 9, 48),
+            ],
+        )
+        .unwrap();
+        let decoded = SpaceTransactionPayload::decode(&group.encode_to_bytes()).unwrap();
+        assert_eq!(decoded.operations()[0].sealed_source(), source);
+        assert!(decoded.operations()[1].sealed_source().is_empty());
+    }
+
     fn operation_in_namespace(
         identity: SpaceIdentity,
         namespace_id: NamespaceId,
@@ -1544,6 +1755,100 @@ mod tests {
                 "RESTORE wrapper differs from its nested request identity"
             ))
         ));
+    }
+
+    #[test]
+    fn backfill_member_round_trips_and_refuses_bad_lists() {
+        let identity = fixture_identity(2, 3);
+        let namespace = NamespaceId::from(7);
+        let memory = MemoryId::pack(namespace.raw(), 9, 1);
+        let valid_ids: Vec<_> = (1..=MAX_BACKFILL_EXTRACTORS as u32).collect();
+        let member = |tag, mode| {
+            let payload =
+                BackfillPayload::new(namespace, identity.space(), memory, valid_ids.clone(), mode)
+                    .unwrap();
+            SpaceTransactionOperation::backfill(payload, RequestId::from([tag; 16]), [tag; 32], 400)
+                .unwrap()
+        };
+        let group = SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(Uuid::from_bytes([0x45; 16])),
+            401,
+            vec![
+                member(1, BackfillMode::Live),
+                member(2, BackfillMode::DryRun),
+            ],
+        )
+        .unwrap();
+        let bytes = group.wal_record().payload;
+        let decoded = SpaceTransactionPayload::decode(&bytes).unwrap();
+        assert_eq!(decoded, group);
+
+        const SCOPE_BYTES: usize = 4 + 16 + 16;
+        let payload_len = SCOPE_BYTES + 2 + valid_ids.len() * 4;
+        let mode_at = bytes.len() - payload_len + SCOPE_BYTES;
+        let count_at = mode_at + 1;
+        let ids_at = count_at + 1;
+        assert_eq!(&bytes[mode_at..ids_at], &[1, MAX_BACKFILL_EXTRACTORS as u8]);
+
+        let mut invalid = bytes.to_vec();
+        for count in [0, MAX_BACKFILL_EXTRACTORS as u8 + 1] {
+            invalid[count_at] = count;
+            assert!(matches!(
+                SpaceTransactionPayload::decode(&invalid),
+                Err(SpaceTransactionPayloadError::Invalid(
+                    "invalid BACKFILL extractor count"
+                ))
+            ));
+        }
+        invalid.copy_from_slice(&bytes);
+        invalid[mode_at] = 2;
+        assert!(matches!(
+            SpaceTransactionPayload::decode(&invalid),
+            Err(SpaceTransactionPayloadError::Invalid(
+                "unknown BACKFILL mode"
+            ))
+        ));
+        for ids in [vec![2, 1], vec![1, 1]] {
+            invalid.copy_from_slice(&bytes);
+            for (encoded, id) in invalid[ids_at..]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&ids)
+            {
+                encoded.copy_from_slice(&u32::to_le_bytes(*id));
+            }
+            assert!(matches!(
+                SpaceTransactionPayload::decode(&invalid),
+                Err(SpaceTransactionPayloadError::Invalid(
+                    "BACKFILL extractor IDs must be strictly ascending"
+                ))
+            ));
+            assert!(matches!(
+                BackfillPayload::new(namespace, identity.space(), memory, ids, BackfillMode::Live),
+                Err(SpaceTransactionPayloadError::Invalid(_))
+            ));
+        }
+        for ids in [vec![], (0..=MAX_BACKFILL_EXTRACTORS as u32).collect()] {
+            assert!(matches!(
+                BackfillPayload::new(namespace, identity.space(), memory, ids, BackfillMode::Live),
+                Err(SpaceTransactionPayloadError::Invalid(_))
+            ));
+        }
+        let payload_at = mode_at - SCOPE_BYTES;
+        for (offset, message) in [
+            (0, "operation belongs to another registry namespace"),
+            (4, "operation belongs to another space"),
+            (20, "BACKFILL memory belongs to another namespace"),
+        ] {
+            invalid.copy_from_slice(&bytes);
+            invalid[payload_at + offset] ^= 1;
+            assert!(matches!(
+                SpaceTransactionPayload::decode(&invalid),
+                Err(SpaceTransactionPayloadError::Invalid(reason)) if reason == message
+            ));
+        }
     }
 
     #[test]

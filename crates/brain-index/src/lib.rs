@@ -80,8 +80,8 @@ pub use rebuild::RebuildReport;
 pub use semantic_retriever::{
     ensure_embedder_match, project_memory_hits, project_statement_hits,
     validate_filters_for_scope as validate_semantic_filters, SemanticError, SemanticFilters,
-    SemanticFiltersConfigSlot, SemanticQuery, SemanticRetriever, SemanticRetrieverConfig,
-    SemanticScope, DEFAULT_EF_SEARCH as SEMANTIC_DEFAULT_EF_SEARCH,
+    SemanticFiltersConfigSlot, SemanticQuery, SemanticRetrieval, SemanticRetriever,
+    SemanticRetrieverConfig, SemanticScope, DEFAULT_EF_SEARCH as SEMANTIC_DEFAULT_EF_SEARCH,
     DEFAULT_TIMEOUT_MS as SEMANTIC_DEFAULT_TIMEOUT_MS, DEFAULT_TOP_K as SEMANTIC_DEFAULT_TOP_K,
     EF_SEARCH_MAX as SEMANTIC_EF_SEARCH_MAX,
 };

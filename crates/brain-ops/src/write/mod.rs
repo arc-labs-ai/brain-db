@@ -24,5 +24,7 @@ pub use phase::{
     EvidenceRefPhase, Phase, PhaseAck, SupersedeReplacement, SupersedeReplacementId,
     SupersedeTarget, TombstoneTarget, WritePhase,
 };
-pub use space_encode::{SpaceEncodeIntent, SpaceEncodeIntentError, SpaceEncodeRequestKey};
+pub use space_encode::{
+    EncodeSource, SpaceEncodeIntent, SpaceEncodeIntentError, SpaceEncodeRequestKey,
+};
 pub use transaction::{PendingStage, Write, WriteAck};

@@ -13,7 +13,7 @@
 
 use std::fmt;
 
-use jsonschema::JSONSchema;
+use jsonschema::{error::ValidationErrorKind, JSONSchema};
 use serde_json::Value;
 
 /// Display never contains reply content. Use `model_feedback` only in the retry prompt.
@@ -69,11 +69,20 @@ impl ResponseSchema {
             .is_some()
             && raw.pointer("/properties/questions/items").is_some()
         {
+            // The provider limit applies to the proposed list. Projection caps
+            // the retained questions after trimming and dropping blanks.
+            if let Some(section) = envelope
+                .pointer_mut("/properties/hyde_questions")
+                .and_then(Value::as_object_mut)
+            {
+                section.remove("maxItems");
+            }
             for section in [
                 "entities",
                 "statements",
                 "relations",
                 "questions",
+                "hyde_questions",
                 "records",
             ] {
                 if let Some(mut items) = envelope["properties"]
@@ -126,10 +135,17 @@ impl ResponseSchema {
         }
         if let Err(mut errs) = self.validator.validate(&parsed) {
             return Err(match errs.next() {
-                Some(e) => SchemaViolation {
-                    location: format!("reply violates the response schema at {}", e.schema_path),
-                    feedback: e.to_string(),
-                },
+                Some(e) => {
+                    let mut location =
+                        format!("reply violates the response schema at {}", e.schema_path);
+                    if let ValidationErrorKind::Required { property } = &e.kind {
+                        location.push_str(&format!(": missing property {property}"));
+                    }
+                    SchemaViolation {
+                        location,
+                        feedback: e.to_string(),
+                    }
+                }
                 None => SchemaViolation {
                     location: "unknown validation failure".into(),
                     feedback: "unknown validation failure".into(),

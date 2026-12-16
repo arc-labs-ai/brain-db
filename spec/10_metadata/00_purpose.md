@@ -391,7 +391,7 @@ Schema classification is computed on request from the active schema.
 | Active Statements/Relations/Entities | Forever | — |
 | Tombstoned Statements/Relations | **Forever by default** | `StatementReclaim` is **off by default**; an operator opts in via `[workers.statement_reclaim] enabled`, and only then do rows carrying `Retract` or `RetentionExpired` hard-delete after its grace window. Plain tombstones are kept for audit and are never reclaimed |
 | Superseded Statements/Relations | Forever (kept for chain history) | `SupersessionSweeper` defaults `retention_seconds = 0`, which disables it |
-| Soft-forgotten memories | 7 days, then reclaimed | `SlotReclamation`, `DEFAULT_FORGET_GRACE`. The slot is retired, not reused |
+| Soft-forgotten memories | Configured `[memory] forget_grace` (default seven days), then eligible for reclamation | `SlotReclamation`. The slot is retired, not reused |
 | Extraction audit log | 90 days | `AuditLogSweeper`, which sweeps `extractor_audit` with its three index tables |
 | Resolution audit log | 90 days | the same sweeper, over `entity_resolution_audit` |
 | Merge logs | Forever | no sweeper touches `merge_log` |

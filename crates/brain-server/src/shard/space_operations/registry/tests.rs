@@ -667,6 +667,38 @@ fn registry_sample_includes_retired_replay_skips() {
     });
 }
 
+#[test]
+fn memories_history_retention_reaches_records() {
+    crate::shard::space_recovery::check_configured_space_grace(
+        |stores, custody, key, proof, _, expected| {
+            let stage = if proof.is_some() {
+                "repair reopen"
+            } else {
+                "normal open"
+            };
+            let mut source = SlotSource::new(stores.clone(), RedbCommittedWatermark::new());
+            if let Some(proof) = proof {
+                source = source.with_reconciled_wal(proof);
+            }
+            let bounds = bounds(GIB, 16);
+            let hooks = Arc::new(StatsRebuildSlots::new(bounds.max_resident()));
+            let mut registry =
+                SpaceRegistry::<HeldWrite>::new(source, Arc::new(custody), bounds, hooks).unwrap();
+            registry.history_retention = expected;
+
+            let (ready, published) = registry.open_blocking(key, None).unwrap().into_parts();
+            let writer = ready.records().try_write(published.identity()).unwrap();
+            let observed = writer
+                .resident()
+                .commit_with_records(published.placement(), std::convert::identity, |db, _txn| {
+                    Ok(db.history_retention())
+                })
+                .unwrap();
+            assert_eq!(format!("{observed:?}"), format!("{expected:?}"), "{stage}");
+        },
+    );
+}
+
 fn open(fixture: &Fixture, readers: usize) -> (ReadySlot, PublishedRead) {
     let custody = fixture.custody();
     open_slot(
@@ -675,6 +707,7 @@ fn open(fixture: &Fixture, readers: usize) -> (ReadySlot, PublishedRead) {
         fixture.key(0),
         &bounds(GIB, 16),
         SpaceReadCapacity::new(readers).unwrap(),
+        crate::config::MemoryConfig::default().history_retention(),
         |_| Ok(()),
     )
     .unwrap()

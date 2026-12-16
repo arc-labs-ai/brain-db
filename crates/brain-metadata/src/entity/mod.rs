@@ -15,6 +15,7 @@ pub mod trigram;
 pub mod types;
 pub mod vector_frames;
 mod wtxn_rows;
+pub use wtxn_rows::mention_records_identity;
 
 pub use duplicates::{
     entity_fuzzy_candidates, merge_proposal_put, merge_proposal_remove, merge_proposals_of,

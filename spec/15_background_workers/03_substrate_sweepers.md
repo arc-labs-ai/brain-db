@@ -188,7 +188,7 @@ From [02. Data Model — Memory lifecycle](../02_data_model/02_memory.md):
 
 1. Memory is encoded → a slot index is handed out from a durably reserved run in the shard-wide cursor.
 2. Memory is forgotten (FORGET) → tombstoned. The slot stays allocated. A **hard** forget additionally purges sealed payloads and marks matching arena metadata; the arena contains no vector.
-3. The grace window elapses (`DEFAULT_FORGET_GRACE`, 7 days).
+3. The configured grace window elapses (7 days by default, see §31).
 4. The slot is **retired**: the metadata row, the text, the adjacent edges and the write-artifact bundle are deleted, and `SLOT_VERSIONS` records the slot's next version.
 
 Step 4 is this worker's job.
@@ -301,9 +301,10 @@ latency nor backlog-clearing throughput has been measured.
 Before reclaiming, the worker re-checks that the memory is still tombstoned. A race could happen:
 
 - Memory is tombstoned at time T.
-- Grace period elapses at time T+7d.
-- The worker schedules reclamation.
-- Meanwhile, an operator calls `POST /v1/memories/{id}/restore` to undo the FORGET.
+- Just before T+7d, a caller sends RESTORE (or `POST /v1/memories/{id}/restore`) to undo the FORGET.
+- Grace period elapses at time T+7d and the worker schedules reclamation from a scan that still saw the tombstone.
+
+A RESTORE that arrives at or after T+7d never enters this race: it is refused with `restore_window_closed` (`past_grace` on the admin route) before any write (`crates/brain-server/src/shard/space_operations/admin.rs:574-588`).
 
 The writer reserves the memory lifecycle and rechecks its row before append.
 If Restore completed first, the memory is no longer tombstoned and reclaim
@@ -312,7 +313,6 @@ returns Conflict before WAL append until reclamation completes. Cached
 successful retries can still return their earlier acknowledgement. The
 reservation is a logical entry, not a mutex guard held across an await.
 
-(That route exists, so this ordering is reachable rather than hypothetical.)
 
 ### 28. The free list
 
@@ -342,15 +342,15 @@ For shards with little churn, this is the common case. The worker is mostly idle
 
 ### 31. The grace period configuration
 
-The grace window is `DEFAULT_FORGET_GRACE`, a code constant of 7 days. There is no `[memory]` section and no key for it — writing one **fails boot** under `deny_unknown_fields`.
+Set `forget_grace` in the `[memory]` section to configure the grace window in nonnegative whole seconds. When omitted, the grace defaults to 604800 seconds (7 days). Startup rejects a value whose duration in nanoseconds exceeds the unsigned 64-bit Unix timestamp range.
 
-Shorter grace would mean faster reclamation and a smaller recovery window; longer grace the reverse. Neither is reachable from configuration today. A per-deployment grace window is a design goal, not shipped.
+Shorter grace allows earlier reclamation and gives callers less time to restore a soft-forgotten memory. Longer grace extends the restore window and delays reclamation.
 
-What an operator can do is pause the worker (`POST /v1/workers/slot_reclamation/stop`), which holds every tombstoned memory indefinitely and keeps `POST /v1/memories/{id}/restore` available for all of them.
+What an operator can do is pause the worker (`POST /v1/workers/slot_reclamation/stop`), which holds every tombstoned memory's rows indefinitely. Pausing does not extend the restore window: RESTORE and `POST /v1/memories/{id}/restore` refuse once a memory's `restore_until` deadline passes (`restore_window_closed`, `past_grace`), whether or not reclamation has run (`crates/brain-server/src/shard/space_operations/admin.rs:574-588`).
 
 ### 32. There is no "bypass grace" flag
 
-No request field and no config key skips the grace window. `force_reclaim_now` does not exist on any surface.
+The worker applies the configured grace window to every eligible slot. `force_reclaim_now` does not exist on any surface.
 
 A hard FORGET gets its immediacy a different way: it deletes sealed vector/text payloads and marks matching arena metadata at FORGET time (§22), and the text indexer commits and force-merges any segment carrying the delete so the stored text is physically gone from the on-disk segments. The row and the slot identity still wait out the grace window — but what a bypass would have been *for* has already happened.
 

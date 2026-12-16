@@ -48,8 +48,7 @@ use brain_protocol::ops::assertion_read::{
 };
 use brain_protocol::ops::graph::GraphEdgeKindWire;
 use brain_protocol::ops::memory::{
-    MemoryListDirWire, MemoryListSortWire, MemoryListTimeAxisWire, RecallTraceAdmission,
-    RecallTraceLane,
+    MemoryListDirWire, MemoryListSortWire, RecallTraceAdmission, RecallTraceLane,
 };
 use brain_protocol::ops::relation::RelationIdentity;
 use brain_protocol::{
@@ -597,13 +596,15 @@ async fn civil_and_absent_created_at_survive_hit_exchange_and_list() {
             limit: 10,
             cursor: Vec::new(),
             kinds: Vec::new(),
-            include_tombstoned: false,
-            time_axis: MemoryListTimeAxisWire::Created,
-            from_unix_nanos: 0,
-            to_unix_nanos: 0,
-            salience_min: 0.0,
-            salience_max: 1.0,
-            text_contains: String::new(),
+            q: None,
+            state: Default::default(),
+            pipeline: None,
+            speaker: None,
+            entity: None,
+            session: None,
+            ids: Vec::new(),
+            ingested_from: None,
+            ingested_to: None,
             act_as: SPACE.act_as(SUBJECT),
         }))
         .await;
@@ -1275,6 +1276,9 @@ async fn native_assertion_read_contract() {
             memory_id: source.memory_id,
             act_as: SPACE.act_as(SUBJECT),
             trace: true,
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
         }),
     )
     .await;
@@ -1340,6 +1344,9 @@ async fn native_assertion_read_contract() {
             memory_id: source.memory_id,
             act_as: selector.clone(),
             trace: false,
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
         }),
     )
     .await;
@@ -1360,6 +1367,9 @@ async fn native_assertion_read_contract() {
             memory_id: neighbour.memory_id,
             act_as: selector.clone(),
             trace: true,
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
         }),
     )
     .await;
@@ -1391,13 +1401,15 @@ async fn native_assertion_read_contract() {
             limit: 10,
             cursor: Vec::new(),
             kinds: Vec::new(),
-            include_tombstoned: false,
-            time_axis: MemoryListTimeAxisWire::Created,
-            from_unix_nanos: 0,
-            to_unix_nanos: 0,
-            salience_min: 0.0,
-            salience_max: 1.0,
-            text_contains: String::new(),
+            q: None,
+            state: Default::default(),
+            pipeline: None,
+            speaker: None,
+            entity: None,
+            session: None,
+            ids: Vec::new(),
+            ingested_from: None,
+            ingested_to: None,
             act_as: selector,
         }),
     )
@@ -1672,6 +1684,9 @@ fn inspect_request(
         trace: true,
         limit: Some(limit),
         cursors: (!cursors.is_empty()).then(|| Box::new(cursors)),
+        section_limit: None,
+        as_of: None,
+        include: Vec::new(),
     }
 }
 

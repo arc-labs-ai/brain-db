@@ -1,0 +1,43 @@
+{
+  "event_type": 36,
+  "memory_id": 554597137599862185103829565440,
+  "session_id": 0,
+  "text": "",
+  "kind": 0,
+  "salience": 0.0,
+  "timestamp_unix_nanos": 0,
+  "lsn": 0,
+  "graph_payload": null,
+  "edge_payload": null,
+  "stage_kind": null,
+  "stage_outcome": null,
+  "stage_payload": null,
+  "journal": {
+    "type": "superseded",
+    "data": {
+      "cursor": {
+        "generation": [
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34
+        ],
+        "position": 43
+      },
+      "memory_id": 554597137599862185103829565440,
+      "superseded_by": 554597137599862466578806276096
+    }
+  }
+}

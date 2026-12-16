@@ -370,6 +370,9 @@ pub async fn inspect_in(client: &mut Client, space: Space, memory: MemoryId) -> 
             memory_id: u128::from_be_bytes(memory.to_be_bytes()),
             act_as: space.act_as(SUBJECT),
             trace: true,
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
         }))
         .await
         .1
@@ -667,7 +670,10 @@ pub fn replay_replacement(
                 entry.subject().map(SubjectId::from_bytes),
                 payload.derived_at_unix_nanos(),
                 DerivationSeal {
-                    bytes: entry.body().as_bytes(),
+                    bytes: entry
+                        .body()
+                        .expect("extraction entries carry a body")
+                        .as_bytes(),
                     source_text: Some(text),
                 },
                 &keys,

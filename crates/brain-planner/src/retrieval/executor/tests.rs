@@ -6,6 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use brain_core::{EntityId, EntityType, MemoryId, MemoryKind, SessionId, SpaceId};
+use brain_index::semantic_retriever::SemanticRetrieval;
 use brain_index::{
     GraphError, GraphQuery, GraphRetriever, GraphRetrieverConfig, LexicalError, LexicalQuery,
     LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItem, RankedItemId,
@@ -95,7 +96,7 @@ impl SemanticRetriever for MockSemantic {
         scope: SemanticScope,
         config: &SemanticRetrieverConfig,
         _arena: Option<&dyn brain_index::SpaceVectorSource>,
-    ) -> Result<Vec<RankedItem>, SemanticError> {
+    ) -> Result<SemanticRetrieval, SemanticError> {
         self.calls.record(SemanticCall {
             scope,
             config: config.clone(),
@@ -104,7 +105,7 @@ impl SemanticRetriever for MockSemantic {
             thread::sleep(d);
         }
         match self.response.lock().expect("lock").clone() {
-            Ok(items) => Ok(items),
+            Ok(items) => Ok(SemanticRetrieval::new(items, Default::default())),
             Err(msg) => Err(SemanticError::Internal(msg)),
         }
     }
@@ -293,12 +294,12 @@ impl SemanticRetriever for CountingSemantic {
         _scope: SemanticScope,
         config: &SemanticRetrieverConfig,
         _arena: Option<&dyn brain_index::SpaceVectorSource>,
-    ) -> Result<Vec<RankedItem>, SemanticError> {
+    ) -> Result<SemanticRetrieval, SemanticError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let items = (1..=config.top_k as u64)
             .map(|slot| ranked_memory(slot, slot as u32, 0.9))
             .collect();
-        Ok(items)
+        Ok(SemanticRetrieval::new(items, Default::default()))
     }
 }
 

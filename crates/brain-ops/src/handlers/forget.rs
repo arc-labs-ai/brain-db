@@ -5,17 +5,58 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use brain_core::{EdgeKind, MemoryId};
+use brain_metadata::cascade::ForgetGrace;
+use brain_metadata::tables::memory::{flags, restore_deadline, MemoryMetadata, MEMORIES_TABLE};
 use brain_planner::executor::{
     ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentSpaceRead, ResidentSpaceRecordsError,
 };
 use brain_planner::{plan_forget_inner, ForgetOp, ForgetOutcome};
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
 use brain_protocol::envelope::response::ForgetResponse;
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::state::idempotency::hash_forget_request;
 use crate::txn::{BufferedForget, ForgetOverlayRevision, TxnBuffer};
+
+/// The restore deadline of a committed soft tombstone.
+pub fn committed_restore_until(row: &MemoryMetadata, grace: ForgetGrace) -> Option<u64> {
+    if row.is_active() || row.flags & flags::HARD_FORGOTTEN != 0 {
+        return None;
+    }
+    row.tombstoned_at_unix_nanos
+        .map(|at| restore_deadline(at, grace.as_nanos()))
+}
+
+/// The remaining restore window for a committed forget in this generation.
+pub fn stored_restore_until(
+    reader: &ResidentSpaceRead,
+    id: MemoryId,
+    grace: ForgetGrace,
+    now: u64,
+) -> Result<Option<u64>, OpError> {
+    reader.with_scoped_snapshot(forget_read_failed, |txn, scope| {
+        let table = txn
+            .open_table(MEMORIES_TABLE)
+            .map_err(metadata_read_failed)?;
+        let Some(stored) = table.get(id.to_be_bytes()).map_err(metadata_read_failed)? else {
+            return Ok(None);
+        };
+        let row = stored.value();
+        if row.memory_id() != id {
+            return Err(forget_read_failed(
+                ResidentSpaceRecordsError::MemoryKeyMismatch,
+            ));
+        }
+        if row.namespace() != scope.namespace() || row.space_id() != scope.space() {
+            return Err(forget_read_failed(
+                ResidentSpaceRecordsError::MemoryOwnerMismatch,
+            ));
+        }
+        Ok(committed_restore_until(&row, grace).filter(|&deadline| now < deadline))
+    })
+}
 
 #[derive(Clone, Copy)]
 enum ForgetLifecycle {
@@ -43,6 +84,14 @@ fn metadata_read_failed(error: impl std::fmt::Display) -> OpError {
     OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(
         error.to_string(),
     ))
+}
+
+fn forget_read_failed(error: ResidentSpaceRecordsError) -> OpError {
+    match error {
+        ResidentSpaceRecordsError::MemoryKeyMismatch
+        | ResidentSpaceRecordsError::MemoryOwnerMismatch => OpError::RecallRecords(error),
+        other => metadata_read_failed(other),
+    }
 }
 
 impl From<ResidentMemoryLifecycle> for ForgetLifecycle {
@@ -134,6 +183,27 @@ impl ForgetOverlay {
         }
     }
 
+    fn preview_transactional(
+        self,
+        reader: &ResidentSpaceRead,
+        forget: &BufferedForget,
+        grace: ForgetGrace,
+        mut checkpoint: impl FnMut() -> Result<(), OpError>,
+        now: impl FnOnce() -> u64,
+    ) -> Result<(ForgetOutcome, u32, Option<u64>), OpError> {
+        checkpoint()?;
+        let needs_committed_row = self.mode.is_none() && forget.mode == ForgetMode::Soft;
+        let (outcome, edges) =
+            self.preview(reader, forget.memory_id, forget.mode, &mut checkpoint)?;
+        let restore_until = if needs_committed_row && outcome == ForgetOutcome::AlreadyTombstoned {
+            checkpoint()?;
+            stored_restore_until(reader, forget.memory_id, grace, now())?
+        } else {
+            None
+        };
+        Ok((outcome, edges, restore_until))
+    }
+
     fn preview(
         mut self,
         reader: &impl GenerationRows,
@@ -141,7 +211,7 @@ impl ForgetOverlay {
         mode: ForgetMode,
         checkpoint: impl FnMut() -> Result<(), OpError>,
     ) -> Result<(ForgetOutcome, u32), OpError> {
-        reader.with_memory_snapshot(id, metadata_read_failed, |snapshot| {
+        reader.with_memory_snapshot(id, forget_read_failed, |snapshot| {
             let committed = ForgetLifecycle::from(snapshot.anchor_lifecycle());
             let lifecycle = overlay_lifecycle(committed, self.mode, self.encoded.contains(&id));
             let outcome = lifecycle.outcome(mode);
@@ -151,7 +221,7 @@ impl ForgetOverlay {
             }
             let peer_of = |source, target| if source == id { target } else { source };
             snapshot.visit_live_incident_edges(
-                metadata_read_failed,
+                forget_read_failed,
                 checkpoint,
                 |source, kind, target| {
                     if !self.tombstoned.contains(&peer_of(source, target))
@@ -168,7 +238,7 @@ impl ForgetOverlay {
                     && (peer == id
                         || self.encoded.contains(&peer)
                         || matches!(
-                            snapshot.lifecycle(peer).map_err(metadata_read_failed)?,
+                            snapshot.lifecycle(peer).map_err(forget_read_failed)?,
                             ResidentMemoryLifecycle::Active
                         ))
                 {
@@ -264,6 +334,7 @@ async fn preview_scoped_forget(
 ) -> Result<ForgetResponse, OpError> {
     let authority = ctx.transaction_authority().ok_or(OpError::TxnNotFound)?;
     let store = &ctx.txn_store;
+    let forget_grace = ctx.executor.stores.shared().forget_grace();
     let deadline = store.scoped_preview_deadline(txn_id, authority)?;
     loop {
         let (revision, overlay) = match store.with_scoped_buffer(txn_id, authority, |buffer| {
@@ -287,8 +358,13 @@ async fn preview_scoped_forget(
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     let checkpoint = || worker_store.check_preview_deadline(deadline);
-                    checkpoint()?;
-                    overlay.preview(&owner, forget.memory_id, forget.mode, checkpoint)
+                    overlay.preview_transactional(
+                        &owner,
+                        &forget,
+                        forget_grace,
+                        checkpoint,
+                        now_unix_nanos,
+                    )
                 })
             })
             .await;
@@ -299,11 +375,31 @@ async fn preview_scoped_forget(
         if let Some(response) = store.with_scoped_buffer(txn_id, authority, |buffer| {
             store.check_preview_deadline(deadline)?;
             forget.created_at_unix_nanos = now_unix_nanos();
-            buffer.record_forget_if_current(&revision, forget, preview)
+            buffer.record_forget_if_current(&revision, forget, preview, forget_grace)
         })? {
             return Ok(response);
         }
     }
+}
+
+#[cfg(test)]
+pub fn preview_transactional_forget_at(
+    reader: &ResidentSpaceRead,
+    forget: BufferedForget,
+    grace: ForgetGrace,
+) -> Result<ForgetResponse, OpError> {
+    let mut buffer = TxnBuffer::default();
+    let revision = buffer.forget_overlay_revision();
+    let preview = ForgetOverlay::capture(&buffer, forget.memory_id).preview_transactional(
+        reader,
+        &forget,
+        grace,
+        || Ok(()),
+        || forget.created_at_unix_nanos,
+    );
+    Ok(buffer
+        .record_forget_if_current(&revision, forget, preview, grace)?
+        .expect("fresh transaction preview"))
 }
 
 #[cfg(test)]

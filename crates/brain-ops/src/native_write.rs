@@ -5,6 +5,9 @@
 //! committed at all.
 
 use brain_core::{EdgeKind, MemoryId, RequestId, SpaceId};
+use brain_metadata::cascade::ForgetGrace;
+use brain_metadata::tables::memory::restore_deadline;
+use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::{ForgetOp, ForgetOutcome, LinkOp, UnlinkOp};
 use brain_protocol::envelope::request::{
     EdgeKindWire, ForgetMode, ForgetRequest, LinkRequest, RequestBody, UnlinkRequest,
@@ -15,7 +18,7 @@ use brain_protocol::envelope::response::{
 
 use crate::dispatch::{authorize_native_request, RequestCaller};
 use crate::error::OpError;
-use crate::handlers::forget::{exact_forget_outcome, GenerationRows};
+use crate::handlers::forget::{exact_forget_outcome, stored_restore_until};
 use crate::handlers::link::{
     exact_link_replaces_edge, exact_unlink_removes_edge, validate_unlink, validated_link_weight,
 };
@@ -274,8 +277,9 @@ impl NativeSingleOperation {
     /// commits its no-op member, so a retry replays that answer.
     pub fn preview(
         &self,
-        reader: &impl GenerationRows,
+        reader: &ResidentSpaceRead,
         at_unix_nanos: u64,
+        forget_grace: ForgetGrace,
     ) -> Result<SingleOperationPreview, OpError> {
         let member = Some(self.member_at(at_unix_nanos));
         Ok(match self.request {
@@ -291,11 +295,21 @@ impl NativeSingleOperation {
                         })
                     }
                 };
+                let restore_until = match (mode, was_already_forgotten) {
+                    (ForgetMode::Hard, _) => None,
+                    (ForgetMode::Soft, false) => {
+                        Some(restore_deadline(at_unix_nanos, forget_grace.as_nanos()))
+                    }
+                    (ForgetMode::Soft, true) => {
+                        stored_restore_until(reader, memory_id, forget_grace, at_unix_nanos)?
+                    }
+                };
                 SingleOperationPreview {
                     response: ResponseBody::Forget(ForgetResponse {
                         memory_id: memory_id.raw(),
                         was_already_forgotten,
                         edges_removed,
+                        restore_until,
                     }),
                     member: member.filter(|_| !was_already_forgotten),
                 }
@@ -346,12 +360,19 @@ impl NativeSingleOperation {
     /// committed: the change it made, without counting its effects again.
     /// `noop` is true when the committed member is the no-op UNLINK.
     #[must_use]
-    pub fn replay_response(&self, committed_at_unix_nanos: u64, noop: bool) -> ResponseBody {
+    pub fn replay_response(
+        &self,
+        committed_at_unix_nanos: u64,
+        noop: bool,
+        forget_grace: ForgetGrace,
+    ) -> ResponseBody {
         match self.request {
-            SingleRequest::Forget { memory_id, .. } => ResponseBody::Forget(ForgetResponse {
+            SingleRequest::Forget { memory_id, mode } => ResponseBody::Forget(ForgetResponse {
                 memory_id: memory_id.raw(),
                 was_already_forgotten: false,
                 edges_removed: 0,
+                restore_until: (mode == ForgetMode::Soft)
+                    .then(|| restore_deadline(committed_at_unix_nanos, forget_grace.as_nanos())),
             }),
             SingleRequest::Link {
                 source,

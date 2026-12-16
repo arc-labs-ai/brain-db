@@ -29,6 +29,10 @@
 //! built and encoded twice and the bytes are compared, so any nondeterministic
 //! field ordering surfaces as a failure rather than being papered over.
 
+use brain_protocol::{
+    ExtractionMode, LifecycleFailureCause, LifecycleStage, MemoryLifecycleWire, MemoryPipelineWire,
+    MemoryRowCounts,
+};
 use std::fs;
 #[cfg(not(test))]
 use std::io::{self, Write};
@@ -101,8 +105,9 @@ use brain_protocol::ops::memory::{
     TraceOccurrenceId, TraceSection, TraceSpan,
 };
 use brain_protocol::ops::memory::{
-    MatchedStatement, MemoryResult, RecallTraceDiagnostics, RecallTraceScore,
-    RecallTraceScorerPromotion,
+    ClientRequestId, InspectQuestionWire, MatchedQuestionSourceWire, MatchedStatement,
+    MemoryInspectSection, MemoryInspectSectionName, MemoryResult, MemorySourceWire,
+    RecallTraceDiagnostics, RecallTraceScore, RecallTraceScorerPromotion,
 };
 use brain_protocol::ops::query::{
     FusionConfigWire, QueryExplainRequest, QueryExplainResponse, QueryRequest, QueryTraceRequest,
@@ -116,8 +121,8 @@ use brain_protocol::ops::relation::{
     TypedRelationView,
 };
 use brain_protocol::ops::space_state::{
-    Known, SchemaRederivationStatus, SpaceCounts, SpaceStateRequest, SpaceStateResponse,
-    SpaceStatusResponse, StoreClassBytes, UnknownReason,
+    Count, Known, MemoryKindCounts, SchemaRederivationStatus, SpaceCounts, SpaceStateRequest,
+    SpaceStateResponse, SpaceStatusRequest, SpaceStatusResponse, StoreClassBytes, UnknownReason,
 };
 use brain_protocol::receipt::{Receipt, ReceiptOutcome};
 use brain_protocol::schema::validator::{SourceSpan, ValidationError, ValidationErrorCode};
@@ -142,7 +147,7 @@ use brain_protocol::{
     LlmCredentialVerifyRequest, LlmCredentialVerifyResponse, LlmCredentialView,
     MaterializeProceduralRequest, MaterializeProceduralResponse, MemoryEdgeWire,
     MemoryInspectRequest, MemoryInspectResponse, MemoryKindWire, MemoryListDirWire, MemoryListItem,
-    MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire, MemoryListTimeAxisWire,
+    MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire, MemoryListTotalWire,
     ObservationInput, Opcode, PingRequest, PlanBudget, PlanRequest, PlanResponseFrame, PlanState,
     PlanStatus, PlanStep, PlanTrace, PlanTraceDirection, PlanTraceMeetingPoint, PlanTraceNode,
     PongResponse, RankedItemKindWire, ReasonRequest, ReasonResponseFrame, ReasonStatus,
@@ -250,6 +255,7 @@ fn request_envelope(opcode: Opcode) -> Option<RequestEnvelope> {
                     tracestate: Some("fixture=conformance".into()),
                 }),
                 idempotency_key: Some([0x33; 16]),
+                client_request_id: None,
             }
         } else {
             RequestEnvelope::default()
@@ -336,9 +342,20 @@ fn payload_json<E: Serialize, P: Serialize>(envelope: Option<&E>, body: &P) -> S
 fn req_case<P: Serialize>(name: &'static str, body: RequestBody, payload_mirror: &P) -> Case {
     let opcode = body.opcode();
     let envelope = request_envelope(opcode);
+    req_case_with_envelope(name, body, payload_mirror, envelope)
+}
+
+fn req_case_with_envelope<P: Serialize>(
+    name: &'static str,
+    body: RequestBody,
+    payload_mirror: &P,
+    envelope: Option<RequestEnvelope>,
+) -> Case {
+    let opcode = body.opcode();
     let bytes = encode_request(&body, envelope.as_ref());
     let json = payload_json(envelope.as_ref(), payload_mirror);
     let expected = body.clone();
+    let reencode_envelope = envelope.clone();
     Case {
         name,
         opcode,
@@ -355,7 +372,7 @@ fn req_case<P: Serialize>(name: &'static str, body: RequestBody, payload_mirror:
                 Err(format!("round-trip mismatch: {got:?} != {expected:?}"))
             }
         }),
-        reencode: Box::new(move || encode_request(&body, request_envelope(opcode).as_ref())),
+        reencode: Box::new(move || encode_request(&body, reencode_envelope.as_ref())),
     }
 }
 
@@ -1139,6 +1156,9 @@ fn sample_memory_inspect_request() -> MemoryInspectRequest {
         cursors: Default::default(),
         trace: false,
         memory_id: mid(),
+        section_limit: Some(50),
+        as_of: None,
+        include: vec![brain_protocol::MemoryInspectInclude::Vector],
         act_as: None,
     }
 }
@@ -1322,29 +1342,52 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
         // and the omitted-annotation encoding. `artifact.graph` above is the
         // extractor's write-time view; these are the LINK-asserted edges, and
         // the fixture carries both to keep them visibly distinct.
-        edges: vec![
-            MemoryEdgeWire {
-                kind: EdgeKindWire::Caused,
-                direction: EdgeDirectionWire::Outgoing,
-                peer: mid(),
-                weight: 1.0,
-                created_at_unix_nanos: 1_700_000_000_000_000_000,
-                annotation: None,
-            },
-            MemoryEdgeWire {
-                kind: EdgeKindWire::Supports,
-                direction: EdgeDirectionWire::Incoming,
-                peer: mid(),
-                weight: 0.5,
-                created_at_unix_nanos: 1_700_000_000_000_000_001,
-                annotation: Some("manually asserted".into()),
-            },
+        links: MemoryInspectSection {
+            rows: vec![
+                MemoryEdgeWire {
+                    kind: EdgeKindWire::Caused,
+                    direction: EdgeDirectionWire::Outgoing,
+                    peer: mid(),
+                    weight: 1.0,
+                    created_at_unix_nanos: 1_700_000_000_000_000_000,
+                    annotation: None,
+                },
+                MemoryEdgeWire {
+                    kind: EdgeKindWire::Supports,
+                    direction: EdgeDirectionWire::Incoming,
+                    peer: mid(),
+                    weight: 0.5,
+                    created_at_unix_nanos: 1_700_000_000_000_000_001,
+                    annotation: Some("manually asserted".into()),
+                },
+            ],
+            total: Some(2),
+            truncated: false,
+        },
+        statements: None,
+        entities: None,
+        relations: None,
+        questions: Some(MemoryInspectSection {
+            rows: vec![InspectQuestionWire {
+                ordinal: 0,
+                text: "What does niraj work on?".into(),
+                source: MatchedQuestionSourceWire::Hyde,
+                answer_range: None,
+            }],
+            total: Some(1),
+            truncated: false,
+        }),
+        keywords: None,
+        indexing: None,
+        exchange: None,
+        pending: vec![
+            MemoryInspectSectionName::Statements,
+            MemoryInspectSectionName::Entities,
+            MemoryInspectSectionName::Relations,
+            MemoryInspectSectionName::Keywords,
+            MemoryInspectSectionName::Indexing,
+            MemoryInspectSectionName::Exchange,
         ],
-        // The complete view: every anchored edge is present, so the count
-        // agrees with `edges.len()` and the flag is clear. The partial view is
-        // pinned separately by `resp_memory_inspect_truncated`.
-        edge_total_count: Some(2),
-        edges_truncated: false,
     }
 }
 
@@ -1359,42 +1402,76 @@ fn sample_memory_list_request() -> MemoryListRequest {
         // so the array encoding is unmistakably distinct from a byte string.
         cursor: vec![0x2a, 0x00, 0xff, 0x18, 0x7b],
         kinds: vec![MemoryKindWire::Episodic],
-        include_tombstoned: false,
-        time_axis: MemoryListTimeAxisWire::Created,
-        from_unix_nanos: 0,
-        to_unix_nanos: 0,
-        salience_min: 0.0,
-        salience_max: 1.0,
-        text_contains: String::new(),
+        q: None,
+        state: Default::default(),
+        pipeline: None,
+        speaker: None,
+        entity: None,
+        session: None,
+        ids: Vec::new(),
+        ingested_from: None,
+        ingested_to: None,
         act_as: None,
     }
 }
 
 fn sample_memory_list_response() -> MemoryListResponseFrame {
+    let memory = MemoryListItem {
+        source: None,
+        memory_id: u128::from_be_bytes(EID),
+        space_id: SPACE,
+        session_id: 1,
+        session_ordinal: None,
+        speaker: None,
+        text: "the sky is blue".into(),
+        kind: 0,
+        lifecycle: MemoryLifecycleWire::Current,
+        ingested_at: INGESTED_AT,
+        created_at: Some(civil_created_at()),
+        salience_now: 0.5,
+        salience_initial: 0.5,
+        counts: Known::Exact {
+            value: MemoryRowCounts {
+                statements: 0,
+                entities: 2,
+                people: 1,
+                relations: 0,
+                links_in: 0,
+                links_out: 0,
+            },
+        },
+        pipeline: MemoryPipelineWire::Unknown {
+            reason: UnknownReason::Unavailable,
+        },
+    };
+    let sourced_memory = MemoryListItem {
+        memory_id: u128::from_be_bytes(SID),
+        text: "clouds scatter sunlight".into(),
+        source: Some(MemorySourceWire {
+            client_request_id: Some(
+                ClientRequestId::try_from("encode-clouds".to_owned()).expect("fixture request id"),
+            ),
+            key_id: Some(FP),
+        }),
+        ..memory.clone()
+    };
     MemoryListResponseFrame {
-        items: vec![MemoryListItem {
-            memory_id: u128::from_be_bytes(EID),
-            space_id: SPACE,
-            session_id: 1,
-            text: "the sky is blue".into(),
-            kind: 0,
-            state: 0,
-            ingested_at: INGESTED_AT,
-            created_at: Some(civil_created_at()),
-            last_accessed_at_unix_nanos: 1_700_000_001_000_000_000,
-            salience: 0.5,
-            access_count: 3,
-            source_request_id: RID,
-            statement_count: 0,
-            entity_count: 0,
-            relation_count: 0,
-        }],
+        items: vec![
+            MemoryListItem {
+                lifecycle: MemoryLifecycleWire::Forgotten {
+                    forgotten_at: EVENT_AT,
+                    restore_until: Some(1_800_000_000_000_000_000),
+                },
+                ..memory
+            },
+            sourced_memory,
+        ],
         // Non-empty: exercises the `Vec<u8>` array-of-ints encoding on the
         // response side too (a byte-string encoding would mismatch this
         // golden — see `sample_memory_list_request`).
         next_cursor: vec![0x2a, 0x00, 0xff, 0x18, 0x7b],
-        cumulative_count: 1,
-        is_final: true,
+        total: MemoryListTotalWire::Estimate { value: 37 },
+        scanned_through: Some(1_700_000_000_000_000_000),
     }
 }
 
@@ -1519,7 +1596,7 @@ fn sample_graph_fetch_response() -> GraphFetchResponseFrame {
 fn sample_subscribe_event_stage() -> SubscriptionEvent {
     SubscriptionEvent {
         event_type: EventType::StageCompleted,
-        memory_id: mid(),
+        memory_id: Some(mid()),
         session_id: 1,
         text: String::new(),
         kind: MemoryKindWire::Episodic,
@@ -1552,7 +1629,7 @@ fn sample_subscribe_event_stage() -> SubscriptionEvent {
 fn sample_subscribe_event() -> SubscriptionEvent {
     SubscriptionEvent {
         event_type: EventType::Encoded,
-        memory_id: mid(),
+        memory_id: Some(mid()),
         session_id: 1,
         text: "the sky is blue".into(),
         kind: MemoryKindWire::Episodic,
@@ -1572,6 +1649,335 @@ fn sample_subscribe_event() -> SubscriptionEvent {
 // The corpus
 // ---------------------------------------------------------------------------
 
+fn single_read_cases() -> Vec<Case> {
+    use brain_protocol::{
+        MemoryGetRequest, MemoryGetResponse, MemoryPipelineCauseWire, MemoryPipelineDetailWire,
+        MemoryPipelineStageRecordWire, MemoryPipelineStageStateWire, MemoryPipelineStageWire,
+        MemorySimilarItem, MemorySimilarRequest, MemorySimilarResponse, SessionGetRequest,
+    };
+
+    let act_as = Some(ActAs {
+        namespace: "tenant".into(),
+        space: SPACE_STR.into(),
+        subject: "reader".into(),
+        grant: 2,
+    });
+    let memory = sample_memory_list_response().items.remove(1);
+    let get = MemoryGetRequest {
+        memory_id: memory.memory_id,
+        act_as: act_as.clone(),
+    };
+    let session = SessionGetRequest {
+        session_id: (1 << 53) + 1,
+        act_as: act_as.clone(),
+    };
+    let similar = MemorySimilarRequest {
+        memory_id: u128::from_be_bytes(EID),
+        limit: Some(2),
+        min_score: Some(0.5),
+        same_speaker: true,
+        act_as,
+    };
+    let detail = MemoryGetResponse {
+        text_len: memory.text.len() as u32,
+        memory: memory.clone(),
+        lsn: 42,
+        stored_at: EVENT_AT,
+        supersedes: None,
+        superseded_by: None,
+        pipeline: Known::Exact {
+            value: MemoryPipelineDetailWire {
+                settled: false,
+                stages: vec![
+                    MemoryPipelineStageRecordWire {
+                        stage: MemoryPipelineStageWire::Extraction,
+                        state: MemoryPipelineStageStateWire::Failed {
+                            cause: MemoryPipelineCauseWire::RetryExhausted,
+                        },
+                        attempt: 2,
+                        at: Some(EVENT_AT),
+                    },
+                    MemoryPipelineStageRecordWire {
+                        stage: MemoryPipelineStageWire::EntityResolution,
+                        state: MemoryPipelineStageStateWire::Skipped,
+                        attempt: 1,
+                        at: Some(EVENT_AT),
+                    },
+                ],
+            },
+        },
+    };
+    let view = SessionView {
+        session_id: session.session_id,
+        created_at_unix_nanos: EVENT_AT,
+        last_active_unix_nanos: EVENT_AT + 1,
+        title: Some("Review".into()),
+        memory_count: 3,
+    };
+    let peers = MemorySimilarResponse {
+        items: vec![MemorySimilarItem {
+            memory,
+            score: 0.75,
+        }],
+        incomplete: false,
+    };
+    vec![
+        req_case("req_memory_get", RequestBody::MemoryGet(get.clone()), &get),
+        req_case(
+            "req_session_get",
+            RequestBody::SessionGet(session.clone()),
+            &session,
+        ),
+        req_case(
+            "req_memory_similar",
+            RequestBody::MemorySimilar(similar.clone()),
+            &similar,
+        ),
+        resp_case(
+            "resp_memory_get",
+            ResponseBody::MemoryGet(detail.clone()),
+            &detail,
+        ),
+        resp_case(
+            "resp_session_get",
+            ResponseBody::SessionGet(view.clone()),
+            &view,
+        ),
+        resp_case(
+            "resp_memory_similar",
+            ResponseBody::MemorySimilar(peers.clone()),
+            &peers,
+        ),
+    ]
+}
+
+fn lifecycle_request_envelope(opcode: Opcode, client_request_id: &str) -> RequestEnvelope {
+    let mut envelope = request_envelope(opcode).expect("operation envelope");
+    envelope.client_request_id =
+        Some(ClientRequestId::try_from(client_request_id.to_owned()).expect("fixture request id"));
+    envelope
+}
+
+const LIFECYCLE_MEMORY_ID: u128 = brain_core::MemoryId::pack(7, 42, 1).raw();
+
+fn memory_lifecycle_cases() -> Vec<Case> {
+    use brain_protocol::{
+        ForgetMode, ForgottenEvent, LaggedEvent, MemoryHistoryEntry, MemoryHistoryKind,
+        MemoryHistoryRequest, MemoryHistoryResponse, MemoryRelatedGroup, MemoryRelatedGroupKind,
+        MemoryRelatedItem, MemoryRelatedRequest, MemoryRelatedResponse, MemorySupersedeRequest,
+        MemorySupersedeResponse, ReextractOutcome, ReextractRequest, ReextractResponse,
+        RestoreOutcome, RestoreRequest, RestoreResponse, RestoredEvent, SubscriptionCursor,
+        SubscriptionJournalEvent, SupersededEvent,
+    };
+
+    let memory_id = LIFECYCLE_MEMORY_ID;
+    let replacement_id = brain_core::MemoryId::pack(7, 43, 1).raw();
+    let cursor = vec![0x2a, 0, 0xff];
+    let history = MemoryHistoryRequest {
+        memory_id,
+        limit: 3,
+        cursor: cursor.clone(),
+        act_as: None,
+    };
+    let history_page = MemoryHistoryResponse {
+        items: vec![
+            MemoryHistoryEntry {
+                at: EVENT_AT,
+                change: MemoryHistoryKind::FactAdded,
+                object_id: Some(SID),
+                by_memory: None,
+                actor: Some(EID),
+            },
+            MemoryHistoryEntry {
+                at: EVENT_AT + 1,
+                change: MemoryHistoryKind::Superseded,
+                object_id: None,
+                by_memory: Some(replacement_id),
+                actor: None,
+            },
+        ],
+        next_cursor: vec![0x2b, 0, 0xff],
+        truncated_before: Some(EVENT_AT - 1),
+    };
+    let related = MemoryRelatedRequest {
+        memory_id,
+        limit: 1,
+        group: Some(MemoryRelatedGroupKind::SharedEntity),
+        cursor,
+        act_as: None,
+    };
+    let related_page = MemoryRelatedResponse {
+        groups: vec![MemoryRelatedGroup {
+            group: MemoryRelatedGroupKind::SharedEntity,
+            count: 3,
+            items: vec![MemoryRelatedItem {
+                memory: MemoryListItem {
+                    memory_id: replacement_id,
+                    ..sample_memory_list_response().items.remove(1)
+                },
+                via: Some(EID),
+            }],
+            next_cursor: vec![0x2b, 0, 0xff],
+        }],
+    };
+    let supersede = MemorySupersedeRequest {
+        memory_id,
+        text: "the sky scatters sunlight".into(),
+        session_id: 1,
+        source_context: Some(sample_source_context("the sky scatters sunlight")),
+        act_as: None,
+    };
+    let superseded = MemorySupersedeResponse {
+        memory_id: replacement_id,
+        superseded_id: memory_id,
+        lsn: 43,
+        pending_stages: vec![StageKind::Extractor],
+    };
+    let restore = RestoreRequest {
+        memory_id,
+        act_as: None,
+    };
+    let restored = RestoreResponse {
+        memory_id,
+        outcome: RestoreOutcome::Restored,
+    };
+    let reextract = ReextractRequest {
+        memory_id,
+        act_as: None,
+    };
+    let reextracted = ReextractResponse {
+        memory_id,
+        outcome: ReextractOutcome::Queued,
+        write_lsn: 44,
+    };
+    let event =
+        SubscriptionEvent::from_journal(SubscriptionJournalEvent::Superseded(SupersededEvent {
+            cursor: SubscriptionCursor {
+                generation: SPACE,
+                position: 43,
+            },
+            memory_id,
+            superseded_by: replacement_id,
+        }));
+    let lagged = SubscriptionEvent::from_journal(SubscriptionJournalEvent::Lagged(LaggedEvent {
+        cursor: SubscriptionCursor {
+            generation: SPACE,
+            position: 42,
+        },
+        first_missed: 41,
+        last_missed: 42,
+    }));
+
+    let forgotten_event =
+        SubscriptionEvent::from_journal(SubscriptionJournalEvent::Forgotten(ForgottenEvent {
+            cursor: SubscriptionCursor {
+                generation: SPACE,
+                position: 44,
+            },
+            memory_id,
+            mode: ForgetMode::Soft,
+        }));
+    let superseded_event =
+        SubscriptionEvent::from_journal(SubscriptionJournalEvent::Superseded(SupersededEvent {
+            cursor: SubscriptionCursor {
+                generation: SPACE,
+                position: 45,
+            },
+            memory_id,
+            superseded_by: replacement_id,
+        }));
+    let restored_event =
+        SubscriptionEvent::from_journal(SubscriptionJournalEvent::Restored(RestoredEvent {
+            cursor: SubscriptionCursor {
+                generation: SPACE,
+                position: 46,
+            },
+            memory_id,
+        }));
+
+    vec![
+        req_case(
+            "req_memory_history",
+            RequestBody::MemoryHistory(history.clone()),
+            &history,
+        ),
+        resp_case(
+            "resp_memory_history",
+            ResponseBody::MemoryHistory(history_page.clone()),
+            &history_page,
+        ),
+        req_case(
+            "req_memory_related",
+            RequestBody::MemoryRelated(related.clone()),
+            &related,
+        ),
+        resp_case(
+            "resp_memory_related",
+            ResponseBody::MemoryRelated(related_page.clone()),
+            &related_page,
+        ),
+        req_case_with_envelope(
+            "req_memory_supersede",
+            RequestBody::MemorySupersede(supersede.clone()),
+            &supersede,
+            Some(lifecycle_request_envelope(
+                Opcode::MemorySupersedeReq,
+                "supersede-sky",
+            )),
+        ),
+        resp_case(
+            "resp_memory_supersede",
+            ResponseBody::MemorySupersede(superseded.clone()),
+            &superseded,
+        ),
+        req_case(
+            "req_memory_restore",
+            RequestBody::Restore(restore.clone()),
+            &restore,
+        ),
+        resp_case(
+            "resp_memory_restore",
+            ResponseBody::Restore(restored.clone()),
+            &restored,
+        ),
+        req_case(
+            "req_memory_reextract",
+            RequestBody::Reextract(reextract.clone()),
+            &reextract,
+        ),
+        resp_case(
+            "resp_memory_reextract",
+            ResponseBody::Reextract(reextracted.clone()),
+            &reextracted,
+        ),
+        resp_case(
+            "resp_memory_lifecycle_event",
+            ResponseBody::SubscribeEvent(event.clone()),
+            &event,
+        ),
+        resp_case(
+            "resp_memory_lagged_event",
+            ResponseBody::SubscribeEvent(lagged.clone()),
+            &lagged,
+        ),
+        resp_case(
+            "resp_memory_forgotten_event",
+            ResponseBody::SubscribeEvent(forgotten_event.clone()),
+            &forgotten_event,
+        ),
+        resp_case(
+            "resp_memory_superseded_event",
+            ResponseBody::SubscribeEvent(superseded_event.clone()),
+            &superseded_event,
+        ),
+        resp_case(
+            "resp_memory_restored_event",
+            ResponseBody::SubscribeEvent(restored_event.clone()),
+            &restored_event,
+        ),
+    ]
+}
+
 fn corpus() -> Vec<Case> {
     let mut cases = Vec::new();
 
@@ -1589,10 +1995,11 @@ fn corpus() -> Vec<Case> {
 
     // ---- Memory substrate requests ----
     let encode = sample_encode();
-    cases.push(req_case(
+    cases.push(req_case_with_envelope(
         "req_encode",
         RequestBody::Encode(encode.clone()),
         &encode,
+        Some(lifecycle_request_envelope(Opcode::EncodeReq, "encode-sky")),
     ));
     // ENCODE opting into the synchronous write-analysis trace.
     let encode_trace = EncodeRequest {
@@ -1634,7 +2041,10 @@ fn corpus() -> Vec<Case> {
         session_filter: Some(vec![1]),
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: Some(1_710_000_000_000_000_000),
-        kind_filter: Some(vec![MemoryKindWire::Episodic]),
+        kinds: vec![MemoryKindWire::Episodic],
+        speaker: Some("Ana".into()),
+        entity: Some(EID),
+        state: brain_protocol::MemoryListStateWire::Superseded,
         salience_floor: 0.1,
         include_edges: true,
         include_graph: false,
@@ -1664,7 +2074,10 @@ fn corpus() -> Vec<Case> {
         session_filter: Some(vec![1]),
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: Default::default(),
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
@@ -2076,12 +2489,19 @@ define predicate calibrated {
             text: recalled_text.into(),
             similarity_score: 0.0,
             confidence: 0.0,
-            salience: 0.0,
+            salience_now: 0.0,
             kind: MemoryKindWire::Episodic,
             space_id: SPACE,
             session_id: 1,
+            session_ordinal: None,
+            lifecycle: MemoryLifecycleWire::Current,
+            counts: Known::Unknown {
+                reason: UnknownReason::Unavailable,
+            },
+            pipeline: MemoryPipelineWire::Unknown {
+                reason: UnknownReason::Unavailable,
+            },
             ingested_at: INGESTED_AT,
-            last_accessed_at_unix_nanos: 0,
             edges: None,
             contributing_retrievers: vec![RetrieverNameWire::Statement],
             exchange: vec![
@@ -2104,6 +2524,11 @@ define predicate calibrated {
                     matched: true,
                 },
             ],
+            matched_question: Some(brain_protocol::MatchedQuestion {
+                ordinal: 2,
+                source: brain_protocol::MatchedQuestionSourceWire::Turn,
+                text: "What does Ana like?".into(),
+            }),
             matched_statements: vec![MatchedStatement {
                 text: "Ana likes coffee".into(),
                 subject: "Ana".into(),
@@ -2112,7 +2537,6 @@ define predicate calibrated {
             fused_score: 0.0,
             rerank_score: None,
             salience_initial: 0.0,
-            access_count: 0,
             lsn: 0,
             flags: 1,
             consolidated_at_unix_nanos: None,
@@ -2357,6 +2781,7 @@ define predicate calibrated {
         memory_id: mid(),
         was_already_forgotten: false,
         edges_removed: 2,
+        restore_until: Some(1_800_000_000_000_000_000),
     };
     cases.push(resp_case(
         "resp_forget",
@@ -2526,12 +2951,12 @@ define predicate calibrated {
         &continued,
     ));
 
-    let memory_inspect_truncated = MemoryInspectResponse {
-        edge_total_count: Some(517),
-        edges_truncated: true,
+    let mut memory_inspect_truncated = MemoryInspectResponse {
         assertion_inspect: Some(sample_assertion_inspect(Vec::new())),
         ..sample_memory_inspect_response()
     };
+    memory_inspect_truncated.links.total = Some(517);
+    memory_inspect_truncated.links.truncated = true;
     cases.push(resp_case(
         "resp_memory_inspect_truncated",
         ResponseBody::MemoryInspect(Box::new(memory_inspect_truncated.clone())),
@@ -2634,11 +3059,21 @@ define predicate calibrated {
     let space_create_req = SpaceCreateRequest {
         metadata: Some(vec![0x01, 0x02, 0x03]),
         act_as: None,
+        extraction: ExtractionMode::Enabled,
     };
     cases.push(req_case(
         "req_space_create",
         RequestBody::SpaceCreate(space_create_req.clone()),
         &space_create_req,
+    ));
+    let space_create_extraction_disabled_req = SpaceCreateRequest {
+        extraction: ExtractionMode::Disabled,
+        ..space_create_req
+    };
+    cases.push(req_case(
+        "req_space_create_extraction_disabled",
+        RequestBody::SpaceCreate(space_create_extraction_disabled_req.clone()),
+        &space_create_extraction_disabled_req,
     ));
     let space_create_resp = SpaceCreateResponse {
         space: SPACE_STR.into(),
@@ -2693,6 +3128,48 @@ define predicate calibrated {
         ResponseBody::SpaceDelete(space_delete_resp.clone()),
         &space_delete_resp,
     ));
+    let space_status_req = SpaceStatusRequest { act_as: None };
+    cases.push(req_case(
+        "req_space_status",
+        RequestBody::SpaceStatus(space_status_req.clone()),
+        &space_status_req,
+    ));
+    let space_status_resp = SpaceStatusResponse {
+        accepted_write_lsn: 42,
+        settled_through_lsn: 40,
+        settled: false,
+        extraction_pending: 1,
+        entity_resolution_pending: 0,
+        statement_indexing_pending: 0,
+        lexical_publication_pending: 0,
+        statement_vectors_queued: 0,
+        statement_vectors_in_flight: 1,
+        auto_edges_pending: 0,
+        temporal_edges_pending: 0,
+        failed_writes: 2,
+        first_failure: Some(brain_protocol::ops::space_state::SpaceStatusFailure {
+            write_lsn: 41,
+            member: 0,
+            stage: LifecycleStage::Extraction,
+            cause: LifecycleFailureCause::RetryExhausted,
+            at_unix_nanos: Some(1_766_000_000_000_000_123),
+            memory_id: Some(1_u128 << 64),
+        }),
+        latest_failure: Some(brain_protocol::ops::space_state::SpaceStatusFailure {
+            write_lsn: 42,
+            member: 1,
+            stage: LifecycleStage::TemporalEdges,
+            cause: LifecycleFailureCause::PublicationFailed,
+            at_unix_nanos: None,
+            memory_id: None,
+        }),
+        schema_rederivation: SchemaRederivationStatus::idle(STORED_SCHEMA_GENERATION),
+    };
+    cases.push(resp_case(
+        "resp_space_status",
+        ResponseBody::SpaceStatus(space_status_resp.clone()),
+        &space_status_resp,
+    ));
     // SPACE_STATE pins both arms of `Known`: exact counts beside store sizes
     // the engine cannot report while it rebuilds.
     let space_state_req = SpaceStateRequest { act_as: None };
@@ -2701,28 +3178,24 @@ define predicate calibrated {
         RequestBody::SpaceState(space_state_req.clone()),
         &space_state_req,
     ));
+    let count = |value| Count::Exact { value };
     let space_state_resp = SpaceStateResponse {
         counts: Known::Exact {
             value: SpaceCounts {
-                memories: 42,
-                entities: 7,
-                relations: 3,
-                sessions: 2,
+                memories: count(42),
+                entities: count(7),
+                relations: count(3),
+                sessions: count(2),
+                statements: count(5),
+                forgotten: Count::Unindexed,
             },
         },
-        stored_bytes: Known::Unknown {
-            reason: UnknownReason::Rebuilding,
-        },
-        stats_epoch: 9,
-    };
-    cases.push(resp_case(
-        "resp_space_state",
-        ResponseBody::SpaceState(space_state_resp.clone()),
-        &space_state_resp,
-    ));
-    let space_state_bytes = SpaceStateResponse {
-        counts: Known::Unknown {
-            reason: UnknownReason::Unavailable,
+        by_kind: Known::Exact {
+            value: MemoryKindCounts {
+                episodic: count(35),
+                semantic: count(7),
+                consolidated: count(0),
+            },
         },
         stored_bytes: Known::Exact {
             value: StoreClassBytes {
@@ -2732,7 +3205,21 @@ define predicate calibrated {
                 graph: 512,
             },
         },
+        stats_epoch: 9,
+        extraction: ExtractionMode::Enabled,
+    };
+    cases.push(resp_case(
+        "resp_space_state",
+        ResponseBody::SpaceState(space_state_resp.clone()),
+        &space_state_resp,
+    ));
+    let rebuilding = UnknownReason::Rebuilding;
+    let space_state_bytes = SpaceStateResponse {
+        counts: Known::Unknown { reason: rebuilding },
+        by_kind: Known::Unknown { reason: rebuilding },
+        stored_bytes: Known::Unknown { reason: rebuilding },
         stats_epoch: 10,
+        extraction: ExtractionMode::Disabled,
     };
     cases.push(resp_case(
         "resp_space_state_bytes",
@@ -3359,6 +3846,7 @@ define predicate calibrated {
                 field: Some("top_k".into()),
                 expected: Some("[1, 1000]".into()),
                 actual: Some("5000".into()),
+                lifecycle_reason: None,
             }),
             retry_after_ms: None,
         };
@@ -3405,6 +3893,7 @@ define predicate calibrated {
             field: Some("act_as.subject".into()),
             expected: Some("non-empty subject".into()),
             actual: None,
+            lifecycle_reason: None,
         }),
         retry_after_ms: None,
     };
@@ -5134,6 +5623,9 @@ define predicate calibrated {
         &cancel_stream_ack,
     ));
 
+    cases.extend(single_read_cases());
+    cases.extend(memory_lifecycle_cases());
+    cases.extend(memory_lifecycle_error_cases().map(|(case, _)| case));
     cases
 }
 
@@ -5161,8 +5653,24 @@ fn required_families() -> Vec<(&'static str, Opcode)> {
         ("memory.recall_resp", Opcode::RecallResp),
         ("memory.forget", Opcode::ForgetReq),
         ("memory.forget_resp", Opcode::ForgetResp),
+        ("memory.get", Opcode::MemoryGetReq),
+        ("memory.get_resp", Opcode::MemoryGetResp),
+        ("session.get", Opcode::SessionGetReq),
+        ("session.get_resp", Opcode::SessionGetResp),
+        ("memory.similar", Opcode::MemorySimilarReq),
+        ("memory.similar_resp", Opcode::MemorySimilarResp),
         ("memory.list", Opcode::MemoryListReq),
         ("memory.list_resp", Opcode::MemoryListResp),
+        ("memory.history", Opcode::MemoryHistoryReq),
+        ("memory.history_resp", Opcode::MemoryHistoryResp),
+        ("memory.related", Opcode::MemoryRelatedReq),
+        ("memory.related_resp", Opcode::MemoryRelatedResp),
+        ("memory.supersede", Opcode::MemorySupersedeReq),
+        ("memory.supersede_resp", Opcode::MemorySupersedeResp),
+        ("memory.restore", Opcode::RestoreReq),
+        ("memory.restore_resp", Opcode::RestoreResp),
+        ("memory.reextract", Opcode::ReextractReq),
+        ("memory.reextract_resp", Opcode::ReextractResp),
         ("graph.fetch", Opcode::GraphFetchReq),
         ("graph.fetch_resp", Opcode::GraphFetchResp),
         ("graph.entity_create", Opcode::EntityCreateReq),
@@ -5272,6 +5780,11 @@ struct ManifestEntry {
 #[test]
 #[cfg(test)]
 fn envelope_roundtrip() {
+    for case in single_read_cases() {
+        assert!(carries_envelope(case.opcode));
+        (case.roundtrip)(&case.bytes).unwrap_or_else(|error| panic!("{}: {error}", case.name));
+    }
+
     let request = RequestBody::EncodeVectorDirect(sample_encode_vector_direct());
     let request_case = req_case("vector", request.clone(), &sample_encode_vector_direct());
     (request_case.roundtrip)(&request_case.bytes).expect("round-trip envelope and vector tail");
@@ -5516,6 +6029,284 @@ fn inspect_continuations_round_trip_as_bytes_and_require_a_valid_token() {
         ciborium::into_writer(&malformed, &mut bytes).unwrap();
         assert_malformed(case, RequestBody::decode(Opcode::MemoryInspectReq, &bytes));
     }
+}
+
+#[test]
+fn memories_lifecycle_wire() {
+    use brain_protocol::{
+        ForgetMode, ForgottenEvent, LaggedEvent, LifecycleEvent, LifecycleState,
+        MemoryHistoryResponse, MemoryRelatedRequest, ReextractOutcome, ReextractResponse,
+        RestoreOutcome, RestoreResponse, RestoredEvent, SubscriptionCursor,
+        SubscriptionJournalEvent, SupersededEvent,
+    };
+    use ciborium::Value;
+
+    for case in memory_lifecycle_cases() {
+        let fixture = fs::read(corpus_dir().join(format!("{}.bin", case.name)))
+            .unwrap_or_else(|error| panic!("{}: {error}", case.name));
+        assert_eq!(fixture, case.bytes, "{}: golden bytes", case.name);
+        (case.roundtrip)(&fixture).unwrap_or_else(|error| panic!("{}: {error}", case.name));
+
+        if case.kind == Kind::Request {
+            let (_, payload) = RequestEnvelope::decode_prefix(&fixture).expect("request envelope");
+            assert!(
+                RequestBody::decode(Opcode::RecallReq, payload).is_err(),
+                "{}",
+                case.name
+            );
+            assert!(
+                RequestBody::decode(case.opcode, &payload[..payload.len() - 1]).is_err(),
+                "{}",
+                case.name
+            );
+        } else {
+            let payload = if case.opcode == Opcode::SubscribeEvent {
+                &fixture[..]
+            } else {
+                ResponseEnvelope::decode_prefix(&fixture)
+                    .expect("response envelope")
+                    .1
+            };
+            assert!(
+                ResponseBody::decode(Opcode::Error, payload).is_err(),
+                "{}",
+                case.name
+            );
+            assert!(
+                ResponseBody::decode(case.opcode, &payload[..payload.len() - 1]).is_err(),
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    let related = MemoryRelatedRequest {
+        memory_id: LIFECYCLE_MEMORY_ID,
+        limit: 1,
+        group: None,
+        cursor: vec![0xff],
+        act_as: None,
+    };
+    let invalid = RequestBody::MemoryRelated(related.clone());
+    assert!(RequestBody::decode(invalid.opcode(), &invalid.encode()).is_err());
+    let first_page = RequestBody::MemoryRelated(MemoryRelatedRequest {
+        cursor: Vec::new(),
+        ..related
+    });
+    assert_eq!(
+        RequestBody::decode(first_page.opcode(), &first_page.encode()).expect("first page"),
+        first_page,
+    );
+
+    for (body, tag) in [
+        (
+            ResponseBody::Restore(RestoreResponse {
+                memory_id: LIFECYCLE_MEMORY_ID,
+                outcome: RestoreOutcome::AlreadyActive,
+            }),
+            "already_active",
+        ),
+        (
+            ResponseBody::Reextract(ReextractResponse {
+                memory_id: LIFECYCLE_MEMORY_ID,
+                outcome: ReextractOutcome::AlreadyExtracted,
+                write_lsn: 45,
+            }),
+            "already_extracted",
+        ),
+        (
+            ResponseBody::SubscribeEvent(SubscriptionEvent::from_journal(
+                SubscriptionJournalEvent::Restored(RestoredEvent {
+                    cursor: SubscriptionCursor {
+                        generation: SPACE,
+                        position: 45,
+                    },
+                    memory_id: LIFECYCLE_MEMORY_ID,
+                }),
+            )),
+            "restored",
+        ),
+    ] {
+        assert_lifecycle_response_tag(&body, tag);
+    }
+
+    let cursor = SubscriptionCursor {
+        generation: SPACE,
+        position: 45,
+    };
+    let memory_id = Some(LIFECYCLE_MEMORY_ID);
+    let history_changed = LifecycleEvent {
+        cursor,
+        memory_id,
+        write_lsn: 45,
+        member: 0,
+        attempt: 0,
+        state: LifecycleState::HistoryChanged { ordinal: 1 },
+    };
+    fn field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+        value
+            .as_map()
+            .expect("CBOR map")
+            .iter()
+            .find(|(key, _)| key.as_text() == Some(name))
+            .map(|(_, value)| value)
+    }
+    for (journal, expected_id) in [
+        (
+            SubscriptionJournalEvent::Lifecycle(history_changed),
+            memory_id,
+        ),
+        (
+            SubscriptionJournalEvent::Superseded(SupersededEvent {
+                cursor,
+                memory_id: LIFECYCLE_MEMORY_ID,
+                superseded_by: brain_core::MemoryId::pack(7, 43, 1).raw(),
+            }),
+            memory_id,
+        ),
+        (
+            SubscriptionJournalEvent::Forgotten(ForgottenEvent {
+                cursor,
+                memory_id: LIFECYCLE_MEMORY_ID,
+                mode: ForgetMode::Hard,
+            }),
+            memory_id,
+        ),
+        (
+            SubscriptionJournalEvent::Restored(RestoredEvent {
+                cursor,
+                memory_id: LIFECYCLE_MEMORY_ID,
+            }),
+            memory_id,
+        ),
+        (
+            SubscriptionJournalEvent::Lagged(LaggedEvent {
+                cursor,
+                first_missed: 44,
+                last_missed: 45,
+            }),
+            None,
+        ),
+        (
+            SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+                memory_id: None,
+                ..history_changed
+            }),
+            None,
+        ),
+    ] {
+        let body = ResponseBody::SubscribeEvent(SubscriptionEvent::from_journal(journal));
+        let payload = body.encode();
+        let decoded = ResponseBody::decode(body.opcode(), &payload).expect("decode journal event");
+        assert_eq!(decoded, body);
+        let ResponseBody::SubscribeEvent(event) = decoded else {
+            panic!("expected subscription event");
+        };
+        assert_eq!(event.memory_id, expected_id, "{journal:?}");
+        assert_eq!(event.journal.as_deref(), Some(&journal));
+
+        let map: Value = ciborium::from_reader(payload.as_slice()).expect("decode CBOR map");
+        assert_eq!(
+            field(&map, "memory_id").is_some(),
+            expected_id.is_some(),
+            "{journal:?}"
+        );
+        if matches!(journal, SubscriptionJournalEvent::Lifecycle(_)) {
+            let journal_map = field(&map, "journal").expect("journal");
+            let data = field(journal_map, "data").expect("journal data");
+            assert_eq!(
+                field(data, "memory_id").is_some(),
+                expected_id.is_some(),
+                "{journal:?}"
+            );
+        }
+    }
+
+    let terminal_page = ResponseBody::MemoryHistory(MemoryHistoryResponse {
+        items: Vec::new(),
+        next_cursor: Vec::new(),
+        truncated_before: None,
+    });
+    assert_eq!(
+        ResponseBody::decode(terminal_page.opcode(), &terminal_page.encode())
+            .expect("terminal page"),
+        terminal_page,
+    );
+
+    for (case, tag) in memory_lifecycle_error_cases() {
+        let fixture = fs::read(corpus_dir().join(format!("{}.bin", case.name)))
+            .unwrap_or_else(|error| panic!("{}: {error}", case.name));
+        assert_eq!(fixture, case.bytes, "{}: golden bytes", case.name);
+        (case.roundtrip)(&fixture).unwrap_or_else(|error| panic!("{}: {error}", case.name));
+        let (_, payload) = ResponseEnvelope::decode_prefix(&fixture).expect("error envelope");
+        assert_unknown_lifecycle_tag_rejected(case.opcode, payload.to_vec(), tag);
+    }
+}
+
+fn memory_lifecycle_error_cases() -> impl Iterator<Item = (Case, &'static str)> {
+    use brain_protocol::error::MemoryLifecycleReason;
+
+    [
+        (
+            "resp_error_lifecycle_already_superseded",
+            MemoryLifecycleReason::AlreadySuperseded,
+            "already_superseded",
+        ),
+        (
+            "resp_error_lifecycle_forgotten",
+            MemoryLifecycleReason::Forgotten,
+            "forgotten",
+        ),
+        (
+            "resp_error_lifecycle_hard_forgotten",
+            MemoryLifecycleReason::HardForgotten,
+            "hard_forgotten",
+        ),
+        (
+            "resp_error_lifecycle_restore_window_closed",
+            MemoryLifecycleReason::RestoreWindowClosed,
+            "restore_window_closed",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, reason, tag)| {
+        let error = ErrorResponse {
+            code: ErrorCodeWire::TransactionConflict,
+            category: ErrorCategoryWire::from(ErrorCategory::Conflict),
+            message: "memory lifecycle conflict".into(),
+            details: Some(ErrorDetails {
+                field: None,
+                expected: None,
+                actual: None,
+                lifecycle_reason: Some(reason),
+            }),
+            retry_after_ms: None,
+        };
+        (
+            resp_case(name, ResponseBody::Error(error.clone()), &error),
+            tag,
+        )
+    })
+}
+
+#[cfg(test)]
+fn assert_lifecycle_response_tag(body: &ResponseBody, tag: &str) {
+    let payload = body.encode();
+    assert_eq!(
+        &ResponseBody::decode(body.opcode(), &payload).expect("decode lifecycle response"),
+        body,
+    );
+    assert_unknown_lifecycle_tag_rejected(body.opcode(), payload, tag);
+}
+
+#[cfg(test)]
+fn assert_unknown_lifecycle_tag_rejected(opcode: Opcode, mut payload: Vec<u8>, tag: &str) {
+    let tag_offset = payload
+        .windows(tag.len())
+        .position(|window| window == tag.as_bytes())
+        .unwrap_or_else(|| panic!("missing wire discriminator {tag}"));
+    payload[tag_offset] = b'!';
+    assert!(ResponseBody::decode(opcode, &payload).is_err(), "{tag}");
 }
 
 #[cfg(test)]

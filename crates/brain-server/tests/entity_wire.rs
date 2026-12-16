@@ -163,6 +163,7 @@ async fn start_in_space() -> (Server, TcpStream) {
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         }),
     )
     .await;

@@ -90,9 +90,17 @@ fn get(fixture: &PublishedSpace, space: SpaceId) -> Result<ResponseBody, OpError
             act_as: None,
         }),
     )?;
-    fixture.read(space).with_scoped_snapshot(
+    let resident = fixture.read(space);
+    resident.with_scoped_snapshot(
         |error| OpError::Internal(error.to_string()),
-        |txn, scope| request.read(txn, scope, &InMemoryEntityKeys::new([8; 32])),
+        |txn, scope| {
+            request.read(
+                txn,
+                scope,
+                resident.identity(),
+                &InMemoryEntityKeys::new([8; 32]),
+            )
+        },
     )
 }
 

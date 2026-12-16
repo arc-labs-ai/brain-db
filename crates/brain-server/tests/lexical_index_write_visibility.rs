@@ -265,6 +265,7 @@ async fn start_active_space(data_dir: &std::path::Path) -> (Server, TcpStream) {
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         }),
     )
     .await;

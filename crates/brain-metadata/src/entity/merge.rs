@@ -15,6 +15,7 @@
 //! - the survivor's `entity_merged_from` row for the merged entity.
 //! - the rerouted statements, relations and contests, and the currency of
 //!   every claim the re-resolution of a re-keyed cell moved.
+//! - generation-local distinct-entity counts for memories citing both sides.
 //! - `merge_log` audit row.
 //!
 //! ## Bounds
@@ -46,8 +47,8 @@ use crate::StatementWriteTransaction;
 use std::collections::BTreeMap;
 
 use brain_core::{
-    canonical_pair, EdgeKindRef, EntityId, EntityTypeId, MergeId, NodeRef, RelationId,
-    RelationTypeId, StatementId, StatementKind, StatementObject,
+    canonical_pair, EdgeKindRef, EntityId, EntityType, EntityTypeId, MemoryId, MergeId, NodeRef,
+    RelationId, RelationTypeId, StatementId, StatementKind, StatementObject,
 };
 use redb::{ReadableTable, WriteTransaction};
 
@@ -55,8 +56,14 @@ use super::ops::{
     entity_merged_from_inside_wtxn, EntityOpError, MERGE_FAN_IN_MAX, MERGE_REDIRECT_MAX_HOPS,
 };
 use super::trigram::TrigramOpError;
+use super::wtxn_rows::mention_records_identity;
 use crate::tables::edge::{self, EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity::{flags, EntityMetadata, ENTITIES_TABLE, ENTITY_MERGED_FROM_TABLE};
+use crate::tables::entity_mention::{
+    citations_of_entity_bounds, mentions_of_memory_bounds, MentionStorageError,
+    ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
+};
+use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::merge::{
     actor_kind, CellResettle, ContestReroute, MergeRecord, RelationReroute, StatementReroute,
     MERGE_LOG_TABLE,
@@ -68,6 +75,8 @@ use crate::tables::statement::{
     STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
     STATEMENT_CHAIN_TABLE,
 };
+
+use crate::tables::{apply_memory_count_delta, MemoryCountDelta};
 
 // ---------------------------------------------------------------------------
 // Public types.
@@ -354,6 +363,8 @@ pub fn merge_entity(
     let statements_rerouted = u32::try_from(rerouted_statements.len()).unwrap_or(u32::MAX);
     let relations_rerouted = u32::try_from(rerouted_relations.len()).unwrap_or(u32::MAX);
 
+    adjust_merged_memory_entity_counts(wtxn, scope, survivor, merged, -1)?;
+
     // 1. Set the redirect. The survivor row is untouched: it gains no
     //    alias, no counter and no attribute, because a read already
     //    unions the merged entity's mentions into it.
@@ -455,9 +466,7 @@ pub fn unmerge_entity(
         return Err(EntityMergeOpError::OutOfGracePeriod);
     }
 
-    // Unmerge mechanics. There is nothing to unfold: the merge copied
-    // no name and touched no index, so removing the redirect is the
-    // whole reversal.
+    // Remove the redirect to restore the merged entity as a separate entity.
     let survivor_next = survivor_row.clone();
     let mut merged_next = merged_row.clone();
     merged_next.merged_into_bytes = None;
@@ -485,6 +494,8 @@ pub fn unmerge_entity(
         let mut t = wtxn.open_table(ENTITY_MERGED_FROM_TABLE)?;
         t.remove(&merged_from_key(scope, survivor, merged))?;
     }
+
+    adjust_merged_memory_entity_counts(wtxn, scope, survivor, merged, 1)?;
 
     // 7. Mark the audit row as unmerged + finalized.
     audit.unmerged_at_unix_nanos = now_unix_nanos;
@@ -807,6 +818,101 @@ fn require_fan_in_bound(
     Ok(())
 }
 
+/// Adjust each memory that cites the transitioning redirect tree once.
+fn adjust_merged_memory_entity_counts(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    mut survivor: EntityId,
+    merged: EntityId,
+    delta: i64,
+) -> Result<(), EntityMergeOpError> {
+    // A store without a records owner keeps no per-memory counts.
+    let Some(identity) = mention_records_identity(wtxn, scope).map_err(EntityOpError::from)? else {
+        return Ok(());
+    };
+    // The direct survivor may itself have been merged before this unmerge.
+    let direct_survivor = survivor;
+    let mut hops = 0;
+    let survivor_is_person = loop {
+        let row = load_entity(wtxn, survivor)?;
+        let Some(next) = row.merged_into() else {
+            break row.entity_type() == EntityType::PERSON_ID;
+        };
+        if hops == MERGE_REDIRECT_MAX_HOPS {
+            return Err(EntityOpError::MergeRedirectCycle(direct_survivor).into());
+        }
+        survivor = next;
+        hops += 1;
+    };
+    let merged_is_person = load_entity(wtxn, merged)?.entity_type() == EntityType::PERSON_ID;
+    let survivor_tree = entity_merged_from_inside_wtxn(wtxn, scope, survivor)?;
+    let merged_tree = entity_merged_from_inside_wtxn(wtxn, scope, merged)?;
+    let merged_entities: Vec<_> = std::iter::once(merged)
+        .chain(merged_tree.entities)
+        .collect();
+    let citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+    let by_memory = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+    let memories = wtxn.open_table(MEMORIES_TABLE)?;
+    let first_citation = |memory, entity: EntityId| {
+        let (mut low, mut high) = mentions_of_memory_bounds(scope, memory);
+        low.3 = entity.to_bytes();
+        high.3 = low.3;
+        Ok::<_, EntityMergeOpError>(
+            by_memory
+                .range(low..=high)?
+                .next()
+                .transpose()?
+                .map(|(key, _)| (key.value().4, key.value().5)),
+        )
+    };
+
+    for (index, entity) in merged_entities.iter().enumerate() {
+        let (low, high) = citations_of_entity_bounds(scope, *entity);
+        'citation: for entry in citations.range(low..=high)? {
+            let (key, _) = entry?;
+            let (_, _, _, time, sequence, memory_bytes) = key.value();
+            let memory = MemoryId::from_be_bytes(memory_bytes);
+            // Only the first spelling of the first cited entity in this tree contributes.
+            if first_citation(memory, *entity)? != Some((time, sequence)) {
+                continue;
+            }
+            for previous in &merged_entities[..index] {
+                if first_citation(memory, *previous)?.is_some() {
+                    continue 'citation;
+                }
+            }
+            if !memories.get(memory_bytes)?.is_some_and(|row| {
+                let row = row.value();
+                scope.owns(row.namespace_id, row.space_id_bytes)
+            }) {
+                continue;
+            }
+            let mut shared = false;
+            for other in std::iter::once(survivor).chain(survivor_tree.entities.iter().copied()) {
+                if first_citation(memory, other)?.is_some() {
+                    shared = true;
+                    break;
+                }
+            }
+            let entities = i64::from(shared) * delta;
+            let people =
+                (i64::from(merged_is_person) - i64::from(!shared && survivor_is_person)) * delta;
+            if entities != 0 || people != 0 {
+                apply_memory_count_delta(
+                    wtxn,
+                    scope,
+                    identity,
+                    memory,
+                    MemoryCountDelta::entity_change(entities, people),
+                )
+                .map_err(MentionStorageError::from)
+                .map_err(EntityOpError::from)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn merged_from_key(
     scope: RowScope,
     survivor: EntityId,
@@ -1103,6 +1209,7 @@ fn rewrite_relation_edges(
     new_from: [u8; 16],
     new_to: [u8; 16],
 ) -> Result<(), EntityMergeOpError> {
+    // Typed entity edges have no memory link count contribution.
     let kind = EdgeKindRef::Typed(RelationTypeId::from(m.relation_type_id));
     let disamb = rel_id.to_bytes();
     let old_from_n = NodeRef::Entity(EntityId::from(old_from));
@@ -2413,6 +2520,195 @@ mod tests {
         }
         wtxn.commit().unwrap();
         e.id
+    }
+
+    #[cfg(target_os = "linux")]
+    mod memory_entity_counts {
+        use super::*;
+        use crate::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+        use crate::tables::{read_memory_counts, recount_memory_counts, MemoryCounts};
+        use brain_storage::{NamespaceUuid, SpaceIdentity};
+
+        fn install_records(db: &MetadataDb) -> SpaceIdentity {
+            let scope = test_scope();
+            let namespace = [2; 16];
+            let generation = [3; 16];
+            let identity = SpaceIdentity::new(
+                NamespaceUuid::from_bytes(namespace),
+                scope.space(),
+                uuid::Uuid::from_bytes(generation),
+            )
+            .unwrap();
+            let mut owner = [4; 64];
+            owner[..16].copy_from_slice(&namespace);
+            owner[16..32].copy_from_slice(&scope.space_id_bytes);
+            owner[32..48].copy_from_slice(&generation);
+            let txn = db.write_txn().unwrap();
+            txn.open_table(crate::db::SPACE_RECORDS_OWNER_TABLE)
+                .unwrap()
+                .insert("generation", owner.as_slice())
+                .unwrap();
+            txn.open_table(SPACES_TABLE)
+                .unwrap()
+                .insert(
+                    space_key(scope.namespace_id, scope.space_id_bytes),
+                    SpaceMetadata::new(1, String::new(), None),
+                )
+                .unwrap();
+            txn.commit().unwrap();
+            for memory in 1..=10 {
+                seed_memory(db, memory);
+            }
+            identity
+        }
+
+        fn assert_counts(db: &MetadataDb, identity: SpaceIdentity, expected: [u64; 10]) {
+            let txn = db.read_txn().unwrap();
+            let dirty = MemoryCounts::dirty_memories(&txn, test_scope(), 25).unwrap();
+            assert!(
+                dirty.is_empty(),
+                "unexpected dirty memory counts: {dirty:?}"
+            );
+            for (index, expected) in expected.into_iter().enumerate() {
+                let memory = MemoryId::from_raw(index as u128 + 1);
+                let stored = read_memory_counts(&txn, test_scope(), identity, identity, memory)
+                    .unwrap()
+                    .entities();
+                assert_eq!(stored, expected, "memory {}", index + 1);
+                assert_eq!(
+                    stored,
+                    recount_memory_counts(&txn, test_scope(), memory)
+                        .unwrap()
+                        .entities(),
+                    "recount for memory {}",
+                    index + 1,
+                );
+            }
+        }
+
+        #[test]
+        fn memories_count_entities_merge() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let alice = cited_person(&db, "Alice", &[1, 2, 4, 5, 6]);
+            let alyss = cited_person(&db, "Alyss", &[1, 3, 7, 8, 9]);
+            let before = [2, 1, 1, 1, 1, 1, 1, 1, 1, 0];
+            assert_counts(&db, identity, before);
+
+            do_merge(&db, alice, alyss);
+            assert_counts(&db, identity, [1, 1, 1, 1, 1, 1, 1, 1, 1, 0]);
+
+            unmerge(&db, alyss);
+            assert_counts(&db, identity, before);
+        }
+
+        #[test]
+        fn memories_count_entities_merge_chain() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let a = cited_person(&db, "Alice", &[1, 2, 4, 5]);
+            let b = cited_person(&db, "Alyss", &[2, 6, 7]);
+            let c = cited_person(&db, "Alix", &[1, 2, 3, 8, 9, 10]);
+            assert_counts(&db, identity, [2, 3, 1, 1, 1, 1, 1, 1, 1, 1]);
+
+            do_merge(&db, b, a);
+            assert_counts(&db, identity, [2, 2, 1, 1, 1, 1, 1, 1, 1, 1]);
+
+            do_merge(&db, c, b);
+            assert_counts(&db, identity, [1; 10]);
+
+            unmerge(&db, a);
+            assert_counts(&db, identity, [2, 2, 1, 1, 1, 1, 1, 1, 1, 1]);
+
+            unmerge(&db, b);
+            assert_counts(&db, identity, [2, 3, 1, 1, 1, 1, 1, 1, 1, 1]);
+        }
+
+        #[test]
+        fn memories_count_entities_merge_into_tree() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let a = cited_person(&db, "Alice", &[1, 2]);
+            let b = cited_person(&db, "Alyss", &[1, 2]);
+            let c = cited_person(&db, "Alix", &[2]);
+            assert_counts(&db, identity, [2, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+            do_merge(&db, c, a);
+            let after_first_merge = [2, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert_counts(&db, identity, after_first_merge);
+
+            do_merge(&db, c, b);
+            assert_counts(&db, identity, [1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+            unmerge(&db, b);
+            assert_counts(&db, identity, after_first_merge);
+        }
+
+        #[test]
+        fn memories_count_entities_merge_two_spellings() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let alice = cited_person(&db, "Alice", &[1]);
+            let alyss = cited_person(&db, "Alyss", &[1]);
+            let txn = db.write_txn().unwrap();
+            crate::entity::ops::entity_mention_record(
+                &txn,
+                &keys(),
+                alyss,
+                &crate::entity::ops::MentionWrite::named(
+                    SUBJECT,
+                    brain_core::SessionId::DEFAULT,
+                    MemoryId::from_raw(1),
+                    NOW + 1,
+                    "Aly",
+                ),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            let before = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert_counts(&db, identity, before);
+
+            do_merge(&db, alice, alyss);
+            assert_counts(&db, identity, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+            unmerge(&db, alyss);
+            assert_counts(&db, identity, before);
+        }
+
+        #[test]
+        fn memories_count_entities_merge_unscoped_memory() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let alice = cited_person(&db, "Alice", &[1, 2, 4, 5, 6, 11]);
+            let alyss = cited_person(&db, "Alyss", &[1, 3, 7, 8, 9, 11]);
+            let assert_unscoped_count = || {
+                let txn = db.read_txn().unwrap();
+                let memory = MemoryId::from_raw(11);
+                assert_eq!(
+                    read_memory_counts(&txn, test_scope(), identity, identity, memory)
+                        .unwrap()
+                        .entities(),
+                    0,
+                    "memory 11"
+                );
+            };
+            let before = [2, 1, 1, 1, 1, 1, 1, 1, 1, 0];
+            assert_counts(&db, identity, before);
+            assert_unscoped_count();
+
+            do_merge(&db, alice, alyss);
+            assert_counts(&db, identity, [1, 1, 1, 1, 1, 1, 1, 1, 1, 0]);
+            assert_unscoped_count();
+
+            unmerge(&db, alyss);
+            assert_counts(&db, identity, before);
+            assert_unscoped_count();
+        }
     }
 
     fn resolved_count(db: &MetadataDb, id: EntityId) -> u32 {

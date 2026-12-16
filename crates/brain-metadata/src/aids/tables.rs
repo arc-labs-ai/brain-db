@@ -8,13 +8,16 @@ use redb::TableDefinition;
 /// lanes. A row of any other length is re-derived rather than decoded.
 pub const HYPE_VECTOR_BYTES: usize = brain_core::VECTOR_DIM * core::mem::size_of::<f32>();
 
-/// `MemoryId.to_be_bytes() ++ [question_index]` (17 bytes) →
-/// little-endian `[f32; VECTOR_DIM]` byte image. One row per generated
-/// question; several rows share a memory's 16-byte prefix, so a memory owns
-/// a contiguous run that a range scan rebuilds from and a range delete
-/// retires.
-pub const HYPE_QUESTION_VECTORS_TABLE: TableDefinition<'static, [u8; 17], [u8; HYPE_VECTOR_BYTES]> =
-    TableDefinition::new("hype_question_vectors");
+/// Memory ID (16 bytes), revision (8 bytes), and question ordinal (1 byte).
+pub const HYPE_QUESTION_KEY_BYTES: usize = 25;
+
+/// Keys encode the memory ID and revision in big-endian order, followed by
+/// the ordinal. Values hold a little-endian `[f32; VECTOR_DIM]` byte image.
+pub const HYPE_QUESTION_VECTORS_TABLE: TableDefinition<
+    'static,
+    &'static [u8],
+    [u8; HYPE_VECTOR_BYTES],
+> = TableDefinition::new("hype_question_vectors");
 
 /// Bytes in a BLAKE3 input hash.
 pub const HYPE_GENERATION_BYTES: usize = 32;
@@ -66,13 +69,13 @@ pub fn clear_all(wtxn: &super::AidWrite) -> Result<usize, super::AidsCacheError>
     let mut removed = 0usize;
     {
         let mut t = wtxn.open_table(HYPE_QUESTION_VECTORS_TABLE)?;
-        let keys: Vec<[u8; 17]> = t
+        let keys: Vec<Vec<u8>> = t
             .iter()?
-            .map(|e| e.map(|(k, _)| k.value()))
+            .map(|e| e.map(|(k, _)| k.value().to_vec()))
             .collect::<Result<_, _>>()?;
         removed += keys.len();
         for key in keys {
-            t.remove(&key)?;
+            t.remove(key.as_slice())?;
         }
     }
     {

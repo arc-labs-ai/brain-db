@@ -320,6 +320,7 @@ mod tests {
                         memory_id: forget.memory_id.raw(),
                         was_already_forgotten: false,
                         edges_removed: 1,
+                        restore_until: None,
                     }),
                 ),
                 (

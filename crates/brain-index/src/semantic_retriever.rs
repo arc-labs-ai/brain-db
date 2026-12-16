@@ -9,11 +9,13 @@
 //! → `glommio` Linux-only transitive dep so this crate stays
 //! buildable on a developer's macOS host.
 
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
 use brain_core::StatementKind;
-use brain_core::{MemoryKind, PredicateId, SpaceId};
+use brain_core::{MemoryId, MemoryKind, PredicateId, SpaceId};
 
+use crate::hype_hnsw::HypeQuestionId;
 use crate::params::VECTOR_DIM;
 use crate::tantivy_shard::{RankedItem, RankedItemId};
 
@@ -28,6 +30,58 @@ pub const DEFAULT_TOP_K: usize = 64;
 
 /// Default timeout.
 pub const DEFAULT_TIMEOUT_MS: u32 = 50;
+
+/// Ranked semantic hits and the question identities that contributed to them.
+#[derive(Debug, Default)]
+pub struct SemanticRetrieval {
+    items: Vec<RankedItem>,
+    matches: HashMap<MemoryId, HypeQuestionId>,
+}
+
+impl SemanticRetrieval {
+    /// Pair ranked hits with their contributing question IDs, keyed by memory ID.
+    pub fn new(items: Vec<RankedItem>, matches: HashMap<MemoryId, HypeQuestionId>) -> Self {
+        Self { items, matches }
+    }
+
+    /// Return the ranked hits and their contributing question IDs.
+    pub fn into_parts(self) -> (Vec<RankedItem>, HashMap<MemoryId, HypeQuestionId>) {
+        (self.items, self.matches)
+    }
+
+    /// Borrow the hits in rank order.
+    pub fn items(&self) -> &[RankedItem] {
+        &self.items
+    }
+
+    /// Return the contributing question ID if the memory has a question match.
+    pub fn matched_question(&self, memory: MemoryId) -> Option<HypeQuestionId> {
+        self.matches.get(&memory).copied()
+    }
+
+    /// Return the hits in rank order and discard their question matches.
+    pub fn into_items(self) -> Vec<RankedItem> {
+        self.items
+    }
+
+    /// Transform the ranked hits and retain question matches only for memory IDs in the result.
+    pub fn map_items(mut self, map: impl FnOnce(Vec<RankedItem>) -> Vec<RankedItem>) -> Self {
+        self.items = map(self.items);
+        if !self.matches.is_empty() {
+            self.matches = self
+                .items
+                .iter()
+                .filter_map(|item| match item.id {
+                    RankedItemId::Memory(id) => {
+                        self.matched_question(id).map(|question| (id, question))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        self
+    }
+}
 
 /// The semantic-retrieval trait. Object-safe; consumers hold
 /// an `Arc<dyn SemanticRetriever>`.
@@ -51,7 +105,7 @@ pub trait SemanticRetriever: Send + Sync {
         scope: SemanticScope,
         config: &SemanticRetrieverConfig,
         arena: Option<&dyn crate::SpaceVectorSource>,
-    ) -> Result<Vec<RankedItem>, SemanticError>;
+    ) -> Result<SemanticRetrieval, SemanticError>;
 
     /// Fold vectors into the per-space graphs the read path asked for, and
     /// report how many were folded. Called by a background driver until it
@@ -465,8 +519,8 @@ mod tests {
                 _scope: SemanticScope,
                 _config: &SemanticRetrieverConfig,
                 _arena: Option<&dyn crate::SpaceVectorSource>,
-            ) -> Result<Vec<RankedItem>, SemanticError> {
-                Ok(Vec::new())
+            ) -> Result<SemanticRetrieval, SemanticError> {
+                Ok(SemanticRetrieval::default())
             }
         }
         assert!(
@@ -494,8 +548,8 @@ mod tests {
                 _scope: SemanticScope,
                 _config: &SemanticRetrieverConfig,
                 _arena: Option<&dyn crate::SpaceVectorSource>,
-            ) -> Result<Vec<RankedItem>, SemanticError> {
-                Ok(Vec::new())
+            ) -> Result<SemanticRetrieval, SemanticError> {
+                Ok(SemanticRetrieval::default())
             }
             fn vector_for(
                 &self,

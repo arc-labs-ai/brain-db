@@ -64,8 +64,12 @@ mod space_encode_receipt;
 mod space_entity_vectors;
 mod space_exchange;
 mod space_forget_cascade;
+mod space_history;
 mod space_link;
+#[cfg(target_os = "linux")]
+mod space_memory_search;
 mod space_placement;
+mod space_related;
 mod space_repair_journal;
 mod space_retirement;
 pub mod space_schema;
@@ -93,8 +97,8 @@ pub use active_space_selection::{
 };
 pub use aids::hype::{
     hype_generation_get, hype_generation_is_current, hype_generation_put, hype_has_vectors,
-    hype_iter_all_vectors, hype_vector_put, hype_vectors_delete_memory, HypeGeneration,
-    HypeOpError, HypeRebuildRow,
+    hype_iter_all_vectors, hype_question_vectors_by_memory, hype_vector_put,
+    hype_vectors_delete_memory, HypeGeneration, HypeOpError, HypeRebuildRow, HypeStoredQuestion,
 };
 pub use aids::question::{
     statement_question_delete, statement_question_has_vectors, statement_question_iter_all,
@@ -222,6 +226,10 @@ pub use tables::relation::{
     relation_properties, relation_with_properties, seal_relation_properties, RelationAad,
     RelationAttribution, RelationMetadata, RelationPropertyError,
 };
+pub use tables::{
+    apply_memory_count_delta, read_memory_counts, read_memory_counts_with_dirty,
+    recount_memory_counts, MemoryCountDelta, MemoryCountError, MemoryCounts,
+};
 
 pub use relation::qnames::RelationTypeQnames;
 pub use relation::traversal::{
@@ -270,14 +278,17 @@ pub use space_derivation::{
     apply_space_derivation_in_txn, apply_space_derivation_requeue, check_space_derivations,
     check_space_derivations_restarting, commit_space_derivation, commit_space_derivations,
     complete_derivation_lexical_publication, preview_schema_page, preview_space_derivation_requeue,
-    read_space_derivation_receipt, DerivationOrigin, DerivationRequeue, DerivationRequeueError,
-    DerivationRequeueOutcome, DerivationSeal, DerivationSettlement, DerivedCounts, DerivedEntity,
-    DerivedGraph, DerivedNode, DerivedObject, DerivedRelation, DerivedRetraction, DerivedStatement,
-    QualifiedName, SpaceDerivation, SpaceDerivationApplied, SpaceDerivationBatchCheck,
-    SpaceDerivationCorruption, SpaceDerivationError, SpaceDerivationInvalid,
-    SpaceDerivationOutcome, SpaceDerivationReceipt, SpaceStatementDocument,
-    MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_ENTITIES, MAX_DERIVED_RELATIONS,
-    MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
+    read_space_derivation_receipt, record_question_publication, remove_memory_write_identity,
+    remove_question_publication, BackfillPairs, BackfillVisit, DerivationOrigin, DerivationRequeue,
+    DerivationRequeueError, DerivationRequeueOutcome, DerivationSeal, DerivationSettlement,
+    DerivedCounts, DerivedEntity, DerivedGraph, DerivedNode, DerivedObject, DerivedRelation,
+    DerivedRetraction, DerivedStatement, QualifiedName, QuestionPublicationOutcome,
+    SpaceDerivation, SpaceDerivationApplied, SpaceDerivationBatchCheck, SpaceDerivationCorruption,
+    SpaceDerivationError, SpaceDerivationInvalid, SpaceDerivationOutcome, SpaceDerivationReceipt,
+    SpaceStatementDocument, BACKFILL_DRY_RUN_WORKER_ID, BACKFILL_WORKER_ID,
+    MAX_ARTIFACT_QUESTION_BYTES, MAX_BACKFILL_ATTEMPTS, MAX_DERIVATIONS_PER_RECORD,
+    MAX_DERIVED_ENTITIES, MAX_DERIVED_RELATIONS, MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS,
+    MAX_DERIVED_TEXT_BYTES,
 };
 pub use space_derivation::{
     bounded_source_documents, erase_derived_search_documents, project_derivation_receipt,
@@ -313,6 +324,11 @@ pub use space_forget_cascade::{
     apply_space_forget_cascade, revert_space_forget, SpaceForgetCascade, SpaceForgetCascadeError,
     SpaceForgetRevert, SpaceForgetTransition, SpaceMemoryState,
 };
+pub use space_history::{
+    append_history, prune_history, HistoryChange, HistoryEntry, HistoryEvent, HistoryForgetMode,
+    HistoryLinkKey, HistoryLinkState, HistoryPage, HistoryPosition, HistoryRelation,
+    HistoryRetention, HistorySection, HistorySnapshot, HistoryStoreError,
+};
 pub use space_link::{
     apply_space_link_in_txn, check_consolidation_sources, check_space_link,
     commit_space_consolidation, commit_space_link, consolidation_applied_through,
@@ -330,6 +346,10 @@ pub use space_placement::{
     CreatePlacement, PlacementCorruption, PlacementError, PlacementRemoval, PlacementState,
     RecordsEvidence, ReservePlacement, SpacePlacement, SpacePlacementPage, SpacePlacements,
 };
+pub use space_related::{
+    related_page, set_related_link, set_related_membership, RelatedAnchor, RelatedCandidate,
+    RelatedCursor, RelatedGroup, RelatedIndexError, RelatedLink, RelatedPage,
+};
 pub use space_repair_journal::{
     purge_space_repair_intent, SpaceRepairIntent, SpaceRepairJournal, SpaceRepairJournalError,
     SpaceRepairTarget,
@@ -341,10 +361,11 @@ pub use space_retirement::{
 pub use space_session_index::{select_session_forget, session_memories_first_n};
 pub use space_settlement::observations as settlement_observations;
 pub use space_settlement::{
-    apply_transition, initialize_settlement, read_events, read_status, read_write_settlement,
-    EventPage, Failure, FailureCause, JournalItem, MissedEvents, Obligation, ProgressChange,
-    SettlementError, SpaceSettlement, Stage, StageCounts, Transition, WriteEvent, WriteKey,
-    WriteSettlement,
+    apply_transition, initialize_settlement, read_events, read_pipeline, read_status,
+    read_write_settlement, EventPage, Failure, FailureCause, JournalItem, MemoryPipeline,
+    MissedEvents, Obligation, PipelineStage, PipelineStageState, PipelineSummary, ProgressChange,
+    ReportedStage, SettlementError, SpaceSettlement, Stage, StageCounts, StatusFailure, Transition,
+    WriteEvent, WriteKey, WriteSettlement,
 };
 pub use space_statement_vectors::{
     materialize_space_statement_vector_tables, statement_embed_queue, statement_embed_queue_len,

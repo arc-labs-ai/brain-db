@@ -376,6 +376,9 @@ mod tests {
     fn inspect_page_clamps_extended_limits_to_the_configured_maximum() {
         let request = MemoryInspectRequest {
             memory_id: 0,
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
             act_as: None,
             trace: true,
             limit: Some(u32::MAX),

@@ -23,7 +23,7 @@ fn main() {
         .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
         .expect("open timeline table");
 
-    // key = namespace(4, big-endian) + space(16) + created_at(8) + context(8) + memory_id(16)
+    // Timeline key layout: ns|space|created_at|memory_id|session.
     let mut counts: BTreeMap<(u32, [u8; 16]), u64> = BTreeMap::new();
     for entry in t.iter().expect("iter timeline") {
         let (k, _) = entry.expect("row");

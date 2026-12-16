@@ -217,6 +217,7 @@ pub fn search_scoped_memories(
         )
         .map_err(|cause| ExecError::IndexSearchFailed(cause.to_string()))?;
     Ok(hits
+        .into_items()
         .into_iter()
         .filter_map(|hit| match hit.id {
             RankedItemId::Memory(id) if !tombstoned.is_some_and(|ids| ids.contains(&id)) => {
@@ -1079,6 +1080,7 @@ mod scope_tests {
     use crate::executor::writer::{WriterError, WriterHandle};
     use brain_core::{MemoryKind, SessionId, SpaceId};
     use brain_embed::Dispatcher;
+    use brain_index::semantic_retriever::SemanticRetrieval;
     use brain_index::{IndexParams, SharedHnsw, Writer};
     use brain_metadata::tables::edge::{link, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE};
     use brain_metadata::{tables::memory::MemoryMetadata, MetadataDb};
@@ -1162,7 +1164,7 @@ mod scope_tests {
             scope: SemanticScope,
             config: &SemanticRetrieverConfig,
             _: Option<&dyn brain_index::SpaceVectorSource>,
-        ) -> Result<Vec<brain_index::RankedItem>, brain_index::SemanticError> {
+        ) -> Result<SemanticRetrieval, brain_index::SemanticError> {
             assert_eq!(scope, SemanticScope::Memory);
             let SemanticQuery::Vector(vector) = query else {
                 panic!("expected a vector query");
@@ -1185,9 +1187,9 @@ mod scope_tests {
                                 || filters.session_ids.contains(&row.session_id))
                     })
                 });
-            Ok(brain_index::project_memory_hits(
-                hits,
-                config.similarity_threshold,
+            Ok(SemanticRetrieval::new(
+                brain_index::project_memory_hits(hits, config.similarity_threshold),
+                Default::default(),
             ))
         }
     }
@@ -1360,8 +1362,8 @@ mod scope_tests {
             _: SemanticScope,
             _: &SemanticRetrieverConfig,
             _: Option<&dyn brain_index::SpaceVectorSource>,
-        ) -> Result<Vec<brain_index::RankedItem>, brain_index::SemanticError> {
-            Ok(Vec::new())
+        ) -> Result<SemanticRetrieval, brain_index::SemanticError> {
+            Ok(SemanticRetrieval::default())
         }
 
         fn index_model_fingerprint(&self) -> Option<[u8; 16]> {

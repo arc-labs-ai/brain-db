@@ -1,6 +1,6 @@
 //! Universal `submit(Write)` — the unified write path's entry point.
 //!
-//! Every wire opcode that mutates state (ENCODE / FORGET / LINK /
+//! Every wire opcode that mutates state (ENCODE / LINK /
 //! UNLINK / TXN_COMMIT) and every worker-derived write (auto-edge,
 //! temporal-edge, extractor) lands here. One pipeline, one WAL
 //! envelope, one redb wtxn, one event burst.
@@ -32,7 +32,6 @@
 
 use crate::clock::now_unix_nanos;
 use parking_lot::RwLock;
-use redb::ReadableTable;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -651,17 +650,6 @@ impl RealWriterHandle {
             }
         }
 
-        // Forget must not pass an accepted reclaim while its WAL append is
-        // awaiting durability. Reject contention before appending.
-        let lifecycle =
-            self.reserve_memory_lifecycle(write.phases.iter().filter_map(|phase| match phase {
-                Phase::Tombstone {
-                    target: TombstoneTarget::Memory { id, .. },
-                    ..
-                } => Some(*id),
-                _ => None,
-            }))?;
-
         let pending_mutation_count = write
             .phases
             .iter()
@@ -953,9 +941,9 @@ impl RealWriterHandle {
                 execute_hnsw_side_effects(statement_question_index.as_deref(), &store, &write);
             }
             drop(frame_write);
-            Ok((write, durable_ack, lifecycle, store, lexical_owner))
+            Ok((write, durable_ack, store, lexical_owner))
         };
-        let (write, mut durable_ack, _lifecycle, store, lexical_owner) = match purge_admission
+        let (write, mut durable_ack, store, lexical_owner) = match purge_admission
             .zip(purge_phase_tags)
         {
             Some((admission, phase_tags)) => admission.run(apply).await.map_err(|error| {
@@ -1017,38 +1005,6 @@ impl RealWriterHandle {
                         stage_kind: brain_protocol::StageKind::Extractor,
                     });
                 }
-            }
-            // Tombstone(Memory) fans out to the FORGET cascade. Both
-            // soft and hard modes enqueue — readers must not see a
-            // statement at full confidence backed by a memory the
-            // user already forgot, even during the soft-grace window
-            // before slot reclamation runs.
-            if let Phase::Tombstone {
-                target: TombstoneTarget::Memory { id, mode },
-                at_unix_nanos,
-                ..
-            } = phase
-            {
-                let cascade_mode = match mode {
-                    crate::write::phase::TombstoneMode::Soft => {
-                        crate::writer::ForgetCascadeMode::Soft
-                    }
-                    crate::write::phase::TombstoneMode::Hard => {
-                        crate::writer::ForgetCascadeMode::Hard
-                    }
-                };
-                let job = crate::writer::ForgetCascadeJob {
-                    memory_id: *id,
-                    mode: cascade_mode,
-                    forgot_at_unix_nanos: *at_unix_nanos,
-                };
-                let enqueued = super::try_enqueue_forget_cascade(self, job);
-                tracing::debug!(
-                    memory_id = ?id,
-                    mode = ?mode,
-                    enqueued,
-                    "submit: post-commit forget cascade enqueue attempt",
-                );
             }
         }
 
@@ -1289,10 +1245,6 @@ fn pending_index_mutation(phase: &Phase) -> Option<PendingMutation<'_>> {
         Phase::UpsertMemory { id, vector, .. } => {
             Some(PendingMutation::Upsert(*id, vector.as_ref()))
         }
-        Phase::Tombstone {
-            target: TombstoneTarget::Memory { id, .. },
-            ..
-        } => Some(PendingMutation::Tombstone(*id)),
         _ => None,
     }
 }
@@ -1357,7 +1309,7 @@ fn retire_question_aids(store: &brain_metadata::MetadataDb, statement: brain_cor
 
 /// Publish one event per phase that has a wire-side counterpart.
 ///
-/// Memory phases (UpsertMemory, Tombstone(Memory), Link, Unlink) and
+/// Memory phases (UpsertMemory, Link, Unlink) and
 /// typed-graph phases (UpsertEntity, ...) publish their corresponding
 /// event types. Phases without a wire surface (UpdateKind, UpdateSession)
 /// expose metrics without publishing subscriber events.
@@ -1369,49 +1321,11 @@ fn publish_events_for(writer: &RealWriterHandle, write: &Write, committed_at_uni
     };
 
     for phase in write.phases.iter() {
-        let Some(mut env) = phase_to_envelope(phase, write, committed_at_unix_nanos) else {
+        let Some(env) = phase_to_envelope(phase, write, committed_at_unix_nanos) else {
             continue;
         };
-        // Tombstone(Memory) needs the original row's session_id +
-        // kind in the envelope so subscribers can filter properly.
-        // Read it back post-commit — the row is still present (soft
-        // tombstone keeps it during the grace window).
-        if let Phase::Tombstone {
-            target: TombstoneTarget::Memory { id, .. },
-            ..
-        } = phase
-        {
-            if let Some((ctx, kind)) = read_memory_session_and_kind(writer, write.namespace, *id) {
-                env.session_id = ctx;
-                env.kind = kind;
-            }
-        }
         bus.publish(env);
     }
-}
-
-/// Read MEMORIES_TABLE for the row's session_id + kind. Used by the
-/// post-commit event publisher to stamp Tombstone events with the
-/// values the subscriber filter actually compares against. Returns
-/// `None` if the row went away between commit and publish (shouldn't
-/// happen — single-writer-per-shard — but defensive).
-fn read_memory_session_and_kind(
-    writer: &RealWriterHandle,
-    namespace: brain_core::NamespaceId,
-    id: brain_core::MemoryId,
-) -> Option<(SessionId, MemoryKind)> {
-    let rtxn = writer.store_for(namespace).ok()?.read_txn().ok()?;
-    let t = rtxn
-        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
-        .ok()?;
-    let row = t.get(id.to_be_bytes()).ok().flatten()?.value();
-    let kind = match row.kind {
-        0 => MemoryKind::Episodic,
-        1 => MemoryKind::Semantic,
-        2 => MemoryKind::Consolidated,
-        _ => MemoryKind::Episodic,
-    };
-    Some((SessionId(row.session_id), kind))
 }
 
 /// Map a single phase into an [`EventEnvelope`] for the bus. Returns
@@ -1454,23 +1368,6 @@ fn phase_to_envelope(
         }),
 
         Phase::Tombstone { target, .. } => match target {
-            TombstoneTarget::Memory { id, mode: _ } => Some(EventEnvelope {
-                lsn: 0,
-                event_type: EventType::Forgotten,
-                memory_id: *id,
-                session_id: SessionId::default(),
-                kind: MemoryKind::Episodic,
-                salience: 0.0,
-                timestamp_unix_nanos: committed_at_unix_nanos,
-                text: None,
-                graph_payload: None,
-                edge_payload: None,
-                stage_kind: None,
-                stage_outcome: None,
-                stage_payload: None,
-                space_id: write.space_id,
-                vector: None,
-            }),
             // Typed-graph tombstones publish through the typed-graph-event
             // path (emit_graph_event), not the memory subscribe bus.
             TombstoneTarget::Entity(_)
@@ -2418,14 +2315,7 @@ mod tests {
     async fn a_failed_apply_rolls_back_the_pointer_and_leaves_a_counted_orphan() {
         let (_dir, writer) = build_writer();
         let space = SpaceId::new();
-        let missing = Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id: MemoryId::pack(0, 999, 0),
-                mode: crate::write::phase::TombstoneMode::Hard,
-            },
-            reason: 0,
-            at_unix_nanos: 1_700_000_000_000,
-        };
+        let missing = missing_statement_tombstone();
         writer
             .submit(Write::from_phases(
                 WriteId::new(),
@@ -2536,14 +2426,7 @@ mod tests {
     async fn failed_write_releases_its_frame_gate() {
         let (_dir, writer) = build_writer();
         let space = SpaceId::new();
-        let missing = Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id: MemoryId::pack(0, 999, 0),
-                mode: crate::write::phase::TombstoneMode::Hard,
-            },
-            reason: 0,
-            at_unix_nanos: 1_700_000_000_000,
-        };
+        let missing = missing_statement_tombstone();
         writer
             .submit(Write::from_phases(
                 WriteId::new(),
@@ -3301,55 +3184,6 @@ mod tests {
         assert!(shared.contains(id));
     }
 
-    #[tokio::test]
-    async fn submit_tombstone_memory_marks_hnsw() {
-        let (_dir, writer, shared) = build_writer_with_shared();
-        let id = MemoryId::pack(0, 1, 0);
-        // The upsert and the tombstone must run in the same space — the
-        // tombstone apply guard treats a foreign space as NotFound.
-        let space = SpaceId::new();
-        // Set up: insert.
-        let upsert = Phase::UpsertMemory {
-            source_context: None,
-            id,
-            text: "hi".into(),
-            vector: Box::new([0.5_f32; VECTOR_DIM]),
-            kind: MemoryKind::Episodic,
-            salience: brain_core::Salience::default(),
-            session_id: SessionId(0),
-            ingested_at: 0,
-            arena_slot: 1,
-            embedding_model_fp: [0; 16],
-            content_hash: None,
-            deduplicate: false,
-            subject: None,
-            tier: brain_core::TrustTier::Observed,
-        };
-        writer
-            .submit(Write::single(WriteId::new(), space, upsert))
-            .await
-            .unwrap();
-        assert!(!shared.is_tombstoned(id));
-
-        // Tombstone via unified path.
-        let tomb = Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id,
-                mode: crate::write::phase::TombstoneMode::Soft,
-            },
-            reason: 0,
-            at_unix_nanos: 1_700_000_001_000,
-        };
-        writer
-            .submit(Write::single(WriteId::new(), space, tomb))
-            .await
-            .expect("tombstone submit");
-        assert!(
-            shared.is_tombstoned(id),
-            "HNSW must mark the memory_id tombstoned after Phase::Tombstone(Memory)"
-        );
-    }
-
     /// A fresh-DB encode with `deduplicate=true` reaches a read-side
     /// lookup before anything has written the table, and redb doesn't
     /// create a table until something writes it — the lookup panics with
@@ -4104,12 +3938,9 @@ mod tests {
         }
     }
 
-    fn capacity_test_tombstone(id: MemoryId) -> Phase {
+    fn missing_statement_tombstone() -> Phase {
         Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id,
-                mode: crate::write::phase::TombstoneMode::Hard,
-            },
+            target: TombstoneTarget::Statement(brain_core::StatementId::new()),
             reason: 0,
             at_unix_nanos: 1_700_000_000_000,
         }
@@ -4290,7 +4121,6 @@ mod tests {
             vec![upsert_phase(2), upsert_phase(3)],
         );
         let upsert = Write::single(WriteId::new(), space, upsert_phase(2));
-        let tombstone = Write::single(WriteId::new(), space, capacity_test_tombstone(resident));
         let wal_count = sink.len();
         let watermark = writer.redb_committed_watermark().load();
         let cache = writer.write_idempotency_cache();
@@ -4301,19 +4131,17 @@ mod tests {
             Err(WriterError::InvalidRequest(detail))
                 if detail == "pending batch needs 2 slots but capacity is 1"
         ));
-        for write in [&upsert, &tombstone] {
-            assert!(matches!(
-                writer.submit(write.clone()).await,
-                Err(WriterError::PendingIndexFull {
-                    requested: 1,
-                    available: 0,
-                })
-            ));
-            assert!(matches!(
-                cache.lookup_for_submit(&store, write.write_id, write.request_hash),
-                Ok(CacheLookup::Miss)
-            ));
-        }
+        assert!(matches!(
+            writer.submit(upsert.clone()).await,
+            Err(WriterError::PendingIndexFull {
+                requested: 1,
+                available: 0,
+            })
+        ));
+        assert!(matches!(
+            cache.lookup_for_submit(&store, upsert.write_id, upsert.request_hash),
+            Ok(CacheLookup::Miss)
+        ));
         assert_eq!(sink.len(), wal_count);
         assert_eq!(writer.redb_committed_watermark().load(), watermark);
         assert_eq!(cache.hot_len(), hot_entries);
@@ -4330,10 +4158,10 @@ mod tests {
         }
         let report = publication.prepare(index).publish().ok().unwrap();
         assert_eq!(report.entries_flushed, 1);
-        let ack = writer.submit(tombstone).await.unwrap();
+        let ack = writer.submit(upsert).await.unwrap();
         assert!(ack.lsn_first.raw() > 0);
         assert_eq!(sink.len(), wal_count + 1);
-        assert!(shared.is_tombstoned(resident));
+        assert!(shared.contains(MemoryId::pack(0, 2, 0)));
     }
 
     #[tokio::test]
@@ -4345,11 +4173,10 @@ mod tests {
         let sink = Arc::new(RecordingWalSink::new());
         let writer = writer.with_wal_sink(sink.clone());
         let space = SpaceId::default();
-        let missing = MemoryId::pack(0, 999, 0);
         let failed = Write::from_phases(
             WriteId::new(),
             space,
-            vec![upsert_phase(1), capacity_test_tombstone(missing)],
+            vec![upsert_phase(1), missing_statement_tombstone()],
         );
         assert!(matches!(
             writer.submit(failed).await,
@@ -4358,7 +4185,6 @@ mod tests {
         assert_eq!(sink.len(), 4);
         assert_eq!(shared.pending_len(), 0);
         assert!(!shared.contains(MemoryId::pack(0, 1, 0)));
-        assert!(!shared.is_tombstoned(missing));
 
         writer
             .submit(Write::from_phases(
@@ -4421,26 +4247,16 @@ mod tests {
     #[tokio::test]
     async fn a_failed_apply_still_observes_the_apply_stage() {
         use crate::metrics::WriteStage;
-        use crate::write::phase::{TombstoneMode, TombstoneTarget};
         use crate::writer::wal_sink::RecordingWalSink;
 
         let (_dir, mut writer) = build_writer();
         writer = writer.with_wal_sink(Arc::new(RecordingWalSink::new()));
 
-        // Tombstoning a memory that was never written raises
-        // `ApplyError::NotFound` from inside the write transaction.
-        let phase = Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id: MemoryId::pack(0, 999, 0),
-                mode: TombstoneMode::Hard,
-            },
-            reason: 0,
-            at_unix_nanos: 1_700_000_000_000,
-        };
+        let phase = missing_statement_tombstone();
         writer
             .submit(Write::single(WriteId::new(), SpaceId::default(), phase))
             .await
-            .expect_err("tombstoning a missing memory must fail apply");
+            .expect_err("tombstoning a missing statement must fail apply");
 
         let snap = writer.writer_metrics().snapshot();
         assert_eq!(

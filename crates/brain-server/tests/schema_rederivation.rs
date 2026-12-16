@@ -410,6 +410,7 @@ impl Client {
                 RequestBody::SpaceCreate(SpaceCreateRequest {
                     metadata: None,
                     act_as: act_as(space),
+                    extraction: brain_protocol::ExtractionMode::Enabled,
                 }),
                 None,
             )
@@ -509,6 +510,9 @@ impl Client {
                 memory_id,
                 act_as: act_as(TARGET),
                 trace: true,
+                section_limit: None,
+                as_of: None,
+                include: Vec::new(),
             }),
             None,
         )

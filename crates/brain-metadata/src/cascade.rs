@@ -33,21 +33,26 @@
 //! themselves and, for a soft FORGET, the undo log.
 
 use crate::space_stats::GraphRowTable;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use crate::StatementWriteTransaction;
 use brain_core::{
     aggregate_confidence, ConfidenceConfig, EvidenceEntry, EvidenceOverflowId, StatementKind,
     INLINE_EVIDENCE_CAP,
 };
 use brain_core::{EdgeKindRef, MemoryId, NodeRef, RelationId, RelationTypeId};
+use brain_storage::SpaceIdentity;
 use redb::{ReadableTable, WriteTransaction};
 
 use crate::evidence_reclaim::rescore_after_evidence_removal;
-use crate::relation::ops::{relation_tombstone, RelationOpError};
+use crate::relation::ops::{relation_before_image, relation_tombstone, RelationOpError};
+use crate::space_history::{HistoryChange, HistoryEvent, HistoryEvidence, HistoryStatement};
 use crate::statement::{
     add_to_predicate_index, flip_by_subject_to_current, rekey_predicate_index, StatementOpError,
 };
 use crate::tables::edge::{
-    self, derived_by, origin, EdgeData, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE,
+    self, derived_by, origin, EdgeData, EdgeKey, ScopedEdgeWriter, EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
 use crate::tables::forget_undo::{
     forget_undo_key, forget_undo_memory_bounds, outcome as undo_outcome,
@@ -66,14 +71,46 @@ use crate::tables::statement::{
 /// Confidence threshold below which a statement that loses its only
 /// piece of evidence is tombstoned. Any threshold above zero tombstones
 /// such a statement, because losing the last evidence entry forces its
-/// confidence to `0.0`. The `ForgetCascadeWorker` uses this value and
-/// production never overrides it.
+/// confidence to `0.0`. The grouped FORGET cascade uses this threshold
+/// in the same transaction as the memory tombstone.
 pub const DEFAULT_CASCADE_CONFIDENCE_THRESHOLD: f32 = 0.2;
 
-/// How long a soft FORGET stays reversible. A restore inside this window
-/// brings the memory and its cascade back; slot reclamation and undo-row
-/// reaping start once it has passed.
-pub const FORGET_GRACE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+/// How long a soft FORGET stays reversible, in Unix timestamp nanoseconds.
+/// A restore within this window brings back the memory and reverses its cascade.
+/// Slot reclamation and undo-row reaping begin after the window expires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForgetGrace(u64);
+
+impl ForgetGrace {
+    /// Seven days: the default for `[memory] forget_grace`, and the grace
+    /// namespace control stores keep.
+    ///
+    /// Space stores and the shard store carry the configured
+    /// `[memory] forget_grace`; the forget cascade and admin restore use it.
+    pub const DEFAULT: Self = Self(7 * 24 * 3600 * 1_000_000_000);
+
+    /// Refuses a grace period whose nanoseconds exceed `u64`.
+    pub fn new(duration: std::time::Duration) -> Result<Self, ForgetGraceOverflow> {
+        u64::try_from(duration.as_nanos())
+            .map(Self)
+            .map_err(|_| ForgetGraceOverflow)
+    }
+
+    #[must_use]
+    pub const fn as_nanos(self) -> u64 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn duration(self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.0)
+    }
+}
+
+/// The grace period exceeds the Unix timestamp nanosecond range.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("forget grace exceeds the Unix timestamp nanosecond range")]
+pub struct ForgetGraceOverflow;
 
 /// Instructs the forward cascade to journal an undo record per mutated
 /// dependent row so the FORGET can be reversed within the grace window.
@@ -108,9 +145,31 @@ pub enum CascadeOutcome {
     Untouched,
 }
 
+/// Cascade events grouped by the memory whose graph view changed.
+pub type CascadeHistory = BTreeMap<MemoryId, Vec<HistoryEvent>>;
+
+pub fn record_cascade_change(
+    history: &mut CascadeHistory,
+    source: MemoryId,
+    recipients: impl IntoIterator<Item = MemoryId>,
+    change: HistoryChange,
+) {
+    let event = HistoryEvent {
+        change,
+        by_memory: Some(source),
+        actor: None,
+    };
+    let mut recipients: BTreeSet<_> = recipients.into_iter().collect();
+    recipients.insert(source);
+    for memory in recipients {
+        history.entry(memory).or_default().push(event.clone());
+    }
+}
+
 /// Per-cascade aggregate summary.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CascadeSummary {
+    pub history_events: CascadeHistory,
     pub scanned: u64,
     pub evidence_dropped: u64,
     /// Statements whose evidence emptied but that were kept rather than
@@ -288,17 +347,14 @@ fn affected_statement(
     };
     // The entry the cascade is about to strip — captured so a soft
     // FORGET can journal it for revert.
-    let dropped = source_entries
-        .iter()
-        .find(|e| e.memory_id_bytes == memory_bytes)
-        .cloned();
-    let remaining: Vec<EvidenceEntryRow> = source_entries
+    let before = HistoryStatement::from_row(&row, &source_entries);
+    let (dropped, remaining) = source_entries
         .into_iter()
-        .filter(|e| e.memory_id_bytes != memory_bytes)
-        .collect();
+        .partition(|e| e.memory_id_bytes == memory_bytes);
 
     Ok(Some(AffectedStatement {
         row,
+        before,
         remaining,
         prior_overflow_id: overflow_id,
         dropped,
@@ -323,18 +379,9 @@ fn cascade_affected_statements(
     let mut overflow_reclaim: Vec<(RowScope, EvidenceOverflowId)> = Vec::new();
     {
         let mut table = wtxn.open_statement_rows_mut()?;
-        let mut overflow_table = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
-        // Reverse evidence index. Every affected statement had the
-        // forgotten memory in its evidence list, so it owns a
-        // `(scope, forgotten_memory, statement_id)` row here. Strip it
-        // in the same pass — mirroring the relation twin's cleanup of
-        // RELATION_BY_EVIDENCE — so graph enrichment (memory_list
-        // graph_counts, recall include_graph) stops counting the
-        // statement as sourced-by the forgotten memory the instant the
-        // FORGET commits, not only after slot reclamation.
-        let mut by_evidence = wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
         for AffectedStatement {
             mut row,
+            before,
             remaining,
             prior_overflow_id,
             dropped,
@@ -350,14 +397,7 @@ fn cascade_affected_statements(
             let prior_confidence = row.confidence;
             let prior_is_current = row.is_current;
             let prior_tombstone_reason = row.tombstone_reason;
-            // `remove` on an absent key is a benign no-op, so this never
-            // double-errors if the row was already stripped.
-            by_evidence.remove(&(
-                scope.namespace_id,
-                scope.space_id_bytes,
-                memory_bytes,
-                row.statement_id_bytes,
-            ))?;
+            wtxn.set_statement_evidence(&row, memory_bytes, false)?;
             let entries: Vec<EvidenceEntry> =
                 remaining.iter().map(EvidenceEntryRow::to_entry).collect();
             let effects = rescore_after_evidence_removal(
@@ -367,6 +407,27 @@ fn cascade_affected_statements(
                 confidence_threshold,
             );
             let will_tombstone = effects.will_tombstone();
+            let source = MemoryId::from_be_bytes(memory_bytes);
+            if will_tombstone {
+                record_cascade_change(
+                    &mut summary.history_events,
+                    source,
+                    [],
+                    HistoryChange::FactRetracted(Arc::new(before)),
+                );
+            } else {
+                for entry in &dropped {
+                    record_cascade_change(
+                        &mut summary.history_events,
+                        source,
+                        entries.iter().map(|entry| entry.memory_id),
+                        HistoryChange::EvidenceDropped(HistoryEvidence::Statement {
+                            before: before.clone(),
+                            evidence: entry.to_entry(),
+                        }),
+                    );
+                }
+            }
             evidence_effects.push(effects);
             // A previously-overflowed statement that drops back to ≤
             // INLINE_EVIDENCE_CAP entries collapses onto the inline
@@ -387,7 +448,7 @@ fn cascade_affected_statements(
                     undo,
                     memory_bytes,
                     &row,
-                    dropped.as_ref(),
+                    dropped.first(),
                     prior_confidence,
                     prior_is_current,
                     prior_tombstone_reason,
@@ -410,7 +471,7 @@ fn cascade_affected_statements(
             } else {
                 let oid = prior_overflow_id.ok_or(StatementOpError::DecodeFailed)?;
                 let overflow_row = EvidenceOverflow::from_entries(oid, &entries, now_unix_nanos);
-                overflow_table
+                wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?
                     .insert(&evidence_overflow_key(scope, oid.to_bytes()), &overflow_row)?;
                 row.evidence_inline.clear();
                 row.evidence_overflow_id_bytes = Some(oid.to_bytes());
@@ -422,7 +483,7 @@ fn cascade_affected_statements(
                 undo,
                 memory_bytes,
                 &row,
-                dropped.as_ref(),
+                dropped.first(),
                 prior_confidence,
                 prior_is_current,
                 prior_tombstone_reason,
@@ -494,12 +555,13 @@ fn load_overflow_entries(
 /// remaining list collapses back inline.
 struct AffectedStatement {
     row: StatementMetadata,
+    before: HistoryStatement,
     remaining: Vec<EvidenceEntryRow>,
     prior_overflow_id: Option<EvidenceOverflowId>,
     /// The evidence entry the cascade strips — `Some` whenever the row
     /// actually cited the forgotten memory (always, by construction of the
     /// snapshot filter). Journaled into the undo log for a soft FORGET.
-    dropped: Option<EvidenceEntryRow>,
+    dropped: Vec<EvidenceEntryRow>,
 }
 
 /// Journal one statement-cascade undo record — a no-op unless this is a
@@ -552,8 +614,9 @@ fn write_statement_undo(
 // ---------------------------------------------------------------------------
 
 /// Per-cascade summary for the unified-edge sweep.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EdgeCascadeSummary {
+    pub history_events: CascadeHistory,
     /// Substrate / mention edges removed from `EDGES_TABLE` +
     /// `EDGES_REVERSE_TABLE` (paired rows).
     pub substrate_unlinked: u64,
@@ -647,19 +710,27 @@ pub fn cascade_forget_to_edges(
 
     // Mutate phase: substrate / mention unlinks.
     if !substrate_keys.is_empty() {
-        let mut out_t = wtxn.open_table(EDGES_TABLE)?;
-        let mut rev_t = wtxn.open_table(EDGES_REVERSE_TABLE)?;
-        for key in substrate_keys {
-            let removed = edge::unlink(
-                &mut out_t,
-                &mut rev_t,
-                key.from,
-                key.kind,
-                key.to,
-                key.disambiguator,
-            )?;
-            if removed {
-                summary.substrate_unlinked += 1;
+        if let Some(identity) = edge_cascade_records_identity(wtxn)? {
+            let writer = ScopedEdgeWriter::new(wtxn, scope, identity)?;
+            for key in substrate_keys {
+                if writer.unlink(key.from, key.kind, key.to, key.disambiguator)? {
+                    summary.substrate_unlinked += 1;
+                }
+            }
+        } else {
+            let mut out_t = wtxn.open_table(EDGES_TABLE)?;
+            let mut rev_t = wtxn.open_table(EDGES_REVERSE_TABLE)?;
+            for key in substrate_keys {
+                if edge::unlink(
+                    &mut out_t,
+                    &mut rev_t,
+                    key.from,
+                    key.kind,
+                    key.to,
+                    key.disambiguator,
+                )? {
+                    summary.substrate_unlinked += 1;
+                }
             }
         }
     }
@@ -667,7 +738,32 @@ pub fn cascade_forget_to_edges(
     let relations = cascade_forget_to_relations(wtxn, scope, memory_id, now_unix_nanos, undo)?;
     summary.relations_tombstoned = relations.relations_tombstoned;
     summary.relations_evidence_dropped = relations.relations_evidence_dropped;
+    summary.history_events = relations.history_events;
     Ok(summary)
+}
+
+/// Shared metadata stores have no generation-local anatomy counts.
+#[cfg(target_os = "linux")]
+fn edge_cascade_records_identity(
+    txn: &WriteTransaction,
+) -> Result<Option<SpaceIdentity>, EdgeCascadeError> {
+    use crate::{MetadataDbError, PublishedSpaceRecords, SpaceRecordsError};
+
+    PublishedSpaceRecords::read_records_owner(txn).map_err(|error| match error {
+        SpaceRecordsError::Metadata(MetadataDbError::Storage(error)) => error.into(),
+        SpaceRecordsError::Metadata(MetadataDbError::Table(error)) => error.into(),
+        SpaceRecordsError::MissingOwnerRecord | SpaceRecordsError::OwnerRecordFormat(_) => {
+            EdgeCascadeError::InvalidRecordsOwner
+        }
+        other => redb::StorageError::Io(std::io::Error::other(other)).into(),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn edge_cascade_records_identity(
+    _txn: &WriteTransaction,
+) -> Result<Option<SpaceIdentity>, EdgeCascadeError> {
+    Ok(None)
 }
 
 /// The typed-relation half of [`cascade_forget_to_edges`]: every relation of
@@ -709,7 +805,7 @@ pub fn cascade_forget_to_relations(
         }
     }
 
-    let mut to_tombstone: Vec<RelationId> = Vec::new();
+    let mut to_tombstone = Vec::new();
     // Deferred relation undo records — collected during the mutate pass and
     // written after the sidecar handle drops (soft FORGET only).
     let mut relation_undo: Vec<RelationUndo> = Vec::new();
@@ -733,11 +829,11 @@ pub fn cascade_forget_to_relations(
             }
             let prior_confidence = meta.confidence;
             let prior_is_current = meta.is_current;
-            let before = meta.evidence_inline.len();
-            meta.evidence_inline.retain(|e| *e != mem_bytes);
-            if meta.evidence_inline.len() == before {
+            if !meta.evidence_inline.contains(&mem_bytes) {
                 continue;
             }
+            let before = relation_before_image(*rel_id, &meta)?;
+            meta.evidence_inline.retain(|e| *e != mem_bytes);
             let outcome = if meta.evidence_inline.is_empty() && !meta.is_tombstoned() {
                 let mut edges = wtxn.open_table(EDGES_TABLE)?;
                 let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE)?;
@@ -751,12 +847,24 @@ pub fn cascade_forget_to_relations(
                         rel_bytes,
                     )?;
                 }
-                to_tombstone.push(*rel_id);
+                to_tombstone.push((*rel_id, before));
                 undo_outcome::TOMBSTONED
             } else {
                 if !meta.evidence_inline.is_empty() && !meta.is_tombstoned() {
                     meta.flags &= !relation_flags::ARCHIVED;
                 }
+                record_cascade_change(
+                    &mut summary.history_events,
+                    memory_id,
+                    meta.evidence_inline
+                        .iter()
+                        .copied()
+                        .map(MemoryId::from_be_bytes),
+                    HistoryChange::EvidenceDropped(HistoryEvidence::Relation {
+                        before,
+                        evidence: memory_id,
+                    }),
+                );
                 summary.relations_evidence_dropped += 1;
                 undo_outcome::EVIDENCE_DROPPED
             };
@@ -805,9 +913,15 @@ pub fn cascade_forget_to_relations(
         }
     }
 
-    for rel_id in to_tombstone {
+    for (rel_id, before) in to_tombstone {
         relation_tombstone(wtxn, rel_id, now_unix_nanos)?;
         summary.relations_tombstoned += 1;
+        record_cascade_change(
+            &mut summary.history_events,
+            memory_id,
+            [],
+            HistoryChange::RelationTombstoned(before),
+        );
     }
 
     Ok(summary)
@@ -851,8 +965,9 @@ struct RelationUndo {
 // ---------------------------------------------------------------------------
 
 /// Per-revert aggregate summary.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RevertSummary {
+    pub history_events: CascadeHistory,
     /// Undo rows scanned for this memory.
     pub scanned: u64,
     /// Statement rows whose evidence + confidence were restored.
@@ -883,6 +998,8 @@ pub enum CascadeRevertError {
 
     #[error("edge op error: {0}")]
     Edge(#[from] edge::EdgeOpError),
+    #[error(transparent)]
+    Relation(#[from] RelationOpError),
 }
 
 /// Reverse a soft FORGET cascade for `memory_id` in the caller-held scope by replaying its undo
@@ -992,32 +1109,34 @@ fn revert_statement(
     };
     // Restore once per `(source_group, memory_id)`: another credential's
     // citation of the same memory does not replace the dropped entry.
-    if !entries.iter().any(|e| {
+    let evidence_missing = !entries.iter().any(|e| {
         e.memory_id_bytes == rec.dropped_memory_id_bytes
             && e.source_group_id == rec.dropped_source_group_id
-    }) {
-        entries.push(EvidenceEntryRow {
+    });
+    if evidence_missing {
+        let entry = EvidenceEntryRow {
             memory_id_bytes: rec.dropped_memory_id_bytes,
             source_group_id: rec.dropped_source_group_id,
             confidence_milli: rec.dropped_confidence_milli,
             timestamp_unix_nanos: rec.dropped_timestamp_unix_nanos,
             extractor_id: rec.dropped_extractor_id,
-        });
+        };
+        record_cascade_change(
+            &mut summary.history_events,
+            MemoryId::from_be_bytes(rec.dropped_memory_id_bytes),
+            entries
+                .iter()
+                .map(|entry| MemoryId::from_be_bytes(entry.memory_id_bytes)),
+            HistoryChange::EvidenceReadded(HistoryEvidence::Statement {
+                before: HistoryStatement::from_row(&row, &entries),
+                evidence: entry.to_entry(),
+            }),
+        );
+        entries.push(entry);
     }
 
-    // 2. Re-add the reverse-index row (idempotent insert).
-    {
-        let mut t = wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
-        t.insert(
-            &(
-                scope.namespace_id,
-                scope.space_id_bytes,
-                rec.dropped_memory_id_bytes,
-                dep_bytes,
-            ),
-            &(),
-        )?;
-    }
+    // 2. Restore the posting before applying the statement's readability change.
+    wtxn.set_statement_evidence(&row, rec.dropped_memory_id_bytes, true)?;
 
     // 3. Recompute confidence over the restored evidence.
     let core_entries: Vec<EvidenceEntry> = entries.iter().map(EvidenceEntryRow::to_entry).collect();
@@ -1149,8 +1268,41 @@ fn revert_relation(
         return Ok(());
     };
 
-    // 1. Re-attach the memory to the evidence list (idempotent).
-    if !meta.evidence_inline.contains(&memory_bytes) {
+    let memory = MemoryId::from_be_bytes(memory_bytes);
+    let id = RelationId::from(dep_bytes);
+    let evidence_missing = !meta.evidence_inline.contains(&memory_bytes);
+    let untomb = meta.is_tombstoned()
+        && meta.superseded_by_bytes.is_none()
+        && restore_relation_postings(wtxn, &meta, dep_bytes, rec)?;
+    if evidence_missing || untomb {
+        let before = relation_before_image(id, &meta)?;
+        let recipients = || {
+            meta.evidence_inline
+                .iter()
+                .copied()
+                .map(MemoryId::from_be_bytes)
+        };
+        if evidence_missing {
+            record_cascade_change(
+                &mut summary.history_events,
+                memory,
+                recipients(),
+                HistoryChange::EvidenceReadded(HistoryEvidence::Relation {
+                    before,
+                    evidence: memory,
+                }),
+            );
+        }
+        if untomb {
+            record_cascade_change(
+                &mut summary.history_events,
+                memory,
+                recipients(),
+                HistoryChange::RelationUntombstoned(before),
+            );
+        }
+    }
+    if evidence_missing {
         meta.evidence_inline.push(memory_bytes);
     }
 
@@ -1168,10 +1320,7 @@ fn revert_relation(
         )?;
     }
 
-    if meta.is_tombstoned()
-        && meta.superseded_by_bytes.is_none()
-        && restore_relation_postings(wtxn, &meta, dep_bytes, rec)?
-    {
+    if untomb {
         meta.tombstoned = 0;
         meta.tombstoned_at_unix_nanos = None;
         meta.is_current = rec.prior_is_current;
@@ -1237,6 +1386,12 @@ pub enum EdgeCascadeError {
     #[error("edge op error: {0}")]
     EdgeOp(#[from] crate::tables::edge::EdgeOpError),
 
+    #[error(transparent)]
+    ScopedEdge(#[from] edge::ScopedEdgeError),
+
+    #[error("space records owner row is missing or malformed")]
+    InvalidRecordsOwner,
+
     #[error("edge key decode error: {0}")]
     EdgeKey(#[from] crate::tables::edge::EdgeKeyError),
 
@@ -1271,6 +1426,32 @@ mod edge_cascade_tests {
             test_scope().namespace_id,
         );
         (dir, db)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_count_links_cascade_owner_refuses() {
+        use crate::db::SPACE_RECORDS_OWNER_TABLE;
+
+        let (_dir, db) = open_db();
+        let wtxn = db.write_txn().unwrap();
+        wtxn.open_table(SPACE_RECORDS_OWNER_TABLE)
+            .unwrap()
+            .insert("unrelated", [0u8; 0].as_slice())
+            .unwrap();
+        assert!(matches!(
+            edge_cascade_records_identity(&wtxn),
+            Err(EdgeCascadeError::InvalidRecordsOwner)
+        ));
+
+        wtxn.open_table(SPACE_RECORDS_OWNER_TABLE)
+            .unwrap()
+            .insert("generation", [0; 63].as_slice())
+            .unwrap();
+        assert!(matches!(
+            edge_cascade_records_identity(&wtxn),
+            Err(EdgeCascadeError::InvalidRecordsOwner)
+        ));
     }
 
     fn make_entity(db: &mut MetadataDb, name: &str) -> EntityId {
@@ -1361,6 +1542,71 @@ mod edge_cascade_tests {
         assert_eq!(edges.iter().unwrap().count(), 0);
         // Both reverse rows are removed too.
         assert_eq!(rev.iter().unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_count_links_cascade() {
+        use crate::tables::read_memory_counts;
+
+        let (_dir, db) = open_db();
+        let scope = test_scope();
+        let memories: [MemoryId; 10] = std::array::from_fn(|i| MemoryId::pack(1, i as u64 + 10, 1));
+        let [forgotten, peers @ ..] = memories;
+        let identity = SpaceIdentity::new(
+            brain_storage::NamespaceUuid::from_bytes([1; 16]),
+            scope.space_id_bytes.into(),
+            uuid::Uuid::from_bytes([2; 16]),
+        )
+        .unwrap();
+        let owner = [[1; 16], scope.space_id_bytes, [2; 16], [3; 16]].concat();
+        let wtxn = db.write_txn().unwrap();
+        wtxn.open_table(crate::db::SPACE_RECORDS_OWNER_TABLE)
+            .unwrap()
+            .insert("generation", owner.as_slice())
+            .unwrap();
+        let writer = ScopedEdgeWriter::new(&wtxn, scope, identity).unwrap();
+        let link = |from, kind, to| {
+            writer
+                .link(
+                    NodeRef::Memory(from),
+                    EdgeKindRef::Builtin(kind),
+                    NodeRef::Memory(to),
+                    edge::zero_disambiguator(),
+                    &EdgeData::new(0.5, origin::EXPLICIT, derived_by::CLIENT, NOW),
+                )
+                .unwrap();
+        };
+        for peer in peers {
+            link(forgotten, brain_core::EdgeKind::SimilarTo, peer);
+        }
+        link(peers[0], brain_core::EdgeKind::Caused, peers[1]);
+        wtxn.commit().unwrap();
+
+        let counts = |db: &MetadataDb, memory| {
+            let txn = db.read_txn().unwrap();
+            let row = read_memory_counts(&txn, scope, identity, identity, memory).unwrap();
+            (row.links_in(), row.links_out())
+        };
+        assert_eq!(counts(&db, forgotten), (9, 9));
+        assert_eq!(counts(&db, peers[0]), (1, 2));
+        assert_eq!(counts(&db, peers[1]), (2, 1));
+
+        // The mirror is already gone when the cascade reaches its second key.
+        // A retry also finds no incident links.
+        for expected_unlinked in [9, 0] {
+            let wtxn = db.write_txn().unwrap();
+            let summary = cascade_forget_to_edges(&wtxn, scope, forgotten, NOW, None).unwrap();
+            assert_eq!(summary.substrate_unlinked, expected_unlinked);
+            wtxn.commit().unwrap();
+
+            assert_eq!(counts(&db, forgotten), (0, 0));
+            assert_eq!(counts(&db, peers[0]), (0, 1));
+            assert_eq!(counts(&db, peers[1]), (1, 0));
+            for peer in &peers[2..] {
+                assert_eq!(counts(&db, *peer), (0, 0));
+            }
+        }
     }
 
     #[test]
@@ -1629,7 +1875,7 @@ mod edge_cascade_tests {
 }
 
 #[cfg(all(test, not(miri)))]
-mod statement_cascade_overflow_tests {
+pub mod statement_cascade_overflow_tests {
     use super::*;
     use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::schema::predicate::predicate_intern;
@@ -1782,11 +2028,283 @@ mod statement_cascade_overflow_tests {
             .collect()
     }
 
-    fn statement_row(db: &MetadataDb, id: StatementId) -> StatementMetadata {
+    pub fn statement_row(db: &MetadataDb, id: StatementId) -> StatementMetadata {
         let rtxn = db.read_txn().unwrap();
         let t = rtxn.open_statement_rows().unwrap();
         let guard = t.get(&id.to_bytes()).unwrap().unwrap();
         guard.value()
+    }
+
+    fn records_identity(db: &MetadataDb) -> brain_storage::SpaceIdentity {
+        use crate::db::SPACE_RECORDS_OWNER_TABLE;
+        use crate::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+        let scope = test_scope();
+        let identity = brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::from_bytes([2; 16]),
+            scope.space(),
+            uuid::Uuid::from_bytes([3; 16]),
+        )
+        .unwrap();
+        let mut owner = [0; 64];
+        owner[..16].copy_from_slice(identity.namespace().as_bytes());
+        owner[16..32].copy_from_slice(&scope.space_id_bytes);
+        owner[32..48].copy_from_slice(identity.generation().as_bytes());
+        let txn = db.write_txn().unwrap();
+        txn.open_table(SPACE_RECORDS_OWNER_TABLE)
+            .unwrap()
+            .insert("generation", owner.as_slice())
+            .unwrap();
+        txn.open_table(SPACES_TABLE)
+            .unwrap()
+            .insert(
+                space_key(scope.namespace_id, scope.space_id_bytes),
+                SpaceMetadata::new(1, String::new(), None),
+            )
+            .unwrap();
+        txn.commit().unwrap();
+        identity
+    }
+
+    pub fn count_fixture(
+        n: usize,
+    ) -> (
+        tempfile::TempDir,
+        MetadataDb,
+        brain_storage::SpaceIdentity,
+        Vec<MemoryId>,
+        StatementId,
+    ) {
+        let (_dir, mut db) = open_db();
+        let subject = make_subject(&mut db, "count-subject");
+        let predicate = intern_pred(&mut db, "count_predicate");
+        let identity = records_identity(&db);
+        let memories = ids(12);
+        let evidence = pack_ids_for_test(&mut db, memories[..n].to_vec());
+        if n < memories.len() {
+            pack_ids_for_test(&mut db, memories[n..].to_vec());
+        }
+        let id = make_statement(&mut db, subject, predicate, EvidenceRef::default());
+        let mut incoming =
+            crate::tables::statement::statement_from_metadata(&statement_row(&db, id)).unwrap();
+        incoming.id = StatementId::new();
+        incoming.chain_root = incoming.id;
+        incoming.evidence = evidence;
+        let txn = db.statement_write_txn().unwrap();
+        assert_eq!(
+            statement_create(&txn, test_scope(), SessionId::DEFAULT, &incoming, NOW).unwrap(),
+            id,
+        );
+        txn.commit().unwrap();
+        (_dir, db, identity, memories, id)
+    }
+
+    pub fn assert_statement_counts(
+        db: &MetadataDb,
+        identity: brain_storage::SpaceIdentity,
+        memories: &[MemoryId],
+        expected: impl Fn(usize) -> u64,
+    ) {
+        use crate::tables::{read_memory_counts, recount_memory_counts};
+        let txn = db.read_txn().unwrap();
+        for (index, &memory) in memories.iter().enumerate() {
+            let stored =
+                read_memory_counts(&txn, test_scope(), identity, identity, memory).unwrap();
+            let recount = recount_memory_counts(&txn, test_scope(), memory).unwrap();
+            assert_eq!(
+                stored.statements(),
+                recount.statements(),
+                "memory {memory:?}"
+            );
+            assert_eq!(stored.statements(), expected(index), "memory {memory:?}");
+        }
+    }
+
+    #[test]
+    fn memories_count_statements_add() {
+        let (_dir, db, identity, memories, _) = count_fixture(2);
+        assert_statement_counts(&db, identity, &memories, |i| u64::from(i < 2));
+    }
+
+    #[test]
+    fn memories_count_statements_row_before_postings() {
+        let (_dir, db, identity, memories, id) = count_fixture(2);
+        let mut row = statement_row(&db, id);
+        let txn = db.statement_write_txn().unwrap();
+        for memory in &memories[..2] {
+            txn.set_statement_evidence(&row, memory.to_be_bytes(), false)
+                .unwrap();
+        }
+        txn.open_statement_rows_mut()
+            .unwrap()
+            .remove_graph_row(&id.to_bytes())
+            .unwrap();
+        txn.commit().unwrap();
+        assert_statement_counts(&db, identity, &memories, |_| 0);
+
+        let txn = db.statement_write_txn().unwrap();
+        txn.open_statement_rows_mut()
+            .unwrap()
+            .put_graph_row(&id.to_bytes(), &row)
+            .unwrap();
+        for memory in &memories[..2] {
+            txn.set_statement_evidence(&row, memory.to_be_bytes(), true)
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        assert_statement_counts(&db, identity, &memories, |i| u64::from(i < 2));
+
+        let txn = db.statement_write_txn().unwrap();
+        txn.set_statement_evidence(&row, memories[1].to_be_bytes(), false)
+            .unwrap();
+        row.tombstoned = 1;
+        txn.open_statement_rows_mut()
+            .unwrap()
+            .put_graph_row(&id.to_bytes(), &row)
+            .unwrap();
+        txn.commit().unwrap();
+        assert_statement_counts(&db, identity, &memories, |_| 0);
+
+        let txn = db.statement_write_txn().unwrap();
+        row.tombstoned = 0;
+        txn.open_statement_rows_mut()
+            .unwrap()
+            .put_graph_row(&id.to_bytes(), &row)
+            .unwrap();
+        txn.commit().unwrap();
+        assert_statement_counts(&db, identity, &memories, |i| u64::from(i == 0));
+    }
+
+    #[test]
+    fn memories_count_statements_remove() {
+        use crate::tables::{read_memory_counts, recount_memory_counts, MemoryCountError};
+
+        let (_dir, db, identity, memories, id) = count_fixture(2);
+        let mut row = statement_row(&db, id);
+        assert_statement_counts(&db, identity, &memories, |i| u64::from(i < 2));
+        let txn = db.statement_write_txn().unwrap();
+        txn.open_statement_rows_mut()
+            .unwrap()
+            .remove_graph_row(&id.to_bytes())
+            .unwrap();
+        txn.commit().unwrap();
+        {
+            let txn = db.read_txn().unwrap();
+            for &memory in &memories[..2] {
+                let recount = recount_memory_counts(&txn, test_scope(), memory);
+                assert!(
+                    matches!(
+                        recount,
+                        Err(MemoryCountError::DanglingEvidence {
+                            kind: "statement",
+                            ..
+                        })
+                    ),
+                    "memory {memory:?}: {recount:?}"
+                );
+                let stored =
+                    read_memory_counts(&txn, test_scope(), identity, identity, memory).unwrap();
+                assert_eq!(stored.statements(), 0, "memory {memory:?}");
+            }
+        }
+
+        let txn = db.statement_write_txn().unwrap();
+        row.tombstoned = 1;
+        for memory in &memories[..2] {
+            txn.set_statement_evidence(&row, memory.to_be_bytes(), false)
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        assert_statement_counts(&db, identity, &memories, |_| 0);
+    }
+
+    #[test]
+    fn memories_count_statements_supersede() {
+        let (_dir, db, identity, memories, id) = count_fixture(2);
+        let mut replacement =
+            crate::tables::statement::statement_from_metadata(&statement_row(&db, id)).unwrap();
+        replacement.id = StatementId::new();
+        replacement.evidence = EvidenceRef::default();
+        let txn = db.statement_write_txn().unwrap();
+        crate::statement::statement_supersede(
+            &txn,
+            test_scope(),
+            SessionId::DEFAULT,
+            id,
+            &replacement,
+            NOW + 1,
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        assert!(!statement_row(&db, id).is_current());
+        assert_statement_counts(&db, identity, &memories, |i| u64::from(i < 2));
+    }
+
+    #[test]
+    fn memories_count_statements_retract() {
+        let (_dir, db, identity, memories, id) = count_fixture(2);
+        assert_statement_counts(&db, identity, &memories, |i| u64::from(i < 2));
+        let txn = db.statement_write_txn().unwrap();
+        crate::statement::statement_retract(&txn, id, TombstoneReason::Retract, NOW + 1).unwrap();
+        txn.commit().unwrap();
+        assert_statement_counts(&db, identity, &memories, |_| 0);
+    }
+
+    #[test]
+    fn memories_count_statements_evidence_overflow() {
+        let (_dir, db, identity, memories, id) = count_fixture(12);
+        let overflow = statement_row(&db, id).evidence_overflow_id_bytes.unwrap();
+        assert_statement_counts(&db, identity, &memories, |_| 1);
+        let txn = db.statement_write_txn().unwrap();
+        cascade_forget_to_statements(&txn, memories[3], 0.2, 100, NOW + 1, None).unwrap();
+        assert_eq!(
+            txn.open_statement_rows()
+                .unwrap()
+                .get(id.to_bytes())
+                .unwrap()
+                .unwrap()
+                .value()
+                .evidence_overflow_id_bytes,
+            Some(overflow),
+        );
+        crate::statement::statement_retract(&txn, id, TombstoneReason::Retract, NOW + 2).unwrap();
+        txn.commit().unwrap();
+        assert_statement_counts(&db, identity, &memories, |_| 0);
+    }
+
+    #[test]
+    fn memories_count_statements_cascade() {
+        let (_dir, db, identity, memories, id) = count_fixture(1);
+        assert_statement_counts(&db, identity, &memories, |i| u64::from(i == 0));
+        let txn = db.statement_write_txn().unwrap();
+        cascade_forget_to_statements(&txn, memories[0], 0.2, 100, NOW + 1, soft_undo()).unwrap();
+        txn.commit().unwrap();
+        assert!(statement_row(&db, id).is_tombstoned());
+        assert_statement_counts(&db, identity, &memories, |_| 0);
+
+        let txn = db.statement_write_txn().unwrap();
+        cascade_revert_forget(&txn, test_scope(), memories[0], NOW + 2, 256).unwrap();
+        txn.commit().unwrap();
+        assert!(statement_row(&db, id).is_readable());
+        assert_statement_counts(&db, identity, &memories, |i| u64::from(i == 0));
+    }
+
+    #[test]
+    fn memories_count_statements_cascade_kept() {
+        let (_dir, db, identity, memories, id) = count_fixture(2);
+        let txn = db.statement_write_txn().unwrap();
+        let summary =
+            cascade_forget_to_statements(&txn, memories[0], 0.2, 100, NOW + 1, soft_undo())
+                .unwrap();
+        txn.commit().unwrap();
+        assert_eq!(summary.evidence_dropped, 1);
+        assert!(statement_row(&db, id).is_readable());
+        assert_statement_counts(&db, identity, &memories, |i| u64::from(i == 1));
+
+        let txn = db.statement_write_txn().unwrap();
+        cascade_revert_forget(&txn, test_scope(), memories[0], NOW + 2, 256).unwrap();
+        txn.commit().unwrap();
+        assert!(statement_row(&db, id).is_readable());
+        assert_statement_counts(&db, identity, &memories, |i| u64::from(i < 2));
     }
 
     #[test]

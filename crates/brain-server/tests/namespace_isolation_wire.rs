@@ -203,6 +203,7 @@ async fn create_space(client: &mut TcpStream, stream_id: u32, namespace: &str) -
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         }),
     )
     .await;

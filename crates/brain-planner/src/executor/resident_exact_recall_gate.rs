@@ -162,7 +162,7 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
         }
         match self.resident.read_memory_row_from(self.read.table, memory) {
             Ok(Some(row)) if !(self.accepts)(&row) => Ok(Err(VoteRefusal::NotVisible)),
-            Ok(Some(row)) if !row.is_active() => Ok(Err(VoteRefusal::NotLive)),
+            Ok(Some(row)) if !self.read.admits_row(&row) => Ok(Err(VoteRefusal::NotLive)),
             Ok(Some(row)) => Ok(Ok(row)),
             Ok(None) => Ok(Err(VoteRefusal::MissingEvidence)),
             Err(ResidentSpaceRecordsError::MemoryOwnerMismatch) => Ok(Err(VoteRefusal::NotVisible)),

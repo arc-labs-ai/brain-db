@@ -161,7 +161,10 @@ fn recall_request(cue: &str, txn_id: Option<[u8; 16]>) -> RecallRequest {
         session_filter: Some(vec![SESSION]),
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: Default::default(),
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
@@ -205,6 +208,9 @@ async fn reader_parity(client: &mut Client, id: u128) -> InspectReaderParity {
             memory_id: id,
             act_as: None,
             trace: true,
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
         }))
         .await
         .1;
@@ -626,6 +632,7 @@ async fn assert_committed_id_collision_refused(
         .with_scoped_buffer(TXN, &authority, |buffer| {
             buffer.push_encode(BufferedEncode {
                 source_context,
+                source: None,
                 memory_id: row.memory_id(),
                 text: REPLACEMENT.into(),
                 vector: [0.0; brain_embed::VECTOR_DIM],
@@ -744,6 +751,7 @@ async fn exercise_settled_memory_lane(data: &Path) {
         .call(RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         }))
         .await;
     assert!(matches!(created, ResponseBody::SpaceCreate(response) if response.created));
@@ -814,7 +822,11 @@ async fn exercise_lexical_frontier(data: &Path) {
     )
     .await;
     assert!(matches!(
-        client.call(RequestBody::SpaceCreate(SpaceCreateRequest { metadata: None, act_as: None })).await.1,
+        client.call(RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
+        })).await.1,
         ResponseBody::SpaceCreate(response) if response.created
     ));
     let (_, schema) = client

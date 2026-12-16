@@ -15,10 +15,9 @@ use crate::tables::statement::{
     cell_index_key, confidence_bucket, evidence_overflow_key, metadata_from_statement,
     statement_from_metadata, tombstone_reason, EvidenceOverflow, OpenStatementRows,
     StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_CELL_TABLE,
-    STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
-    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
-    STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
-    STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
+    STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE,
+    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
 };
 
 use super::resolve::CellEnding;
@@ -451,31 +450,22 @@ pub fn write_statement_rows(
     }
 
     // 7. by_evidence (one per memory).
-    {
-        let mut t = wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
-        match &s.evidence {
-            EvidenceRef::Inline(entries) => {
-                for e in entries.iter() {
-                    t.insert(
-                        &(ns, ag, e.memory_id.to_be_bytes(), m.statement_id_bytes),
-                        &(),
-                    )?;
-                }
+    match &s.evidence {
+        EvidenceRef::Inline(entries) => {
+            for entry in entries.iter() {
+                wtxn.set_statement_evidence(&m, entry.memory_id.to_be_bytes(), true)?;
             }
-            EvidenceRef::Overflow(id) => {
-                // Walk the overflow row to populate the reverse index.
-                let ot = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
-                let row: Option<EvidenceOverflow> = ot
-                    .get(&evidence_overflow_key(scope, id.to_bytes()))?
-                    .map(|g| g.value());
-                let Some(over) = row else {
-                    return Err(StatementOpError::InvalidArgument(
-                        "evidence overflow id references missing row",
-                    ));
-                };
-                for mid in &over.memory_ids {
-                    t.insert(&(ns, ag, *mid, m.statement_id_bytes), &())?;
-                }
+        }
+        EvidenceRef::Overflow(id) => {
+            let over = wtxn
+                .open_table(EVIDENCE_OVERFLOW_TABLE)?
+                .get(&evidence_overflow_key(scope, id.to_bytes()))?
+                .map(|row| row.value())
+                .ok_or(StatementOpError::InvalidArgument(
+                    "evidence overflow id references missing row",
+                ))?;
+            for mid in over.memory_ids {
+                wtxn.set_statement_evidence(&m, mid, true)?;
             }
         }
     }
@@ -922,6 +912,7 @@ mod tests {
     use super::*;
     use crate::schema::predicate::predicate_intern;
     use crate::schema::predicate::predicate_set_volatile;
+    use crate::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
     use crate::test_support as resident_memory;
     use brain_core::{Entity, EntityType, StatementValue, TombstoneReason, INLINE_EVIDENCE_CAP};
     use brain_core::{MemoryId, SessionId};
@@ -1128,6 +1119,57 @@ mod tests {
             ))
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn memories_count_statements_create() {
+        use crate::cascade::statement_cascade_overflow_tests::{
+            assert_statement_counts, count_fixture, statement_row,
+        };
+        use crate::tables::MemoryCounts;
+
+        let (_dir, mut db, identity, memories, id) = count_fixture(0);
+        let row = statement_row(&db, id);
+        let scope = row.scope();
+        let mut incoming = statement_from_metadata(&row).unwrap();
+        incoming.id = StatementId::new();
+        incoming.chain_root = incoming.id;
+        incoming.object = StatementObject::Entity(make_entity(&mut db, "evidence-object"));
+        assert_statement_counts(&db, identity, &memories, |_| 0);
+
+        // Both packed forms name each memory once in the reverse index.
+        for (range, expected) in [(0..2, 2), (2..12, 12)] {
+            let entries = memories[range]
+                .iter()
+                .map(|&memory| {
+                    EvidenceEntry::from_parts(
+                        memory,
+                        incoming.writer.source_group(),
+                        0.8,
+                        1,
+                        brain_core::ExtractorId::from(0),
+                    )
+                })
+                .collect();
+            incoming.predicate = intern_fact_entity_pred(&mut db, &format!("count_{expected}"));
+            let txn = db.statement_write_txn().unwrap();
+            incoming.evidence =
+                super::super::evidence::pack_evidence_entries(&txn, scope, entries, 1).unwrap();
+            incoming.id = StatementId::new();
+            incoming.chain_root = incoming.id;
+            assert_eq!(
+                statement_create(&txn, scope, brain_core::SessionId::DEFAULT, &incoming, 1)
+                    .unwrap(),
+                incoming.id,
+            );
+            txn.commit().unwrap();
+            assert_statement_counts(&db, identity, &memories, |i| u64::from(i < expected));
+            assert!(
+                MemoryCounts::dirty_memories(&db.read_txn().unwrap(), scope, 1)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

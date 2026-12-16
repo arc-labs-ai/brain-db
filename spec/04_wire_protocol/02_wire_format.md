@@ -263,11 +263,15 @@ CBOR byte strings of exactly 16 bytes; `server_request_id` is the u128 big-endia
 exactly 55 ASCII characters (W3C version `00`); `tracestate` a text string of at most 512 bytes. HELLO, AUTH,
 WELCOME, AUTH_OK, PING, PONG, SERVER_PING, CLIENT_PONG, CANCEL_STREAM, CANCEL_STREAM_ACK and BYE carry only their
 bodies. A malformed trace context is counted and ignored while the operation proceeds.
+The optional `client_request_id` carries caller-supplied correlation metadata for
+every write, including memory supersede. When supplied, it must be a text string
+of 1–128 UTF-8 bytes. An empty or oversized value makes the request malformed.
 
 | struct | key (in order) | CBOR type | presence |
 |---|---|---|---|
 | RequestEnvelope | `trace_context` | map TraceContext | omitted when absent |
 | | `idempotency_key` | bstr(16) | omitted when absent |
+| | `client_request_id` | tstr (1–128 UTF-8 bytes) | omitted when absent |
 | TraceContext | `traceparent` | tstr(55) | required |
 | | `tracestate` | tstr | omitted when absent |
 | ResponseEnvelope | `server_request_id` | bstr(16) | required |
@@ -329,6 +333,8 @@ payload is two CBOR empty maps (`a0 a0`).
 | `auto_edges_pending`, `temporal_edges_pending`, `failed_writes` | uint, up to 64 bits each |
 | `first_failure`, `latest_failure` | failure map or CBOR null, each key present |
 | `schema_rederivation` | required map |
+
+`extraction_pending` includes queued and running extraction and question-vector work.
 
 A failure map has `write_lsn` (uint64), `member` (uint32), `stage` (uint8),
 and `cause` (uint8). The stage and cause codes are shared with the

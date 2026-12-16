@@ -275,23 +275,6 @@ pub struct RealWriterHandle {
     /// the worker publishes edges-written / cycle-duration / skip
     /// reasons.
     temporal_edge_metrics: Option<Arc<crate::metrics::TemporalEdgeMetrics>>,
-    /// Optional non-blocking sender feeding the per-shard
-    /// ForgetCascadeWorker. Each successful `Phase::Tombstone(Memory)`
-    /// (soft or hard) enqueues a [`ForgetCascadeJob`] post-commit; the
-    /// worker drains the channel and runs the
-    /// `cascade_forget_to_statements` + `cascade_forget_to_edges`
-    /// pipeline so statements citing the forgotten memory get
-    /// re-derived (or supersede-with-null when evidence empties)
-    /// before any reader sees them at stale confidence. `None` when
-    /// the worker isn't wired (test fixtures, builds where the
-    /// cascade is disabled). The enqueue is best-effort: a full
-    /// channel logs a warn and drops; the FORGET op itself never
-    /// fails due to cascade backpressure.
-    forget_cascade_tx: Option<flume::Sender<ForgetCascadeJob>>,
-    /// Companion to [`Self::auto_edge_metrics`] for the
-    /// ForgetCascadeWorker. Writer bumps `drops_total` on `Full`;
-    /// the worker publishes per-cascade counts.
-    forget_cascade_metrics: Option<Arc<crate::metrics::ForgetCascadeMetrics>>,
     /// The shard's lexical indexers. Every committed phase that changes a
     /// space's lexical documents is published to them after its write
     /// commits, so a single-op write and a transaction batch index alike.
@@ -653,30 +636,6 @@ pub type TemporalEdgeEnqueue = (
 /// evidence) without saving any redb work on the worker side.
 pub type CausalEdgeEnqueue = brain_core::StatementId;
 
-/// Soft vs hard FORGET. Both modes enqueue the cascade — readers must
-/// not see a statement at full confidence backed by a memory the user
-/// already forgot, even during the soft-grace window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForgetCascadeMode {
-    Soft,
-    Hard,
-}
-
-/// What the writer pushes into the ForgetCascadeWorker's channel
-/// after a successful `Phase::Tombstone(Memory)` commit.
-///
-/// Carries the forgotten memory's id + soft/hard mode + the commit
-/// timestamp. The worker uses the
-/// timestamp as `now` for the noisy-OR confidence recompute so a
-/// cascade running minutes after the FORGET still re-derives against
-/// the FORGET wall-clock, not the worker's drain time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ForgetCascadeJob {
-    pub memory_id: brain_core::MemoryId,
-    pub mode: ForgetCascadeMode,
-    pub forgot_at_unix_nanos: u64,
-}
-
 /// Arena slots reserved for this writer but not yet handed out.
 struct SlotRun {
     next: u64,
@@ -823,8 +782,6 @@ impl RealWriterHandle {
             auto_edge_metrics: None,
             extractor_metrics: None,
             temporal_edge_metrics: None,
-            forget_cascade_tx: None,
-            forget_cascade_metrics: None,
 
             lexical: crate::index::text_indexer::LexicalUpdates::default(),
             statement_question_index: None,
@@ -1221,34 +1178,6 @@ impl RealWriterHandle {
         self.temporal_edge_metrics.as_ref()
     }
 
-    /// Wire the ForgetCascadeWorker's feed channel. After this call
-    /// every successful `Phase::Tombstone(Memory)` (soft or hard)
-    /// enqueues a [`ForgetCascadeJob`] post-commit; the worker drains
-    /// the channel and runs the re-derivation / supersede-with-null
-    /// cascade against every statement citing the forgotten memory.
-    pub fn set_forget_cascade_sender(&mut self, sender: flume::Sender<ForgetCascadeJob>) {
-        self.forget_cascade_tx = Some(sender);
-    }
-
-    fn forget_cascade_sender(&self) -> Option<&flume::Sender<ForgetCascadeJob>> {
-        self.forget_cascade_tx.as_ref()
-    }
-
-    /// Install the shared `ForgetCascadeMetrics` handle. Production
-    /// threads the same `Arc` to the matching `ForgetCascadeWorker` so
-    /// the writer's drop counter and the worker's per-cascade counters
-    /// surface together.
-    pub fn set_forget_cascade_metrics(
-        &mut self,
-        metrics: Arc<crate::metrics::ForgetCascadeMetrics>,
-    ) {
-        self.forget_cascade_metrics = Some(metrics);
-    }
-
-    fn forget_cascade_metrics(&self) -> Option<&Arc<crate::metrics::ForgetCascadeMetrics>> {
-        self.forget_cascade_metrics.as_ref()
-    }
-
     /// Install the shard's lexical indexers. Without them the writer
     /// publishes no lexical change.
     pub fn set_lexical_updates(&mut self, lexical: crate::index::text_indexer::LexicalUpdates) {
@@ -1462,45 +1391,6 @@ fn try_enqueue_extractor(writer: &RealWriterHandle, memory_id: MemoryId, text: &
                 target: "brain_debug::extractor",
                 memory_id = %format_args!("{:032x}", u128::from(memory_id)),
                 "extractor worker disconnected",
-            );
-            false
-        }
-    }
-}
-
-/// Submit-path post-commit helper. Enqueues a [`ForgetCascadeJob`] onto
-/// the ForgetCascadeWorker channel if one is wired. Non-blocking; a
-/// full channel logs a warn and drops (FORGET still succeeds — readers
-/// will see a stale-confidence statement until a later cascade catches
-/// up). Disconnected channel logs at debug. The single enqueue point
-/// for both single-op FORGET and TXN batch paths.
-fn try_enqueue_forget_cascade(writer: &RealWriterHandle, job: ForgetCascadeJob) -> bool {
-    let Some(sender) = writer.forget_cascade_sender() else {
-        return false;
-    };
-    match sender.try_send(job) {
-        Ok(()) => {
-            tracing::trace!(
-                memory_id = ?job.memory_id,
-                mode = ?job.mode,
-                "forget_cascade enqueue"
-            );
-            true
-        }
-        Err(flume::TrySendError::Full(_)) => {
-            if let Some(m) = writer.forget_cascade_metrics() {
-                m.inc_drop();
-            }
-            tracing::warn!(
-                memory_id = ?job.memory_id,
-                "forget_cascade channel full; dropping enqueue — statements citing this memory may remain at stale confidence until a manual re-trigger"
-            );
-            false
-        }
-        Err(flume::TrySendError::Disconnected(_)) => {
-            tracing::debug!(
-                memory_id = ?job.memory_id,
-                "forget_cascade worker disconnected; FORGET continues"
             );
             false
         }

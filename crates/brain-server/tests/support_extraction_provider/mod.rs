@@ -64,7 +64,7 @@ impl Provider {
                     }
                     content
                 } else {
-                    json!({"version": 1, "records": [], "entities": [], "statements": [], "relations": [], "questions": []})
+                    json!({"version": 1, "records": [], "entities": [], "statements": [], "relations": [], "questions": [], "hyde_questions": []})
                 };
                 let body = json!({
                     "model": "fixture-chat",

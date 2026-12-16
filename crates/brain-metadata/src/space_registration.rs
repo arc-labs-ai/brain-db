@@ -5,6 +5,7 @@
 use std::num::NonZeroUsize;
 
 use brain_core::{NamespaceId, SpaceId};
+use brain_protocol::ExtractionMode;
 use brain_storage::{
     GenerationFileIdentity, NamespaceCatalog, NamespaceUuid, NewSpaceRecords,
     PinnedSpaceGeneration, SpaceGenerationPaths, SpaceIdentity,
@@ -19,6 +20,8 @@ use super::space_records::{
 
 use crate::{
     registry,
+    space_stats::{initialize_empty_derived_stats, DerivedReadinessError},
+    tables::scope::RowScope,
     tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE},
     CreatePlacement, GenerationKeySnapshot, MetadataDb, PlacementError, PlacementState,
     RecordsEvidence, SpacePlacement, SpacePlacements, SpaceRecordsError,
@@ -67,6 +70,8 @@ pub enum SpaceRegistrationError {
     Registry(#[from] registry::RegistryError),
     #[error(transparent)]
     Settlement(#[from] crate::space_settlement::SettlementError),
+    #[error(transparent)]
+    DerivedStats(#[from] DerivedReadinessError),
     #[error("registration transaction: {0}")]
     Transaction(#[from] redb::TransactionError),
     #[error("registration table: {0}")]
@@ -93,6 +98,7 @@ pub struct StagedSpaceRegistration {
     digest: [u8; 32],
     label: String,
     metadata: Option<Vec<u8>>,
+    extraction: ExtractionMode,
 }
 
 impl StagedSpaceRegistration {
@@ -107,7 +113,8 @@ impl StagedSpaceRegistration {
         if namespace.as_bytes() == &[0; 16] || space.0.is_nil() {
             return Err(SpaceRegistrationError::InvalidScope);
         }
-        let digest = canonical_digest(namespace, space, &label, metadata.as_deref())?;
+        let extraction = ExtractionMode::Enabled;
+        let digest = canonical_digest(namespace, space, &label, metadata.as_deref(), extraction)?;
         Ok(Self {
             namespace,
             space,
@@ -116,7 +123,23 @@ impl StagedSpaceRegistration {
             digest,
             label,
             metadata,
+            extraction,
         })
+    }
+
+    pub fn with_extraction(
+        mut self,
+        extraction: ExtractionMode,
+    ) -> Result<Self, SpaceRegistrationError> {
+        self.digest = canonical_digest(
+            self.namespace,
+            self.space,
+            &self.label,
+            self.metadata.as_deref(),
+            extraction,
+        )?;
+        self.extraction = extraction;
+        Ok(self)
     }
 
     #[must_use]
@@ -218,6 +241,7 @@ fn canonical_digest(
     space: SpaceId,
     label: &str,
     metadata: Option<&[u8]>,
+    extraction: ExtractionMode,
 ) -> Result<[u8; 32], SpaceRegistrationError> {
     let bytes = label.len().checked_add(metadata.map_or(0, <[u8]>::len));
     if !bytes.is_some_and(|bytes| bytes <= brain_protocol::MAX_PAYLOAD_BYTES) {
@@ -239,6 +263,10 @@ fn canonical_digest(
             hash.update(bytes);
         }
     }
+    hash.update(&[match extraction {
+        ExtractionMode::Enabled => 0,
+        ExtractionMode::Disabled => 1,
+    }]);
     Ok(*hash.finalize().as_bytes())
 }
 
@@ -395,8 +423,11 @@ fn register(
         request.created_at_unix_nanos,
         request.label,
         request.metadata,
-    );
-    let key = space_key(namespace.raw(), *intent.identity().space().0.as_bytes());
+    )
+    .with_extraction(request.extraction);
+    let identity = intent.identity();
+    let space_bytes = *identity.space().0.as_bytes();
+    let key = space_key(namespace.raw(), space_bytes);
     let mut txn = db.write_txn()?;
     txn.set_durability(Durability::Immediate)?;
     {
@@ -409,6 +440,11 @@ fn register(
         receipts.insert(&receipt.request_id, receipt.to_bytes().as_slice())?;
     }
     crate::space_settlement::initialize_settlement(&txn)?;
+    initialize_empty_derived_stats(
+        &txn,
+        RowScope::from_bytes(namespace.raw(), space_bytes),
+        identity,
+    )?;
     before_commit(&txn)?;
     txn.commit()?;
     {
@@ -605,6 +641,7 @@ pub fn validate_registration_transaction(
         intent.identity().space(),
         &row.space_string,
         row.metadata.as_deref(),
+        row.extraction,
     )?;
     if digest != intent.request_digest()
         || row.last_active_unix_nanos != intent.created_at_unix_nanos()
@@ -648,10 +685,14 @@ pub fn read_active_registration_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::space_stats::{
+        DerivedReadiness, RedbSpaceStats, SpaceCounts, StatsAnswer, StatsProvider,
+        SPACE_STATS_TABLE,
+    };
     use crate::{GenerationRootKeys, ReservePlacement, SpacePlacements};
     use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
     use brain_storage::{NewSpaceStage, SpaceStage};
-    use redb::{Database, ReadableDatabase};
+    use redb::{Database, ReadableDatabase, ReadableTableMetadata};
     use std::{fs, num::NonZeroU64, sync::Arc};
     use tempfile::TempDir;
     use uuid::Uuid;
@@ -678,6 +719,10 @@ mod tests {
         }
 
         fn new_with_metadata(metadata: Option<Vec<u8>>) -> Self {
+            Self::new_with_options(metadata, ExtractionMode::Enabled)
+        }
+
+        fn new_with_options(metadata: Option<Vec<u8>>, extraction: ExtractionMode) -> Self {
             let root = tempfile::tempdir().unwrap();
             let catalog =
                 NamespaceCatalog::reconcile(root.path(), &[(LOCAL, "fixture".into())]).unwrap();
@@ -703,6 +748,8 @@ mod tests {
                 "first".into(),
                 metadata,
             )
+            .unwrap()
+            .with_extraction(extraction)
             .unwrap()
             .reservation(identity)
             .unwrap();
@@ -799,6 +846,58 @@ mod tests {
     }
 
     #[test]
+    fn staged_registration_digest_covers_extraction_mode() {
+        let fixture = Fixture::new_with_options(Some(vec![0, 255]), ExtractionMode::Disabled);
+        let identity = fixture.paths.identity();
+        let enabled = request(identity);
+        let enabled_digest = enabled.digest();
+        let disabled = enabled.with_extraction(ExtractionMode::Disabled).unwrap();
+        assert_ne!(enabled_digest, disabled.digest());
+        let control = SpacePlacements::new(
+            &fixture.control,
+            identity.namespace(),
+            NonZeroU64::new(1).unwrap(),
+        )
+        .unwrap();
+        let snapshot = fixture.snapshot();
+        disabled
+            .initialize(
+                StagedGeneration::new(
+                    &fixture.paths,
+                    fixture.records,
+                    fixture.snapshot,
+                    fixture.reserved,
+                )
+                .unwrap(),
+                NamespaceId::from(LOCAL),
+                &fixture.catalog,
+                cache(),
+                &control,
+            )
+            .unwrap();
+        drop(fixture.stage);
+
+        verify_staged_registration(
+            &fixture.paths,
+            fixture.reserved,
+            NamespaceId::from(LOCAL),
+            &fixture.catalog,
+            snapshot,
+            cache(),
+            &control,
+        )
+        .unwrap();
+        let reader = Database::builder()
+            .open_read_only(fixture.paths.staged_records())
+            .unwrap();
+        let txn = reader.begin_read().unwrap();
+        let row = registry::space_get(&txn, LOCAL, *identity.space().0.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.extraction, ExtractionMode::Disabled);
+    }
+
+    #[test]
     fn precommit_abort_closes_engine_and_publishes_neither_row_nor_receipt() {
         let fixture = Fixture::new();
         let identity = fixture.paths.identity();
@@ -855,6 +954,65 @@ mod tests {
             Err(brain_storage::GenerationIoError::Conflict)
         ));
         drop(fixture.stage.sync_and_pin().unwrap());
+    }
+
+    #[test]
+    fn memories_space_init_derived_stats_ready() {
+        for abort in [false, true] {
+            let fixture = Fixture::new();
+            let identity = fixture.paths.identity();
+            let scope = RowScope::from_bytes(LOCAL, *identity.space().0.as_bytes());
+            let control = SpacePlacements::new(
+                &fixture.control,
+                identity.namespace(),
+                NonZeroU64::new(1).unwrap(),
+            )
+            .unwrap();
+            let result = initialize(
+                request(identity),
+                StagedGeneration::new(
+                    &fixture.paths,
+                    fixture.records,
+                    fixture.snapshot,
+                    fixture.reserved,
+                )
+                .unwrap(),
+                NamespaceId::from(LOCAL),
+                &fixture.catalog,
+                cache(),
+                &control,
+                |txn| {
+                    if abort {
+                        assert_eq!(txn.open_table(SPACE_STATS_TABLE)?.len()?, 1);
+                        return Err(SpaceRegistrationError::InjectedAbort);
+                    }
+                    Ok(())
+                },
+            );
+            let reader = Database::builder()
+                .open_read_only(fixture.paths.staged_records())
+                .unwrap();
+            let txn = reader.begin_read().unwrap();
+            let stats = RedbSpaceStats::new(&txn, scope);
+            let readiness = stats.derived_readiness(identity.generation()).unwrap();
+            if abort {
+                assert!(matches!(result, Err(SpaceRegistrationError::InjectedAbort)));
+                assert_eq!(readiness, DerivedReadiness::Unpublished);
+                assert!(txn
+                    .open_table(SPACE_STATS_TABLE)
+                    .unwrap()
+                    .is_empty()
+                    .unwrap());
+                drop(txn);
+                drop(reader);
+                assert_absent(&fixture.paths);
+            } else {
+                result.unwrap();
+                assert_eq!(readiness, DerivedReadiness::Published { watermark: 0 });
+                assert_eq!(stats.counts().unwrap(), SpaceCounts::default());
+                assert_eq!(stats.statements().unwrap(), StatsAnswer::Exact(0));
+            }
+        }
     }
 
     #[test]

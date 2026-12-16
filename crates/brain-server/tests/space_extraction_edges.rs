@@ -218,6 +218,7 @@ impl Client {
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: act_as(space),
+            extraction: brain_protocol::ExtractionMode::Enabled,
         });
         match self.call(request).await {
             (_, ResponseBody::SpaceCreate(response)) => {

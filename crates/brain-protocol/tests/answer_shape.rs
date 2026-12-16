@@ -24,6 +24,7 @@ use brain_protocol::{
     RecallRequest, RecallResponseFrame, ResolvedCell, ShapeDispositionWire, StatementKindWire,
     StatementObjectWire, StatementValueWire, StatementView, WantWire,
 };
+use brain_protocol::{Known, MemoryLifecycleWire, MemoryPipelineWire, UnknownReason};
 
 fn decode_frame(bytes: &[u8]) -> RecallResponseFrame {
     match ResponseBody::decode(Opcode::RecallResp, bytes).expect("recall frame decodes") {
@@ -83,23 +84,30 @@ fn memory() -> MemoryResult {
     MemoryResult {
         speaker: None,
         matched_statements: Vec::new(),
+        matched_question: None,
         exchange: Vec::new(),
         memory_id: 7u128,
         text: "deploy with just deploy".into(),
         similarity_score: 0.5,
         confidence: 0.5,
-        salience: 0.5,
+        salience_now: 0.5,
         kind: MemoryKindWire::Episodic,
         space_id: [0x22; 16],
         session_id: 1,
+        session_ordinal: None,
+        lifecycle: MemoryLifecycleWire::Current,
+        counts: Known::Unknown {
+            reason: UnknownReason::Unavailable,
+        },
+        pipeline: MemoryPipelineWire::Unknown {
+            reason: UnknownReason::Unavailable,
+        },
         ingested_at: 1_700_000_000_000_000_000,
-        last_accessed_at_unix_nanos: 1_700_000_000_000_000_000,
         edges: None,
         contributing_retrievers: Vec::new(),
         fused_score: 0.0,
         rerank_score: None,
         salience_initial: 0.5,
-        access_count: 0,
         lsn: 1,
         flags: 0x1,
         consolidated_at_unix_nanos: None,
@@ -120,7 +128,10 @@ fn base_request() -> RecallRequest {
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: Default::default(),
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,

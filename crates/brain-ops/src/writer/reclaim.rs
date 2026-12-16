@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use brain_core::MemoryId;
-use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::memory::{restore_deadline, MEMORIES_TABLE};
 use brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE;
 use brain_planner::WriterError;
 use brain_storage::wal::payload::{ReclaimPayload, WalPayload};
@@ -66,7 +66,7 @@ impl RealWriterHandle {
     pub async fn reclaim_memory(
         &self,
         id: MemoryId,
-        cutoff_nanos: u64,
+        grace_nanos: u64,
         at_unix_nanos: u64,
     ) -> Result<bool, WriterError> {
         let mut reservation = match self.reserve_memory_lifecycle(std::iter::once(id)) {
@@ -86,7 +86,7 @@ impl RealWriterHandle {
             let row = row.value();
             if !row
                 .tombstoned_at_unix_nanos
-                .is_some_and(|ts| ts < cutoff_nanos)
+                .is_some_and(|ts| at_unix_nanos >= restore_deadline(ts, grace_nanos))
             {
                 return Ok(false);
             }
@@ -154,11 +154,12 @@ fn internal(error: impl std::fmt::Display) -> WriterError {
 mod tests {
     //! Exercise the WAL barrier, lifecycle races, interrupted apply and replay.
     use super::*;
-    use crate::write::{Phase, Write, WriteId};
     use crate::writer::{channel_wal_sink, FailingWalSink, RecordingWalSink};
     use brain_core::{MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+    use brain_metadata::space_stats::{record_transition, StatsBudget, StatsImage};
     use brain_metadata::{tables::memory::MemoryMetadata, MetadataDb};
     use brain_storage::recovery::MetadataSink;
+    use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
     use redb::ReadableTable;
     use std::sync::Arc;
     use std::time::Duration;
@@ -167,6 +168,7 @@ mod tests {
     use tokio::time::timeout;
 
     const WAIT: Duration = Duration::from_secs(5);
+    const FIXTURE_REVISION: u64 = 1;
 
     fn writer(dir: &tempfile::TempDir) -> RealWriterHandle {
         let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
@@ -177,6 +179,14 @@ mod tests {
     }
 
     fn seed(writer: &RealWriterHandle, id: MemoryId) -> brain_planner::SharedMetadataDb {
+        seed_row(writer, id, Some(10))
+    }
+
+    fn seed_row(
+        writer: &RealWriterHandle,
+        id: MemoryId,
+        forgotten_at: Option<u64>,
+    ) -> brain_planner::SharedMetadataDb {
         let db = writer.store_for(id.namespace()).unwrap();
         let mut row = MemoryMetadata::new_active(
             id,
@@ -193,33 +203,24 @@ mod tests {
             0,
             1,
         );
-        row.flags = 0;
-        row.tombstoned_at_unix_nanos = Some(10);
+        if let Some(forgotten_at) = forgotten_at {
+            row.flags = 0;
+            row.tombstoned_at_unix_nanos = Some(forgotten_at);
+        }
         let txn = db.write_txn().unwrap();
         txn.open_table(MEMORIES_TABLE)
             .unwrap()
             .insert(id.to_be_bytes(), &row)
             .unwrap();
+        record_transition(
+            &txn,
+            &StatsBudget::PER_SPACE,
+            None,
+            Some(StatsImage::of(&row)),
+        )
+        .unwrap();
         txn.commit().unwrap();
         db
-    }
-
-    /// A soft FORGET of `id`: a memory-lifecycle write that contends with
-    /// a reclaim of the same memory.
-    fn soft_forget(id: MemoryId) -> Write {
-        Write::single(
-            WriteId::new(),
-            SpaceId::NIL,
-            Phase::Tombstone {
-                target: crate::write::TombstoneTarget::Memory {
-                    id,
-                    mode: crate::write::phase::TombstoneMode::Soft,
-                },
-                reason: 1,
-                at_unix_nanos: 30,
-            },
-        )
-        .with_namespace(id.namespace())
     }
 
     fn exists(db: &MetadataDb, id: MemoryId) -> bool {
@@ -234,17 +235,24 @@ mod tests {
 
     fn seed_aid(db: &MetadataDb, id: MemoryId) {
         let txn = db.aids().unwrap().write_txn().unwrap();
-        brain_metadata::hype_vector_put(&txn, id, 0, &[0.5; brain_embed::VECTOR_DIM]).unwrap();
+        brain_metadata::hype_vector_put(
+            &txn,
+            id,
+            FIXTURE_REVISION,
+            0,
+            &[0.5; brain_embed::VECTOR_DIM],
+        )
+        .unwrap();
         txn.commit().unwrap();
     }
 
     fn aid_exists(db: &MetadataDb, id: MemoryId) -> bool {
         let txn = db.aids().unwrap().read_txn().unwrap();
-        brain_metadata::hype_has_vectors(&txn, id).unwrap()
+        brain_metadata::hype_has_vectors(&txn, id, FIXTURE_REVISION).unwrap()
     }
 
     #[tokio::test]
-    async fn reclaim_waits_for_durability_and_excludes_a_forget_before_deleting() {
+    async fn reclaim_waits_for_durability_and_holds_its_lifecycle_reservation() {
         let dir = tempfile::tempdir().unwrap();
         let (sink, drain) = channel_wal_sink();
         let writer = writer(&dir).with_wal_sink(sink);
@@ -254,13 +262,13 @@ mod tests {
         let fence = timeout(WAIT, writer.hype_cleanup().restore_fence())
             .await
             .expect("acquire cleanup fence");
-        let mut reclaim = Box::pin(writer.reclaim_memory(id, 20, 30));
+        let mut reclaim = Box::pin(writer.reclaim_memory(id, 10, 30));
         assert!(poll_once(&mut reclaim).await.is_none());
         let barrier = async {
             let msg = drain.recv_async().await.unwrap();
             assert!(exists(&db, id), "teardown must wait for the WAL reply");
             assert!(matches!(
-                writer.submit(soft_forget(id)).await,
+                writer.reserve_memory_lifecycle(std::iter::once(id)),
                 Err(WriterError::Conflict(_))
             ));
             let payload = WalPayload::decode(msg.records[0].kind, &msg.records[0].payload).unwrap();
@@ -280,7 +288,7 @@ mod tests {
         assert!(aid_exists(&db, id));
         assert_eq!(writer.redb_committed_watermark().load(), 0);
         assert!(matches!(
-            timeout(WAIT, writer.submit(soft_forget(id))).await.unwrap(),
+            writer.reserve_memory_lifecycle(std::iter::once(id)),
             Err(WriterError::Conflict(_))
         ));
         drop(fence);
@@ -288,7 +296,7 @@ mod tests {
         assert!(!exists(&db, id));
         assert!(!aid_exists(&db, id));
         assert_eq!(writer.redb_committed_watermark().load(), 2);
-        assert!(!timeout(WAIT, writer.reclaim_memory(id, 20, 30))
+        assert!(!timeout(WAIT, writer.reclaim_memory(id, 10, 30))
             .await
             .unwrap()
             .unwrap());
@@ -300,7 +308,7 @@ mod tests {
         let writer = writer(&dir).with_wal_sink(Arc::new(FailingWalSink::new("disk failure")));
         let id = MemoryId::pack(0, 9, 1);
         let db = seed(&writer, id);
-        assert!(writer.reclaim_memory(id, 20, 30).await.is_err());
+        assert!(writer.reclaim_memory(id, 10, 30).await.is_err());
         assert!(exists(&db, id));
         let txn = db.read_txn().unwrap();
         assert!(txn
@@ -312,32 +320,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memories_reclaim_uses_shared_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Arc::new(RecordingWalSink::new());
+        let writer = writer(&dir).with_wal_sink(sink.clone());
+        let id = MemoryId::pack(0, 9, 1);
+        let db = seed(&writer, id);
+        let absent = MemoryId::pack(0, 10, 1);
+
+        assert!(!writer.reclaim_memory(absent, 0, 30).await.unwrap());
+        assert!(!writer.reclaim_memory(id, 20, 29).await.unwrap());
+        assert!(exists(&db, id));
+        assert!(sink.is_empty());
+
+        assert!(writer.reclaim_memory(id, 20, 30).await.unwrap());
+        assert!(!exists(&db, id));
+        assert_eq!(sink.appended().len(), 1);
+    }
+
+    #[tokio::test]
     async fn reclaim_does_not_log_ineligible_or_exhausted_memories() {
         let dir = tempfile::tempdir().unwrap();
         let sink = Arc::new(RecordingWalSink::new());
         let writer = writer(&dir).with_wal_sink(sink.clone());
         let id = MemoryId::pack(0, 9, 1);
         seed(&writer, id);
-        assert!(!writer.reclaim_memory(id, 10, 30).await.unwrap());
+        assert!(!writer.reclaim_memory(id, 21, 30).await.unwrap());
         let exhausted = MemoryId::pack(0, 10, u32::MAX);
         seed(&writer, exhausted);
-        assert!(!writer.reclaim_memory(exhausted, 20, 30).await.unwrap());
+        assert!(!writer.reclaim_memory(exhausted, 10, 30).await.unwrap());
         assert!(sink.is_empty());
     }
 
     #[tokio::test]
-    async fn completed_forget_retry_returns_its_cached_ack_during_lifecycle_contention() {
+    async fn owner_forget_sets_reclaim_eligibility_without_resurrection() {
         let dir = tempfile::tempdir().unwrap();
         let writer = writer(&dir);
         let id = MemoryId::pack(0, 11, 1);
-        seed(&writer, id);
-        let write = soft_forget(id);
-        let first = writer.submit(write.clone()).await.unwrap();
-        let _reserved = writer
-            .reserve_memory_lifecycle(std::iter::once(id))
-            .unwrap();
-        let repeated = writer.submit(write).await.unwrap();
-        assert!(Arc::ptr_eq(&first, &repeated));
+        let db = seed_row(&writer, id, None);
+        let payload = ForgetPayload {
+            memory_id: id,
+            request_id: brain_core::RequestId::new(),
+            namespace_id: id.namespace(),
+            space_id: SpaceId::NIL,
+            mode: ForgetMode::Soft,
+            reason: ForgetReason::ClientRequest,
+        };
+
+        assert!(!writer.reclaim_memory(id, 20, 29).await.unwrap());
+        let txn = db.write_txn().unwrap();
+        let prior = db.forget_memory_in_txn(&txn, 0, 10, &payload).unwrap();
+        assert_eq!(prior, brain_metadata::SpaceMemoryState::Active);
+        txn.commit().unwrap();
+
+        assert!(!writer.reclaim_memory(id, 20, 29).await.unwrap());
+        let read = db.read_txn().unwrap();
+        let memories = read.open_table(MEMORIES_TABLE).unwrap();
+        let row = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
+        assert_eq!(row.flags & brain_metadata::tables::memory::flags::ACTIVE, 0);
+        drop(memories);
+        drop(read);
+        assert!(writer.reclaim_memory(id, 20, 30).await.unwrap());
+        assert!(!exists(&db, id));
+        assert!(!writer.reclaim_memory(id, 20, 30).await.unwrap());
     }
 
     #[tokio::test]
@@ -351,7 +396,7 @@ mod tests {
         let restore_dir = tempfile::tempdir().unwrap();
         let restored_writer = self::writer(&restore_dir);
         let restored = seed(&restored_writer, id);
-        assert!(writer.reclaim_memory(id, 20, 30).await.unwrap());
+        assert!(writer.reclaim_memory(id, 10, 30).await.unwrap());
         assert!(!exists(&db, id));
         let record = &sink.appended()[0];
         let payload = WalPayload::decode(record.kind, &record.payload).unwrap();
@@ -383,7 +428,7 @@ mod tests {
         let writer = writer(&dir).with_wal_sink(sink);
         let id = MemoryId::pack(0, 15, 1);
         let db = seed(&writer, id);
-        let mut future = Box::pin(writer.reclaim_memory(id, 20, 30));
+        let mut future = Box::pin(writer.reclaim_memory(id, 10, 30));
         assert!(futures_lite::future::poll_once(&mut future).await.is_none());
         let msg = drain.recv_async().await.unwrap();
         writer.redb_committed_watermark().reserve(1, 1);
@@ -425,7 +470,7 @@ mod tests {
             .expect("aid lock deadline")
             .unwrap();
 
-        let mut reclaim = Box::pin(writer.reclaim_memory(id, 20, 30));
+        let mut reclaim = Box::pin(writer.reclaim_memory(id, 10, 30));
         assert!(poll_once(&mut reclaim).await.is_none());
         let msg = timeout(WAIT, drain.recv_async()).await.unwrap().unwrap();
         writer.redb_committed_watermark().reserve(1, 1);
@@ -482,7 +527,7 @@ mod tests {
         };
         let (result, payload) = timeout(
             WAIT,
-            futures_lite::future::zip(writer.reclaim_memory(id, 20, 30), barrier),
+            futures_lite::future::zip(writer.reclaim_memory(id, 10, 30), barrier),
         )
         .await
         .expect("failed apply completes");

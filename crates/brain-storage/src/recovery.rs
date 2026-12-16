@@ -86,8 +86,7 @@ use crate::arena::file::{ArenaFile, ArenaGrowError};
 use crate::arena::slot::flags;
 use crate::wal::kinds::WalRecordKind;
 use crate::wal::payload::{
-    EncodePayload, ForgetMode, ForgetPayload, PhaseBodyRecord, ReclaimPayload, WalPayload,
-    WalPayloadError,
+    EncodePayload, PhaseBodyRecord, ReclaimPayload, WalPayload, WalPayloadError,
 };
 use crate::wal::reader::{DecodeFailure, WalReadError, WalReader};
 use crate::wal::record::{WalRecord, FLAG_SUBSCRIBE_EVENT};
@@ -350,6 +349,12 @@ pub enum MetadataSinkError {
     Transient(String),
     #[error("corruption: {0}")]
     Corruption(String),
+    #[error("predecessor {0:?} is absent from the space")]
+    PredecessorNotFound(brain_core::MemoryId),
+    #[error("predecessor {0:?} is forgotten")]
+    PredecessorForgotten(brain_core::MemoryId),
+    #[error("predecessor {0:?} is not current")]
+    PredecessorConflict(brain_core::MemoryId),
     /// The payload is sealed for another namespace or space. This is not damaged
     /// storage: the record does not belong to the store replaying it. Retrying
     /// under the same scope cannot make it belong, so replay stops.
@@ -1590,8 +1595,6 @@ fn home_of<'a>(lsn: u64, payload: &'a WalPayload) -> Result<Home<'a>, RecoveryEr
         // path against the row's own stored scope, which is where the
         // cross-tenant check belongs and already lives.
         WalPayload::Encode(p) => Ok(Home::Namespace(p.namespace_id)),
-        WalPayload::Forget(p) => Ok(Home::Namespace(p.namespace_id)),
-        WalPayload::RestoreMemory(p) => Ok(Home::Namespace(p.namespace_id)),
         // The field alone: an edge and a relation name node references, not one
         // owning id, so the scope the write ran under is the only statement.
         WalPayload::Link(p) => Ok(Home::Namespace(p.namespace_id)),
@@ -1659,7 +1662,6 @@ fn apply_to_arena(
 ) -> Result<(), RecoveryError> {
     match payload {
         WalPayload::Encode(p) => write_encoded_slot(arena, record, p),
-        WalPayload::Forget(p) => mark_slot_tombstoned(arena, record, p),
         WalPayload::Reclaim(p) => reclaim_slot(arena, record, p),
         // Metadata-only or no-op on the arena.
         WalPayload::Link(_)
@@ -1673,10 +1675,7 @@ fn apply_to_arena(
         | WalPayload::TxnAbort(_)
         | WalPayload::RelationLink(_)
         | WalPayload::RelationSupersede(_)
-        | WalPayload::RelationTombstone(_)
-        // Restore updates the authoritative row in redb. The arena contains
-        // no embedding; allocator bookkeeping does not consume tombstones.
-        | WalPayload::RestoreMemory(_) => Ok(()),
+        | WalPayload::RelationTombstone(_) => Ok(()),
         // Typed-graph records: the substrate apply-paths ignore these, because
         // typed-graph state is hydrated by its own dedicated sinks.
         WalPayload::PhaseBody(r) => {
@@ -1710,29 +1709,6 @@ fn write_encoded_slot(
     slot.metadata.embedding_model_fp_short = p.embedding_model_fp;
     slot.metadata.created_at_unix_nanos = record.timestamp_ns;
     slot.metadata.last_modified_at_unix_nanos = record.timestamp_ns;
-    slot.refresh_crc();
-    Ok(())
-}
-
-fn mark_slot_tombstoned(
-    arena: &mut ArenaFile,
-    record: &WalRecord,
-    p: &ForgetPayload,
-) -> Result<(), RecoveryError> {
-    let lsn = record.lsn.raw();
-    let slot_idx = p.memory_id.slot();
-    ensure_slot_capacity(arena, slot_idx, lsn)?;
-    let slot = arena.slot_mut(slot_idx);
-    slot.set_flag(flags::TOMBSTONED, true);
-    slot.metadata.last_modified_at_unix_nanos = record.timestamp_ns;
-    // Hard forget sets HARD_FORGOTTEN and nothing more. There is no arena
-    // vector left to wipe: no replay path writes one, so the slot's vector
-    // bytes are whatever the file was created with. The forgotten embedding
-    // lives in the sealed by-id row, which the hard-forget replay in the
-    // metadata sink removes.
-    if p.mode == ForgetMode::Hard {
-        slot.set_flag(flags::HARD_FORGOTTEN, true);
-    }
     slot.refresh_crc();
     Ok(())
 }
@@ -1856,6 +1832,9 @@ mod tests {
     /// in a store that held nothing.
     const FIXTURE_NAMESPACE: u32 = 1;
 
+    /// An exact transaction's LSN, member count and per-ENCODE source seals.
+    type ExactTransaction = (u64, usize, Vec<Vec<u8>>);
+
     /// The sinks a replay in this module routes through: one tenant store for
     /// [`FIXTURE_NAMESPACE`] and the shard store.
     ///
@@ -1867,7 +1846,7 @@ mod tests {
         tenant: Arc<InMemoryMetadataSink>,
         unavailable_tenant: bool,
         exact: std::cell::RefCell<Vec<u64>>,
-        exact_transactions: std::cell::RefCell<Vec<(u64, Vec<Vec<u8>>)>>,
+        exact_transactions: std::cell::RefCell<Vec<ExactTransaction>>,
         exact_claims: std::cell::RefCell<Vec<(u64, brain_core::StatementId)>>,
         exact_derivations:
             std::cell::RefCell<Vec<(u64, crate::wal::payload::SpaceDerivationOrigin)>>,
@@ -1972,9 +1951,11 @@ mod tests {
                     body.sealed_source_context.clone()
                 })
                 .collect();
-            self.exact_transactions
-                .borrow_mut()
-                .push((lsn.raw(), source_seals));
+            self.exact_transactions.borrow_mut().push((
+                lsn.raw(),
+                record.members().len(),
+                source_seals,
+            ));
             Ok(())
         }
 
@@ -3060,7 +3041,7 @@ mod tests {
 
         assert_eq!(
             *sinks.exact_transactions.borrow(),
-            [(1, vec![Vec::new(), vec![0xAC; 72]])]
+            [(1, 2, vec![Vec::new(), vec![0xAC; 72]])]
         );
         assert!(sinks.exact.borrow().is_empty());
         assert!(sinks.applied().is_empty());
@@ -3152,6 +3133,27 @@ mod tests {
     }
 
     #[test]
+    fn memories_source_wal_refuses_truncated_source_before_dispatch() {
+        use crate::wal::payload::SpaceEncodePayloadError;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        let mut record = exact_encode_record();
+        record.payload.pop().expect("source length prefix");
+        write_via_wal(&wal, vec![record]);
+        let sinks = Sinks::new();
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::SpaceEncodeDecode {
+                lsn: 1,
+                source: SpaceEncodePayloadError::Source(_),
+            })
+        ));
+        assert!(sinks.exact.borrow().is_empty());
+    }
+
+    #[test]
     fn exact_space_recovery_rejects_a_checkpoint_claiming_future_records() {
         let dir = tempfile::tempdir().unwrap();
         let wal = fresh_wal_dir(&dir);
@@ -3197,44 +3199,6 @@ mod tests {
             })
         ));
         assert!(sinks.exact.borrow().is_empty());
-    }
-
-    fn forget_record(slot: u64, version: u32) -> WalRecord {
-        let memory_id = MemoryId::pack(1, slot, version);
-        let p = ForgetPayload {
-            memory_id,
-            request_id: rid(0),
-            space_id: brain_core::SpaceId::default(),
-            namespace_id: brain_core::NamespaceId::from(FIXTURE_NAMESPACE),
-            mode: ForgetMode::Soft,
-            reason: ForgetReason::ClientRequest,
-        };
-        WalRecord::from_typed(
-            Lsn(0),
-            0,
-            1_700_000_000_000_000_001,
-            0xCAFE,
-            &WalPayload::Forget(p),
-        )
-    }
-
-    fn hard_forget_record(slot: u64, version: u32) -> WalRecord {
-        let memory_id = MemoryId::pack(1, slot, version);
-        let p = ForgetPayload {
-            memory_id,
-            request_id: rid(0),
-            space_id: brain_core::SpaceId::default(),
-            namespace_id: brain_core::NamespaceId::from(FIXTURE_NAMESPACE),
-            mode: ForgetMode::Hard,
-            reason: ForgetReason::ClientRequest,
-        };
-        WalRecord::from_typed(
-            Lsn(0),
-            0,
-            1_700_000_000_000_000_001,
-            0xCAFE,
-            &WalPayload::Forget(p),
-        )
     }
 
     /// An ENCODE record naming an arbitrary namespace, in both of the places a
@@ -3456,48 +3420,51 @@ mod tests {
         assert!(alloc.next_fresh() >= 20);
     }
 
-    /// A hard FORGET stamps the slot and has no plaintext to wipe.
-    ///
-    /// The ENCODE record it follows carries a SEALED embedding, and recovery
-    /// never copies one into the mapping, so there is no forgotten plaintext
-    /// in the arena for a crash to resurrect. What the flags still have to
-    /// say is that the memory is gone.
     #[test]
-    fn hard_forget_stamps_the_slot_and_the_arena_holds_no_vector() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal_dir = fresh_wal_dir(&dir);
-        write_via_wal(&wal_dir, vec![encode_record(0), hard_forget_record(0, 1)]);
+    fn grouped_forget_replays_through_the_exact_space_sink() {
+        use crate::wal::payload::{SpaceTransactionOperation, SpaceTransactionPayload};
 
-        let mut arena = fresh_arena(&dir, 16);
-        let sink = Sinks::new();
-        recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        for mode in [ForgetMode::Soft, ForgetMode::Hard] {
+            let dir = tempfile::tempdir().unwrap();
+            let wal_dir = fresh_wal_dir(&dir);
+            let identity = crate::SpaceIdentity::new(
+                crate::NamespaceUuid::from_bytes(uuid(1)),
+                aid(2),
+                uuid::Uuid::from_bytes(uuid(2)),
+            )
+            .unwrap();
+            let at = 1_700_000_000_000_000_001;
+            let forget = SpaceTransactionOperation::forget(
+                ForgetPayload {
+                    memory_id: MemoryId::pack(FIXTURE_NAMESPACE, 0, 1),
+                    request_id: rid(3),
+                    space_id: identity.space(),
+                    namespace_id: NamespaceId::from(FIXTURE_NAMESPACE),
+                    mode,
+                    reason: ForgetReason::ClientRequest,
+                },
+                [3; 32],
+                at,
+            )
+            .unwrap();
+            let record = SpaceTransactionPayload::new_group(identity, tid(4), at, vec![forget])
+                .unwrap()
+                .wal_record();
+            write_via_wal(&wal_dir, vec![encode_record(0), record]);
 
-        let s = arena.slot(0);
-        assert!(s.is_tombstoned(), "hard forget tombstones the slot");
-        assert!(s.is_hard_forgotten(), "HARD_FORGOTTEN flag must be set");
-        assert_eq!(core::mem::size_of_val(s), 64, "slot holds metadata only");
-        assert!(s.is_valid(), "CRC must be refreshed after the flag write");
-    }
+            let mut arena = fresh_arena(&dir, 16);
+            let sinks = Sinks::new();
+            recover(&mut arena, &wal_dir, uuid(1), &sinks).unwrap();
 
-    /// A soft FORGET keeps the ROW recoverable during grace; the arena never
-    /// held the vector that recovery would have been keeping.
-    #[test]
-    fn soft_forget_leaves_the_slot_recoverable_and_still_holds_no_vector() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal_dir = fresh_wal_dir(&dir);
-        write_via_wal(&wal_dir, vec![encode_record(0), forget_record(0, 1)]);
-
-        let mut arena = fresh_arena(&dir, 16);
-        let sink = Sinks::new();
-        recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
-
-        let s = arena.slot(0);
-        assert!(s.is_tombstoned());
-        assert!(
-            !s.is_hard_forgotten(),
-            "soft forget must not set HARD_FORGOTTEN"
-        );
-        assert_eq!(core::mem::size_of_val(s), 64, "slot holds metadata only");
+            assert_eq!(*sinks.exact_transactions.borrow(), [(2, 1, Vec::new())]);
+            assert_eq!(sinks.tenant().applied().len(), 1);
+            let slot = arena.slot(0);
+            assert!(slot.is_occupied());
+            assert!(!slot.is_tombstoned());
+            assert!(!slot.is_hard_forgotten());
+            assert_eq!(core::mem::size_of_val(slot), 64, "slot holds metadata only");
+            assert!(slot.is_valid());
+        }
     }
 
     #[test]
@@ -3603,35 +3570,16 @@ mod tests {
     }
 
     #[test]
-    fn forget_sets_tombstoned_bit() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal_dir = fresh_wal_dir(&dir);
-        write_via_wal(&wal_dir, vec![encode_record(3), forget_record(3, 1)]);
-
-        let mut arena = fresh_arena(&dir, 16);
-        let sink = Sinks::new();
-        recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
-        let s = arena.slot(3);
-        // "active but tombstoned" — both bits set.
-        assert!(s.is_occupied(), "OCCUPIED stays set through soft FORGET");
-        assert!(s.is_tombstoned());
-        assert!(s.is_valid());
-    }
-
-    #[test]
     fn reclaim_bumps_version_and_clears_flags() {
         let dir = tempfile::tempdir().unwrap();
         let wal_dir = fresh_wal_dir(&dir);
-        write_via_wal(
-            &wal_dir,
-            vec![
-                encode_record(5),
-                forget_record(5, 1),
-                reclaim_record(5, 1, 2),
-            ],
-        );
+        write_via_wal(&wal_dir, vec![reclaim_record(5, 1, 2)]);
 
         let mut arena = fresh_arena(&dir, 16);
+        let slot = arena.slot_mut(5);
+        slot.metadata.slot_version = 1;
+        slot.metadata.flags = flags::OCCUPIED | flags::TOMBSTONED;
+        slot.refresh_crc();
         let sink = Sinks::new();
         recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         let s = arena.slot(5);
@@ -4347,7 +4295,7 @@ mod tests {
     fn a_replayed_record_lands_in_the_store_a_tenant_read_consults() {
         let dir = tempfile::tempdir().unwrap();
         let wal_dir = fresh_wal_dir(&dir);
-        write_via_wal(&wal_dir, vec![encode_record(0), forget_record(0, 1)]);
+        write_via_wal(&wal_dir, vec![encode_record(0), encode_record(1)]);
 
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::new();
@@ -4361,8 +4309,10 @@ mod tests {
             "both records belong to the fixture namespace and both are applied to \
              its own store",
         );
-        assert!(tenant.values().any(|p| matches!(p, WalPayload::Encode(_))));
-        assert!(tenant.values().any(|p| matches!(p, WalPayload::Forget(_))));
+        for (lsn, slot) in [(1, 0), (2, 1)] {
+            assert!(matches!(tenant.get(&lsn), Some(WalPayload::Encode(p))
+                if p.memory_id.slot() == slot));
+        }
 
         assert!(
             sink.shard().applied().is_empty(),

@@ -14,6 +14,7 @@
 
 #![cfg(target_os = "linux")]
 
+use brain_protocol::Known;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -28,8 +29,7 @@ use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
     ActAs, EncodeResponse, EntityCreateRequest, EntityListRequest, EntityTypeListRequest,
     ErrorCodeWire, EvidenceRefWire, Frame, GraphFetchRequest, MemoryListDirWire, MemoryListItem,
-    MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire, StageKind, StatementListRequest,
-    StatementView,
+    MemoryListRequest, MemoryListSortWire, StageKind, StatementListRequest, StatementView,
 };
 use brain_storage::wal::payload::{SpaceDerivationOrigin, SpaceDerivationPayload};
 use redb::ReadableTableMetadata;
@@ -209,6 +209,7 @@ impl Client {
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: act_as(space),
+            extraction: brain_protocol::ExtractionMode::Enabled,
         });
         match self.call(request).await {
             (_, ResponseBody::SpaceCreate(response)) => {
@@ -350,13 +351,15 @@ impl Client {
             limit: 50,
             cursor: Vec::new(),
             kinds: Vec::new(),
-            include_tombstoned: false,
-            time_axis: MemoryListTimeAxisWire::Created,
-            from_unix_nanos: 0,
-            to_unix_nanos: 0,
-            salience_min: 0.0,
-            salience_max: 1.0,
-            text_contains: String::new(),
+            q: None,
+            state: Default::default(),
+            pipeline: None,
+            speaker: None,
+            entity: None,
+            session: None,
+            ids: Vec::new(),
+            ingested_from: None,
+            ingested_to: None,
             act_as: act_as(space),
         });
         match self.call(request).await {
@@ -599,8 +602,11 @@ async fn extraction_fills_the_space_graph() {
         .expect("the memory lists");
     assert!(listed.created_at.is_none(), "the memory has no source time");
     assert_eq!(listed.ingested_at, encoded.ingested_at);
+    let Known::Exact { value: counts } = listed.counts else {
+        panic!("expected exact graph counts, got {:?}", listed.counts);
+    };
     assert_eq!(
-        usize::try_from(listed.entity_count).expect("mention count fits usize"),
+        usize::try_from(counts.entities).expect("mention count fits usize"),
         view.graph_entities.len(),
         "the contributed memory mentions every entity that its extraction added to the graph"
     );

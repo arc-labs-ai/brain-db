@@ -538,6 +538,9 @@ async fn inspect_memory(
             memory_id: memory,
             act_as: SPACE.act_as(SUBJECT),
             trace,
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
         }))
         .await;
     let ResponseBody::MemoryInspect(inspected) = response else {

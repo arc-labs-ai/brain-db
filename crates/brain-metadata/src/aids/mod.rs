@@ -453,6 +453,7 @@ mod tests {
         hype::hype_vector_put(
             &wtxn,
             brain_core::MemoryId::pack(1, 3, 0),
+            1,
             0,
             &[0.75; brain_core::VECTOR_DIM],
         )
@@ -480,6 +481,7 @@ mod tests {
         hype::hype_vector_put(
             &wtxn,
             brain_core::MemoryId::pack(1, 1, 0),
+            1,
             0,
             &[0.1; brain_core::VECTOR_DIM],
         )
@@ -519,7 +521,7 @@ mod tests {
         {
             let cache = AidsCache::open(&path).expect("open");
             let wtxn = cache.write_txn().unwrap();
-            hype::hype_vector_put(&wtxn, id, 0, &[0.3; brain_core::VECTOR_DIM]).unwrap();
+            hype::hype_vector_put(&wtxn, id, 1, 0, &[0.3; brain_core::VECTOR_DIM]).unwrap();
             hype::hype_generation_put(&wtxn, id, hype::HypeGeneration::current(input)).unwrap();
             wtxn.commit().unwrap();
             let rtxn = cache.read_txn().unwrap();
@@ -534,7 +536,7 @@ mod tests {
         let cache = AidsCache::open(&path).expect("a dropped cache reopens cold");
         let rtxn = cache.read_txn().unwrap();
         assert!(
-            !hype::hype_has_vectors(&rtxn, id).unwrap(),
+            !hype::hype_has_vectors(&rtxn, id, 1).unwrap(),
             "the vectors went with the file",
         );
         assert!(

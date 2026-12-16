@@ -41,6 +41,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use brain_core::{NamespaceId, RequestId, SpaceId};
+use brain_metadata::HistoryRetention;
 use brain_ops::{BackpressureCause, OpError};
 use brain_planner::executor::{
     ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError, SpaceAccessError,
@@ -53,7 +54,7 @@ use tracing::Instrument;
 
 use super::custody::{CustodyCache, NamespaceCustody};
 use super::errors::{owner_faulted, space_retiring, unavailable};
-use super::TransactionReaderPurpose;
+use super::{SpaceOperations, TransactionReaderPurpose};
 
 pub use event_pages::{EventCursor, EventCursorBinding};
 pub use hints::{HintObservation, SpaceWorkHints};
@@ -305,6 +306,20 @@ impl<J: LaneWork> ResidentIdentity<J> {
     }
 }
 
+impl SpaceOperations {
+    #[cfg(test)]
+    pub fn history_retention(&self) -> HistoryRetention {
+        self.registry.history_retention()
+    }
+
+    pub fn with_history_retention(mut self, retention: HistoryRetention) -> Result<Self, OpError> {
+        let registry = Arc::get_mut(&mut self.registry)
+            .ok_or_else(|| OpError::Internal("space registry already shared at boot".into()))?;
+        registry.history_retention = retention;
+        Ok(self)
+    }
+}
+
 /// One shard's resident spaces, keyed by (namespace, space).
 pub struct SpaceRegistry<J: LaneWork> {
     slots: Mutex<HashMap<SlotKey, Arc<Slot<J>>>>,
@@ -315,6 +330,7 @@ pub struct SpaceRegistry<J: LaneWork> {
     custody: Arc<CustodyCache>,
     source: SlotSource,
     bounds: RegistryBounds,
+    history_retention: HistoryRetention,
     read_capacity: SpaceReadCapacity,
     event_pages: Arc<event_pages::EventPages>,
     lexical_reader: std::sync::OnceLock<Arc<dyn brain_index::LexicalRetriever>>,
@@ -356,6 +372,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
             custody,
             source,
             bounds,
+            history_retention: crate::config::MemoryConfig::default().history_retention(),
             read_capacity,
             event_pages,
             lexical_reader: std::sync::OnceLock::new(),
@@ -378,6 +395,10 @@ impl<J: LaneWork> SpaceRegistry<J> {
 
     pub fn lexical_reader(&self) -> Option<&Arc<dyn brain_index::LexicalRetriever>> {
         self.lexical_reader.get()
+    }
+
+    pub fn history_retention(&self) -> HistoryRetention {
+        self.history_retention
     }
 
     pub fn bounds(&self) -> &RegistryBounds {
@@ -1134,6 +1155,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
             key,
             &self.bounds,
             self.read_capacity,
+            self.history_retention(),
             |identity| {
                 if expected.is_some_and(|expected| expected != identity) {
                     return Err(OpError::TxnNotFound.into());
@@ -1283,7 +1305,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
 
     /// The slot of `key` when the map holds one.
     #[cfg(test)]
-    fn slot(&self, key: SlotKey) -> Option<Arc<Slot<J>>> {
+    pub fn slot(&self, key: SlotKey) -> Option<Arc<Slot<J>>> {
         self.slots.lock().get(&key).cloned()
     }
 }

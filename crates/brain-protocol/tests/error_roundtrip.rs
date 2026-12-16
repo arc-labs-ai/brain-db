@@ -40,6 +40,7 @@ fn predicate_not_in_schema_round_trips() {
             field: Some("predicate".into()),
             expected: Some("acme:prefers | acme:dislikes".into()),
             actual: Some("acme:ghost".into()),
+            lifecycle_reason: None,
         }),
         retry_after_ms: None,
     };
@@ -111,6 +112,7 @@ fn cardinality_violation_round_trips() {
             field: Some("relation_type".into()),
             expected: Some("0 or 1".into()),
             actual: Some("2".into()),
+            lifecycle_reason: None,
         }),
         retry_after_ms: None,
     };
@@ -250,6 +252,7 @@ fn baseline_invalid_argument_round_trip_still_works() {
             field: Some("top_k".into()),
             expected: Some("[1, 1000]".into()),
             actual: Some("5000".into()),
+            lifecycle_reason: None,
         }),
         retry_after_ms: None,
     };

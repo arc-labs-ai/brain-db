@@ -10,7 +10,8 @@ use std::time::Duration;
 #[cfg(test)]
 use brain_metadata::space_stats::StatsReconcile;
 use brain_metadata::space_stats::{
-    SpaceStatsError, SpaceStatsHeader, StatsRebuildError, StatsRebuildProgress,
+    DerivedReadiness, RedbSpaceStats, SpaceStatsError, SpaceStatsHeader, StatsRebuildError,
+    StatsRebuildProgress,
 };
 use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
@@ -26,6 +27,7 @@ use crate::machine::StatsScanExecutor;
 
 const FIRST_RETRY: Duration = Duration::from_millis(10);
 const MAX_RETRY: Duration = Duration::from_secs(1);
+const REVISION_RETRIES: usize = 2;
 const SCAN_POLL: Duration = Duration::from_millis(2);
 
 #[cfg(test)]
@@ -340,6 +342,7 @@ impl Generation {
 
     async fn readiness(&self) -> Result<Readiness, AttemptError> {
         self.step(|published| {
+            let generation = published.identity().generation();
             published
                 .read()
                 .map_err(OpError::from)?
@@ -347,7 +350,17 @@ impl Generation {
                 .with_scoped_snapshot(AttemptError::from, |txn, scope| {
                     match SpaceStatsHeader::read_scoped(txn, scope) {
                         Ok(None) => Ok(Readiness::NeedsRebuild(RebuildReason::FirstBuild)),
-                        Ok(Some(header)) if header.ready_bank().is_some() => Ok(Readiness::Exact),
+                        Ok(Some(header)) if header.ready_bank().is_some() => {
+                            match RedbSpaceStats::new(txn, scope)
+                                .derived_readiness(generation)
+                                .map_err(StatsRebuildError::from)?
+                            {
+                                DerivedReadiness::Published { .. } => Ok(Readiness::Exact),
+                                DerivedReadiness::Unpublished => {
+                                    Ok(Readiness::NeedsRebuild(RebuildReason::FirstBuild))
+                                }
+                            }
+                        }
                         Ok(Some(header)) if header.is_quarantined() => {
                             Ok(Readiness::NeedsRebuild(RebuildReason::Quarantined))
                         }
@@ -600,7 +613,19 @@ async fn coordinate(
                     summary.emit(RebuildEvent::Started(reason));
                 }
                 active_reason = Some(reason);
-                generation.rebuild().await.map(|()| reason)
+                let mut result = generation.rebuild().await;
+                for _ in 0..REVISION_RETRIES {
+                    if !matches!(
+                        result,
+                        Err(AttemptError::Rebuild(StatsRebuildError::Counts(
+                            brain_metadata::MemoryCountError::RevisionMoved
+                        )))
+                    ) {
+                        break;
+                    }
+                    result = generation.rebuild().await;
+                }
+                result.map(|()| reason)
             }
             Err(error) => Err(error),
         };
@@ -1174,7 +1199,7 @@ mod tests {
 
     #[test]
     fn stats_rebuild_progress_paused_scan() {
-        use brain_protocol::ops::space_state::{Known, UnknownReason};
+        use brain_protocol::ops::space_state::{Count, Known, UnknownReason};
 
         run(|| async {
             let fixture = Fixture::new(test_executor(), false);
@@ -1214,7 +1239,8 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(ready.stats_epoch, building.stats_epoch);
-            assert!(matches!(ready.counts, Known::Exact { value } if value.memories == 1));
+            assert!(matches!(ready.counts, Known::Exact { value }
+                if value.memories == (Count::Exact { value: 1 })));
             assert!(
                 matches!(ready.stored_bytes, Known::Exact { value } if value.vectors == brain_storage::frames::VECTOR_BYTES as u64)
             );

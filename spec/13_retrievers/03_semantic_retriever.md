@@ -9,7 +9,9 @@ typed-graph statement HNSW (§09 "Per-shard HNSW additions").
 
 ## 1. Surface
 
-Trait shape:
+The return value is `SemanticRetrieval`, which carries ranked items and a
+table keyed by memory ID with the contributing `HypeQuestionId`.
+([Return type](../../crates/brain-index/src/semantic_retriever.rs#L36).)
 
 ```rust
 pub trait SemanticRetriever: Send + Sync {
@@ -18,7 +20,7 @@ pub trait SemanticRetriever: Send + Sync {
         query: &SemanticQuery,
         scope: SemanticScope,
         config: &SemanticRetrieverConfig,
-    ) -> Result<Vec<RankedItem>, SemanticError>;
+    ) -> Result<SemanticRetrieval, SemanticError>;
 }
 
 pub enum SemanticQuery {

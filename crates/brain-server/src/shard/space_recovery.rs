@@ -71,14 +71,14 @@ use brain_metadata::{
         next_lsn::NEXT_LSN_TABLE, statement::OpenStatementRows,
     },
     DerivationOrigin, DerivedVectorRecord, EntityOpError, ExtractionQueueError, GenerationKeyState,
-    GenerationReadKeys, GenerationRootKeys, LexicalIndexing, MentionKeyError, MetadataDb,
-    PlacementState, PredicateOpError, PublishedSpaceRecords, RelationOpError, RelationTypeOpError,
-    SpaceClaim, SpaceClaimCorruption, SpaceClaimError, SpaceDerivation, SpaceDerivationError,
-    SpaceEncodeReceipt, SpaceEntityVectorsCorruption, SpaceEntityVectorsError,
-    SpaceEntityVectorsOutcome, SpaceLinkBatch, SpaceLinkCorruption, SpaceLinkError,
-    SpaceLinkOutcome, SpacePlacement, SpacePlacements, SpaceRepairIntent, SpaceRepairJournal,
-    SpaceRepairJournalError, SpaceRepairTarget, SpaceRetirementError, SpaceTxnReceipt,
-    SubjectDataKeys, SubjectKeyState, SubjectSweep,
+    GenerationReadKeys, GenerationRootKeys, HistoryRetention, LexicalIndexing, MentionKeyError,
+    MetadataDb, PlacementState, PredicateOpError, PublishedSpaceRecords, RelationOpError,
+    RelationTypeOpError, SpaceClaim, SpaceClaimCorruption, SpaceClaimError, SpaceDerivation,
+    SpaceDerivationError, SpaceEncodeReceipt, SpaceEntityVectorsCorruption,
+    SpaceEntityVectorsError, SpaceEntityVectorsOutcome, SpaceLinkBatch, SpaceLinkCorruption,
+    SpaceLinkError, SpaceLinkOutcome, SpacePlacement, SpacePlacements, SpaceRepairIntent,
+    SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget, SpaceRetirementError,
+    SpaceTxnReceipt, SubjectDataKeys, SubjectKeyState, SubjectSweep,
 };
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::{ProcessLexicalAnalyzer, ResidentSpaceRecords};
@@ -224,6 +224,8 @@ impl ReconciledSpaceWal {
         Ok(StartupRecordsRecovery {
             journal: self.journal(stores)?,
             through: self.through,
+            forget_grace: stores.shared().forget_grace(),
+            history_retention: stores.shared().history_retention(),
         })
     }
 
@@ -309,6 +311,8 @@ pub enum StartupRecords {
 pub struct StartupRecordsRecovery<'a> {
     journal: SpaceRepairJournal<'a>,
     through: Lsn,
+    forget_grace: brain_metadata::cascade::ForgetGrace,
+    history_retention: HistoryRetention,
 }
 
 impl StartupRecordsRecovery<'_> {
@@ -331,6 +335,9 @@ impl StartupRecordsRecovery<'_> {
             Ok(_) => Ok(StartupRecords::Clean),
             Err(brain_metadata::SpaceRecordsError::RepairRequired) => {
                 self.journal.begin(target, self.through)?;
+                let pin = pin
+                    .with_forget_grace(self.forget_grace)
+                    .with_history_retention(self.history_retention);
                 let (db, pin, repaired) = open_replay_records(pin, namespace, cache_bytes)?;
                 drop(db);
                 pin.probe_clean(cache_bytes)?;
@@ -997,7 +1004,9 @@ impl SpaceRecovery {
         let pin = selected
             .pin()
             .map_err(scope)?
-            .with_statement_maintainers(control.statement_maintainers());
+            .with_statement_maintainers(control.statement_maintainers())
+            .with_forget_grace(stores.shared().forget_grace())
+            .with_history_retention(stores.shared().history_retention());
         let (db, pin, repaired) =
             open_replay_records(pin, namespace, self.cache_bytes).map_err(unavailable)?;
         if repaired {
@@ -1078,7 +1087,7 @@ pub fn recover_settlement_claims(
         .with_scoped_snapshot(refusal, |txn, _| {
             let status = brain_metadata::read_status(txn).map_err(refusal)?;
             Ok(status
-                .counts(brain_metadata::Stage::StatementVectors)
+                .counts(brain_metadata::ReportedStage::StatementVectors)
                 .running()
                 != 0)
         })?;
@@ -1294,13 +1303,55 @@ impl ReplayGeneration {
                 .map_err(scope)?,
         };
         let keys = &*self.entity_keys.insert(keys);
+        if withdrawn.is_none() {
+            let txn = self.db.statement_write_txn().map_err(unavailable)?;
+            self.pin
+                .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+            let applied = commit_space_derivations(txn, record, keys, lsn).map_err(refused)?;
+            let graph_entries = record
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    !matches!(
+                        entry.origin(),
+                        SpaceDerivationOrigin::QuestionPublicationSettlement { .. }
+                    )
+                })
+                .count();
+            let erased = (graph_entries - applied.len()) as u64;
+            if erased > 0 {
+                debug!(
+                    wal_lsn = lsn.raw(),
+                    generation = %identity.generation(),
+                    entries = erased,
+                    "space replay left out derivation entries of an erased subject"
+                );
+            }
+            return Ok(erased);
+        }
         let mut derivations = Vec::with_capacity(record.entries().len());
         let mut erased = 0;
         let proof = self.db.read_txn().map_err(unavailable)?;
         for (index, entry) in record.entries().iter().enumerate() {
+            if let SpaceDerivationOrigin::QuestionPublicationSettlement {
+                memory_id,
+                revision,
+                ..
+            } = entry.origin()
+            {
+                if MetadataDb::question_publication_pending(&proof, memory_id, revision)
+                    .map_err(refused)?
+                {
+                    return Err(unproven_derivation(identity, lsn));
+                }
+                continue;
+            }
+            let Some(body) = entry.body() else {
+                return Err(unproven_derivation(identity, lsn));
+            };
             let subject = entry.subject().map(SubjectId::from_bytes);
             if withdrawn.as_ref().is_some_and(|withdrawn| withdrawn[index])
-                && matches!(entry.body(), SpaceDerivationBody::AssertionSet(_))
+                && matches!(body, SpaceDerivationBody::AssertionSet(_))
             {
                 match SpaceDerivation::verify_withdrawn_wal_entry(
                     &proof,
@@ -1355,7 +1406,7 @@ impl ReplayGeneration {
                             identity,
                             derivation.origin(),
                             lsn,
-                            entry.body(),
+                            body,
                         )? {
                             return Err(unproven_derivation(identity, lsn));
                         }
@@ -1385,26 +1436,22 @@ impl ReplayGeneration {
         let txn = self.db.statement_write_txn().map_err(unavailable)?;
         self.pin
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
-        if withdrawn.is_some() {
-            // A committed batch retains its member positions. Authored entries
-            // must also match the body digest from their exact-repeat receipt.
-            for derivation in derivations
-                .iter()
-                .filter(|entry| entry.authored_graph().is_some())
-            {
-                let applied =
-                    apply_space_derivation_in_txn(&txn, derivation, keys, lsn).map_err(refused)?;
-                if !matches!(
-                    applied.outcome(),
-                    brain_metadata::SpaceDerivationOutcome::ExactRepeat(receipt)
-                        if receipt.lsn() == lsn
-                ) {
-                    return Err(unproven_derivation(identity, lsn));
-                }
+        // A committed batch retains its member positions. Authored entries
+        // must also match the body digest from their exact-repeat receipt.
+        for derivation in derivations
+            .iter()
+            .filter(|entry| entry.authored_graph().is_some())
+        {
+            let applied =
+                apply_space_derivation_in_txn(&txn, derivation, keys, lsn).map_err(refused)?;
+            if !matches!(
+                applied.outcome(),
+                brain_metadata::SpaceDerivationOutcome::ExactRepeat(receipt)
+                    if receipt.lsn() == lsn
+            ) {
+                return Err(unproven_derivation(identity, lsn));
             }
-            return Ok(erased);
         }
-        commit_space_derivations(txn, &derivations, keys, lsn).map_err(refused)?;
         Ok(erased)
     }
 
@@ -1422,8 +1469,9 @@ impl ReplayGeneration {
         let sources = txn.open_table(MEMORIES_TABLE).map_err(unavailable)?;
         let mut candidates = Vec::with_capacity(record.entries().len());
         for entry in record.entries() {
-            let origin = derivation_origin(entry.origin());
-            let DerivationOrigin::Extraction { memory_id: memory } = origin else {
+            let (Some(origin @ DerivationOrigin::Extraction { memory_id: memory }), Some(body)) =
+                (derivation_origin(entry.origin()), entry.body())
+            else {
                 candidates.push(None);
                 continue;
             };
@@ -1441,14 +1489,7 @@ impl ReplayGeneration {
                 {
                     None
                 }
-                _ => withdrawn_receipt_lsn(
-                    &txn,
-                    identity,
-                    origin,
-                    entry.body(),
-                    source.as_ref(),
-                    lsn,
-                )?,
+                _ => withdrawn_receipt_lsn(&txn, identity, origin, body, source.as_ref(), lsn)?,
             };
             let candidate = receipt_lsn.map(|receipt_lsn| WithdrawalCandidate {
                 memory,
@@ -1536,7 +1577,7 @@ impl ReplayGeneration {
 
     /// A derivation record inside a pending repair must already hold every
     /// entry's receipt at the record's LSN, and each extraction origin's queue
-    /// row must be settled.
+    /// row must be settled. A publication settlement may have been superseded.
     fn verify_derivation(
         &self,
         lsn: Lsn,
@@ -1545,9 +1586,27 @@ impl ReplayGeneration {
         let identity = self.pin.identity();
         let txn = self.db.read_txn().map_err(unavailable)?;
         for entry in record.entries() {
-            let origin = derivation_origin(entry.origin());
-            let body = entry.body();
-            if !derivation_committed(&txn, identity, origin, lsn, body)? {
+            let committed = match (derivation_origin(entry.origin()), entry.body()) {
+                (Some(origin), Some(body)) => {
+                    derivation_committed(&txn, identity, origin, lsn, body)?
+                }
+                (None, _) => {
+                    let SpaceDerivationOrigin::QuestionPublicationSettlement {
+                        memory_id,
+                        revision,
+                        ..
+                    } = entry.origin()
+                    else {
+                        unreachable!(
+                            "only question publication settlements have no derivation origin"
+                        )
+                    };
+                    !MetadataDb::question_publication_pending(&txn, memory_id, revision)
+                        .map_err(|error| derivation_refusal(identity, lsn, error))?
+                }
+                (Some(_), None) => false,
+            };
+            if !committed {
                 return Err(unproven_derivation(identity, lsn));
             }
         }
@@ -1776,7 +1835,7 @@ impl ReplayGeneration {
         let txn = self.db.write_txn().map_err(unavailable)?;
         self.pin
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
-        commit_space_link(txn, &batch, lsn).map_err(refused)?;
+        commit_space_link(txn, &batch, lsn, self.db.history_retention()).map_err(refused)?;
         Ok(())
     }
 
@@ -1896,7 +1955,26 @@ impl ReplayGeneration {
         } else {
             None
         };
-        match keys.as_ref() {
+        let keys: Option<&dyn SubjectDataKeys> = if transaction.members().iter().any(|member| {
+            matches!(
+                member.payload(),
+                SpaceTransactionOperationPayload::Restore(_)
+            )
+        }) {
+            if self.entity_keys.is_none() {
+                let keys = self
+                    .custody
+                    .read_keys(self.pin.identity(), self.binding, self.read_keys)
+                    .map_err(scope)?;
+                self.entity_keys = Some(keys);
+            }
+            self.entity_keys
+                .as_ref()
+                .map(|keys| keys as &dyn SubjectDataKeys)
+        } else {
+            keys.as_ref().map(|keys| keys as &dyn SubjectDataKeys)
+        };
+        match keys {
             Some(keys) => {
                 let analyzer = ProcessLexicalAnalyzer;
                 let lexical = LexicalIndexing::new(&analyzer, keys);
@@ -2078,6 +2156,24 @@ fn withdrawn_receipt_lsn(
     }
 }
 
+/// The derivation origin a graph or assertion entry applies under; a question
+/// publication settlement has none.
+fn derivation_origin(origin: SpaceDerivationOrigin) -> Option<DerivationOrigin> {
+    match origin {
+        SpaceDerivationOrigin::Extraction { memory_id } => {
+            Some(DerivationOrigin::Extraction { memory_id })
+        }
+        SpaceDerivationOrigin::Request {
+            request_id,
+            request_hash,
+        } => Some(DerivationOrigin::Request {
+            request_id,
+            request_digest: request_hash,
+        }),
+        SpaceDerivationOrigin::QuestionPublicationSettlement { .. } => None,
+    }
+}
+
 fn unproven_derivation(identity: SpaceIdentity, lsn: Lsn) -> MetadataSinkError {
     scope(format!(
         "pending repair requires exact committed derivation evidence in generation {} at lsn {}",
@@ -2126,21 +2222,6 @@ fn derivation_committed(
         return Ok(failure == Some(lsn));
     }
     Ok(false)
-}
-
-fn derivation_origin(origin: SpaceDerivationOrigin) -> DerivationOrigin {
-    match origin {
-        SpaceDerivationOrigin::Extraction { memory_id } => {
-            DerivationOrigin::Extraction { memory_id }
-        }
-        SpaceDerivationOrigin::Request {
-            request_id,
-            request_hash,
-        } => DerivationOrigin::Request {
-            request_id,
-            request_digest: request_hash,
-        },
-    }
 }
 
 /// Storage faults are transient. A record the generation cannot apply as
@@ -2367,14 +2448,17 @@ fn unproven(kind: &str, identity: brain_storage::SpaceIdentity, lsn: Lsn) -> Met
     ))
 }
 
-/// Storage faults are transient. A batch the generation cannot apply as
-/// written (a conflicting repeat, an unreadable receipt or edge key) is
-/// corruption. A batch invalid for this owner does not belong to it.
+/// Storage faults are transient. Conflicting repeats, unreadable receipts or
+/// edge keys, invalid link counts, dangling count evidence, and count rebuild
+/// refusals are corruption. Invalid batches and missing LSNs are scope mismatches.
 fn link_refusal(
     identity: brain_storage::SpaceIdentity,
     lsn: Lsn,
     error: SpaceLinkError,
 ) -> MetadataSinkError {
+    use brain_metadata::tables::edge::{EdgeOpError, ScopedEdgeError};
+    use brain_metadata::MemoryCountError;
+
     let detail = format!(
         "space link at lsn {} refused by generation {}: {error}",
         lsn.raw(),
@@ -2384,16 +2468,37 @@ fn link_refusal(
         SpaceLinkError::Table(_)
         | SpaceLinkError::Storage(_)
         | SpaceLinkError::Commit(_)
-        | SpaceLinkError::Edge(
-            brain_metadata::tables::edge::EdgeOpError::Storage(_)
-            | brain_metadata::tables::edge::EdgeOpError::Table(_),
+        | SpaceLinkError::Edge(EdgeOpError::Storage(_) | EdgeOpError::Table(_))
+        | SpaceLinkError::Counts(
+            ScopedEdgeError::Edge(EdgeOpError::Storage(_) | EdgeOpError::Table(_))
+            | ScopedEdgeError::Counts(
+                MemoryCountError::Table(_)
+                | MemoryCountError::Storage(_)
+                | MemoryCountError::Edge(EdgeOpError::Storage(_) | EdgeOpError::Table(_)),
+            ),
         ) => MetadataSinkError::Transient(detail),
         SpaceLinkError::Corruption(
             SpaceLinkCorruption::ConflictingRepeat
             | SpaceLinkCorruption::WrongOwner
-            | SpaceLinkCorruption::ReceiptEncoding,
+            | SpaceLinkCorruption::ReceiptEncoding
+            | SpaceLinkCorruption::Settlement(_),
         )
-        | SpaceLinkError::Edge(_) => MetadataSinkError::Corruption(detail),
+        | SpaceLinkError::Edge(EdgeOpError::KeyDecode(_))
+        | SpaceLinkError::Counts(
+            ScopedEdgeError::WrongSpace
+            | ScopedEdgeError::Edge(EdgeOpError::KeyDecode(_))
+            | ScopedEdgeError::Counts(
+                MemoryCountError::Overflow(_)
+                | MemoryCountError::ForeignGeneration
+                | MemoryCountError::MergeRedirectCycle(_)
+                | MemoryCountError::DanglingEvidence { .. }
+                | MemoryCountError::MissingRebuildBank
+                | MemoryCountError::StaleRebuildCursor
+                | MemoryCountError::RevisionMoved
+                | MemoryCountError::RecordsOwner(_)
+                | MemoryCountError::Edge(EdgeOpError::KeyDecode(_)),
+            ),
+        ) => MetadataSinkError::Corruption(detail),
         SpaceLinkError::Invalid(_) | SpaceLinkError::MissingLsn => {
             MetadataSinkError::ScopeMismatch(detail)
         }
@@ -2486,10 +2591,12 @@ fn custody_unavailable(error: CustodyOpenError) -> MetadataSinkError {
 }
 
 #[cfg(test)]
-pub use tests::with_retired_replay_proof;
+pub use tests::{check_configured_space_grace, with_retired_replay_proof};
 
 #[cfg(test)]
 mod tests {
+    use brain_metadata::{commit_space_derivations, SpaceDerivation};
+
     use std::io::{self, Read, Write as _};
     use std::os::unix::{
         net::{UnixListener, UnixStream},
@@ -3308,7 +3415,10 @@ mod tests {
             session_filter: Some(vec![2]),
             age_bound_unix_nanos: None,
             as_of_record_time_unix_nanos: None,
-            kind_filter: None,
+            kinds: Vec::new(),
+            speaker: None,
+            entity: None,
+            state: brain_protocol::ops::memory::MemoryListStateWire::Current,
             salience_floor: 0.0,
             include_edges: true,
             include_graph: false,
@@ -3355,6 +3465,11 @@ mod tests {
                             cursors: Default::default(),
                             trace: false,
                             memory_id,
+                            section_limit: None,
+                            as_of: None,
+                            include: vec![
+                                brain_protocol::ops::memory::MemoryInspectInclude::Vector,
+                            ],
                             act_as: None,
                         }),
                         caller.clone(),
@@ -3655,6 +3770,11 @@ mod tests {
                             cursors: Default::default(),
                             trace: false,
                             memory_id,
+                            section_limit: None,
+                            as_of: None,
+                            include: vec![
+                                brain_protocol::ops::memory::MemoryInspectInclude::Vector,
+                            ],
                             act_as: None,
                         }),
                         caller.clone(),
@@ -3701,6 +3821,80 @@ mod tests {
             .unwrap_or_else(|_| panic!("{stage}: scoped reads must finish"))
             .unwrap()
             .unwrap_or_else(|error| panic!("{stage}: {error}"));
+    }
+
+    pub fn check_configured_space_grace(
+        assert_resident_grace: impl Fn(
+            &NamespaceStores,
+            CustodyCache,
+            SlotKey,
+            Option<ReconciledSpaceWal>,
+            brain_metadata::cascade::ForgetGrace,
+            HistoryRetention,
+        ),
+    ) {
+        use brain_metadata::cascade::ForgetGrace;
+
+        let fixture = Fixture::new();
+        let payload = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+        let identity = payload.identity();
+        let key = SlotKey::new(fixture.namespace, identity.space()).unwrap();
+        let config: crate::config::MemoryConfig =
+            toml::from_str("forget_grace = 86400\nmax_entries_per_memory = 7").unwrap();
+        let grace = config.forget_grace();
+        let retention = config.history_retention();
+        let shared = Arc::new(crate::shard::configure_shard_metadata(
+            MetadataDb::open(fixture.layout.metadata_db()).unwrap(),
+            grace,
+            retention,
+            None,
+        ));
+        assert_eq!(shared.forget_grace(), grace, "shard metadata");
+        let open_stores = || {
+            NamespaceStores::try_new(Arc::clone(&shared), &fixture.root.path().join("0")).unwrap()
+        };
+        let stores = open_stores();
+        let custody = CustodyCache::new(Some(Arc::clone(&fixture.custody)));
+
+        assert_resident_grace(&stores, custody, key, None, grace, retention);
+        drop(stores);
+
+        kill_with_open_records(&fixture, None);
+        let stores = open_stores();
+        let custody = CustodyCache::new(Some(Arc::clone(&fixture.custody)));
+
+        let mut arena = ArenaFile::open(fixture.layout.arena(), SHARD, 16).unwrap();
+        let (_, _, proof) = ReconciledSpaceWal::reconcile(
+            &mut arena,
+            fixture.layout.clone(),
+            SHARD,
+            &stores,
+            Some(Arc::clone(&fixture.custody)),
+            &Arc::new(crate::shard::quarantine::Quarantine::empty()),
+            REPAIR_CAPACITY,
+        )
+        .unwrap();
+        let (pin, _, _) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        assert!(matches!(
+            pin.open_clean_pinned(CACHE),
+            Err(SpaceRecordsError::RepairRequired)
+        ));
+        assert_resident_grace(&stores, custody, key, Some(proof), grace, retention);
+
+        let replay = SpaceRecovery::new(fixture.custody.clone(), vec![], REPAIR_CAPACITY).unwrap();
+        replay.apply(&stores, Lsn(1), &payload).unwrap();
+        let mut generations = replay.generations.borrow_mut();
+        let owner = generations
+            .get_mut(&key)
+            .expect("replay must open the space");
+        assert_eq!(owner.db.forget_grace(), grace, "WAL replay");
+        assert_ne!(grace, ForgetGrace::DEFAULT);
+        assert_eq!(
+            format!("{:?}", owner.db.history_retention()),
+            format!("{retention:?}"),
+            "WAL replay"
+        );
     }
 
     #[tokio::test]
@@ -4106,6 +4300,9 @@ mod tests {
             cursors: Default::default(),
             trace: false,
             memory_id: fixture.memory().raw(),
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
             act_as: None,
         });
         let first = handle
@@ -6625,7 +6822,7 @@ define predicate met {
             let outcomes = with_generation(&fixture, |_, db, keys| {
                 commit_space_derivations(
                     db.statement_write_txn().unwrap(),
-                    &three(&fixture, &extraction, 0x61, 0x62),
+                    three(&fixture, &extraction, 0x61, 0x62).as_slice(),
                     keys,
                     Lsn(5),
                 )

@@ -38,9 +38,9 @@ use brain_protocol::{
 };
 use brain_storage::wal::{
     payload::{
-        ClaimWriter, SpaceClaim as WalClaim, SpaceClaimPayload, SpaceClaimPayloadError,
-        SpaceDerivationEntry, SpaceDerivationOrigin, SpaceDerivationPayload,
-        SpaceDerivationPayloadError, MAX_DERIVATION_RECORD_BYTES,
+        ClaimWriter, QuestionPublicationSettlementOutcome, SpaceClaim as WalClaim,
+        SpaceClaimPayload, SpaceClaimPayloadError, SpaceDerivationEntry, SpaceDerivationOrigin,
+        SpaceDerivationPayload, SpaceDerivationPayloadError, MAX_DERIVATION_RECORD_BYTES,
     },
     Lsn, WalRecord,
 };
@@ -107,6 +107,19 @@ pub type BatchAnswer = Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortE
 pub struct PendingDerivations {
     record: PendingRecord,
     answers: Vec<MemberAnswer>,
+}
+
+/// A terminal outcome for one question publication.
+pub struct QuestionPublicationWrite {
+    memory: MemoryId,
+    revision: u64,
+    entry: SpaceDerivationEntry,
+}
+
+/// One publication outcome awaiting its WAL disposition.
+pub struct PendingQuestionPublication {
+    request_id: RequestId,
+    payload: SpaceDerivationPayload,
 }
 
 /// Clears the space's hint only when the owner sees no work of that kind.
@@ -312,6 +325,8 @@ impl SpaceOperations {
     }
 
     /// Load at most `limit` queued memories and admit at most one rebuild page.
+    /// The hint clears once extraction, rebuild and question publication work
+    /// are drained.
     pub async fn derivation_inputs(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
@@ -1019,6 +1034,7 @@ impl DerivationBatch {
                         None,
                         SessionId::DEFAULT,
                         DerivationSettlement::Abandoned {
+                            cause: brain_metadata::FailureCause::InvalidData,
                             reason: "memory is no longer active".into(),
                         },
                     )
@@ -1154,10 +1170,110 @@ impl PendingDerivations {
     }
 }
 
+impl QuestionPublicationWrite {
+    pub fn new(
+        memory: MemoryId,
+        revision: u64,
+        outcome: QuestionPublicationSettlementOutcome,
+    ) -> Result<Self, OpError> {
+        let entry =
+            SpaceDerivationEntry::question_publication_settlement(memory, revision, outcome)
+                .map_err(|error| OpError::InvalidRequest(error.to_string()))?;
+        Ok(Self {
+            memory,
+            revision,
+            entry,
+        })
+    }
+
+    pub fn stage(self, ctx: &LaneCtx<'_>) -> Stage<(), PendingQuestionPublication> {
+        self.try_stage(ctx).into()
+    }
+
+    fn try_stage(
+        self,
+        ctx: &LaneCtx<'_>,
+    ) -> Result<Stage<(), PendingQuestionPublication>, StageError> {
+        let pending = ctx.records().with_scoped_snapshot(unavailable, |txn, _| {
+            MetadataDb::question_publication_pending(txn, self.memory, self.revision)
+                .map_err(unavailable)
+        })?;
+        if !pending {
+            return Err(OpError::InvalidRequest(
+                "the question revision is no longer pending".into(),
+            )
+            .into());
+        }
+
+        let payload = SpaceDerivationPayload::new(
+            ctx.identity(),
+            ctx.namespace(),
+            now_unix_nanos()?,
+            vec![self.entry],
+        )
+        .map_err(unavailable)?;
+        let request_id = derivation_request_id(DerivationOrigin::Extraction {
+            memory_id: self.memory,
+        });
+        Ok(Stage::Append {
+            record: payload.wal_record(),
+            pending: PendingQuestionPublication {
+                request_id,
+                payload,
+            },
+        })
+    }
+}
+
+impl PendingQuestionPublication {
+    pub fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Effect, Result<(), OpError>) {
+        let lsn = match outcome {
+            Ok(lsn) => lsn,
+            Err(error) => {
+                return unresolved("question publication settlement", self.request_id, error)
+            }
+        };
+        let committed = ctx.records().commit_with_records(
+            ctx.placement(),
+            |error| error.to_string(),
+            |_, txn| {
+                brain_metadata::commit_space_derivations(txn, &self.payload, ctx.keys(), lsn)
+                    .map_err(|error| error.to_string())
+            },
+        );
+        if let Err(error) = committed {
+            tracing::error!(
+                namespace_id = ctx.namespace().raw(),
+                space_id = %ctx.identity().space().0,
+                wal_lsn = lsn.raw(),
+                %error,
+                "synced question publication settlement needs replay reconciliation"
+            );
+            return apply_failed(self.request_id, lsn);
+        }
+        let cleared = HintClear::of(SpaceWork::Derivation).clear_if_empty(ctx);
+        (
+            Effect::Applied {
+                lsn,
+                lexical: Vec::new(),
+            },
+            cleared.map(|_| ()),
+        )
+    }
+}
+
 impl HintClear {
     /// Clear the observed hint under the space's writer only if its work is
     /// drained. A cleared derivation hint also clears the space's backlog.
-    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<bool, std::convert::Infallible> {
+    pub fn stage(self, ctx: &LaneCtx<'_>) -> Stage<bool, std::convert::Infallible> {
+        Stage::Answer(self.clear_if_empty(ctx))
+    }
+
+    fn clear_if_empty(self, ctx: &LaneCtx<'_>) -> Result<bool, OpError> {
         let observation = ctx.observe_hint(self.kind);
         let cleared = match queue_empty(ctx, self.kind) {
             Ok(true) => ctx.clear_hint(observation),
@@ -1167,14 +1283,23 @@ impl HintClear {
         if self.kind == SpaceWork::Derivation && matches!(cleared, Ok(true)) {
             ctx.clear_backlog();
         }
-        Stage::Answer(cleared)
+        cleared
     }
 }
 
 fn queue_empty(ctx: &LaneCtx<'_>, kind: SpaceWork) -> Result<bool, OpError> {
     let records = ctx.records();
     match kind {
-        SpaceWork::Derivation => derivation_work_pending(ctx).map(|pending| !pending),
+        SpaceWork::Derivation => {
+            if derivation_work_pending(ctx)? {
+                return Ok(false);
+            }
+            records.with_scoped_snapshot(unavailable, |txn, _| {
+                MetadataDb::pending_question_publications(txn, None, 1)
+                    .map(|pending| pending.is_empty())
+                    .map_err(unavailable)
+            })
+        }
         SpaceWork::Links => records.with_scoped_snapshot(unavailable, |txn, _| {
             brain_metadata::link_queue(txn, 1)
                 .map(|queued| queued.is_empty())

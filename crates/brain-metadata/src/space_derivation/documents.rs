@@ -95,7 +95,7 @@ impl DerivedSearchDocument {
 
     pub fn validate(&self) -> Result<(), SpaceDerivationInvalid> {
         require_id(self.id.to_bytes())?;
-        if self.source.raw() == 0 || self.span.start >= self.span.end {
+        if self.source.raw() == 0 || self.span.byte_range().is_empty() {
             return Err(SpaceDerivationInvalid::SourceSpan);
         }
         require_text(&self.text)?;

@@ -14,7 +14,7 @@ use brain_protocol::envelope::{RequestEnvelope, ResponseEnvelope};
 use brain_protocol::ops::assertion_read::{AssertionTimeView, CreatedAtView, CreatedAtZoneView};
 use brain_protocol::ops::memory::{
     EncodeRequest, EncodeResponse, EncodeVectorDirectRequest, MemoryInspectRequest,
-    MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire,
+    MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
 };
 use brain_protocol::{
     ErrorCodeWire, MemoryKindWire, RequestBody, ResponseBody, TxnBeginRequest, TxnCommitRequest,
@@ -184,6 +184,9 @@ async fn read_clocks(
                     memory_id: id,
                     act_as: SPACE.act_as(SUBJECT),
                     trace: true,
+                    section_limit: None,
+                    as_of: None,
+                    include: Vec::new(),
                 }),
                 None,
             )
@@ -214,13 +217,15 @@ async fn read_clocks(
                 limit: 10,
                 cursor: vec![],
                 kinds: vec![],
-                include_tombstoned: false,
-                time_axis: MemoryListTimeAxisWire::Created,
-                from_unix_nanos: 0,
-                to_unix_nanos: 0,
-                salience_min: 0.0,
-                salience_max: 1.0,
-                text_contains: String::new(),
+                q: None,
+                state: Default::default(),
+                pipeline: None,
+                speaker: None,
+                entity: None,
+                session: None,
+                ids: Vec::new(),
+                ingested_from: None,
+                ingested_to: None,
                 act_as: SPACE.act_as(SUBJECT),
             }),
             None,

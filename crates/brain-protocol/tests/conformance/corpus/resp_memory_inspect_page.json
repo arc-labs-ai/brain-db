@@ -179,26 +179,47 @@
         ]
       }
     },
-    "edges": [
-      {
-        "kind": 0,
-        "direction": 0,
-        "peer": 33059591799037110662230,
-        "weight": 1.0,
-        "created_at_unix_nanos": 1700000000000000000,
-        "annotation": null
-      },
-      {
-        "kind": 5,
-        "direction": 1,
-        "peer": 33059591799037110662230,
-        "weight": 0.5,
-        "created_at_unix_nanos": 1700000000000000001,
-        "annotation": "manually asserted"
-      }
+    "links": {
+      "rows": [
+        {
+          "kind": 0,
+          "direction": 0,
+          "peer": 33059591799037110662230,
+          "weight": 1.0,
+          "created_at_unix_nanos": 1700000000000000000,
+          "annotation": null
+        },
+        {
+          "kind": 5,
+          "direction": 1,
+          "peer": 33059591799037110662230,
+          "weight": 0.5,
+          "created_at_unix_nanos": 1700000000000000001,
+          "annotation": "manually asserted"
+        }
+      ],
+      "total": 2,
+      "truncated": false
+    },
+    "questions": {
+      "rows": [
+        {
+          "ordinal": 0,
+          "text": "What does niraj work on?",
+          "source": "hyde"
+        }
+      ],
+      "total": 1,
+      "truncated": false
+    },
+    "pending": [
+      "statements",
+      "entities",
+      "relations",
+      "keywords",
+      "indexing",
+      "exchange"
     ],
-    "edge_total_count": 2,
-    "edges_truncated": false,
     "source_context": {
       "created_at": {
         "value": {

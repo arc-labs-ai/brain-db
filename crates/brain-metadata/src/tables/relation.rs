@@ -99,6 +99,11 @@ pub const RELATION_METADATA_TABLE: TableDefinition<'static, [u8; 16], RelationMe
 pub const RELATION_BY_EVIDENCE_TABLE: TableDefinition<'static, EvidenceKey, ()> =
     TableDefinition::new("relation_by_evidence");
 
+/// Postings keyed by (namespace, space, memory, relation).
+/// A posting exists exactly while the relation is current, untombstoned, and cites the memory.
+pub const CURRENT_RELATIONS_BY_MEMORY: TableDefinition<'static, EvidenceKey, ()> =
+    TableDefinition::new("current_relations_by_memory");
+
 /// `(namespace_id, space_id_bytes, session_id, relation_id)` → `()`.
 ///
 /// Session-anchored listing index. A range scan over

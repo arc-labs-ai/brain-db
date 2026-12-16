@@ -29,8 +29,8 @@ use brain_metadata::{PlacementState, SpacePlacements};
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
-    ErrorCodeWire, MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
-    MemoryListTimeAxisWire, SpaceDeleteRequest, SpaceDeleteResponse,
+    ErrorCodeWire, MemoryListDirWire, MemoryListRequest, MemoryListSortWire, SpaceDeleteRequest,
+    SpaceDeleteResponse,
 };
 use brain_storage::wal::WalRecordKind;
 use brain_storage::{SpaceGenerationPaths, SpaceIdentity};
@@ -138,13 +138,15 @@ fn list_request(space: Space) -> RequestBody {
         limit: 100,
         cursor: Vec::new(),
         kinds: Vec::new(),
-        include_tombstoned: false,
-        time_axis: MemoryListTimeAxisWire::Created,
-        from_unix_nanos: 0,
-        to_unix_nanos: 0,
-        salience_min: 0.0,
-        salience_max: 1.0,
-        text_contains: String::new(),
+        q: None,
+        state: Default::default(),
+        pipeline: None,
+        speaker: None,
+        entity: None,
+        session: None,
+        ids: Vec::new(),
+        ingested_from: None,
+        ingested_to: None,
         act_as: space.act_as(SUBJECT),
     })
 }
@@ -153,7 +155,7 @@ fn list_request(space: Space) -> RequestBody {
 async fn memories(svc: &mut Client, space: Space) -> Vec<u128> {
     match svc.call(list_request(space)).await {
         (_, ResponseBody::MemoryList(page)) => {
-            assert!(page.is_final, "one page lists {space:?}");
+            assert!(page.next_cursor.is_empty(), "one page lists {space:?}");
             page.items.iter().map(|item| item.memory_id).collect()
         }
         (opcode, body) => panic!("MEMORY_LIST {space:?} failed: opcode={opcode} {body:?}"),

@@ -5,6 +5,8 @@
 
 #![cfg(target_os = "linux")]
 
+use brain_core::nodes::source_context::SourceIdentity;
+use brain_core::nodes::{SourceContext, SourceContextParts};
 use brain_metadata::api_keys::bits;
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
@@ -16,10 +18,10 @@ use brain_protocol::envelope::request::{
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
     ActAs, EntityCreateRequest, EvidenceRefWire, Frame, MemoryListDirWire, MemoryListItem,
-    MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire, MemoryListTimeAxisWire,
-    SchemaScope, StatementCreateRequest, StatementKindWire, StatementObjectWire,
-    StatementValueWire,
+    MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire, SchemaScope,
+    StatementCreateRequest, StatementKindWire, StatementObjectWire, StatementValueWire,
 };
+use brain_protocol::{Known, MemoryLifecycleWire};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -84,6 +86,9 @@ async fn round_trip(
     .await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
+    if resp_opcode == Opcode::MemoryListResp.as_u16() {
+        assert_ne!(resp.header.flags_u8() & FLAG_EOS, 0, "one page per call");
+    }
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
         support_harness::operation_response(&resp.payload),
@@ -132,7 +137,7 @@ fn act_as(space: &str) -> Option<ActAs> {
     Some(ActAs {
         namespace: NAMESPACE.to_owned(),
         space: space.to_owned(),
-        subject: String::new(),
+        subject: "memory-list-fixture".into(),
         grant: bits::STANDARD_SPACE,
     })
 }
@@ -161,6 +166,7 @@ async fn create_space(client: &mut TcpStream, stream_id: u32, space: &str) {
     let request = RequestBody::SpaceCreate(SpaceCreateRequest {
         metadata: None,
         act_as: act_as(space),
+        extraction: brain_protocol::ExtractionMode::Enabled,
     });
     let (opcode, body) = round_trip(client, stream_id, request).await;
     match body {
@@ -173,7 +179,24 @@ async fn create_space(client: &mut TcpStream, stream_id: u32, space: &str) {
 
 fn encode_request(space: &str, text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
-        source_context: None,
+        source_context: Some(
+            (&SourceContext::new(
+                SourceContextParts {
+                    created_at: None,
+                    creator: Some(SourceIdentity::new("archivist".into()).unwrap()),
+                    submitter: None,
+                    audience: Vec::new(),
+                    source: None,
+                    attachments: Vec::new(),
+                    lang: None,
+                    region: None,
+                    segments: Vec::new(),
+                },
+                text,
+            )
+            .unwrap())
+                .into(),
+        ),
         text: text.into(),
         session_id: 0,
         txn_id: None,
@@ -245,13 +268,15 @@ fn list_request(space: &str, dir: MemoryListDirWire, limit: u32, cursor: Vec<u8>
         limit,
         cursor,
         kinds: Vec::new(),
-        include_tombstoned: false,
-        time_axis: MemoryListTimeAxisWire::Created,
-        from_unix_nanos: 0,
-        to_unix_nanos: 0,
-        salience_min: 0.0,
-        salience_max: 1.0,
-        text_contains: String::new(),
+        q: None,
+        state: Default::default(),
+        pipeline: None,
+        speaker: None,
+        entity: None,
+        session: None,
+        ids: Vec::new(),
+        ingested_from: None,
+        ingested_to: None,
         act_as: act_as(space),
     })
 }
@@ -266,8 +291,6 @@ async fn list(
 ) -> MemoryListResponseFrame {
     match round_trip(client, stream_id, list_request(space, dir, limit, cursor)).await {
         (opcode, ResponseBody::MemoryList(page)) if opcode == Opcode::MemoryListResp.as_u16() => {
-            assert!(page.is_final);
-            assert_eq!(page.cumulative_count as usize, page.items.len());
             page
         }
         (opcode, body) => panic!("MEMORY_LIST failed: opcode={opcode} body={body:?}"),
@@ -332,7 +355,11 @@ async fn memory_list_pages_the_exact_generation() {
             "the text opens under its payload key"
         );
         assert_eq!(item.space_id, space_id(TARGET));
-        assert_eq!(item.state, 0, "listed memories are active");
+        assert_eq!(
+            item.lifecycle,
+            MemoryLifecycleWire::Current,
+            "listed memories are active"
+        );
     }
     assert!(all
         .items
@@ -391,7 +418,7 @@ async fn memory_list_pages_the_exact_generation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn memory_list_counts_the_generation_claims_of_each_memory() {
+async fn memories_list_row_projection() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore_drain_disabled(data_dir.path()).await;
     let mut svc = service_connection(&server).await;
@@ -435,10 +462,21 @@ async fn memory_list_counts_the_generation_claims_of_each_memory() {
 
     let page = list(&mut svc, 7, TARGET, MemoryListDirWire::Desc, 50, Vec::new()).await;
     assert_eq!(ids(&page.items), [uncited, cited]);
+    for item in &page.items {
+        assert_eq!(item.speaker.as_deref(), Some("archivist"));
+        assert_eq!(item.lifecycle, brain_protocol::MemoryLifecycleWire::Current);
+        assert!(matches!(
+            item.pipeline,
+            brain_protocol::MemoryPipelineWire::Processing { .. }
+        ));
+    }
     let counts: Vec<_> = page
         .items
         .iter()
-        .map(|item| (item.statement_count, item.entity_count, item.relation_count))
+        .map(|item| match item.counts {
+            Known::Exact { value } => (value.statements, value.entities, value.relations),
+            ref unknown => panic!("expected exact graph counts, got {unknown:?}"),
+        })
         .collect();
     // The extractor's queue is left undrained, so no memory mentions an
     // entity or sources a relation yet.
@@ -480,6 +518,123 @@ async fn memory_list_refuses_a_space_that_was_never_created() {
         (encoded.code, &encoded.message)
     );
 
+    drop(svc);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn memories_list_scoped_filters_cursor_and_budget() {
+    let data_dir = tempfile::tempdir().expect("isolated data directory");
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut svc = service_connection(&server).await;
+    create_space(&mut svc, 1, TARGET).await;
+    create_space(&mut svc, 3, SIBLING).await;
+    let mut written = Vec::new();
+    for index in 0..10 {
+        written.push(
+            encode(
+                &mut svc,
+                5 + 2 * index,
+                TARGET,
+                &format!("list fixture entry {index}"),
+            )
+            .await,
+        );
+    }
+    let foreign = encode(&mut svc, 25, SIBLING, "sibling fixture entry").await;
+
+    let RequestBody::MemoryList(mut request) =
+        list_request(TARGET, MemoryListDirWire::Asc, 1, Vec::new())
+    else {
+        unreachable!("list request")
+    };
+    request.ids = vec![written[7], foreign, written[1], written[7]];
+    let (_, first) = round_trip(&mut svc, 27, RequestBody::MemoryList(request.clone())).await;
+    let ResponseBody::MemoryList(first) = first else {
+        panic!("{first:?}")
+    };
+    assert_eq!(ids(&first.items), [written[1]]);
+    assert!(!first.next_cursor.is_empty());
+    let mut foreign_request = request.clone();
+    foreign_request.act_as = act_as(SIBLING);
+    foreign_request.cursor = first.next_cursor.clone();
+    let (opcode, _) = round_trip(&mut svc, 29, RequestBody::MemoryList(foreign_request)).await;
+    assert_eq!(opcode, Opcode::Error.as_u16());
+
+    request.ids = vec![written[1], written[7], foreign];
+    request.cursor = first.next_cursor;
+    let (_, second) = round_trip(&mut svc, 31, RequestBody::MemoryList(request.clone())).await;
+    let ResponseBody::MemoryList(second) = second else {
+        panic!("{second:?}")
+    };
+    assert_eq!(ids(&second.items), [written[7]]);
+    assert!(second.next_cursor.is_empty());
+
+    request.cursor.clear();
+    request.ingested_from = Some(2);
+    request.ingested_to = Some(1);
+    let (opcode, _) = round_trip(&mut svc, 33, RequestBody::MemoryList(request)).await;
+    assert_eq!(opcode, Opcode::Error.as_u16());
+
+    drop(svc);
+    server.stop().await;
+}
+
+pub async fn check_configured_memory_list_budget() {
+    let data_dir = tempfile::tempdir().expect("isolated data directory");
+    let server = support_harness::start_with_real_keystore_from_config(
+        data_dir.path(),
+        support_harness::stub_dispatcher(),
+        |cfg| {
+            cfg.memory = toml::from_str("list_visit_budget = 3").expect("memory list config");
+        },
+    )
+    .await;
+    let mut svc = service_connection(&server).await;
+    create_space(&mut svc, 1, TARGET).await;
+    let RequestBody::MemoryList(mut request) =
+        list_request(TARGET, MemoryListDirWire::Asc, 50, Vec::new())
+    else {
+        unreachable!("list request")
+    };
+    request.session = Some(u64::MAX);
+
+    let mut boundaries = Vec::new();
+    for index in 0..20 {
+        encode(
+            &mut svc,
+            3 + 2 * index,
+            TARGET,
+            &format!("visit budget fixture {index}"),
+        )
+        .await;
+        if index == 9 || index == 19 {
+            let baseline = list(
+                &mut svc,
+                101 + 4 * index,
+                TARGET,
+                MemoryListDirWire::Asc,
+                50,
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(baseline.items.len(), 3);
+            let (_, sparse) = round_trip(
+                &mut svc,
+                103 + 4 * index,
+                RequestBody::MemoryList(request.clone()),
+            )
+            .await;
+            let ResponseBody::MemoryList(sparse) = sparse else {
+                panic!("{sparse:?}")
+            };
+            assert!(sparse.items.is_empty());
+            assert!(!sparse.next_cursor.is_empty());
+            assert_eq!(sparse.scanned_through, Some(baseline.items[2].ingested_at));
+            boundaries.push(sparse.scanned_through);
+        }
+    }
+    assert_eq!(boundaries[0], boundaries[1]);
     drop(svc);
     server.stop().await;
 }

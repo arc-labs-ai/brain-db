@@ -1338,6 +1338,7 @@ mod linux_main {
         let statement_vectors =
             crate::config::StatementVectorDeployment::resolve(&cfg.statement_vectors, machine);
         statement_vectors.log_boot();
+        cfg.memory.log_boot();
         let base_resident: Vec<Arc<dyn brain_metadata::ResidentStatementIndexMaintainer>> =
             Vec::new();
         let max_resident = brain_core::bounds::space_registry_bounds(

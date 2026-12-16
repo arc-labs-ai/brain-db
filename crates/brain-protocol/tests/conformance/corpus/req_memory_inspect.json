@@ -1,6 +1,10 @@
 {
   "envelope": {},
   "body": {
-    "memory_id": 33059591799037110662230
+    "memory_id": 33059591799037110662230,
+    "section_limit": 50,
+    "include": [
+      "vector"
+    ]
   }
 }

@@ -205,6 +205,7 @@ fn read(fix: &Fixture, body: RequestBody) -> Result<ResponseBody, OpError> {
     NativeSpaceRead::prepare(&fix.caller(bits::FULL), body)?.read(
         &fix.records.begin_read().unwrap(),
         fix.scope(),
+        fix.identity,
         &fixture_entity_keys(),
     )
 }

@@ -85,6 +85,13 @@ pub enum RequestBody {
     Unlink(UnlinkRequest),
     MemoryList(MemoryListRequest),
     MemoryInspect(MemoryInspectRequest),
+    MemoryGet(MemoryGetRequest),
+    MemorySimilar(MemorySimilarRequest),
+    MemoryHistory(MemoryHistoryRequest),
+    MemoryRelated(MemoryRelatedRequest),
+    MemorySupersede(MemorySupersedeRequest),
+    Restore(RestoreRequest),
+    Reextract(ReextractRequest),
     MemoryFeedback(MemoryFeedbackRequest),
     GraphFetch(GraphFetchRequest),
     Subscribe(SubscribeRequest),
@@ -164,6 +171,7 @@ pub enum RequestBody {
     SpaceDelete(SpaceDeleteRequest),
     SessionCreate(SessionCreateRequest),
     SessionList(SessionListRequest),
+    SessionGet(SessionGetRequest),
     SessionDelete(SessionDeleteRequest),
 
     // A tenant's own LLM provider key, which the model derivation stages
@@ -197,6 +205,13 @@ impl RequestBody {
             Self::Unlink(_) => Opcode::UnlinkReq,
             Self::MemoryList(_) => Opcode::MemoryListReq,
             Self::MemoryInspect(_) => Opcode::MemoryInspectReq,
+            Self::MemoryGet(_) => Opcode::MemoryGetReq,
+            Self::MemorySimilar(_) => Opcode::MemorySimilarReq,
+            Self::MemoryHistory(_) => Opcode::MemoryHistoryReq,
+            Self::MemoryRelated(_) => Opcode::MemoryRelatedReq,
+            Self::MemorySupersede(_) => Opcode::MemorySupersedeReq,
+            Self::Restore(_) => Opcode::RestoreReq,
+            Self::Reextract(_) => Opcode::ReextractReq,
             Self::MemoryFeedback(_) => Opcode::MemoryFeedbackReq,
             Self::GraphFetch(_) => Opcode::GraphFetchReq,
             Self::Subscribe(_) => Opcode::SubscribeReq,
@@ -258,6 +273,7 @@ impl RequestBody {
             Self::SpaceDelete(_) => Opcode::SpaceDeleteReq,
             Self::SessionCreate(_) => Opcode::SessionCreateReq,
             Self::SessionList(_) => Opcode::SessionListReq,
+            Self::SessionGet(_) => Opcode::SessionGetReq,
             Self::SessionDelete(_) => Opcode::SessionDeleteReq,
             Self::LlmCredentialPut(_) => Opcode::LlmCredentialPutReq,
             Self::LlmCredentialGet(_) => Opcode::LlmCredentialGetReq,
@@ -280,6 +296,10 @@ impl RequestBody {
             | Self::Reason(_)
             | Self::MemoryList(_)
             | Self::MemoryInspect(_)
+            | Self::MemoryGet(_)
+            | Self::MemorySimilar(_)
+            | Self::MemoryHistory(_)
+            | Self::MemoryRelated(_)
             | Self::GraphFetch(_)
             | Self::GetCapabilities(_)
             | Self::AdminListMergeProposals(_)
@@ -306,6 +326,7 @@ impl RequestBody {
             | Self::SpaceStatus(_)
             | Self::ReceiptLookup(_)
             | Self::SessionList(_)
+            | Self::SessionGet(_)
             | Self::LlmCredentialGet(_)
             | Self::LlmCredentialVerify(_)
             | Self::EmbedCredentialGet(_) => true,
@@ -339,6 +360,13 @@ impl RequestBody {
             Self::Unlink(r) => write_cbor(r, buffer),
             Self::MemoryList(r) => write_cbor(r, buffer),
             Self::MemoryInspect(r) => write_cbor(r, buffer),
+            Self::MemoryGet(r) => write_cbor(r, buffer),
+            Self::MemorySimilar(r) => write_cbor(r, buffer),
+            Self::MemoryHistory(r) => write_cbor(r, buffer),
+            Self::MemoryRelated(r) => write_cbor(r, buffer),
+            Self::MemorySupersede(r) => write_cbor(r, buffer),
+            Self::Restore(r) => write_cbor(r, buffer),
+            Self::Reextract(r) => write_cbor(r, buffer),
             Self::MemoryFeedback(r) => write_cbor(r, buffer),
             Self::GraphFetch(r) => write_cbor(r, buffer),
             Self::Subscribe(r) => write_cbor(r, buffer),
@@ -400,6 +428,7 @@ impl RequestBody {
             Self::SpaceDelete(r) => write_cbor(r, buffer),
             Self::SessionCreate(r) => write_cbor(r, buffer),
             Self::SessionList(r) => write_cbor(r, buffer),
+            Self::SessionGet(r) => write_cbor(r, buffer),
             Self::SessionDelete(r) => write_cbor(r, buffer),
             Self::LlmCredentialPut(r) => write_cbor(r, buffer),
             Self::LlmCredentialGet(r) => write_cbor(r, buffer),
@@ -436,6 +465,13 @@ impl RequestBody {
             Opcode::UnlinkReq => Self::Unlink(from_cbor_bytes(bytes)?),
             Opcode::MemoryListReq => Self::MemoryList(from_cbor_bytes(bytes)?),
             Opcode::MemoryInspectReq => Self::MemoryInspect(from_cbor_bytes(bytes)?),
+            Opcode::MemoryGetReq => Self::MemoryGet(from_cbor_bytes(bytes)?),
+            Opcode::MemorySimilarReq => Self::MemorySimilar(from_cbor_bytes(bytes)?),
+            Opcode::MemoryHistoryReq => Self::MemoryHistory(from_cbor_bytes(bytes)?),
+            Opcode::MemoryRelatedReq => Self::MemoryRelated(from_cbor_bytes(bytes)?),
+            Opcode::MemorySupersedeReq => Self::MemorySupersede(from_cbor_bytes(bytes)?),
+            Opcode::RestoreReq => Self::Restore(from_cbor_bytes(bytes)?),
+            Opcode::ReextractReq => Self::Reextract(from_cbor_bytes(bytes)?),
             Opcode::MemoryFeedbackReq => Self::MemoryFeedback(from_cbor_bytes(bytes)?),
             Opcode::GraphFetchReq => Self::GraphFetch(from_cbor_bytes(bytes)?),
             Opcode::SubscribeReq => Self::Subscribe(from_cbor_bytes(bytes)?),
@@ -505,6 +541,7 @@ impl RequestBody {
             Opcode::SpaceDeleteReq => Self::SpaceDelete(from_cbor_bytes(bytes)?),
             Opcode::SessionCreateReq => Self::SessionCreate(from_cbor_bytes(bytes)?),
             Opcode::SessionListReq => Self::SessionList(from_cbor_bytes(bytes)?),
+            Opcode::SessionGetReq => Self::SessionGet(from_cbor_bytes(bytes)?),
             Opcode::SessionDeleteReq => Self::SessionDelete(from_cbor_bytes(bytes)?),
             Opcode::LlmCredentialPutReq => Self::LlmCredentialPut(from_cbor_bytes(bytes)?),
             Opcode::LlmCredentialGetReq => Self::LlmCredentialGet(from_cbor_bytes(bytes)?),
@@ -575,6 +612,13 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         RequestBody::Unlink(r) => r.act_as.as_ref(),
         RequestBody::MemoryList(r) => r.act_as.as_ref(),
         RequestBody::MemoryInspect(r) => r.act_as.as_ref(),
+        RequestBody::MemoryGet(r) => r.act_as.as_ref(),
+        RequestBody::MemorySimilar(r) => r.act_as.as_ref(),
+        RequestBody::MemoryHistory(r) => r.act_as.as_ref(),
+        RequestBody::MemoryRelated(r) => r.act_as.as_ref(),
+        RequestBody::MemorySupersede(r) => r.act_as.as_ref(),
+        RequestBody::Restore(r) => r.act_as.as_ref(),
+        RequestBody::Reextract(r) => r.act_as.as_ref(),
         RequestBody::MemoryFeedback(r) => r.act_as(),
         RequestBody::GraphFetch(r) => r.act_as.as_ref(),
         RequestBody::EntityCreate(r) => r.act_as.as_ref(),
@@ -599,6 +643,7 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         RequestBody::SpaceDelete(r) => r.act_as.as_ref(),
         RequestBody::SessionCreate(r) => r.act_as.as_ref(),
         RequestBody::SessionList(r) => r.act_as.as_ref(),
+        RequestBody::SessionGet(r) => r.act_as.as_ref(),
         RequestBody::SessionDelete(r) => r.act_as.as_ref(),
         RequestBody::LlmCredentialPut(r) => r.act_as.as_ref(),
         RequestBody::LlmCredentialGet(r) => r.act_as.as_ref(),
@@ -878,7 +923,10 @@ mod tests {
             session_filter: Some(vec![1_u64, 2_u64]),
             age_bound_unix_nanos: Some(1_700_000_000_000_000_000),
             as_of_record_time_unix_nanos: Some(1_710_000_000_000_000_000),
-            kind_filter: Some(vec![MemoryKindWire::Episodic, MemoryKindWire::Semantic]),
+            kinds: vec![MemoryKindWire::Episodic, MemoryKindWire::Semantic],
+            speaker: Some("Alice".into()),
+            entity: Some(sample_uuid(9)),
+            state: MemoryListStateWire::Forgotten,
             salience_floor: 0.1,
             include_edges: true,
             include_graph: false,
@@ -1264,7 +1312,10 @@ mod tests {
             session_filter: None,
             age_bound_unix_nanos: None,
             as_of_record_time_unix_nanos: None,
-            kind_filter: None,
+            kinds: Vec::new(),
+            speaker: None,
+            entity: None,
+            state: Default::default(),
             salience_floor: 0.0,
             include_edges: false,
             include_graph: false,

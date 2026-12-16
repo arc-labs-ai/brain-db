@@ -27,6 +27,7 @@
 //! shape readable with empty properties. Shape reads, listings and
 //! traversal leave properties sealed.
 
+use crate::space_history::HistoryRelation;
 use crate::space_stats::GraphRowTable;
 use brain_core::nodes::assertion_derivation::{AssertionId, DerivationGeneration, DerivationKey};
 use brain_core::nodes::relation::{
@@ -49,10 +50,11 @@ use crate::tables::entity_mention::{MentionKeyError, SubjectDataKeys};
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::relation::{
     metadata_from_relation, relation_from_metadata, relation_with_properties, RelationAttribution,
-    RelationMetadata, RelationPropertyError, RELATIONS_BY_SESSION_TABLE,
-    RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE,
+    RelationMetadata, RelationPropertyError, CURRENT_RELATIONS_BY_MEMORY,
+    RELATIONS_BY_SESSION_TABLE, RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE,
 };
 use crate::tables::scope::RowScope;
+use crate::tables::space::{space_key, SPACES_TABLE};
 
 // ---------------------------------------------------------------------------
 // Errors.
@@ -927,6 +929,101 @@ pub fn relations_with_evidence(
     Ok(out)
 }
 
+/// Remove every current-relation posting owned by this space, orphans included.
+pub fn purge_current_relations_by_memory(
+    txn: &WriteTransaction,
+    scope: RowScope,
+) -> Result<(), redb::TableError> {
+    let ns = scope.namespace_id;
+    let space = scope.space_id_bytes;
+    let first = [0; 16];
+    let last = [u8::MAX; 16];
+    let mut members = txn.open_table(CURRENT_RELATIONS_BY_MEMORY)?;
+    for entry in members.extract_if(
+        (ns, space, first, first)..=(ns, space, last, last),
+        |_, _| true,
+    )? {
+        entry?;
+    }
+    Ok(())
+}
+
+/// Bounded page of current relation IDs and the stored total for the memory.
+pub struct CurrentRelationsPage {
+    ids: Vec<RelationId>,
+    total: u64,
+    #[cfg(test)]
+    visited: usize,
+}
+
+impl CurrentRelationsPage {
+    pub fn ids(&self) -> &[RelationId] {
+        &self.ids
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+}
+
+/// Seek current relation IDs for a memory in its pinned records snapshot.
+/// IDs are ordered by their stored bytes. The total comes from the count bank.
+pub fn current_relations_for_memory(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    identity: brain_storage::SpaceIdentity,
+    memory: MemoryId,
+    limit: usize,
+) -> Result<CurrentRelationsPage, RelationOpError> {
+    if scope.space() != identity.space()
+        || rtxn
+            .open_table(SPACES_TABLE)?
+            .get(space_key(scope.namespace_id, scope.space_id_bytes))?
+            .is_none()
+    {
+        return Err(RelationOpError::InvalidArgument("space not found"));
+    }
+
+    let mut page = CurrentRelationsPage {
+        ids: Vec::new(),
+        total: 0,
+        #[cfg(test)]
+        visited: 0,
+    };
+    // A missing table means no relation has ever been written to this store.
+    let members = match rtxn.open_table(CURRENT_RELATIONS_BY_MEMORY) {
+        Ok(members) => members,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(page),
+        Err(error) => return Err(error.into()),
+    };
+    page.total = crate::tables::read_memory_counts(rtxn, scope, identity, identity, memory)
+        .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?
+        .relations();
+
+    if limit > 0 {
+        let key = |id| {
+            (
+                scope.namespace_id,
+                scope.space_id_bytes,
+                memory.to_be_bytes(),
+                id,
+            )
+        };
+        for entry in members
+            .range(key([0; 16])..=key([u8::MAX; 16]))?
+            .take(limit)
+        {
+            #[cfg(test)]
+            {
+                page.visited += 1;
+            }
+            let (key, _) = entry?;
+            page.ids.push(RelationId::from(key.value().3));
+        }
+    }
+    Ok(page)
+}
+
 // ---------------------------------------------------------------------------
 // Write paths.
 // ---------------------------------------------------------------------------
@@ -960,6 +1057,19 @@ pub fn relation_create(
     r: &Relation,
     now_unix_nanos: u64,
 ) -> Result<RelationId, RelationOpError> {
+    relation_create_with_supersession(wtxn, scope, attribution, session, r, now_unix_nanos)
+        .map(|(id, _)| id)
+}
+
+/// Creates a relation and returns any cardinality predecessor's before image and evidence.
+pub fn relation_create_with_supersession(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    attribution: &RelationAttribution<'_>,
+    session: brain_core::SessionId,
+    r: &Relation,
+    now_unix_nanos: u64,
+) -> Result<(RelationId, Option<RelationPredecessor>), RelationOpError> {
     if r.confidence.is_nan() || !(0.0..=1.0).contains(&r.confidence) {
         return Err(RelationOpError::InvalidArgument(
             "confidence must be in [0, 1] and not NaN",
@@ -1043,7 +1153,7 @@ pub fn relation_create(
         // row's enumeration rather than producing a second row. Its
         // properties are the first contributor's and are not re-sealed.
         attribute(wtxn, scope, existing, attribution)?;
-        return Ok(existing);
+        return Ok((existing, None));
     }
 
     let conflicting = find_cardinality_conflicts(wtxn, scope, &to_insert, cardinality)?;
@@ -1057,7 +1167,7 @@ pub fn relation_create(
                 &to_insert,
                 now_unix_nanos,
             )?;
-            Ok(to_insert.id)
+            Ok((to_insert.id, None))
         }
         1 => supersede_relation(
             wtxn,
@@ -1068,7 +1178,8 @@ pub fn relation_create(
             &to_insert,
             now_unix_nanos,
             Supersession::Cardinality,
-        ),
+        )
+        .map(|(id, before)| (id, Some(before))),
         _ => Err(RelationOpError::CardinalityViolation {
             variant: cardinality,
             conflicting: conflicting.len(),
@@ -1107,6 +1218,18 @@ pub fn relation_supersede(
         now_unix_nanos,
         Supersession::Explicit,
     )
+    .map(|(id, _)| id)
+}
+
+pub struct RelationPredecessor {
+    before: HistoryRelation,
+    evidence: Vec<[u8; 16]>,
+}
+
+impl RelationPredecessor {
+    pub fn into_parts(self) -> (HistoryRelation, Vec<[u8; 16]>) {
+        (self.before, self.evidence)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1125,7 +1248,7 @@ fn supersede_relation(
     new_relation: &Relation,
     now_unix_nanos: u64,
     supersession: Supersession,
-) -> Result<RelationId, RelationOpError> {
+) -> Result<(RelationId, RelationPredecessor), RelationOpError> {
     if new_relation.confidence.is_nan() || !(0.0..=1.0).contains(&new_relation.confidence) {
         return Err(RelationOpError::InvalidArgument(
             "confidence must be in [0, 1] and not NaN",
@@ -1199,6 +1322,7 @@ fn supersede_relation(
             canonical_pair(new_to_insert.from_entity, new_to_insert.to_entity);
     }
 
+    let before = relation_before_image(old_id, &old)?;
     old.superseded_by_bytes = Some(new_to_insert.id.to_bytes());
     if old.valid_to_unix_nanos.is_none() {
         old.valid_to_unix_nanos = Some(new_to_insert.extracted_at_unix_nanos);
@@ -1218,7 +1342,33 @@ fn supersede_relation(
         &new_to_insert,
         now_unix_nanos,
     )?;
-    Ok(new_to_insert.id)
+    Ok((
+        new_to_insert.id,
+        RelationPredecessor {
+            before,
+            evidence: old.evidence_inline,
+        },
+    ))
+}
+
+/// Read the structural history image from a relation row held by the writer.
+pub fn relation_before_image(
+    id: RelationId,
+    row: &RelationMetadata,
+) -> Result<HistoryRelation, RelationOpError> {
+    Ok(HistoryRelation {
+        id: id.to_bytes(),
+        source: row
+            .source_node()
+            .map_err(|_| RelationOpError::EndpointMismatch)?,
+        target: row
+            .target_node()
+            .map_err(|_| RelationOpError::EndpointMismatch)?,
+        relation_type_id: row.relation_type_id,
+        valid_from: row.valid_from_unix_nanos,
+        valid_to: row.valid_to_unix_nanos,
+        superseded_by: row.superseded_by_bytes,
+    })
 }
 
 /// Soft delete. Flips the sidecar `tombstoned` + `is_current` bits.
@@ -1540,9 +1690,10 @@ fn collect_typed_conflicts(
         if candidate == relation.id {
             continue;
         }
-        let Some(meta) = sidecar.get(&key.disambiguator)?.map(|g| g.value()) else {
-            continue;
-        };
+        let meta = sidecar
+            .get(&key.disambiguator)?
+            .ok_or(RelationOpError::NotFound(candidate))?
+            .value();
         // Cardinality conflicts are scoped: an `acme` relation must not
         // be superseded by (or block) a `globex` one. The shared edge
         // table can surface a foreign-tenant edge; the sidecar scope is
@@ -1598,6 +1749,7 @@ fn insert_new_relation(
     r: &Relation,
     now_unix_nanos: u64,
 ) -> Result<(), RelationOpError> {
+    // Typed entity edges have no memory link count contribution.
     // Edge row(s). Symmetric typed relations write the mirror
     // explicitly here — `edge::link`'s auto-mirror is reserved for
     // substrate `Builtin` kinds. Mirroring at the relation layer
@@ -3527,6 +3679,206 @@ mod tests {
         let out = relation_list_from(&rtxn, test_scope(), a, &filter).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].relation_type, t1);
+    }
+
+    #[test]
+    fn memories_relation_current_membership_bounded() {
+        use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+        use crate::tables::space::SpaceMetadata;
+        use brain_core::{MemoryKind, NamespaceId, TrustTier};
+        use brain_storage::{NamespaceUuid, SpaceIdentity};
+
+        let (_dir, mut db) = open_db();
+        let scope = test_scope();
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::from_bytes([2; 16]),
+            scope.space(),
+            uuid::Uuid::from_bytes([3; 16]),
+        )
+        .unwrap();
+        let from = make_entity(&mut db, "membership-source");
+        let ty = intern_type(&mut db, "membership_edge", Cardinality::ManyToMany, false);
+        let memory = MemoryId::from_raw(41);
+        let other_memory = MemoryId::from_raw(42);
+        let session = brain_core::SessionId::DEFAULT;
+
+        let wtxn = db.write_txn().unwrap();
+        let mut owner = [4; 64];
+        owner[..16].copy_from_slice(&[2; 16]);
+        owner[16..32].copy_from_slice(&scope.space_id_bytes);
+        owner[32..48].copy_from_slice(&[3; 16]);
+        wtxn.open_table(crate::db::SPACE_RECORDS_OWNER_TABLE)
+            .unwrap()
+            .insert("generation", owner.as_slice())
+            .unwrap();
+        wtxn.open_table(SPACES_TABLE)
+            .unwrap()
+            .insert(
+                space_key(scope.namespace_id, scope.space_id_bytes),
+                SpaceMetadata::new(1, String::new(), None),
+            )
+            .unwrap();
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            for slot in 1..=10 {
+                let id = MemoryId::from_raw(u128::from(slot + 40));
+                let row = MemoryMetadata::new_active(
+                    id,
+                    NamespaceId::from(scope.namespace_id),
+                    scope.space(),
+                    session,
+                    slot,
+                    1,
+                    None,
+                    TrustTier::Observed,
+                    MemoryKind::Episodic,
+                    [0; 16],
+                    0.5,
+                    0,
+                    1,
+                );
+                memories.insert(id.to_be_bytes(), row).unwrap();
+            }
+        }
+        wtxn.commit().unwrap();
+
+        let assert_page = |db: &crate::MetadataDb, memory: MemoryId, limit, expected_total| {
+            let rtxn = db.read_txn().unwrap();
+            let table = rtxn.open_table(RELATION_METADATA_TABLE).unwrap();
+            let expected: Vec<_> = table
+                .iter()
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .filter_map(|(key, row)| {
+                    let row = row.value();
+                    (row.scope() == scope
+                        && row.is_current()
+                        && !row.is_tombstoned()
+                        && row.evidence_inline.contains(&memory.to_be_bytes()))
+                    .then(|| RelationId::from(key.value()))
+                })
+                .collect();
+            assert_eq!(expected.len(), expected_total);
+            let page = current_relations_for_memory(&rtxn, scope, identity, memory, limit).unwrap();
+            assert_eq!(page.total(), expected_total as u64);
+            let returned = limit.min(expected_total);
+            assert_eq!(page.ids(), &expected[..returned]);
+            assert_eq!(page.visited, returned);
+        };
+
+        assert_page(&db, memory, 2, 0);
+        assert_page(&db, other_memory, 2, 0);
+        let unregistered = RowScope::from_bytes(scope.namespace_id + 1, scope.space_id_bytes);
+        assert!(matches!(
+            current_relations_for_memory(
+                &db.read_txn().unwrap(),
+                unregistered,
+                identity,
+                memory,
+                2
+            ),
+            Err(RelationOpError::InvalidArgument("space not found"))
+        ));
+        let mut created = Vec::new();
+        for index in 1..=20 {
+            let to = make_entity(&mut db, &format!("membership-target-{index}"));
+            let mut row = fresh_rel(ty, from, to, false);
+            row.evidence = vec![memory, memory, other_memory];
+            create_in_session(&mut db, session, &row);
+            created.push((row.id, to));
+            if index == 5 || index == 20 {
+                assert_page(&db, memory, 2, index);
+                assert_page(&db, other_memory, 2, index);
+                assert_page(&db, memory, 25, index);
+                assert_page(&db, other_memory, 25, index);
+            }
+        }
+
+        let (old_id, to) = created[0];
+        let mut replacement = fresh_rel(ty, from, to, false);
+        replacement.evidence = vec![memory];
+        let wtxn = db.write_txn().unwrap();
+        relation_supersede(
+            &wtxn,
+            scope,
+            &RelationAttribution::Unattributed,
+            session,
+            old_id,
+            &replacement,
+            1,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        assert_page(&db, memory, 25, 20);
+        assert_page(&db, other_memory, 25, 19);
+
+        let wtxn = db.write_txn().unwrap();
+        relation_tombstone(&wtxn, replacement.id, 2).unwrap();
+        wtxn.abort().unwrap();
+        assert_page(&db, memory, 25, 20);
+        assert_page(&db, other_memory, 25, 19);
+
+        let wtxn = db.write_txn().unwrap();
+        relation_tombstone(&wtxn, replacement.id, 2).unwrap();
+        wtxn.commit().unwrap();
+        assert_page(&db, memory, 25, 19);
+        assert_page(&db, other_memory, 25, 19);
+        assert_page(&db, memory, 0, 19);
+        assert_page(&db, other_memory, 0, 19);
+
+        let wtxn = db.write_txn().unwrap();
+        wtxn.open_table(RELATION_METADATA_TABLE)
+            .unwrap()
+            .remove_graph_row(&wtxn, &created[1].0.to_bytes())
+            .unwrap();
+        wtxn.commit().unwrap();
+        assert_page(&db, memory, 25, 18);
+        assert_page(&db, other_memory, 25, 18);
+    }
+
+    #[test]
+    fn memories_relation_current_membership_purge_scoped() {
+        let (_dir, db) = open_db();
+        let scope = test_scope();
+        let other_scope = RowScope::from_bytes(scope.namespace_id + 1, scope.space_id_bytes);
+        let key = |scope: RowScope, bytes| (scope.namespace_id, scope.space_id_bytes, bytes, bytes);
+        let first = [0; 16];
+        let last = [u8::MAX; 16];
+        let lower_space = RowScope::from_bytes(scope.namespace_id, first);
+        let upper_space = RowScope::from_bytes(scope.namespace_id, last);
+
+        let wtxn = db.write_txn().unwrap();
+        {
+            let mut table = wtxn.open_table(CURRENT_RELATIONS_BY_MEMORY).unwrap();
+            for owner in [lower_space, scope, upper_space, other_scope] {
+                table.insert(key(owner, first), ()).unwrap();
+                table.insert(key(owner, last), ()).unwrap();
+            }
+        }
+        wtxn.commit().unwrap();
+
+        let wtxn = db.write_txn().unwrap();
+        purge_current_relations_by_memory(&wtxn, scope).unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(CURRENT_RELATIONS_BY_MEMORY).unwrap();
+        let remaining: Vec<_> = table
+            .iter()
+            .unwrap()
+            .map(|entry| entry.unwrap().0.value())
+            .collect();
+        assert_eq!(
+            remaining,
+            [
+                key(lower_space, first),
+                key(lower_space, last),
+                key(upper_space, first),
+                key(upper_space, last),
+                key(other_scope, first),
+                key(other_scope, last),
+            ]
+        );
     }
 
     #[test]

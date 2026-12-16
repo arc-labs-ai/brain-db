@@ -7,6 +7,7 @@
 //! display counts reconciled by a maintenance worker, and records the space's
 //! activity state.
 
+use brain_protocol::ExtractionMode;
 use redb::TableDefinition;
 
 /// The `spaces` registry table. Key is the 20-byte
@@ -72,6 +73,26 @@ impl SpaceActivity {
     }
 }
 
+mod archive {
+    use super::ExtractionMode;
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    #[rkyv(remote = ExtractionMode)]
+    pub enum ExtractionModeDef {
+        Enabled,
+        Disabled,
+    }
+
+    impl From<ExtractionModeDef> for ExtractionMode {
+        fn from(mode: ExtractionModeDef) -> Self {
+            match mode {
+                ExtractionModeDef::Enabled => Self::Enabled,
+                ExtractionModeDef::Disabled => Self::Disabled,
+            }
+        }
+    }
+}
+
 /// Per-space registry row. The `(namespace_id, space_id)` scope lives in
 /// the table key, not the value.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
@@ -99,6 +120,9 @@ pub struct SpaceMetadata {
     pub metadata: Option<Vec<u8>>,
     /// Whether the space serves reads and writes and whether it is resident.
     pub activity: SpaceActivity,
+    /// Extraction setting selected at creation.
+    #[rkyv(with = archive::ExtractionModeDef)]
+    pub extraction: ExtractionMode,
 }
 
 impl SpaceMetadata {
@@ -117,7 +141,14 @@ impl SpaceMetadata {
             session_count: 0,
             metadata,
             activity: SpaceActivity::Active,
+            extraction: ExtractionMode::Enabled,
         }
+    }
+
+    #[must_use]
+    pub fn with_extraction(mut self, extraction: ExtractionMode) -> Self {
+        self.extraction = extraction;
+        self
     }
 
     /// Rows a scan of this space must walk: live rows plus tombstones that
@@ -193,6 +224,18 @@ mod tests {
         let got = t.get(&key).unwrap().unwrap().value();
         assert_eq!(got, m);
         assert_eq!(got.activity, SpaceActivity::Offloaded);
+    }
+
+    #[test]
+    fn space_metadata_round_trips_extraction_mode() {
+        use redb::Value;
+
+        let row = SpaceMetadata::new(1, "s:1".into(), None);
+        assert_eq!(row.extraction, ExtractionMode::Enabled);
+        let row = row.with_extraction(ExtractionMode::Disabled);
+        let restored = SpaceMetadata::from_bytes(&SpaceMetadata::as_bytes(&row));
+        assert_eq!(restored.extraction, ExtractionMode::Disabled);
+        assert_eq!(restored, row);
     }
 
     #[test]

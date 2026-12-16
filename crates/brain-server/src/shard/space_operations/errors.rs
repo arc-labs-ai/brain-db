@@ -161,11 +161,28 @@ pub fn port_error(error: OpError) -> SpaceDerivationPortError {
         | OpError::InvalidField { .. }
         | OpError::Refused(_)
         | OpError::NotFound { .. }
-        | OpError::Conflict(_)) => SpaceDerivationPortError::Refused(error.to_string()),
+        | OpError::Conflict(_)
+        | OpError::MemoryLifecycle(_)) => SpaceDerivationPortError::Refused(error.to_string()),
         other => SpaceDerivationPortError::Unavailable(other.to_string()),
     }
 }
 
 pub fn port_unavailable(error: impl std::fmt::Display) -> SpaceDerivationPortError {
     SpaceDerivationPortError::Unavailable(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brain_protocol::error::MemoryLifecycleReason;
+
+    #[test]
+    fn memories_lifecycle_error_wire_extraction_refusal() {
+        let error = OpError::MemoryLifecycle(MemoryLifecycleReason::Forgotten);
+        let refusal = port_error(error);
+        assert!(
+            matches!(refusal, SpaceDerivationPortError::Refused(_)),
+            "{refusal:?}"
+        );
+    }
 }

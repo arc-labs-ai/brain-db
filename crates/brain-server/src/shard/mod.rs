@@ -106,8 +106,10 @@ use std::sync::Arc;
 use brain_core::{BackfillId, BackfillProgress, BackfillRequest, MemoryId, ShardId, SlotVersion};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
+use brain_index::hype_hnsw::{hype_default_params, HypeHnswIndex, HypeQuestionId};
 use brain_index::tantivy_shard::LexicalCoverage;
 use brain_index::{HnswError, HnswIndex, IndexParams, PendingCapacity, SharedHnsw, SpaceAddress};
+use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::tables::shard_model::{
     decide_bind, persist_binding, read_binding, BoundModel, NO_MODEL, SHARD_MODEL_TABLE,
 };
@@ -799,6 +801,9 @@ pub struct ShardSpawnConfig {
     /// Startup maintenance cadences from `[workers]`, resolved against the
     /// built-in table and paired with the kind each one governs.
     maintenance_worker_configs: [(WorkerKind, WorkerConfig); 10],
+    forget_grace: ForgetGrace,
+    list_visit_budget: NonZeroUsize,
+    history_retention: brain_metadata::HistoryRetention,
     /// Process-wide updates to supported maintenance cadences.
     live_worker_intervals: Option<LiveWorkerIntervalPublisher>,
     /// Per-shard auto-edge worker knobs. Defaults registered
@@ -1354,6 +1359,9 @@ impl ShardSpawnConfig {
             pending_capacity: PendingCapacity::default(),
             maintenance_worker_configs: crate::config::WorkersConfig::default()
                 .maintenance_worker_configs(),
+            forget_grace: ForgetGrace::DEFAULT,
+            list_visit_budget: crate::config::MemoryConfig::default().list_visit_budget(),
+            history_retention: crate::config::MemoryConfig::default().history_retention(),
             live_worker_intervals: None,
             auto_edge: AutoEdgeSpawnConfig::default(),
             extractor: ExtractorSpawnConfig::default(),
@@ -1436,6 +1444,9 @@ impl ShardSpawnConfig {
             index_params: cfg.hnsw.index_params(),
             pending_capacity,
             maintenance_worker_configs: cfg.workers.maintenance_worker_configs(),
+            forget_grace: cfg.memory.forget_grace(),
+            list_visit_budget: cfg.memory.list_visit_budget(),
+            history_retention: cfg.memory.history_retention(),
             live_worker_intervals: None,
             auto_edge: AutoEdgeSpawnConfig {
                 enabled: cfg.workers.auto_edge.enabled,
@@ -1738,6 +1749,13 @@ pub enum ShardError {
         source: brain_workers::RebuildError,
     },
 
+    #[error("shard {shard_id} HyPE question index startup recovery failed: {source}")]
+    QuestionIndexRecovery {
+        shard_id: ShardId,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     /// The shard's space registry could not be sized from its bounds.
     #[error("space registry startup failed: {0}")]
     SpaceRegistry(String),
@@ -1886,6 +1904,10 @@ pub struct ShardHandle {
     /// Memories queued for derivation in this shard's space generations.
     derivation_backlog: space_operations::SpaceDerivationBacklog,
     hype_cleanup: Arc<brain_ops::handlers::HypeCleanup>,
+    #[cfg(test)]
+    question_index: Option<Arc<parking_lot::RwLock<HypeHnswIndex>>>,
+    #[cfg(test)]
+    semantic_retriever: Option<Arc<dyn brain_index::SemanticRetriever>>,
     shard_id: ShardId,
     tx: Sender<ShardRequest>,
     #[cfg(feature = "telemetry")]
@@ -1968,6 +1990,8 @@ impl ShardHandle {
             namespace_stores: None,
             derivation_backlog: space_operations::SpaceDerivationBacklog::default(),
             hype_cleanup: Arc::default(),
+            question_index: None,
+            semantic_retriever: None,
             shard_id,
             tx,
             dispatch_permits: flume::bounded(0).1,
@@ -2658,9 +2682,11 @@ impl ShardHandle {
         clock: brain_telemetry::StageClock,
         credential: Option<RecallCredential>,
     ) -> Result<ShardReply, DispatchError> {
-        let query_deadline_at =
-            matches!(&req, RequestBody::Recall(_) | RequestBody::QueryExplain(_))
-                .then(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
+        let query_deadline_at = matches!(
+            &req,
+            RequestBody::Recall(_) | RequestBody::QueryExplain(_) | RequestBody::MemorySimilar(_)
+        )
+        .then(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send_async(ShardRequest::DispatchOp(Box::new(DispatchWork {
@@ -2752,6 +2778,34 @@ pub enum AppendWalError {
     ShardDisconnected,
     #[error(transparent)]
     Op(#[from] ShardOpError),
+}
+
+#[derive(Clone, Default)]
+struct AdminReplay {
+    required: bool,
+    matched: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AdminReplay {
+    fn new(required: bool) -> Self {
+        Self {
+            required,
+            ..Self::default()
+        }
+    }
+
+    fn required(&self) -> bool {
+        self.required
+    }
+
+    fn mark(&self) {
+        self.matched
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn matched(&self) -> bool {
+        self.matched.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// Caller-facing error for [`ShardHandle::dispatch_op`]. Either the
@@ -4154,6 +4208,60 @@ async fn await_ack(ack_rx: &flume::Receiver<()>, label: &str, phase: &str) -> Re
     }
 }
 
+struct ShardBackfillOwner(Arc<space_operations::SpaceOperations>);
+
+impl brain_workers::workers::backfill::BackfillOwner for ShardBackfillOwner {
+    fn backfill_next(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
+        step: brain_workers::workers::backfill::BackfillStep,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        Option<brain_metadata::BackfillVisit>,
+                        brain_workers::WorkerError,
+                    >,
+                > + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let write = space_operations::BackfillWrite::new(
+                step.after,
+                step.last,
+                step.extractor_ids,
+                step.mode,
+            );
+            self.0
+                .clone()
+                .backfill_next(namespace, space, write)
+                .await
+                .map_err(|error| brain_workers::WorkerError::Ops(error.to_string()))
+        })
+    }
+}
+
+struct ShardHistoryExpiryOwner(Arc<space_operations::SpaceOperations>);
+
+impl brain_workers::HistoryExpiryOwner for ShardHistoryExpiryOwner {
+    fn expire_history(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
+        now: u64,
+        budget: NonZeroUsize,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<usize, brain_workers::WorkerError>> + '_>>
+    {
+        Box::pin(async move {
+            self.0
+                .expire_history(namespace, space, now, budget)
+                .await
+                .map_err(|error| brain_workers::WorkerError::Ops(error.to_string()))
+        })
+    }
+}
+
 /// Register the eleven maintenance workers against `scheduler`,
 /// plugging in real adapters for `RebuildSource`, `WalRetentionSource`
 /// and `SnapshotSource`. `CacheEvictionSource` is always the disabled
@@ -4173,6 +4281,7 @@ fn register_phase8_workers(
     snapshot_source: Rc<dyn SnapshotSource>,
     cache_eviction_source: Arc<dyn CacheEvictionSource>,
     access_boost: AccessBoostWorker,
+    forget_grace: ForgetGrace,
 ) -> Result<(), brain_workers::WorkerError> {
     // Register a worker on the cadence `[workers]` declares for the kind the
     // worker itself reports. Reading the kind off the instance is what keeps a
@@ -4202,7 +4311,7 @@ fn register_phase8_workers(
     register_tuned!(SpaceGraphWarmWorker::new());
     register_tuned!(IdempotencyCleanupWorker::new());
     register_tuned!(EdgeScrubWorker::new());
-    register_tuned!(SlotReclamationWorker::new());
+    register_tuned!(SlotReclamationWorker::new().with_forget_grace(forget_grace));
     register_tuned!(CounterReconcileWorker::new());
     register_tuned!(CacheEvictionWorker::new(cache_eviction_source));
     register_tuned!(WalRetentionWorker::new(wal_retention_source));
@@ -4923,6 +5032,7 @@ struct ShardBootSummary {
     arena_used: u64,
     memory_hnsw: usize,
     entity_hnsw: usize,
+    question_index_points: usize,
     lexical_indexes: usize,
     lexical_initialised: usize,
     lexical_rebuilt: usize,
@@ -5002,6 +5112,7 @@ impl ShardBootSummary {
             arena_used = self.arena_used,
             memory_hnsw = self.memory_hnsw,
             entity_hnsw = self.entity_hnsw,
+            question_index_points = self.question_index_points,
             lexical_indexes = self.lexical_indexes,
             lexical_initialised = self.lexical_initialised,
             lexical_rebuilt = self.lexical_rebuilt,
@@ -5154,6 +5265,98 @@ pub fn spawn_shard_with_schema_budget(
     spawn_shard_with_bounds(shard_id, cfg, brain_core::bounds::active(), Some(budget))
 }
 
+fn configure_shard_metadata(
+    metadata: MetadataDb,
+    forget_grace: ForgetGrace,
+    history_retention: brain_metadata::HistoryRetention,
+    statement_maintainers: Option<&Arc<brain_metadata::StatementMaintainers>>,
+) -> MetadataDb {
+    let metadata = metadata
+        .with_forget_grace(forget_grace)
+        .with_history_retention(history_retention);
+    match statement_maintainers {
+        Some(maintainers) => metadata.with_statement_maintainers(Arc::clone(maintainers)),
+        None => metadata,
+    }
+}
+
+fn load_question_index(
+    stores: &rebuild::NamespaceSweep,
+) -> Result<HypeHnswIndex, Box<dyn std::error::Error + Send + Sync>> {
+    use brain_metadata::aids::hype::hype_visit_vectors;
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    use brain_metadata::{ArtifactReader, HypeOpError, RowScope};
+
+    type RecoveryError = Box<dyn std::error::Error + Send + Sync>;
+
+    let mut index = HypeHnswIndex::new(hype_default_params())?;
+    stores.try_visit(
+        |namespace, store| {
+            // The namespace opener reports failures to attach the aid cache.
+            let Some(aids) = store.aids() else {
+                return Ok(());
+            };
+            let aid_txn = match aids.read_txn() {
+                Ok(txn) => txn,
+                Err(error) => {
+                    warn!(namespace = namespace.raw(), %error, "namespace aid cache unreadable");
+                    return Ok(());
+                }
+            };
+            let mut read = None;
+            let mut current_memory = None;
+            let mut revision = None;
+            let result = hype_visit_vectors(
+                &aid_txn,
+                |(id, stored_revision, ordinal, vector)| -> Result<(), RecoveryError> {
+                    if current_memory != Some(id) {
+                        let (memories, txn) = match read {
+                            Some(ref read) => read,
+                            None => {
+                                let txn = store.read_txn()?;
+                                let memories = txn.open_table(MEMORIES_TABLE)?;
+                                read.insert((memories, txn))
+                            }
+                        };
+                        current_memory = Some(id);
+                        revision = None;
+                        if let Some(memory) = memories.get(id.to_be_bytes())? {
+                            let memory = memory.value();
+                            if !memory.is_hard_forgotten() {
+                                let scope = RowScope::from_bytes(
+                                    memory.namespace_id,
+                                    memory.space_id_bytes,
+                                );
+                                let reader =
+                                    ArtifactReader::open(txn, store.subject_keys(), scope)?;
+                                revision = reader.questions_revision(id)?;
+                            }
+                        }
+                    }
+                    if revision == Some(stored_revision) {
+                        index.insert(HypeQuestionId::new(id, stored_revision, ordinal), &vector);
+                    }
+                    Ok(())
+                },
+            );
+            match result {
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<HypeOpError>(),
+                        Some(HypeOpError::Table(redb::TableError::TableDoesNotExist(_)))
+                    ) =>
+                {
+                    // Without a question table, the namespace has no committed questions.
+                    Ok(())
+                }
+                result => result,
+            }
+        },
+        |reason| -> RecoveryError { reason.into() },
+    )?;
+    Ok(index)
+}
+
 fn spawn_shard_with_bounds(
     shard_id: ShardId,
     cfg: ShardSpawnConfig,
@@ -5244,11 +5447,12 @@ fn spawn_shard_with_bounds(
     let metadata = MetadataDb::open_counted(&metadata_path, Arc::clone(&metadata_io))?;
     #[cfg(not(feature = "telemetry"))]
     let metadata = MetadataDb::open(&metadata_path)?;
-    let metadata = match &cfg.statement_maintainers {
-        Some(maintainers) => metadata.with_statement_maintainers(maintainers.clone()),
-        None => metadata,
-    };
-    let metadata: SharedMetadataDb = Arc::new(metadata);
+    let metadata: SharedMetadataDb = Arc::new(configure_shard_metadata(
+        metadata,
+        cfg.forget_grace,
+        cfg.history_retention,
+        cfg.statement_maintainers.as_ref(),
+    ));
 
     // The durable binding owns the vector space even when the arena is lost.
     // A surviving arena establishes an absent binding with its original model.
@@ -5448,6 +5652,14 @@ fn spawn_shard_with_bounds(
             source: tantivy_recovery::RecoveryError::Stores(reason),
         }
     })?;
+    let question_index = load_question_index(&tenant_stores)
+        .map_err(|source| ShardError::QuestionIndexRecovery { shard_id, source })?;
+    summary.question_index_points = question_index.len();
+    let question_index = Arc::new(parking_lot::RwLock::new(question_index));
+    #[cfg(test)]
+    let question_index_for_test = Arc::clone(&question_index);
+    #[cfg(test)]
+    let (retriever_tx, retriever_rx) = flume::bounded(1);
     let startup_records = reconciled_wal.startup_records(&stores)?;
     let mut recovery = tantivy_recovery::LexicalRecovery::for_startup(
         &lexical_indexes,
@@ -5517,6 +5729,8 @@ fn spawn_shard_with_bounds(
     let classifier = cfg.classifier;
     let index_spawn_cfg = cfg.index;
     let maintenance_worker_configs = cfg.maintenance_worker_configs;
+    let forget_grace = cfg.forget_grace;
+    let list_visit_budget = cfg.list_visit_budget;
     let live_worker_intervals = cfg.live_worker_intervals;
 
     // ---- Cross-encoder (rerank) capability gate ----------------------------
@@ -5711,14 +5925,15 @@ fn spawn_shard_with_bounds(
                     EntityHnswIndex::new(EntityHnswParams::default())
                         .expect("EntityHnswIndex::new"),
                 ));
-            // The semantic retriever shares the shard memory graph.
+            // The semantic retriever shares the shard memory and question graphs.
             let semantic_retriever_concrete =
                 brain_ops::index::semantic_retriever::BrainSemanticRetriever::new(
                     dispatcher.clone(),
                     hnsw_shared.clone(),
                     None,
                     stores_for_closure.clone(),
-                );
+                )
+                .with_hype_index(Arc::clone(&question_index));
             // A cue embedded by any model other than the redb binding
             // is refused before any index is read.
             let semantic_retriever_concrete = match embedding_model_fp_active {
@@ -5728,6 +5943,10 @@ fn spawn_shard_with_bounds(
             let semantic_retriever_concrete = Arc::new(semantic_retriever_concrete);
             let semantic_retriever_for_ops: Arc<dyn brain_index::SemanticRetriever> =
                 semantic_retriever_concrete;
+            #[cfg(test)]
+            retriever_tx
+                .send(Arc::clone(&semantic_retriever_for_ops))
+                .expect("test handle awaits the boot retriever");
             // Per-shard graph retriever. Reads the entity / relation /
             // statement redb tables of the namespace the request carries,
             // resolved per walk from the store set rather than from one
@@ -5810,19 +6029,6 @@ fn spawn_shard_with_bounds(
             } else {
                 (None, None)
             };
-
-            // Per-shard ForgetCascadeWorker channel. Unlike the edge /
-            // extractor workers above this is a correctness worker, not a
-            // feature: every FORGET must re-derive or tombstone the
-            // statements citing the forgotten memory, so the channel +
-            // worker are always created (no enable flag). The writer
-            // enqueues a job post-commit on each `Phase::Tombstone(Memory)`;
-            // a full queue drops the job and bumps a metric (the FORGET
-            // itself still succeeds), per the drop-on-overflow discipline
-            // shared by every non-text-indexer typed-graph worker.
-            let forget_cascade_metrics = Arc::new(brain_ops::ForgetCascadeMetrics::new());
-            let (forget_cascade_sender, forget_cascade_receiver) =
-                flume::bounded::<brain_ops::ForgetCascadeJob>(1024);
 
             // Materialise the persisted `EXTRACTORS_TABLE`
             // rows (seeded by the system-schema bootstrap at
@@ -6044,8 +6250,17 @@ fn spawn_shard_with_bounds(
                 lexical_repair_faults,
                 stats_scans.clone(),
             )
+            .and_then(|operations| operations.with_history_retention(cfg.history_retention))
             .map(|operations| {
                 let operations = operations
+                    .with_question_lifecycle(space_operations::QuestionLifecycle::new(
+                        Arc::clone(&hype_cleanup_for_shard),
+                        Arc::clone(&question_index),
+                    ))
+                    .with_forget_grace(forget_grace)
+                    .with_list_visit_budget(space_operations::ListVisitBudget::new(
+                        list_visit_budget,
+                    ))
                     .with_statement_vectors(cfg.statement_vectors.clone())
                     .with_memory_inspect_max_rows(cfg.memory_inspect_max_rows);
                 match schema_budget {
@@ -6125,12 +6340,6 @@ fn spawn_shard_with_bounds(
                 real_writer.set_temporal_edge_metrics(m);
             }
             real_writer.set_lexical_updates(lexical_updates.clone());
-            // Always wired: the FORGET cascade is correctness, not an
-            // optional feature. Both ends share one metrics Arc so the
-            // writer's drop counter and the worker's per-cascade counts
-            // surface together.
-            real_writer.set_forget_cascade_sender(forget_cascade_sender);
-            real_writer.set_forget_cascade_metrics(forget_cascade_metrics.clone());
             let real_writer = Arc::new(real_writer);
             let writer: Arc<dyn WriterHandle> = real_writer.clone();
             // Wrap the arena in `Rc<RefCell<…>>` now (rather than after WAL
@@ -6142,7 +6351,10 @@ fn spawn_shard_with_bounds(
 
             // HTTP backfill control and the scheduler share this shard's
             // resumable worker.
-            let backfill_worker = Rc::new(brain_workers::workers::backfill::BackfillWorker::new());
+            let backfill_worker = Rc::new(brain_workers::workers::backfill::BackfillWorker::new(
+                real_writer.clone(),
+                Rc::new(ShardBackfillOwner(space_operations.clone())),
+            ));
 
             let executor_ctx = ExecutorContext::new(
                 dispatcher.clone(),
@@ -6444,6 +6656,7 @@ fn spawn_shard_with_bounds(
                 snapshot_source.clone(),
                 cache_eviction_source,
                 AccessBoostWorker::new().with_space_source(space_operations.clone()),
+                forget_grace,
             )
             .expect("register Phase-8 workers");
 
@@ -6503,6 +6716,16 @@ fn spawn_shard_with_bounds(
                     .register(Rc::new(worker), ops.clone())
                     .expect("register StatementReclaimWorker");
             }
+
+            const HISTORY_EXPIRY_ROW_BUDGET: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+            let history_expiry = brain_workers::HistoryExpiryWorker::new(
+                real_writer.clone(),
+                Rc::new(ShardHistoryExpiryOwner(space_operations.clone())),
+                HISTORY_EXPIRY_ROW_BUDGET,
+            );
+            scheduler
+                .register(Rc::new(history_expiry), ops.clone())
+                .expect("register HistoryExpiryWorker");
 
             // Disabled frame reclamation has no scheduled task.
             if frame_reclaim_spawn_cfg.enabled {
@@ -6614,24 +6837,6 @@ fn spawn_shard_with_bounds(
                     .expect("register TemporalEdgeWorker");
             }
 
-            // Register the ForgetCascadeWorker unconditionally — it drains
-            // the cascade channel stamped on the writer above and, for each
-            // FORGET, re-derives or tombstones the statements (and edges /
-            // relations) citing the forgotten memory. Without it a FORGET
-            // tombstones the memory but leaves dependent statements at their
-            // pre-FORGET confidence, citing a memory the user deleted.
-            // Substrate-only shards never enqueue a job, so the worker is a
-            // cheap ticking no-op there.
-            {
-                let worker = brain_workers::workers::forget_cascade::ForgetCascadeWorker::new(
-                    forget_cascade_receiver,
-                )
-                .with_metrics(forget_cascade_metrics.clone());
-                scheduler
-                    .register(Rc::new(worker), ops.clone())
-                    .expect("register ForgetCascadeWorker");
-            }
-
             // AuditLogSweeper — enforces the extractor-audit retention
             // window (default 90d). Without it the extractor-audit table
             // grows unbounded on long-running shards.
@@ -6664,7 +6869,8 @@ fn spawn_shard_with_bounds(
             // the other is the second half of an erasure guarantee, so an
             // unregistered or disabled worker means the deadline is never met.
             {
-                let worker = brain_workers::workers::entity_collect::EntityCollectWorker::new();
+                let worker =
+                    brain_workers::EntityCollectWorker::new().with_forget_grace(forget_grace);
                 scheduler
                     .register(Rc::new(worker), ops.clone())
                     .expect("register EntityCollectWorker");
@@ -6758,11 +6964,17 @@ fn spawn_shard_with_bounds(
                         embed_threshold: extractor_tuning_spawn_cfg.resolver_embed_threshold,
                     });
                 // Exact-space memories drain through the shard's space owner.
+                let derivation = Rc::new(space_operations::SpaceDerivationAdapter::new(
+                    Arc::clone(&space_operations),
+                ));
+                let question_publisher = derivation.question_publisher(
+                    Arc::clone(&hype_cleanup_for_shard),
+                    Arc::clone(&question_index),
+                );
                 extractor_worker = extractor_worker
                     .with_space_input(space_operations.extraction_input())
-                    .with_space_derivation(Rc::new(space_operations::SpaceDerivationAdapter::new(
-                        Arc::clone(&space_operations),
-                    )))
+                    .with_space_derivation(derivation)
+                    .with_question_publisher(Rc::new(question_publisher))
                     .with_space_entity_index(Rc::new(
                         space_adapters::SpaceEntityIndexAdapter::new(Arc::clone(&space_operations)),
                     ));
@@ -6943,6 +7155,14 @@ fn spawn_shard_with_bounds(
         namespace_stores: Some(stores),
         derivation_backlog,
         hype_cleanup,
+        #[cfg(test)]
+        question_index: Some(question_index_for_test),
+        #[cfg(test)]
+        semantic_retriever: Some(
+            retriever_rx
+                .recv()
+                .expect("shard boot published its retriever"),
+        ),
         shard_id,
         tx,
         dispatch_permits,
@@ -7047,6 +7267,11 @@ pub fn is_cancellable_read(req: &RequestBody) -> bool {
         | RequestBody::Reason(_)
         | RequestBody::MemoryList(_)
         | RequestBody::MemoryInspect(_)
+        | RequestBody::MemoryHistory(_)
+        | RequestBody::MemoryRelated(_)
+        | RequestBody::MemoryGet(_)
+        | RequestBody::SessionGet(_)
+        | RequestBody::MemorySimilar(_)
         | RequestBody::SchemaGet(_)
         | RequestBody::SchemaList(_)
         | RequestBody::SchemaValidate(_)
@@ -7559,7 +7784,9 @@ async fn shard_main_loop(
                         .operation_key()
                         .unwrap_or_else(|_| id.0.to_be_bytes())
                 });
-                let caller = caller.with_operation_key(operation_key);
+                let caller = caller
+                    .with_operation_key(operation_key)
+                    .with_client_request_id(metadata.client_request_id);
                 let space = caller.space_id;
                 let request_span = parent_span.in_scope(|| {
                     crate::bootstrap::tracing::request_span(
@@ -7580,6 +7807,7 @@ async fn shard_main_loop(
                         let mut receipt_scope = None;
                         let mut flight = None;
                         let mut original = None;
+                        let mut admin_replay = None;
                         let result = async {
                         let route = NativeRoute::for_caller(req, &caller);
                         clock.mark(Stage::Route);
@@ -7628,8 +7856,11 @@ async fn shard_main_loop(
                                         );
                                         let supports_replay = matches!(route,
                                             NativeRoute::Owner(brain_ops::OwnerRequest::Encode(_)
+                                                | brain_ops::OwnerRequest::MemorySupersede(_)
                                                 | brain_ops::OwnerRequest::Edit(_)
                                                 | brain_ops::OwnerRequest::MemoryFeedback(_)
+                                                | brain_ops::OwnerRequest::Restore(_)
+                                                | brain_ops::OwnerRequest::Reextract(_)
                                                 | brain_ops::OwnerRequest::Schema(_)));
                                         let same_op = receipt.op == opcode.as_u16();
                                         let successful = receipt.outcome == brain_protocol::receipt::ReceiptOutcome::Ok;
@@ -7695,6 +7926,38 @@ async fn shard_main_loop(
                                             .map(brain_ops::DispatchOutcome::single),
                                         Err(error) => Err(error),
                                     }
+                                }
+                                brain_ops::OwnerRequest::Restore(request) => {
+                                    let replay = AdminReplay::new(original.is_some());
+                                    admin_replay = Some(replay.clone());
+                                    space_operations
+                                        .restore_for_caller(caller, request.memory_id.into(), replay)
+                                        .await
+                                        .map(|response| brain_ops::DispatchOutcome::single(
+                                            brain_protocol::envelope::response::ResponseBody::Restore(response),
+                                        ))
+                                }
+                                brain_ops::OwnerRequest::MemoryHistory(request) => space_operations
+                                    .memory_history(caller, request)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::MemoryHistory(response),
+                                    )),
+                                brain_ops::OwnerRequest::MemoryRelated(request) => space_operations
+                                    .memory_related(caller, request)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::MemoryRelated(response),
+                                    )),
+                                brain_ops::OwnerRequest::Reextract(request) => {
+                                    let replay = AdminReplay::new(original.is_some());
+                                    admin_replay = Some(replay.clone());
+                                    space_operations
+                                        .reextract_with_replay(caller, request.memory_id.into(), replay)
+                                        .await
+                                        .map(|response| brain_ops::DispatchOutcome::single(
+                                            brain_protocol::envelope::response::ResponseBody::Reextract(response),
+                                        ))
                                 }
                                 brain_ops::OwnerRequest::Claim(claim) => space_operations
                                     .write_claim(caller, claim)
@@ -7807,6 +8070,35 @@ async fn shard_main_loop(
                                             brain_protocol::envelope::response::ResponseBody::Encode(response),
                                         )
                                     }),
+                                brain_ops::OwnerRequest::MemorySupersede(request) => space_operations
+                                    .supersede(caller, request, &ops, writer, &clock)
+                                    .await
+                                    .map(|(response, written, version)| {
+                                        memories_written = written;
+                                        schema_version = version;
+                                        brain_ops::DispatchOutcome::single(
+                                            brain_protocol::envelope::response::ResponseBody::MemorySupersede(response),
+                                        )
+                                    }),
+                                brain_ops::OwnerRequest::MemoryGet(request) => space_operations
+                                    .memory_get(caller, request)
+                                    .await
+                                    .map(brain_ops::DispatchOutcome::single),
+                                brain_ops::OwnerRequest::SessionGet(request) => {
+                                    let read = brain_ops::NativeSpaceRead::session_get(&caller, request)?;
+                                    space_operations.read_space(caller, read).await
+                                        .map(brain_ops::DispatchOutcome::single)
+                                }
+                                brain_ops::OwnerRequest::MemorySimilar(request) => space_operations
+                                    .memory_similar(
+                                        caller,
+                                        request,
+                                        query_deadline_at.expect("MEMORY_SIMILAR has a dispatch deadline"),
+                                    )
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::ResponseBody::MemorySimilar(response),
+                                    )),
                                 brain_ops::OwnerRequest::MemoryInspect(request) => space_operations
                                     .inspect(caller, request)
                                     .await
@@ -7936,7 +8228,13 @@ async fn shard_main_loop(
                         }) {
                             reservation.complete(receipt.clone());
                         }
-                        let receipt = original.map_or(receipt, |receipt| receipt.into_replayed());
+                        let receipt = match admin_replay {
+                            Some(replay) if result.is_ok() && replay.matched() => {
+                                original.map_or(receipt, |original| *original).into_replayed()
+                            }
+                            Some(_) => receipt,
+                            None => original.map_or(receipt, |receipt| receipt.into_replayed()),
+                        };
                         ShardReply { server_request_id: id, result: result.map_err(DispatchError::Op), receipt, trace_id }
                     })
                     .instrument(request_span)
@@ -8488,7 +8786,7 @@ mod tests {
             WalRecordKind::Encode,
             WalRecordKind::SpaceCreate,
             WalRecordKind::SpaceDelete,
-            WalRecordKind::RestoreMemory,
+            WalRecordKind::UpdateKind,
         ] {
             let watermark = RedbCommittedWatermark::sealed_through(10);
             let (reply, receiver) = flume::bounded(1);
@@ -9195,6 +9493,358 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn memories_list_visit_budget_applied() {
+        use crate::classifier_native_fixture::support_harness::{
+            start_with_real_keystore_from_config, stub_dispatcher,
+        };
+        use brain_ops::{DispatchOutcome, RequestCaller};
+        use brain_protocol::{
+            EncodeRequest, MemoryListDirWire, MemoryListRequest, MemoryListSortWire, ResponseBody,
+            SpaceCreateRequest, WaitMode,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = start_with_real_keystore_from_config(dir.path(), stub_dispatcher(), |cfg| {
+            cfg.memory = toml::from_str("list_visit_budget = 5").unwrap();
+        })
+        .await;
+        let handle = &server.handles[0];
+        let namespace = "list-visit-budget";
+        let space = "budget-test";
+        let caller = RequestCaller::from_scope(
+            brain_core::SpaceId::derive_from_string(namespace, space),
+            [7; 16],
+            [8; 16],
+            namespace.into(),
+            brain_metadata::api_keys::bits::FULL,
+        )
+        .with_space_string(space.into());
+        let created = handle
+            .dispatch_op(
+                RequestBody::SpaceCreate(SpaceCreateRequest {
+                    metadata: None,
+                    act_as: None,
+                    extraction: brain_protocol::ExtractionMode::Enabled,
+                }),
+                caller.clone().with_operation_key([21; 16]),
+                tracing::Span::none(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            created,
+            DispatchOutcome::Single(ResponseBody::SpaceCreate(response)) if response.created
+        ));
+
+        let list = MemoryListRequest {
+            sort: MemoryListSortWire::Created,
+            dir: MemoryListDirWire::Asc,
+            limit: 50,
+            cursor: Vec::new(),
+            kinds: Vec::new(),
+            q: None,
+            state: Default::default(),
+            pipeline: None,
+            speaker: None,
+            entity: None,
+            session: None,
+            ids: Vec::new(),
+            ingested_from: None,
+            ingested_to: None,
+            act_as: None,
+        };
+        let sparse = MemoryListRequest {
+            session: Some(u64::MAX),
+            ..list.clone()
+        };
+        let mut first_page_ids = Vec::new();
+        for index in 1..=20 {
+            let result = handle
+                .dispatch_op(
+                    RequestBody::Encode(EncodeRequest {
+                        source_context: None,
+                        text: format!("Budget fixture memory {index}"),
+                        session_id: 0,
+                        txn_id: None,
+                        act_as: None,
+                        wait: WaitMode::Ack,
+                        allow_duplicates: true,
+                    }),
+                    caller.clone().with_operation_key([index; 16]),
+                    tracing::Span::none(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                result,
+                DispatchOutcome::Single(ResponseBody::Encode(_))
+            ));
+            if index == 10 || index == 20 {
+                let answer = handle
+                    .dispatch_op(
+                        RequestBody::MemoryList(list.clone()),
+                        caller.clone(),
+                        tracing::Span::none(),
+                    )
+                    .await
+                    .unwrap();
+                let DispatchOutcome::Single(ResponseBody::MemoryList(page)) = answer else {
+                    panic!("expected a memory page, got {answer:?}");
+                };
+                assert_eq!(page.items.len(), 5);
+                assert!(!page.next_cursor.is_empty());
+                let boundary = page.items[4].ingested_at;
+                assert_eq!(page.scanned_through, Some(boundary));
+                let answer = handle
+                    .dispatch_op(
+                        RequestBody::MemoryList(sparse.clone()),
+                        caller.clone(),
+                        tracing::Span::none(),
+                    )
+                    .await
+                    .unwrap();
+                let DispatchOutcome::Single(ResponseBody::MemoryList(page_sparse)) = answer else {
+                    panic!("expected a sparse memory page, got {answer:?}");
+                };
+                assert!(page_sparse.items.is_empty());
+                assert!(!page_sparse.next_cursor.is_empty());
+                assert_eq!(page_sparse.scanned_through, Some(boundary));
+
+                let ids: Vec<_> = page.items.iter().map(|item| item.memory_id).collect();
+                if index == 10 {
+                    first_page_ids = ids;
+                } else {
+                    assert_eq!(first_page_ids, ids);
+                }
+            }
+        }
+        server.stop().await;
+    }
+
+    #[test]
+    fn memories_forget_grace_reaches_workers_from_config() {
+        #[derive(serde::Deserialize)]
+        struct MemorySection {
+            memory: crate::config::MemoryConfig,
+        }
+
+        let mut cfg = crate::config::Config::for_tests();
+        let section: MemorySection = toml::from_str("[memory]\nforget_grace = 2\n").unwrap();
+        cfg.memory = section.memory;
+
+        let spawn = ShardSpawnConfig::from_config(&cfg, stub_shard_deps()).unwrap();
+        assert_eq!(
+            spawn.forget_grace,
+            ForgetGrace::new(std::time::Duration::from_secs(2)).unwrap()
+        );
+    }
+
+    #[test]
+    fn memories_history_policy_reaches_spawn_config() {
+        #[derive(serde::Deserialize)]
+        struct MemorySection {
+            memory: crate::config::MemoryConfig,
+        }
+
+        let mut cfg = crate::config::Config::for_tests();
+        let section: MemorySection =
+            toml::from_str("[memory]\nmax_entries_per_memory = 7\nmax_age = 11\n").unwrap();
+        cfg.memory = section.memory;
+
+        let spawn = ShardSpawnConfig::from_config(&cfg, stub_shard_deps()).unwrap();
+        let expected = brain_metadata::HistoryRetention::new(
+            std::num::NonZeroU32::new(7).unwrap(),
+            std::num::NonZeroU64::new(11_000_000_000).unwrap(),
+        );
+        assert_eq!(
+            format!("{:?}", spawn.history_retention),
+            format!("{expected:?}")
+        );
+    }
+
+    #[test]
+    fn memories_history_policy_installs_on_space_owner() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = stub_spawn_config(dir.path());
+        let expected = brain_metadata::HistoryRetention::new(
+            std::num::NonZeroU32::new(7).unwrap(),
+            std::num::NonZeroU64::new(11_000_000_000).unwrap(),
+        );
+        cfg.history_retention = expected;
+
+        let (handle, joiner) = spawn_shard(0, cfg).unwrap();
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        let job: SubscriptionReadJob = Box::new(move |spaces| {
+            Box::pin(async move {
+                reply_tx
+                    .send_async(spaces.history_retention())
+                    .await
+                    .unwrap();
+            })
+        });
+        assert!(handle.tx.send(ShardRequest::SubscriptionRead(job)).is_ok());
+        let installed = reply_rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(handle);
+        joiner.join().unwrap();
+
+        assert_eq!(format!("{:?}", installed.unwrap()), format!("{expected:?}"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn memories_history_expiry_scheduler() {
+        use std::num::{NonZeroU32, NonZeroU64};
+        use std::time::Duration;
+
+        use brain_metadata::{
+            append_history, select_active_space, HistoryChange, HistoryEvent, HistoryPosition,
+            HistoryRetention, HistorySnapshot,
+        };
+        use redb::{ReadableTableMetadata, TableDefinition};
+
+        const DAY_NS: u64 = 86_400_000_000_000;
+        const MEMORIES: u64 = 15;
+        const ENTRIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("__memory_history");
+        type AgeKey = ((u64, u64, u16, u16), u128);
+        const AGE: TableDefinition<AgeKey, ()> = TableDefinition::new("__memory_history_by_age");
+
+        let (root, keys, caller) = space_operations::published_encode_fixture();
+        let shard_root = root.path().join("0");
+        let retention = HistoryRetention::new(
+            NonZeroU32::new(100).unwrap(),
+            NonZeroU64::new(DAY_NS).unwrap(),
+        );
+        let mut config = stub_spawn_config(root.path()).with_generation_custody(Some(keys.clone()));
+        config.history_retention = retention;
+        config.frame_reclaim.enabled = false;
+
+        let shared = Arc::new(MetadataDb::open(ShardPaths::at(&shard_root).metadata_db()).unwrap());
+        let namespace = brain_metadata::namespace::namespace_lookup_by_name(
+            &shared.read_txn().unwrap(),
+            &caller.namespace,
+        )
+        .unwrap()
+        .unwrap();
+        drop(shared);
+        let memory = |slot| MemoryId::pack(namespace.raw(), slot, 1);
+        let with_records = |visit: &dyn Fn(&MetadataDb)| {
+            let shared =
+                Arc::new(MetadataDb::open(ShardPaths::at(&shard_root).metadata_db()).unwrap());
+            let stores = NamespaceStores::try_new(shared, &shard_root).unwrap();
+            let paths = stores.catalog().lookup(namespace).unwrap();
+            let control = stores.get(namespace).unwrap();
+            let (_, mut keystore, ring) = keys
+                .open_generation_custody_existing(&paths)
+                .unwrap()
+                .into_parts();
+            let selected = select_active_space(
+                &control,
+                stores.catalog(),
+                namespace,
+                caller.space_id,
+                &mut keystore,
+                &ring,
+                NonZeroU64::MIN,
+            )
+            .unwrap();
+            let (db, pin) = selected
+                .pin()
+                .unwrap()
+                .open_clean_pinned(NonZeroUsize::new(4 * 1024 * 1024).unwrap())
+                .unwrap();
+            visit(&db);
+            drop(db);
+            drop(pin);
+        };
+
+        let recent = brain_ops::clock::now_unix_nanos();
+        let expired = recent - 2 * DAY_NS;
+        with_records(&|db| {
+            let txn = db.write_txn().unwrap();
+            for slot in 1..=MEMORIES {
+                append_history(
+                    &txn,
+                    memory(slot),
+                    if slot == MEMORIES { recent } else { expired },
+                    slot,
+                    &[HistoryEvent {
+                        change: HistoryChange::Stored,
+                        by_memory: None,
+                        actor: None,
+                    }],
+                    retention,
+                )
+                .unwrap();
+            }
+            txn.commit().unwrap();
+            let read = db.read_txn().unwrap();
+            assert_eq!(read.open_table(ENTRIES).unwrap().len().unwrap(), MEMORIES);
+            assert_eq!(read.open_table(AGE).unwrap().len().unwrap(), MEMORIES);
+        });
+
+        let (handle, joiner) = spawn_shard(0, config).unwrap();
+        let cycle = tokio::time::timeout(Duration::from_secs(10), async {
+            assert_eq!(
+                handle.space_registry_sample().await.unwrap().cold_opens(),
+                0
+            );
+            let registered = handle.registered_worker_names().await.unwrap();
+            assert!(!registered.contains(&WorkerKind::FrameReclaim.name()));
+            assert!(handle
+                .worker_control(
+                    WorkerKind::HistoryExpiry.name().into(),
+                    WorkerAction::RunNow
+                )
+                .await
+                .unwrap());
+            loop {
+                let (_, _, snapshot) = handle
+                    .scheduler_snapshot_with_read(Box::new(|| 0))
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|(_, kind, _)| *kind == WorkerKind::HistoryExpiry)
+                    .unwrap();
+                assert_eq!(snapshot.errors_total, 0);
+                assert_eq!(snapshot.panics_total, 0);
+                if snapshot.processed_total > 0 {
+                    break snapshot.processed_total;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        drop(handle);
+        joiner.join().unwrap();
+        assert_eq!(cycle.expect("history expiry cycle timed out"), MEMORIES - 1);
+
+        with_records(&|db| {
+            let read = db.read_txn().unwrap();
+            assert_eq!(read.open_table(ENTRIES).unwrap().len().unwrap(), 1);
+            assert_eq!(read.open_table(AGE).unwrap().len().unwrap(), 1);
+            let snapshot = HistorySnapshot::open(&read, retention, recent).unwrap();
+            for slot in 1..MEMORIES {
+                let page = snapshot
+                    .page(memory(slot), None, NonZeroUsize::MIN)
+                    .unwrap();
+                assert!(page.items.is_empty());
+                assert_eq!(
+                    page.truncated_before,
+                    Some(HistoryPosition::new(expired, slot, 0))
+                );
+            }
+            let page = snapshot
+                .page(memory(MEMORIES), None, NonZeroUsize::MIN)
+                .unwrap();
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(
+                page.items[0].position,
+                HistoryPosition::new(recent, MEMORIES, 0)
+            );
+            assert!(page.truncated_before.is_none());
+        });
+    }
+
     #[test]
     fn from_config_maps_resolved_settings() {
         let mut cfg = crate::config::Config::for_tests();
@@ -9345,6 +9995,7 @@ mod tests {
                 RequestBody::SpaceCreate(SpaceCreateRequest {
                     metadata: None,
                     act_as: None,
+                    extraction: brain_protocol::ExtractionMode::Enabled,
                 }),
                 admitted_caller,
                 tracing::Span::none(),
@@ -9372,6 +10023,7 @@ mod tests {
                 RequestBody::SpaceCreate(SpaceCreateRequest {
                     metadata: None,
                     act_as: None,
+                    extraction: brain_protocol::ExtractionMode::Enabled,
                 }),
                 new_caller,
                 tracing::Span::none(),
@@ -9427,6 +10079,7 @@ mod tests {
                     RequestBody::SpaceCreate(SpaceCreateRequest {
                         metadata: None,
                         act_as: None,
+                        extraction: brain_protocol::ExtractionMode::Enabled,
                     }),
                     cycle_caller.clone().with_operation_key([cycle; 16]),
                     tracing::Span::none(),
@@ -9493,6 +10146,7 @@ mod tests {
                 RequestBody::SpaceCreate(SpaceCreateRequest {
                     metadata: None,
                     act_as: None,
+                    extraction: brain_protocol::ExtractionMode::Enabled,
                 }),
                 caller,
                 tracing::Span::none(),
@@ -9514,6 +10168,114 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn memories_lifecycle_receipt_replay() {
+        use brain_ops::{DispatchOutcome, RequestCaller};
+        use brain_protocol::envelope::{request::EncodeRequest, RequestEnvelope};
+        use brain_protocol::ops::memory::MemorySupersedeRequest;
+        use brain_protocol::{ResponseBody, SpaceCreateRequest, WaitMode};
+
+        let (root, keys, fixture_caller) = space_operations::published_encode_fixture();
+        let caller = RequestCaller::from_scope(
+            brain_core::SpaceId::from([50; 16]),
+            [7; 16],
+            [8; 16],
+            fixture_caller.namespace,
+            brain_metadata::api_keys::bits::FULL,
+        )
+        .with_space_string("lifecycle-receipt-replay".into());
+        let config = stub_spawn_config(root.path()).with_generation_custody(Some(keys));
+        let (handle, joiner) = spawn_shard(0, config).unwrap();
+        let created = handle
+            .dispatch_op(
+                RequestBody::SpaceCreate(SpaceCreateRequest {
+                    metadata: None,
+                    act_as: None,
+                    extraction: brain_protocol::ExtractionMode::Enabled,
+                }),
+                caller.clone(),
+                tracing::Span::none(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            created,
+            DispatchOutcome::Single(ResponseBody::SpaceCreate(response)) if response.created
+        ));
+        let encoded = handle
+            .dispatch_op(
+                RequestBody::Encode(EncodeRequest {
+                    source_context: None,
+                    text: "The office opens on Monday.".into(),
+                    session_id: 1,
+                    txn_id: None,
+                    act_as: None,
+                    wait: WaitMode::Ack,
+                    allow_duplicates: true,
+                }),
+                caller.clone(),
+                tracing::Span::none(),
+            )
+            .await
+            .unwrap();
+        let DispatchOutcome::Single(ResponseBody::Encode(predecessor)) = encoded else {
+            panic!("expected the predecessor ENCODE acknowledgement");
+        };
+
+        let supersede = |text: &str| {
+            handle.dispatch_operation(
+                RequestBody::MemorySupersede(MemorySupersedeRequest {
+                    memory_id: predecessor.memory_id,
+                    text: text.into(),
+                    source_context: None,
+                    session_id: 1,
+                    act_as: None,
+                }),
+                caller.clone(),
+                tracing::Span::none(),
+                RequestEnvelope {
+                    idempotency_key: Some([51; 16]),
+                    ..RequestEnvelope::default()
+                },
+                brain_telemetry::StageClock::start(),
+                None,
+            )
+        };
+        let replacement_text = "The office opens on Tuesday.";
+        let first = supersede(replacement_text).await.unwrap();
+        let replay = supersede(replacement_text).await.unwrap();
+        let conflict = supersede("The office opens on Wednesday.").await.unwrap();
+        drop(handle);
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || span.in_scope(|| joiner.join()))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let DispatchOutcome::Single(ResponseBody::MemorySupersede(replacement)) =
+            first.result.expect("initial supersede must succeed")
+        else {
+            panic!("expected the initial supersede acknowledgement");
+        };
+        assert_eq!(replacement.superseded_id, predecessor.memory_id);
+        assert_ne!(replacement.memory_id, predecessor.memory_id);
+        assert!(!first.receipt.replayed);
+        assert_eq!(first.receipt.memories_written, Some(1));
+
+        let DispatchOutcome::Single(ResponseBody::MemorySupersede(replayed)) =
+            replay.result.expect("same-key supersede must succeed")
+        else {
+            panic!("expected the replayed supersede acknowledgement");
+        };
+        assert_eq!(replayed, replacement);
+        assert_eq!(replay.receipt, first.receipt.into_replayed());
+        assert!(matches!(
+            conflict.result,
+            Err(DispatchError::Op(OpError::Conflict(message)))
+                if message == "ENCODE request_id was used with different inputs"
+        ));
     }
 
     async fn encode_with_model_and_stop(
@@ -9800,6 +10562,7 @@ mod tests {
                     Rc::new(brain_workers::DisabledSnapshotSource),
                     Arc::new(DisabledCacheEvictionSource),
                     AccessBoostWorker::new(),
+                    ForgetGrace::DEFAULT,
                 )
                 .expect("registration");
                 let names: Vec<String> =
@@ -9825,6 +10588,221 @@ mod tests {
             "the per-space graph build must run on a shard, or no large tenant \
              ever gets its own graph"
         );
+    }
+
+    #[test]
+    fn memories_question_index_stream_load() {
+        use brain_core::NamespaceId;
+        use brain_metadata::aids::tables::{
+            HYPE_QUESTION_KEY_BYTES, HYPE_QUESTION_VECTORS_TABLE, HYPE_VECTOR_BYTES,
+        };
+        use brain_metadata::{AidsCache, HypeOpError};
+        use brain_planner::executor::context::{FixtureKeySources, NamespaceStores};
+
+        let (dir, keys, caller) = space_operations::published_encode_fixture();
+        let config = || stub_spawn_config(dir.path()).with_generation_custody(Some(keys.clone()));
+        let shard_id = 0;
+        let shard_root = dir.path().join(shard_id.to_string());
+        let paths = ShardPaths::at(&shard_root);
+        let (namespace, aid_path) = {
+            let shared = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
+            let namespace = NamespaceId::from(intern_ns(&shared, &caller.namespace));
+            let stores = NamespaceStores::new(shared, shard_root)
+                .with_key_sources(Arc::new(FixtureKeySources));
+            let store = stores.get(namespace).unwrap();
+            let aids = store.aids().unwrap();
+            let write = aids.write_txn().unwrap();
+            write
+                .inner()
+                .open_table(HYPE_QUESTION_VECTORS_TABLE)
+                .unwrap()
+                .insert(
+                    [0; HYPE_QUESTION_KEY_BYTES + 1].as_slice(),
+                    &[0; HYPE_VECTOR_BYTES],
+                )
+                .unwrap();
+            write.commit().unwrap();
+            (namespace, aids.path().to_path_buf())
+        };
+
+        let exclusive_aid = AidsCache::open(&aid_path).unwrap();
+        let events = crate::logging::capture_json(|| {
+            let (handle, joiner) =
+                spawn_shard(shard_id, config()).expect("boot with aid unavailable");
+            assert!(handle.question_index.as_ref().unwrap().read().is_empty());
+            drop(handle);
+            joiner.join().unwrap();
+        });
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["level"] == "WARN" && event["fields"]["namespace"] == namespace.raw()
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "namespace warnings: {warnings:?}");
+        assert_eq!(
+            warnings[0]["fields"]["message"],
+            "namespace aid cache unavailable"
+        );
+        drop(exclusive_aid);
+
+        match spawn_shard(shard_id, config()) {
+            Err(ShardError::QuestionIndexRecovery {
+                shard_id: failed_shard,
+                source,
+            }) => {
+                assert_eq!(failed_shard, shard_id);
+                assert!(matches!(
+                    source.downcast_ref::<HypeOpError>(),
+                    Some(HypeOpError::CorruptKey { len, .. })
+                        if *len == HYPE_QUESTION_KEY_BYTES + 1
+                ));
+            }
+            Err(error) => panic!("expected question index recovery error, got {error}"),
+            Ok((handle, joiner)) => {
+                drop(handle);
+                joiner.join().unwrap();
+                panic!("boot accepted a malformed durable question key");
+            }
+        }
+    }
+
+    #[test]
+    fn memories_question_index_wiring() {
+        use brain_core::{MemoryKind, NamespaceId, SessionId, TrustTier};
+        use brain_metadata::aids::tables::{HYPE_QUESTION_KEY_BYTES, HYPE_QUESTION_VECTORS_TABLE};
+        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+        use brain_metadata::tables::memory_artifacts::{ArtifactQuestion, ArtifactQuestionSource};
+        use brain_metadata::tables::memory_payload::{put_artifact_questions, MemoryKeying};
+        use brain_metadata::{AidsCache, RowScope};
+        use brain_planner::executor::context::{FixtureKeySources, NamespaceStores};
+
+        let (dir, keys, caller) = space_operations::published_encode_fixture();
+        let config = || stub_spawn_config(dir.path()).with_generation_custody(Some(keys.clone()));
+        let shard_root = dir.path().join("0");
+        let paths = ShardPaths::at(&shard_root);
+        let mut vector = [0.0; VECTOR_DIM];
+        vector[0] = 1.0;
+        let committed = Lsn(9);
+        let ordinal = 0;
+
+        let (namespace, id, aid_path) = {
+            let shared = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
+            let namespace = NamespaceId::from(intern_ns(&shared, &caller.namespace));
+            let stores = NamespaceStores::new(shared, shard_root)
+                .with_key_sources(Arc::new(FixtureKeySources));
+            let store = stores.get(namespace).unwrap();
+            let id = MemoryId::pack(namespace.raw(), 1, 1);
+            let row = MemoryMetadata::new_active(
+                id,
+                namespace,
+                caller.space_id,
+                SessionId(1),
+                id.slot(),
+                1,
+                None,
+                TrustTier::Asserted,
+                MemoryKind::Episodic,
+                NO_MODEL,
+                0.5,
+                8,
+                1_700_000_000_000_000_000,
+            );
+            let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+            let keying = MemoryKeying::of_row(scope, &row).unwrap();
+            let write = store.write_txn().unwrap();
+            write
+                .open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(id.to_be_bytes(), row)
+                .unwrap();
+            brain_metadata::memory_frames::append_memory_frame(&store, &write, id, &vector)
+                .unwrap();
+            put_artifact_questions(
+                &write,
+                store.subject_keys(),
+                &keying,
+                committed,
+                vec![ArtifactQuestion {
+                    ordinal: u32::from(ordinal),
+                    text: "Which question was committed?".into(),
+                    source: ArtifactQuestionSource::Templated,
+                    answer: None,
+                }],
+            )
+            .unwrap();
+            write.commit().unwrap();
+
+            let aids = store.aids().unwrap();
+            let write = aids.write_txn().unwrap();
+            brain_metadata::hype_vector_put(&write, id, committed.raw(), ordinal, &vector).unwrap();
+            {
+                // Seed the stale row alongside the committed row.
+                let mut table = write
+                    .inner()
+                    .open_table(HYPE_QUESTION_VECTORS_TABLE)
+                    .unwrap();
+                let mut key = [0; HYPE_QUESTION_KEY_BYTES];
+                key[..16].copy_from_slice(&id.to_be_bytes());
+                key[16..24].copy_from_slice(&committed.raw().to_be_bytes());
+                key[24] = ordinal;
+                let stored_vector = table.get(key.as_slice()).unwrap().unwrap().value();
+                key[16..24].copy_from_slice(&(committed.raw() - 1).to_be_bytes());
+                table.insert(key.as_slice(), stored_vector).unwrap();
+            }
+            write.commit().unwrap();
+            (namespace, id, aids.path().to_path_buf())
+        };
+
+        let (handle, joiner) = spawn_shard(0, config()).expect("boot with both revisions");
+        let scores = handle
+            .semantic_retriever
+            .as_ref()
+            .unwrap()
+            .hype_scores_for_query(&vector, 2);
+        assert_eq!(scores.len(), 1);
+        assert_eq!(scores[0].0, id);
+        {
+            let index = handle.question_index.as_ref().unwrap().read();
+            assert_eq!(index.len(), 1);
+            let hits = index
+                .search(&vector, 2, |memory| {
+                    (memory == id).then_some(committed.raw())
+                })
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, HypeQuestionId::new(id, committed.raw(), ordinal));
+        }
+        drop(handle);
+        joiner.join().unwrap();
+
+        let _exclusive_aid = AidsCache::open(&aid_path).unwrap();
+        let warnings = crate::logging::capture_json(|| {
+            let (handle, joiner) = spawn_shard(0, config()).expect("boot without an aid cache");
+            assert!(handle.question_index.as_ref().unwrap().read().is_empty());
+            assert!(handle
+                .semantic_retriever
+                .as_ref()
+                .unwrap()
+                .hype_scores_for_query(&vector, 2)
+                .is_empty());
+            drop(handle);
+            joiner.join().unwrap();
+        });
+        let repairs: Vec<_> = warnings
+            .iter()
+            .filter(|event| {
+                event["level"] == "WARN" && event["fields"]["namespace"] == namespace.raw()
+            })
+            .collect();
+        let [repair] = repairs.as_slice() else {
+            panic!("expected one aid-cache repair warning, got {repairs:?}");
+        };
+        assert_eq!(
+            repair["fields"]["message"],
+            "namespace aid cache unavailable"
+        );
+        assert!(repair["fields"]["error"].is_string());
     }
 
     #[test]

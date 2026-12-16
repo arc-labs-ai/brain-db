@@ -7,25 +7,36 @@
 //! batch caps, custom grace, and that opposite-direction dangling edges
 //! are left for the edge-scrub worker rather than purged here.
 
+#![cfg(target_os = "linux")]
+
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::tables::edge::{
     derived_by, list_memory_edges_from, list_memory_edges_to, origin, zero_disambiguator, EdgeData,
     EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_ops::test_support::single_body;
-use brain_ops::{dispatch, OpsContext};
+use brain_ops::OpsContext;
 use brain_planner::SharedMetadataDb;
-use brain_protocol::envelope::request::{EncodeRequest, ForgetMode, ForgetRequest, RequestBody};
-use brain_protocol::envelope::response::ResponseBody;
+use brain_server::config;
 use brain_workers::{SlotReclamationWorker, Worker, WorkerConfig, WorkerContext};
 use redb::ReadableTable;
 use uuid::Uuid;
+
+#[path = "../../brain-server/tests/support_derived/mod.rs"]
+mod support_derived;
+#[allow(unexpected_cfgs)]
+#[path = "../../brain-server/tests/support_harness/mod.rs"]
+mod support_harness;
+
+use support_derived::{active_records, open_copy, Client, Space};
+use support_harness::Server;
 
 const DAY_NS: u64 = 24 * 60 * 60 * 1_000_000_000;
 
@@ -159,6 +170,8 @@ fn seed_edge(metadata: &SharedMetadataDb, src: MemoryId, kind: EdgeKind, tgt: Me
     wtxn.commit().unwrap();
 }
 
+const FIXTURE_REVISION: u64 = 1;
+
 /// Aid vectors live in `aids.cache` (§2), a sibling file the namespace store
 /// opens beside itself, so they are seeded and read through that handle and
 /// never through the row store's transaction.
@@ -167,14 +180,14 @@ fn seed_hype_vectors(metadata: &SharedMetadataDb, id: MemoryId, n: u8) {
     for i in 0..n {
         let mut v = [0.0f32; VECTOR_DIM];
         v[usize::from(i) % VECTOR_DIM] = 1.0;
-        brain_metadata::hype_vector_put(&wtxn, id, i, &v).unwrap();
+        brain_metadata::hype_vector_put(&wtxn, id, FIXTURE_REVISION, i, &v).unwrap();
     }
     wtxn.commit().unwrap();
 }
 
 fn has_hype_vectors(metadata: &SharedMetadataDb, id: MemoryId) -> bool {
     let rtxn = metadata.aids().expect("aid cache").read_txn().unwrap();
-    brain_metadata::hype_has_vectors(&rtxn, id).unwrap()
+    brain_metadata::hype_has_vectors(&rtxn, id, FIXTURE_REVISION).unwrap()
 }
 
 fn count_memories(metadata: &SharedMetadataDb) -> usize {
@@ -188,12 +201,6 @@ fn memory_exists(metadata: &SharedMetadataDb, id: MemoryId) -> bool {
     let table = rtxn.open_table(MEMORIES_TABLE).unwrap();
     let hit = table.get(id.to_be_bytes()).unwrap();
     hit.is_some()
-}
-
-fn read_meta(metadata: &SharedMetadataDb, id: MemoryId) -> Option<MemoryMetadata> {
-    let rtxn = metadata.read_txn().unwrap();
-    let table = rtxn.open_table(MEMORIES_TABLE).unwrap();
-    table.get(id.to_be_bytes()).unwrap().map(|a| a.value())
 }
 
 fn edges_out_count(metadata: &SharedMetadataDb, src: MemoryId) -> usize {
@@ -225,6 +232,39 @@ async fn run_one(
 // ===========================================================================
 // Cycle behaviour (8).
 // ===========================================================================
+
+#[test]
+fn memories_slot_reclaim_at_deadline() {
+    glommio_run(|| async {
+        let fix = build_fixture();
+        let boundary = seed_memory(&fix.metadata, 1, Some(100));
+        let overflow = seed_memory(&fix.metadata, 2, Some(u64::MAX - 1));
+        let active = seed_memory(&fix.metadata, 3, None);
+        let ctx = WorkerContext {
+            ops: fix.ctx,
+            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let worker = SlotReclamationWorker::new()
+            .with_forget_grace(ForgetGrace::new(Duration::from_nanos(20)).unwrap());
+
+        assert_eq!(worker.run_cycle_at(&ctx, 119).await.unwrap(), 0);
+        assert!(memory_exists(&fix.metadata, boundary));
+        assert_eq!(worker.run_cycle_at(&ctx, 120).await.unwrap(), 1);
+        assert!(!memory_exists(&fix.metadata, boundary));
+
+        let zero_grace = seed_memory(&fix.metadata, 4, Some(120));
+        let immediate = SlotReclamationWorker::new()
+            .with_forget_grace(ForgetGrace::new(Duration::ZERO).unwrap());
+        assert_eq!(immediate.run_cycle_at(&ctx, 119).await.unwrap(), 0);
+        assert_eq!(immediate.run_cycle_at(&ctx, 120).await.unwrap(), 1);
+        assert!(!memory_exists(&fix.metadata, zero_grace));
+
+        assert_eq!(worker.run_cycle_at(&ctx, u64::MAX - 1).await.unwrap(), 0);
+        assert_eq!(worker.run_cycle_at(&ctx, u64::MAX).await.unwrap(), 1);
+        assert!(!memory_exists(&fix.metadata, overflow));
+        assert!(memory_exists(&fix.metadata, active));
+    });
+}
 
 #[test]
 fn tombstoned_past_grace_is_reclaimed() {
@@ -499,102 +539,68 @@ fn reclaim_hype_delete_is_noop_when_absent() {
 // FORGET stamping integration (2).
 // ===========================================================================
 
-#[test]
-fn forget_stamps_tombstoned_at_unix_nanos() {
-    glommio_run(|| async {
-        let fix = build_fixture();
-        // Real ENCODE → real FORGET via dispatcher.
-        let encode = EncodeRequest {
-            source_context: None,
-            text: "doomed".into(),
-            session_id: 1,
-            txn_id: None,
-            act_as: None,
-            wait: brain_protocol::WaitMode::Ack,
-            allow_duplicates: false,
-        };
-        let memory_id = match single_body(
-            dispatch(
-                RequestBody::Encode(encode),
-                brain_ops::RequestCaller::for_tests().with_operation_key([1; 16]),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        ) {
-            ResponseBody::Encode(r) => r.memory_id,
-            _ => unreachable!(),
-        };
-        let forget = ForgetRequest {
-            memory_id,
-            mode: ForgetMode::Soft,
-            txn_id: None,
-            act_as: None,
-        };
-        let _ = dispatch(
-            RequestBody::Forget(forget),
-            brain_ops::RequestCaller::for_tests().with_operation_key([2; 16]),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
+const FORGET_SPACE: Space = Space::new("slot-reclaim", "forget");
+const FORGET_SUBJECT: &str = "worker-test";
 
-        let row = read_meta(&fix.metadata, MemoryId::from(memory_id)).unwrap();
-        assert!(
-            row.tombstoned_at_unix_nanos.is_some(),
-            "FORGET must stamp tombstoned_at"
-        );
-    });
+async fn build_forget_fixture(data: &Path) -> (Server, Client) {
+    let server =
+        support_harness::start_with_real_keystore_with_dispatcher(data, Arc::new(MockDispatcher))
+            .await;
+    let mut client = Client::connect(&server, &[FORGET_SPACE.namespace]).await;
+    client.create_space(FORGET_SPACE, FORGET_SUBJECT).await;
+    (server, client)
 }
 
-#[test]
-fn forget_replay_does_not_overwrite_stamp() {
-    glommio_run(|| async {
-        let fix = build_fixture();
-        let encode = EncodeRequest {
-            source_context: None,
-            text: "doomed-twice".into(),
-            session_id: 1,
-            txn_id: None,
-            act_as: None,
-            wait: brain_protocol::WaitMode::Ack,
-            allow_duplicates: false,
-        };
-        let memory_id = match single_body(
-            dispatch(
-                RequestBody::Encode(encode),
-                brain_ops::RequestCaller::for_tests().with_operation_key([10; 16]),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        ) {
-            ResponseBody::Encode(r) => r.memory_id,
-            _ => unreachable!(),
-        };
-        // Two FORGET calls with different request_ids → first stamps,
-        // second is AlreadyTombstoned (no metadata write).
-        for rid in [[11u8; 16], [12u8; 16]] {
-            let _ = dispatch(
-                RequestBody::Forget(ForgetRequest {
-                    memory_id,
-                    mode: ForgetMode::Soft,
-                    txn_id: None,
-                    act_as: None,
-                }),
-                brain_ops::RequestCaller::for_tests().with_operation_key(rid),
-                &fix.ctx,
-            )
-            .await
-            .unwrap();
-        }
-        let row = read_meta(&fix.metadata, MemoryId::from(memory_id)).unwrap();
-        let stamp = row.tombstoned_at_unix_nanos.unwrap();
-        // Wait briefly and re-check that the stamp didn't shift.
-        glommio::timer::sleep(Duration::from_millis(10)).await;
-        let row2 = read_meta(&fix.metadata, MemoryId::from(memory_id)).unwrap();
-        assert_eq!(row2.tombstoned_at_unix_nanos, Some(stamp));
-    });
+fn read_forget_row(data: &Path, live: Option<&Path>, memory_id: u128) -> MemoryMetadata {
+    let (_, records) = active_records(data, FORGET_SPACE, live);
+    let db = match live {
+        Some(scratch) => open_copy(&records, scratch).expect("open live generation copy"),
+        None => brain_metadata::MetadataDb::open(records).expect("open stopped generation"),
+    };
+    let txn = db.read_txn().unwrap();
+    let table = txn.open_table(MEMORIES_TABLE).unwrap();
+    let row = table.get(memory_id.to_be_bytes()).unwrap().unwrap();
+    row.value()
+}
+
+#[tokio::test]
+async fn forget_stamps_tombstoned_at_unix_nanos() {
+    let data = tempfile::tempdir().unwrap();
+    let (server, mut client) = build_forget_fixture(data.path()).await;
+    let memory_id = client
+        .encode(FORGET_SPACE, FORGET_SUBJECT, "doomed")
+        .await
+        .memory_id;
+    client.forget(FORGET_SPACE, FORGET_SUBJECT, memory_id).await;
+    drop(client);
+    server.stop().await;
+
+    let row = read_forget_row(data.path(), None, memory_id);
+    assert!(
+        row.tombstoned_at_unix_nanos.is_some(),
+        "FORGET must stamp tombstoned_at"
+    );
+}
+
+#[tokio::test]
+async fn forget_replay_does_not_overwrite_stamp() {
+    let data = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let (server, mut client) = build_forget_fixture(data.path()).await;
+    let memory_id = client
+        .encode(FORGET_SPACE, FORGET_SUBJECT, "doomed-twice")
+        .await
+        .memory_id;
+    client.forget(FORGET_SPACE, FORGET_SUBJECT, memory_id).await;
+    let row = read_forget_row(data.path(), Some(scratch.path()), memory_id);
+    let stamp = row.tombstoned_at_unix_nanos.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    client.forget(FORGET_SPACE, FORGET_SUBJECT, memory_id).await;
+    drop(client);
+    server.stop().await;
+    let row2 = read_forget_row(data.path(), None, memory_id);
+    assert_eq!(row2.tombstoned_at_unix_nanos, Some(stamp));
 }
 
 // ===========================================================================
@@ -613,7 +619,8 @@ fn custom_grace_period_honoured() {
         assert!(memory_exists(&fix.metadata, id));
 
         // Drop grace to 1 day; now eligible.
-        let short = SlotReclamationWorker::new().with_grace_period(Duration::from_secs(24 * 3600));
+        let short = SlotReclamationWorker::new()
+            .with_forget_grace(ForgetGrace::new(Duration::from_secs(24 * 3600)).unwrap());
         let processed = run_one(&short, fix.ctx).await.unwrap();
         assert_eq!(processed, 1);
         assert!(!memory_exists(&fix.metadata, id));

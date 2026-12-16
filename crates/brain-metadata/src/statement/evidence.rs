@@ -68,6 +68,9 @@ use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use smallvec::SmallVec;
 
 use crate::evidence_reclaim::{read_statement_evidence_entries_w, rescore_after_evidence_removal};
+use crate::tables::entity_mention::{
+    mentions_of_memory_bounds, MentionByMemoryKey, ENTITY_MENTIONS_BY_MEMORY_TABLE,
+};
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
@@ -240,6 +243,34 @@ fn restore_contributors(
     drop(rows);
     effects.finish(txn)?;
     Ok(())
+}
+
+/// Resolve the capped evidence index page against primary rows in the same scope.
+pub fn read_statement_evidence_page(
+    txn: &ReadTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    as_of: u64,
+    limit: usize,
+) -> Result<(Vec<brain_core::Statement>, u64), StatementOpError> {
+    use crate::tables::statement::{
+        memory_statements_as_of, statement_from_metadata, OpenStatementRows,
+    };
+
+    let page = memory_statements_as_of(txn, scope, memory, as_of, limit.min(200))?;
+    let statements = txn.open_statement_rows()?;
+    let mut rows = Vec::with_capacity(page.ids().len());
+    for id in page.ids() {
+        let row = statements
+            .get(id.to_bytes())?
+            .ok_or(StatementOpError::DecodeFailed)?
+            .value();
+        if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes {
+            return Err(StatementOpError::DecodeFailed);
+        }
+        rows.push(statement_from_metadata(&row).ok_or(StatementOpError::DecodeFailed)?);
+    }
+    Ok((rows, page.total()))
 }
 
 // ---------------------------------------------------------------------------
@@ -439,6 +470,57 @@ pub fn read_evidence_entries_w(
             let over = row.ok_or(StatementOpError::DecodeFailed)?;
             Ok(over.to_entries())
         }
+    }
+}
+
+/// Projects statement evidence to distinct memories at their strongest citation.
+pub fn related_evidence_strengths(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    reference: &EvidenceRef,
+) -> Result<std::collections::BTreeMap<MemoryId, u32>, StatementOpError> {
+    let mut strengths = std::collections::BTreeMap::<MemoryId, u32>::new();
+    for entry in read_evidence_entries_w(txn, scope, reference)? {
+        let strength = u32::from(entry.confidence_milli);
+        strengths
+            .entry(entry.memory_id)
+            .and_modify(|existing| *existing = (*existing).max(strength))
+            .or_insert(strength);
+    }
+    Ok(strengths)
+}
+
+/// A snapshot probe for evidence citing one entity.
+pub struct EntityEvidenceReader {
+    table: redb::ReadOnlyTable<MentionByMemoryKey, ()>,
+    scope: RowScope,
+    entity: [u8; 16],
+}
+
+impl EntityEvidenceReader {
+    pub fn open(
+        txn: &ReadTransaction,
+        scope: RowScope,
+        entity: brain_core::EntityId,
+    ) -> Result<Self, StatementOpError> {
+        Ok(Self {
+            table: txn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?,
+            scope,
+            entity: entity.to_bytes(),
+        })
+    }
+
+    /// Seek to the first citation under the exact (scope, memory, entity) prefix.
+    pub fn contains(&self, memory: MemoryId) -> Result<bool, StatementOpError> {
+        let (mut first, mut last) = mentions_of_memory_bounds(self.scope, memory);
+        first.3 = self.entity;
+        last.3 = self.entity;
+        Ok(self
+            .table
+            .range(first..=last)?
+            .next()
+            .transpose()?
+            .is_some())
     }
 }
 

@@ -70,9 +70,10 @@ use super::space_backoff::{
     ProviderAdmission, SpaceBackoff, FAULT_BACKOFF_BASE_MS, NO_CREDENTIAL_RETRY_MS,
 };
 use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
+pub use super::QuestionPublicationSettled;
 use super::{
-    DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationMember,
-    SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
+    DerivationMemberOutcome, SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPort,
+    SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
     SPACE_TARGETS_PER_CYCLE,
 };
 use brain_core::nodes::assertion_derivation::{
@@ -122,7 +123,7 @@ use brain_metadata::tables::predicate::{PREDICATES_TABLE, PREDICATE_EMBEDDINGS_T
 use brain_metadata::tables::relation::RELATION_TYPE_EMBEDDINGS_TABLE;
 use brain_metadata::{
     entity_get_inside_wtxn, pipeline_has_extracted, resolution_audit_write, retraction_matches,
-    MAX_DERIVATIONS_PER_RECORD,
+    DerivedCounts, MAX_DERIVATIONS_PER_RECORD,
 };
 use brain_metadata::{llm_spend_add, tables::llm_spend::llm_spend_stage};
 use brain_ops::apply::encode_helpers::{
@@ -140,6 +141,9 @@ use brain_ops::{
 };
 use brain_protocol::shared::enums::{
     EventType, StageAuditStatus, StageExtractorPayload, StageKind, StageOutcome, StagePayload,
+};
+use brain_storage::wal::payload::{
+    QuestionPublicationFailureCode, QuestionPublicationSettlementOutcome,
 };
 use futures_lite::FutureExt;
 use glommio::timer::sleep;
@@ -319,6 +323,8 @@ pub struct ExtractorWorker {
     /// The exact-space owner. `None` leaves exact-space extraction queues
     /// undrained; production shards always wire it.
     space_derivation: Option<Rc<dyn SpaceDerivationPort>>,
+    /// The shard's question-vector publication boundary.
+    question_publisher: Option<Rc<dyn QuestionVectorPublisher>>,
     space_detector: Option<Rc<dyn DetectPort>>,
     space_composer: Option<Rc<dyn ComposePort>>,
     space_stage_timeouts: SpaceStageTimeouts,
@@ -608,6 +614,7 @@ impl ExtractorWorker {
             last_llm_success_unix_nanos: AtomicU64::new(0),
             rebuild_deps: None,
             space_derivation: None,
+            question_publisher: None,
             space_detector: None,
             space_composer: None,
             space_stage_timeouts: SpaceStageTimeouts::DEFAULT,
@@ -638,6 +645,13 @@ impl ExtractorWorker {
     #[must_use]
     pub fn with_space_derivation(mut self, port: Rc<dyn SpaceDerivationPort>) -> Self {
         self.space_derivation = Some(port);
+        self
+    }
+
+    /// Wire the shard's question-vector publication boundary.
+    #[must_use]
+    pub fn with_question_publisher(mut self, publisher: Rc<dyn QuestionVectorPublisher>) -> Self {
+        self.question_publisher = Some(publisher);
         self
     }
 
@@ -834,6 +848,22 @@ async fn wait_for_extraction(
         std::future::pending::<()>().await;
     };
     hint.or(space_hint).or(timer).await;
+}
+
+/// Run the extractor's queue processing against an explicitly supplied fixture store.
+#[doc(hidden)]
+pub async fn drain_fixture_records(
+    worker: &ExtractorWorker,
+    ctx: &WorkerContext,
+    records: &brain_planner::SharedMetadataDb,
+) -> Result<usize, WorkerError> {
+    let config = worker.config();
+    let pending = load_pending_batch_in_store(worker, records, config.batch_size)
+        .map_err(WorkerError::Ops)?;
+    let deadline = CycleDeadline::new(Instant::now(), config.max_runtime);
+    Ok(process_chunk(worker, ctx, records, &pending, deadline)
+        .await
+        .drained)
 }
 
 async fn do_extractor_cycle_inner(
@@ -1098,7 +1128,7 @@ struct SpacePhaseReport {
     /// Memories left queued for a later cycle by the classifier budget, the
     /// deadline, shutdown, or a batch the owner committed only in part.
     deferred: usize,
-    /// Memories left queued until their retry is due.
+    /// Memories waiting until their next extraction or publication attempt.
     backing_off: usize,
     statements: u32,
     /// Commit batches sent to the owner.
@@ -1309,6 +1339,13 @@ async fn run_space_phase(
         }
         report.spaces += 1;
         let backing_off = report.backing_off;
+        if let Err(error) =
+            publish_pending_questions(worker, ctx, port, target, budget, &stop, &now, &mut report)
+                .await
+        {
+            note_space_error(worker, target, error, now(), &mut report);
+            continue;
+        }
         match load_space(worker, port, target, budget, &now, &mut report).await {
             Ok(inputs) if !inputs.is_empty() => lanes.push(SpaceLane {
                 target,
@@ -1442,7 +1479,19 @@ async fn load_space(
     now: &impl Fn() -> u64,
     report: &mut SpacePhaseReport,
 ) -> Result<Vec<SpaceDerivationInput>, SpaceDerivationPortError> {
-    let ids = worker.space_retries.lock().tracked_page(target);
+    // A committed publication has no extraction queue row to load.
+    let ids: Vec<_> = {
+        let mut retries = worker.space_retries.lock();
+        let page = retries.tracked_page(target);
+        page.into_iter()
+            .filter(|&id| {
+                !matches!(
+                    retries.get(target, id),
+                    Some(SpaceRetry::PendingQuestions { .. })
+                )
+            })
+            .collect()
+    };
     let tracked = if ids.is_empty() {
         Vec::new()
     } else {
@@ -2249,7 +2298,7 @@ async fn commit_stale_batch(
     for (&id, outcome) in ids.iter().zip(outcomes) {
         match outcome {
             DerivationMemberOutcome::Committed(committed) => {
-                settle_committed(worker, ctx, target, id, None, committed, report).await;
+                settle_committed(worker, ctx, target, id, None, committed.counts(), report).await;
             }
             DerivationMemberOutcome::Stale => {
                 worker.space_retries.lock().remove(target, id);
@@ -2380,7 +2429,7 @@ async fn commit_space_batch(
                         target,
                         id,
                         receipt.failed_reason(),
-                        committed,
+                        committed.counts(),
                         report,
                     )
                     .await;
@@ -2444,17 +2493,357 @@ fn failed_attempt_reason(receipt: &DerivationReceipt) -> &'static str {
     }
 }
 
+/// Publishes this target's due question revisions: retries the worker tracks
+/// first, then the owner's pending publications, at most `budget` attempts.
+#[allow(clippy::too_many_arguments)]
+async fn publish_pending_questions(
+    worker: &ExtractorWorker,
+    ctx: &WorkerContext,
+    port: &dyn SpaceDerivationPort,
+    target: SpaceDerivationTarget,
+    budget: usize,
+    stop: &impl Fn() -> bool,
+    now: &impl Fn() -> u64,
+    report: &mut SpacePhaseReport,
+) -> Result<(), SpaceDerivationPortError> {
+    let tracked: Vec<_> = {
+        let mut retries = worker.space_retries.lock();
+        let page = retries.tracked_page(target);
+        page.into_iter()
+            .filter_map(|id| match retries.get(target, id) {
+                Some(SpaceRetry::PendingQuestions {
+                    publication, due, ..
+                }) => Some((id, publication.clone(), *due)),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut used = 0;
+    for (id, publication, due) in tracked {
+        if used == budget || stop() {
+            return Ok(());
+        }
+        if due > now() {
+            report.backing_off += 1;
+            continue;
+        }
+        used += 1;
+        attempt_question_publication(worker, ctx, port, target, id, publication, now, report)
+            .await?;
+    }
+    let Some(limit) = NonZeroUsize::new(
+        (budget - used)
+            .saturating_mul(EXTRACTION_QUEUE_OVERDRAIN_FACTOR)
+            .min(EXTRACTION_QUEUE_MAX_SCAN),
+    )
+    .filter(|_| !stop()) else {
+        return Ok(());
+    };
+    for (id, revision) in port
+        .pending_question_publications(target, None, limit)
+        .await?
+    {
+        if used == budget || stop() {
+            break;
+        }
+        let admitted = {
+            let mut retries = worker.space_retries.lock();
+            retries.get(target, id).is_none() && retries.admit(target, id).is_some()
+        };
+        if !admitted {
+            continue;
+        }
+        let _reservation = SpaceReservation {
+            retries: &worker.space_retries,
+            target,
+            memory: id,
+        };
+        used += 1;
+        let publication = QuestionPublication {
+            namespace_name: None,
+            counts: DerivedCounts::default(),
+            revision: Some(revision),
+            stage: QuestionPublicationStage::WriteVectors,
+        };
+        attempt_question_publication(worker, ctx, port, target, id, publication, now, report)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The shard's durable and live question-vector publication boundary.
+pub trait QuestionVectorPublisher {
+    fn publish_question_vectors(
+        &self,
+        target: SpaceDerivationTarget,
+        memory: MemoryId,
+        revision: u64,
+        vectors: Vec<(u8, [f32; brain_core::VECTOR_DIM])>,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, brain_ops::handlers::HypeWorkerError>> + '_>>;
+}
+
+#[derive(Clone)]
+struct QuestionPublication {
+    namespace_name: Option<Arc<str>>,
+    counts: DerivedCounts,
+    revision: Option<u64>,
+    stage: QuestionPublicationStage,
+}
+
+#[derive(Clone)]
+enum QuestionPublicationStage {
+    WriteVectors,
+    RefreshPending,
+    Published,
+    Failed(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attempt_question_publication(
+    worker: &ExtractorWorker,
+    ctx: &WorkerContext,
+    port: &dyn SpaceDerivationPort,
+    target: SpaceDerivationTarget,
+    memory: MemoryId,
+    mut publication: QuestionPublication,
+    now: &impl Fn() -> u64,
+    report: &mut SpacePhaseReport,
+) -> Result<(), SpaceDerivationPortError> {
+    use brain_ops::handlers::HypeWorkerError;
+
+    let counts = publication.counts;
+    if matches!(
+        publication.stage,
+        QuestionPublicationStage::WriteVectors | QuestionPublicationStage::RefreshPending
+    ) {
+        let questions = port.committed_questions(target, memory).await;
+        let mut empty_revision = false;
+        let write = match questions {
+            Ok(Some((revision, questions)))
+                if publication
+                    .revision
+                    .is_none_or(|expected| expected == revision) =>
+            {
+                empty_revision = questions.is_empty();
+                // Only a revision with questions admits durable publication work.
+                if !empty_revision {
+                    publication.revision = Some(revision);
+                }
+                publish_question_vectors(
+                    worker,
+                    ctx,
+                    target,
+                    memory,
+                    publication.namespace_name.as_deref(),
+                    revision,
+                    questions,
+                )
+                .await
+            }
+            Ok(_) => {
+                if publication.revision.is_some() {
+                    drop_stale_question_publication(worker, target, memory);
+                } else {
+                    settle_committed(worker, ctx, target, memory, None, counts, report).await;
+                }
+                return Ok(());
+            }
+            Err(error) => Err(HypeWorkerError::Storage(error.to_string())),
+        };
+
+        let reason = match write {
+            Ok(true) => None,
+            Ok(false) => {
+                drop_stale_question_publication(worker, target, memory);
+                return Ok(());
+            }
+            Err(error) => {
+                warn!(
+                    memory_id = %format_args!("{:032x}", u128::from(memory)),
+                    %error,
+                    "committed question vectors unavailable"
+                );
+                if matches!(error, HypeWorkerError::RefreshPending(_)) {
+                    publication.stage = QuestionPublicationStage::RefreshPending;
+                }
+                let attempts = worker.space_retries.lock().defer_publication(
+                    target,
+                    memory,
+                    publication.clone(),
+                    now(),
+                );
+                if matches!(publication.stage, QuestionPublicationStage::RefreshPending)
+                    || attempts < worker.retry_policy.max_apply_attempts_per_memory
+                    || (publication.revision.is_none() && !empty_revision)
+                {
+                    report.backing_off += 1;
+                    return Ok(());
+                }
+                Some(error.to_string())
+            }
+        };
+        publication.stage = match reason {
+            Some(reason) => QuestionPublicationStage::Failed(reason),
+            None => QuestionPublicationStage::Published,
+        };
+    }
+
+    let (outcome, reason) = match &publication.stage {
+        QuestionPublicationStage::Published => {
+            (QuestionPublicationSettlementOutcome::Published, None)
+        }
+        QuestionPublicationStage::Failed(reason) => (
+            QuestionPublicationSettlementOutcome::Failed(
+                QuestionPublicationFailureCode::RetryExhausted,
+            ),
+            Some(reason.clone()),
+        ),
+        QuestionPublicationStage::WriteVectors | QuestionPublicationStage::RefreshPending => {
+            unreachable!("publication attempt reached an outcome")
+        }
+    };
+    let Some(revision) = publication.revision else {
+        settle_committed(
+            worker,
+            ctx,
+            target,
+            memory,
+            reason.as_deref(),
+            counts,
+            report,
+        )
+        .await;
+        return Ok(());
+    };
+    match port
+        .settle_question_publication(target, memory, revision, outcome)
+        .await
+    {
+        Ok(QuestionPublicationSettled::Settled) => {
+            settle_committed(
+                worker,
+                ctx,
+                target,
+                memory,
+                reason.as_deref(),
+                counts,
+                report,
+            )
+            .await;
+            Ok(())
+        }
+        Ok(QuestionPublicationSettled::Stale) => {
+            drop_stale_question_publication(worker, target, memory);
+            Ok(())
+        }
+        Err(error) => {
+            worker
+                .space_retries
+                .lock()
+                .defer_publication(target, memory, publication, now());
+            Err(error)
+        }
+    }
+}
+
+fn drop_stale_question_publication(
+    worker: &ExtractorWorker,
+    target: SpaceDerivationTarget,
+    memory: MemoryId,
+) {
+    debug!(
+        memory_id = %format_args!("{:032x}", u128::from(memory)),
+        "question publication revision is no longer pending"
+    );
+    worker.space_retries.lock().remove(target, memory);
+}
+
+async fn publish_question_vectors(
+    worker: &ExtractorWorker,
+    ctx: &WorkerContext,
+    target: SpaceDerivationTarget,
+    memory: MemoryId,
+    namespace_name: Option<&str>,
+    revision: u64,
+    questions: Vec<brain_metadata::tables::memory_artifacts::ArtifactQuestion>,
+) -> Result<bool, brain_ops::handlers::HypeWorkerError> {
+    use brain_ops::handlers::HypeWorkerError;
+
+    let unavailable = |error: &dyn std::fmt::Display| HypeWorkerError::Storage(error.to_string());
+    let mut ordinals = Vec::with_capacity(questions.len());
+    let mut texts = Vec::with_capacity(questions.len());
+    for question in questions {
+        ordinals.push(u8::try_from(question.ordinal).map_err(|error| unavailable(&error))?);
+        texts.push(question.text);
+    }
+    let vectors = if texts.is_empty() {
+        Vec::new()
+    } else {
+        let resolved;
+        let namespace_name = if let Some(name) = namespace_name {
+            name
+        } else {
+            let stores = ctx.ops.executor.stores.clone();
+            resolved = ctx
+                .ops
+                .hype_cleanup()
+                .run(move || {
+                    let txn = stores
+                        .shared()
+                        .read_txn()
+                        .map_err(|error| unavailable(&error))?;
+                    brain_metadata::namespace::namespace_name(&txn, target.namespace())
+                        .map_err(|error| unavailable(&error))?
+                        .ok_or_else(|| {
+                            HypeWorkerError::Storage("question namespace is gone".into())
+                        })
+                })
+                .await
+                .map_err(|error| unavailable(&error))??;
+            &resolved
+        };
+        let embedder = brain_ops::handlers::embed_credential::embedder_for(
+            &ctx.ops,
+            namespace_name,
+            target.space().into(),
+            brain_ops::handlers::embed_credential::EmbedUse::Write,
+        )
+        .await
+        .map_err(|error| unavailable(&error))?;
+        let vectors = brain_ops::embedding::embed_batch_reactor_safe(&embedder, texts)
+            .await
+            .map_err(|error| unavailable(&error))?;
+        if vectors.len() != ordinals.len() {
+            return Err(HypeWorkerError::Storage(
+                "question embedder returned an unexpected vector count".into(),
+            ));
+        }
+        vectors
+    };
+
+    let vectors: Vec<_> = ordinals.into_iter().zip(vectors).collect();
+    match &worker.question_publisher {
+        Some(publisher) => {
+            publisher
+                .publish_question_vectors(target, memory, revision, vectors)
+                .await
+        }
+        None => Err(HypeWorkerError::Unavailable(
+            "question publisher is absent".into(),
+        )),
+    }
+}
+
 async fn settle_committed(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     target: SpaceDerivationTarget,
     memory_id: MemoryId,
     abandoning: Option<&str>,
-    committed: SpaceDerivationCommitted,
+    counts: DerivedCounts,
     report: &mut SpacePhaseReport,
 ) {
     worker.space_retries.lock().remove(target, memory_id);
-    let counts = committed.counts();
     report.settled += 1;
     report.statements = report.statements.saturating_add(counts.statements);
     let (status, reason) = match abandoning {
@@ -3121,21 +3510,43 @@ enum SpaceRetry {
         attempts: u32,
         due: u64,
     },
+    /// A committed revision whose question vectors are not yet published.
+    PendingQuestions {
+        publication: QuestionPublication,
+        attempts: u32,
+        due: u64,
+    },
 }
 
 impl SpaceRetry {
     fn due(&self) -> u64 {
         match self {
             Self::Reserved => 0,
-            Self::Ladder { due, .. } | Self::PendingAbandonment { due, .. } => *due,
+            Self::Ladder { due, .. }
+            | Self::PendingAbandonment { due, .. }
+            | Self::PendingQuestions { due, .. } => *due,
         }
     }
 
     fn fence(&self) -> Option<AttemptFence> {
         match self {
-            Self::Reserved => None,
+            Self::Reserved | Self::PendingQuestions { .. } => None,
             Self::Ladder { fence, .. } | Self::PendingAbandonment { fence, .. } => Some(*fence),
         }
+    }
+
+    fn next_attempt(&self, now: u64) -> (u32, u64) {
+        let attempts = match self {
+            Self::Reserved => 1,
+            Self::Ladder { attempts, .. } | Self::PendingQuestions { attempts, .. } => {
+                attempts.saturating_add(1)
+            }
+            Self::PendingAbandonment { .. } => unreachable!("terminal members only abandon"),
+        };
+        (
+            attempts,
+            now.saturating_add(apply_retry_backoff_nanos(attempts)),
+        )
     }
 
     fn defer_abandonment(&mut self, now: u64) {
@@ -3234,17 +3645,30 @@ impl SpaceRetries {
         max: u32,
     ) -> bool {
         let member = self.member_mut(target, input.memory_id());
-        let attempts = match member {
-            SpaceRetry::Reserved => 1,
-            SpaceRetry::Ladder { attempts, .. } => attempts.saturating_add(1),
-            SpaceRetry::PendingAbandonment { .. } => unreachable!("terminal members only abandon"),
-        };
+        let (attempts, due) = member.next_attempt(now);
         *member = SpaceRetry::Ladder {
             fence: AttemptFence::of(input),
             attempts,
-            due: now.saturating_add(apply_retry_backoff_nanos(attempts)),
+            due,
         };
         attempts >= max
+    }
+
+    fn defer_publication(
+        &mut self,
+        target: SpaceDerivationTarget,
+        id: MemoryId,
+        publication: QuestionPublication,
+        now: u64,
+    ) -> u32 {
+        let member = self.member_mut(target, id);
+        let (attempts, due) = member.next_attempt(now);
+        *member = SpaceRetry::PendingQuestions {
+            publication,
+            attempts,
+            due,
+        };
+        attempts
     }
 
     fn remove(&mut self, target: SpaceDerivationTarget, id: MemoryId) {
@@ -6231,7 +6655,8 @@ fn run_apply_body(
         match item {
             ExtractedItem::EntityMention(_)
             | ExtractedItem::RoleClaim(_)
-            | ExtractedItem::AnsweredQuestion { .. } => {}
+            | ExtractedItem::AnsweredQuestion { .. }
+            | ExtractedItem::HypotheticalQuestion { .. } => {}
             ExtractedItem::StatementMention(sm) if sm.subject_is_memory => {
                 // Memory-subject temporal mention (the temporal extractor's
                 // resolved date). We DO NOT materialize it as a statement. The
@@ -14848,7 +15273,7 @@ define kind audit_entry {
     /// The exact-space phase against a fake owner port.
     mod space_drain {
         use std::cell::{Cell, RefCell};
-        use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+        use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
         use std::num::NonZeroUsize;
         use std::rc::Rc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14867,12 +15292,17 @@ define kind audit_entry {
         use brain_extractors::framework::assertion_stages::{
             ComposeInput, ComposePort, DetectInput, DetectPort, StageFuture, StageOutput,
         };
+        use brain_metadata::tables::memory_artifacts::ArtifactQuestion;
         use brain_metadata::{DerivedCounts, SubjectId, MAX_DERIVATIONS_PER_RECORD};
+        use brain_storage::wal::payload::{
+            QuestionPublicationFailureCode, QuestionPublicationSettlementOutcome,
+        };
 
         use super::super::{
             derive_space_attempt, failed_attempt, failed_attempt_reason, now_unix_nanos,
-            run_space_phase, CycleDeadline, ExtractorWorker, SpaceCycle, SpaceLane,
-            SpacePermitLimits, SpacePhaseReport, SpaceStageFailure, SpaceStageTimeouts,
+            run_space_phase, CycleDeadline, ExtractorWorker, QuestionPublicationSettled,
+            QuestionVectorPublisher, SpaceCycle, SpaceLane, SpacePermitLimits, SpacePhaseReport,
+            SpaceStageFailure, SpaceStageTimeouts,
         };
         use crate::context::WorkerContext;
         use crate::worker::Worker;
@@ -15001,7 +15431,15 @@ define kind audit_entry {
         /// its queue. Scripted answers replace the next calls' outcomes: a
         /// batch error, a member refusal, or an answer covering only the
         /// first members of the next batch.
+        type PendingRevisions = BTreeSet<(MemoryId, u64)>;
+
         struct FakePort {
+            /// Committed question revisions awaiting publication, per target.
+            pending_publications: RefCell<HashMap<SpaceDerivationTarget, PendingRevisions>>,
+            /// Outcomes the owner accepted for pending revisions, in order.
+            publication_outcomes: RefCell<Vec<QuestionPublicationSettlementOutcome>>,
+            /// The committed question section per memory.
+            committed_questions: RefCell<HashMap<MemoryId, (u64, Vec<ArtifactQuestion>)>>,
             targets: Vec<SpaceDerivationTarget>,
             paged_targets: Option<Vec<SpaceDerivationTarget>>,
             queues: RefCell<Vec<(SpaceDerivationTarget, Vec<SpaceDerivationInput>)>>,
@@ -15032,6 +15470,9 @@ define kind audit_entry {
                 queues: Vec<(SpaceDerivationTarget, Vec<SpaceDerivationInput>)>,
             ) -> Rc<Self> {
                 Rc::new(Self {
+                    pending_publications: RefCell::new(HashMap::new()),
+                    publication_outcomes: RefCell::new(Vec::new()),
+                    committed_questions: RefCell::new(HashMap::new()),
                     targets: queues.iter().map(|(t, _)| *t).collect(),
                     paged_targets: None,
                     queues: RefCell::new(queues),
@@ -15291,6 +15732,62 @@ define kind audit_entry {
                 _: Vec<MemoryId>,
             ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
                 unreachable!("fake queue contains only active memories")
+            }
+
+            fn committed_questions(
+                &self,
+                scope: SpaceDerivationTarget,
+                memory: MemoryId,
+            ) -> PortFuture<'_, Option<(u64, Vec<ArtifactQuestion>)>> {
+                Box::pin(async move {
+                    assert_eq!(scope, target());
+                    Ok(self.committed_questions.borrow().get(&memory).cloned())
+                })
+            }
+
+            fn pending_question_publications(
+                &self,
+                scope: SpaceDerivationTarget,
+                after: Option<(MemoryId, u64)>,
+                limit: NonZeroUsize,
+            ) -> PortFuture<'_, Vec<(MemoryId, u64)>> {
+                Box::pin(async move {
+                    use std::ops::Bound::{Excluded, Unbounded};
+
+                    let pending = self.pending_publications.borrow();
+                    let Some(revisions) = pending.get(&scope) else {
+                        return Ok(Vec::new());
+                    };
+                    let start = after.map_or(Unbounded, Excluded);
+                    Ok(revisions
+                        .range((start, Unbounded))
+                        .take(limit.get())
+                        .copied()
+                        .collect())
+                })
+            }
+
+            fn settle_question_publication(
+                &self,
+                scope: SpaceDerivationTarget,
+                memory: MemoryId,
+                revision: u64,
+                outcome: QuestionPublicationSettlementOutcome,
+            ) -> PortFuture<'_, QuestionPublicationSettled> {
+                Box::pin(async move {
+                    let mut pending = self.pending_publications.borrow_mut();
+                    let Some(revisions) = pending.get_mut(&scope) else {
+                        return Ok(QuestionPublicationSettled::Stale);
+                    };
+                    if !revisions.remove(&(memory, revision)) {
+                        return Ok(QuestionPublicationSettled::Stale);
+                    }
+                    if revisions.is_empty() {
+                        pending.remove(&scope);
+                    }
+                    self.publication_outcomes.borrow_mut().push(outcome);
+                    Ok(QuestionPublicationSettled::Settled)
+                })
             }
         }
 
@@ -16188,9 +16685,220 @@ define kind audit_entry {
             assert_eq!(drained, 3, "all three exact-space memories were derived");
             assert_eq!(port.commits().len(), 3);
             let rtxn = aids.read_txn().unwrap();
-            for slot in 1..=3 {
-                assert!(!brain_metadata::hype_has_vectors(&rtxn, input(slot).memory_id()).unwrap());
+            let vectors = rtxn
+                .inner()
+                .open_table(brain_metadata::aids::tables::HYPE_QUESTION_VECTORS_TABLE);
+            if let Ok(vectors) = vectors {
+                for row in redb::ReadableTable::iter(&vectors).unwrap() {
+                    let key = row.unwrap().0.value().to_vec();
+                    for slot in 1..=3 {
+                        assert!(
+                            !key.starts_with(&input(slot).memory_id().to_be_bytes()),
+                            "an assertion-set derivation publishes no question vector"
+                        );
+                    }
+                }
             }
+            assert!(
+                port.publication_outcomes.borrow().is_empty(),
+                "an assertion-set derivation opens no question publication"
+            );
+        }
+
+        /// Records published question vectors per committed revision.
+        #[derive(Default)]
+        struct RecordingPublisher {
+            published: RefCell<Vec<(MemoryId, u64, Vec<u8>)>>,
+        }
+
+        impl QuestionVectorPublisher for RecordingPublisher {
+            fn publish_question_vectors(
+                &self,
+                _: SpaceDerivationTarget,
+                memory: MemoryId,
+                revision: u64,
+                vectors: Vec<(u8, [f32; brain_core::VECTOR_DIM])>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<bool, brain_ops::handlers::HypeWorkerError>,
+                        > + '_,
+                >,
+            > {
+                self.published.borrow_mut().push((
+                    memory,
+                    revision,
+                    vectors.into_iter().map(|(ordinal, _)| ordinal).collect(),
+                ));
+                Box::pin(std::future::ready(Ok(true)))
+            }
+        }
+
+        #[test]
+        fn memories_question_vector_publication_port() {
+            let env = setup(None);
+            let scope = target();
+            let port = FakePort::new(env.running.clone(), vec![(scope, Vec::new())]);
+            let pending: Vec<_> = (1..=10).map(|slot| (input(slot).memory_id(), 2)).collect();
+            port.pending_publications
+                .borrow_mut()
+                .insert(scope, pending.iter().copied().collect());
+            let limit = NonZeroUsize::new(10).unwrap();
+            let one = NonZeroUsize::new(1).unwrap();
+            let published = QuestionPublicationSettlementOutcome::Published;
+            glommio::LocalExecutor::default().run(async {
+                let port: &dyn SpaceDerivationPort = &*port;
+                assert_eq!(
+                    port.pending_question_publications(scope, None, one)
+                        .await
+                        .unwrap(),
+                    pending[..1],
+                );
+                assert_eq!(
+                    port.pending_question_publications(scope, Some(pending[0]), limit)
+                        .await
+                        .unwrap(),
+                    pending[1..],
+                );
+                assert_eq!(
+                    port.settle_question_publication(scope, pending[0].0, 1, published)
+                        .await
+                        .unwrap(),
+                    QuestionPublicationSettled::Stale,
+                );
+                for &(memory, revision) in &pending {
+                    assert_eq!(
+                        port.settle_question_publication(scope, memory, revision, published)
+                            .await
+                            .unwrap(),
+                        QuestionPublicationSettled::Settled,
+                    );
+                }
+                assert!(port
+                    .pending_question_publications(scope, None, limit)
+                    .await
+                    .unwrap()
+                    .is_empty());
+            });
+        }
+
+        /// A pending committed revision is published by the space phase and
+        /// settled with the owner; the extraction outcome is announced once.
+        #[test]
+        fn memories_question_producer() {
+            use brain_metadata::tables::memory_artifacts::ArtifactQuestionSource;
+
+            let mut env = setup(None);
+            let shared = env.ctx.ops.executor.stores.shared();
+            let txn = shared.write_txn().unwrap();
+            brain_metadata::namespace::namespace_record(&txn, target().namespace(), "acme", 1)
+                .unwrap();
+            txn.commit().unwrap();
+            let memory = input(1).memory_id();
+            let port = FakePort::new(env.running.clone(), vec![(target(), Vec::new())]);
+            port.committed_questions.borrow_mut().insert(
+                memory,
+                (
+                    4,
+                    (0..3)
+                        .map(|ordinal| ArtifactQuestion {
+                            ordinal,
+                            source: ArtifactQuestionSource::Hyde,
+                            text: format!("Hypothetical question {ordinal}?"),
+                            answer: None,
+                        })
+                        .collect(),
+                ),
+            );
+            port.pending_publications
+                .borrow_mut()
+                .insert(target(), [(memory, 4)].into_iter().collect());
+            let publisher = Rc::new(RecordingPublisher::default());
+            env.worker = env
+                .worker
+                .with_question_publisher(publisher.clone())
+                .with_space_derivation(port.clone());
+            let report =
+                glommio::LocalExecutor::default().run(run_phase(&env, &port, 4, 1, now_unix_nanos));
+            assert_eq!(report.settled, 1);
+            assert_eq!(
+                port.publication_outcomes.borrow().as_slice(),
+                [QuestionPublicationSettlementOutcome::Published]
+            );
+            assert_eq!(
+                publisher.published.borrow().as_slice(),
+                [(memory, 4, vec![0, 1, 2])]
+            );
+            assert!(port.commits().is_empty());
+            assert!(env
+                .worker
+                .space_retries
+                .lock()
+                .get(target(), memory)
+                .is_none());
+        }
+
+        /// A publication without a publisher backs off along the retry ladder
+        /// and settles as retry-exhausted once the budget is spent.
+        #[test]
+        fn memories_question_vector_retry() {
+            use brain_metadata::tables::memory_artifacts::ArtifactQuestionSource;
+
+            let mut env = setup(None);
+            env.worker.retry_policy.max_apply_attempts_per_memory = 2;
+            let shared = env.ctx.ops.executor.stores.shared();
+            let txn = shared.write_txn().unwrap();
+            brain_metadata::namespace::namespace_record(&txn, target().namespace(), "acme", 1)
+                .unwrap();
+            txn.commit().unwrap();
+            let memory = input(1).memory_id();
+            let port = FakePort::new(env.running.clone(), vec![(target(), Vec::new())]);
+            port.committed_questions.borrow_mut().insert(
+                memory,
+                (
+                    4,
+                    vec![ArtifactQuestion {
+                        ordinal: 0,
+                        source: ArtifactQuestionSource::Hyde,
+                        text: "Hypothetical question?".into(),
+                        answer: None,
+                    }],
+                ),
+            );
+            port.pending_publications
+                .borrow_mut()
+                .insert(target(), [(memory, 4)].into_iter().collect());
+            env.worker = env.worker.with_space_derivation(port.clone());
+            glommio::LocalExecutor::default().run(async {
+                let report = run_phase(&env, &port, 4, 1, || 0).await;
+                assert_eq!(report.settled, 0);
+                assert_eq!(report.backing_off, 1);
+                let due = env
+                    .worker
+                    .space_retries
+                    .lock()
+                    .get(target(), memory)
+                    .unwrap()
+                    .due();
+                assert!(due > 0);
+                let report = run_phase(&env, &port, 4, 1, || due - 1).await;
+                assert_eq!(report.settled, 0);
+                assert!(port.publication_outcomes.borrow().is_empty());
+                let report = run_phase(&env, &port, 4, 1, || due).await;
+                assert_eq!(report.settled, 1);
+            });
+            assert_eq!(
+                port.publication_outcomes.borrow().as_slice(),
+                [QuestionPublicationSettlementOutcome::Failed(
+                    QuestionPublicationFailureCode::RetryExhausted
+                )]
+            );
+            assert!(env
+                .worker
+                .space_retries
+                .lock()
+                .get(target(), memory)
+                .is_none());
         }
 
         #[test]

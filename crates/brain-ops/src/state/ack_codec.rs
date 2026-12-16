@@ -25,9 +25,7 @@ use brain_core::{
 };
 use brain_storage::wal::record::Lsn;
 
-use crate::write::phase::{
-    PhaseAck, SupersedeReplacementId, SupersedeTarget, TombstoneMode, TombstoneTarget,
-};
+use crate::write::phase::{PhaseAck, SupersedeReplacementId, SupersedeTarget, TombstoneTarget};
 use crate::write::{WriteAck, WriteId};
 
 #[derive(Debug, thiserror::Error)]
@@ -129,6 +127,7 @@ mod tag {
 }
 
 mod tomb_tag {
+    // Reserved for retired memory tombstone acknowledgements.
     pub const MEMORY: u8 = 1;
     pub const ENTITY: u8 = 2;
     pub const STATEMENT: u8 = 3;
@@ -414,14 +413,6 @@ fn read_phase_ack(c: &mut Cursor<'_>) -> Result<PhaseAck, CodecError> {
 
 fn write_tombstone_target(out: &mut Vec<u8>, t: &TombstoneTarget) {
     match t {
-        TombstoneTarget::Memory { id, mode } => {
-            out.push(tomb_tag::MEMORY);
-            write_memory_id(out, *id);
-            out.push(match mode {
-                TombstoneMode::Soft => 0,
-                TombstoneMode::Hard => 1,
-            });
-        }
         TombstoneTarget::Entity(id) => {
             out.push(tomb_tag::ENTITY);
             out.extend_from_slice(&id.to_bytes());
@@ -440,14 +431,7 @@ fn write_tombstone_target(out: &mut Vec<u8>, t: &TombstoneTarget) {
 fn read_tombstone_target(c: &mut Cursor<'_>) -> Result<TombstoneTarget, CodecError> {
     let t = c.u8()?;
     Ok(match t {
-        tomb_tag::MEMORY => {
-            let id = read_memory_id(c)?;
-            let mode = match c.u8()? {
-                0 => TombstoneMode::Soft,
-                _ => TombstoneMode::Hard,
-            };
-            TombstoneTarget::Memory { id, mode }
-        }
+        tomb_tag::MEMORY => return Err(CodecError::UnknownTombstoneTargetTag(tomb_tag::MEMORY)),
         tomb_tag::ENTITY => TombstoneTarget::Entity(EntityId::from_bytes(c.bytes16()?)),
         tomb_tag::STATEMENT => TombstoneTarget::Statement(StatementId::from_bytes(c.bytes16()?)),
         tomb_tag::RELATION => TombstoneTarget::Relation(RelationId::from_bytes(c.bytes16()?)),
@@ -775,16 +759,19 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_tombstoned_memory_soft() {
-        let pa = PhaseAck::Tombstoned {
-            target: TombstoneTarget::Memory {
-                id: MemoryId::pack(0, 1, 0),
-                mode: TombstoneMode::Soft,
-            },
-            tombstoned_at_unix_nanos: 1_700_000_001_000,
-        };
-        let decoded = round_trip(ack_with(vec![pa.clone()]));
-        assert_eq!(decoded.phase_acks, vec![pa]);
+    fn retired_memory_tombstone_ack_is_refused() {
+        let mut bytes = encode_write_ack(&ack_with(Vec::new()));
+        bytes.truncate(bytes.len() - size_of::<u32>());
+        write_len(&mut bytes, 1);
+        bytes.extend_from_slice(&[tag::TOMBSTONED, tomb_tag::MEMORY]);
+        write_memory_id(&mut bytes, MemoryId::pack(0, 1, 0));
+        bytes.push(0);
+        write_u64(&mut bytes, 1_700_000_001_000);
+
+        assert!(matches!(
+            decode_write_ack(&bytes),
+            Err(CodecError::UnknownTombstoneTargetTag(tomb_tag::MEMORY))
+        ));
     }
 
     #[test]

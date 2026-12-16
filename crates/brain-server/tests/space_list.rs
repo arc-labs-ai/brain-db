@@ -96,6 +96,7 @@ async fn honors_requested_limit_and_cap_in_stable_order() {
                 subject: SUBJECT.into(),
                 grant: bits::STANDARD_SPACE,
             }),
+            extraction: brain_protocol::ExtractionMode::Enabled,
         });
         let (_, response) = client.call(request).await;
         assert!(

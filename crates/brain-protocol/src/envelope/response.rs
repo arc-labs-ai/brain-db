@@ -21,8 +21,10 @@
 //! with typed wire classifications.
 
 use crate::cbor::{from_cbor_bytes, write_cbor};
+use crate::codec::frame::Frame;
 use crate::codec::opcode::Opcode;
 use crate::connection::handshake::{AuthOkPayload, WelcomePayload};
+use crate::envelope::ResponseEnvelope;
 use crate::error::ProtocolError;
 
 // ---------------------------------------------------------------------------
@@ -83,6 +85,13 @@ pub enum ResponseBody {
     /// Single-frame enumeration page.
     MemoryList(MemoryListResponseFrame),
     MemoryInspect(Box<MemoryInspectResponse>),
+    MemoryGet(MemoryGetResponse),
+    MemorySimilar(MemorySimilarResponse),
+    MemoryHistory(MemoryHistoryResponse),
+    MemoryRelated(MemoryRelatedResponse),
+    MemorySupersede(MemorySupersedeResponse),
+    Restore(RestoreResponse),
+    Reextract(ReextractResponse),
     MemoryFeedback(MemoryFeedbackResponse),
     /// Single-frame typed-graph export page. Nodes and edges may repeat across pages.
     GraphFetch(GraphFetchResponseFrame),
@@ -170,6 +179,7 @@ pub enum ResponseBody {
     SpaceDelete(SpaceDeleteResponse),
     SessionCreate(SessionCreateResponse),
     SessionList(SessionListResponse),
+    SessionGet(SessionView),
     SessionDelete(SessionDeleteResponse),
 
     // A tenant's own LLM provider key.
@@ -187,6 +197,34 @@ pub enum ResponseBody {
 }
 
 impl ResponseBody {
+    /// Decode a unary memory lifecycle reply for the given request opcode.
+    /// A successful reply must use the paired opcode. An error reply uses ERROR.
+    pub fn decode_memory_lifecycle_response(
+        frame: &Frame,
+        request: Opcode,
+    ) -> Result<(ResponseEnvelope, Self), ProtocolError> {
+        let expected = request
+            .memory_lifecycle_reply()
+            .ok_or_else(|| ProtocolError::UnknownOpcode(request.as_u16()))?;
+        let actual = Opcode::from_u16(frame.header.opcode_u16())?;
+        if actual != expected && actual != Opcode::Error {
+            return Err(ProtocolError::BadFrame(format!(
+                "expected reply opcode {:#06x}, got {:#06x}",
+                expected.as_u16(),
+                actual.as_u16(),
+            )));
+        }
+        let (envelope, body) = ResponseEnvelope::decode_prefix(&frame.payload)?;
+        if envelope.receipt.op != request.as_u16() {
+            return Err(ProtocolError::BadFrame(format!(
+                "expected receipt opcode {:#06x}, got {:#06x}",
+                request.as_u16(),
+                envelope.receipt.op,
+            )));
+        }
+        Ok((envelope, Self::decode(actual, body)?))
+    }
+
     /// The opcode this body corresponds to.
     #[must_use]
     pub fn opcode(&self) -> Opcode {
@@ -203,6 +241,13 @@ impl ResponseBody {
             Self::Unlink(_) => Opcode::UnlinkResp,
             Self::MemoryList(_) => Opcode::MemoryListResp,
             Self::MemoryInspect(_) => Opcode::MemoryInspectResp,
+            Self::MemoryGet(_) => Opcode::MemoryGetResp,
+            Self::MemorySimilar(_) => Opcode::MemorySimilarResp,
+            Self::MemoryHistory(_) => Opcode::MemoryHistoryResp,
+            Self::MemoryRelated(_) => Opcode::MemoryRelatedResp,
+            Self::MemorySupersede(_) => Opcode::MemorySupersedeResp,
+            Self::Restore(_) => Opcode::RestoreResp,
+            Self::Reextract(_) => Opcode::ReextractResp,
             Self::MemoryFeedback(_) => Opcode::MemoryFeedbackResp,
             Self::GraphFetch(_) => Opcode::GraphFetchResp,
             Self::SubscribeEvent(_) => Opcode::SubscribeEvent,
@@ -263,6 +308,7 @@ impl ResponseBody {
             Self::SpaceDelete(_) => Opcode::SpaceDeleteResp,
             Self::SessionCreate(_) => Opcode::SessionCreateResp,
             Self::SessionList(_) => Opcode::SessionListResp,
+            Self::SessionGet(_) => Opcode::SessionGetResp,
             Self::SessionDelete(_) => Opcode::SessionDeleteResp,
             Self::LlmCredentialPut(_) => Opcode::LlmCredentialPutResp,
             Self::LlmCredentialGet(_) => Opcode::LlmCredentialGetResp,
@@ -291,7 +337,6 @@ impl ResponseBody {
             Self::RelationTraverse(r) => Some(r.is_final),
             Self::SchemaList(r) => Some(r.is_final),
             Self::ExtractorList(r) => Some(r.is_final),
-            Self::MemoryList(r) => Some(r.is_final),
             Self::GraphFetch(r) => Some(r.is_final),
             _ => None,
         }
@@ -319,6 +364,13 @@ impl ResponseBody {
             Self::Unlink(r) => write_cbor(r, buffer),
             Self::MemoryList(r) => write_cbor(r, buffer),
             Self::MemoryInspect(r) => write_cbor(r, buffer),
+            Self::MemoryGet(r) => write_cbor(r, buffer),
+            Self::MemorySimilar(r) => write_cbor(r, buffer),
+            Self::MemoryHistory(r) => write_cbor(r, buffer),
+            Self::MemoryRelated(r) => write_cbor(r, buffer),
+            Self::MemorySupersede(r) => write_cbor(r, buffer),
+            Self::Restore(r) => write_cbor(r, buffer),
+            Self::Reextract(r) => write_cbor(r, buffer),
             Self::MemoryFeedback(r) => write_cbor(r, buffer),
             Self::GraphFetch(r) => write_cbor(r, buffer),
             Self::SubscribeEvent(r) => write_cbor(r, buffer),
@@ -379,6 +431,7 @@ impl ResponseBody {
             Self::SpaceDelete(r) => write_cbor(r, buffer),
             Self::SessionCreate(r) => write_cbor(r, buffer),
             Self::SessionList(r) => write_cbor(r, buffer),
+            Self::SessionGet(r) => write_cbor(r, buffer),
             Self::SessionDelete(r) => write_cbor(r, buffer),
             Self::LlmCredentialPut(r) => write_cbor(r, buffer),
             Self::LlmCredentialGet(r) => write_cbor(r, buffer),
@@ -408,6 +461,13 @@ impl ResponseBody {
             Opcode::UnlinkResp => Self::Unlink(from_cbor_bytes(bytes)?),
             Opcode::MemoryListResp => Self::MemoryList(from_cbor_bytes(bytes)?),
             Opcode::MemoryInspectResp => Self::MemoryInspect(from_cbor_bytes(bytes)?),
+            Opcode::MemoryGetResp => Self::MemoryGet(from_cbor_bytes(bytes)?),
+            Opcode::MemorySimilarResp => Self::MemorySimilar(from_cbor_bytes(bytes)?),
+            Opcode::MemoryHistoryResp => Self::MemoryHistory(from_cbor_bytes(bytes)?),
+            Opcode::MemoryRelatedResp => Self::MemoryRelated(from_cbor_bytes(bytes)?),
+            Opcode::MemorySupersedeResp => Self::MemorySupersede(from_cbor_bytes(bytes)?),
+            Opcode::RestoreResp => Self::Restore(from_cbor_bytes(bytes)?),
+            Opcode::ReextractResp => Self::Reextract(from_cbor_bytes(bytes)?),
             Opcode::MemoryFeedbackResp => Self::MemoryFeedback(from_cbor_bytes(bytes)?),
             Opcode::GraphFetchResp => Self::GraphFetch(from_cbor_bytes(bytes)?),
             Opcode::SubscribeEvent => Self::SubscribeEvent(from_cbor_bytes(bytes)?),
@@ -476,6 +536,7 @@ impl ResponseBody {
             Opcode::SpaceDeleteResp => Self::SpaceDelete(from_cbor_bytes(bytes)?),
             Opcode::SessionCreateResp => Self::SessionCreate(from_cbor_bytes(bytes)?),
             Opcode::SessionListResp => Self::SessionList(from_cbor_bytes(bytes)?),
+            Opcode::SessionGetResp => Self::SessionGet(from_cbor_bytes(bytes)?),
             Opcode::SessionDeleteResp => Self::SessionDelete(from_cbor_bytes(bytes)?),
             Opcode::LlmCredentialPutResp => Self::LlmCredentialPut(from_cbor_bytes(bytes)?),
             Opcode::LlmCredentialGetResp => Self::LlmCredentialGet(from_cbor_bytes(bytes)?),
@@ -503,6 +564,7 @@ mod tests {
 
     use super::*;
     use crate::envelope::request::{EdgeKindWire, MemoryKindWire, WireMemoryId, WireUuid};
+    use crate::ops::space_state::{Known, UnknownReason};
 
     fn round_trip(body: ResponseBody) {
         let bytes = body.encode();
@@ -521,6 +583,245 @@ mod tests {
 
     fn sample_memory_id() -> WireMemoryId {
         ((7u128) << 72) | ((42u128) << 56) | 0x12_3456_u128
+    }
+
+    #[test]
+    fn memories_single_read_response_wire_round_trip() {
+        const MEMORY_ID: WireMemoryId = (1 << 64) + 1;
+        const SESSION_ID: u64 = (1 << 53) + 1;
+        const ROW: &[u8] = b"\xad\
+            \x69memory_id\xc2\x49\x01\x00\x00\x00\x00\x00\x00\x00\x01\
+            \x68space_id\x50\
+            \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+            \x6asession_id\x1b\x00\x20\x00\x00\x00\x00\x00\x01\
+            \x6fsession_ordinal\xf6\x67speaker\xf6\x64text\x64note\x64kind\x01\
+            \x69lifecycle\xa1\x65state\x67current\
+            \x6bingested_at\x01\
+            \x6csalience_now\xf9\x38\x00\x70salience_initial\xf9\x3c\x00\
+            \x66counts\xa2\x65state\x67unknown\x66reason\x6arebuilding\
+            \x68pipeline\xa3\x65state\x66failed\x65stage\x6aextraction\x65cause\x6fretry_exhausted";
+
+        let memory = MemoryListItem {
+            source: None,
+            memory_id: MEMORY_ID,
+            space_id: [0; 16],
+            session_id: SESSION_ID,
+            session_ordinal: None,
+            speaker: None,
+            text: "note".into(),
+            kind: 1,
+            lifecycle: MemoryLifecycleWire::Current,
+            ingested_at: 1,
+            created_at: None,
+            salience_now: 0.5,
+            salience_initial: 1.0,
+            counts: Known::Unknown {
+                reason: UnknownReason::Rebuilding,
+            },
+            pipeline: MemoryPipelineWire::Failed {
+                stage: MemoryPipelineStageWire::Extraction,
+                cause: MemoryPipelineCauseWire::RetryExhausted,
+            },
+        };
+
+        let detail = ResponseBody::MemoryGet(MemoryGetResponse {
+            memory: memory.clone(),
+            text_len: 4,
+            lsn: 42,
+            stored_at: 1,
+            supersedes: None,
+            superseded_by: None,
+            pipeline: Known::Exact {
+                value: MemoryPipelineDetailWire {
+                    settled: false,
+                    stages: vec![
+                        MemoryPipelineStageRecordWire {
+                            stage: MemoryPipelineStageWire::Extraction,
+                            state: MemoryPipelineStageStateWire::Failed {
+                                cause: MemoryPipelineCauseWire::RetryExhausted,
+                            },
+                            attempt: 2,
+                            at: Some(300),
+                        },
+                        MemoryPipelineStageRecordWire {
+                            stage: MemoryPipelineStageWire::EntityResolution,
+                            state: MemoryPipelineStageStateWire::Skipped,
+                            attempt: 1,
+                            at: Some(301),
+                        },
+                    ],
+                },
+            },
+        });
+        let detail_bytes = [
+            b"\xa5\x66memory".as_slice(),
+            ROW,
+            b"\x68text_len\x04\x63lsn\x18\x2a\x69stored_at\x01\
+              \x68pipeline\xa2\x65state\x65exact\x65value\
+              \xa2\x67settled\xf4\x66stages\x82\
+              \xbf\x65stage\x6aextraction\x65state\x66failed\x65cause\x6fretry_exhausted\
+              \x67attempt\x02\x62at\x19\x01\x2c\xff\
+              \xbf\x65stage\x71entity_resolution\x65state\x67skipped\
+              \x67attempt\x01\x62at\x19\x01\x2d\xff",
+        ]
+        .concat();
+
+        let session = ResponseBody::SessionGet(SessionView {
+            session_id: SESSION_ID,
+            created_at_unix_nanos: 1,
+            last_active_unix_nanos: 2,
+            title: None,
+            memory_count: 3,
+        });
+        let session_bytes = b"\xa4\x6asession_id\x1b\x00\x20\x00\x00\x00\x00\x00\x01\
+            \x75created_at_unix_nanos\x01\x76last_active_unix_nanos\x02\x6cmemory_count\x03";
+
+        let similar = ResponseBody::MemorySimilar(MemorySimilarResponse {
+            items: vec![MemorySimilarItem {
+                memory,
+                score: 0.75,
+            }],
+            incomplete: true,
+        });
+        let similar_bytes = [
+            b"\xa2\x65items\x81\xa2\x66memory".as_slice(),
+            ROW,
+            b"\x65score\xf9\x3a\x00\x6aincomplete\xf5",
+        ]
+        .concat();
+
+        for (request, response, low_byte, body, bytes) in [
+            (
+                Opcode::MemoryGetReq,
+                Opcode::MemoryGetResp,
+                0x2b,
+                detail,
+                detail_bytes.as_slice(),
+            ),
+            (
+                Opcode::SessionGetReq,
+                Opcode::SessionGetResp,
+                0x2c,
+                session,
+                session_bytes.as_slice(),
+            ),
+            (
+                Opcode::MemorySimilarReq,
+                Opcode::MemorySimilarResp,
+                0x2d,
+                similar,
+                similar_bytes.as_slice(),
+            ),
+        ] {
+            assert_eq!(request.as_u16().to_be_bytes(), [0, low_byte]);
+            assert_eq!(response.as_u16().to_be_bytes(), [0, low_byte | 0x80]);
+            assert_eq!(Opcode::from_u16(u16::from(low_byte)).unwrap(), request);
+            let reply = Opcode::from_u16(u16::from(low_byte | 0x80)).unwrap();
+            assert_eq!(reply, response);
+            assert!(request.is_request());
+            assert!(reply.is_response());
+            assert_eq!(body.opcode(), reply);
+            assert_eq!(body.is_final(), None);
+            assert_eq!(body.encode(), bytes);
+            assert_eq!(ResponseBody::decode(reply, bytes).unwrap(), body);
+            assert!(matches!(
+                ResponseBody::decode(request, bytes),
+                Err(ProtocolError::UnknownOpcode(_))
+            ));
+            assert!(matches!(
+                ResponseBody::decode(reply, b"\xa0"),
+                Err(ProtocolError::MalformedPayload(_))
+            ));
+        }
+        assert!(matches!(
+            Opcode::from_u16(0x007f),
+            Err(ProtocolError::UnknownOpcode(0x007f))
+        ));
+    }
+
+    #[test]
+    fn memories_source_wire_field() {
+        let mut detail = MemoryGetResponse {
+            memory: MemoryListItem {
+                source: None,
+                memory_id: sample_memory_id(),
+                space_id: [0; 16],
+                session_id: 7,
+                session_ordinal: None,
+                speaker: None,
+                text: "note".into(),
+                kind: 1,
+                lifecycle: MemoryLifecycleWire::Current,
+                ingested_at: 1,
+                created_at: None,
+                salience_now: 0.5,
+                salience_initial: 1.0,
+                counts: Known::Unknown {
+                    reason: UnknownReason::Rebuilding,
+                },
+                pipeline: MemoryPipelineWire::Failed {
+                    stage: MemoryPipelineStageWire::Extraction,
+                    cause: MemoryPipelineCauseWire::RetryExhausted,
+                },
+            },
+            text_len: 4,
+            lsn: 42,
+            stored_at: 1,
+            supersedes: None,
+            superseded_by: None,
+            pipeline: Known::Unknown {
+                reason: UnknownReason::Rebuilding,
+            },
+        };
+        let empty = ResponseBody::MemoryGet(detail.clone());
+        let bytes = empty.encode();
+        let source_fields = |bytes: &[u8]| {
+            let value: ciborium::value::Value = from_cbor_bytes(bytes).unwrap();
+            let fields = value.as_map().unwrap();
+            assert!(fields
+                .iter()
+                .all(|(key, _)| key.as_text() != Some("source")));
+            let memory = fields
+                .iter()
+                .find(|(key, _)| key.as_text() == Some("memory"))
+                .unwrap()
+                .1
+                .as_map()
+                .unwrap();
+            memory
+                .iter()
+                .find(|(key, _)| key.as_text() == Some("source"))
+                .map(|(_, source)| source.clone())
+        };
+        assert_eq!(source_fields(&bytes), None);
+        assert_eq!(
+            ResponseBody::decode(Opcode::MemoryGetResp, &bytes).unwrap(),
+            empty
+        );
+
+        let key_id = sample_uuid(0xa0);
+        detail.memory.source = Some(MemorySourceWire {
+            client_request_id: Some(
+                ClientRequestId::try_from("source-request".to_owned()).unwrap(),
+            ),
+            key_id: Some(key_id),
+        });
+        let body = ResponseBody::MemoryGet(detail);
+        let source = source_fields(&body.encode()).unwrap();
+        let fields = source.as_map().unwrap();
+        assert!(fields.iter().any(|(key, value)| {
+            key.as_text() == Some("client_request_id") && value.as_text() == Some("source-request")
+        }));
+        assert!(fields.iter().any(|(key, value)| {
+            key.as_text() == Some("key_id")
+                && value
+                    .as_bytes()
+                    .is_some_and(|bytes| bytes.as_slice() == key_id)
+        }));
+        let debug = format!("{body:?}");
+        assert!(!debug.contains("key_id"));
+        assert!(!debug.contains(&format!("{key_id:?}")));
+        round_trip(body);
     }
 
     #[test]
@@ -605,6 +906,7 @@ mod tests {
             memories: vec![MemoryResult {
                 speaker: None,
                 exchange: Vec::new(),
+                matched_question: None,
                 matched_statements: vec![crate::MatchedStatement {
                     text: "Alice visited the museum".into(),
                     subject: "Alice".into(),
@@ -614,12 +916,19 @@ mod tests {
                 text: "first result".into(),
                 similarity_score: 0.92,
                 confidence: 0.85,
-                salience: 0.5,
+                salience_now: 0.5,
                 kind: MemoryKindWire::Episodic,
                 space_id: sample_uuid(42),
                 session_id: 1_u64,
+                session_ordinal: None,
+                lifecycle: MemoryLifecycleWire::Current,
+                counts: Known::Unknown {
+                    reason: UnknownReason::Unavailable,
+                },
+                pipeline: MemoryPipelineWire::Unknown {
+                    reason: UnknownReason::Unavailable,
+                },
                 ingested_at: 1_700_000_000_000_000_000,
-                last_accessed_at_unix_nanos: 1_700_000_001_000_000_000,
                 contributing_retrievers: vec![
                     crate::shared::enums::RetrieverNameWire::Semantic,
                     crate::shared::enums::RetrieverNameWire::Lexical,
@@ -633,7 +942,6 @@ mod tests {
                     weight: 0.9,
                 }]),
                 salience_initial: 0.7,
-                access_count: 5,
                 lsn: 100,
                 flags: 0x1,
                 consolidated_at_unix_nanos: None,
@@ -835,18 +1143,21 @@ mod tests {
 
     #[test]
     fn forget_response_round_trips() {
-        round_trip(ResponseBody::Forget(ForgetResponse {
-            memory_id: sample_memory_id(),
-            was_already_forgotten: false,
-            edges_removed: 4,
-        }));
+        for restore_until in [Some(1_800_000_000_000_000_000), None] {
+            round_trip(ResponseBody::Forget(ForgetResponse {
+                memory_id: sample_memory_id(),
+                was_already_forgotten: false,
+                edges_removed: 4,
+                restore_until,
+            }));
+        }
     }
 
     #[test]
     fn subscribe_event_round_trips() {
         round_trip(ResponseBody::SubscribeEvent(SubscriptionEvent {
             event_type: EventType::Encoded,
-            memory_id: sample_memory_id(),
+            memory_id: Some(sample_memory_id()),
             session_id: 2_u64,
             text: "new memory".into(),
             kind: MemoryKindWire::Episodic,
@@ -996,6 +1307,7 @@ mod tests {
                 field: Some("top_k".into()),
                 expected: Some("[1, 1000]".into()),
                 actual: Some("5000".into()),
+                lifecycle_reason: None,
             }),
             retry_after_ms: None,
         }));
@@ -1108,7 +1420,7 @@ mod tests {
         assert_eq!(
             ResponseBody::SubscribeEvent(SubscriptionEvent {
                 event_type: EventType::Encoded,
-                memory_id: 0,
+                memory_id: Some(sample_memory_id()),
                 session_id: 0,
                 text: String::new(),
                 kind: MemoryKindWire::Episodic,

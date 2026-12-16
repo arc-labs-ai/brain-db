@@ -30,7 +30,6 @@ pub enum WorkerKind {
     Snapshot,
     // Typed-graph workers.
     Backfill,
-    ForgetCascade,
     /// Hard-deletes superseded statements past the configured retention.
     /// Scheduled by default but inert: retention defaults to 0, which
     /// means keep superseded statements forever. It sweeps nothing until
@@ -45,6 +44,8 @@ pub enum WorkerKind {
     StatementReclaim,
     /// Reclaims dead memory-frame bytes. Enabled by default in server configuration.
     FrameReclaim,
+    /// Physically expires retained memory history in exact spaces.
+    HistoryExpiry,
     /// Reclaims coined (`ImplicitFromWrite`) predicates that no live
     /// statement references any more. **Off by default** — enabled via
     /// `[workers.predicate_gc] enabled`. Closes the vocabulary side of the
@@ -145,10 +146,10 @@ impl WorkerKind {
             Self::EmbedderCacheEvict => "embedder_cache_evict",
             Self::Snapshot => "snapshot",
             Self::Backfill => "backfill",
-            Self::ForgetCascade => "forget_cascade",
             Self::SupersessionSweeper => "supersession_sweeper",
             Self::StatementReclaim => "statement_reclaim",
             Self::FrameReclaim => "frame_reclaim",
+            Self::HistoryExpiry => "history_expiry",
             Self::PredicateGc => "predicate_gc",
             Self::AuditLogSweeper => "audit_log_sweeper",
             Self::LlmCacheSweeper => "llm_cache_sweeper",
@@ -205,12 +206,12 @@ impl WorkerConfig {
             // Typed-graph workers.
             // Backfill is admin-triggered; the loop ticks fast when work is pending.
             WorkerKind::Backfill => (true, Duration::from_secs(1), 256, 20_000),
-            WorkerKind::ForgetCascade => (true, Duration::from_secs(1), 256, 10_000),
             WorkerKind::SupersessionSweeper => (true, Duration::from_secs(86400), 256, 30_000),
             // Off by default — like EntityGc, the operator opts in. Daily
             // cadence, bounded batch keeps each reclamation wtxn small.
             WorkerKind::StatementReclaim => (false, Duration::from_secs(86400), 256, 30_000),
             WorkerKind::FrameReclaim => (false, Duration::from_secs(86400), 16, 30_000),
+            WorkerKind::HistoryExpiry => (true, Duration::from_secs(60), 64, 5_000),
             // Off by default like the other reclaimers. The pass scans the
             // predicate table and probes the statement index per candidate,
             // so the batch is small and the cadence daily — vocabulary

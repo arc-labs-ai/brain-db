@@ -1575,6 +1575,7 @@ async fn create_space(client: &mut TcpStream, stream_id: u32) {
     let request = SpaceCreateRequest {
         metadata: None,
         act_as: None,
+        extraction: brain_protocol::ExtractionMode::Enabled,
     };
     let (opcode, body) = round_trip(client, stream_id, RequestBody::SpaceCreate(request)).await;
     match body {
@@ -1753,7 +1754,10 @@ async fn recall_ids_with_txn(
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
@@ -1933,7 +1937,10 @@ fn recall_request_for_test(cue: &str) -> RecallRequest {
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
@@ -1976,7 +1983,6 @@ async fn txn_recall_sees_buffered_writes() {
         brain_protocol::shared::primitives::MemoryKindWire::Episodic
     );
     assert_eq!(memory.lsn, 0);
-    assert_eq!(memory.access_count, 0);
     assert_eq!(memory.edges_out_count, 0);
     assert_eq!(memory.edges_in_count, 0);
     assert!(!recall_memory_ids(
@@ -2253,6 +2259,9 @@ async fn inspect(client: &mut TcpStream, stream_id: u32, memory_id: u128) -> Res
         cursors: Default::default(),
         trace: false,
         memory_id,
+        section_limit: None,
+        as_of: None,
+        include: vec![brain_protocol::ops::memory::MemoryInspectInclude::Vector],
         act_as: None,
     };
     let (opcode, response) =
@@ -2489,6 +2498,7 @@ async fn assert_generation_custody_refusal(root: &std::path::Path, fault: Genera
             RequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: None,
                 act_as: None,
+                extraction: brain_protocol::ExtractionMode::Enabled,
             }),
         )
         .await,

@@ -140,6 +140,7 @@ async fn sequential_writes(server: &support_harness::Server) -> Vec<(u32, u16, R
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         }),
     )
     .await;

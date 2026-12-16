@@ -177,6 +177,7 @@ async fn create_space(client: &mut TcpStream) -> u32 {
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         }),
     )
     .await;

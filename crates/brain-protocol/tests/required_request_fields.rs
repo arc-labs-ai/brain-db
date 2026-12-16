@@ -130,22 +130,21 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     // The feedback codec validates its private wire fields directly.
     ("MemoryFeedbackRequest", &[]),
     ("MemoryInspectRequest", &["memory_id"]),
+    ("MemoryGetRequest", &["memory_id"]),
+    ("MemoryHistoryRequest", &["memory_id"]),
+    // Declared keys; its hand-written decoder defaults `limit`, `group` and `cursor`.
+    (
+        "MemoryRelatedRequest",
+        &["memory_id", "limit", "group", "cursor", "act_as"],
+    ),
+    ("MemorySimilarRequest", &["memory_id"]),
+    (
+        "MemorySupersedeRequest",
+        &["memory_id", "text", "session_id"],
+    ),
     (
         "MemoryListRequest",
-        &[
-            "sort",
-            "dir",
-            "limit",
-            "cursor",
-            "kinds",
-            "include_tombstoned",
-            "time_axis",
-            "from_unix_nanos",
-            "to_unix_nanos",
-            "salience_min",
-            "salience_max",
-            "text_contains",
-        ],
+        &["sort", "dir", "limit", "cursor", "kinds"],
     ),
     ("MtlsClaim", &["cert_fingerprint", "asserted_subject"]),
     ("PingRequest", &["client_timestamp_unix_nanos"]),
@@ -206,7 +205,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "session_filter",
             "age_bound_unix_nanos",
             "as_of_record_time_unix_nanos",
-            "kind_filter",
             "salience_floor",
             "include_edges",
             "include_text",
@@ -214,6 +212,8 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "claims_cursor",
         ],
     ),
+    ("ReextractRequest", &["memory_id"]),
+    ("RestoreRequest", &["memory_id"]),
     (
         "RelationCreateRequest",
         &[
@@ -298,6 +298,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("ServerRequestId", &[]),
     ("SessionCreateRequest", &["session_id"]),
     ("SessionDeleteRequest", &["session_id"]),
+    ("SessionGetRequest", &["session_id"]),
     ("SessionListRequest", &["limit"]),
     ("SimilarityFilter", &["reference_memory_id", "threshold"]),
     (
@@ -448,6 +449,7 @@ fn parsed_fields() -> ParsedFields {
         let mut current_struct = String::new();
         let mut current_enum = String::new();
         let mut annotations = Vec::new();
+        let mut attribute: Option<String> = None;
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("pub struct ") {
                 current_struct = rest
@@ -490,8 +492,22 @@ fn parsed_fields() -> ParsedFields {
                     }
                 }
             }
-            if line.trim_start().starts_with("#[") || line.trim_start().starts_with("//") {
-                annotations.push(line.trim_start().to_string());
+            if let Some(open) = attribute.as_mut() {
+                open.push(' ');
+                open.push_str(line.trim());
+                if line.trim_end().ends_with(")]") {
+                    annotations.push(attribute.take().expect("open attribute"));
+                }
+                continue;
+            }
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("#[") && !trimmed.trim_end().ends_with(']') {
+                // A multi-line attribute is joined before it is read.
+                attribute = Some(trimmed.trim_end().to_string());
+                continue;
+            }
+            if trimmed.starts_with("#[") || trimmed.starts_with("//") {
+                annotations.push(trimmed.to_string());
                 continue;
             }
             if !current_struct.is_empty() {

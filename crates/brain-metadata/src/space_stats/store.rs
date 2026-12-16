@@ -4,8 +4,10 @@
 //! flag. Container keys hold the high 32 bits of a packed slot, and their
 //! bitmaps hold the low 16 bits.
 
+use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, Table, TableDefinition, WriteTransaction};
 use roaring::RoaringBitmap;
+use uuid::Uuid;
 
 pub use super::header::StatsKey;
 use super::header::{
@@ -13,12 +15,190 @@ use super::header::{
     StatsBudget, CHECKSUM_LEN, HEADER_LEN, JOURNAL_MAX_BYTES, JOURNAL_MAX_ENTRIES,
 };
 use super::image::{
-    GraphCensus, JournalEntry, StatsDelta, StatsDimension, StatsFacet, StatsImage, MAX_PACKED_SLOT,
+    GraphCensus, JournalEntry, StatsDelta, StatsDimension, StatsFacet, StatsImage,
+    TombstoneContribution, MAX_PACKED_SLOT,
 };
+use super::lifecycle;
 use crate::tables::scope::RowScope;
+
+use crate::tables::space::{space_key, SPACES_TABLE};
+use crate::{MetadataDbError, PublishedSpaceRecords, SpaceRecordsError};
 
 pub const SPACE_STATS_TABLE: TableDefinition<'static, StatsKey, &[u8]> =
     TableDefinition::new("space_stats");
+
+type ReadinessKey = (u32, [u8; 16], [u8; 16]);
+
+const DERIVED_READINESS: TableDefinition<ReadinessKey, &[u8]> =
+    TableDefinition::new("space_stats_derived_readiness");
+
+/// Coverage of the derived banks for one generation at a committed snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DerivedReadiness {
+    Unpublished,
+    Published { watermark: u64 },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DerivedReadinessError {
+    #[error(transparent)]
+    Stats(#[from] SpaceStatsError),
+    #[error("derived stats publication targets a different records generation")]
+    WrongGeneration,
+    #[error("derived stats readiness marker is corrupt")]
+    CorruptMarker,
+    #[error("fresh derived stats require an empty stats scope")]
+    AlreadyInitialized,
+}
+
+fn readiness_key(scope: RowScope, generation: Uuid) -> ReadinessKey {
+    (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        *generation.as_bytes(),
+    )
+}
+
+fn marker_checksum(key: &ReadinessKey, watermark: &[u8; 8]) -> [u8; CHECKSUM_LEN] {
+    let scope = RowScope::from_bytes(key.0, key.1);
+    let mut payload = [0; 24];
+    payload[..16].copy_from_slice(&key.2);
+    payload[16..].copy_from_slice(watermark);
+    row_checksum(&header_key(scope), &payload)
+}
+
+fn load_readiness(
+    table: &impl ReadableTable<ReadinessKey, &'static [u8]>,
+    key: ReadinessKey,
+) -> Result<DerivedReadiness, DerivedReadinessError> {
+    let Some(row) = table.get(key).map_err(SpaceStatsError::from)? else {
+        return Ok(DerivedReadiness::Unpublished);
+    };
+    let (watermark, checksum) = row
+        .value()
+        .split_first_chunk::<8>()
+        .ok_or(DerivedReadinessError::CorruptMarker)?;
+    if checksum != marker_checksum(&key, watermark) {
+        return Err(DerivedReadinessError::CorruptMarker);
+    }
+    Ok(DerivedReadiness::Published {
+        watermark: u64::from_be_bytes(*watermark),
+    })
+}
+
+pub fn read_derived_readiness(
+    txn: &ReadTransaction,
+    scope: RowScope,
+    generation: Uuid,
+) -> Result<DerivedReadiness, DerivedReadinessError> {
+    match txn.open_table(DERIVED_READINESS) {
+        Ok(table) => load_readiness(&table, readiness_key(scope, generation)),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(DerivedReadiness::Unpublished),
+        Err(error) => Err(SpaceStatsError::from(error).into()),
+    }
+}
+
+fn require_records_generation(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    identity: SpaceIdentity,
+) -> Result<(), DerivedReadinessError> {
+    if scope.space() != identity.space() {
+        return Err(DerivedReadinessError::WrongGeneration);
+    }
+    match PublishedSpaceRecords::read_records_owner(txn) {
+        Ok(Some(owner)) if owner == identity => {}
+        Err(SpaceRecordsError::Metadata(MetadataDbError::Storage(error))) => {
+            return Err(SpaceStatsError::from(error).into());
+        }
+        Err(SpaceRecordsError::Metadata(MetadataDbError::Table(error))) => {
+            return Err(SpaceStatsError::from(error).into());
+        }
+        Ok(_)
+        | Err(SpaceRecordsError::MissingOwnerRecord | SpaceRecordsError::OwnerRecordFormat(_)) => {
+            return Err(DerivedReadinessError::WrongGeneration);
+        }
+        Err(error) => {
+            return Err(
+                SpaceStatsError::from(redb::StorageError::Io(std::io::Error::other(error))).into(),
+            )
+        }
+    }
+    let spaces = txn
+        .open_table(SPACES_TABLE)
+        .map_err(SpaceStatsError::from)?;
+    if spaces
+        .get(space_key(scope.namespace_id, scope.space_id_bytes))
+        .map_err(SpaceStatsError::from)?
+        .is_none()
+    {
+        return Err(DerivedReadinessError::WrongGeneration);
+    }
+    Ok(())
+}
+
+fn write_readiness(
+    table: &mut Table<'_, ReadinessKey, &'static [u8]>,
+    key: ReadinessKey,
+    watermark: u64,
+) -> Result<(), DerivedReadinessError> {
+    let watermark = watermark.to_be_bytes();
+    let mut marker = [0; 8 + CHECKSUM_LEN];
+    marker[..8].copy_from_slice(&watermark);
+    marker[8..].copy_from_slice(&marker_checksum(&key, &watermark));
+    table
+        .insert(key, marker.as_slice())
+        .map_err(SpaceStatsError::from)?;
+    Ok(())
+}
+
+/// Publish coverage in the transaction that switches the validated derived banks.
+/// The rebuild owner verifies the candidate banks and watermark under the writer lease.
+pub fn publish_derived_readiness(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    identity: SpaceIdentity,
+    verified_watermark: u64,
+) -> Result<(), DerivedReadinessError> {
+    require_records_generation(txn, scope, identity)?;
+    let key = readiness_key(scope, identity.generation());
+    let mut table = txn
+        .open_table(DERIVED_READINESS)
+        .map_err(SpaceStatsError::from)?;
+    load_readiness(&table, key)?;
+    write_readiness(&mut table, key, verified_watermark)
+}
+
+/// Initialize the stats of a newly created empty records generation.
+/// Call in the creation transaction after inserting the scoped registry row.
+pub fn initialize_empty_derived_stats(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    identity: SpaceIdentity,
+) -> Result<(), DerivedReadinessError> {
+    require_records_generation(txn, scope, identity)?;
+    let key = readiness_key(scope, identity.generation());
+    let mut readiness = txn
+        .open_table(DERIVED_READINESS)
+        .map_err(SpaceStatsError::from)?;
+    let mut stats = txn
+        .open_table(SPACE_STATS_TABLE)
+        .map_err(SpaceStatsError::from)?;
+    let (lo, hi) = scope_rows(scope);
+    if load_readiness(&readiness, key)? != DerivedReadiness::Unpublished
+        || stats
+            .range(lo..=hi)
+            .map_err(SpaceStatsError::from)?
+            .next()
+            .transpose()
+            .map_err(SpaceStatsError::from)?
+            .is_some()
+    {
+        return Err(DerivedReadinessError::AlreadyInitialized);
+    }
+    write_control(&mut stats, scope, SpaceStatsHeader::ready(StatsBank::A))?;
+    write_readiness(&mut readiness, key, 0)
+}
 
 /// Tag bit of a cardinality row.
 pub const CARDINALITY: u8 = 0x40;
@@ -26,6 +206,70 @@ pub const CARDINALITY: u8 = 0x40;
 pub const HEADER: u8 = 0xFF;
 
 pub const JOURNAL: u8 = 0xFE;
+
+const RANK_PREFIX: u8 = 4;
+const RANK_MEMBER: u8 = 5;
+
+const _: () = {
+    assert!(RANK_PREFIX > StatsDimension::Tombstoned.encode().0);
+    assert!(RANK_MEMBER > RANK_PREFIX && RANK_MEMBER < CARDINALITY);
+};
+const RANK_NODE_BYTES: u64 = CONTAINER_KEY_BYTES + 8 + CHECKSUM_LEN as u64;
+const RANK_MEMBER_BYTES: u64 = CONTAINER_KEY_BYTES + 24 + CHECKSUM_LEN as u64;
+
+fn rank_key(scope: RowScope, bank: StatsBank, prefix: u64, depth: u32) -> StatsKey {
+    (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        bank.flag() | RANK_PREFIX,
+        prefix,
+        depth,
+    )
+}
+
+fn rank_count(
+    table: &impl ReadableTable<StatsKey, &'static [u8]>,
+    key: StatsKey,
+) -> Result<u64, SpaceStatsError> {
+    let row = table.get(key)?;
+    decode_cardinality(&key, row.as_ref().map(|row| row.value()))
+}
+
+/// Follow the timestamp boundary through the counted radix tree. Each
+/// sibling is accounted for as a whole, regardless of its population.
+pub fn rank_suffix(
+    table: &impl ReadableTable<StatsKey, &'static [u8]>,
+    scope: RowScope,
+    bank: StatsBank,
+    total: u64,
+    includes: impl Fn(u64) -> bool,
+) -> Result<u64, SpaceStatsError> {
+    if !includes(u64::MAX) {
+        return Ok(0);
+    }
+    let mut prefix = 0;
+    let mut parent = total;
+    let mut suffix = 0;
+    for depth in 1..=u64::BITS {
+        let bit = 1 << (u64::BITS - depth);
+        let left = rank_count(table, rank_key(scope, bank, prefix, depth))?;
+        let right = rank_count(table, rank_key(scope, bank, prefix | bit, depth))?;
+        if left.checked_add(right) != Some(parent) {
+            return Err(SpaceStatsError::CorruptCardinality);
+        }
+        if includes(prefix | (bit - 1)) {
+            suffix += right;
+            parent = left;
+        } else {
+            prefix |= bit;
+            parent = right;
+        }
+        if parent == 0 {
+            return Ok(suffix);
+        }
+    }
+    Ok(suffix + parent)
+}
 
 pub const fn journal_key(scope: RowScope, attempt: u64, seq: u32) -> StatsKey {
     (
@@ -43,7 +287,8 @@ pub const CONTAINER_KEY_BYTES: u64 = 4 + 16 + 1 + 8 + 4;
 /// Create the table so read transactions can open it.
 pub fn materialize(wtxn: &WriteTransaction) -> Result<(), redb::TableError> {
     drop(wtxn.open_table(SPACE_STATS_TABLE)?);
-    Ok(())
+    drop(wtxn.open_table(DERIVED_READINESS)?);
+    lifecycle::materialize(wtxn)
 }
 
 #[must_use]
@@ -180,11 +425,12 @@ pub fn decode_bitmap(key: &StatsKey, bytes: &[u8]) -> Result<RoaringBitmap, Spac
     Ok(bitmap)
 }
 
-/// Counts bitmap and cardinality row operations during a stats transition.
+/// Counts index work during a stats transition.
 #[derive(Default)]
 pub struct StatsWork {
     bitmap_rows: usize,
     cardinality_rows: usize,
+    rank_rows: usize,
 }
 
 impl StatsWork {
@@ -195,17 +441,22 @@ impl StatsWork {
     pub fn cardinality_rows(&self) -> usize {
         self.cardinality_rows
     }
+
+    /// Rank keys visited, counting each key once per timestamp insertion or removal.
+    pub fn rank_rows(&self) -> usize {
+        self.rank_rows
+    }
 }
 
 /// Move a memory's slot between bitmaps for one row change, inside the
 /// row's own write transaction. `before` is the image of the row as it was
 /// (`None` when the transaction creates it); `after` the image of the row as
 /// written (`None` when the transaction deletes it). A change that leaves
-/// every facet as it was writes nothing. The returned counts include reads,
-/// writes and deletes of bitmap and cardinality rows.
+/// every facet and lifecycle entry as they were writes nothing. The returned counts include reads,
+/// writes and deletes of bitmap and cardinality rows, plus rank keys visited.
 ///
 /// A damaged index is marked unavailable in the same transaction as the
-/// records change. The caller aborts on storage failure.
+/// records change. The caller aborts on lifecycle or storage failure.
 pub fn record_transition(
     wtxn: &WriteTransaction,
     budget: &StatsBudget,
@@ -213,10 +464,21 @@ pub fn record_transition(
     after: Option<StatsImage>,
 ) -> Result<StatsWork, SpaceStatsError> {
     let mut work = StatsWork::default();
-    let Some(delta) = StatsImage::diff(before.as_ref(), after.as_ref())? else {
+    let delta = StatsImage::diff(before.as_ref(), after.as_ref())?;
+    if let Some(delta) = &delta {
+        validate_slots(delta)?;
+    }
+    if let Some(image) = before.or(after) {
+        lifecycle::record(
+            wtxn,
+            image.scope(),
+            before.as_ref().and_then(StatsImage::lifecycle),
+            after.as_ref().and_then(StatsImage::lifecycle),
+        )?;
+    }
+    let Some(delta) = delta else {
         return Ok(work);
     };
-    validate_slots(&delta)?;
     record_change(
         wtxn,
         delta.scope,
@@ -310,6 +572,9 @@ fn record_change<Encoded: AsRef<[u8]>>(
 }
 
 fn validate_slots(delta: &StatsDelta) -> Result<(), SpaceStatsError> {
+    if let Some((slot, _)) = delta.tombstone_change() {
+        split_slot(slot)?;
+    }
     for (slot, _) in delta.removed.iter().chain(delta.added.iter()) {
         split_slot(*slot)?;
     }
@@ -457,6 +722,28 @@ fn encode_graph_transition(
     bytes
 }
 
+impl SpaceStatsHeader {
+    /// Replay the selected sequence range into this candidate bank. The
+    /// candidate owner publishes the returned header only after catch-up.
+    pub fn replay_candidate(
+        self,
+        txn: &WriteTransaction,
+        budget: &StatsBudget,
+        scope: RowScope,
+        attempt: u64,
+        entries: std::ops::Range<u32>,
+    ) -> Result<Self, SpaceStatsError> {
+        replay_journal(
+            &mut txn.open_table(SPACE_STATS_TABLE)?,
+            budget,
+            self,
+            scope,
+            attempt,
+            entries,
+        )
+    }
+}
+
 pub fn replay_journal(
     table: &mut Table<'_, StatsKey, &'static [u8]>,
     budget: &StatsBudget,
@@ -503,7 +790,8 @@ fn update_index(
 ) -> Result<SpaceStatsHeader, SpaceStatsError> {
     let mut header = header;
     header.apply_memory_transition(delta)?;
-    if delta.removed.is_none() && delta.added.is_none() {
+    let tombstone = delta.tombstone_change();
+    if delta.removed.is_none() && delta.added.is_none() && tombstone.is_none() {
         return Ok(header);
     }
     let mut store = StatsStore {
@@ -511,7 +799,11 @@ fn update_index(
         bank,
         header,
         table,
-        buffer: Vec::with_capacity(CONTAINER_VALUE_BYTES),
+        buffer: if delta.removed.is_some() || delta.added.is_some() {
+            Vec::with_capacity(CONTAINER_VALUE_BYTES)
+        } else {
+            Vec::new()
+        },
         work,
     };
     if let Some((slot, entries)) = delta.removed {
@@ -524,6 +816,14 @@ fn update_index(
             store.insert(budget, dimension, slot)?;
         }
     }
+    if let Some((slot, [old, new])) = tombstone {
+        if let Some(old) = old {
+            store.update_rank(budget, slot, old, false)?;
+        }
+        if let Some(new) = new {
+            store.update_rank(budget, slot, new, true)?;
+        }
+    }
     Ok(store.header)
 }
 
@@ -534,6 +834,11 @@ pub fn purge_space_stats(wtxn: &WriteTransaction, scope: RowScope) -> Result<(),
     for entry in table.extract_if(lo..=hi, |_, _| true)? {
         entry?;
     }
+    let mut readiness = wtxn.open_table(DERIVED_READINESS)?;
+    let keys = readiness_key(scope, Uuid::nil())..=readiness_key(scope, Uuid::max());
+    for entry in readiness.extract_if(keys, |_, _| true)? {
+        entry?;
+    }
     Ok(())
 }
 
@@ -541,6 +846,23 @@ pub fn purge_space_stats(wtxn: &WriteTransaction, scope: RowScope) -> Result<(),
 /// can hold: the portable format's 8-byte cookie and size, one 4-byte
 /// descriptive header, one 4-byte offset and a full 8 KiB bitset.
 pub const CONTAINER_VALUE_BYTES: usize = 8 + 4 + 4 + 8 * 1024 + CHECKSUM_LEN;
+
+fn write_count(
+    table: &mut Table<'_, StatsKey, &'static [u8]>,
+    key: StatsKey,
+    count: u64,
+) -> Result<(), SpaceStatsError> {
+    if count == 0 {
+        table.remove(key)?;
+    } else {
+        let mut row = [0; 8 + CHECKSUM_LEN];
+        let (payload, digest) = row.split_at_mut(8);
+        payload.copy_from_slice(&count.to_be_bytes());
+        digest.copy_from_slice(&row_checksum(&key, payload));
+        table.insert(key, row.as_slice())?;
+    }
+    Ok(())
+}
 
 /// The index of one space, open for point updates in one write transaction.
 struct StatsStore<'table, 'txn> {
@@ -555,6 +877,94 @@ struct StatsStore<'table, 'txn> {
 }
 
 impl StatsStore<'_, '_> {
+    fn update_rank(
+        &mut self,
+        budget: &StatsBudget,
+        slot: u64,
+        tombstone: TombstoneContribution,
+        add: bool,
+    ) -> Result<(), SpaceStatsError> {
+        let saturated = self.header.is_saturated(StatsFacet::Restorable);
+        let key = (
+            self.scope.namespace_id,
+            self.scope.space_id_bytes,
+            self.bank.flag() | RANK_MEMBER,
+            slot,
+            0,
+        );
+        let mut value = [0; 24 + CHECKSUM_LEN];
+        let (payload, checksum) = value.split_at_mut(24);
+        payload[..8].copy_from_slice(&tombstone.timestamp.to_be_bytes());
+        payload[8..].copy_from_slice(&tombstone.id);
+        checksum.copy_from_slice(&row_checksum(&key, payload));
+        {
+            let stored = self.table.get(key)?;
+            self.work.rank_rows += 1;
+            match stored {
+                Some(row) if row.value() != value => {
+                    return Err(SpaceStatsError::CorruptCardinality)
+                }
+                Some(_) if add => return Ok(()),
+                None if saturated || !add => return Ok(()),
+                _ => {}
+            }
+        }
+
+        let mut counts = [0; u64::BITS as usize];
+        let mut resized = RANK_MEMBER_BYTES;
+        let total = self.header.ranked_tombstones();
+        let mut parent = total;
+        for (index, (key, sibling)) in self.rank_path(tombstone.timestamp).enumerate() {
+            let count = rank_count(self.table, key)?;
+            let sibling = rank_count(self.table, sibling)?;
+            self.work.rank_rows += 2;
+            if count.checked_add(sibling) != Some(parent) || (!add && count == 0) {
+                return Err(SpaceStatsError::CorruptCardinality);
+            }
+            parent = count;
+            counts[index] = count;
+            if count == u64::from(!add) {
+                resized += RANK_NODE_BYTES;
+            }
+        }
+        if add && !self.header.admits_bytes(budget, resized) {
+            self.header.saturate(StatsFacet::Restorable);
+            return Ok(());
+        }
+        if (!add && total == 0) || (add && total > MAX_PACKED_SLOT) {
+            return Err(SpaceStatsError::CorruptCardinality);
+        }
+        if !add && self.header.bitmap_bytes() < resized {
+            return Err(SpaceStatsError::CorruptHeader);
+        }
+        for ((key, _), count) in self.rank_path(tombstone.timestamp).zip(counts) {
+            let updated = if add { count + 1 } else { count - 1 };
+            write_count(self.table, key, updated)?;
+        }
+        if add {
+            self.table.insert(key, value.as_slice())?;
+            self.header.resize(0, resized);
+            self.header.set_ranked_tombstones(total + 1);
+        } else {
+            self.table.remove(key)?;
+            self.header.resize(resized, 0);
+            self.header.set_ranked_tombstones(total - 1);
+        }
+        Ok(())
+    }
+
+    fn rank_path(&self, timestamp: u64) -> impl Iterator<Item = (StatsKey, StatsKey)> + use<> {
+        let (scope, bank) = (self.scope, self.bank);
+        (1..=u64::BITS).map(move |depth| {
+            let bit = 1 << (u64::BITS - depth);
+            let prefix = timestamp & !(bit - 1);
+            (
+                rank_key(scope, bank, prefix, depth),
+                rank_key(scope, bank, prefix ^ bit, depth),
+            )
+        })
+    }
+
     /// The container at `key` and its accounted bytes, `0` when absent.
     fn load(&mut self, key: &StatsKey) -> Result<(RoaringBitmap, u64), SpaceStatsError> {
         let stored = self.table.get(key)?;
@@ -594,17 +1004,8 @@ impl StatsStore<'_, '_> {
         members: u64,
     ) -> Result<(), SpaceStatsError> {
         let key = bank_cardinality_key(self.scope, self.bank, dimension);
-        if members == 0 {
-            self.table.remove(&key)?;
-            self.work.cardinality_rows += 1;
-        } else {
-            let mut row = [0; 8 + CHECKSUM_LEN];
-            let (payload, digest) = row.split_at_mut(8);
-            payload.copy_from_slice(&members.to_be_bytes());
-            digest.copy_from_slice(&row_checksum(&key, payload));
-            self.table.insert(&key, row.as_slice())?;
-            self.work.cardinality_rows += 1;
-        }
+        write_count(self.table, key, members)?;
+        self.work.cardinality_rows += 1;
         Ok(())
     }
 
@@ -686,6 +1087,7 @@ mod tests {
     use redb::{Database, ReadableDatabase};
 
     use super::*;
+    use crate::db::SPACE_RECORDS_OWNER_TABLE;
     use crate::space_stats::fixtures::{row, NAMESPACE, SPACE};
     use crate::space_stats::{RedbSpaceStats, StatsAnswer, StatsProvider};
     use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
@@ -694,6 +1096,188 @@ mod tests {
 
     fn scope() -> RowScope {
         RowScope::from_bytes(NAMESPACE, SPACE)
+    }
+
+    #[test]
+    fn memories_derived_readiness_is_scoped_and_transactional() {
+        use brain_core::SpaceId;
+        use brain_storage::NamespaceUuid;
+
+        let identity = |generation| {
+            SpaceIdentity::new(
+                NamespaceUuid::from_bytes([1; 16]),
+                SpaceId::from(SPACE),
+                Uuid::from_bytes([generation; 16]),
+            )
+            .unwrap()
+        };
+        let current = identity(2);
+        let foreign = identity(3);
+        let wrong_scope = RowScope::from_bytes(NAMESPACE + 1, SPACE);
+        let other_space = [0xAB; 16];
+        let other_scope = RowScope::from_bytes(NAMESPACE, other_space);
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let read = || db.begin_read().unwrap();
+        let readiness = |txn: &ReadTransaction, scope, generation| {
+            RedbSpaceStats::new(txn, scope).derived_readiness(generation)
+        };
+        assert_eq!(
+            readiness(&read(), scope(), current.generation()).unwrap(),
+            DerivedReadiness::Unpublished
+        );
+
+        let txn = db.begin_write().unwrap();
+        crate::tables::materialize_all_tables(&txn).unwrap();
+        let mut owner = [0; 64];
+        owner[..16].copy_from_slice(current.namespace().as_bytes());
+        owner[16..32].copy_from_slice(current.space().0.as_bytes());
+        owner[32..48].copy_from_slice(current.generation().as_bytes());
+        txn.open_table(SPACE_RECORDS_OWNER_TABLE)
+            .unwrap()
+            .insert("generation", owner.as_slice())
+            .unwrap();
+        {
+            let mut spaces = txn.open_table(SPACES_TABLE).unwrap();
+            let metadata = crate::tables::space::SpaceMetadata::new(0, "s".into(), None);
+            for space in [SPACE, other_space] {
+                spaces
+                    .insert(space_key(NAMESPACE, space), &metadata)
+                    .unwrap();
+            }
+        }
+        txn.commit().unwrap();
+
+        let before = read();
+        let txn = db.begin_write().unwrap();
+        assert!(matches!(
+            publish_derived_readiness(&txn, scope(), foreign, 20),
+            Err(DerivedReadinessError::WrongGeneration)
+        ));
+        assert!(matches!(
+            publish_derived_readiness(&txn, wrong_scope, current, 20),
+            Err(DerivedReadinessError::WrongGeneration)
+        ));
+        assert!(matches!(
+            publish_derived_readiness(&txn, other_scope, current, 20),
+            Err(DerivedReadinessError::WrongGeneration)
+        ));
+        txn.commit().unwrap();
+        let after_refusal = read();
+        for (scope, generation) in [
+            (scope(), current.generation()),
+            (scope(), foreign.generation()),
+            (wrong_scope, current.generation()),
+            (other_scope, current.generation()),
+        ] {
+            assert_eq!(
+                readiness(&after_refusal, scope, generation).unwrap(),
+                DerivedReadiness::Unpublished
+            );
+        }
+        let txn = db.begin_write().unwrap();
+        publish_derived_readiness(&txn, scope(), current, 20).unwrap();
+        txn.abort().unwrap();
+        assert_eq!(
+            readiness(&read(), scope(), current.generation()).unwrap(),
+            DerivedReadiness::Unpublished
+        );
+
+        let txn = db.begin_write().unwrap();
+        initialize_empty_derived_stats(&txn, scope(), current).unwrap();
+        txn.commit().unwrap();
+        let fresh = read();
+        let stats = RedbSpaceStats::new(&fresh, scope());
+        assert_eq!(
+            stats.derived_readiness(current.generation()).unwrap(),
+            DerivedReadiness::Published { watermark: 0 }
+        );
+        assert_eq!(
+            stats.cardinality(StatsDimension::Kind(1)).unwrap(),
+            StatsAnswer::Exact(0)
+        );
+        assert_eq!(
+            readiness(&before, scope(), current.generation()).unwrap(),
+            DerivedReadiness::Unpublished
+        );
+        assert_eq!(
+            stats.derived_readiness(foreign.generation()).unwrap(),
+            DerivedReadiness::Unpublished
+        );
+        assert_eq!(
+            readiness(&fresh, wrong_scope, current.generation()).unwrap(),
+            DerivedReadiness::Unpublished
+        );
+
+        let txn = db.begin_write().unwrap();
+        publish_derived_readiness(&txn, scope(), current, 20).unwrap();
+        txn.commit().unwrap();
+        assert_eq!(
+            readiness(&read(), scope(), current.generation()).unwrap(),
+            DerivedReadiness::Published { watermark: 20 }
+        );
+        assert_eq!(
+            stats.derived_readiness(current.generation()).unwrap(),
+            DerivedReadiness::Published { watermark: 0 }
+        );
+
+        let txn = db.begin_write().unwrap();
+        let key = readiness_key(scope(), current.generation());
+        let mut table = txn.open_table(DERIVED_READINESS).unwrap();
+        let corrupt = {
+            let mut marker = table.get(key).unwrap().unwrap().value().to_vec();
+            marker[0] ^= 1;
+            marker
+        };
+        table.insert(key, corrupt.as_slice()).unwrap();
+        drop(table);
+        assert!(matches!(
+            publish_derived_readiness(&txn, scope(), current, 21),
+            Err(DerivedReadinessError::CorruptMarker)
+        ));
+        txn.commit().unwrap();
+        assert!(matches!(
+            readiness(&read(), scope(), current.generation()),
+            Err(DerivedReadinessError::CorruptMarker)
+        ));
+
+        let txn = db.begin_write().unwrap();
+        purge_space_stats(&txn, scope()).unwrap();
+        txn.commit().unwrap();
+        assert_eq!(
+            readiness(&read(), scope(), current.generation()).unwrap(),
+            DerivedReadiness::Unpublished
+        );
+
+        let txn = db.begin_write().unwrap();
+        publish_derived_readiness(&txn, scope(), current, 20).unwrap();
+        txn.commit().unwrap();
+        let txn = db.begin_write().unwrap();
+        assert!(matches!(
+            initialize_empty_derived_stats(&txn, scope(), current),
+            Err(DerivedReadinessError::AlreadyInitialized)
+        ));
+        txn.commit().unwrap();
+        assert_eq!(
+            readiness(&read(), scope(), current.generation()).unwrap(),
+            DerivedReadiness::Published { watermark: 20 }
+        );
+
+        let txn = db.begin_write().unwrap();
+        purge_space_stats(&txn, scope()).unwrap();
+        txn.commit().unwrap();
+        seed_ready(&db, scope());
+        let txn = db.begin_write().unwrap();
+        assert!(matches!(
+            initialize_empty_derived_stats(&txn, scope(), current),
+            Err(DerivedReadinessError::AlreadyInitialized)
+        ));
+        txn.commit().unwrap();
+        assert_eq!(
+            readiness(&read(), scope(), current.generation()).unwrap(),
+            DerivedReadiness::Unpublished
+        );
     }
 
     fn database() -> Database {

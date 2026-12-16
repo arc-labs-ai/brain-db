@@ -171,10 +171,11 @@ impl PendingLinks {
             Ok(lsn) => lsn,
             Err(error) => return unresolved("space link", request_id, error),
         };
+        let retention = ctx.stores().shared().history_retention();
         let committed = ctx
             .records()
             .commit_usage(ctx.placement(), unavailable, |txn| {
-                commit_space_link(txn, &self.batch, lsn).map_err(link_error)
+                commit_space_link(txn, &self.batch, lsn, retention).map_err(link_error)
             });
         match committed {
             Ok(applied) => (

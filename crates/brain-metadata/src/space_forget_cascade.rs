@@ -23,8 +23,9 @@
 //! active, and a restore brings it back with the memory.
 //!
 //! A soft FORGET journals an undo record per changed statement and relation,
-//! and [`revert_space_forget`] replays them when the memory is restored inside
-//! [`FORGET_GRACE`]. A hard FORGET journals nothing, and a hard FORGET of a
+//! each expiring at the FORGET's record time plus the forget grace passed by the
+//! caller. [`revert_space_forget`] replays them when the memory is restored before
+//! that expiry. A hard FORGET journals nothing, and a hard FORGET of a
 //! soft-forgotten memory discards the undo records the soft one left: the
 //! cascade can no longer be reverted.
 
@@ -40,8 +41,8 @@ use redb::{MultimapTableDefinition, ReadableTable, WriteTransaction};
 
 use crate::cascade::{
     cascade_forget_to_cited_statements, cascade_forget_to_relations, cascade_revert_forget,
-    CascadeRevertError, EdgeCascadeError, UndoWriteCtx, DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
-    FORGET_GRACE,
+    CascadeHistory, CascadeRevertError, EdgeCascadeError, ForgetGrace, UndoWriteCtx,
+    DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
 };
 use crate::entity::lifecycle::{entity_archive_memory, entity_forget_revert};
 use crate::entity::ops::EntityOpError;
@@ -65,6 +66,7 @@ use crate::tables::entity_mention::{
     citation_key_of_by_memory, remove_citation, MentionCitationKey, ENTITY_MENTIONS_BY_MEMORY_TABLE,
 };
 use crate::tables::forget_undo::{forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE};
+use crate::tables::memory::restore_deadline;
 use crate::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{EvidenceEntryRow, STATEMENTS_BY_EVIDENCE_TABLE};
@@ -210,11 +212,14 @@ impl AssertionProjectionSource {
         at: u64,
     ) -> Result<(), SpaceDerivationError> {
         let key = self.key();
+        let identity = crate::entity::mention_records_identity(txn, self.scope)
+            .map_err(EntityOpError::from)?;
         for entry in txn
             .open_multimap_table(ASSERTION_CITATIONS)?
             .remove_all(key)?
         {
-            remove_citation(txn, self.scope, entry?.value()).map_err(EntityOpError::from)?;
+            remove_citation(txn, self.scope, identity, entry?.value())
+                .map_err(EntityOpError::from)?;
         }
         {
             let mut edges = txn.open_table(EDGES_TABLE)?;
@@ -418,8 +423,9 @@ pub enum SpaceMemoryState {
 }
 
 /// What one space FORGET cascade changed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpaceForgetCascade {
+    pub history_events: CascadeHistory,
     /// Statements tombstoned because their last evidence was forgotten.
     pub statements_tombstoned: Vec<StatementId>,
     /// Statements that lost the forgotten evidence and kept other evidence.
@@ -437,8 +443,9 @@ pub struct SpaceForgetCascade {
 }
 
 /// What one space restore reverted.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpaceForgetRevert {
+    pub history_events: CascadeHistory,
     pub statements_reverted: u64,
     pub statements_untombstoned: u64,
     pub relations_reverted: u64,
@@ -472,6 +479,7 @@ pub enum SpaceForgetCascadeError {
 
 /// Apply the cascade of a FORGET of `memory_id` in `scope`, committed at
 /// `forgot_at_unix_nanos`, inside the exact-space owner's write transaction.
+/// A soft FORGET's undo records expire at `forgot_at_unix_nanos` plus `grace`.
 ///
 /// # Errors
 /// Storage errors, and dependent rows that do not decode.
@@ -481,6 +489,7 @@ pub fn apply_space_forget_cascade(
     memory_id: MemoryId,
     transition: SpaceForgetTransition,
     forgot_at_unix_nanos: u64,
+    grace: ForgetGrace,
 ) -> Result<SpaceForgetCascade, SpaceForgetCascadeError> {
     if SchemaRebuildState::cancel_ticket(wtxn, scope, memory_id)?
         && outstanding_extraction_write(wtxn, memory_id)?.is_none()
@@ -489,8 +498,7 @@ pub fn apply_space_forget_cascade(
     }
     let undo = match transition {
         SpaceForgetTransition::SoftFromActive => Some(UndoWriteCtx {
-            grace_expiry_unix_nanos: forgot_at_unix_nanos
-                .saturating_add(u64::try_from(FORGET_GRACE.as_nanos()).unwrap_or(u64::MAX)),
+            grace_expiry_unix_nanos: restore_deadline(forgot_at_unix_nanos, grace.as_nanos()),
         }),
         SpaceForgetTransition::HardFromActive | SpaceForgetTransition::HardFromSoft => {
             discard_source_assertions(wtxn, scope, memory_id)?;
@@ -506,7 +514,7 @@ pub fn apply_space_forget_cascade(
     if let Some(undo) = undo {
         archive_assertions(wtxn, scope, memory_id, undo.grace_expiry_unix_nanos)?;
     }
-    let statements = cascade_forget_to_cited_statements(
+    let mut statements = cascade_forget_to_cited_statements(
         wtxn,
         scope,
         memory_id,
@@ -517,7 +525,10 @@ pub fn apply_space_forget_cascade(
     let archived = entity_archive_memory(wtxn, scope, memory_id)?;
     let relations =
         cascade_forget_to_relations(wtxn, scope, memory_id, forgot_at_unix_nanos, undo)?;
+    merge_history(&mut statements.history_events, archived.history_events);
+    merge_history(&mut statements.history_events, relations.history_events);
     Ok(SpaceForgetCascade {
+        history_events: statements.history_events,
         statements_tombstoned: statements.tombstoned_statement_ids,
         statements_evidence_dropped: statements.evidence_dropped,
         mentions_archived: archived.archived_mentions,
@@ -541,11 +552,13 @@ pub fn revert_space_forget(
     memory_id: MemoryId,
     restored_at_unix_nanos: u64,
 ) -> Result<SpaceForgetRevert, SpaceForgetCascadeError> {
-    let reverted =
+    let mut reverted =
         cascade_revert_forget(wtxn, scope, memory_id, restored_at_unix_nanos, usize::MAX)?;
     let mentions = entity_forget_revert(wtxn, scope, memory_id)?;
     restore_assertions(wtxn, scope, memory_id, restored_at_unix_nanos)?;
+    merge_history(&mut reverted.history_events, mentions.history_events);
     Ok(SpaceForgetRevert {
+        history_events: reverted.history_events,
         statements_reverted: reverted.statements_reverted,
         statements_untombstoned: reverted.statements_untombstoned,
         relations_reverted: reverted.relations_reverted,
@@ -611,6 +624,12 @@ fn assertion_undo_key(scope: RowScope, memory: MemoryId) -> AssertionForgetUndoK
         scope.space_id_bytes,
         memory.to_be_bytes(),
     )
+}
+
+fn merge_history(target: &mut CascadeHistory, source: CascadeHistory) {
+    for (memory, events) in source {
+        target.entry(memory).or_default().extend(events);
+    }
 }
 
 fn discard_forget_undo(

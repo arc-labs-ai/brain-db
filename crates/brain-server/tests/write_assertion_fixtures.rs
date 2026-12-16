@@ -702,6 +702,9 @@ async fn inspect(client: &mut Client, scope: Space, memory: u128) -> MemoryInspe
             memory_id: memory,
             act_as: scope.act_as(OWNER),
             trace: true,
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
         }))
         .await;
     let ResponseBody::MemoryInspect(view) = reply else {

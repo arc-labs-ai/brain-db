@@ -41,9 +41,7 @@ use brain_protocol::envelope::request::{
 };
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::shared::enums::ErrorCodeWire;
-use brain_protocol::{
-    ActAs, Frame, MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire,
-};
+use brain_protocol::{ActAs, Frame, MemoryListDirWire, MemoryListRequest, MemoryListSortWire};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -169,13 +167,15 @@ fn list_request(space: &str) -> RequestBody {
         limit: LIST_LIMIT,
         cursor: Vec::new(),
         kinds: Vec::new(),
-        include_tombstoned: false,
-        time_axis: MemoryListTimeAxisWire::Created,
-        from_unix_nanos: 0,
-        to_unix_nanos: 0,
-        salience_min: 0.0,
-        salience_max: 1.0,
-        text_contains: String::new(),
+        q: None,
+        state: Default::default(),
+        pipeline: None,
+        speaker: None,
+        entity: None,
+        session: None,
+        ids: Vec::new(),
+        ingested_from: None,
+        ingested_to: None,
         act_as: act_as(space),
     })
 }
@@ -191,7 +191,10 @@ fn recall_request(space: &str, cue: &str) -> RequestBody {
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
@@ -378,6 +381,7 @@ impl Conn {
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: act_as(space),
+            extraction: brain_protocol::ExtractionMode::Enabled,
         });
         loop {
             match self.call_once(&request).await {

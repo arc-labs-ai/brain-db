@@ -15,7 +15,7 @@
     "name": "req_encode",
     "opcode": "0x0020",
     "kind": "request",
-    "payload_len": 636
+    "payload_len": 665
   },
   {
     "name": "req_encode_trace",
@@ -39,13 +39,13 @@
     "name": "req_recall",
     "opcode": "0x0021",
     "kind": "request",
-    "payload_len": 358
+    "payload_len": 405
   },
   {
     "name": "req_recall_act_as",
     "opcode": "0x0021",
     "kind": "request",
-    "payload_len": 332
+    "payload_len": 340
   },
   {
     "name": "req_forget",
@@ -141,19 +141,19 @@
     "name": "req_memory_list",
     "opcode": "0x0027",
     "kind": "request",
-    "payload_len": 156
+    "payload_len": 60
   },
   {
     "name": "req_memory_inspect",
     "opcode": "0x0028",
     "kind": "request",
-    "payload_len": 24
+    "payload_len": 56
   },
   {
     "name": "req_memory_inspect_page",
     "opcode": "0x0028",
     "kind": "request",
-    "payload_len": 183
+    "payload_len": 215
   },
   {
     "name": "req_graph_fetch",
@@ -195,7 +195,7 @@
     "name": "resp_recall",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 1784
+    "payload_len": 1934
   },
   {
     "name": "resp_recall_empty",
@@ -213,13 +213,13 @@
     "name": "resp_recall_trace",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 3127
+    "payload_len": 3277
   },
   {
     "name": "resp_forget",
     "opcode": "0x00A4",
     "kind": "response",
-    "payload_len": 220
+    "payload_len": 243
   },
   {
     "name": "resp_entity_create",
@@ -309,25 +309,25 @@
     "name": "resp_memory_list",
     "opcode": "0x00A7",
     "kind": "response",
-    "payload_len": 588
+    "payload_len": 1241
   },
   {
     "name": "resp_memory_inspect",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 2306
+    "payload_len": 2449
   },
   {
     "name": "resp_memory_inspect_page",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 2424
+    "payload_len": 2567
   },
   {
     "name": "resp_memory_inspect_truncated",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 1711
+    "payload_len": 1854
   },
   {
     "name": "resp_graph_fetch",
@@ -414,6 +414,12 @@
     "payload_len": 15
   },
   {
+    "name": "req_space_create_extraction_disabled",
+    "opcode": "0x0070",
+    "kind": "request",
+    "payload_len": 35
+  },
+  {
     "name": "resp_space_create",
     "opcode": "0x00F0",
     "kind": "response",
@@ -444,6 +450,18 @@
     "payload_len": 216
   },
   {
+    "name": "req_space_status",
+    "opcode": "0x0060",
+    "kind": "request",
+    "payload_len": 2
+  },
+  {
+    "name": "resp_space_status",
+    "opcode": "0x00E0",
+    "kind": "response",
+    "payload_len": 726
+  },
+  {
     "name": "req_space_state",
     "opcode": "0x007D",
     "kind": "request",
@@ -453,13 +471,13 @@
     "name": "resp_space_state",
     "opcode": "0x00FD",
     "kind": "response",
-    "payload_len": 288
+    "payload_len": 590
   },
   {
     "name": "resp_space_state_bytes",
     "opcode": "0x00FD",
     "kind": "response",
-    "payload_len": 289
+    "payload_len": 320
   },
   {
     "name": "resp_space_status_schema_rederivation",
@@ -1342,5 +1360,155 @@
     "opcode": "0x00D0",
     "kind": "response",
     "payload_len": 52
+  },
+  {
+    "name": "req_memory_get",
+    "opcode": "0x002B",
+    "kind": "request",
+    "payload_len": 103
+  },
+  {
+    "name": "req_session_get",
+    "opcode": "0x002C",
+    "kind": "request",
+    "payload_len": 95
+  },
+  {
+    "name": "req_memory_similar",
+    "opcode": "0x002D",
+    "kind": "request",
+    "payload_len": 137
+  },
+  {
+    "name": "resp_memory_get",
+    "opcode": "0x00AB",
+    "kind": "response",
+    "payload_len": 893
+  },
+  {
+    "name": "resp_session_get",
+    "opcode": "0x00AC",
+    "kind": "response",
+    "payload_len": 270
+  },
+  {
+    "name": "resp_memory_similar",
+    "opcode": "0x00AD",
+    "kind": "response",
+    "payload_len": 705
+  },
+  {
+    "name": "req_memory_history",
+    "opcode": "0x0035",
+    "kind": "request",
+    "payload_len": 47
+  },
+  {
+    "name": "resp_memory_history",
+    "opcode": "0x00B5",
+    "kind": "response",
+    "payload_len": 348
+  },
+  {
+    "name": "req_memory_related",
+    "opcode": "0x0036",
+    "kind": "request",
+    "payload_len": 67
+  },
+  {
+    "name": "resp_memory_related",
+    "opcode": "0x00B6",
+    "kind": "response",
+    "payload_len": 756
+  },
+  {
+    "name": "req_memory_supersede",
+    "opcode": "0x0037",
+    "kind": "request",
+    "payload_len": 549
+  },
+  {
+    "name": "resp_memory_supersede",
+    "opcode": "0x00B7",
+    "kind": "response",
+    "payload_len": 237
+  },
+  {
+    "name": "req_memory_restore",
+    "opcode": "0x0038",
+    "kind": "request",
+    "payload_len": 27
+  },
+  {
+    "name": "resp_memory_restore",
+    "opcode": "0x00B8",
+    "kind": "response",
+    "payload_len": 202
+  },
+  {
+    "name": "req_memory_reextract",
+    "opcode": "0x0039",
+    "kind": "request",
+    "payload_len": 27
+  },
+  {
+    "name": "resp_memory_reextract",
+    "opcode": "0x00B9",
+    "kind": "response",
+    "payload_len": 212
+  },
+  {
+    "name": "resp_memory_lifecycle_event",
+    "opcode": "0x00B0",
+    "kind": "response",
+    "payload_len": 305
+  },
+  {
+    "name": "resp_memory_lagged_event",
+    "opcode": "0x00B0",
+    "kind": "response",
+    "payload_len": 251
+  },
+  {
+    "name": "resp_memory_forgotten_event",
+    "opcode": "0x00B0",
+    "kind": "response",
+    "payload_len": 280
+  },
+  {
+    "name": "resp_memory_superseded_event",
+    "opcode": "0x00B0",
+    "kind": "response",
+    "payload_len": 305
+  },
+  {
+    "name": "resp_memory_restored_event",
+    "opcode": "0x00B0",
+    "kind": "response",
+    "payload_len": 274
+  },
+  {
+    "name": "resp_error_lifecycle_already_superseded",
+    "opcode": "0x00FF",
+    "kind": "response",
+    "payload_len": 310
+  },
+  {
+    "name": "resp_error_lifecycle_forgotten",
+    "opcode": "0x00FF",
+    "kind": "response",
+    "payload_len": 301
+  },
+  {
+    "name": "resp_error_lifecycle_hard_forgotten",
+    "opcode": "0x00FF",
+    "kind": "response",
+    "payload_len": 306
+  },
+  {
+    "name": "resp_error_lifecycle_restore_window_closed",
+    "opcode": "0x00FF",
+    "kind": "response",
+    "payload_len": 313
   }
 ]

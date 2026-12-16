@@ -214,6 +214,7 @@ async fn create_space(client: &mut TcpStream) {
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
         }),
     )
     .await;
@@ -498,7 +499,10 @@ async fn query_explain_plans_graph_lane_and_refuses_statement_filters() {
             session_filter: None,
             age_bound_unix_nanos: None,
             as_of_record_time_unix_nanos: None,
-            kind_filter: None,
+            kinds: Vec::new(),
+            speaker: None,
+            entity: None,
+            state: brain_protocol::ops::memory::MemoryListStateWire::Current,
             salience_floor: 0.0,
             include_edges: false,
             include_graph: true,
@@ -597,7 +601,10 @@ async fn query_explain_and_recall_agree_on_session_filters() {
             session_filter: query.session_filter.clone(),
             age_bound_unix_nanos: None,
             as_of_record_time_unix_nanos: None,
-            kind_filter: None,
+            kinds: Vec::new(),
+            speaker: None,
+            entity: None,
+            state: brain_protocol::ops::memory::MemoryListStateWire::Current,
             salience_floor: 0.0,
             include_edges: false,
             include_graph: false,

@@ -22,7 +22,8 @@ use brain_core::nodes::SourceContext;
 use brain_core::{EdgeKind, MemoryId, NamespaceId, SpaceId, SubjectId, TrustTier};
 #[cfg(test)]
 use brain_core::{MemoryKind, SessionId};
-use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject};
+use brain_metadata::cascade::ForgetGrace;
+use brain_metadata::tables::memory::{restore_deadline, MemoryMetadata, MemorySubject};
 use brain_protocol::envelope::request::{ForgetMode, TxnBeginRequest};
 use brain_protocol::envelope::response::{
     ForgetResponse, TxnAbortResponse, TxnBeginResponse, TxnCommitResponse,
@@ -30,6 +31,7 @@ use brain_protocol::envelope::response::{
 use parking_lot::Mutex;
 
 use crate::error::OpError;
+use crate::write::EncodeSource;
 
 pub type TxnId = [u8; 16];
 
@@ -236,6 +238,7 @@ pub use pending_edges::{PendingEdge, PendingEdgeState};
 #[derive(Debug, Clone)]
 pub struct BufferedEncode {
     pub source_context: Option<SourceContext>,
+    pub source: Option<EncodeSource>,
     pub memory_id: MemoryId,
     pub metadata: MemoryMetadata,
     pub text: String,
@@ -573,7 +576,8 @@ impl TxnBuffer {
         &mut self,
         revision: &ForgetOverlayRevision,
         forget: BufferedForget,
-        preview: Result<(brain_planner::ForgetOutcome, u32), OpError>,
+        preview: Result<(brain_planner::ForgetOutcome, u32, Option<u64>), OpError>,
+        forget_grace: ForgetGrace,
     ) -> Result<Option<ForgetResponse>, OpError> {
         if let Some(response) = self.replay_forget(forget.request_id, forget.request_hash)? {
             return Ok(Some(response));
@@ -587,8 +591,14 @@ impl TxnBuffer {
             return Ok(None);
         }
         self.check_capacity_for_push()?;
-        let (outcome, edges_removed) = preview?;
-        Ok(Some(self.record_forget(forget, outcome, edges_removed)))
+        let (outcome, edges_removed, committed_deadline) = preview?;
+        Ok(Some(self.record_forget(
+            forget,
+            outcome,
+            edges_removed,
+            committed_deadline,
+            forget_grace,
+        )))
     }
 
     pub fn record_forget(
@@ -596,12 +606,38 @@ impl TxnBuffer {
         forget: BufferedForget,
         outcome: brain_planner::ForgetOutcome,
         edges_removed: u32,
+        committed_deadline: Option<u64>,
+        forget_grace: ForgetGrace,
     ) -> ForgetResponse {
         let tombstoned = matches!(outcome, brain_planner::ForgetOutcome::Tombstoned);
+        use brain_planner::ForgetOutcome;
+
+        let restore_until = match (forget.mode, outcome) {
+            (ForgetMode::Soft, ForgetOutcome::Tombstoned) => Some(restore_deadline(
+                forget.created_at_unix_nanos,
+                forget_grace.as_nanos(),
+            )),
+            (ForgetMode::Soft, ForgetOutcome::AlreadyTombstoned) => {
+                match self
+                    .forgets
+                    .iter()
+                    .rfind(|prior| prior.memory_id == forget.memory_id)
+                {
+                    Some(prior) if prior.mode == ForgetMode::Soft => Some(restore_deadline(
+                        prior.created_at_unix_nanos,
+                        forget_grace.as_nanos(),
+                    )),
+                    Some(_) => None,
+                    None => committed_deadline,
+                }
+            }
+            _ => None,
+        };
         let response = ForgetResponse {
             memory_id: forget.memory_id.raw(),
             was_already_forgotten: !tombstoned,
             edges_removed,
+            restore_until,
         };
         if tombstoned {
             let index = self.forgets.len();
@@ -1451,6 +1487,7 @@ mod tests {
         );
         BufferedEncode {
             source_context: None,
+            source: None,
             memory_id,
             metadata,
             text: "test".into(),
@@ -2118,10 +2155,16 @@ mod tests {
             request_hash: [2; 32],
             ..forget
         };
-        buffer.record_forget(earlier, brain_planner::ForgetOutcome::Tombstoned, 0);
-        let preview = |edges| Ok((brain_planner::ForgetOutcome::Tombstoned, edges));
+        buffer.record_forget(
+            earlier,
+            brain_planner::ForgetOutcome::Tombstoned,
+            0,
+            None,
+            ForgetGrace::DEFAULT,
+        );
+        let preview = |edges| Ok((brain_planner::ForgetOutcome::Tombstoned, edges, None));
         assert!(buffer
-            .record_forget_if_current(&stale, forget, preview(9))
+            .record_forget_if_current(&stale, forget, preview(9), ForgetGrace::DEFAULT)
             .unwrap()
             .is_none());
         assert!(buffer
@@ -2132,13 +2175,13 @@ mod tests {
 
         let current = buffer.forget_overlay_revision();
         let response = buffer
-            .record_forget_if_current(&current, forget, preview(8))
+            .record_forget_if_current(&current, forget, preview(8), ForgetGrace::DEFAULT)
             .unwrap()
             .unwrap();
         assert_eq!(response.edges_removed, 8);
         assert!(buffer.tombstoned.contains(&forget.memory_id));
         let replay = buffer
-            .record_forget_if_current(&stale, forget, preview(9))
+            .record_forget_if_current(&stale, forget, preview(9), ForgetGrace::DEFAULT)
             .unwrap()
             .unwrap();
         assert_eq!(replay.edges_removed, 8);
@@ -2147,7 +2190,7 @@ mod tests {
         let mut replacement = TxnBuffer::default();
         replacement.forget_overlay_revision();
         assert!(replacement
-            .record_forget_if_current(&stale, forget, preview(9))
+            .record_forget_if_current(&stale, forget, preview(9), ForgetGrace::DEFAULT)
             .unwrap()
             .is_none());
     }
@@ -2160,6 +2203,73 @@ mod tests {
             request_hash: [raw as u8; 32],
             created_at_unix_nanos: 0,
             space_id: SpaceId(uuid::Uuid::nil()),
+        }
+    }
+
+    #[test]
+    fn memories_forget_restore_until() {
+        use brain_planner::ForgetOutcome;
+
+        const FORGOTTEN_AT: u64 = 42;
+        const ONE_DAY_NANOS: u64 = 86_400_000_000_000;
+        let grace = ForgetGrace::new(std::time::Duration::from_secs(86_400)).unwrap();
+        let mut buffer = TxnBuffer::default();
+        let soft = BufferedForget {
+            created_at_unix_nanos: FORGOTTEN_AT,
+            ..txn_forget_member(1, ForgetMode::Soft)
+        };
+        let hard = BufferedForget {
+            created_at_unix_nanos: FORGOTTEN_AT,
+            ..txn_forget_member(2, ForgetMode::Hard)
+        };
+
+        let revision = buffer.forget_overlay_revision();
+        let soft_response = buffer
+            .record_forget_if_current(
+                &revision,
+                soft,
+                Ok((ForgetOutcome::Tombstoned, 0, None)),
+                grace,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            soft_response.restore_until,
+            Some(FORGOTTEN_AT + ONE_DAY_NANOS)
+        );
+
+        let revision = buffer.forget_overlay_revision();
+        let hard_response = buffer
+            .record_forget_if_current(
+                &revision,
+                hard,
+                Ok((ForgetOutcome::Tombstoned, 0, None)),
+                grace,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(hard_response.restore_until, None);
+
+        for (index, prior, expected) in [(3, soft, soft_response.restore_until), (4, hard, None)] {
+            let repeat = BufferedForget {
+                mode: ForgetMode::Soft,
+                created_at_unix_nanos: FORGOTTEN_AT + 1,
+                request_id: [index; 16],
+                request_hash: [index; 32],
+                ..prior
+            };
+            let revision = buffer.forget_overlay_revision();
+            let response = buffer
+                .record_forget_if_current(
+                    &revision,
+                    repeat,
+                    Ok((ForgetOutcome::AlreadyTombstoned, 0, None)),
+                    grace,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(response.was_already_forgotten);
+            assert_eq!(response.restore_until, expected);
         }
     }
 
@@ -2183,7 +2293,7 @@ mod tests {
         ] {
             let mut buffer = TxnBuffer::default();
             let forget = txn_forget_member(1, ForgetMode::Soft);
-            let response = buffer.record_forget(forget, outcome, 3);
+            let response = buffer.record_forget(forget, outcome, 3, None, ForgetGrace::DEFAULT);
             assert!(response.was_already_forgotten);
             assert_eq!(response.edges_removed, 3);
             assert_eq!(buffer.ops_count(), 0);
@@ -2211,6 +2321,8 @@ mod tests {
             txn_forget_member(7, ForgetMode::Soft),
             brain_planner::ForgetOutcome::Tombstoned,
             0,
+            None,
+            ForgetGrace::DEFAULT,
         );
         assert!(!response.was_already_forgotten);
         let operations = buffer.ordered_operations().unwrap();
@@ -2230,11 +2342,15 @@ mod tests {
             txn_forget_member(5, ForgetMode::Soft),
             brain_planner::ForgetOutcome::Tombstoned,
             0,
+            None,
+            ForgetGrace::DEFAULT,
         );
         buffer.record_forget(
             txn_forget_member(5, ForgetMode::Hard),
             brain_planner::ForgetOutcome::Tombstoned,
             0,
+            None,
+            ForgetGrace::DEFAULT,
         );
         assert_eq!(buffer.ops_count(), 2);
         let modes: Vec<_> = buffer

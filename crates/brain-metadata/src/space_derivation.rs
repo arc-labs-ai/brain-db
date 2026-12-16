@@ -32,6 +32,9 @@ use brain_storage::wal::payload::{
     encode_failed_derivation_receipt, AssertionSetCodecLimits, SpaceDerivationBody,
     SpaceDerivationEntry, SpaceDerivationOrigin, MAX_DERIVATION_RECORD_BYTES,
 };
+use brain_storage::wal::payload::{
+    QuestionPublicationFailureCode, QuestionPublicationSettlementOutcome,
+};
 use brain_storage::{wal::Lsn, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
@@ -45,7 +48,7 @@ use crate::entity::ops::{
 };
 use crate::entity::types::entity_type_lookup;
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
-use crate::relation::ops::{relation_create, RelationOpError};
+use crate::relation::ops::{relation_create_with_supersession, RelationOpError};
 use crate::relation::types::{
     relation_type_space_declared, relation_type_system_declared, RelationTypeOpError,
 };
@@ -57,11 +60,13 @@ use crate::space_edit::{EntitySpelling, ENTITY_SPELLINGS_MAX, ENTITY_SPELLING_MA
 use crate::space_encode_receipt::DerivationSummary;
 use crate::space_entity_vectors::entity_embed_enqueue;
 use crate::space_forget_cascade::{AssertionMentionWrites, AssertionProjectionSource};
+use crate::space_history::{append_history, HistoryChange, HistoryEvent, HistoryStoreError};
+use crate::space_related::{set_related_membership, RelatedAnchor, RelatedIndexError};
 use crate::space_schema::{
     SchemaRebuildError, SchemaRebuildState, SchemaRebuildTicket, SchemaTicketOutcome,
 };
 use crate::space_settlement::{
-    apply_transition, has_outstanding_obligation, FailureCause, Obligation, ProgressChange,
+    apply_transition, obligation_is_open, FailureCause, Obligation, ProgressChange,
     SettlementError, Stage, Transition, WriteKey,
 };
 use crate::statement::{pack_evidence_ids, StatementOpError};
@@ -107,8 +112,9 @@ pub use documents::{
 pub use receipts::{project_derivation_receipt, project_receipt, ReceiptProjection};
 pub use requeue::{
     apply_schema_page, apply_space_derivation_requeue, preview_schema_page,
-    preview_space_derivation_requeue, DerivationRequeue, DerivationRequeueError,
-    DerivationRequeueOutcome,
+    preview_space_derivation_requeue, BackfillPairs, BackfillVisit, DerivationRequeue,
+    DerivationRequeueError, DerivationRequeueOutcome, BACKFILL_DRY_RUN_WORKER_ID,
+    BACKFILL_WORKER_ID, MAX_BACKFILL_ATTEMPTS,
 };
 
 pub const MAX_DERIVED_ENTITIES: usize = 64;
@@ -123,6 +129,14 @@ const RECEIPTS: TableDefinition<[u8; 17], &[u8]> =
     TableDefinition::new("__space_derivation_receipts");
 const SUPERSEDED_RECEIPTS: TableDefinition<([u8; 17], u64), &[u8]> =
     TableDefinition::new("__space_superseded_derivation_receipts");
+type QuestionPublicationKey = ([u8; 16], u64);
+const PENDING_QUESTION_PUBLICATIONS: TableDefinition<QuestionPublicationKey, ()> =
+    TableDefinition::new("__pending_question_publications");
+const QUESTION_PUBLICATION_REVISIONS: TableDefinition<[u8; 16], (u64, Option<u8>)> =
+    TableDefinition::new("__question_publication_revisions");
+const QUESTION_PUBLICATION_PAGE_MAX: usize = 64;
+/// Maximum question text length in UTF-8 bytes accepted by any stage.
+pub const MAX_ARTIFACT_QUESTION_BYTES: usize = 256;
 const RECEIPT_TAG: [u8; 4] = *b"BDRV";
 const RECEIPT_BASE_LEN: usize = 4 + 16 + 16 + 16 + 4 + 17 + 32 + 32 + 8 + 28 + 2;
 const BODY_PURPOSE: &str = "brain:space-derivation";
@@ -222,7 +236,7 @@ pub enum SpaceDerivationInvalid {
 }
 
 /// Stored derivation data is corrupt or names another owner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum SpaceDerivationCorruption {
     #[error("derivation origin was repeated with different content")]
     ConflictingRepeat,
@@ -236,6 +250,10 @@ pub enum SpaceDerivationCorruption {
     IdTaken,
     #[error("the active assertion set is missing a projection")]
     MissingProjection,
+    #[error("derived history: {0}")]
+    History(#[source] HistoryStoreError),
+    #[error("derived related evidence: {0}")]
+    Related(#[source] RelatedIndexError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -288,23 +306,16 @@ pub enum SpaceDerivationError {
 // Value types.
 // ---------------------------------------------------------------------------
 
-/// A byte range in the original UTF-8 turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SourceSpan {
-    start: u32,
-    end: u32,
-}
+pub use crate::tables::memory_artifacts::SourceSpan;
 
 impl SourceSpan {
     pub fn from_evidence(evidence: EvidenceSpan) -> Self {
-        Self {
-            start: evidence.start(),
-            end: evidence.end(),
-        }
+        Self::new(evidence.start(), evidence.end()).expect("evidence spans are ordered")
     }
 
     pub fn in_memory(self, memory: MemoryId, text: &str) -> Option<EvidenceSpan> {
-        EvidenceSpan::new(memory, text, self.start, self.end).ok()
+        let range = self.byte_range();
+        EvidenceSpan::new(memory, text, range.start, range.end).ok()
     }
 
     pub fn locate(turn: &str, quote: &str) -> Result<Self, CandidateRefusal> {
@@ -314,31 +325,21 @@ impl SourceSpan {
         let start = turn.find(quote).ok_or(CandidateRefusal::QuoteAbsent)?;
         let end = u32::try_from(start + quote.len()).map_err(|_| CandidateRefusal::InvalidQuote)?;
         let start = u32::try_from(start).map_err(|_| CandidateRefusal::InvalidQuote)?;
-        Ok(Self { start, end })
-    }
-
-    pub fn overlaps(self, other: Self) -> bool {
-        self.start < other.end && other.start < self.end
+        Self::new(start, end).map_err(|_| CandidateRefusal::InvalidQuote)
     }
 
     pub fn shift(self, offset: usize) -> Result<Self, CandidateRefusal> {
         let offset = u32::try_from(offset).map_err(|_| CandidateRefusal::InvalidQuote)?;
-        Ok(Self {
-            start: self
-                .start
-                .checked_add(offset)
-                .ok_or(CandidateRefusal::InvalidQuote)?,
-            end: self
-                .end
-                .checked_add(offset)
-                .ok_or(CandidateRefusal::InvalidQuote)?,
-        })
-    }
-
-    pub fn text(self, turn: &str) -> Option<&str> {
-        (self.start < self.end)
-            .then(|| turn.get(self.start as usize..self.end as usize))
-            .flatten()
+        let range = self.byte_range();
+        let start = range
+            .start
+            .checked_add(offset)
+            .ok_or(CandidateRefusal::InvalidQuote)?;
+        let end = range
+            .end
+            .checked_add(offset)
+            .ok_or(CandidateRefusal::InvalidQuote)?;
+        Self::new(start, end).map_err(|_| CandidateRefusal::InvalidQuote)
     }
 }
 
@@ -1062,6 +1063,7 @@ pub enum DerivationSettlement {
         receipt: DerivationReceipt,
     },
     Abandoned {
+        cause: FailureCause,
         reason: String,
     },
 }
@@ -1071,7 +1073,7 @@ enum DerivationBody {
     Graph(DerivedGraph),
     Assertions(Arc<RecordedAssertionSet>),
     Failed(Arc<FailedDerivation>),
-    Abandoned { reason: String },
+    Abandoned { cause: FailureCause, reason: String },
 }
 
 #[derive(Debug, PartialEq)]
@@ -1087,6 +1089,42 @@ struct FailedDerivation {
     source_revision: u64,
     schema_generation_id: SchemaGenerationId,
     receipt: DerivationReceipt,
+}
+
+impl FailedDerivation {
+    /// The settlement cause the failed stage reports: provider refusals are
+    /// permanent, unusable output is invalid data, and a stage that ran out of
+    /// time or deferred past its last attempt exhausted its retries.
+    fn failure_cause(&self) -> FailureCause {
+        use brain_core::nodes::assertion_derivation::{
+            AdmitFailure, ComposeFailure, DetectFailure,
+        };
+
+        if let StageState::Failed(failure) = self.receipt.compose() {
+            return match failure {
+                ComposeFailure::Provider => FailureCause::PermanentProviderFailure,
+                ComposeFailure::InvalidOutput | ComposeFailure::LimitExceeded => {
+                    FailureCause::InvalidData
+                }
+                ComposeFailure::Deferred | ComposeFailure::Deadline => FailureCause::RetryExhausted,
+            };
+        }
+        if let StageState::Failed(failure) = self.receipt.admit() {
+            return match failure {
+                AdmitFailure::StaleAttempt | AdmitFailure::OwnerRefused => {
+                    FailureCause::InvalidData
+                }
+                AdmitFailure::Deferred | AdmitFailure::Deadline => FailureCause::RetryExhausted,
+            };
+        }
+        match self.receipt.detect() {
+            StageState::Failed(DetectFailure::Provider) => FailureCause::PermanentProviderFailure,
+            StageState::Failed(DetectFailure::InvalidOutput | DetectFailure::LimitExceeded) => {
+                FailureCause::InvalidData
+            }
+            _ => FailureCause::RetryExhausted,
+        }
+    }
 }
 
 const FAILED_RECEIPTS: TableDefinition<[u8; 16], (u64, u64, &[u8])> =
@@ -1172,7 +1210,9 @@ impl SpaceDerivation {
     ) -> Result<Self, SpaceDerivationInvalid> {
         let body = match settlement {
             DerivationSettlement::Graph(graph) => DerivationBody::Graph(graph),
-            DerivationSettlement::Abandoned { reason } => DerivationBody::Abandoned { reason },
+            DerivationSettlement::Abandoned { cause, reason } => {
+                DerivationBody::Abandoned { cause, reason }
+            }
             DerivationSettlement::Failed { attempt, receipt } => {
                 DerivationBody::Failed(Arc::new(FailedDerivation {
                     key: attempt.key(),
@@ -1243,7 +1283,7 @@ impl SpaceDerivation {
                             return Err(SpaceDerivationInvalid::SettlementOrigin);
                         }
                     }
-                    DerivationBody::Abandoned { reason } => require_text(reason)?,
+                    DerivationBody::Abandoned { reason, .. } => require_text(reason)?,
                     _ => return Err(SpaceDerivationInvalid::SettlementOrigin),
                 }
             }
@@ -1352,13 +1392,19 @@ impl SpaceDerivation {
                 request_id,
                 request_digest: request_hash,
             },
+            SpaceDerivationOrigin::QuestionPublicationSettlement { .. } => {
+                return Err(SpaceDerivationCorruption::BodyEncoding.into());
+            }
         };
+        let entry_body = entry
+            .body()
+            .ok_or(SpaceDerivationCorruption::BodyEncoding)?;
         let subject = entry.subject().map(SubjectId::from_bytes);
-        let plain = open_derivation_seal(identity, origin, subject, entry.body().as_bytes(), keys)?;
+        let plain = open_derivation_seal(identity, origin, subject, entry_body.as_bytes(), keys)?;
         let text = if let (
             SpaceDerivationBody::AssertionSet(_),
             DerivationOrigin::Extraction { memory_id },
-        ) = (entry.body(), origin)
+        ) = (entry_body, origin)
         {
             crate::tables::memory_payload::TextReader::open(
                 txn,
@@ -1382,7 +1428,7 @@ impl SpaceDerivation {
             body,
         )?;
         if !matches!(
-            (&opened.body, entry.body()),
+            (&opened.body, entry_body),
             (
                 DerivationBody::Assertions(_),
                 SpaceDerivationBody::AssertionSet(_)
@@ -1459,7 +1505,7 @@ impl SpaceDerivation {
     ) -> Result<bool, SpaceDerivationError> {
         let (
             SpaceDerivationOrigin::Extraction { memory_id },
-            SpaceDerivationBody::AssertionSet(sealed),
+            Some(SpaceDerivationBody::AssertionSet(sealed)),
         ) = (entry.origin(), entry.body())
         else {
             return Err(SpaceDerivationCorruption::BodyEncoding.into());
@@ -1712,6 +1758,8 @@ const FAILED_MEMORY_WRITES: TableDefinition<[u8; 16], (u64, u32)> =
     TableDefinition::new("__space_settlement_failed_memory_writes");
 const MEMORY_WRITES: TableDefinition<[u8; 16], (u64, u32)> =
     TableDefinition::new("__space_settlement_memory_writes");
+const WRITE_MEMORIES: TableDefinition<(u64, u32), [u8; 16]> =
+    TableDefinition::new("__space_settlement_write_memories");
 
 #[cfg(target_os = "linux")]
 pub fn admit_memory_write(
@@ -1719,6 +1767,7 @@ pub fn admit_memory_write(
     memory_id: MemoryId,
     lsn: Lsn,
     member: u32,
+    at_unix_nanos: u64,
 ) -> Result<(), SettlementError> {
     use redb::ReadableTableMetadata;
 
@@ -1740,10 +1789,34 @@ pub fn admit_memory_write(
             ProgressChange::Accept {
                 obligations: obligations.into(),
             },
-        ),
+        )
+        .with_event_time(at_unix_nanos),
     )?;
     txn.open_table(MEMORY_WRITES)?
         .insert(memory_id.to_be_bytes(), (root.lsn(), root.member()))?;
+    txn.open_table(WRITE_MEMORIES)?
+        .insert((root.lsn(), root.member()), memory_id.to_be_bytes())?;
+    Ok(())
+}
+
+/// Removes the write-to-memory index rows of a memory leaving the space.
+pub fn remove_memory_write_identity(
+    txn: &WriteTransaction,
+    memory_id: MemoryId,
+) -> Result<(), SettlementError> {
+    let id = memory_id.to_be_bytes();
+    let active = txn
+        .open_table(MEMORY_WRITES)?
+        .get(id)?
+        .map(|row| row.value());
+    let failed = txn
+        .open_table(FAILED_MEMORY_WRITES)?
+        .get(id)?
+        .map(|row| row.value());
+    let mut writes = txn.open_table(WRITE_MEMORIES)?;
+    for key in active.into_iter().chain(failed) {
+        writes.remove(key)?;
+    }
     Ok(())
 }
 
@@ -1751,17 +1824,270 @@ pub fn memory_write_root(
     txn: &WriteTransaction,
     memory_id: MemoryId,
 ) -> Result<Option<WriteKey>, SettlementError> {
-    Ok(txn
-        .open_table(MEMORY_WRITES)?
-        .get(memory_id.to_be_bytes())?
-        .map(|row| {
-            let (lsn, member) = row.value();
-            WriteKey::new(lsn, member)
-        }))
+    memory_write_key(&txn.open_table(MEMORY_WRITES)?, memory_id)
+}
+
+/// Settles extraction and its dependent stages as skipped in the admission transaction.
+pub fn skip_memory_extraction(
+    txn: &WriteTransaction,
+    memory_id: MemoryId,
+    at_unix_nanos: u64,
+) -> Result<(), SettlementError> {
+    let root = memory_write_root(txn, memory_id)?.ok_or(SettlementError::Inconsistent)?;
+    crate::space_settlement::skip_extraction_on_admission(
+        txn,
+        root,
+        memory_obligation(root, memory_id, Stage::Extraction),
+        at_unix_nanos,
+    )
+}
+
+impl WriteKey {
+    /// Look up the memory admitted by this write in the caller's snapshot.
+    pub fn memory_id(self, txn: &ReadTransaction) -> Result<Option<MemoryId>, SettlementError> {
+        let table = match txn.open_table(WRITE_MEMORIES) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let memory_id = table
+            .get((self.lsn(), self.member()))?
+            .map(|row| MemoryId::from_be_bytes(row.value()));
+        Ok(memory_id)
+    }
+
+    /// Look up the write that admitted this memory in the caller's snapshot.
+    pub fn for_memory(
+        txn: &ReadTransaction,
+        memory_id: MemoryId,
+    ) -> Result<Option<Self>, SettlementError> {
+        for definition in [MEMORY_WRITES, FAILED_MEMORY_WRITES] {
+            match txn.open_table(definition) {
+                Ok(table) => {
+                    if let Some(root) = memory_write_key(&table, memory_id)? {
+                        return Ok(Some(root));
+                    }
+                }
+                Err(redb::TableError::TableDoesNotExist(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn memory_write_key(
+    table: &impl ReadableTable<[u8; 16], (u64, u32)>,
+    memory_id: MemoryId,
+) -> Result<Option<WriteKey>, SettlementError> {
+    Ok(table.get(memory_id.to_be_bytes())?.map(|row| {
+        let (lsn, member) = row.value();
+        WriteKey::new(lsn, member)
+    }))
 }
 
 pub fn memory_obligation(root: WriteKey, memory_id: MemoryId, stage: Stage) -> Obligation {
     Obligation::new(stage, memory_id.to_be_bytes(), root.lsn())
+}
+
+/// The outcome of settling a committed question publication revision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuestionPublicationOutcome {
+    Settled,
+    StaleRevision,
+    AlreadySettled,
+}
+
+fn publication_failure(outcome: QuestionPublicationSettlementOutcome) -> Option<FailureCause> {
+    use QuestionPublicationFailureCode as Code;
+    match outcome {
+        QuestionPublicationSettlementOutcome::Published => None,
+        QuestionPublicationSettlementOutcome::Failed(code) => Some(match code {
+            Code::PermanentProviderFailure => FailureCause::PermanentProviderFailure,
+            Code::RetryExhausted => FailureCause::RetryExhausted,
+            Code::PublicationFailed => FailureCause::PublicationFailed,
+            Code::InvalidData => FailureCause::InvalidData,
+        }),
+    }
+}
+
+fn failure_cause_code(cause: FailureCause) -> u8 {
+    match cause {
+        FailureCause::PermanentProviderFailure => 1,
+        FailureCause::RetryExhausted => 2,
+        FailureCause::PublicationFailed => 3,
+        FailureCause::InvalidData => 4,
+    }
+}
+
+/// Remove the publication and withdraw its exact revision's open progress.
+pub fn remove_question_publication(
+    txn: &WriteTransaction,
+    memory: MemoryId,
+) -> Result<(), SpaceDerivationError> {
+    let key = memory.to_be_bytes();
+    let mut revisions = txn.open_table(QUESTION_PUBLICATION_REVISIONS)?;
+    if let Some(previous) = revisions.remove(key)? {
+        let (revision, _) = previous.value();
+        txn.open_table(PENDING_QUESTION_PUBLICATIONS)?
+            .remove((key, revision))?;
+        if let Some(root) = memory_write_root(txn, memory).map_err(derivation_settlement_error)? {
+            crate::space_settlement::withdraw_question_vectors(
+                txn,
+                root,
+                question_vector_obligation(memory, revision),
+            )
+            .map_err(derivation_settlement_error)?;
+        }
+    }
+    Ok(())
+}
+
+/// Records the question revision a committed extraction published for
+/// `memory`, replacing any earlier revision. A revision with questions awaits
+/// vector publication; one without leaves nothing pending.
+pub fn record_question_publication(
+    txn: &WriteTransaction,
+    memory: MemoryId,
+    revision: u64,
+    has_questions: bool,
+) -> Result<(), SpaceDerivationError> {
+    remove_question_publication(txn, memory)?;
+    let key = memory.to_be_bytes();
+    txn.open_table(QUESTION_PUBLICATION_REVISIONS)?
+        .insert(key, (revision, None))?;
+    if has_questions {
+        txn.open_table(PENDING_QUESTION_PUBLICATIONS)?
+            .insert((key, revision), ())?;
+    }
+    Ok(())
+}
+
+impl crate::MetadataDb {
+    /// Page pending publications in (memory, revision) order within this space.
+    /// Pass the last returned pair as the exclusive cursor for the next page.
+    pub fn pending_question_publications(
+        txn: &ReadTransaction,
+        after: Option<(MemoryId, u64)>,
+        limit: usize,
+    ) -> Result<Vec<(MemoryId, u64)>, SpaceDerivationError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let table = match txn.open_table(PENDING_QUESTION_PUBLICATIONS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let lower = after.map_or(Unbounded, |(memory, revision)| {
+            Excluded((memory.to_be_bytes(), revision))
+        });
+        let entries = table.range((lower, Unbounded))?;
+        entries
+            .take(limit.min(QUESTION_PUBLICATION_PAGE_MAX))
+            .map(|entry| {
+                let (key, _) = entry?;
+                let (memory, revision) = key.value();
+                Ok((MemoryId::from_be_bytes(memory), revision))
+            })
+            .collect()
+    }
+
+    /// Read whether the exact committed revision still awaits publication.
+    pub fn question_publication_pending(
+        txn: &ReadTransaction,
+        memory: MemoryId,
+        revision: u64,
+    ) -> Result<bool, SpaceDerivationError> {
+        match txn.open_table(PENDING_QUESTION_PUBLICATIONS) {
+            Ok(table) => Ok(table.get((memory.to_be_bytes(), revision))?.is_some()),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Settle work only for the current revision. The caller rolls back on error.
+    pub fn settle_question_publication(
+        txn: &WriteTransaction,
+        memory: MemoryId,
+        revision: u64,
+        failure: Option<FailureCause>,
+    ) -> Result<QuestionPublicationOutcome, SpaceDerivationError> {
+        let memory = memory.to_be_bytes();
+        let mut revisions = txn.open_table(QUESTION_PUBLICATION_REVISIONS)?;
+        let current = revisions.get(memory)?.map(|entry| entry.value().0);
+        if current != Some(revision) {
+            return Ok(QuestionPublicationOutcome::StaleRevision);
+        }
+        let mut pending = txn.open_table(PENDING_QUESTION_PUBLICATIONS)?;
+        if pending.remove((memory, revision))?.is_none() {
+            return Ok(QuestionPublicationOutcome::AlreadySettled);
+        }
+        if let Some(cause) = failure {
+            revisions.insert(memory, (revision, Some(failure_cause_code(cause))))?;
+        }
+        Ok(QuestionPublicationOutcome::Settled)
+    }
+}
+
+fn settle_question_publication_with_progress(
+    txn: &WriteTransaction,
+    memory: MemoryId,
+    revision: u64,
+    failure: Option<FailureCause>,
+    operation: WriteKey,
+    at: u64,
+) -> Result<(), SpaceDerivationError> {
+    if crate::MetadataDb::settle_question_publication(txn, memory, revision, failure)?
+        != QuestionPublicationOutcome::Settled
+    {
+        return Ok(());
+    }
+    let Some(root) = memory_write_root(txn, memory).map_err(derivation_settlement_error)? else {
+        return Ok(());
+    };
+    let obligation = question_vector_obligation(memory, revision);
+    if !obligation_is_open(txn, root, obligation).map_err(derivation_settlement_error)? {
+        return Ok(());
+    }
+    let change = match failure {
+        None => ProgressChange::Complete {
+            obligation,
+            count: 1,
+            successors: vec![],
+        },
+        Some(cause) => ProgressChange::Fail { obligation, cause },
+    };
+    let start = batch::publication_start_key(operation);
+    apply_transition(
+        txn,
+        Transition::new(start, root, ProgressChange::Start(obligation)).with_event_time(at),
+    )
+    .map_err(derivation_settlement_error)?;
+    apply_transition(
+        txn,
+        Transition::new(operation, root, change).with_event_time(at),
+    )
+    .map_err(derivation_settlement_error)?;
+    if failure.is_some() {
+        record_failed_memory_write(txn, memory, root)?;
+    }
+    Ok(())
+}
+
+fn record_failed_memory_write(
+    txn: &WriteTransaction,
+    memory: MemoryId,
+    root: WriteKey,
+) -> Result<(), SpaceDerivationError> {
+    let item = memory.to_be_bytes();
+    txn.open_table(FAILED_MEMORY_WRITES)?
+        .insert(item, (root.lsn(), root.member()))?;
+    txn.open_table(MEMORY_WRITES)?.remove(item)?;
+    Ok(())
+}
+
+fn question_vector_obligation(memory: MemoryId, revision: u64) -> Obligation {
+    Obligation::new(Stage::QuestionVectors, memory.to_be_bytes(), revision)
 }
 
 pub fn outstanding_extraction_write(
@@ -1772,7 +2098,7 @@ pub fn outstanding_extraction_write(
         return Ok(None);
     };
     let obligation = memory_obligation(root, memory, Stage::Extraction);
-    Ok(has_outstanding_obligation(txn, root, obligation)?.then_some(root))
+    Ok(obligation_is_open(txn, root, obligation)?.then_some(root))
 }
 
 /// Completes the lexical publication obligation created by this derivation.
@@ -1783,23 +2109,25 @@ pub fn complete_derivation_lexical_publication(
     lsn: Lsn,
     member: u32,
     count: u64,
+    at_unix_nanos: u64,
 ) -> Result<(), SettlementError> {
     let Some(root) = memory_write_root(txn, memory)? else {
         return Ok(());
     };
     let obligation = Obligation::new(Stage::LexicalPublication, memory.to_be_bytes(), lsn.raw());
-    if !has_outstanding_obligation(txn, root, obligation)? {
+    if !obligation_is_open(txn, root, obligation)? {
         return Ok(());
     }
     // The two final derivation member slots belong to lexical publication.
-    let step = member * 8 + 6;
+    let step = batch::graph_progress_key(lsn, member).member() + 6;
     apply_transition(
         txn,
         Transition::new(
             WriteKey::new(lsn.raw(), step),
             root,
             ProgressChange::Start(obligation),
-        ),
+        )
+        .with_event_time(at_unix_nanos),
     )?;
     apply_transition(
         txn,
@@ -1811,7 +2139,8 @@ pub fn complete_derivation_lexical_publication(
                 count,
                 successors: Vec::new(),
             },
-        ),
+        )
+        .with_event_time(at_unix_nanos),
     )?;
     Ok(())
 }
@@ -1832,10 +2161,8 @@ pub fn commit_space_derivation(
     keys: &dyn EntityKeys,
     lsn: Lsn,
 ) -> Result<SpaceDerivationApplied, SpaceDerivationError> {
-    let applied = apply_space_derivation_member(&txn, derivation, keys, lsn, Some(0))?;
-    advance_next_lsn(&txn, lsn)?;
-    txn.commit()?;
-    Ok(applied)
+    let mut applied = commit_space_derivations(txn, std::slice::from_ref(derivation), keys, lsn)?;
+    Ok(applied.pop().expect("one derivation was committed"))
 }
 
 /// Moves the generation's next LSN past `lsn`; it never moves back.
@@ -1858,7 +2185,123 @@ pub fn apply_space_derivation_in_txn(
 ) -> Result<SpaceDerivationApplied, SpaceDerivationError> {
     // The planner's speculative apply uses CHECK_LSN and aborts its transaction.
     let member = (lsn != batch::CHECK_LSN).then_some(0);
-    apply_space_derivation_member(txn, derivation, keys, lsn, member)
+    let (applied, history) = apply_space_derivation_member(txn, derivation, keys, lsn, member)?;
+    if member.is_some() {
+        history.append(txn, derivation.derived_at_unix_nanos, lsn)?;
+    }
+    Ok(applied)
+}
+
+/// History events a derivation records, grouped by the memory whose log they join.
+#[derive(Default)]
+struct DerivationHistory(BTreeMap<MemoryId, Vec<HistoryEvent>>);
+
+impl DerivationHistory {
+    fn record(&mut self, memory: MemoryId, change: HistoryChange, by_memory: Option<MemoryId>) {
+        self.0.entry(memory).or_default().push(HistoryEvent {
+            change,
+            by_memory,
+            actor: None,
+        });
+    }
+
+    fn extend(&mut self, member: Self) {
+        for (memory, events) in member.0 {
+            self.0.entry(memory).or_default().extend(events);
+        }
+    }
+
+    fn append(
+        self,
+        txn: &StatementWriteTransaction,
+        at: u64,
+        lsn: Lsn,
+    ) -> Result<(), SpaceDerivationError> {
+        for (memory, events) in self.0 {
+            append_history(txn, memory, at, lsn.raw(), &events, txn.history_retention()).map_err(
+                |error| match error {
+                    HistoryStoreError::Table(error) => SpaceDerivationError::Table(error),
+                    HistoryStoreError::Storage(error) => SpaceDerivationError::Storage(error),
+                    other => SpaceDerivationCorruption::History(other).into(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn related_error(error: RelatedIndexError) -> SpaceDerivationError {
+    match error {
+        RelatedIndexError::Table(error) => error.into(),
+        RelatedIndexError::Storage(error) => error.into(),
+        other => SpaceDerivationCorruption::Related(other).into(),
+    }
+}
+
+/// Related-memory strength of a confidence in thousandths.
+fn confidence_strength(confidence: f32) -> u32 {
+    (confidence * 1_000.0).round() as u32
+}
+
+/// Records the history and related-memory membership of what an assertion set
+/// published for `memory`: each fact statement, each relation and each
+/// mentioned entity joins the memory's log and its related groups.
+fn record_published_assertions(
+    txn: &StatementWriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    rows: &GraphRows,
+    history: &mut DerivationHistory,
+) -> Result<(), SpaceDerivationError> {
+    let statements = txn.open_statement_rows()?;
+    let mut seen = HashSet::with_capacity(rows.statements.len());
+    for id in rows.statements.iter().filter(|id| seen.insert(**id)) {
+        let Some(row) = statements.get(&id.to_bytes())? else {
+            continue;
+        };
+        let statement = crate::tables::statement::statement_from_metadata(&row.value())
+            .ok_or(StatementOpError::DecodeFailed)?;
+        if statement.kind == StatementKind::Fact {
+            history.record(
+                memory,
+                HistoryChange::FactAdded(id.to_bytes()),
+                Some(memory),
+            );
+        }
+    }
+    drop(statements);
+    for entity in &rows.entities {
+        set_related_membership(
+            txn,
+            scope,
+            RelatedAnchor::Entity(u128::from_be_bytes(entity.to_bytes())),
+            memory,
+            Some(confidence_strength(1.0)),
+        )
+        .map_err(related_error)?;
+    }
+    for relation in &rows.relations {
+        let confidence = txn
+            .open_table(RELATION_METADATA_TABLE)?
+            .get(&relation.to_bytes())?
+            .ok_or(RelationOpError::NotFound(*relation))?
+            .value()
+            .confidence;
+        history.record(
+            memory,
+            HistoryChange::RelationAdded(relation.to_bytes()),
+            Some(memory),
+        );
+        set_related_membership(
+            txn,
+            scope,
+            RelatedAnchor::Relation(u128::from_be_bytes(relation.to_bytes())),
+            memory,
+            Some(confidence_strength(confidence)),
+        )
+        .map_err(related_error)?;
+    }
+    Ok(())
 }
 
 enum AssertionGeneration {
@@ -2019,7 +2462,13 @@ fn apply_space_derivation_member(
     keys: &dyn EntityKeys,
     lsn: Lsn,
     member: Option<u32>,
-) -> Result<SpaceDerivationApplied, SpaceDerivationError> {
+) -> Result<(SpaceDerivationApplied, DerivationHistory), SpaceDerivationError> {
+    let settled = |outcome| {
+        Ok((
+            SpaceDerivationApplied::settled(outcome),
+            DerivationHistory::default(),
+        ))
+    };
     if lsn == Lsn::ZERO {
         return Err(SpaceDerivationError::MissingLsn);
     }
@@ -2040,7 +2489,9 @@ fn apply_space_derivation_member(
         DerivationBody::Assertions(set) => {
             let predecessor = match check_assertion_generation(txn, derivation, set, keys) {
                 Ok(AssertionGeneration::Ready(predecessor)) => predecessor,
-                Ok(AssertionGeneration::AlreadyPublished(applied)) => return Ok(applied),
+                Ok(AssertionGeneration::AlreadyPublished(applied)) => {
+                    return Ok((applied, DerivationHistory::default()))
+                }
                 Err(SpaceDerivationError::Assertion(OwnerRefusal::StaleDerivationGeneration))
                     if member.is_some() =>
                 {
@@ -2056,13 +2507,11 @@ fn apply_space_derivation_member(
                     {
                         return Err(SpaceDerivationCorruption::ConflictingRepeat.into());
                     }
-                    return Ok(SpaceDerivationApplied::settled(
-                        SpaceDerivationOutcome::ExactRepeat(stored),
-                    ));
+                    return settled(SpaceDerivationOutcome::ExactRepeat(stored));
                 }
                 Err(error) => return Err(error),
             };
-            let rows = crate::space_settlement::observations::measure(
+            let mut rows = crate::space_settlement::observations::measure(
                 set.rows.key().memory_id(),
                 set.rows.source_revision(),
                 brain_core::derivation_timing::Stage::StatementIndexing,
@@ -2070,6 +2519,19 @@ fn apply_space_derivation_member(
             )?;
             txn.open_table(FAILED_RECEIPTS)?
                 .remove(set.rows.key().memory_id().to_be_bytes())?;
+            if member.is_some() {
+                let mut published = rows;
+                let mut history = std::mem::take(&mut published.history);
+                record_published_assertions(
+                    txn,
+                    scope,
+                    set.rows.key().memory_id(),
+                    &published,
+                    &mut history,
+                )?;
+                published.history = history;
+                rows = published;
+            }
             receipt.extraction_revision = Some(set.rows.source_revision());
             extraction_receipt = Some(set.rows.receipt().clone());
             rows
@@ -2107,7 +2569,7 @@ fn apply_space_derivation_member(
                         SpaceDerivationOutcome::ExactRepeat(receipt),
                     );
                     applied.extraction_receipt = Some(failed.receipt.clone());
-                    return Ok(applied);
+                    return Ok((applied, DerivationHistory::default()));
                 }
             }
             let text = open_source_text(txn, keys, memory)?.ok_or(OwnerRefusal::SourceNotActive)?;
@@ -2175,11 +2637,9 @@ fn apply_space_derivation_member(
                 if stored.body_digest != digest || stored.origin != derivation.origin {
                     return Err(SpaceDerivationCorruption::ConflictingRepeat.into());
                 }
-                return Ok(SpaceDerivationApplied::settled(
-                    SpaceDerivationOutcome::ExactRepeat(stored),
-                ));
+                return settled(SpaceDerivationOutcome::ExactRepeat(stored));
             }
-            apply_graph(txn, derivation, graph, keys, scope)?
+            apply_graph(txn, derivation, graph, keys, scope, member.is_some())?
         }
         DerivationBody::Abandoned { .. } => {
             let DerivationOrigin::Extraction { memory_id } = derivation.origin else {
@@ -2194,9 +2654,7 @@ fn apply_space_derivation_member(
             receipt.stale = source.is_none();
             if let Some(stored) = stored_derivation_receipt(txn, derivation)? {
                 if stored.body_digest == digest {
-                    return Ok(SpaceDerivationApplied::settled(
-                        SpaceDerivationOutcome::ExactRepeat(stored),
-                    ));
+                    return settled(SpaceDerivationOutcome::ExactRepeat(stored));
                 }
             }
             GraphRows::default()
@@ -2214,10 +2672,15 @@ fn apply_space_derivation_member(
                 let progress = DerivationProgress {
                     root,
                     memory_id,
-                    operation: WriteKey::new(lsn.raw(), member * 8),
+                    operation: batch::graph_progress_key(lsn, member),
+                    at: derivation.derived_at_unix_nanos,
                 };
                 if receipt.stale {
-                    progress.complete(txn, Stage::Extraction, 0, 0, Vec::new())?;
+                    progress.record(
+                        txn,
+                        0,
+                        ProgressChange::Skip(memory_obligation(root, memory_id, Stage::Extraction)),
+                    )?;
                 } else {
                     progress.apply(txn, &derivation.body, &rows)?;
                 }
@@ -2248,25 +2711,29 @@ fn apply_space_derivation_member(
         };
         DerivationSummary::new(key, schema, Some(stage_receipt)).render(None);
     }
-    Ok(SpaceDerivationApplied {
-        outcome: if receipt.stale {
-            SpaceDerivationOutcome::Stale(receipt)
-        } else {
-            SpaceDerivationOutcome::Applied(receipt)
+    Ok((
+        SpaceDerivationApplied {
+            outcome: if receipt.stale {
+                SpaceDerivationOutcome::Stale(receipt)
+            } else {
+                SpaceDerivationOutcome::Applied(receipt)
+            },
+            entities: rows.entities,
+            relations: rows.relations,
+            retracted: rows.retracted,
+            documents: rows.documents,
+            search_documents: rows.search_documents,
+            extraction_receipt,
         },
-        entities: rows.entities,
-        relations: rows.relations,
-        retracted: rows.retracted,
-        documents: rows.documents,
-        search_documents: rows.search_documents,
-        extraction_receipt,
-    })
+        rows.history,
+    ))
 }
 
 struct DerivationProgress {
     root: WriteKey,
     memory_id: MemoryId,
     operation: WriteKey,
+    at: u64,
 }
 
 impl DerivationProgress {
@@ -2277,8 +2744,11 @@ impl DerivationProgress {
         change: ProgressChange,
     ) -> Result<(), SpaceDerivationError> {
         let operation = WriteKey::new(self.operation.lsn(), self.operation.member() + step);
-        apply_transition(txn, Transition::new(operation, self.root, change))
-            .map_err(derivation_settlement_error)
+        apply_transition(
+            txn,
+            Transition::new(operation, self.root, change).with_event_time(self.at),
+        )
+        .map_err(derivation_settlement_error)
     }
 
     fn complete(
@@ -2308,25 +2778,16 @@ impl DerivationProgress {
         body: &DerivationBody,
         rows: &GraphRows,
     ) -> Result<(), SpaceDerivationError> {
-        if matches!(
-            body,
-            DerivationBody::Abandoned { .. } | DerivationBody::Failed(_)
-        ) {
+        let failure = match body {
+            DerivationBody::Abandoned { cause, .. } => Some(*cause),
+            DerivationBody::Failed(failed) => Some(failed.failure_cause()),
+            DerivationBody::Graph(_) | DerivationBody::Assertions(_) => None,
+        };
+        if let Some(cause) = failure {
             let obligation = memory_obligation(self.root, self.memory_id, Stage::Extraction);
             self.record(txn, 0, ProgressChange::Start(obligation))?;
-            self.record(
-                txn,
-                1,
-                ProgressChange::Fail {
-                    obligation,
-                    cause: FailureCause::RetryExhausted,
-                },
-            )?;
-            let item = self.memory_id.to_be_bytes();
-            txn.open_table(FAILED_MEMORY_WRITES)?
-                .insert(item, (self.root.lsn(), self.root.member()))?;
-            txn.open_table(MEMORY_WRITES)?.remove(item)?;
-            return Ok(());
+            self.record(txn, 1, ProgressChange::Fail { obligation, cause })?;
+            return record_failed_memory_write(txn, self.memory_id, self.root);
         }
 
         let mut publications = Vec::new();
@@ -2385,7 +2846,7 @@ impl DerivationProgress {
             publications,
         )?;
         for entry in running_vectors {
-            crate::space_statement_vectors::start_associated_write(txn, self.root, entry)
+            crate::space_statement_vectors::start_associated_write(txn, self.root, entry, self.at)
                 .map_err(derivation_statement_vector_error)?;
         }
         Ok(())
@@ -2535,6 +2996,7 @@ pub fn read_failed_derivation_lsn(
 
 #[derive(Default)]
 struct GraphRows {
+    history: DerivationHistory,
     statements: Vec<StatementId>,
     entities: Vec<EntityId>,
     relations: Vec<RelationId>,
@@ -2550,6 +3012,7 @@ fn apply_graph(
     graph: &DerivedGraph,
     keys: &dyn EntityKeys,
     scope: RowScope,
+    commit: bool,
 ) -> Result<GraphRows, SpaceDerivationError> {
     require_unused_ids(txn, graph)?;
     for relation in &graph.relations {
@@ -2677,7 +3140,44 @@ fn apply_graph(
                 )
             };
             let attribution = RelationAttribution::Subject { subject, keys };
-            let id = relation_create(txn, scope, &attribution, derivation.session, &relation, at)?;
+            let (id, predecessor) = relation_create_with_supersession(
+                txn,
+                scope,
+                &attribution,
+                derivation.session,
+                &relation,
+                at,
+            )?;
+            if let (true, Some(predecessor)) = (commit, predecessor) {
+                let (before, evidence) = predecessor.into_parts();
+                let anchor = RelatedAnchor::Relation(u128::from_be_bytes(before.id));
+                let mut seen = HashSet::new();
+                for memory in evidence.into_iter().map(MemoryId::from_be_bytes) {
+                    if seen.insert(memory) {
+                        rows.history.record(
+                            memory,
+                            HistoryChange::RelationSuperseded(before),
+                            None,
+                        );
+                        set_related_membership(txn, scope, anchor, memory, None)
+                            .map_err(related_error)?;
+                    }
+                }
+            }
+            if commit {
+                for &memory in &relation.evidence {
+                    rows.history
+                        .record(memory, HistoryChange::RelationAdded(id.to_bytes()), None);
+                    set_related_membership(
+                        txn,
+                        scope,
+                        RelatedAnchor::Relation(u128::from_be_bytes(id.to_bytes())),
+                        memory,
+                        Some(confidence_strength(relation.confidence)),
+                    )
+                    .map_err(related_error)?;
+                }
+            }
             let from_name = entity_name(txn, keys, from)?.unwrap_or_default();
             let to_name = entity_name(txn, keys, to)?.unwrap_or_default();
             let surface = relation.open_label.as_ref().map_or_else(
@@ -3084,8 +3584,14 @@ fn apply_prepared_assertion_set(
             (relation.valid_from_unix_nanos, relation.valid_to_unix_nanos) =
                 (valid_from, valid_until);
             let attribution = RelationAttribution::Subject { subject, keys };
-            let relation =
-                relation_create(txn, scope, &attribution, derivation.session, &relation, at)?;
+            let (relation, _) = relation_create_with_supersession(
+                txn,
+                scope,
+                &attribution,
+                derivation.session,
+                &relation,
+                at,
+            )?;
             projections.record_relation(txn, id, relation)?;
             AssertionProjection::Relation(relation).record(txn, memory, posting_time, at)?;
             rows.relations.push(relation);
@@ -4196,8 +4702,9 @@ fn encode_body(session: SessionId, body: &DerivationBody) -> Result<Vec<u8>, Spa
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&session.raw().to_be_bytes());
     match body {
-        DerivationBody::Abandoned { reason } => {
+        DerivationBody::Abandoned { cause, reason } => {
             out.push(SETTLE_ABANDONED);
+            out.push(failure_cause_code(*cause));
             put_bytes(&mut out, reason.as_bytes());
         }
         DerivationBody::Failed(failed) => {
@@ -4337,6 +4844,13 @@ fn decode_body(
     let session = SessionId(r.u64().ok_or_else(corrupt)?);
     let body = match r.u8().ok_or_else(corrupt)? {
         SETTLE_ABANDONED => DerivationBody::Abandoned {
+            cause: match r.u8().ok_or_else(corrupt)? {
+                1 => FailureCause::PermanentProviderFailure,
+                2 => FailureCause::RetryExhausted,
+                3 => FailureCause::PublicationFailed,
+                4 => FailureCause::InvalidData,
+                _ => return Err(corrupt()),
+            },
             reason: r.string().ok_or_else(corrupt)?,
         },
         SETTLE_FAILED => {
@@ -4711,6 +5225,7 @@ mod tests {
             SessionId(4),
             AT,
             DerivationSettlement::Abandoned {
+                cause: FailureCause::RetryExhausted,
                 reason: "provider stopped".into(),
             },
         )
@@ -4792,6 +5307,273 @@ mod tests {
     }
 
     #[test]
+    fn memories_settlement_producer_extraction_failed_or_skipped() {
+        use crate::space_settlement::{initialize_settlement, read_pipeline, PipelineStageState};
+
+        let (_dir, db, live) = fixture();
+        let missing = memory(2);
+        let cases = [
+            (
+                live,
+                PipelineStageState::Failed(FailureCause::RetryExhausted),
+            ),
+            (missing, PipelineStageState::Skipped),
+        ];
+        let txn = db.write_txn().unwrap();
+        initialize_settlement(&txn).unwrap();
+        crate::extraction_queue_enqueue(&txn, missing, AT).unwrap();
+        for (member, (id, _)) in (0u32..).zip(cases) {
+            let root = WriteKey::new(1, member);
+            apply_transition(
+                &txn,
+                Transition::new(
+                    root,
+                    root,
+                    ProgressChange::Accept {
+                        obligations: vec![memory_obligation(root, id, Stage::Extraction)],
+                    },
+                )
+                .with_event_time(AT - 1),
+            )
+            .unwrap();
+            txn.open_table(MEMORY_WRITES)
+                .unwrap()
+                .insert(id.to_be_bytes(), (root.lsn(), root.member()))
+                .unwrap();
+        }
+        txn.commit().unwrap();
+
+        for (member, (id, expected)) in (0u32..).zip(cases) {
+            let derivation = abandoned(id);
+            commit(&db, &derivation, 2 + u64::from(member)).unwrap();
+            let read = db.read_txn().unwrap();
+            let pipeline = read_pipeline(&read, WriteKey::new(1, member))
+                .unwrap()
+                .unwrap();
+            let stage = pipeline.stage(Stage::Extraction).unwrap();
+            assert_eq!(stage.state(), expected);
+            assert_eq!(
+                stage.at_unix_nanos(),
+                Some(derivation.derived_at_unix_nanos())
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_read_row_ports() {
+        use crate::db::SPACE_RECORDS_OWNER_TABLE;
+        use crate::{PublishedSpaceRecords, SpaceRecordsError};
+
+        let (_dir, db, id) = fixture();
+        let missing = memory(2);
+        let before_write = db.read_txn().unwrap();
+        assert_eq!(WriteKey::for_memory(&before_write, id).unwrap(), None);
+
+        let pinned = identity();
+        assert!(matches!(
+            PublishedSpaceRecords::require_snapshot_owner(&before_write, pinned),
+            Err(SpaceRecordsError::MissingOwnerRecord)
+        ));
+        let next_generation = [0x28; 16];
+        let mut owner = [0; 64];
+        owner[..16].copy_from_slice(pinned.namespace().as_bytes());
+        owner[16..32].copy_from_slice(pinned.space().0.as_bytes());
+        owner[32..48].copy_from_slice(pinned.generation().as_bytes());
+
+        let txn = db.write_txn().unwrap();
+        txn.open_table(MEMORY_WRITES)
+            .unwrap()
+            .insert(id.to_be_bytes(), (51, 3))
+            .unwrap();
+        txn.open_table(SPACE_RECORDS_OWNER_TABLE)
+            .unwrap()
+            .insert("generation", owner.as_slice())
+            .unwrap();
+        let write_root = memory_write_root(&txn, id).unwrap();
+        assert_eq!(write_root, Some(WriteKey::new(51, 3)));
+        txn.commit().unwrap();
+
+        let snapshot = db.read_txn().unwrap();
+        owner[32..48].copy_from_slice(&next_generation);
+        let txn = db.write_txn().unwrap();
+        txn.open_table(SPACE_RECORDS_OWNER_TABLE)
+            .unwrap()
+            .insert("generation", owner.as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+
+        assert_eq!(WriteKey::for_memory(&snapshot, id).unwrap(), write_root);
+        assert_eq!(WriteKey::for_memory(&snapshot, missing).unwrap(), None);
+        PublishedSpaceRecords::require_snapshot_owner(&snapshot, pinned).unwrap();
+        assert!(matches!(
+            PublishedSpaceRecords::require_snapshot_owner(&db.read_txn().unwrap(), pinned),
+            Err(SpaceRecordsError::OwnerRecordMismatch)
+        ));
+    }
+
+    #[test]
+    fn space_derivation_abandoned_body_rejects_unknown_cause() {
+        let origin = DerivationOrigin::Extraction {
+            memory_id: memory(1),
+        };
+        let keys = keys();
+        let mut body = encode_body(
+            SessionId(1),
+            &DerivationBody::Abandoned {
+                cause: FailureCause::PermanentProviderFailure,
+                reason: "provider refused".into(),
+            },
+        )
+        .unwrap();
+        body[size_of::<u64>() + 1] = u8::MAX;
+        let seal = MentionSeal::Subject(
+            keys.seal_subject_payload(SUBJECT, &body_aad(identity(), origin), &body)
+                .unwrap(),
+        );
+        let sealed = rkyv::to_bytes::<rkyv::rancor::Error>(&seal).unwrap();
+        assert!(matches!(
+            SpaceDerivation::open(
+                identity(),
+                NAMESPACE,
+                origin,
+                Some(SUBJECT),
+                AT,
+                DerivationSeal {
+                    bytes: &sealed,
+                    source_text: None,
+                },
+                &keys
+            ),
+            Err(SpaceDerivationError::Corruption(
+                SpaceDerivationCorruption::BodyEncoding
+            ))
+        ));
+    }
+
+    #[test]
+    fn memories_space_derivation_commit_unified() {
+        use brain_storage::wal::payload::{
+            SpaceDerivationEntry, SpaceDerivationOrigin, SpaceDerivationPayload,
+        };
+
+        let (_dir, db, id) = fixture();
+        let keys = keys();
+        let txn = db.write_txn().unwrap();
+        crate::extraction_queue_enqueue(&txn, id, AT).unwrap();
+        record_question_publication(&txn, id, 2, true).unwrap();
+        txn.commit().unwrap();
+        let derivation = abandoned(id);
+        let duplicates = [abandoned(id), abandoned(id)];
+        assert!(matches!(
+            commit_space_derivations(
+                db.statement_write_txn().unwrap(),
+                &duplicates,
+                &keys,
+                Lsn(2)
+            ),
+            Err(SpaceDerivationError::Invalid(
+                SpaceDerivationInvalid::DuplicateOrigin
+            ))
+        ));
+        assert_eq!(len(&db, RECEIPTS), 0);
+
+        let record = SpaceDerivationPayload::new(
+            identity(),
+            NAMESPACE,
+            AT,
+            vec![
+                SpaceDerivationEntry::new(
+                    SpaceDerivationOrigin::Extraction { memory_id: id },
+                    Some(SUBJECT.to_bytes()),
+                    derivation.seal_wal_body(&keys).unwrap(),
+                )
+                .unwrap(),
+                SpaceDerivationEntry::question_publication_settlement(
+                    id,
+                    2,
+                    QuestionPublicationSettlementOutcome::Failed(
+                        QuestionPublicationFailureCode::RetryExhausted,
+                    ),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let applied =
+            commit_space_derivations(db.statement_write_txn().unwrap(), &record, &keys, Lsn(2))
+                .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(len(&db, RECEIPTS), 1);
+        let snapshot = db.read_txn().unwrap();
+        assert!(!crate::MetadataDb::question_publication_pending(&snapshot, id, 2).unwrap());
+        let revisions = snapshot.open_table(QUESTION_PUBLICATION_REVISIONS).unwrap();
+        assert_eq!(
+            revisions.get(id.to_be_bytes()).unwrap().unwrap().value(),
+            (2, Some(2))
+        );
+    }
+
+    #[test]
+    fn memories_question_publication_settle_replay() {
+        use brain_storage::wal::payload::{SpaceDerivationEntry, SpaceDerivationPayload};
+
+        let (_dir, db, id) = fixture();
+        let txn = db.write_txn().unwrap();
+        record_question_publication(&txn, id, 2, true).unwrap();
+        txn.commit().unwrap();
+
+        let apply = |revision, outcome, lsn| {
+            let record = SpaceDerivationPayload::new(
+                identity(),
+                NAMESPACE,
+                AT,
+                vec![
+                    SpaceDerivationEntry::question_publication_settlement(id, revision, outcome)
+                        .unwrap(),
+                ],
+            )
+            .unwrap();
+            let record = SpaceDerivationPayload::decode(&record.encode()).unwrap();
+            commit_space_derivations(
+                db.statement_write_txn().unwrap(),
+                &record,
+                &keys(),
+                Lsn(lsn),
+            )
+            .unwrap();
+        };
+        let check = |revision, pending, cause| {
+            let txn = db.read_txn().unwrap();
+            assert_eq!(
+                crate::MetadataDb::question_publication_pending(&txn, id, revision).unwrap(),
+                pending
+            );
+            let revisions = txn.open_table(QUESTION_PUBLICATION_REVISIONS).unwrap();
+            assert_eq!(
+                revisions.get(id.to_be_bytes()).unwrap().unwrap().value(),
+                (revision, cause)
+            );
+        };
+
+        use QuestionPublicationSettlementOutcome::{Failed, Published};
+        let failure = Failed(QuestionPublicationFailureCode::RetryExhausted);
+        apply(2, failure, 3);
+        check(2, false, Some(2));
+        apply(2, failure, 3);
+        apply(2, Failed(QuestionPublicationFailureCode::InvalidData), 4);
+        check(2, false, Some(2));
+
+        let txn = db.write_txn().unwrap();
+        record_question_publication(&txn, id, 5, true).unwrap();
+        txn.commit().unwrap();
+        apply(2, failure, 3);
+        check(5, true, None);
+        apply(5, Published, 6);
+        check(5, false, None);
+    }
+
+    #[test]
     fn space_derivation_body_round_trips_under_the_subject_key() {
         let (_dir, db, memory_id) = fixture();
         let vocabulary = liveness::vocabulary(&db);
@@ -4814,6 +5596,7 @@ mod tests {
         let body = encode_body(
             SessionId(1),
             &DerivationBody::Abandoned {
+                cause: FailureCause::RetryExhausted,
                 reason: "unavailable".into(),
             },
         )
@@ -4887,6 +5670,7 @@ mod tests {
             SessionId(1),
             AT,
             DerivationSettlement::Abandoned {
+                cause: FailureCause::RetryExhausted,
                 reason: "provider refused".into(),
             },
         )
@@ -5142,6 +5926,7 @@ mod tests {
                 Some(SUBJECT),
                 AT,
                 DerivationSettlement::Abandoned {
+                    cause: FailureCause::RetryExhausted,
                     reason: String::new()
                 }
             ),
@@ -5455,6 +6240,7 @@ mod tests {
             SessionId(4),
             AT,
             DerivationSettlement::Abandoned {
+                cause: FailureCause::RetryExhausted,
                 reason: "permanent provider failure".into(),
             },
         )
@@ -5868,7 +6654,10 @@ mod tests {
             Some(SubjectId::from_bytes([0x23; 16])),
             SessionId(4),
             AT,
-            DerivationSettlement::Abandoned { reason: "x".into() },
+            DerivationSettlement::Abandoned {
+                cause: FailureCause::RetryExhausted,
+                reason: "x".into(),
+            },
         )
         .unwrap();
         assert!(matches!(
@@ -6095,6 +6884,7 @@ mod tests {
                 SessionId(4),
                 AT,
                 DerivationSettlement::Abandoned {
+                    cause: FailureCause::RetryExhausted,
                     reason: reason.into(),
                 },
             )
@@ -6233,7 +7023,10 @@ mod tests {
                     None,
                     SessionId(1),
                     AT,
-                    DerivationSettlement::Abandoned { reason: s.into() },
+                    DerivationSettlement::Abandoned {
+                        cause: FailureCause::RetryExhausted,
+                        reason: s.into(),
+                    },
                 )
             };
             for s in &at_limit {
@@ -6949,6 +7742,7 @@ mod tests {
                 SessionId(4),
                 AT,
                 DerivationSettlement::Abandoned {
+                    cause: FailureCause::RetryExhausted,
                     reason: "provider exhausted".into(),
                 },
             )

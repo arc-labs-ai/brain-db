@@ -143,13 +143,9 @@ fn stamp_implicit_predicate_flag(
     Ok(())
 }
 
-/// Tenant wall for a statement mutation. Loads the target row inside the
-/// wtxn and confirms it belongs to the caller's `(namespace, space)`
-/// scope; a row owned by another tenant (or a missing one) reads as
-/// NotFound — no existence leak. Mirrors the memory-layer wall in
-/// `apply_tombstone_memory`: the apply layer is the authoritative,
-/// atomic last line of defense, because a `StatementId` is an
-/// enumerable value and the mutators look rows up by global id alone.
+/// Loads the statement row in the write transaction and checks the caller's
+/// exact `(namespace, space)` scope. Missing and out-of-scope rows both
+/// return `NotFound`.
 fn statement_scope_guard(
     wtxn: &WriteTransaction,
     id: StatementId,

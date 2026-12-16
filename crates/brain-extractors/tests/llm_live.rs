@@ -260,7 +260,8 @@ async fn live_anthropic_extracts_entities_and_relation() {
                 claim.0.predicate_qname.clone(),
                 claim.0.object_text.clone().unwrap_or_default(),
             )),
-            ExtractedItem::AnsweredQuestion { .. } => {}
+            ExtractedItem::AnsweredQuestion { .. } | ExtractedItem::HypotheticalQuestion { .. } => {
+            }
             ExtractedItem::RelationMention(rm) => statements.push((
                 rm.subject_text.clone(),
                 rm.relation_type_qname.clone(),

@@ -1575,7 +1575,7 @@ fn predicate_response(include_object: bool) -> String {
     }
     serde_json::json!({
         "version": 1, "entities": [{"name": "Priya", "type": "fixture:Person", "confidence": 0.9}],
-        "records": [], "statements": [statement], "relations": [], "questions": []
+        "records": [], "statements": [statement], "relations": [], "questions": [], "hyde_questions": []
     })
     .to_string()
 }
@@ -1607,6 +1607,63 @@ fn retryable_predicate_fixture() -> (Value, String, String) {
         }
     });
     (schema, predicate_response(false), predicate_response(true))
+}
+
+#[test]
+fn memories_hyde_extraction_payload() {
+    let schema = system_llm_predicate_schema();
+    assert_eq!(schema["properties"]["hyde_questions"]["maxItems"], 8);
+    let expected: Vec<_> = (1..=8)
+        .map(|n| ExtractedItem::HypotheticalQuestion {
+            text: format!("What is question {n}?"),
+            extractor_id: 3,
+        })
+        .collect();
+    let mut response: Value = serde_json::from_str(&predicate_response(true)).unwrap();
+    let mut questions: Vec<_> = (1..=8)
+        .map(|n| format!("  What is question {n}?  "))
+        .collect();
+    questions.insert(0, String::new());
+    questions.insert(5, " \t ".into());
+
+    for overflow in [false, true] {
+        if overflow {
+            questions.push("Which question exceeds the cap?".into());
+        }
+        response["hyde_questions"] = serde_json::json!(questions);
+        let (result, calls) = run_predicate_fixture(
+            schema.clone(),
+            vec![Ok(ok_response(&response.to_string(), 100))],
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(result.status, ExtractionStatus::Success);
+        let actual: Vec<_> = result
+            .items
+            .into_iter()
+            .filter(|item| matches!(item, ExtractedItem::HypotheticalQuestion { .. }))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    response["hyde_questions"] = serde_json::json!("not an array");
+    let non_array = response.to_string();
+    assert!(response
+        .as_object_mut()
+        .unwrap()
+        .remove("hyde_questions")
+        .is_some());
+    for malformed in [response.to_string(), non_array] {
+        let (result, calls) =
+            run_predicate_fixture(schema.clone(), vec![Ok(ok_response(&malformed, 100))]);
+        assert_eq!(calls, 1);
+        assert_eq!(result.status, ExtractionStatus::Failure);
+        assert!(result.items.is_empty());
+        assert!(
+            result.status_reason.contains("hyde_questions"),
+            "{}",
+            result.status_reason
+        );
+    }
 }
 
 #[test]

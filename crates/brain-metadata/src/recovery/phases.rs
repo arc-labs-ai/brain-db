@@ -4517,7 +4517,25 @@ define predicate admires {
             let prior = db
                 .forget_memory_in_txn(&txn, 16, NOW + 3, &payload)
                 .unwrap();
-            cascade_space_forget(&txn, &payload, prior, NOW + 3).unwrap();
+            let history = cascade_space_forget(
+                &txn,
+                &payload,
+                prior,
+                NOW + 3,
+                crate::cascade::ForgetGrace::DEFAULT,
+            )
+            .unwrap();
+            for (memory, events) in history {
+                crate::space_history::append_history(
+                    &txn,
+                    memory,
+                    NOW + 3,
+                    16,
+                    &events,
+                    txn.history_retention(),
+                )
+                .unwrap();
+            }
             txn.commit().unwrap();
         };
         let check = |db: &MetadataDb| {

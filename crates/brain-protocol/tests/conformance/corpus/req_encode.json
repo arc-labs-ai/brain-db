@@ -21,7 +21,8 @@
       51,
       51,
       51
-    ]
+    ],
+    "client_request_id": "encode-sky"
   },
   "body": {
     "text": "the sky is blue",

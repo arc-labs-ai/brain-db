@@ -182,6 +182,9 @@ async fn inspect(client: &mut Client, space: Space, source: u128, trace: bool) -
             memory_id: source,
             act_as: space.act_as(OWNER),
             trace,
+            section_limit: None,
+            as_of: None,
+            include: Vec::new(),
         }))
         .await
         .1

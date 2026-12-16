@@ -78,14 +78,13 @@ pub use metrics::{
     AmbiguityResolverMetrics, AmbiguityResolverMetricsSnapshot, ApplyErrorSnapshot,
     AutoEdgeMetrics, AutoEdgeMetricsSnapshot, CausalEdgeMetrics, CausalEdgeMetricsSnapshot,
     CausalSkipReason, ConfidenceSweepMetrics, ConfidenceSweepMetricsSnapshot, ExtractorItemKind,
-    ExtractorMetrics, ExtractorMetricsSnapshot, ForgetCascadeMetrics, ForgetCascadeMetricsSnapshot,
-    IdempotencyOutcome, LlmCacheSweepMetrics, LlmCacheSweepMetricsSnapshot, PerPhaseSnapshot,
-    QueryMetrics, QueryMetricsSnapshot, QueryOutcome, ResolverOutcome, RetrieverKind,
-    RetrieverMetrics, RetrieverMetricsSnapshot, SubmitOutcome, TemporalEdgeMetrics,
-    TemporalEdgeMetricsSnapshot, TemporalSkipReason, TierKind, TierStatus, WorkerBucketSnapshot,
-    WorkerHistogram, WorkerHistogramSnapshot, WriteStage, WriteStageMetrics,
-    WriteStageMetricsSnapshot, WriterMetrics, WriterMetricsSnapshot, ITEM_KIND_LABELS,
-    QUERY_OUTCOME_LABELS, RESOLVER_OUTCOME_LABELS, RETRIEVER_LABELS, TIER_LABELS,
+    ExtractorMetrics, ExtractorMetricsSnapshot, IdempotencyOutcome, LlmCacheSweepMetrics,
+    LlmCacheSweepMetricsSnapshot, PerPhaseSnapshot, QueryMetrics, QueryMetricsSnapshot,
+    QueryOutcome, ResolverOutcome, RetrieverKind, RetrieverMetrics, RetrieverMetricsSnapshot,
+    SubmitOutcome, TemporalEdgeMetrics, TemporalEdgeMetricsSnapshot, TemporalSkipReason, TierKind,
+    TierStatus, WorkerBucketSnapshot, WorkerHistogram, WorkerHistogramSnapshot, WriteStage,
+    WriteStageMetrics, WriteStageMetricsSnapshot, WriterMetrics, WriterMetricsSnapshot,
+    ITEM_KIND_LABELS, QUERY_OUTCOME_LABELS, RESOLVER_OUTCOME_LABELS, RETRIEVER_LABELS, TIER_LABELS,
     TIER_STATUS_LABELS, WRITE_STAGE_LABELS,
 };
 pub use native_edit::{edit_refusal, EditTarget, EditView, NativeSpaceEdit};
@@ -103,8 +102,8 @@ pub use write::{
     SupersedeReplacementId, SupersedeTarget, TombstoneTarget, Write, WriteAck, WriteId,
 };
 pub use writer::{
-    AutoEdgeEnqueue, CausalEdgeEnqueue, ExtractorEnqueue, ForgetCascadeJob, ForgetCascadeMode,
-    RealWriterHandle, RedbCommittedWatermark, TemporalEdgeEnqueue,
+    AutoEdgeEnqueue, CausalEdgeEnqueue, ExtractorEnqueue, RealWriterHandle, RedbCommittedWatermark,
+    TemporalEdgeEnqueue,
 };
 
 #[cfg(test)]

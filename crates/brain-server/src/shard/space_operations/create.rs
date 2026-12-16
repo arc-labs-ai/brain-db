@@ -11,7 +11,7 @@ use brain_metadata::{
     SpaceProvisionOutcome, SpacePublicationContinuation, StagedSpaceRegistration,
 };
 use brain_ops::{OpError, RequestCaller};
-use brain_protocol::{SpaceCreateRequest, SpaceCreateResponse};
+use brain_protocol::{ExtractionMode, SpaceCreateRequest, SpaceCreateResponse};
 
 use super::super::PublicationCache;
 use super::errors::{custody_refusal, unavailable};
@@ -52,8 +52,10 @@ impl SpaceOperations {
         request: SpaceCreateRequest,
         cache: PublicationCache,
     ) -> Result<SpaceCreateResponse, OpError> {
+        let extraction = request.extraction;
         let (key, active) = self.publish_admitted(caller, request, cache).await?;
-        self.answer_created(key, active).await
+        self.answer_active_creation(key, active, Some(extraction))
+            .await
     }
 
     /// Publish the space a SPACE_CREATE names, or find its Active
@@ -90,10 +92,20 @@ impl SpaceOperations {
     /// Answer a SPACE_CREATE from the slot of the space `active` published.
     /// A published space the slot no longer finds was deleted since its
     /// publication, and the create is refused as retryable.
+    #[cfg(test)]
     pub async fn answer_created(
         self: Arc<Self>,
         key: SlotKey,
         active: ActiveSpaceProvision,
+    ) -> Result<SpaceCreateResponse, OpError> {
+        self.answer_active_creation(key, active, None).await
+    }
+
+    async fn answer_active_creation(
+        self: Arc<Self>,
+        key: SlotKey,
+        active: ActiveSpaceProvision,
+        extraction: Option<ExtractionMode>,
     ) -> Result<SpaceCreateResponse, OpError> {
         let published = match self.published(key, None).await {
             Err(OpError::NotFound { what: "space", .. }) => return Err(space_being_deleted()),
@@ -108,10 +120,19 @@ impl SpaceOperations {
         }
         let read = published.read()?;
         drop(published);
+        let span = tracing::Span::current();
         let (created, row) = glommio::executor()
-            .spawn_blocking(move || read.records().read_active_creation(active))
+            .spawn_blocking(move || span.in_scope(|| read.records().read_active_creation(active)))
             .await
             .map_err(unavailable)?;
+        if extraction.is_some_and(|mode| mode != row.extraction) {
+            return Err(OpError::InvalidField {
+                field: "extraction".into(),
+                expected: None,
+                actual: None,
+                reason: "must match the extraction mode set at space creation".into(),
+            });
+        }
         Ok(SpaceCreateResponse {
             space: row.space_string,
             created,
@@ -189,6 +210,7 @@ impl SpaceOperations {
             label,
             request.metadata,
         )
+        .and_then(|registration| registration.with_extraction(request.extraction))
         .map_err(unavailable)?;
         let publish = |keystore: &mut GenerationKeystore<Arc<FileReplica>>,
                        ring: &KeyRing|

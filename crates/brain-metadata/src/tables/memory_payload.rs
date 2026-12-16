@@ -1,15 +1,16 @@
-//! Sealing for memory text, write-artifact bundles, and WAL embeddings.
+//! Sealing for memory text, speakers, write artifacts, source attribution,
+//! and WAL embeddings.
 //!
-//! Text and artifacts persist as sealed row payloads. Embeddings use this seal
-//! only in the WAL; their durable vectors live in sealed frames addressed by
-//! metadata pointers. No per-memory vector payload is stored in redb.
+//! Text, artifacts and source attribution persist as sealed row payloads.
+//! Embeddings use this seal only in the WAL. Their durable vectors live in
+//! sealed frames addressed by metadata pointers.
 //!
 //! # Which key seals which row
 //!
 //! A row's **subject column** decides, and nothing else does.
 //!
 //! - A memory that names a subject (§3c: "a first-party write names
-//!   itself") has all three payloads sealed under that subject's data key.
+//!   itself") has its payloads sealed under that subject's data key.
 //!   Destroying the key makes them unreadable wherever their ciphertext
 //!   exists — the live store, a snapshot, a backup — and the read refuses
 //!   rather than returning less.
@@ -87,15 +88,86 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys, SubjectId};
-use super::memory::MemoryMetadata;
+use super::memory::{MemoryMetadata, MemorySubject};
 use super::scope::RowScope;
 use crate::row_aad::{push_hex, SPACE_KEYED};
+
+/// A WAL payload and the scope its producer sealed it under.
+///
+/// The scope remains readable when authentication refuses a relocated payload.
+/// It must agree with the replayed record before any payload is reconstructed.
+/// The ciphertext also authenticates this scope through its associated data.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct ScopedWalPayload {
+    namespace_id: u32,
+    space_id_bytes: [u8; 16],
+    payload: MemoryPayload,
+}
+
+/// A sealed payload and its sealing scope as the WAL carries them.
+///
+/// The WAL layer treats these bytes as opaque and links no cryptographic
+/// implementation; this is the one place that renders them, so the producer
+/// and replay share an encoding by construction rather than by convention.
+#[must_use]
+pub fn encode_sealed_payload(scope: RowScope, payload: &MemoryPayload) -> Vec<u8> {
+    let stored = ScopedWalPayload {
+        namespace_id: scope.namespace_id,
+        space_id_bytes: scope.space_id_bytes,
+        payload: payload.clone(),
+    };
+    rkyv::to_bytes::<rkyv::rancor::Error>(&stored)
+        .expect("ScopedWalPayload is rkyv-serializable")
+        .into_vec()
+}
+
+pub fn decode_scoped_wal_payload(
+    bytes: &[u8],
+) -> Result<(RowScope, MemoryPayload), MemoryPayloadError> {
+    let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    buf.extend_from_slice(bytes);
+    rkyv::from_bytes::<ScopedWalPayload, rkyv::rancor::Error>(&buf)
+        .map(|stored| {
+            (
+                RowScope {
+                    namespace_id: stored.namespace_id,
+                    space_id_bytes: stored.space_id_bytes,
+                },
+                stored.payload,
+            )
+        })
+        .map_err(|_| MemoryPayloadError::Unreadable)
+}
+
+/// Derive the payload key binding from the scope, memory ID and subject before insertion.
+pub fn keying_before_the_row(
+    scope: RowScope,
+    memory_id: MemoryId,
+    subject: Option<MemorySubject>,
+) -> Result<MemoryKeying, MemoryPayloadError> {
+    let row = MemoryMetadata::new_active(
+        memory_id,
+        brain_core::NamespaceId::from(scope.namespace_id),
+        brain_core::SpaceId::from(scope.space_id_bytes),
+        brain_core::SessionId(0),
+        memory_id.slot(),
+        memory_id.version(),
+        subject,
+        brain_core::TrustTier::Asserted,
+        brain_core::MemoryKind::Episodic,
+        [0u8; 16],
+        0.0,
+        0,
+        0,
+    );
+    MemoryKeying::of_row(scope, &row)
+}
 
 /// The per-memory payload class authenticated by the seal.
 ///
 /// Authenticated in the associated data, so a memory's text does not open as
-/// its source context, artifacts or embedding. Each seal binds the payload class
-/// and row ID.
+/// its source context, artifacts, source or embedding. Each seal binds the
+/// payload class and row ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryPayloadClass {
     /// The memory's own UTF-8 text.
@@ -105,6 +177,8 @@ pub enum MemoryPayloadClass {
     /// The per-memory write-artifact bundle: analyzed terms, HyPE question
     /// text, and the extracted graph's node display names.
     Artifacts,
+    /// The caller request identifier and the authenticated principal's key ID.
+    Source,
     /// The memory's embedding — `VECTOR_DIM` little-endian `f32`s. The
     /// little-endian run is the plaintext shape; the encode and decode live
     /// in `brain_ops::memory_artifact`, the only crate that knows the
@@ -120,6 +194,7 @@ impl MemoryPayloadClass {
             Self::Text => "brain:memory-text",
             Self::SourceContext => "brain:memory-source-context",
             Self::Artifacts => "brain:memory-artifacts",
+            Self::Source => "brain:memory-source",
             Self::Vector => "brain:memory-vector",
         }
     }
@@ -258,6 +333,11 @@ impl MemoryKeying {
         })
     }
 
+    #[must_use]
+    pub const fn memory_id(&self) -> MemoryId {
+        self.memory
+    }
+
     /// The subject whose data key this memory's payloads are under, or `None`
     /// for an unattributed memory.
     #[must_use]
@@ -279,7 +359,7 @@ impl MemoryKeying {
     /// The timestamps are deliberately absent. They add no binding the triple
     /// does not already give — a `MemoryId` carries its slot version — and a
     /// row whose timestamp is later rewritten would stop opening.
-    fn aad(&self, class: MemoryPayloadClass) -> RowAad {
+    fn aad(&self, class: MemoryPayloadClass, section: Option<ArtifactSection>) -> RowAad {
         let mut row = String::with_capacity(104);
         push_hex(&mut row, &self.scope.space_id_bytes);
         row.push(':');
@@ -288,6 +368,10 @@ impl MemoryKeying {
         match self.subject {
             Some(subject) => push_hex(&mut row, &subject.to_bytes()),
             None => row.push_str(SPACE_KEYED),
+        }
+        if let Some(section) = section {
+            row.push(':');
+            push_hex(&mut row, &[section as u8]);
         }
         RowAad::new(self.scope.namespace_id.to_string(), row, class.purpose())
     }
@@ -314,18 +398,26 @@ pub fn seal(
     class: MemoryPayloadClass,
     plaintext: &[u8],
 ) -> Result<MemoryPayload, MemoryPayloadError> {
-    let aad = keying.aad(class);
+    seal_with_aad(keys, keying, &keying.aad(class, None), plaintext)
+}
+
+fn seal_with_aad(
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+    aad: &RowAad,
+    plaintext: &[u8],
+) -> Result<MemoryPayload, MemoryPayloadError> {
     match keying.subject {
         Some(subject) => {
             let keys = keys.ok_or(MemoryPayloadError::NoSubjectKey)?;
             Ok(MemoryPayload::Subject(
-                keys.seal_subject_payload(subject, &aad, plaintext)?,
+                keys.seal_subject_payload(subject, aad, plaintext)?,
             ))
         }
         None => {
             let keys = keys.ok_or(MemoryPayloadError::NoSpaceKey)?;
             Ok(MemoryPayload::Space(
-                keys.seal_space_payload(&aad, plaintext)?,
+                keys.seal_space_payload(aad, plaintext)?,
             ))
         }
     }
@@ -352,19 +444,26 @@ pub fn open(
     class: MemoryPayloadClass,
     stored: &MemoryPayload,
 ) -> Result<Zeroizing<Vec<u8>>, MemoryPayloadError> {
+    open_with_aad(keys, keying, &keying.aad(class, None), stored)
+}
+
+fn open_with_aad(
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+    aad: &RowAad,
+    stored: &MemoryPayload,
+) -> Result<Zeroizing<Vec<u8>>, MemoryPayloadError> {
     // A store with no key source is in the same position as one whose key was
     // destroyed: the payload is unreadable, and the caller learns that and
     // not why (**I5**).
     match (keying.subject, stored) {
         (Some(subject), MemoryPayload::Subject(sealed)) => {
             let keys = keys.ok_or(MemoryPayloadError::NoSubjectKey)?;
-            let aad = keying.aad(class);
-            Ok(keys.open_subject_payload(subject, &aad, sealed)?)
+            Ok(keys.open_subject_payload(subject, aad, sealed)?)
         }
         (None, MemoryPayload::Space(sealed)) => {
             let keys = keys.ok_or(MemoryPayloadError::NoSpaceKey)?;
-            let aad = keying.aad(class);
-            Ok(keys.open_space_payload(&aad, sealed)?)
+            Ok(keys.open_space_payload(aad, sealed)?)
         }
         // Phase 1 unnamed the row and left the ciphertext. The payload is
         // under a destroyed key, so the read refuses rather than reporting
@@ -611,8 +710,12 @@ pub fn open_of_row(
 // ---------------------------------------------------------------------------
 
 use super::memory::MEMORIES_TABLE;
-use super::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
+use super::memory_artifacts::{
+    ArtifactQuestion, ArtifactSection, ArtifactSectionData, ArtifactSectionPage,
+    ARTIFACT_SECTIONS_TABLE,
+};
 use super::text::TEXTS_TABLE;
+use brain_protocol::envelope::response::{EncodeStageArtifact, EncodeStageGraph};
 
 fn storage<E: std::fmt::Display>(what: &str, e: &E) -> MemoryPayloadError {
     MemoryPayloadError::Storage(format!("{what}: {e}"))
@@ -1004,14 +1107,676 @@ payload_table_api!(
     "Reader for memory text."
 );
 
-payload_table_api!(
-    MemoryPayloadClass::Artifacts,
-    MEMORY_ARTIFACTS_TABLE,
-    ArtifactReader,
-    put_artifacts,
-    put_artifacts_keyed,
-    put_artifacts_self_scoped,
-    open_artifacts_in_write,
-    remove_artifacts,
-    "Reader for the per-memory write-artifact bundle."
-);
+/// Maximum decoded bytes in one artifact section.
+const MAX_ARTIFACT_SECTION_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum items returned from a single anatomy artifact section.
+pub const MAX_ARTIFACT_SECTION_ITEMS: usize = 256;
+
+#[derive(Debug, thiserror::Error)]
+#[error("artifact section {section:?}: {source}")]
+pub struct ArtifactSectionError {
+    pub section: ArtifactSection,
+    #[source]
+    pub source: MemoryPayloadError,
+}
+
+fn with_section(section: ArtifactSection, source: MemoryPayloadError) -> ArtifactSectionError {
+    ArtifactSectionError { section, source }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredQuestions {
+    revision: Option<u64>,
+    questions: Vec<ArtifactQuestion>,
+}
+
+fn open_artifact_section(
+    table: &impl ReadableTable<[u8; 17], MemoryPayload>,
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+    section: ArtifactSection,
+) -> Result<Option<ArtifactSectionData>, MemoryPayloadError> {
+    if section == ArtifactSection::Questions {
+        return Ok(open_questions(table, keys, keying)?
+            .map(|stored| ArtifactSectionData::Questions(stored.questions)));
+    }
+    let Some(bytes) = open_artifact_section_bytes(table, keys, keying, section)? else {
+        return Ok(None);
+    };
+    let data: ArtifactSectionData =
+        serde_json::from_slice(&bytes).map_err(|_| MemoryPayloadError::Unreadable)?;
+    if data.section() != section {
+        return Err(MemoryPayloadError::Unreadable);
+    }
+    Ok(Some(data))
+}
+
+fn open_questions(
+    table: &impl ReadableTable<[u8; 17], MemoryPayload>,
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+) -> Result<Option<StoredQuestions>, MemoryPayloadError> {
+    open_artifact_section_bytes(table, keys, keying, ArtifactSection::Questions)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| MemoryPayloadError::Unreadable))
+        .transpose()
+}
+
+fn open_artifact_section_bytes(
+    table: &impl ReadableTable<[u8; 17], MemoryPayload>,
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+    section: ArtifactSection,
+) -> Result<Option<Zeroizing<Vec<u8>>>, MemoryPayloadError> {
+    let Some(stored) = table
+        .get(section.key(keying.memory))
+        .map_err(|e| storage("artifact section get", &e))?
+    else {
+        return Ok(None);
+    };
+    let aad = keying.aad(MemoryPayloadClass::Artifacts, Some(section));
+    let bytes = open_with_aad(keys, keying, &aad, &stored.value())?;
+    if bytes.len() > MAX_ARTIFACT_SECTION_BYTES {
+        return Err(MemoryPayloadError::Unreadable);
+    }
+    Ok(Some(bytes))
+}
+
+/// A scoped reader for independently sealed artifact sections.
+pub struct ArtifactReader<'k> {
+    sections: Option<redb::ReadOnlyTable<[u8; 17], MemoryPayload>>,
+    memories: redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
+    keys: Option<&'k dyn SubjectDataKeys>,
+    scope: RowScope,
+}
+
+impl<'k> ArtifactReader<'k> {
+    pub fn open(
+        rtxn: &redb::ReadTransaction,
+        keys: Option<&'k dyn SubjectDataKeys>,
+        scope: RowScope,
+    ) -> Result<Self, MemoryPayloadError> {
+        let sections = match rtxn.open_table(ARTIFACT_SECTIONS_TABLE) {
+            Ok(table) => Some(table),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(e) => return Err(storage("open artifact sections", &e)),
+        };
+        Ok(Self {
+            sections,
+            memories: rtxn
+                .open_table(MEMORIES_TABLE)
+                .map_err(|e| storage("open MEMORIES", &e))?,
+            keys,
+            scope,
+        })
+    }
+
+    fn keying(&self, id: MemoryId) -> Result<MemoryKeying, MemoryPayloadError> {
+        let row = self
+            .memories
+            .get(id.to_be_bytes())
+            .map_err(|e| storage("MEMORIES get", &e))?
+            .ok_or(MemoryPayloadError::NoRow)?;
+        MemoryKeying::of_row(self.scope, &row.value())
+    }
+
+    /// Read one section and its exact count, with a capped projection.
+    pub fn section(
+        &self,
+        id: MemoryId,
+        section: ArtifactSection,
+        limit: usize,
+    ) -> Result<Option<ArtifactSectionPage>, ArtifactSectionError> {
+        let Some(table) = &self.sections else {
+            return Ok(None);
+        };
+        let keying = self
+            .keying(id)
+            .map_err(|source| with_section(section, source))?;
+        let data = open_artifact_section(table, self.keys, &keying, section)
+            .map_err(|source| with_section(section, source))?;
+        Ok(data.map(|data| data.into_page(limit.min(MAX_ARTIFACT_SECTION_ITEMS))))
+    }
+
+    /// Return the revision of the committed Questions section in this snapshot.
+    pub fn questions_revision(&self, id: MemoryId) -> Result<Option<u64>, ArtifactSectionError> {
+        let Some(table) = &self.sections else {
+            return Ok(None);
+        };
+        let section = ArtifactSection::Questions;
+        let keying = self
+            .keying(id)
+            .map_err(|source| with_section(section, source))?;
+        Ok(open_questions(table, self.keys, &keying)
+            .map_err(|source| with_section(section, source))?
+            .and_then(|stored| stored.revision))
+    }
+
+    /// Read the full graph for internal maintenance predicates.
+    pub fn graph(&self, id: MemoryId) -> Result<Option<EncodeStageGraph>, ArtifactSectionError> {
+        let section = ArtifactSection::Graph;
+        let Some(table) = &self.sections else {
+            return Ok(None);
+        };
+        let keying = self
+            .keying(id)
+            .map_err(|source| with_section(section, source))?;
+        match open_artifact_section(table, self.keys, &keying, section)
+            .map_err(|source| with_section(section, source))?
+        {
+            Some(ArtifactSectionData::Graph(graph)) => Ok(graph),
+            None => Ok(None),
+            Some(_) => Err(with_section(section, MemoryPayloadError::Unreadable)),
+        }
+    }
+
+    pub fn outputs(&self, id: MemoryId) -> Result<Option<EncodeStageArtifact>, MemoryPayloadError> {
+        let Some(table) = &self.sections else {
+            return Ok(None);
+        };
+        if !artifact_sections_present(table, id)? {
+            return Ok(None);
+        }
+        read_artifact_outputs(table, self.keys, &self.keying(id)?)
+    }
+
+    /// Full inspection and snapshot readers assemble their bundle from its sections.
+    pub fn get(&self, id: MemoryId) -> Result<Option<Zeroizing<Vec<u8>>>, MemoryPayloadError> {
+        let Some(table) = &self.sections else {
+            return Ok(None);
+        };
+        if !artifact_sections_present(table, id)? {
+            return Ok(None);
+        }
+        read_artifact_bundle(table, self.keys, &self.keying(id)?)
+    }
+
+    pub fn get_string(&self, id: MemoryId) -> Result<Option<String>, MemoryPayloadError> {
+        self.get(id)?
+            .map(|bytes| {
+                String::from_utf8(bytes.to_vec()).map_err(|_| MemoryPayloadError::Unreadable)
+            })
+            .transpose()
+    }
+
+    pub fn get_of_row(
+        &self,
+        row: &MemoryMetadata,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, MemoryPayloadError> {
+        let Some(table) = &self.sections else {
+            return Ok(None);
+        };
+        let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+        read_artifact_bundle(table, self.keys, &MemoryKeying::of_row(scope, row)?)
+    }
+
+    pub fn get_string_of_row(
+        &self,
+        row: &MemoryMetadata,
+    ) -> Result<Option<String>, MemoryPayloadError> {
+        self.get_of_row(row)?
+            .map(|bytes| {
+                String::from_utf8(bytes.to_vec()).map_err(|_| MemoryPayloadError::Unreadable)
+            })
+            .transpose()
+    }
+
+    pub fn present(&self, id: MemoryId) -> Result<bool, MemoryPayloadError> {
+        match &self.sections {
+            Some(table) => artifact_sections_present(table, id),
+            None => Ok(false),
+        }
+    }
+}
+
+/// Whether any section exists, without opening any ciphertext.
+pub fn artifact_sections_present(
+    table: &impl ReadableTable<[u8; 17], MemoryPayload>,
+    id: MemoryId,
+) -> Result<bool, MemoryPayloadError> {
+    for section in ArtifactSection::ALL {
+        if table
+            .get(section.key(id))
+            .map_err(|e| storage("artifact section presence", &e))?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Snapshot representation of all the artifact sections.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ArtifactBundle {
+    #[serde(flatten)]
+    artifact: EncodeStageArtifact,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    questions_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    questions: Vec<ArtifactQuestion>,
+}
+
+fn read_artifact_outputs(
+    table: &impl ReadableTable<[u8; 17], MemoryPayload>,
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+) -> Result<Option<EncodeStageArtifact>, MemoryPayloadError> {
+    let mut artifact = EncodeStageArtifact::default();
+    let mut found = false;
+    for section in [
+        ArtifactSection::Record,
+        ArtifactSection::Keywords,
+        ArtifactSection::Graph,
+    ] {
+        let Some(data) = open_artifact_section(table, keys, keying, section)? else {
+            continue;
+        };
+        found = true;
+        match data {
+            ArtifactSectionData::Record(record) => artifact.record = record,
+            ArtifactSectionData::Keywords(fields) => artifact.keyword_fields = fields,
+            ArtifactSectionData::Graph(graph) => artifact.graph = graph,
+            ArtifactSectionData::Questions(_) => return Err(MemoryPayloadError::Unreadable),
+        }
+    }
+    Ok(found.then_some(artifact))
+}
+
+fn read_artifact_bundle(
+    table: &impl ReadableTable<[u8; 17], MemoryPayload>,
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+) -> Result<Option<Zeroizing<Vec<u8>>>, MemoryPayloadError> {
+    let artifact = read_artifact_outputs(table, keys, keying)?;
+    let (questions_revision, questions) = match open_questions(table, keys, keying)? {
+        Some(stored) => (stored.revision, stored.questions),
+        None if artifact.is_none() => return Ok(None),
+        None => (None, Vec::new()),
+    };
+    let bundle = ArtifactBundle {
+        artifact: artifact.unwrap_or_default(),
+        questions_revision,
+        questions,
+    };
+    let json = serde_json::to_vec(&bundle).map_err(|_| MemoryPayloadError::Unreadable)?;
+    Ok(Some(Zeroizing::new(json)))
+}
+
+pub fn artifact_outputs_in_write(
+    wtxn: &redb::WriteTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+) -> Result<EncodeStageArtifact, MemoryPayloadError> {
+    let table = wtxn
+        .open_table(ARTIFACT_SECTIONS_TABLE)
+        .map_err(|e| storage("open artifact sections", &e))?;
+    Ok(read_artifact_outputs(&table, keys, keying)?.unwrap_or_default())
+}
+
+pub fn open_artifacts_in_write(
+    wtxn: &redb::WriteTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
+    id: MemoryId,
+) -> Result<Option<Zeroizing<Vec<u8>>>, MemoryPayloadError> {
+    let keying = keying_of_row_in_write(wtxn, id)?;
+    let table = wtxn
+        .open_table(ARTIFACT_SECTIONS_TABLE)
+        .map_err(|e| storage("open artifact sections", &e))?;
+    read_artifact_bundle(&table, keys, &keying)
+}
+
+pub fn put_artifacts(
+    wtxn: &redb::WriteTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
+    scope: RowScope,
+    id: MemoryId,
+    plaintext: &[u8],
+) -> Result<(), MemoryPayloadError> {
+    put_artifacts_keyed(
+        wtxn,
+        keys,
+        &keying_in_write(wtxn, scope, id)?,
+        id,
+        plaintext,
+    )
+}
+
+pub fn put_artifacts_self_scoped(
+    wtxn: &redb::WriteTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
+    id: MemoryId,
+    plaintext: &[u8],
+) -> Result<(), MemoryPayloadError> {
+    put_artifacts_keyed(
+        wtxn,
+        keys,
+        &keying_of_row_in_write(wtxn, id)?,
+        id,
+        plaintext,
+    )
+}
+
+pub fn put_artifacts_keyed(
+    wtxn: &redb::WriteTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+    id: MemoryId,
+    plaintext: &[u8],
+) -> Result<(), MemoryPayloadError> {
+    if keying.memory != id {
+        return Err(MemoryPayloadError::NoRow);
+    }
+    let bundle: ArtifactBundle =
+        serde_json::from_slice(plaintext).map_err(|_| MemoryPayloadError::Unreadable)?;
+    let [record, keywords, graph] = artifact_output_sections(bundle.artifact);
+    let outputs = [record, keywords, graph];
+    if bundle.questions_revision.is_none() && bundle.questions.is_empty() {
+        return put_artifact_sections(wtxn, keys, keying, outputs);
+    }
+    put_artifact_sections_at_revision(
+        wtxn,
+        keys,
+        keying,
+        outputs
+            .into_iter()
+            .chain([ArtifactSectionData::Questions(bundle.questions)]),
+        bundle.questions_revision,
+    )
+}
+
+pub fn artifact_output_sections(artifact: EncodeStageArtifact) -> [ArtifactSectionData; 3] {
+    [
+        ArtifactSectionData::Record(artifact.record),
+        ArtifactSectionData::Keywords(artifact.keyword_fields),
+        ArtifactSectionData::Graph(artifact.graph),
+    ]
+}
+
+/// Seal each supplied section before publishing any of them in the caller's
+/// transaction. Sections omitted by a producer retain their existing rows.
+pub fn put_artifact_sections<const N: usize>(
+    wtxn: &redb::WriteTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+    sections: [ArtifactSectionData; N],
+) -> Result<(), MemoryPayloadError> {
+    put_artifact_sections_at_revision(wtxn, keys, keying, sections, None)
+}
+
+pub fn put_artifact_questions(
+    wtxn: &redb::WriteTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+    revision: brain_storage::wal::Lsn,
+    questions: Vec<ArtifactQuestion>,
+) -> Result<(), MemoryPayloadError> {
+    put_artifact_sections_at_revision(
+        wtxn,
+        keys,
+        keying,
+        [ArtifactSectionData::Questions(questions)],
+        Some(revision.raw()),
+    )
+}
+
+fn put_artifact_sections_at_revision(
+    wtxn: &redb::WriteTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+    sections: impl IntoIterator<Item = ArtifactSectionData>,
+    revision: Option<u64>,
+) -> Result<(), MemoryPayloadError> {
+    let mut table = wtxn
+        .open_table(ARTIFACT_SECTIONS_TABLE)
+        .map_err(|e| storage("open artifact sections", &e))?;
+    if keying.subject().is_none() {
+        for section in ArtifactSection::ALL {
+            let subject_sealed = table
+                .get(section.key(keying.memory))
+                .map_err(|e| storage("artifact section get", &e))?
+                .is_some_and(|stored| matches!(stored.value(), MemoryPayload::Subject(_)));
+            if subject_sealed {
+                return Err(MemoryPayloadError::SubjectUnnamed);
+            }
+        }
+    }
+    let sections = sections.into_iter();
+    let mut sealed = Vec::with_capacity(sections.size_hint().0);
+    for data in sections {
+        let section = data.section();
+        let bytes = match data {
+            ArtifactSectionData::Questions(questions) => serde_json::to_vec(&StoredQuestions {
+                revision,
+                questions,
+            }),
+            other => serde_json::to_vec(&other),
+        };
+        let bytes = Zeroizing::new(bytes.map_err(|_| MemoryPayloadError::Unreadable)?);
+        if bytes.len() > MAX_ARTIFACT_SECTION_BYTES {
+            return Err(MemoryPayloadError::Unreadable);
+        }
+        let aad = keying.aad(MemoryPayloadClass::Artifacts, Some(section));
+        let value = seal_with_aad(keys, keying, &aad, &bytes)?;
+        sealed.push((section.key(keying.memory), value));
+    }
+    for (key, value) in sealed {
+        table
+            .insert(key, value)
+            .map_err(|e| storage("artifact section insert", &e))?;
+    }
+    Ok(())
+}
+
+/// Delete every section by its exact key. Missing sections are no-ops.
+pub fn remove_artifacts(
+    wtxn: &redb::WriteTransaction,
+    id: MemoryId,
+) -> Result<bool, MemoryPayloadError> {
+    let mut table = wtxn
+        .open_table(ARTIFACT_SECTIONS_TABLE)
+        .map_err(|e| storage("open artifact sections", &e))?;
+    let mut removed = false;
+    for section in ArtifactSection::ALL {
+        removed |= table
+            .remove(section.key(id))
+            .map_err(|e| storage("artifact section remove", &e))?
+            .is_some();
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod artifact_section_tests {
+    use super::super::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use super::super::memory::MemorySubject;
+    use super::super::memory_artifacts::ArtifactQuestionSource;
+    use super::*;
+    use brain_core::{MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+    use brain_protocol::envelope::response::EncodeStageKeywordField;
+
+    struct CountingKeys {
+        keys: super::super::entity_mention::InMemoryEntityKeys,
+        opens: std::cell::Cell<usize>,
+    }
+
+    impl SubjectDataKeys for CountingKeys {
+        fn holds_subject(&self, subject: SubjectId) -> bool {
+            self.keys.holds_subject(subject)
+        }
+
+        fn seal_subject_payload(
+            &self,
+            subject: SubjectId,
+            aad: &RowAad,
+            plaintext: &[u8],
+        ) -> Result<SealedSecret, MentionKeyError> {
+            self.keys.seal_subject_payload(subject, aad, plaintext)
+        }
+
+        fn open_subject_payload(
+            &self,
+            subject: SubjectId,
+            aad: &RowAad,
+            stored: &SealedSecret,
+        ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+            self.opens.set(self.opens.get() + 1);
+            self.keys.open_subject_payload(subject, aad, stored)
+        }
+
+        fn holds_space_payload_key(&self) -> bool {
+            self.keys.holds_space_payload_key()
+        }
+
+        fn seal_space_payload(
+            &self,
+            aad: &RowAad,
+            plaintext: &[u8],
+        ) -> Result<SealedSecret, MentionKeyError> {
+            self.keys.seal_space_payload(aad, plaintext)
+        }
+
+        fn open_space_payload(
+            &self,
+            aad: &RowAad,
+            stored: &SealedSecret,
+        ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+            self.opens.set(self.opens.get() + 1);
+            self.keys.open_space_payload(aad, stored)
+        }
+    }
+
+    #[test]
+    fn memories_artifact_sections_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let keys = CountingKeys {
+            keys: fixture_entity_keys(),
+            opens: std::cell::Cell::new(0),
+        };
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::from([1; 16]);
+        let scope = RowScope::new(namespace, space);
+        let target = MemoryId::from_be_bytes([1; 16]);
+
+        for (first, last) in [(1, 10), (11, 20)] {
+            let write = db.write_txn().unwrap();
+            for n in first..=last {
+                let id = MemoryId::from_be_bytes([n; 16]);
+                let row = MemoryMetadata::new_active(
+                    id,
+                    namespace,
+                    space,
+                    SessionId::from(0),
+                    id.slot(),
+                    id.version(),
+                    Some(MemorySubject::new(FIXTURE_SUBJECT).unwrap()),
+                    TrustTier::Observed,
+                    MemoryKind::Episodic,
+                    [0; 16],
+                    0.5,
+                    0,
+                    1_000,
+                );
+                let keying = MemoryKeying::of_row(scope, &row).unwrap();
+                write
+                    .open_table(MEMORIES_TABLE)
+                    .unwrap()
+                    .insert(id.to_be_bytes(), row)
+                    .unwrap();
+                let questions = (0..MAX_ARTIFACT_SECTION_ITEMS as u32 + 1)
+                    .map(|ordinal| ArtifactQuestion {
+                        ordinal,
+                        text: format!("What is item {ordinal}?"),
+                        source: ArtifactQuestionSource::Templated,
+                        answer: None,
+                    })
+                    .collect();
+                put_artifact_sections(
+                    &write,
+                    Some(&keys),
+                    &keying,
+                    [
+                        ArtifactSectionData::Questions(questions),
+                        ArtifactSectionData::Keywords(vec![EncodeStageKeywordField {
+                            field: "memory_text".into(),
+                            terms: vec!["alpha".into(), "beta".into()],
+                        }]),
+                    ],
+                )
+                .unwrap();
+            }
+            write.commit().unwrap();
+
+            let read = db.read_txn().unwrap();
+            let reader = ArtifactReader::open(&read, Some(&keys), scope).unwrap();
+            keys.opens.set(0);
+            let questions = reader
+                .section(target, ArtifactSection::Questions, usize::MAX)
+                .unwrap()
+                .unwrap();
+            assert_eq!(keys.opens.get(), 1);
+            assert_eq!(questions.total, MAX_ARTIFACT_SECTION_ITEMS + 1);
+            let ArtifactSectionData::Questions(questions) = questions.data else {
+                panic!("wrong section");
+            };
+            assert_eq!(questions.len(), MAX_ARTIFACT_SECTION_ITEMS);
+            assert_eq!(questions[0].text, "What is item 0?");
+            assert!(matches!(
+                questions[0].source,
+                ArtifactQuestionSource::Templated
+            ));
+            let page = reader
+                .section(target, ArtifactSection::Keywords, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(keys.opens.get(), 2);
+            assert_eq!(page.total, 2);
+            let ArtifactSectionData::Keywords(fields) = page.data else {
+                panic!("wrong section");
+            };
+            assert_eq!(fields[0].terms, ["alpha"]);
+        }
+
+        let write = db.write_txn().unwrap();
+        {
+            let mut table = write.open_table(ARTIFACT_SECTIONS_TABLE).unwrap();
+            let copied = table
+                .get(ArtifactSection::Questions.key(target))
+                .unwrap()
+                .unwrap()
+                .value();
+            table
+                .insert(ArtifactSection::Keywords.key(target), copied)
+                .unwrap();
+        }
+        write.commit().unwrap();
+
+        let read = db.read_txn().unwrap();
+        let reader = ArtifactReader::open(&read, Some(&keys), scope).unwrap();
+        let error = reader
+            .section(target, ArtifactSection::Keywords, 1)
+            .unwrap_err();
+        assert_eq!(error.section, ArtifactSection::Keywords);
+        assert_eq!(error.source, MemoryPayloadError::Unreadable);
+        let questions = reader
+            .section(target, ArtifactSection::Questions, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(questions.total, MAX_ARTIFACT_SECTION_ITEMS + 1);
+        assert!(
+            matches!(questions.data, ArtifactSectionData::Questions(items) if items.is_empty())
+        );
+        drop(reader);
+        drop(read);
+
+        let write = db.write_txn().unwrap();
+        assert!(remove_artifacts(&write, target).unwrap());
+        assert!(!remove_artifacts(&write, target).unwrap());
+        write.commit().unwrap();
+        let read = db.read_txn().unwrap();
+        let reader = ArtifactReader::open(&read, Some(&keys), scope).unwrap();
+        assert!(!reader.present(target).unwrap());
+        assert!(reader.present(MemoryId::from_be_bytes([2; 16])).unwrap());
+    }
+}

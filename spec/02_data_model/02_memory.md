@@ -562,13 +562,10 @@ Brain doesn't auto-detect the question type; the agent's filter parameter (or th
 
 **FORGET.** Forgetting works the same on all kinds. The mode (soft/hard) is the user's choice; the kind doesn't affect the operation.
 
-**Filters by kind.** `RECALL` accepts an optional `kind_filter`:
-
-- `None` — all kinds (default).
-- `Some([Episodic])` — only episodic.
-- `Some([Semantic, Consolidated])` — exclude episodic.
-
-The set form lets the agent narrow to the kinds it expects (e.g., "tell me what's stable about the user" → semantic + consolidated).
+`RECALL` uses `kinds` (an empty list selects every kind), optional
+`speaker` and `entity`, and `state` (default `current`). Each recall hit
+can carry a nullable `matched_question`.
+See [recall filters and projection](../05_operations/03_read_pipeline.md#matched-question).
 
 ### 11.6 Kind defaults summary
 
@@ -727,10 +724,8 @@ In particular there is **no eviction**. No worker reads a memory's salience to d
 What state is observable from outside:
 
 - **`Active`** — fully visible. All fields readable, all queries return it.
-- **`Tombstoned`** — invisible to client queries. No surface enumerates them: `MEMORY_LIST`'s `include_tombstoned` flag is honoured at the row level, but the timeline index drops a memory's row when it is tombstoned, so there are no rows there to return.
+- **`Tombstoned`** — excluded from default RECALL. With `state=forgotten`, RECALL can return soft-forgotten memories before the restore deadline. `MEMORY_LIST` with `state: forgotten` pages the forgotten lifecycle timeline.
 - **`Reclaimed`** — the memory is gone and nothing replaces it; querying with its `MemoryId` returns `MemoryNotFound`.
-
-Clients should not rely on observing tombstoned state. The contract is "after `FORGET` returns, the memory is no longer queryable"; how long it stays on disk is an operator-visible retention policy, not a client-visible one.
 
 ### 13.6 Slot version counter
 

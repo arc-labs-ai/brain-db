@@ -1,7 +1,7 @@
 //! Physical erasure of one space.
 //!
 //! A space erase removes every row the `(namespace, space)` scope owns: the
-//! memories and their text, vectors, artifacts and audit trail; the entities,
+//! memories and their text, vectors, artifacts, history and audit trail; the entities,
 //! statements and relations of the typed graph with every index that addresses
 //! them; the space's own declarations; and the registry rows that record the
 //! space exists.
@@ -80,10 +80,11 @@ use crate::tables::forget_undo::FORGET_UNDO_LOG_TABLE;
 use crate::tables::id_cursor::ENTITY_TYPE_ID_CURSOR_TABLE;
 use crate::tables::llm_credential::LLM_CREDENTIALS_TABLE;
 use crate::tables::memory::{
-    space_timeline_prefix_space, MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE,
-    MEMORIES_TABLE, SPACE_TIMELINE_KEY_LEN,
+    space_timeline_memory_id, space_timeline_prefix_space, MEMORIES_BY_SCOPE_TABLE,
+    MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE, SPACE_TIMELINE_KEY_LEN,
 };
-use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
+use crate::tables::memory_payload::remove_artifacts;
+use crate::tables::memory_source::purge_memory_source;
 use crate::tables::merge::{ENTITY_MERGE_AUDIT_OVERFLOW, MERGE_LOG_TABLE};
 use crate::tables::merge_review_queue::{
     proposal_status, MERGE_REVIEW_BY_STATUS_TABLE, MERGE_REVIEW_QUEUE_TABLE,
@@ -245,6 +246,26 @@ pub fn space_purge(
         });
     }
 
+    #[cfg(target_os = "linux")]
+    let records_identity =
+        crate::PublishedSpaceRecords::read_records_owner(wtxn).map_err(|error| match error {
+            crate::SpaceRecordsError::Metadata(crate::MetadataDbError::Table(error)) => {
+                error.into()
+            }
+            crate::SpaceRecordsError::Metadata(crate::MetadataDbError::Storage(error)) => {
+                error.into()
+            }
+            other => purge_storage_error(other),
+        })?;
+    #[cfg(target_os = "linux")]
+    if records_identity
+        .is_some_and(|identity| identity.space() != brain_core::SpaceId::from(space_id))
+    {
+        return Err(purge_storage_error(
+            crate::tables::edge::ScopedEdgeError::WrongSpace,
+        ));
+    }
+
     // First, before anything is released.
     {
         let (namespace, space) = crate::registry::keys::keystore_names(
@@ -285,6 +306,22 @@ pub fn space_purge(
     // exists, which is a cache miss and the only direction this ordering can
     // fail in.
     report.aids = purge_aids(aids, &memory_ids, &statement_ids)?;
+
+    #[cfg(target_os = "linux")]
+    if let Some(identity) = records_identity {
+        crate::MemoryCounts::purge_memory_counts(
+            wtxn,
+            crate::tables::scope::RowScope::from_bytes(namespace_id, space_id),
+            identity,
+        )
+        .map_err(purge_storage_error)?;
+    }
+
+    edge::purge_inspect_links(
+        wtxn,
+        crate::tables::scope::RowScope::from_bytes(namespace_id, space_id),
+    )
+    .map_err(purge_storage_error)?;
 
     report.memories = purge_memories(
         wtxn,
@@ -417,9 +454,7 @@ fn collect_memories(
         }
         let mut whole = [0u8; SPACE_TIMELINE_KEY_LEN];
         whole.copy_from_slice(key);
-        let mut id = [0u8; 16];
-        id.copy_from_slice(&whole[36..52]);
-        ids.insert(id);
+        ids.insert(space_timeline_memory_id(&whole));
         keys.push(whole);
     }
     Ok((ids, keys))
@@ -634,9 +669,9 @@ fn collect_relations(
 // ---------------------------------------------------------------------------
 
 /// Erase every row addressed by a memory id: the memory, its plaintext, its
-/// vector, its artifact bundle, its queue and audit rows, its HyPE vectors and
-/// every edge at it. A memory owned by another space is left alone — the tenant
-/// wall holds inside the erase.
+/// vector, its artifact sections, its queue and audit rows, its HyPE vectors,
+/// its question publication and write lookup, and every edge at it. The erase
+/// only removes memories owned by the requested space.
 ///
 /// Removes each memory's vector pointer; an absent pointer is a no-op. This does
 /// not reclaim frame bytes: the frame retains the row's sealed vector until
@@ -664,10 +699,15 @@ fn purge_memories(
         let memory = MemoryId::from_be_bytes(*id);
         #[cfg(target_os = "linux")]
         crate::recovery::purge_source_derivation(wtxn, &row, at_unix_nanos)?;
+        crate::space_derivation::remove_question_publication(wtxn, memory)
+            .map_err(purge_storage_error)?;
+        crate::space_derivation::remove_memory_write_identity(wtxn, memory)
+            .map_err(purge_storage_error)?;
         memory_vector_pointer_remove(wtxn, memory)?;
+        purge_memory_source(wtxn, memory).map_err(purge_storage_error)?;
         wtxn.open_table(MEMORIES_TABLE)?.remove(id)?;
         wtxn.open_table(TEXTS_TABLE)?.remove(id)?;
-        wtxn.open_table(MEMORY_ARTIFACTS_TABLE)?.remove(id)?;
+        remove_artifacts(wtxn, memory).map_err(purge_storage_error)?;
         wtxn.open_table(EXTRACTION_QUEUE_TABLE)?.remove(id)?;
         wtxn.open_table(EXTRACTOR_PIPELINE_AUDIT_TABLE)?
             .remove(id)?;
@@ -772,24 +812,18 @@ fn purge_entities(
 // Per-id satellite ranges.
 // ---------------------------------------------------------------------------
 
-/// Remove every edge row that names `node` in its leading position, in both the
-/// forward and the reverse table. Each edge writes its forward key under one
-/// endpoint and its reverse key under the other, so visiting every node in the
-/// space removes both halves of every edge inside it.
+#[cfg(target_os = "linux")]
+fn purge_storage_error(error: impl std::error::Error + Send + Sync + 'static) -> SpacePurgeError {
+    redb::StorageError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)).into()
+}
+
+/// Remove the forward and reverse index rows keyed by this node.
 fn purge_node_edges(wtxn: &WriteTransaction, node: NodeRef) -> Result<(), SpacePurgeError> {
     let (low, high) = edge::range_bounds(node, None);
     for definition in [EDGES_TABLE, EDGES_REVERSE_TABLE] {
-        let mut keys: Vec<Vec<u8>> = Vec::new();
-        {
-            let table = wtxn.open_table(definition)?;
-            for entry in table.range(low.as_slice()..=high.as_slice())? {
-                let (key, _) = entry?;
-                keys.push(key.value().to_vec());
-            }
-        }
         let mut table = wtxn.open_table(definition)?;
-        for key in keys {
-            table.remove(key.as_slice())?;
+        for entry in table.extract_if(low.as_slice()..=high.as_slice(), |_, _| true)? {
+            entry?;
         }
     }
     Ok(())
@@ -864,6 +898,12 @@ fn purge_scoped_indexes(
     purge_range!(wtxn, FORGET_UNDO_LOG_TABLE, lo, hi);
     let (lo, hi) = crate::tables::statement::evidence_overflow_scope_bounds(scope);
     purge_range!(wtxn, EVIDENCE_OVERFLOW_TABLE, lo, hi);
+    crate::tables::statement::purge_statement_evidence_as_of(wtxn, scope)?;
+    crate::space_stats::purge_lifecycle(wtxn, scope)?;
+    crate::relation::ops::purge_current_relations_by_memory(wtxn, scope)?;
+    crate::space_related::purge_related(wtxn, scope)?;
+    crate::space_history::purge_history(wtxn, scope)?;
+    crate::tables::session::purge_session_ordinals(wtxn, scope)?;
 
     // The contest index. Ranged by scope rather than walked per entity: a
     // contest row names a subject id and a predicate id, so a row the
@@ -1433,11 +1473,11 @@ mod tests {
     use crate::tables::memory::{
         memory_scope_index_put, space_timeline_key, MemoryMetadata, MEMORIES_BY_SCOPE_TABLE,
     };
-    use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
+    use crate::tables::memory_artifacts::{ArtifactSection, ARTIFACT_SECTIONS_TABLE};
     use crate::tables::merge::{actor_kind, MergeAuditOverflow, MergeRecord};
     use crate::tables::merge_review_queue::proposal_tier;
     use crate::tables::predicate::{PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE};
-    use crate::tables::relation::RelationAttribution;
+    use crate::tables::relation::{RelationAttribution, CURRENT_RELATIONS_BY_MEMORY};
     use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
     use crate::tables::residency::{
         budget_get, budget_provision, residency_get, residency_write, BudgetRead, ResidencyRow,
@@ -1553,6 +1593,7 @@ mod tests {
     /// Everything one seeded space owns, so a test can name the rows it
     /// expects to be gone.
     struct Seeded {
+        orphan_statement: [u8; 16],
         namespace_id: u32,
         space: [u8; 16],
         memories: Vec<[u8; 16]>,
@@ -1634,11 +1675,9 @@ mod tests {
         RequestId::from(bytes)
     }
 
-    /// Replay an `Encode` followed by a `Forget` of `mode` for one memory in
-    /// `(namespace_id, space)`, the way recovery rebuilds a shard, and return
-    /// the memory's id. The encode's registry touch provisions the space, so
-    /// an erase of it finds the registry row that proves it exists.
-    fn replay_forgotten_memory(
+    /// Seed an encoded and tombstoned memory in a shared purge fixture.
+    /// The encode's registry touch provisions its exact space.
+    fn seed_forgotten_memory(
         db: &mut MetadataDb,
         namespace_id: u32,
         space: SpaceId,
@@ -1694,7 +1733,10 @@ mod tests {
             mode,
             reason: ForgetReason::ClientRequest,
         };
-        MetadataSink::apply(db, slot * 2 + 1, T0 + 1, &WalPayload::Forget(forget)).unwrap();
+        let txn = db.write_txn().unwrap();
+        db.forget_memory_in_txn(&txn, slot * 2 + 1, T0 + 1, &forget)
+            .unwrap();
+        txn.commit().unwrap();
         id
     }
 
@@ -1750,10 +1792,27 @@ mod tests {
                 T0,
             )
             .with_content_hash(hash);
+            crate::tables::session::ordinal_fixture::insert(
+                &wtxn,
+                crate::tables::session::session_key(namespace_id, space, 1),
+                (u64::from(index) + 1, bytes),
+            );
             wtxn.open_table(MEMORIES_TABLE)
                 .expect("memories")
                 .insert(&bytes, &row)
                 .expect("memory row");
+            let lifecycle_state = [
+                crate::space_stats::MemoryLifecycleState::Superseded,
+                crate::space_stats::MemoryLifecycleState::Forgotten,
+            ][usize::from(index)];
+            crate::space_stats::lifecycle_purge_fixture::insert(
+                &wtxn,
+                scope,
+                lifecycle_state,
+                id,
+                T0,
+            )
+            .expect("lifecycle rows");
             wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
                 .expect("timeline")
                 .insert(
@@ -1776,6 +1835,17 @@ mod tests {
                     .expect("vector row");
                 payload::put_artifacts_keyed(&wtxn, keys, &keying, id, b"{}")
                     .expect("artifact row");
+                crate::tables::memory_source::put_memory_source(
+                    &wtxn,
+                    keys,
+                    scope,
+                    id,
+                    &brain_protocol::ops::memory::MemorySourceWire {
+                        client_request_id: None,
+                        key_id: Some([0x47; 16]),
+                    },
+                )
+                .expect("source row");
             }
             wtxn.open_table(EXTRACTION_QUEUE_TABLE)
                 .expect("queue")
@@ -1793,7 +1863,22 @@ mod tests {
                 .expect("fingerprint row");
             {
                 let aid_wtxn = aids(db).write_txn().expect("aid write txn");
-                hype_vector_put(&aid_wtxn, id, 0, &vector()).expect("hype vector");
+                hype_vector_put(&aid_wtxn, id, 2, 0, &vector()).expect("hype vector");
+                if index == 0 {
+                    use crate::aids::tables::{
+                        HYPE_QUESTION_KEY_BYTES, HYPE_QUESTION_VECTORS_TABLE, HYPE_VECTOR_BYTES,
+                    };
+
+                    let mut older = [0u8; HYPE_QUESTION_KEY_BYTES];
+                    older[..16].copy_from_slice(&bytes);
+                    older[16..24].copy_from_slice(&1u64.to_be_bytes());
+                    aid_wtxn
+                        .inner()
+                        .open_table(HYPE_QUESTION_VECTORS_TABLE)
+                        .expect("hype table")
+                        .insert(older.as_slice(), &[0u8; HYPE_VECTOR_BYTES])
+                        .expect("older hype vector");
+                }
                 hype_generation_put(&aid_wtxn, id, HypeGeneration::current([index; 32]))
                     .expect("hype generation");
                 aid_wtxn.commit().expect("aid commit");
@@ -2019,6 +2104,13 @@ mod tests {
         );
         let extracted_id = statement_create(&wtxn, scope, SessionId(1), &extracted, T0)
             .expect("evidence statement");
+        let orphan_statement = StatementId::new().to_bytes();
+        crate::tables::statement::seed_orphan_statement_evidence_as_of(
+            &wtxn,
+            (namespace_id, space, memories[0], orphan_statement),
+            T0,
+        )
+        .expect("orphan statement as-of evidence");
 
         // An Event statement, so the event-time index carries a row.
         let event_predicate = predicate_intern(
@@ -2201,6 +2293,7 @@ mod tests {
 
         wtxn.commit().expect("commit seed");
         Seeded {
+            orphan_statement,
             namespace_id,
             space,
             memories,
@@ -2341,6 +2434,198 @@ mod tests {
         .expect("purge");
         wtxn.commit().expect("commit purge");
         report
+    }
+
+    #[cfg(target_os = "linux")]
+    fn seed_counted_purge(
+        db: &MetadataDb,
+        doomed: RowScope,
+        sibling: RowScope,
+        owner: Option<([u8; 16], usize)>,
+    ) {
+        use crate::db::SPACE_RECORDS_OWNER_TABLE;
+        use crate::tables::edge::ScopedEdgeWriter;
+        let ns = doomed.namespace_id;
+        let memory = |slot| MemoryId::pack(ns, slot, 1);
+        let node = |slot| NodeRef::Memory(memory(slot));
+        let kind = EdgeKindRef::Builtin(EdgeKind::Caused);
+        let data = EdgeData::new(1.0, 0, 0, T0);
+        let wtxn = db.write_txn().expect("write txn");
+        for (scope, slots) in [(doomed, 1..=5), (sibling, 6..=10)] {
+            let space = scope.space_id_bytes;
+            space_create(&wtxn, db.space_keys(), ns, space, "s".into(), T0, None)
+                .expect("create space");
+            for slot in slots {
+                let row = MemoryMetadata::new_active(
+                    memory(slot),
+                    NamespaceId::from(ns),
+                    scope.space(),
+                    SessionId(4),
+                    slot,
+                    1,
+                    None,
+                    brain_core::TrustTier::Observed,
+                    MemoryKind::Episodic,
+                    [0; 16],
+                    0.5,
+                    0,
+                    T0,
+                );
+                wtxn.open_table(MEMORIES_TABLE)
+                    .unwrap()
+                    .insert(&row.memory_id_bytes, &row)
+                    .unwrap();
+                memory_scope_index_put(&wtxn, ns, space, row.memory_id_bytes).unwrap();
+            }
+        }
+        {
+            let mut owners = wtxn.open_table(SPACE_RECORDS_OWNER_TABLE).unwrap();
+            if let Some((owner_space, owner_length)) = owner {
+                let mut row = [5; 65];
+                row[..16].copy_from_slice(&[3; 16]);
+                row[16..32].copy_from_slice(&owner_space);
+                row[32..48].copy_from_slice(&[4; 16]);
+                owners.insert("generation", &row[..owner_length]).unwrap();
+            }
+        }
+
+        for (scope, from, to) in [(doomed, 1, 2), (sibling, 6, 7)] {
+            ScopedEdgeWriter::new(&wtxn, scope, counted_purge_identity(scope))
+                .unwrap()
+                .link(
+                    node(from),
+                    kind,
+                    node(to),
+                    edge::zero_disambiguator(),
+                    &data,
+                )
+                .expect("counted edge");
+        }
+        edge::link(
+            &mut wtxn.open_table(EDGES_TABLE).unwrap(),
+            &mut wtxn.open_table(EDGES_REVERSE_TABLE).unwrap(),
+            node(3),
+            kind,
+            node(4),
+            edge::zero_disambiguator(),
+            &data,
+        )
+        .expect("uncounted edge");
+        wtxn.commit().expect("commit seed");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn counted_purge_identity(scope: RowScope) -> brain_storage::SpaceIdentity {
+        brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::from_bytes([3; 16]),
+            scope.space(),
+            uuid::Uuid::from_bytes([4; 16]),
+        )
+        .expect("space identity")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn counted_purge_counts(db: &MetadataDb, scope: RowScope, slot: u64) -> crate::MemoryCounts {
+        let rtxn = db.read_txn().unwrap();
+        let identity = counted_purge_identity(scope);
+        let memory = MemoryId::pack(scope.namespace_id, slot, 1);
+        crate::read_memory_counts(&rtxn, scope, identity, identity, memory).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_count_links_space_purge() {
+        use crate::MemoryCounts;
+
+        let (_dir, db) = open_db();
+        let ns = 10;
+        let doomed = RowScope::from_bytes(ns, [1; 16]);
+        let sibling = RowScope::from_bytes(ns, [2; 16]);
+        seed_counted_purge(&db, doomed, sibling, Some((doomed.space_id_bytes, 64)));
+
+        let counts = |scope, slot| counted_purge_counts(&db, scope, slot);
+        assert_eq!(counts(doomed, 1).links_out(), 1);
+        assert_eq!(counts(doomed, 2).links_in(), 1);
+        assert_eq!(counts(doomed, 3), MemoryCounts::default());
+        assert_eq!(counts(doomed, 4), MemoryCounts::default());
+        let sibling_before = (counts(sibling, 6), counts(sibling, 7));
+        assert_eq!(sibling_before.0.links_out(), 1);
+        assert_eq!(sibling_before.1.links_in(), 1);
+
+        assert_eq!(purge(&db, ns, doomed.space_id_bytes).memories, 5);
+
+        for slot in 1..=5 {
+            assert_eq!(counts(doomed, slot), MemoryCounts::default());
+        }
+        assert_eq!((counts(sibling, 6), counts(sibling, 7)), sibling_before);
+        let rtxn = db.read_txn().unwrap();
+        for definition in [EDGES_TABLE, EDGES_REVERSE_TABLE] {
+            assert_eq!(rtxn.open_table(definition).unwrap().len().unwrap(), 1);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_counted_purge_refuses(owner: Option<([u8; 16], usize)>) {
+        let (_dir, db) = open_db();
+        let ns = 10;
+        let doomed = RowScope::from_bytes(ns, [1; 16]);
+        let sibling = RowScope::from_bytes(ns, [2; 16]);
+        seed_counted_purge(&db, doomed, sibling, owner);
+
+        let (namespace, space) = crate::registry::keys::keystore_names(doomed);
+        assert!(db.space_keys().holds_space_key(&namespace, &space));
+        let wtxn = db.statement_write_txn().expect("write txn");
+        let result = space_purge(
+            &wtxn,
+            db.aids(),
+            db.space_keys(),
+            None,
+            ns,
+            DeclScope::space("purge-fixture", doomed.space_id_bytes),
+            T0 / 1_000_000,
+        );
+        assert!(result.is_err(), "purge accepted an invalid records owner");
+        assert!(
+            db.space_keys().holds_space_key(&namespace, &space),
+            "refused purge destroyed the space key",
+        );
+
+        // The refusal must leave the transaction unchanged.
+        wtxn.commit().expect("commit refused purge in fixture");
+        let rtxn = db.read_txn().unwrap();
+        let spaces = rtxn.open_table(SPACES_TABLE).unwrap();
+        assert!(spaces
+            .get(&space_key(ns, doomed.space_id_bytes))
+            .unwrap()
+            .is_some());
+        let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+        for slot in 1..=5 {
+            let id = MemoryId::pack(ns, slot, 1);
+            assert!(memories.get(&id.to_be_bytes()).unwrap().is_some());
+        }
+        for definition in [EDGES_TABLE, EDGES_REVERSE_TABLE] {
+            assert_eq!(rtxn.open_table(definition).unwrap().len().unwrap(), 3);
+        }
+        assert_eq!(counted_purge_counts(&db, doomed, 1).links_out(), 1);
+        assert_eq!(counted_purge_counts(&db, doomed, 2).links_in(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_count_links_space_purge_wrong_owner_refuses() {
+        assert_counted_purge_refuses(Some(([2; 16], 64)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_count_links_space_purge_bad_owner_refuses() {
+        assert_counted_purge_refuses(Some(([1; 16], 65)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_count_links_space_purge_missing_owner_refuses() {
+        assert_counted_purge_refuses(None);
     }
 
     #[test]
@@ -2553,13 +2838,116 @@ mod tests {
             .expect("the membership index is created when the store opens");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_question_publication_removal_paths() {
+        use crate::space_derivation::admit_memory_write;
+        use crate::tables::entity_mention::FIXTURE_SUBJECT;
+        use crate::tables::memory::MemorySubject;
+        use crate::{QuestionPublicationOutcome, WriteKey};
+        use brain_storage::wal::Lsn;
+
+        let (_dir, db) = open_db();
+        let namespace = NamespaceId::from(10);
+        let space = [1; 16];
+        let identity = counted_purge_identity(RowScope::from_bytes(namespace.raw(), space));
+        let memory = |slot| MemoryId::pack(namespace.raw(), slot, 1);
+        let txn = db.write_txn().unwrap();
+        space_create(
+            &txn,
+            db.space_keys(),
+            namespace.raw(),
+            space,
+            "s".into(),
+            T0,
+            None,
+        )
+        .unwrap();
+        for slot in 1..=10 {
+            let id = memory(slot);
+            admit_memory_write(&txn, id, Lsn(slot), 0, T0).unwrap();
+            let row = MemoryMetadata::new_active(
+                id,
+                namespace,
+                identity.space(),
+                SessionId(4),
+                slot,
+                1,
+                Some(MemorySubject::new(FIXTURE_SUBJECT).unwrap()),
+                brain_core::TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                0,
+                T0,
+            );
+            txn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(&row.memory_id_bytes, &row)
+                .unwrap();
+            memory_scope_index_put(&txn, namespace.raw(), space, row.memory_id_bytes).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let publish = |slot, revision| {
+            let txn = db.write_txn().unwrap();
+            crate::record_question_publication(&txn, memory(slot), revision, true).unwrap();
+            txn.commit().unwrap();
+        };
+        let assert_lookup = |slot, revision, expected| {
+            let read = db.read_txn().unwrap();
+            assert_eq!(
+                WriteKey::new(slot, 0).memory_id(&read).unwrap(),
+                expected,
+                "write lookup for slot {slot}",
+            );
+            assert_eq!(
+                MetadataDb::question_publication_pending(&read, memory(slot), revision).unwrap(),
+                expected.is_some(),
+                "pending publication for slot {slot}",
+            );
+        };
+        let assert_revision_removed = |slot, revision| {
+            let txn = db.write_txn().unwrap();
+            assert_eq!(
+                MetadataDb::settle_question_publication(&txn, memory(slot), revision, None)
+                    .unwrap(),
+                QuestionPublicationOutcome::StaleRevision,
+            );
+        };
+
+        publish(1, 11);
+        publish(2, 12);
+        assert_lookup(1, 11, Some(memory(1)));
+        assert_lookup(2, 12, Some(memory(2)));
+
+        db.apply_reclaim(
+            13,
+            &ReclaimPayload {
+                slot_id: 1,
+                old_version: 1,
+                new_version: 2,
+                memory_id: memory(1),
+                at_unix_nanos: T0 + 1,
+            },
+        )
+        .unwrap();
+        assert_lookup(1, 11, None);
+        assert_revision_removed(1, 11);
+        assert_lookup(2, 12, Some(memory(2)));
+
+        assert_eq!(purge(&db, namespace.raw(), space).memories, 9);
+        assert_lookup(2, 12, None);
+        assert_revision_removed(2, 12);
+    }
+
     #[test]
     fn space_erase_removes_vector_pointer_and_accepts_its_absence() {
         for has_pointer in [true, false] {
             let (_dir, mut db) = open_db();
             let space = SpaceId::derive_from_string("acme", "u:1");
             let scope = RowScope::new(NamespaceId::from(10), space);
-            let id = replay_forgotten_memory(&mut db, 10, space, ForgetMode::Soft, 101, "secret");
+            let id = seed_forgotten_memory(&mut db, 10, space, ForgetMode::Soft, 101, "secret");
             let pointer =
                 has_pointer.then(|| VectorPointer::new(1, 0, 0, SealedUnder::Space).unwrap());
             let wtxn = db.write_txn().unwrap();
@@ -2607,7 +2995,7 @@ mod tests {
     fn a_soft_forgotten_memorys_plaintext_does_not_survive_a_space_erase() {
         let (_dir, mut db) = open_db();
         let space = SpaceId::derive_from_string("acme", "u:1");
-        let id = replay_forgotten_memory(&mut db, 10, space, ForgetMode::Soft, 101, "secret-soft");
+        let id = seed_forgotten_memory(&mut db, 10, space, ForgetMode::Soft, 101, "secret-soft");
         let report = purge(&db, 10, space.into());
         assert_eq!(report.memories, 1);
         let rtxn = db.read_txn().unwrap();
@@ -2643,13 +3031,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn memories_artifact_sections_lifecycle_space_purge() {
+        use crate::tables::memory_payload::put_artifacts;
+
+        let (_dir, mut db) = open_db();
+        let space = SpaceId::derive_from_string("acme", "u:1");
+        let scope = RowScope::new(NamespaceId::from(10), space);
+        let memories: Vec<_> = (101..111)
+            .map(|slot| seed_forgotten_memory(&mut db, 10, space, ForgetMode::Soft, slot, "purge"))
+            .collect();
+        let wtxn = db.write_txn().unwrap();
+        for &id in &memories {
+            put_artifacts(
+                &wtxn,
+                db.subject_keys(),
+                scope,
+                id,
+                br#"{"questions_revision":1}"#,
+            )
+            .unwrap();
+        }
+        wtxn.commit().unwrap();
+        {
+            let read = db.read_txn().unwrap();
+            let sections = read.open_table(ARTIFACT_SECTIONS_TABLE).unwrap();
+            for &id in &memories {
+                for section in ArtifactSection::ALL {
+                    assert!(sections.get(section.key(id)).unwrap().is_some());
+                }
+            }
+        }
+
+        assert_eq!(purge(&db, 10, space.into()).memories, 10);
+        let read = db.read_txn().unwrap();
+        let sections = read.open_table(ARTIFACT_SECTIONS_TABLE).unwrap();
+        assert_eq!(sections.len().unwrap(), 0);
+    }
+
     /// A hard forget leaves the space holding the memory's metadata row, so
     /// the erase takes it.
     #[test]
     fn a_hard_forgotten_memorys_metadata_does_not_survive_a_space_erase() {
         let (_dir, mut db) = open_db();
         let space = SpaceId::derive_from_string("acme", "u:1");
-        let id = replay_forgotten_memory(&mut db, 11, space, ForgetMode::Hard, 102, "secret-hard");
+        let id = seed_forgotten_memory(&mut db, 11, space, ForgetMode::Hard, 102, "secret-hard");
         let report = purge(&db, 11, space.into());
         assert_eq!(report.memories, 1);
         let rtxn = db.read_txn().unwrap();
@@ -2681,9 +3107,9 @@ mod tests {
         let a1 = SpaceId::derive_from_string("acme", "u:1");
         let a2 = SpaceId::derive_from_string("acme", "u:2");
         let b1 = SpaceId::derive_from_string("other", "u:1");
-        let erased = replay_forgotten_memory(&mut db, 20, a1, ForgetMode::Soft, 201, "erase");
-        let sibling = replay_forgotten_memory(&mut db, 20, a2, ForgetMode::Soft, 202, "sibling");
-        let stranger = replay_forgotten_memory(&mut db, 21, b1, ForgetMode::Soft, 203, "stranger");
+        let erased = seed_forgotten_memory(&mut db, 20, a1, ForgetMode::Soft, 201, "erase");
+        let sibling = seed_forgotten_memory(&mut db, 20, a2, ForgetMode::Soft, 202, "sibling");
+        let stranger = seed_forgotten_memory(&mut db, 21, b1, ForgetMode::Soft, 203, "stranger");
         purge(&db, 20, a1.into());
         let rtxn = db.read_txn().unwrap();
         let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
@@ -2717,7 +3143,7 @@ mod tests {
     fn the_membership_index_names_a_forgotten_memory_until_its_row_is_reclaimed() {
         let (_dir, mut db) = open_db();
         let space = SpaceId::derive_from_string("acme", "u:1");
-        let id = replay_forgotten_memory(&mut db, 30, space, ForgetMode::Soft, 301, "reclaim");
+        let id = seed_forgotten_memory(&mut db, 30, space, ForgetMode::Soft, 301, "reclaim");
         let rtxn = db.read_txn().unwrap();
         assert!(rtxn
             .open_table(MEMORIES_BY_SCOPE_TABLE)
@@ -2775,7 +3201,7 @@ mod tests {
         let (dir, mut db) = open_db();
         let path = dir.path().join("m.redb");
         let space = SpaceId::derive_from_string("acme", "u:1");
-        let id = replay_forgotten_memory(&mut db, 40, space, ForgetMode::Soft, 401, "reopen");
+        let id = seed_forgotten_memory(&mut db, 40, space, ForgetMode::Soft, 401, "reopen");
         drop(db);
         let db = MetadataDb::open(path)
             .unwrap()
@@ -2841,7 +3267,9 @@ mod tests {
             Err(redb::TableError::TableDoesNotExist(_)) => 0,
             Err(error) => panic!("open statements table: {error}"),
         };
-        vec![
+        let as_of = crate::tables::statement::statement_evidence_as_of_row_counts(&rtxn)
+            .expect("statement as-of row counts");
+        let mut rows = vec![
             count!("memories", MEMORIES_TABLE),
             count!(
                 "memories_by_space_timeline",
@@ -2850,7 +3278,11 @@ mod tests {
             count!("memories_by_scope", MEMORIES_BY_SCOPE_TABLE),
             count!("texts", TEXTS_TABLE),
             count!("memory_vector_pointers", MEMORY_VECTOR_POINTERS_TABLE),
-            count!("memory_artifacts", MEMORY_ARTIFACTS_TABLE),
+            count!("memory_artifact_sections", ARTIFACT_SECTIONS_TABLE),
+            count!(
+                "memory_source",
+                crate::tables::memory_source::MEMORY_SOURCE_TABLE
+            ),
             count!("extraction_queue", EXTRACTION_QUEUE_TABLE),
             count_aid!(
                 "hype_question_vectors",
@@ -2914,6 +3346,8 @@ mod tests {
             ),
             count!("statements_by_event_time", STATEMENTS_BY_EVENT_TIME_TABLE),
             count!("statements_by_evidence", STATEMENTS_BY_EVIDENCE_TABLE),
+            as_of[0],
+            as_of[1],
             count!("statements_by_session", STATEMENTS_BY_SESSION_TABLE),
             count!("statement_chain", STATEMENT_CHAIN_TABLE),
             count_aid!(
@@ -2923,6 +3357,7 @@ mod tests {
             count!("relation_metadata", RELATION_METADATA_TABLE),
             count!("relations_by_session", RELATIONS_BY_SESSION_TABLE),
             count!("relation_by_evidence", RELATION_BY_EVIDENCE_TABLE),
+            count!("current_relations_by_memory", CURRENT_RELATIONS_BY_MEMORY),
             count!("edges", EDGES_TABLE),
             count!("edges_reverse", EDGES_REVERSE_TABLE),
             count!("entity_types_by_scope", ENTITY_TYPES_BY_SCOPE_TABLE),
@@ -2930,23 +3365,319 @@ mod tests {
             count!("schema_active_versions", SCHEMA_ACTIVE_VERSIONS_TABLE),
             count!("sessions", SESSIONS_TABLE),
             count!("session_by_scope", SESSION_BY_SCOPE_TABLE),
+            (
+                "session_ordinals",
+                crate::tables::session::ordinal_fixture::count(&rtxn)
+                    .expect("session ordinal row count"),
+            ),
             count!("spaces", SPACES_TABLE),
-        ]
+        ];
+        rows.extend(crate::space_related::purge_fixture::row_counts(&rtxn));
+        rows.extend(crate::space_history::purge_fixture::row_counts(&rtxn));
+        rows.extend(
+            crate::space_stats::lifecycle_purge_fixture::row_counts(&rtxn)
+                .expect("lifecycle row counts"),
+        );
+        rows
     }
 
-    /// Erasing the only space in the store leaves every table it owns empty.
+    #[test]
+    fn memories_purge_clears_statement_asof() {
+        use crate::tables::statement::{
+            memory_statement_ids_as_of, statement_evidence_as_of_row_counts,
+        };
+
+        let (_dir, db) = open_db();
+        let seeded = seed(&db, "acme", "u:1");
+        let scope = RowScope::from_bytes(seeded.namespace_id, seeded.space);
+        {
+            let rtxn = db.read_txn().expect("read txn");
+            let statements = rtxn.open_statement_rows().expect("statements");
+            assert!(statements.get(&seeded.orphan_statement).unwrap().is_none());
+            let memory = MemoryId::from_be_bytes(seeded.memories[0]);
+            let postings = memory_statement_ids_as_of(&rtxn, scope, memory, T0, 10).unwrap();
+            assert!(postings.contains(&StatementId::from_bytes(seeded.orphan_statement)));
+        }
+
+        let report = purge(&db, seeded.namespace_id, seeded.space);
+        assert!(report.existed);
+        let rtxn = db.read_txn().expect("read txn");
+        for (table, count) in statement_evidence_as_of_row_counts(&rtxn).unwrap() {
+            assert_eq!(count, 0, "{table} still holds rows the erased space owned");
+        }
+    }
+
+    #[test]
+    fn memories_purge_clears_lifecycle_timeline() {
+        use crate::space_stats::{
+            lifecycle_purge_fixture, read_lifecycle_count, walk_lifecycle_timeline,
+            LifecycleTimelineError, MemoryLifecycleState,
+        };
+        use std::{num::NonZeroUsize, ops::ControlFlow};
+
+        let (_dir, db) = open_db();
+        let doomed = seed(&db, "acme", "u:1");
+        let sibling = seed(&db, "acme", "u:2");
+        let doomed_scope = RowScope::from_bytes(doomed.namespace_id, doomed.space);
+        let sibling_scope = RowScope::from_bytes(sibling.namespace_id, sibling.space);
+        let orphan = MemoryId::pack(doomed.namespace_id, 0, 1);
+        let forgotten = MemoryLifecycleState::Forgotten;
+        let wtxn = db.write_txn().expect("write txn");
+        lifecycle_purge_fixture::insert(&wtxn, doomed_scope, forgotten, orphan, 0)
+            .expect("insert orphan lifecycle entry");
+        wtxn.commit().expect("commit orphan lifecycle entry");
+
+        let walk = |txn: &redb::ReadTransaction, scope, state| {
+            walk_lifecycle_timeline(
+                txn,
+                scope,
+                state,
+                false,
+                None,
+                NonZeroUsize::new(10).unwrap(),
+                |_, _| Ok(ControlFlow::Continue(())),
+            )
+        };
+        {
+            let rtxn = db.read_txn().expect("read seeded lifecycle");
+            assert_eq!(
+                read_lifecycle_count(&rtxn, doomed_scope, forgotten).unwrap(),
+                2
+            );
+            assert!(matches!(
+                walk(&rtxn, doomed_scope, forgotten),
+                Err(LifecycleTimelineError::MissingMemory(id)) if id == orphan
+            ));
+        }
+
+        assert!(purge(&db, doomed.namespace_id, doomed.space).existed);
+
+        let rtxn = db.read_txn().expect("read purged lifecycle");
+        for (state, &sibling_id) in [
+            MemoryLifecycleState::Superseded,
+            MemoryLifecycleState::Forgotten,
+        ]
+        .into_iter()
+        .zip(&sibling.memories)
+        {
+            assert_eq!(read_lifecycle_count(&rtxn, doomed_scope, state).unwrap(), 0);
+            assert_eq!(walk(&rtxn, doomed_scope, state).unwrap().visited(), 0);
+            assert_eq!(
+                read_lifecycle_count(&rtxn, sibling_scope, state).unwrap(),
+                1
+            );
+            let surviving = walk(&rtxn, sibling_scope, state).unwrap();
+            assert_eq!(surviving.visited(), 1);
+            let position = surviving.last_processed().unwrap();
+            assert_eq!(position.memory_id().to_be_bytes(), sibling_id);
+            assert_eq!(position.created_at(), T0);
+        }
+        let episodic = brain_core::MemoryKind::Episodic;
+        let superseded_kind = |scope| {
+            MemoryLifecycleState::read_superseded_kind_count(&rtxn, scope, episodic).unwrap()
+        };
+        assert_eq!(superseded_kind(doomed_scope), 0);
+        assert_eq!(superseded_kind(sibling_scope), 1);
+        // The sibling keeps its superseded, forgotten and superseded-episodic count rows.
+        assert_eq!(
+            lifecycle_purge_fixture::row_counts(&rtxn).unwrap(),
+            [
+                ("memory_lifecycle_timeline", 2),
+                ("memory_lifecycle_counts", 3)
+            ]
+        );
+    }
+
+    #[test]
+    fn memories_purge_clears_session_ordinals() {
+        use crate::tables::session::{ordinal_fixture, session_key};
+
+        let (_dir, db) = open_db();
+        let doomed = seed(&db, "acme", "u:1");
+        let sibling = seed(&db, "acme", "u:2");
+        let doomed_key = session_key(doomed.namespace_id, doomed.space, 1);
+        let sibling_key = session_key(sibling.namespace_id, sibling.space, 1);
+        let doomed_tail = Some((2, doomed.memories[1]));
+        let sibling_tail = Some((2, sibling.memories[1]));
+        {
+            let rtxn = db.read_txn().expect("read seeded ordinals");
+            assert_eq!(ordinal_fixture::get(&rtxn, doomed_key), doomed_tail);
+            assert_eq!(ordinal_fixture::get(&rtxn, sibling_key), sibling_tail);
+        }
+
+        assert!(purge(&db, doomed.namespace_id, doomed.space).existed);
+
+        let rtxn = db.read_txn().expect("read purged ordinals");
+        assert_eq!(ordinal_fixture::get(&rtxn, doomed_key), None);
+        assert_eq!(ordinal_fixture::get(&rtxn, sibling_key), sibling_tail);
+    }
+
+    fn seed_related(db: &MetadataDb, seeded: &Seeded) -> RowScope {
+        use crate::space_related::{
+            set_related_link, set_related_membership, RelatedAnchor, RelatedLink,
+        };
+
+        let scope = RowScope::from_bytes(seeded.namespace_id, seeded.space);
+        let source = MemoryId::from_be_bytes(seeded.memories[0]);
+        let target = MemoryId::from_be_bytes(seeded.memories[1]);
+        let txn = db.write_txn().expect("seed related rows");
+        for memory in [source, target] {
+            set_related_membership(&txn, scope, RelatedAnchor::Entity(1), memory, Some(10))
+                .expect("seed shared entity membership");
+        }
+        set_related_link(
+            &txn,
+            scope,
+            RelatedLink::Supersedes,
+            source,
+            target,
+            1,
+            Some(20),
+        )
+        .expect("seed supersession link");
+        txn.commit().expect("commit related rows");
+        scope
+    }
+
+    #[test]
+    fn memories_purge_clears_related() {
+        let (_dir, db) = open_db();
+        let doomed = seed_related(&db, &seed(&db, "acme", "u:1"));
+        let sibling = seed_related(&db, &seed(&db, "acme", "u:2"));
+        let before = db.read_txn().expect("read seeded related rows");
+
+        assert!(purge(&db, doomed.namespace_id, doomed.space_id_bytes).existed);
+
+        let after = db.read_txn().expect("read purged related rows");
+        crate::space_related::purge_fixture::assert_purged(&before, &after, doomed, sibling);
+    }
+
+    #[test]
+    fn memories_purge_clears_history() {
+        use crate::space_history::{
+            append_history, initialize_history, purge_fixture, HistoryChange, HistoryEvent,
+            HistoryRetention,
+        };
+        use std::num::{NonZeroU32, NonZeroU64};
+
+        let (_doomed_dir, doomed) = open_db();
+        let (_sibling_dir, sibling) = open_db();
+        let namespace = 10;
+        let doomed_space = [1; 16];
+        let sibling_space = [2; 16];
+        let retention = HistoryRetention::new(NonZeroU32::MIN, NonZeroU64::MAX);
+        let counts = |db: &MetadataDb| purge_fixture::row_counts(&db.read_txn().unwrap());
+
+        for (db, space) in [(&doomed, doomed_space), (&sibling, sibling_space)] {
+            let txn = db.write_txn().unwrap();
+            space_create(
+                &txn,
+                db.space_keys(),
+                namespace,
+                space,
+                "s".into(),
+                T0,
+                None,
+            )
+            .unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                let mut owner = [3; 64];
+                owner[16..32].copy_from_slice(&space);
+                txn.open_table(crate::db::SPACE_RECORDS_OWNER_TABLE)
+                    .unwrap()
+                    .insert("generation", owner.as_slice())
+                    .unwrap();
+            }
+            initialize_history(&txn).unwrap();
+            append_history(
+                &txn,
+                MemoryId::pack(namespace, 1, 1),
+                T0,
+                1,
+                &[HistoryEvent {
+                    change: HistoryChange::RelationAdded([3; 16]),
+                    by_memory: None,
+                    actor: None,
+                }],
+                retention,
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        }
+        let before = counts(&sibling);
+        let tables: Vec<_> = before.iter().map(|&(name, _)| name).collect();
+        assert_eq!(
+            tables,
+            [
+                "__memory_history",
+                "__memory_history_by_age",
+                "__memory_history_by_section",
+                "__memory_history_timeline",
+                "__memory_history_retention",
+            ]
+        );
+        assert!(before.iter().all(|(_, count)| *count == 1));
+        assert_eq!(counts(&doomed), before);
+
+        assert!(purge(&doomed, namespace, doomed_space).existed);
+
+        let empty: Vec<_> = before.iter().map(|&(name, _)| (name, 0)).collect();
+        assert_eq!(counts(&doomed), empty);
+        assert_eq!(counts(&sibling), before);
+    }
+
+    /// Erase removes every row owned by the target space and preserves sibling postings.
     #[test]
     fn purging_a_space_leaves_no_row_in_any_table_it_owns() {
         let (_dir, db) = open_db();
-        // A freshly opened store is what the erase must leave behind: the
-        // deployment's own built-in rows and nothing of the space's.
-        let (_fresh_dir, fresh_db) = open_db();
-        let fresh = total_rows(&fresh_db);
+        let sibling_space = SpaceId::derive_from_string("acme", "u:2").into();
+        let sibling_key = {
+            let wtxn = db.write_txn().expect("write txn");
+            let namespace_id = namespace_intern_or_get(&wtxn, "acme", T0)
+                .expect("intern namespace")
+                .raw();
+            space_create(
+                &wtxn,
+                db.space_keys(),
+                namespace_id,
+                sibling_space,
+                "u:2".into(),
+                T0,
+                None,
+            )
+            .expect("create sibling space");
+            let key = (namespace_id, sibling_space, [0; 16], [0; 16]);
+            wtxn.open_table(CURRENT_RELATIONS_BY_MEMORY)
+                .expect("current relation membership")
+                .insert(key, ())
+                .expect("insert sibling orphan posting");
+            wtxn.commit().expect("commit sibling space and posting");
+            key
+        };
+        let baseline = total_rows(&db);
 
         let seeded = seed(&db, "acme", "u:1");
-        for ((name, fresh_rows), (_, seeded_rows)) in fresh.iter().zip(total_rows(&db)) {
+        seed_related(&db, &seeded);
+        let orphan_key = (seeded.namespace_id, seeded.space, [0; 16], [0; 16]);
+        {
+            let wtxn = db.write_txn().expect("write txn");
+            wtxn.open_table(CURRENT_RELATIONS_BY_MEMORY)
+                .expect("current relation membership")
+                .insert(orphan_key, ())
+                .expect("insert target orphan posting");
+            wtxn.commit().expect("commit target orphan posting");
+        }
+        for ((name, baseline_rows), (_, seeded_rows)) in baseline.iter().zip(total_rows(&db)) {
+            if *name == "hype_question_vectors" {
+                assert_eq!(
+                    seeded_rows - baseline_rows,
+                    seeded.memories.len() as u64 + 1,
+                    "one memory owns vectors at both revisions"
+                );
+            }
             assert!(
-                seeded_rows > *fresh_rows,
+                seeded_rows > *baseline_rows,
                 "fixture seeded no row of its own in {name}"
             );
         }
@@ -2959,10 +3690,17 @@ mod tests {
         assert_eq!(report.relations, seeded.relations.len() as u64);
         assert_eq!(report.sessions, 2);
 
-        for ((name, want), (_, got)) in fresh.iter().zip(total_rows(&db)) {
+        for ((name, want), (_, got)) in baseline.iter().zip(total_rows(&db)) {
             assert_eq!(*want, got, "{name} still holds rows the erased space owned");
         }
         let rtxn = db.read_txn().expect("read txn");
+        let members = rtxn
+            .open_table(CURRENT_RELATIONS_BY_MEMORY)
+            .expect("current relation membership");
+        assert!(members
+            .get(sibling_key)
+            .expect("get sibling orphan posting")
+            .is_some());
         let types = rtxn.open_table(ENTITY_TYPES_TABLE).expect("entity types");
         assert!(
             types

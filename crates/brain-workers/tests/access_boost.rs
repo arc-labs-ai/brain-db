@@ -306,7 +306,7 @@ fn empty_buffer_cycle_is_noop() {
 #[tokio::test]
 async fn recall_fills_buffer_then_boost_worker_applies() {
     use brain_server::shard::WorkerAction;
-    use support_derived::{Client, Space};
+    use support_derived::{active_records, open_copy, Client, Space};
     use support_native_workload::{recall, SUBJECT};
 
     let tempdir = tempfile::tempdir().unwrap();
@@ -330,9 +330,31 @@ async fn recall_fills_buffer_then_boost_worker_applies() {
     let untouched = client.encode(sibling, SUBJECT, "alpha").await;
     client.encode(space, SUBJECT, "beta").await;
 
+    let snapshots = tempfile::tempdir().unwrap();
+    let snapshot = |space| {
+        let (_, records) = active_records(tempdir.path(), space, Some(snapshots.path()));
+        open_copy(&records, snapshots.path()).expect("open live generation copy")
+    };
+    let recalled = |db: &brain_metadata::MetadataDb, space: Space, id| {
+        let memory = MemoryId::from_raw(id);
+        let scope = brain_metadata::RowScope::new(memory.namespace(), SpaceId::from(space.id()));
+        let txn = db.read_txn().expect("read generation records");
+        brain_metadata::space_usage::usage_of(&txn, scope, memory)
+            .expect("read memory usage")
+            .map_or(0, |usage| usage.recalled)
+    };
+
     let first = recall(&mut client, space, "alpha").await;
     assert!(!first.memories.is_empty());
-    assert!(first.memories.iter().all(|row| row.access_count == 0));
+    let before = snapshot(space);
+    for hit in &first.memories {
+        assert_eq!(
+            recalled(&before, space, hit.memory_id),
+            0,
+            "before worker for {}",
+            hit.memory_id
+        );
+    }
     assert!(shard
         .worker_control(worker.into(), WorkerAction::Resume)
         .await
@@ -356,17 +378,30 @@ async fn recall_fills_buffer_then_boost_worker_applies() {
         .unwrap());
 
     let second = recall(&mut client, space, "alpha").await;
+    let after = snapshot(space);
     for hit in &first.memories {
         assert!(second
             .memories
             .iter()
-            .any(|row| row.memory_id == hit.memory_id && row.access_count == 1));
+            .any(|row| row.memory_id == hit.memory_id));
+        assert_eq!(
+            recalled(&after, space, hit.memory_id),
+            1,
+            "after worker for {}",
+            hit.memory_id
+        );
     }
     let sibling_response = recall(&mut client, sibling, "alpha").await;
     assert!(sibling_response
         .memories
         .iter()
-        .any(|row| row.memory_id == untouched.memory_id && row.access_count == 0));
+        .any(|row| row.memory_id == untouched.memory_id));
+    let sibling_rows = snapshot(sibling);
+    assert_eq!(
+        recalled(&sibling_rows, sibling, untouched.memory_id),
+        0,
+        "untouched sibling memory"
+    );
     drop(client);
     server.stop().await;
 }

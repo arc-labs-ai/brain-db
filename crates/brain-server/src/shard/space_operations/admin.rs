@@ -6,20 +6,32 @@
 //! transaction, synced to the WAL before it applies and before it answers,
 //! and replay applies it again to the same end state.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Instant;
 
-use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, SpaceId, TxnId};
+use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, SpaceId, SubjectId, TxnId};
+use brain_metadata::api_keys::bits::{ENCODE, FORGET};
+use brain_metadata::cascade::ForgetGrace;
+use brain_metadata::recovery::memory::{
+    read_space_admin_receipt, SpaceAdminOperation, SpaceAdminReceiptLookup, SpaceAdminResponse,
+};
 use brain_metadata::space_schema::{SchemaRebuildError, SchemaRebuildState, SchemaScan};
 use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::{preview_space_derivation_requeue, DerivationRequeueOutcome, RowScope};
+use brain_metadata::{
+    preview_space_derivation_requeue, BackfillVisit, DerivationRequeueOutcome, MetadataDb,
+    PlacementState, RowScope, SpacePlacements,
+};
+use brain_ops::handlers::forget::committed_restore_until;
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
-use brain_ops::{AdminRestoreOutcome, OpError};
+use brain_ops::{AdminRestoreOutcome, OpError, RequestCaller};
 use brain_planner::executor::ResidentSpaceUse;
+use brain_protocol::error::MemoryLifecycleReason;
+use brain_protocol::{ReextractOutcome, ReextractResponse};
 use brain_storage::wal::payload::{
-    DerivationRequeuePayload, DerivationRequeueSelector, RestorePayload, SchemaPage,
-    SchemaPageNext, SpaceTransactionOperation, SpaceTransactionPayload,
+    BackfillMode, BackfillPayload, DerivationRequeuePayload, DerivationRequeueSelector,
+    RestorePayload, SchemaPage, SchemaPageNext, SpaceTransactionOperation, SpaceTransactionPayload,
 };
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
@@ -56,6 +68,9 @@ pub enum SpaceRequeueOutcome {
 /// An operator restore of one memory of the space.
 pub struct RestoreWrite {
     memory_id: MemoryId,
+    caller: Option<AdminCaller>,
+    forget_grace: ForgetGrace,
+    clock: fn() -> Result<u64, OpError>,
 }
 
 /// A staged restore: its one-member transaction and the answer it gives once
@@ -93,10 +108,82 @@ pub struct PendingSchemaPage {
     _reservation: SchemaPreparation,
 }
 
+/// One backfill visit within the requested memory range.
+pub struct BackfillWrite {
+    after: Option<MemoryId>,
+    last: MemoryId,
+    extractor_ids: Vec<u32>,
+    mode: BackfillMode,
+}
+
+pub struct PendingBackfill {
+    transaction: PendingTransaction,
+    visit: BackfillVisit,
+}
+
+/// A caller's retry of one memory's extraction.
+pub struct ReextractWrite {
+    memory_id: MemoryId,
+    caller: AdminCaller,
+}
+
+pub struct PendingReextract {
+    transaction: PendingTransaction,
+    memory_id: MemoryId,
+    existing: Option<ReextractResponse>,
+}
+
+struct AdminCaller {
+    subject: SubjectId,
+    request_id: RequestId,
+    replay: super::super::AdminReplay,
+}
+
+impl AdminCaller {
+    fn new(
+        caller: &RequestCaller,
+        subject: SubjectId,
+        replay: super::super::AdminReplay,
+    ) -> Result<Self, OpError> {
+        Ok(Self {
+            subject,
+            request_id: caller.operation_key()?.into(),
+            replay,
+        })
+    }
+
+    fn hash(&self, domain: &[u8], ctx: &LaneCtx<'_>, memory_id: MemoryId) -> [u8; 32] {
+        let mut body = [0; 32];
+        body[..16].copy_from_slice(&memory_id.to_be_bytes());
+        body[16..].copy_from_slice(&self.subject.to_bytes());
+        request_hash(domain, ctx.namespace(), ctx.identity().space(), &body)
+    }
+
+    fn receipt(
+        &self,
+        txn: &redb::ReadTransaction,
+        operation: SpaceAdminOperation,
+        hash: [u8; 32],
+    ) -> Result<Option<SpaceAdminResponse>, OpError> {
+        match read_space_admin_receipt(txn, self.request_id, operation, hash)
+            .map_err(unavailable)?
+        {
+            SpaceAdminReceiptLookup::Match(response) => {
+                self.replay.mark();
+                Ok(Some(response))
+            }
+            SpaceAdminReceiptLookup::Absent if !self.replay.required() => Ok(None),
+            SpaceAdminReceiptLookup::Mismatch | SpaceAdminReceiptLookup::Absent => Err(
+                OpError::Conflict("idempotency key already completed".into()),
+            ),
+        }
+    }
+}
+
 impl SpaceOperations {
     /// Restore a soft-forgotten memory of `(namespace, space)` and revert the
     /// cascade its FORGET applied. A hard-forgotten memory, one forgotten
-    /// longer ago than the FORGET grace, or one with no tombstone time stays
+    /// whose FORGET grace has expired, or one with no tombstone time stays
     /// forgotten; an active memory is left as it is. The restored memory is
     /// re-indexed for keyword recall once its record applies.
     pub async fn restore_memory(
@@ -105,19 +192,121 @@ impl SpaceOperations {
         space: SpaceId,
         memory_id: MemoryId,
     ) -> Result<AdminRestoreOutcome, OpError> {
+        self.restore_memory_with_clock(namespace, space, memory_id, now_unix_nanos)
+            .await
+    }
+
+    /// Restore a memory with the staging clock supplied by the caller.
+    async fn restore_memory_with_clock(
+        self: Arc<Self>,
+        namespace: String,
+        space: SpaceId,
+        memory_id: MemoryId,
+        clock: fn() -> Result<u64, OpError>,
+    ) -> Result<AdminRestoreOutcome, OpError> {
         let Some(key) = self.admin_key(namespace, space).await? else {
             return Ok(AdminRestoreOutcome::NotFound);
         };
         if memory_id.namespace() != key.namespace() {
             return Ok(AdminRestoreOutcome::NotFound);
         }
-        match self
-            .submit(key, RestoreWrite { memory_id }, JobClass::Foreground, None)
-            .await
-        {
+        match self.submit_restore(key, memory_id, None, clock).await {
             Err(OpError::NotFound { what: "space", .. }) => Ok(AdminRestoreOutcome::NotFound),
             answer => answer,
         }
+    }
+
+    /// Restore a memory for the effective subject of an authenticated caller.
+    pub async fn restore_for_caller(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        memory_id: MemoryId,
+        replay: super::super::AdminReplay,
+    ) -> Result<brain_protocol::RestoreResponse, OpError> {
+        self.restore_for_caller_with_clock(caller, memory_id, now_unix_nanos, replay)
+            .await
+    }
+
+    async fn restore_for_caller_with_clock(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        memory_id: MemoryId,
+        clock: fn() -> Result<u64, OpError>,
+        replay: super::super::AdminReplay,
+    ) -> Result<brain_protocol::RestoreResponse, OpError> {
+        caller.require(FORGET, "FORGET")?;
+        if caller.space_id == SpaceId::NIL {
+            return Err(OpError::SpaceRequired);
+        }
+        let subject = caller
+            .mention_subject()
+            .ok_or_else(|| OpError::InvalidField {
+                field: "subject".into(),
+                expected: None,
+                actual: None,
+                reason: "restore requires a subject".into(),
+            })?;
+        let key = self.slot_key(&caller).await?;
+        let caller = AdminCaller::new(&caller, subject, replay)?;
+        self.submit_restore(key, memory_id, Some(caller), clock)
+            .await?
+            .into_native(memory_id)
+    }
+
+    async fn submit_restore(
+        self: Arc<Self>,
+        key: SlotKey,
+        memory_id: MemoryId,
+        caller: Option<AdminCaller>,
+        clock: fn() -> Result<u64, OpError>,
+    ) -> Result<AdminRestoreOutcome, OpError> {
+        let write = RestoreWrite {
+            memory_id,
+            caller,
+            forget_grace: self.forget_grace,
+            clock,
+        };
+        self.submit(key, write, JobClass::Foreground, None).await
+    }
+
+    #[cfg(test)]
+    pub async fn reextract_for_caller(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        memory_id: MemoryId,
+    ) -> Result<ReextractResponse, OpError> {
+        self.reextract_with_replay(caller, memory_id, Default::default())
+            .await
+    }
+
+    /// Retry extraction for one memory owned by the caller's effective subject.
+    pub async fn reextract_with_replay(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        memory_id: MemoryId,
+        replay: super::super::AdminReplay,
+    ) -> Result<ReextractResponse, OpError> {
+        caller.require(ENCODE, "REEXTRACT")?;
+        if caller.space_id == SpaceId::NIL {
+            return Err(OpError::SpaceRequired);
+        }
+        let subject = caller
+            .mention_subject()
+            .ok_or_else(|| OpError::InvalidField {
+                field: "subject".into(),
+                expected: None,
+                actual: None,
+                reason: "re-extract requires a subject".into(),
+            })?;
+        let key = self.slot_key(&caller).await?;
+        let caller = AdminCaller::new(&caller, subject, replay)?;
+        self.submit(
+            key,
+            ReextractWrite { memory_id, caller },
+            JobClass::Foreground,
+            None,
+        )
+        .await
     }
 
     /// Put the memories `selector` names in `(namespace, space)` back on the
@@ -195,31 +384,68 @@ impl RestoreWrite {
         let memory_id = self.memory_id;
         let namespace = ctx.namespace();
         let space = ctx.identity().space();
+        let keyed = self
+            .caller
+            .as_ref()
+            .map(|caller| (caller, caller.hash(RESTORE_DOMAIN, ctx, memory_id)));
+        if let Some((caller, hash)) = keyed {
+            let receipt = ctx.records().with_scoped_snapshot(unavailable, |txn, _| {
+                caller.receipt(txn, SpaceAdminOperation::Restore, hash)
+            })?;
+            if let Some(receipt) = receipt {
+                let answer = match receipt {
+                    SpaceAdminResponse::Restored(_) => AdminRestoreOutcome::Restored,
+                    SpaceAdminResponse::AlreadyActive(_) => AdminRestoreOutcome::AlreadyActive,
+                    _ => return Err(unexpected_admin_receipt().into()),
+                };
+                return Ok(Stage::Answer(Ok(answer)));
+            }
+        }
+        if memory_id.namespace() != namespace {
+            return Ok(Stage::Answer(Ok(AdminRestoreOutcome::NotFound)));
+        }
         let row = space_memory_row(ctx.records(), memory_id)?;
-        let now = now_unix_nanos()?;
-        let grace =
-            u64::try_from(brain_metadata::cascade::FORGET_GRACE.as_nanos()).unwrap_or(u64::MAX);
-        let outcome = restore_outcome(row.as_ref(), now, grace);
-        if outcome != AdminRestoreOutcome::Restored {
+        if let (Some(caller), Some(row)) = (&self.caller, &row) {
+            if row.subject() != Some(caller.subject) {
+                return Err(
+                    OpError::Unauthorized("restore requires the original subject".into()).into(),
+                );
+            }
+        }
+        let now = (self.clock)()?;
+        let outcome = restore_outcome(row.as_ref(), now, self.forget_grace);
+        let changes_memory = outcome == AdminRestoreOutcome::Restored;
+        if !changes_memory && !(keyed.is_some() && outcome == AdminRestoreOutcome::AlreadyActive) {
             return Ok(Stage::Answer(Ok(outcome)));
         }
-        ctx.mark_links()?;
+        let (request_id, hash) = keyed.map_or_else(
+            || {
+                (
+                    RequestId(Uuid::now_v7()),
+                    request_hash(RESTORE_DOMAIN, namespace, space, &memory_id.to_be_bytes()),
+                )
+            },
+            |(caller, hash)| (caller.request_id, hash),
+        );
         let member = SpaceTransactionOperation::restore(
             RestorePayload {
                 memory_id,
-                request_id: RequestId(Uuid::now_v7()),
+                request_id,
                 space_id: space,
                 namespace_id: namespace,
             },
-            request_hash(RESTORE_DOMAIN, namespace, space, &memory_id.to_be_bytes()),
+            hash,
             now,
         )
         .map_err(unavailable)?;
         let transaction = admin_transaction(ctx.identity(), now, member)?;
+        if changes_memory {
+            ctx.mark_links()?;
+        }
         Ok(Stage::Append {
             record: transaction.wal_record(),
             pending: PendingRestore {
-                transaction: PendingTransaction::admin(transaction),
+                transaction: PendingTransaction::restore(transaction),
                 memory_id,
                 answer: outcome,
             },
@@ -237,7 +463,9 @@ impl PendingRestore {
     ) -> (Effect, Result<AdminRestoreOutcome, OpError>) {
         let (mut effect, settled) = self.transaction.finish(ctx, outcome);
         let answer = settled.and_then(admin_settled).map(|()| self.answer);
-        if let Effect::Applied { lexical, .. } = &mut effect {
+        if let (AdminRestoreOutcome::Restored, Effect::Applied { lexical, .. }) =
+            (self.answer, &mut effect)
+        {
             match restored_document(ctx, self.memory_id) {
                 Ok(Some(change)) => lexical.push(change),
                 Ok(None) => {}
@@ -248,6 +476,276 @@ impl PendingRestore {
                 ),
             }
         }
+        (effect, answer)
+    }
+}
+
+impl ReextractWrite {
+    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<ReextractResponse, PendingReextract> {
+        self.try_stage(ctx).into()
+    }
+
+    fn try_stage(
+        self,
+        ctx: &mut LaneCtx<'_>,
+    ) -> Result<Stage<ReextractResponse, PendingReextract>, StageError> {
+        let memory_id = self.memory_id;
+        let namespace = ctx.namespace();
+        let hash = self.caller.hash(REQUEUE_DOMAIN, ctx, memory_id);
+        let preview = ctx
+            .records()
+            .with_scoped_snapshot(unavailable, |txn, scope| {
+                if let Some(receipt) =
+                    self.caller
+                        .receipt(txn, SpaceAdminOperation::Reextract, hash)?
+                {
+                    let (memory_id, outcome, write_lsn) = match receipt {
+                        SpaceAdminResponse::Queued {
+                            memory_id,
+                            write_lsn,
+                        } => (memory_id, ReextractOutcome::Queued, write_lsn),
+                        SpaceAdminResponse::AlreadyExtracted {
+                            memory_id,
+                            write_lsn,
+                        } => (memory_id, ReextractOutcome::AlreadyExtracted, write_lsn),
+                        _ => return Err(unexpected_admin_receipt()),
+                    };
+                    return Ok(Err(reextract_response(memory_id, outcome, write_lsn)));
+                }
+                let row =
+                    scoped_memory_row(txn, scope, memory_id)?.ok_or_else(reextract_not_found)?;
+                if row.subject() != Some(self.caller.subject) {
+                    return Err(reextract_not_found());
+                }
+                MetadataDb::preview_positioned_reextract(txn, scope, memory_id)
+                    .map(Ok)
+                    .map_err(unavailable)
+            })?;
+        let preview = match preview {
+            Ok(preview) => preview,
+            Err(response) => return Ok(Stage::Answer(Ok(response))),
+        };
+        let DerivationRequeueOutcome::Selected(selected) = preview else {
+            return Err(reextract_not_found().into());
+        };
+        let memory = selected.memory().ok_or_else(|| {
+            OpError::Internal("re-extract preview omitted the memory outcome".into())
+        })?;
+        if memory.is_forgotten() {
+            return Err(OpError::MemoryLifecycle(MemoryLifecycleReason::Forgotten).into());
+        }
+        let existing = memory.write_lsn().map(|write_lsn| {
+            let outcome = if memory.is_queued() {
+                ReextractOutcome::Queued
+            } else {
+                ReextractOutcome::AlreadyExtracted
+            };
+            reextract_response(memory_id, outcome, write_lsn)
+        });
+
+        let space = ctx.identity().space();
+        let now = now_unix_nanos()?;
+        let selector = DerivationRequeueSelector::Memory(memory_id);
+        let member = SpaceTransactionOperation::requeue(
+            DerivationRequeuePayload {
+                namespace_id: namespace,
+                space_id: space,
+                selector,
+            },
+            self.caller.request_id,
+            hash,
+            now,
+        )
+        .map_err(unavailable)?;
+        let transaction = admin_transaction(ctx.identity(), now, member)?;
+        if existing.is_none() {
+            ctx.mark_derivation()?;
+            ctx.mark_links()?;
+        }
+        Ok(Stage::Append {
+            record: transaction.wal_record(),
+            pending: PendingReextract {
+                transaction: PendingTransaction::admin(transaction),
+                memory_id,
+                existing,
+            },
+        })
+    }
+}
+
+impl PendingReextract {
+    pub fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Effect, Result<ReextractResponse, OpError>) {
+        let (effect, settled) = self.transaction.finish(ctx, outcome);
+        let answer = settled
+            .and_then(admin_settled)
+            .and_then(|()| match &effect {
+                Effect::Applied { lsn, .. } => Ok(self.existing.unwrap_or_else(|| {
+                    reextract_response(self.memory_id, ReextractOutcome::Queued, lsn.raw())
+                })),
+                Effect::Faulted { .. } => Err(OpError::Internal(
+                    "re-extract settled without a write position".into(),
+                )),
+            });
+        (effect, answer)
+    }
+}
+
+fn reextract_response(
+    memory_id: MemoryId,
+    outcome: ReextractOutcome,
+    write_lsn: u64,
+) -> ReextractResponse {
+    ReextractResponse {
+        memory_id: memory_id.into(),
+        outcome,
+        write_lsn,
+    }
+}
+
+fn unexpected_admin_receipt() -> OpError {
+    OpError::Internal("admin receipt returned a response for another operation".into())
+}
+
+fn reextract_not_found() -> OpError {
+    OpError::NotFound {
+        what: "memory",
+        detail: "memory not found".into(),
+    }
+}
+
+impl SpaceOperations {
+    /// Visit the next memory in a space's active generation.
+    pub async fn backfill_next(
+        self: Arc<Self>,
+        namespace: NamespaceId,
+        space: SpaceId,
+        step: BackfillWrite,
+    ) -> Result<Option<BackfillVisit>, OpError> {
+        let key = SlotKey::new(namespace, space)?;
+        match self.submit(key, step, JobClass::Background, None).await {
+            Err(OpError::NotFound { what: "space", .. }) => Ok(None),
+            Err(error @ OpError::NamespaceStorageUnavailable { .. }) => {
+                let stores = self.stores.clone();
+                let span = tracing::Span::current();
+                glommio::executor()
+                    .spawn_blocking(move || {
+                        span.in_scope(|| {
+                            let Some(paths) = stores.catalog().lookup(namespace) else {
+                                return Err(error);
+                            };
+                            let control = stores.get(namespace).map_err(unavailable)?;
+                            let placement =
+                                SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
+                                    .and_then(|placements| placements.lookup(space))
+                                    .map_err(unavailable)?;
+                            match placement.map(|placement| placement.state()) {
+                                None | Some(PlacementState::Retiring { .. }) => Ok(None),
+                                _ => Err(error),
+                            }
+                        })
+                    })
+                    .await
+            }
+            result => result,
+        }
+    }
+}
+
+impl BackfillWrite {
+    pub fn new(
+        after: Option<MemoryId>,
+        last: MemoryId,
+        mut extractor_ids: Vec<u32>,
+        mode: BackfillMode,
+    ) -> Self {
+        extractor_ids.sort_unstable();
+        extractor_ids.dedup();
+        Self {
+            after,
+            last,
+            extractor_ids,
+            mode,
+        }
+    }
+
+    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<Option<BackfillVisit>, PendingBackfill> {
+        self.try_stage(ctx).into()
+    }
+
+    fn try_stage(
+        self,
+        ctx: &mut LaneCtx<'_>,
+    ) -> Result<Stage<Option<BackfillVisit>, PendingBackfill>, StageError> {
+        let visit = ctx
+            .records()
+            .with_scoped_snapshot(unavailable, |txn, scope| {
+                MetadataDb::preview_backfill(
+                    txn,
+                    scope,
+                    self.after,
+                    self.last,
+                    &self.extractor_ids,
+                    self.mode,
+                )
+                .map_err(unavailable)
+            })?;
+        let Some(visit) = visit else {
+            return Ok(Stage::Answer(Ok(None)));
+        };
+        if !visit.writes {
+            return Ok(Stage::Answer(Ok(Some(visit))));
+        }
+
+        let namespace = ctx.namespace();
+        let space = ctx.identity().space();
+        let payload = BackfillPayload::new(
+            namespace,
+            space,
+            visit.memory_id,
+            self.extractor_ids,
+            self.mode,
+        )
+        .map_err(unavailable)?;
+        let mut body = Vec::with_capacity(17 + payload.extractor_ids().len() * 4);
+        body.extend_from_slice(&visit.memory_id.to_be_bytes());
+        body.push(self.mode as u8);
+        for id in payload.extractor_ids() {
+            body.extend_from_slice(&id.to_le_bytes());
+        }
+        let now = now_unix_nanos()?;
+        let member = SpaceTransactionOperation::backfill(
+            payload,
+            RequestId(Uuid::now_v7()),
+            request_hash(b"brain:space-admin-backfill", namespace, space, &body),
+            now,
+        )
+        .map_err(unavailable)?;
+        let transaction = admin_transaction(ctx.identity(), now, member)?;
+        if self.mode == BackfillMode::Live {
+            ctx.mark_derivation()?;
+        }
+        Ok(Stage::Append {
+            record: transaction.wal_record(),
+            pending: PendingBackfill {
+                transaction: PendingTransaction::admin(transaction),
+                visit,
+            },
+        })
+    }
+}
+
+impl PendingBackfill {
+    pub fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Effect, Result<Option<BackfillVisit>, OpError>) {
+        let (effect, settled) = self.transaction.finish(ctx, outcome);
+        let answer = settled.and_then(admin_settled).map(|()| Some(self.visit));
         (effect, answer)
     }
 }
@@ -488,16 +986,16 @@ fn restored_document(
 /// What restoring `row` answers at `now` under a FORGET grace of `grace`
 /// nanoseconds. A forgotten memory with no tombstone time cannot prove it is
 /// inside the grace period, so it stays forgotten as past grace.
-fn restore_outcome(row: Option<&MemoryMetadata>, now: u64, grace: u64) -> AdminRestoreOutcome {
+fn restore_outcome(
+    row: Option<&MemoryMetadata>,
+    now: u64,
+    grace: ForgetGrace,
+) -> AdminRestoreOutcome {
     match row {
         None => AdminRestoreOutcome::NotFound,
         Some(row) if row.flags & flags::HARD_FORGOTTEN != 0 => AdminRestoreOutcome::HardForgotten,
         Some(row) if row.is_active() => AdminRestoreOutcome::AlreadyActive,
-        Some(row)
-            if row
-                .tombstoned_at_unix_nanos
-                .is_none_or(|at| now.saturating_sub(at) > grace) =>
-        {
+        Some(row) if committed_restore_until(row, grace).is_none_or(|deadline| now >= deadline) => {
             AdminRestoreOutcome::PastGrace
         }
         Some(_) => AdminRestoreOutcome::Restored,
@@ -511,17 +1009,25 @@ fn space_memory_row(
     memory_id: MemoryId,
 ) -> Result<Option<MemoryMetadata>, OpError> {
     operation.with_scoped_snapshot(unavailable, |txn, scope| {
-        let table = match txn.open_table(MEMORIES_TABLE) {
-            Ok(table) => table,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(error) => return Err(unavailable(error)),
-        };
-        let row = table
-            .get(memory_id.to_be_bytes())
-            .map_err(unavailable)?
-            .map(|guard| guard.value());
-        Ok(row.filter(|row| RowScope::from_bytes(row.namespace_id, row.space_id_bytes) == scope))
+        scoped_memory_row(txn, scope, memory_id)
     })
+}
+
+fn scoped_memory_row(
+    txn: &redb::ReadTransaction,
+    scope: RowScope,
+    memory_id: MemoryId,
+) -> Result<Option<MemoryMetadata>, OpError> {
+    let table = match txn.open_table(MEMORIES_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(unavailable(error)),
+    };
+    let row = table
+        .get(memory_id.to_be_bytes())
+        .map_err(unavailable)?
+        .map(|guard| guard.value());
+    Ok(row.filter(|row| RowScope::from_bytes(row.namespace_id, row.space_id_bytes) == scope))
 }
 
 /// A one-member operator transaction of the generation `identity`.
@@ -561,20 +1067,37 @@ fn selector_bytes(selector: DerivationRequeueSelector) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+    use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId, TrustTier};
     use brain_metadata::tables::memory::{flags, MemoryMetadata};
-    use brain_ops::AdminRestoreOutcome;
+    use brain_metadata::{MetadataDb, SpacePlacements};
+    use brain_ops::{AdminRestoreOutcome, RequestCaller};
+    use brain_planner::executor::context::NamespaceStores;
+    use brain_storage::{ShardPaths, SpaceGenerationPaths};
+    use redb::{ReadableDatabase, ReadableTableMetadata};
 
-    use super::restore_outcome;
+    use super::super::published_encode_fixture;
+    use super::{restore_outcome, ForgetGrace, ReadableTable, MEMORIES_TABLE};
+    use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
     const NOW: u64 = 1_000_000;
-    const GRACE: u64 = 100;
 
     fn forgotten(tombstoned_at: Option<u64>) -> MemoryMetadata {
-        let mut row = MemoryMetadata::new_active(
+        forgotten_in(
             MemoryId::pack(1, 1, 1),
-            NamespaceId(1),
             SpaceId::from([5; 16]),
+            tombstoned_at,
+        )
+    }
+
+    fn forgotten_in(
+        memory_id: MemoryId,
+        space: SpaceId,
+        tombstoned_at: Option<u64>,
+    ) -> MemoryMetadata {
+        let mut row = MemoryMetadata::new_active(
+            memory_id,
+            memory_id.namespace(),
+            space,
             SessionId(0),
             1,
             1,
@@ -592,18 +1115,649 @@ mod tests {
     }
 
     #[test]
-    fn restore_refuses_a_forgotten_memory_without_a_tombstone_time_as_past_grace() {
+    fn memories_restore_lane_projects_committed_deadline() {
+        let grace = ForgetGrace::new(Duration::from_nanos(100)).unwrap();
+        let row = forgotten(Some(NOW - 100));
+        assert_eq!(super::committed_restore_until(&row, grace), Some(NOW));
         assert_eq!(
-            restore_outcome(Some(&forgotten(None)), NOW, GRACE),
-            AdminRestoreOutcome::PastGrace
-        );
-        assert_eq!(
-            restore_outcome(Some(&forgotten(Some(NOW - GRACE))), NOW, GRACE),
+            restore_outcome(Some(&row), NOW - 1, grace),
             AdminRestoreOutcome::Restored
         );
         assert_eq!(
-            restore_outcome(Some(&forgotten(Some(NOW - GRACE - 1))), NOW, GRACE),
+            restore_outcome(Some(&row), NOW, grace),
             AdminRestoreOutcome::PastGrace
         );
+        assert_eq!(
+            restore_outcome(Some(&forgotten(None)), NOW, grace),
+            AdminRestoreOutcome::PastGrace
+        );
+        let mut hard = row;
+        hard.flags |= flags::HARD_FORGOTTEN;
+        assert_eq!(super::committed_restore_until(&hard, grace), None);
+    }
+
+    fn published_records(
+        root: &std::path::Path,
+        caller: &RequestCaller,
+    ) -> (
+        NamespaceStores,
+        brain_core::NamespaceId,
+        SpaceGenerationPaths,
+    ) {
+        let shard_root = root.join("0");
+        let shared = Arc::new(MetadataDb::open(ShardPaths::at(&shard_root).metadata_db()).unwrap());
+        let read = shared.read_txn().unwrap();
+        let namespace =
+            brain_metadata::namespace::namespace_lookup_by_name(&read, &caller.namespace)
+                .unwrap()
+                .unwrap();
+        drop(read);
+        let stores = NamespaceStores::try_new(shared, &shard_root).unwrap();
+        let control = stores.get(namespace).unwrap();
+        let paths = stores.catalog().lookup(namespace).unwrap();
+        let placement = SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
+            .unwrap()
+            .lookup(caller.space_id)
+            .unwrap()
+            .unwrap();
+        let identity = placement.intent().identity();
+        let records = SpaceGenerationPaths::new(&shard_root, &paths, identity).unwrap();
+        (stores, namespace, records)
+    }
+
+    #[test]
+    fn memories_backfill_space_job() {
+        use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
+        use brain_metadata::tables::worker_checkpoints::{
+            CheckpointSubject, WORKER_CHECKPOINTS_TABLE,
+        };
+        use brain_metadata::{
+            extraction_queue_len, BACKFILL_DRY_RUN_WORKER_ID, BACKFILL_WORKER_ID,
+        };
+        use brain_ops::{writer::channel_wal_sink, RedbCommittedWatermark};
+        use brain_storage::wal::WalRecordKind;
+
+        use super::{
+            unavailable, BackfillMode, BackfillWrite, Lsn, OpError, SpaceOperations, WalSinkError,
+        };
+
+        let (root, keys, caller) = published_encode_fixture();
+        let (stores, namespace, records) = published_records(root.path(), &caller);
+        let space = caller.space_id;
+        let memory = move |slot| MemoryId::pack(namespace.raw(), slot, 1);
+        {
+            let db = redb::Database::open(records.records()).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
+                for slot in 1..=12 {
+                    let id = memory(slot);
+                    let mut row = forgotten_in(id, space, None);
+                    row.flags |= flags::ACTIVE;
+                    table.insert(id.to_be_bytes(), row).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+
+        glommio::LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                glommio::timer::timeout(Duration::from_secs(15), async move {
+                    let (wal, drain) = channel_wal_sink();
+                    let owner = Arc::new(
+                        SpaceOperations::new(
+                            stores,
+                            Some(keys),
+                            wal,
+                            RedbCommittedWatermark::new(),
+                        )
+                        .unwrap(),
+                    );
+                    let key = owner.slot_key(&caller).await.unwrap();
+                    assert!(owner.registry.resident(key).is_none());
+                    let visit = |after, mode| {
+                        owner.clone().backfill_next(
+                            namespace,
+                            space,
+                            BackfillWrite::new(after, memory(12), vec![7, 11], mode),
+                        )
+                    };
+                    let sync = |lsn| {
+                        let drain = &drain;
+                        async move {
+                            let message = drain.recv_async().await.unwrap();
+                            assert_eq!(message.records.len(), 1);
+                            assert_eq!(message.records[0].kind, WalRecordKind::SpaceTransaction);
+                            message.reply.send(Ok(vec![Lsn(lsn)])).unwrap();
+                        }
+                    };
+
+                    let (first, ()) = tokio::join!(visit(None, BackfillMode::Live), sync(1));
+                    let first = first.unwrap().unwrap();
+                    assert_eq!(first.memory_id, memory(1));
+                    assert_eq!(first.pairs.completed, 2);
+                    assert_eq!(first.pairs.skipped, 0);
+
+                    let repeated = visit(None, BackfillMode::Live).await.unwrap().unwrap();
+                    assert_eq!(repeated.memory_id, memory(1));
+                    assert_eq!(repeated.pairs.completed, 0);
+                    assert_eq!(repeated.pairs.skipped, 2);
+                    assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+
+                    let after_first = Some(memory(1));
+                    let (dry_run, ()) =
+                        tokio::join!(visit(after_first, BackfillMode::DryRun), sync(2));
+                    let dry_run = dry_run.unwrap().unwrap();
+                    assert_eq!(dry_run.memory_id, memory(2));
+                    assert_eq!(dry_run.pairs.completed, 2);
+                    assert_eq!(
+                        visit(Some(memory(12)), BackfillMode::Live).await.unwrap(),
+                        None
+                    );
+                    assert_eq!(
+                        owner
+                            .clone()
+                            .backfill_next(
+                                namespace,
+                                SpaceId::from([99; 16]),
+                                BackfillWrite::new(
+                                    None,
+                                    memory(12),
+                                    vec![7, 11],
+                                    BackfillMode::Live
+                                ),
+                            )
+                            .await
+                            .unwrap(),
+                        None,
+                    );
+
+                    let published = owner.registry.resident(key).unwrap();
+                    let inspect_records = || {
+                        published
+                            .records()
+                            .try_write(published.identity())
+                            .unwrap()
+                            .resident()
+                            .with_scoped_snapshot(unavailable, |txn, _| {
+                                assert_eq!(extraction_queue_len(txn).unwrap(), 1);
+                                assert!(txn
+                                    .open_table(EXTRACTION_QUEUE_TABLE)
+                                    .unwrap()
+                                    .get(memory(1).to_be_bytes())
+                                    .unwrap()
+                                    .is_some());
+                                let checkpoints = txn.open_table(WORKER_CHECKPOINTS_TABLE).unwrap();
+                                for extractor_id in [7, 11] {
+                                    let subject = |slot| {
+                                        CheckpointSubject::MemoryExtractor {
+                                            memory: memory(slot).to_be_bytes(),
+                                            extractor_id,
+                                        }
+                                        .encode()
+                                    };
+                                    for (worker, slot) in
+                                        [(BACKFILL_WORKER_ID, 1), (BACKFILL_DRY_RUN_WORKER_ID, 2)]
+                                    {
+                                        assert!(checkpoints
+                                            .get((worker, subject(slot).as_slice()))
+                                            .unwrap()
+                                            .unwrap()
+                                            .value()
+                                            .is_completed());
+                                    }
+                                    assert!(checkpoints
+                                        .get((BACKFILL_WORKER_ID, subject(2).as_slice()))
+                                        .unwrap()
+                                        .is_none());
+                                }
+                                Ok(())
+                            })
+                            .unwrap();
+                    };
+                    inspect_records();
+                    let slot = owner.registry.slot(key).unwrap();
+                    owner
+                        .registry
+                        .begin_retire(
+                            &slot,
+                            brain_core::RequestId(uuid::Uuid::from_bytes([98; 16])),
+                        )
+                        .unwrap();
+                    assert_eq!(visit(after_first, BackfillMode::Live).await.unwrap(), None);
+                    assert!(owner.registry.abort_retire(&slot));
+                    drop(slot);
+                    let fail = async {
+                        let message = drain.recv_async().await.unwrap();
+                        assert_eq!(message.records.len(), 1);
+                        message
+                            .reply
+                            .send(Err(WalSinkError::Internal(
+                                "injected append failure".into(),
+                            )))
+                            .unwrap();
+                    };
+                    let (failed, ()) = tokio::join!(visit(after_first, BackfillMode::Live), fail);
+                    assert!(matches!(failed, Err(OpError::PermanentFault(_))));
+                    inspect_records();
+
+                    drop(published);
+                    owner.close().await;
+                    Ok(())
+                })
+                .await
+                .expect("backfill lane fixture timed out");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn join_shard(joiner: crate::shard::ShardJoiner) {
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || span.in_scope(|| joiner.join()))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn memories_restore_lane_single_write_uses_spawn_grace() {
+        use brain_metadata::api_keys::bits::FORGET;
+        use brain_ops::DispatchOutcome;
+        use brain_protocol::{
+            EncodeRequest, ForgetMode, ForgetRequest, RequestBody, ResponseBody, WaitMode,
+        };
+
+        use crate::shard::{spawn_shard, tests::stub_dispatcher, ShardSpawnConfig};
+
+        let (root, keys, fixture_caller) = published_encode_fixture();
+        let caller = RequestCaller::from_scope(
+            fixture_caller.space_id,
+            fixture_caller.org_id,
+            fixture_caller.user_id,
+            fixture_caller.namespace,
+            fixture_caller.permissions | FORGET,
+        );
+        let config = || {
+            let mut config = ShardSpawnConfig::new(root.path(), stub_dispatcher())
+                .with_fixture_key_sources()
+                .with_generation_custody(Some(Arc::clone(&keys)))
+                .with_fixture_extractor_drain_disabled();
+            config.rerank.enabled = false;
+            config.forget_grace = ForgetGrace::new(Duration::from_secs(60)).unwrap();
+            config
+        };
+        let (handle, joiner) = spawn_shard(0, config()).unwrap();
+        let encoded = handle
+            .dispatch_op(
+                RequestBody::Encode(EncodeRequest {
+                    source_context: None,
+                    text: "A memory within the default forget grace.".into(),
+                    session_id: 1,
+                    txn_id: None,
+                    act_as: None,
+                    wait: WaitMode::Ack,
+                    allow_duplicates: true,
+                }),
+                caller.clone(),
+                tracing::Span::none(),
+            )
+            .await
+            .unwrap();
+        let DispatchOutcome::Single(ResponseBody::Encode(encoded)) = encoded else {
+            panic!("expected an encode acknowledgment");
+        };
+        let forgotten = handle
+            .dispatch_op(
+                RequestBody::Forget(ForgetRequest {
+                    memory_id: encoded.memory_id,
+                    mode: ForgetMode::Soft,
+                    txn_id: None,
+                    act_as: None,
+                }),
+                caller.clone(),
+                tracing::Span::none(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            forgotten,
+            DispatchOutcome::Single(ResponseBody::Forget(_))
+        ));
+        drop(handle);
+        join_shard(joiner).await;
+
+        let memory_id = MemoryId::from(encoded.memory_id);
+        let (_, _, records) = published_records(root.path(), &caller);
+        {
+            let one_hour = Duration::from_secs(3_600);
+            let tombstoned_at =
+                brain_ops::clock::now_unix_nanos() - u64::try_from(one_hour.as_nanos()).unwrap();
+            let db = redb::Database::open(records.records()).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
+                let key = memory_id.to_be_bytes();
+                let mut row = table.get(key).unwrap().unwrap().value();
+                assert!(!row.is_active());
+                assert!(row.tombstoned_at_unix_nanos.is_some());
+                row.tombstoned_at_unix_nanos = Some(tombstoned_at);
+                table.insert(key, row).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        let (handle, joiner) = spawn_shard(0, config()).unwrap();
+        let outcome = handle
+            .restore_memory(caller.namespace, caller.space_id, memory_id)
+            .await;
+        drop(handle);
+        join_shard(joiner).await;
+
+        assert_eq!(outcome.unwrap(), AdminRestoreOutcome::PastGrace);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn memories_restore_reextract_idempotency() {
+        use brain_metadata::api_keys::bits::FULL;
+        use brain_ops::{DispatchOutcome, OpError};
+        use brain_protocol::envelope::RequestEnvelope;
+        use brain_protocol::{
+            EncodeRequest, ForgetMode, ForgetRequest, ReextractOutcome, ReextractRequest,
+            RequestBody, ResponseBody, RestoreOutcome, RestoreRequest, WaitMode,
+        };
+
+        use crate::shard::{spawn_shard, tests::stub_dispatcher, DispatchError, ShardSpawnConfig};
+
+        let (root, keys, fixture_caller) = published_encode_fixture();
+        let caller = RequestCaller::from_scope(
+            fixture_caller.space_id,
+            fixture_caller.org_id,
+            fixture_caller.user_id,
+            fixture_caller.namespace,
+            FULL,
+        );
+        let config = || {
+            let mut config = ShardSpawnConfig::new(root.path(), stub_dispatcher())
+                .with_fixture_key_sources()
+                .with_generation_custody(Some(Arc::clone(&keys)))
+                .with_fixture_extractor_drain_disabled();
+            config.rerank.enabled = false;
+            config
+        };
+        let (handle, joiner) = spawn_shard(0, config()).unwrap();
+        let encode = |text: &str| {
+            handle.dispatch_op(
+                RequestBody::Encode(EncodeRequest {
+                    source_context: None,
+                    text: text.into(),
+                    session_id: 1,
+                    txn_id: None,
+                    act_as: None,
+                    wait: WaitMode::Ack,
+                    allow_duplicates: true,
+                }),
+                caller.clone(),
+                tracing::Span::none(),
+            )
+        };
+        let DispatchOutcome::Single(ResponseBody::Encode(first)) =
+            encode("The office opens on Monday.").await.unwrap()
+        else {
+            panic!("expected the first encode acknowledgement");
+        };
+        let DispatchOutcome::Single(ResponseBody::Encode(second)) =
+            encode("The lab opens on Tuesday.").await.unwrap()
+        else {
+            panic!("expected the second encode acknowledgement");
+        };
+        handle
+            .dispatch_op(
+                RequestBody::Forget(ForgetRequest {
+                    memory_id: first.memory_id,
+                    mode: ForgetMode::Soft,
+                    txn_id: None,
+                    act_as: None,
+                }),
+                caller.clone(),
+                tracing::Span::none(),
+            )
+            .await
+            .unwrap();
+
+        let restore = |memory_id| {
+            RequestBody::Restore(RestoreRequest {
+                memory_id,
+                act_as: None,
+            })
+        };
+        let reextract = |memory_id| {
+            RequestBody::Reextract(ReextractRequest {
+                memory_id,
+                act_as: None,
+            })
+        };
+        let dispatch = |handle: &crate::shard::ShardHandle, body, key: u8| {
+            let handle = handle.clone();
+            let caller = caller.clone();
+            async move {
+                handle
+                    .dispatch_operation(
+                        body,
+                        caller,
+                        tracing::Span::none(),
+                        RequestEnvelope {
+                            idempotency_key: Some([key; 16]),
+                            ..RequestEnvelope::default()
+                        },
+                        brain_telemetry::StageClock::start(),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let restored = dispatch(&handle, restore(first.memory_id), 81).await;
+        let active = dispatch(&handle, restore(first.memory_id), 82).await;
+        let queued = dispatch(&handle, reextract(second.memory_id), 83).await;
+        drop(handle);
+        join_shard(joiner).await;
+
+        let (_, _, records) = published_records(root.path(), &caller);
+        let counts = || {
+            let db = redb::Database::open(records.records()).unwrap();
+            let txn = db.begin_read().unwrap();
+            let rows = txn.open_table(MEMORIES_TABLE).unwrap();
+            (
+                rows.len().unwrap(),
+                brain_metadata::extraction_queue_len(&txn).unwrap(),
+            )
+        };
+        let before_retry = counts();
+        assert_eq!(before_retry.0, 2);
+        assert!(before_retry.1 > 0);
+
+        let (handle, joiner) = spawn_shard(0, config()).unwrap();
+        for (key, initial, expected) in [
+            (81, restored, RestoreOutcome::Restored),
+            (82, active, RestoreOutcome::AlreadyActive),
+        ] {
+            let DispatchOutcome::Single(ResponseBody::Restore(original)) = initial.result.unwrap()
+            else {
+                panic!("expected a restore response");
+            };
+            assert_eq!(original.outcome, expected);
+            assert!(!initial.receipt.replayed);
+            let retry = dispatch(&handle, restore(first.memory_id), key).await;
+            let DispatchOutcome::Single(ResponseBody::Restore(response)) = retry.result.unwrap()
+            else {
+                panic!("expected a restore replay");
+            };
+            assert_eq!(response, original);
+            assert_eq!(retry.receipt, initial.receipt.into_replayed());
+        }
+        let DispatchOutcome::Single(ResponseBody::Reextract(original)) = queued.result.unwrap()
+        else {
+            panic!("expected a re-extract response");
+        };
+        assert_eq!(original.outcome, ReextractOutcome::Queued);
+        assert!(!queued.receipt.replayed);
+        let retry = dispatch(&handle, reextract(second.memory_id), 83).await;
+        let DispatchOutcome::Single(ResponseBody::Reextract(response)) = retry.result.unwrap()
+        else {
+            panic!("expected a re-extract replay");
+        };
+        assert_eq!(response, original);
+        assert_eq!(retry.receipt, queued.receipt.into_replayed());
+
+        let durable_retry = handle
+            .dispatch_operation(
+                reextract(second.memory_id),
+                caller.clone().with_operation_key([83; 16]),
+                tracing::Span::none(),
+                RequestEnvelope::default(),
+                brain_telemetry::StageClock::start(),
+                None,
+            )
+            .await
+            .unwrap();
+        let DispatchOutcome::Single(ResponseBody::Reextract(response)) =
+            durable_retry.result.unwrap()
+        else {
+            panic!("expected a replay from the generation receipt");
+        };
+        assert_eq!(response, original);
+        assert!(durable_retry.receipt.replayed);
+
+        for (body, key) in [
+            (restore(second.memory_id), 81),
+            (reextract(first.memory_id), 83),
+        ] {
+            let refused = dispatch(&handle, body, key).await;
+            assert!(matches!(
+                refused.result,
+                Err(DispatchError::Op(OpError::Conflict(message)))
+                    if message == "idempotency key already completed"
+            ));
+            assert!(!refused.receipt.replayed);
+        }
+        drop(handle);
+        join_shard(joiner).await;
+        assert_eq!(counts(), before_retry);
+    }
+
+    #[test]
+    fn memories_restore_lane_checks_authority_and_lifecycle_before_wal() {
+        use brain_core::SubjectId;
+        use brain_metadata::api_keys::bits::FORGET;
+        use brain_ops::writer::channel_wal_sink;
+        use brain_ops::{OpError, RedbCommittedWatermark};
+        use brain_protocol::error::MemoryLifecycleReason;
+
+        use super::super::SpaceOperations;
+
+        const DAY: Duration = Duration::from_secs(86_400);
+        const DEADLINE: u64 = NOW + DAY.as_nanos() as u64;
+
+        let (root, keys, caller) = published_encode_fixture();
+        let (stores, namespace, records) = published_records(root.path(), &caller);
+        let subject = SubjectId::from_bytes([23; 16]);
+        let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
+        let missing_time = MemoryId::pack(namespace.raw(), 2, 1);
+        let hard = MemoryId::pack(namespace.raw(), 3, 1);
+        let foreign = MemoryId::pack(namespace.raw(), 5, 1);
+        let absent = MemoryId::pack(namespace.raw(), 6, 1);
+        {
+            let db = redb::Database::open(records.records()).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
+                let mut soft = forgotten_in(memory_id, caller.space_id, Some(NOW));
+                soft.subject_bytes = Some(subject.to_bytes());
+                let mut untimed = forgotten_in(missing_time, caller.space_id, None);
+                untimed.subject_bytes = soft.subject_bytes;
+                let mut hard_row = forgotten_in(hard, caller.space_id, Some(NOW));
+                hard_row.subject_bytes = soft.subject_bytes;
+                hard_row.flags |= flags::HARD_FORGOTTEN;
+                let mut foreign_row = forgotten_in(foreign, SpaceId::from([91; 16]), Some(NOW));
+                foreign_row.subject_bytes = soft.subject_bytes;
+                for (id, row) in [
+                    (memory_id, soft),
+                    (missing_time, untimed),
+                    (hard, hard_row),
+                    (foreign, foreign_row),
+                ] {
+                    table.insert(id.to_be_bytes(), row).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+
+        glommio::LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                glommio::timer::timeout(Duration::from_secs(10), async move {
+                    let (wal, drain) = channel_wal_sink();
+                    let owner = Arc::new(
+                        SpaceOperations::new(stores, Some(keys), wal, RedbCommittedWatermark::new())
+                            .unwrap()
+                            .with_forget_grace(ForgetGrace::new(DAY).unwrap()),
+                    );
+                    let mut caller = caller.delegated(Some(subject)).with_operation_key([17; 16]);
+                    caller.permissions &= !FORGET;
+                    assert!(matches!(
+                        owner.clone().restore_for_caller(caller.clone(), memory_id, Default::default()).await,
+                        Err(OpError::Unauthorized(_))
+                    ));
+                    caller.permissions |= FORGET;
+                    for other in [None, Some(SubjectId::from_bytes([24; 16]))] {
+                        let answer = owner.clone()
+                            .restore_for_caller_with_clock(caller.clone().delegated(other), memory_id, || Ok(NOW), Default::default())
+                            .await;
+                        assert!(match other {
+                            None => matches!(answer, Err(OpError::InvalidField { .. })),
+                            Some(_) => matches!(answer, Err(OpError::Unauthorized(_))),
+                        });
+                    }
+                    for id in [foreign, absent] {
+                        assert!(matches!(
+                            owner.clone().restore_for_caller(caller.clone(), id, Default::default()).await,
+                            Err(OpError::NotFound { what: "memory", .. })
+                        ));
+                    }
+                    for id in [memory_id, missing_time] {
+                        assert!(matches!(
+                            owner.clone()
+                                .restore_for_caller_with_clock(caller.clone(), id, || Ok(DEADLINE), Default::default()).await,
+                            Err(OpError::MemoryLifecycle(MemoryLifecycleReason::RestoreWindowClosed))
+                        ));
+                    }
+                    assert!(matches!(
+                        owner.clone().restore_for_caller(caller.clone(), hard, Default::default()).await,
+                        Err(OpError::MemoryLifecycle(MemoryLifecycleReason::HardForgotten))
+                    ));
+                    assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+
+                    let inside_grace = owner.clone().restore_for_caller_with_clock(
+                        caller,
+                        memory_id,
+                        || Ok(DEADLINE - 1),
+                        Default::default(),
+                    );
+                    tokio::select! {
+                        answer = inside_grace => panic!("restore inside grace answered before WAL: {answer:?}"),
+                        append = drain.recv_async() => assert_eq!(append.unwrap().records.len(), 1),
+                    }
+                    drop(drain);
+                    owner.close().await;
+                    Ok(())
+                })
+                .await
+                .expect("restore did not reach a decision");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
