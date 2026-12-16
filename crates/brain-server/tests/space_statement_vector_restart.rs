@@ -40,6 +40,8 @@ const KEYWORDS: &[(&str, usize)] = &[
     ("sea", 3),
 ];
 
+/// Each claim memory names its entity in a fact with no object, which
+/// projects no statement: the space's statements are the claims.
 struct Claim {
     entity: &'static str,
     memory: &'static str,
@@ -50,19 +52,19 @@ struct Claim {
 const CLAIMS: [Claim; 3] = [
     Claim {
         entity: "A. Johnson",
-        memory: "A. Johnson kept the first notebook.",
+        memory: "The first notebook belongs to A. Johnson.",
         value: "violin",
         cue: "fiddle",
     },
     Claim {
         entity: "B. Smith",
-        memory: "B. Smith kept the second journal.",
+        memory: "The second journal belongs to B. Smith.",
         value: "bicycle",
         cue: "pedaling",
     },
     Claim {
         entity: "C. Martin",
-        memory: "C. Martin kept the third archive.",
+        memory: "The third archive belongs to C. Martin.",
         value: "ocean",
         cue: "sea",
     },

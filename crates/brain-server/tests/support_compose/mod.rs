@@ -60,8 +60,8 @@ pub fn schema(namespace: &str) -> String {
 }
 
 /// A schema for `namespace` that types every initials-form name as `Person`
-/// and declares no predicate: composed facts stay open assertions and add no
-/// statement.
+/// and declares no predicate: composed facts stay open assertions and file
+/// their statements under the space's open `mention` predicate.
 pub fn names_schema(namespace: &str) -> String {
     format!(
         "namespace {namespace}\n\

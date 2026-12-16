@@ -1107,6 +1107,171 @@ pub fn predicate_intern_or_get(
     Ok(PredicateId::from(next_id_raw))
 }
 
+/// Hex digits of the sense digest that end an open predicate name.
+const OPEN_PREDICATE_DIGEST_HEX: usize = 16;
+
+/// Separator between the readable stem and the sense digest.
+const OPEN_PREDICATE_SEPARATOR: &str = "--";
+
+/// The registry name of an open assertion predicate sense.
+///
+/// The name is `<stem>--<digest>`: the stem is the base form lowercased with
+/// every run of non-alphanumerics folded to `_`, and the digest is 16 hex
+/// digits of a keyed BLAKE3 hash over the exact base form and definition. The
+/// same base form and definition always give the same name; two senses that
+/// share a stem keep distinct names. The name fits the registry's 64-character
+/// limit.
+///
+/// - Chat "I moved to Tampa" (`move to`, "relocate one's home to a place") →
+///   `move_to--<digest>`.
+/// - Lab log "Sample S7 was split from S5" (`split from`, "is a portion divided
+///   off from a larger specimen") → `split_from--<digest>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenPredicateName(String);
+
+impl OpenPredicateName {
+    /// Longest stem, in characters, that leaves room for the separator and digest.
+    const MAX_STEM_CHARS: usize = brain_protocol::schema::validator::SCHEMA_NAME_MAX_LEN
+        - OPEN_PREDICATE_SEPARATOR.len()
+        - OPEN_PREDICATE_DIGEST_HEX;
+
+    #[must_use]
+    pub fn new(base_form: &str, definition: &str) -> Self {
+        let mut stem = String::new();
+        let mut chars = 0;
+        let mut gap = false;
+        for c in base_form.chars().flat_map(char::to_lowercase) {
+            if chars == Self::MAX_STEM_CHARS {
+                break;
+            }
+            if c.is_alphanumeric() {
+                if gap && !stem.is_empty() {
+                    stem.push('_');
+                    chars += 1;
+                    if chars == Self::MAX_STEM_CHARS {
+                        break;
+                    }
+                }
+                gap = false;
+                stem.push(c);
+                chars += 1;
+            } else {
+                gap = true;
+            }
+        }
+        if stem.is_empty() {
+            stem.push_str("open");
+        }
+        let mut hash = blake3::Hasher::new_derive_key("brain:open-predicate-sense");
+        hash.update(&(base_form.len() as u64).to_be_bytes());
+        hash.update(base_form.as_bytes());
+        hash.update(definition.as_bytes());
+        let digest = hash.finalize();
+        let mut name = stem;
+        name.push_str(OPEN_PREDICATE_SEPARATOR);
+        for byte in &digest.as_bytes()[..OPEN_PREDICATE_DIGEST_HEX / 2] {
+            use std::fmt::Write;
+            let _ = write!(name, "{byte:02x}");
+        }
+        Self(name)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The readable part of a predicate name: an open predicate name without its
+/// sense digest, any other name unchanged.
+///
+/// - `move_to--0a1b2c3d4e5f6071` → `move_to`.
+/// - `prefers` → `prefers`.
+#[must_use]
+pub fn predicate_surface(name: &str) -> &str {
+    let Some(stem_len) = name
+        .len()
+        .checked_sub(OPEN_PREDICATE_SEPARATOR.len() + OPEN_PREDICATE_DIGEST_HEX)
+    else {
+        return name;
+    };
+    let (stem, suffix) = name.split_at(stem_len);
+    match suffix.strip_prefix(OPEN_PREDICATE_SEPARATOR) {
+        Some(digest)
+            if !stem.is_empty()
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            stem
+        }
+        _ => name,
+    }
+}
+
+/// The predicate an open assertion sense projects under in one exact space.
+///
+/// The registry row is `brain:<OpenPredicateName>` bound in exactly `space`:
+/// one base form and definition map to one id per space, and no other space
+/// or the namespace base resolves it. The `brain` owner is reserved, so no
+/// user declaration can take the name. The row carries the definition as its
+/// description, no kind, object or subject constraint, and `ImplicitFromWrite`
+/// origin at `first_seen_lsn`. A row already bound at that name whose
+/// description differs from `definition` is refused as a conflict.
+///
+/// # Errors
+/// [`PredicateOpError::AlreadyExists`] for a conflicting row, and storage errors.
+pub fn predicate_intern_open(
+    wtxn: &WriteTransaction,
+    space: [u8; 16],
+    base_form: &str,
+    definition: &str,
+    first_seen_lsn: u64,
+    now_unix_nanos: u64,
+) -> Result<PredicateId, PredicateOpError> {
+    let namespace = crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
+    let name = OpenPredicateName::new(base_form, definition);
+    validate_name(name.as_str())?;
+    let q = qname(namespace, name.as_str());
+    if let Some(id_raw) = scope_get_exact_wtxn(wtxn, q.as_str(), space)? {
+        let matches = wtxn
+            .open_table(PREDICATES_TABLE)?
+            .get(&id_raw)?
+            .is_some_and(|row| row.value().description == definition);
+        if matches {
+            return Ok(PredicateId::from(id_raw));
+        }
+        return Err(PredicateOpError::AlreadyExists {
+            qname: q,
+            existing_id: PredicateId::from(id_raw),
+        });
+    }
+    let next_id_raw = predicate_next_id(wtxn)?;
+    let pred = Predicate {
+        id: PredicateId::from(next_id_raw),
+        namespace: namespace.to_owned(),
+        name: name.as_str().to_owned(),
+        kind_constraint: None,
+        object_type_constraint_byte: 0,
+        object_entity_type_id: 0,
+        subject_entity_type_id: 0,
+        schema_version: 0,
+        description: definition.to_owned(),
+        is_stateful: false,
+        volatile: false,
+    };
+    let row = PredicateDefinition::from_predicate_with_origin(
+        &pred,
+        now_unix_nanos,
+        SchemaOrigin::ImplicitFromWrite { first_seen_lsn },
+    );
+    wtxn.open_table(PREDICATES_TABLE)?
+        .insert(&row.predicate_id, &row)?;
+    wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?
+        .insert(&(space, q.as_str()), &row.predicate_id)?;
+    Ok(pred.id)
+}
+
 /// The id `namespace:name` resolves to from `space`.
 ///
 /// Resolves narrowest-first: the space's own declaration, then the
@@ -1552,6 +1717,53 @@ mod tests {
 
     const SPACE_A: [u8; 16] = [0xA1; 16];
     const SPACE_B: [u8; 16] = [0xB2; 16];
+
+    fn open_at(
+        db: &redb::Database,
+        space: [u8; 16],
+        base_form: &str,
+        definition: &str,
+    ) -> PredicateId {
+        let wtxn = db.begin_write().unwrap();
+        let id = predicate_intern_open(&wtxn, space, base_form, definition, 7, T0).unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    #[test]
+    fn open_sense_maps_to_one_predicate_per_space() {
+        let (_dir, db) = open_db();
+        let moved = open_at(&db, SPACE_A, "move to", "relocate one's home to a place");
+        assert_eq!(
+            open_at(&db, SPACE_A, "move to", "relocate one's home to a place"),
+            moved
+        );
+        let other_sense = open_at(&db, SPACE_A, "move to", "transfer an object to a place");
+        assert_ne!(other_sense, moved);
+        let other_space = open_at(&db, SPACE_B, "move to", "relocate one's home to a place");
+        assert_ne!(other_space, moved);
+        assert_ne!(other_space, other_sense);
+
+        let rtxn = db.begin_read().unwrap();
+        let row = predicate_get(&rtxn, moved).unwrap().unwrap();
+        assert_eq!(row.namespace, "brain");
+        assert_eq!(predicate_surface(&row.name), "move_to");
+        assert_eq!(row.description, "relocate one's home to a place");
+        assert_eq!(row.kind_constraint, None);
+    }
+
+    #[test]
+    fn open_predicate_name_is_a_bounded_valid_registry_name() {
+        let long = "x".repeat(300);
+        for base_form in ["move to", "überprüfen", "जाना", "  --  ", long.as_str()] {
+            let name = OpenPredicateName::new(base_form, "a sense");
+            validate_predicate_name(name.as_str()).unwrap();
+            assert!(name.as_str().chars().count() <= 64, "{}", name.as_str());
+            assert_ne!(predicate_surface(name.as_str()), name.as_str());
+        }
+        assert_eq!(predicate_surface("prefers"), "prefers");
+        assert_eq!(predicate_surface("works--at"), "works--at");
+    }
 
     fn intern_at(db: &redb::Database, space: [u8; 16], ns: &str, name: &str) -> PredicateId {
         let wtxn = db.begin_write().unwrap();

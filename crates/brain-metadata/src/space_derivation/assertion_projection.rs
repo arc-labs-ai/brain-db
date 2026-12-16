@@ -11,8 +11,8 @@ use brain_core::{
             CandidateSourceRole, MAX_DERIVATION_CANDIDATES,
         },
         statement::{StatementObject, StatementValue},
-        Assertion, AttributionAgent, Citation, PredicateResolution, QuantityOf, StructuralSlot,
-        Value,
+        Assertion, AttributionAgent, Citation, CitedValue, PredicateResolution, QuantityOf,
+        StructuralSlot, Value,
     },
     time::Span,
     EntityId, EntityTypeId, PredicateId, RelationTypeId,
@@ -48,16 +48,36 @@ pub enum MentionCitation {
     PrimaryAudience,
 }
 
+/// The predicate a projected statement is filed under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProjectedPredicate {
+    /// The active schema's declared predicate.
+    Declared(PredicateId),
+    /// The assertion's open sense; the owner files it under the space's open
+    /// predicate for that base form and definition.
+    Open,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct StatementEffect {
     pub subject: EntityId,
-    pub predicate: PredicateId,
+    pub predicate: ProjectedPredicate,
     pub object: StatementObject,
+}
+
+/// The relation type a projected edge carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProjectedRelation {
+    /// The relation type the declared predicate names.
+    Declared(RelationTypeId),
+    /// The system `related_to` type labelled with the assertion's predicate
+    /// surface and definition.
+    Open,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct EdgeEffect {
-    pub relation_type: RelationTypeId,
+    pub relation: ProjectedRelation,
     pub from: EntityId,
     pub to: EntityId,
 }
@@ -190,14 +210,16 @@ fn project_row<'a>(
         .predicate()
         .map(|predicate| predicate.resolution())
     {
-        Some(PredicateResolution::Declared(id)) if !assertion.nested() => {
+        _ if assertion.nested() => (None, None),
+        Some(PredicateResolution::Declared(id)) => {
             let predicate = input
                 .schema()
                 .predicate(id)
                 .ok_or(AdmissionReason::InvalidRoleShape)?;
             project_predicate(predicate, assertion)
         }
-        _ => (None, None),
+        Some(PredicateResolution::Open) => project_open(assertion),
+        None => (None, None),
     };
     Ok(AssertionEffects {
         ordinal: assertion.id(),
@@ -242,23 +264,51 @@ fn project_predicate(
         .relation
         .zip(entity(object))
         .map(|(relation, to)| EdgeEffect {
-            relation_type: relation.relation_type,
+            relation: ProjectedRelation::Declared(relation.relation_type),
             from: subject,
             to,
         });
-    let object = match &object.value {
+    let statement = statement_object(object).map(|object| StatementEffect {
+        subject,
+        predicate: ProjectedPredicate::Declared(predicate.id),
+        object,
+    });
+    (statement, edge)
+}
+
+/// An open sense projects from its structural subject and object: an entity
+/// subject with an entity or literal object gives a statement, and an entity
+/// object also gives a `related_to` edge from subject to object.
+fn project_open(assertion: &Assertion) -> (Option<StatementEffect>, Option<EdgeEffect>) {
+    let structural_role =
+        |slot| fillers(assertion).find_map(|(actual, filler)| (actual == slot).then_some(filler));
+    let (Some(subject), Some(object)) = (
+        structural_role(StructuralSlot::Subject).and_then(entity),
+        structural_role(StructuralSlot::Object),
+    ) else {
+        return (None, None);
+    };
+    let edge = entity(object).map(|to| EdgeEffect {
+        relation: ProjectedRelation::Open,
+        from: subject,
+        to,
+    });
+    let statement = statement_object(object).map(|object| StatementEffect {
+        subject,
+        predicate: ProjectedPredicate::Open,
+        object,
+    });
+    (statement, edge)
+}
+
+fn statement_object(object: &CitedValue) -> Option<StatementObject> {
+    match &object.value {
         Value::Entity { id, .. } => Some(StatementObject::Entity(*id)),
         Value::Literal(text) => Some(StatementObject::Value(StatementValue::Text(
             text.to_string(),
         ))),
         _ => None,
-    };
-    let statement = object.map(|object| StatementEffect {
-        subject,
-        predicate: predicate.id,
-        object,
-    });
-    (statement, edge)
+    }
 }
 
 fn cited_text(span: Span, text: &str) -> Result<&str, AdmissionReason> {
@@ -287,6 +337,32 @@ impl Write for EffectsWriter {
     }
 }
 
+/// A projected statement or edge is filed the way the row's predicate resolved.
+fn projects_row_predicate(assertion: &Assertion, effects: &AssertionEffects<'_>) -> bool {
+    let resolution = assertion
+        .predicate()
+        .map(|predicate| predicate.resolution());
+    let statement = effects.statement.as_ref().is_none_or(|statement| {
+        match (statement.predicate, resolution) {
+            (ProjectedPredicate::Declared(id), Some(PredicateResolution::Declared(declared))) => {
+                id == declared
+            }
+            (ProjectedPredicate::Open, Some(PredicateResolution::Open)) => true,
+            _ => false,
+        }
+    });
+    let edge = effects.edge.as_ref().is_none_or(|edge| {
+        matches!(
+            (edge.relation, resolution),
+            (
+                ProjectedRelation::Declared(_),
+                Some(PredicateResolution::Declared(_))
+            ) | (ProjectedRelation::Open, Some(PredicateResolution::Open))
+        )
+    });
+    statement && edge
+}
+
 /// The sealed assertion-set header supplies memory and generation for every row.
 pub fn decode_assertion_effects<'a>(
     assertions: &'a AssertionSetRows,
@@ -307,6 +383,7 @@ pub fn decode_assertion_effects<'a>(
                 mention.entity == alias.entity() && matches!(mention.provenance, MentionCitation::Span(span) if span == alias.span())
             }))
             || (row.assertion().nested() && (effects.statement.is_some() || effects.edge.is_some()))
+            || !projects_row_predicate(row.assertion(), &effects)
         {
             return Err(OwnerRefusal::EffectsMismatch);
         }

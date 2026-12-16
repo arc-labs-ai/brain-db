@@ -1753,7 +1753,7 @@ fn render(
         return Ok(None);
     };
     if let Some((id, assertion, time)) = assertion {
-        if assertion.nested() || !matches!(assertion.fallback(), Fallback::Declared) {
+        if assertion.nested() || matches!(assertion.fallback(), Fallback::Unstructured { .. }) {
             return Ok(None);
         }
         let Some(claim) = CitedClaim::new(&assertion, memory, source_text) else {

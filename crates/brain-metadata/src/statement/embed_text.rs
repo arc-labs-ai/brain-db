@@ -11,7 +11,7 @@ use brain_core::{
 };
 
 use crate::entity::ops::entity_get;
-use crate::schema::predicate::predicate_get;
+use crate::schema::predicate::{predicate_get, predicate_surface};
 use crate::tables::entity_mention::EntityKeys;
 
 /// Maximum UTF-8 bytes in statement embedding input.
@@ -67,10 +67,9 @@ pub fn render_embed_text(
         .map_err(|_| "subject lookup failed")?
         .ok_or("subject entity missing")?;
 
-    // The qname's namespace prefix carries no semantic signal for an
-    // embedding model — "brain:" or "user_ns:" are bookkeeping. Use
-    // only the predicate name.
-    let predicate_text = predicate.name.as_str();
+    // The embedding reads the predicate's readable name: no qname namespace
+    // and no open-sense digest.
+    let predicate_text = predicate_surface(&predicate.name);
 
     let object_text = match &s.object {
         StatementObject::Entity(eid) => {

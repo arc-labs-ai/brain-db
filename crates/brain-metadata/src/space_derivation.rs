@@ -86,6 +86,7 @@ use admission_bind::{AdmissionBindings, AdmissionResolver, EntityEvidence, Resol
 use admission_graph::ValidatedCandidateGraph;
 use assertion_projection::{
     decode_assertion_effects, project_assertions, EntityCreation, MentionEffect,
+    ProjectedPredicate, ProjectedRelation,
 };
 
 mod admission_bind;
@@ -2899,6 +2900,7 @@ fn apply_prepared_assertion_set(
         Ok::<(), SpaceDerivationError>(())
     };
     let mut aliases = Vec::new();
+    let mut open_vocabulary = OpenVocabulary::default();
     for projected in effects.assertions {
         let row = projected.row;
         let assertion = row.assertion();
@@ -2930,10 +2932,18 @@ fn apply_prepared_assertion_set(
         if let Some(effect) = effects.statement {
             let statement_id =
                 StatementId::from_bytes(projection_id(id, "brain:assertion-statement"));
+            let (predicate_id, predicate_name) = match effect.predicate {
+                ProjectedPredicate::Declared(id) => (id, None),
+                ProjectedPredicate::Open => {
+                    let sense = assertion.predicate().ok_or(OwnerRefusal::EffectsMismatch)?;
+                    let id = open_vocabulary.predicate(txn, derivation, sense, lsn, at)?;
+                    (id, Some(sense.base_form().to_owned()))
+                }
+            };
             let predicate = {
                 let predicates = txn.open_table(PREDICATES_TABLE)?;
                 let row = predicates
-                    .get(effect.predicate.raw())?
+                    .get(predicate_id.raw())?
                     .ok_or(OwnerRefusal::EffectsMismatch)?;
                 row.value()
             };
@@ -2958,7 +2968,7 @@ fn apply_prepared_assertion_set(
             )?;
             let fact = CanonicalFact::new(
                 effect.subject,
-                effect.predicate,
+                predicate_id,
                 effect.object.clone(),
                 vec![first],
             )
@@ -2967,7 +2977,7 @@ fn apply_prepared_assertion_set(
                 statement_id,
                 statement_kind,
                 SubjectRef::Entity(effect.subject),
-                effect.predicate,
+                predicate_id,
                 effect.object,
                 polarity,
                 tier,
@@ -3007,8 +3017,8 @@ fn apply_prepared_assertion_set(
                     space: derivation.identity.space(),
                     id: stored,
                     subject_name,
-                    predicate_id: u64::from(effect.predicate.raw()),
-                    predicate_name: predicate.name,
+                    predicate_id: u64::from(predicate_id.raw()),
+                    predicate_name: predicate_name.unwrap_or(predicate.name),
                     object_text,
                     kind: statement_kind,
                     confidence: 1.0,
@@ -3045,7 +3055,7 @@ fn apply_prepared_assertion_set(
                 let record = EventRecord::new(
                     EventIdentity::Canonical(event),
                     None,
-                    effect.predicate,
+                    predicate_id,
                     times,
                     participants,
                     contributions,
@@ -3063,11 +3073,22 @@ fn apply_prepared_assertion_set(
         }
 
         let path = if let Some(edge) = effects.edge {
-            let subject = derivation.subject.ok_or(OwnerRefusal::WrongScope)?;
             let id = RelationId::from_bytes(projection_id(id, "brain:assertion-relation"));
+            let (relation_type, open_label) = match edge.relation {
+                ProjectedRelation::Declared(relation_type) => (relation_type, None),
+                ProjectedRelation::Open => {
+                    let sense = assertion.predicate().ok_or(OwnerRefusal::EffectsMismatch)?;
+                    let label = OpenRelationLabel::new(
+                        sense.text().unwrap_or(sense.base_form()).to_owned(),
+                        sense.definition().to_owned(),
+                    )
+                    .map_err(|_| OwnerRefusal::EffectsMismatch)?;
+                    (open_vocabulary.related_to(txn)?, Some(label))
+                }
+            };
             let mut relation = Relation::new_root(
                 id,
-                edge.relation_type,
+                relation_type,
                 edge.from,
                 edge.to,
                 1.0,
@@ -3081,9 +3102,13 @@ fn apply_prepared_assertion_set(
                 modality: assertion.modality(),
                 recurrence: assertion.recurrence(),
             });
+            relation.open_label = open_label;
             (relation.valid_from_unix_nanos, relation.valid_to_unix_nanos) =
                 (valid_from, valid_until);
-            let attribution = RelationAttribution::Subject { subject, keys };
+            let attribution = match derivation.subject {
+                Some(subject) => RelationAttribution::Subject { subject, keys },
+                None => RelationAttribution::Unattributed,
+            };
             let relation =
                 relation_create(txn, scope, &attribution, derivation.session, &relation, at)?;
             projections.record_relation(txn, id, relation)?;
@@ -3151,6 +3176,48 @@ fn apply_prepared_assertion_set(
         .map_err(schema_rebuild_error)?;
     }
     Ok(rows)
+}
+
+/// The open vocabulary one assertion set projects into: the space's open
+/// predicates and the system `related_to` type, looked up once per set.
+#[derive(Default)]
+struct OpenVocabulary {
+    related_to: Option<RelationTypeId>,
+}
+
+impl OpenVocabulary {
+    /// The space's predicate for this open sense, coined on first use.
+    fn predicate(
+        &self,
+        txn: &WriteTransaction,
+        derivation: &SpaceDerivation,
+        sense: &brain_core::nodes::AssertionPredicate,
+        lsn: Lsn,
+        at: u64,
+    ) -> Result<PredicateId, SpaceDerivationError> {
+        Ok(crate::schema::predicate::predicate_intern_open(
+            txn,
+            derivation.scope().space_id_bytes,
+            sense.base_form(),
+            sense.definition(),
+            lsn.raw(),
+            at,
+        )?)
+    }
+
+    /// The system `related_to` relation type.
+    fn related_to(
+        &mut self,
+        txn: &WriteTransaction,
+    ) -> Result<RelationTypeId, SpaceDerivationError> {
+        if let Some(id) = self.related_to {
+            return Ok(id);
+        }
+        let id = relation_type_system_declared(txn, GENERIC_RELATION_TYPE)?.ok_or_else(|| {
+            SpaceDerivationInvalid::UnknownRelationType("brain:related_to".to_owned())
+        })?;
+        Ok(*self.related_to.insert(id))
+    }
 }
 
 fn assertion_document_id(id: AssertionId) -> StatementId {
@@ -5758,7 +5825,7 @@ mod tests {
     }
 
     #[test]
-    fn space_derivation_undeclared_relationship_stays_a_cited_open_assertion() {
+    fn space_derivation_undeclared_relationship_projects_a_labelled_related_to_edge() {
         let (_dir, db, memory_id) = fixture();
         let vocabulary = liveness::vocabulary(&db);
         let types_before = len(&db, RELATION_TYPES_TABLE);
@@ -5771,9 +5838,30 @@ mod tests {
         input.candidate(AssertionKind::State, "mentored_by", &["Alice", "Bob"]);
         let (applied, rows) = input.publish(&db, memory_id, 2);
         assert_eq!(applied.entities().len(), 2);
-        assert!(applied.relations().is_empty());
+        assert_eq!(applied.relations().len(), 1);
         assert_eq!(applied.search_documents().len(), 1);
         assert_eq!(len(&db, RELATION_TYPES_TABLE), types_before);
+        let wtxn = db.write_txn().unwrap();
+        let related_to = crate::relation::types::relation_type_system_declared(&wtxn, "related_to")
+            .unwrap()
+            .unwrap();
+        drop(wtxn);
+        assert_eq!(relation_type_of(&db, applied.relations()[0]), related_to);
+        let label = db
+            .read_txn()
+            .unwrap()
+            .open_table(RELATION_METADATA_TABLE)
+            .unwrap()
+            .get(&applied.relations()[0].to_bytes())
+            .unwrap()
+            .unwrap()
+            .value()
+            .open_label()
+            .unwrap();
+        assert_eq!(
+            (label.text.as_str(), label.definition.as_str()),
+            ("mentored_by", "fixture predicate")
+        );
         let predicate = rows.assertions()[0].predicate().unwrap();
         assert_eq!(
             predicate.resolution(),

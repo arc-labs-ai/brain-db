@@ -48,7 +48,10 @@ const ENTITY: &str = "A. Johnson";
 const MODEL: [u8; 16] = [0xE3; 16];
 const VALUE: &str = "relic";
 const CUE: &str = "artifact";
-const CLAIM_EVIDENCE: &str = "A. Johnson kept a notebook for B. Smith.";
+/// Names its entity as the subject of a fact with no object, so the fact
+/// projects no statement and the space's statements are the claims a test
+/// creates.
+const CLAIM_EVIDENCE: &str = "The notebook belongs to A. Johnson.";
 const MEMORY: &str = "A. Johnson met B. Smith on 2024-03-01T00:00:00Z.";
 const ALLOWANCE: u64 = 7;
 
@@ -140,8 +143,8 @@ impl Fixture {
         (server, client)
     }
 
-    /// Create the space with names typed and composed facts left out of its
-    /// statements, so the space's statements are the claims a test creates.
+    /// Create the space with names typed and evidence whose composed fact has
+    /// no object, so the space's statements are the claims a test creates.
     async fn create_space(&self) -> (Server, Client, [u8; 16], u128) {
         let (server, mut client) = self.boot().await;
         client.create_space(SPACE, SUBJECT).await;
@@ -574,7 +577,7 @@ async fn over_capacity_statement_set_drops_the_lane_without_scoring() {
         assert_eq!(set.top_k(&cue, MODEL, 3).scanned(), 0);
     }
 
-    let lexical_cue = "smith";
+    let lexical_cue = "notebook";
     assert_ne!(
         fixture.dispatcher.vector_of(CLAIM_EVIDENCE),
         fixture.dispatcher.vector_of(lexical_cue)

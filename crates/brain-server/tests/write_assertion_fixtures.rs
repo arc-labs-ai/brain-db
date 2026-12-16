@@ -63,6 +63,8 @@ const PRIMARY: Space = Space::new("clinic", "assertions");
 const SIBLING: Space = Space::new(PRIMARY.namespace, "system-only");
 const ALIASES: Space = Space::new(PRIMARY.namespace, "aliases");
 const OWNER: &str = "fixture-owner";
+/// The system relation type an open fact between two entities projects.
+const OPEN_RELATION: &str = "brain:related_to";
 const SCORE: f32 = 0.95;
 
 #[derive(Deserialize)]
@@ -1246,7 +1248,35 @@ async fn verify_relations(
         })
         .collect();
     let memory = view.memory_id.to_be_bytes();
-    let mut actual = BTreeSet::new();
+    // Each open fact between two grounded entities also projects one
+    // labelled `brain:related_to` edge from its subject to its object.
+    let mut expected = case.script.relations.clone();
+    for row in asserted(view).assertions() {
+        if row.nested || row.fallback != AssertionFallbackView::Open {
+            continue;
+        }
+        let grounded = |slot| {
+            row.roles()
+                .iter()
+                .find_map(|filler| match (&filler.value, filler.slot == slot) {
+                    (AssertionValueView::Entity { id, .. }, true) => Some(*id),
+                    _ => None,
+                })
+        };
+        let (Some(from), Some(to)) = (
+            grounded(StructuralSlot::Subject),
+            grounded(StructuralSlot::Object),
+        ) else {
+            continue;
+        };
+        expected.push((
+            OPEN_RELATION.to_owned(),
+            entity(client, scope, from).await.canonical_name.unwrap(),
+            entity(client, scope, to).await.canonical_name.unwrap(),
+        ));
+    }
+    expected.sort();
+    let mut actual = Vec::new();
     for subject in subjects {
         let (_, reply) = client
             .call(RequestBody::RelationListFrom(RelationListFromRequest {
@@ -1273,8 +1303,12 @@ async fn verify_relations(
             if !evidence.contains(&memory) {
                 continue;
             }
-            assert_eq!(edge.polarity, brain_core::nodes::Polarity::Positive);
-            assert_eq!(edge.modality, brain_core::nodes::Modality::Actual);
+            if edge.identity.relation_type == OPEN_RELATION {
+                assert!(edge.identity.open_label.is_some(), "{edge:?}");
+            } else {
+                assert_eq!(edge.polarity, brain_core::nodes::Polarity::Positive);
+                assert_eq!(edge.modality, brain_core::nodes::Modality::Actual);
+            }
             let from = entity(client, scope, EntityId::from_bytes(edge.from_entity))
                 .await
                 .canonical_name
@@ -1283,15 +1317,11 @@ async fn verify_relations(
                 .await
                 .canonical_name
                 .unwrap();
-            assert!(actual.insert((edge.identity.relation_type, from, to)));
+            actual.push((edge.identity.relation_type, from, to));
         }
     }
-    assert_eq!(
-        actual,
-        case.script.relations.iter().cloned().collect(),
-        "{} relations",
-        case.oracle["id"]
-    );
+    actual.sort();
+    assert_eq!(actual, expected, "{} relations", case.oracle["id"]);
 }
 
 fn verify_grounded_beach_trip_event(view: &MemoryInspectResponse, case: &Case, historical: &Value) {
