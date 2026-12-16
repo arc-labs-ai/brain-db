@@ -496,7 +496,13 @@ is an independent `u64` Unix-nanosecond integer assigned by Brain.
 The full assertion time is `{text, span, value, precision, zone,
 approximate, anchor}`. `text` and `span` carry the same cited expression
 when supplied. `value` is EDTF text or null when no value is established.
-An EDTF interval can retain open or unknown bounds. `zone` uses the
+An EDTF interval can retain open or unknown bounds. A date stated without a
+year is `XXXX-MM` or `XXXX-MM-DD`, optionally with a clock; its bounds stay
+unresolved. Write-time derivation gives it the year of its nearest
+occurrence relative to the source's `created_at` when the fact's modality
+picks a side (actual and counterfactual on or before; expected, intended,
+scheduled, desired, required, permitted and recommended on or after) and
+marks the value uncertain (`?`). `zone` uses the
 discriminants above. `anchor` is null or `{target, relation, offset}` with
 `target` a scoped assertion ID, `relation` one of `before`, `after`,
 `during`, `starts`, `ends`, `until`, and `offset` null, `{exact: duration}`

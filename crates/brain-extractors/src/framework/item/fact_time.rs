@@ -1,13 +1,43 @@
-use brain_core::nodes::assertion_derivation::ComposeReason;
-use brain_core::nodes::{AssertionTime, AssertionTimeBound, CreatedAt, Modality, Zone};
+use brain_core::nodes::assertion::MAX_SLOT_SPAN_BYTES;
+use brain_core::nodes::assertion_derivation::{AdmissionDiagnosticKind, ComposeReason, FactField};
+use brain_core::nodes::{
+    year_from_reference, AssertionTime, AssertionTimeBound, AssertionTimeError, CreatedAt,
+    Modality, YearSide, Zone,
+};
 use brain_core::time::{Span, TimePoint, TimePrecision, ZoneOffset};
 use time::{Date, Month, PrimitiveDateTime, Time, UtcOffset};
+use AdmissionDiagnosticKind::{
+    TimeActualAfterCreatedAt, TimeDurationMismatch, TimeInvalidEdtf, TimePrecisionMismatch,
+    TimeUnsplitRange, TimeYearFromReference,
+};
+use FactField::{Anchor, Precision};
 
+/// A fact's time after validation against its quote, precision, durations and the source
+/// reference time.
+///
+/// A time that fails validation never refuses the fact: it degrades to its cited text with
+/// an unknown value, and `note` names why. A date stated without a year takes its year from
+/// the reference time when the fact's modality picks a side.
 pub struct FactTime {
     value: AssertionTime,
+    note: Option<TimeNote>,
+}
+
+/// A typed receipt note about a fact time and the time field it concerns.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimeNote {
+    pub kind: AdmissionDiagnosticKind,
+    pub field: FactField,
+}
+
+impl TimeNote {
+    const fn new(kind: AdmissionDiagnosticKind, field: FactField) -> Self {
+        Self { kind, field }
+    }
 }
 
 impl FactTime {
+    /// Refuses only a time quote that cannot be stored as a citation.
     pub fn new(
         value: Option<Box<str>>,
         precision: Box<str>,
@@ -17,114 +47,205 @@ impl FactTime {
         modality: Modality,
         durations: impl Iterator<Item = i128>,
     ) -> Result<Self, ComposeReason> {
-        let interval = value.as_deref().and_then(|value| value.split_once('/'));
-        let bounding = precision.as_ref() == "unknown_within_range";
-        if precision.trim().is_empty()
-            || (value.is_none()
-                && (precision.as_ref() != "unknown"
-                    || anchor.as_deref().is_none_or(|s| s.trim().is_empty())))
-            || (bounding && !interval.is_some_and(|(first, last)| closed(first) && closed(last)))
-        {
-            return Err(ComposeReason::InvalidFactTime);
-        }
-        let granularity = match precision.as_ref() {
-            "unknown" => TimePrecision::Unknown,
-            "unknown_within_range" => TimePrecision::UnknownWithinRange,
-            "year" => TimePrecision::Year,
-            "season" => TimePrecision::Season,
-            "month" => TimePrecision::Month,
-            "week" => TimePrecision::Week,
-            "day" => TimePrecision::Day,
-            "part_of_day" => TimePrecision::PartOfDay,
-            "hour" => TimePrecision::Hour,
-            "minute" => TimePrecision::Minute,
-            "second" => TimePrecision::Second,
-            "nanosecond" | "nanos" => TimePrecision::Nanos,
-            _ => endpoint_precision(value.as_deref().unwrap_or_default()),
-        };
         let zone = value
             .as_deref()
             .and_then(written_offset)
             .or_else(|| created_at.and_then(created_offset))
             .map_or(Zone::Floating, Zone::Offset);
-        let time = AssertionTime::new(
-            quote.map(|(text, _)| text.into()),
-            quote.map(|(_, span)| span),
-            value.clone(),
-            granularity,
-            zone.clone(),
-            quote.is_some_and(|(text, _)| super::fact_quantity::is_approximate(text)),
-            None,
-        )
-        .map_err(|error| match error {
-            brain_core::nodes::AssertionTimeError::Text
-            | brain_core::nodes::AssertionTimeError::CitationText => {
-                ComposeReason::MalformedCitation
-            }
-            _ => ComposeReason::InvalidEdtf,
-        })?;
-        let start = value
-            .as_deref()
-            .and_then(|value| interval.map(|(first, _)| first).or(Some(value)));
-        let end = interval.map(|(_, last)| last);
-        let first = start.and_then(|value| endpoint(value, &zone));
-        let last = end.and_then(|value| endpoint(value, &zone));
-
-        if let (Some(first), Some(last)) = (first, last) {
-            if !bounding {
-                let observed = if start.is_some_and(is_day) && end.is_some_and(is_day) {
-                    let inclusive = !anchor.as_deref().is_some_and(|anchor| {
-                        anchor
-                            .split(|ch: char| !ch.is_alphanumeric())
-                            .any(|word| word.eq_ignore_ascii_case("within"))
-                    });
-                    difference(last.lower, first.lower)
-                        .map(|elapsed| elapsed + i128::from(inclusive) * DAY)
-                } else if start.is_some_and(is_timestamp) && end.is_some_and(is_timestamp) {
-                    difference(last.lower, first.lower)
-                } else {
-                    None
-                };
-                let mut durations = durations;
-                if let (Some(observed), Some(expected)) = (observed, durations.next()) {
-                    if durations.all(|other| other == expected) && observed != expected {
-                        return Err(ComposeReason::DurationRangeMismatch);
-                    }
+        let (value, dated) = match (value, created_at, YearSide::for_modality(modality)) {
+            (Some(value), Some(reference), Some(side)) => {
+                match year_from_reference(
+                    &value,
+                    reference.value(),
+                    created_offset(reference),
+                    side,
+                ) {
+                    Some(dated) => (Some(dated), true),
+                    None => (Some(value), false),
                 }
             }
+            (value, _, _) => (value, false),
+        };
+        match checked(
+            value,
+            &precision,
+            anchor.as_deref(),
+            quote,
+            &zone,
+            created_at,
+            modality,
+            durations,
+        ) {
+            Ok(time) => time
+                .with_explanation(precision, anchor)
+                .map(|value| Self {
+                    value,
+                    note: dated.then_some(TimeNote::new(TimeYearFromReference, FactField::Value)),
+                })
+                .or_else(|_| {
+                    degraded(
+                        quote,
+                        zone,
+                        anchor_explanation(None),
+                        TimePrecisionMismatch,
+                        Precision,
+                    )
+                }),
+            Err(Fault::Citation) => Err(ComposeReason::MalformedCitation),
+            Err(Fault::Time(kind, field)) => {
+                degraded(quote, zone, anchor_explanation(anchor), kind, field)
+            }
         }
-        if let Some(created_at) = created_at {
-            let origin = created_at.value();
-            let later = |endpoint: Endpoint| {
-                difference(endpoint.lower, origin).is_some_and(|delta| delta > 0)
+    }
+
+    pub fn into_parts(self) -> (AssertionTime, Option<TimeNote>) {
+        (self.value, self.note)
+    }
+}
+
+enum Fault {
+    Citation,
+    Time(AdmissionDiagnosticKind, FactField),
+}
+
+/// The fact time as cited text with an unknown value and the model's explanation.
+fn degraded(
+    quote: Option<(&str, Span)>,
+    zone: Zone,
+    anchor: Option<Box<str>>,
+    kind: AdmissionDiagnosticKind,
+    field: FactField,
+) -> Result<FactTime, ComposeReason> {
+    let value = AssertionTime::new(
+        quote.map(|(text, _)| text.into()),
+        quote.map(|(_, span)| span),
+        None,
+        TimePrecision::Unknown,
+        zone,
+        quote.is_some_and(|(text, _)| super::fact_quantity::is_approximate(text)),
+        None,
+    )
+    .and_then(|time| time.with_explanation("unknown".into(), anchor))
+    .map_err(|_| ComposeReason::MalformedCitation)?;
+    Ok(FactTime {
+        value,
+        note: Some(TimeNote::new(kind, field)),
+    })
+}
+
+/// The model's anchor explanation when it fits an explanation, dropped otherwise.
+fn anchor_explanation(anchor: Option<Box<str>>) -> Option<Box<str>> {
+    anchor.filter(|anchor| !anchor.trim().is_empty() && anchor.len() <= MAX_SLOT_SPAN_BYTES)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn checked(
+    value: Option<Box<str>>,
+    precision: &str,
+    anchor: Option<&str>,
+    quote: Option<(&str, Span)>,
+    zone: &Zone,
+    created_at: Option<&CreatedAt>,
+    modality: Modality,
+    durations: impl Iterator<Item = i128>,
+) -> Result<AssertionTime, Fault> {
+    let interval = value.as_deref().and_then(|value| value.split_once('/'));
+    let bounding = precision == "unknown_within_range";
+    let mismatch = |field| Fault::Time(TimePrecisionMismatch, field);
+    if precision.trim().is_empty() {
+        return Err(mismatch(Precision));
+    }
+    if value.is_none() && precision != "unknown" {
+        return Err(mismatch(Precision));
+    }
+    if value.is_none() && anchor.is_none_or(|s| s.trim().is_empty()) {
+        return Err(mismatch(Anchor));
+    }
+    if bounding && !interval.is_some_and(|(first, last)| closed(first) && closed(last)) {
+        return Err(mismatch(FactField::Value));
+    }
+    let granularity = match precision {
+        "unknown" => TimePrecision::Unknown,
+        "unknown_within_range" => TimePrecision::UnknownWithinRange,
+        "year" => TimePrecision::Year,
+        "season" => TimePrecision::Season,
+        "month" => TimePrecision::Month,
+        "week" => TimePrecision::Week,
+        "day" => TimePrecision::Day,
+        "part_of_day" => TimePrecision::PartOfDay,
+        "hour" => TimePrecision::Hour,
+        "minute" => TimePrecision::Minute,
+        "second" => TimePrecision::Second,
+        "nanosecond" | "nanos" => TimePrecision::Nanos,
+        _ => endpoint_precision(value.as_deref().unwrap_or_default()),
+    };
+    let time = AssertionTime::new(
+        quote.map(|(text, _)| text.into()),
+        quote.map(|(_, span)| span),
+        value.clone(),
+        granularity,
+        zone.clone(),
+        quote.is_some_and(|(text, _)| super::fact_quantity::is_approximate(text)),
+        None,
+    )
+    .map_err(|error| match error {
+        AssertionTimeError::Text | AssertionTimeError::CitationText => Fault::Citation,
+        _ => Fault::Time(TimeInvalidEdtf, FactField::Value),
+    })?;
+    let degrade = |kind| Err(Fault::Time(kind, FactField::Value));
+    let start = value
+        .as_deref()
+        .and_then(|value| interval.map(|(first, _)| first).or(Some(value)));
+    let end = interval.map(|(_, last)| last);
+    let first = start.and_then(|value| endpoint(value, zone));
+    let last = end.and_then(|value| endpoint(value, zone));
+
+    if let (Some(first), Some(last)) = (first, last) {
+        if !bounding {
+            let observed = if start.is_some_and(is_day) && end.is_some_and(is_day) {
+                let inclusive = !anchor.is_some_and(|anchor| {
+                    anchor
+                        .split(|ch: char| !ch.is_alphanumeric())
+                        .any(|word| word.eq_ignore_ascii_case("within"))
+                });
+                difference(last.lower, first.lower)
+                    .map(|elapsed| elapsed + i128::from(inclusive) * DAY)
+            } else if start.is_some_and(is_timestamp) && end.is_some_and(is_timestamp) {
+                difference(last.lower, first.lower)
+            } else {
+                None
             };
-            match modality {
-                Modality::Actual
-                    if first.is_some_and(later) || (!bounding && last.is_some_and(later)) =>
-                {
-                    return Err(ComposeReason::ActualAfterCreatedAt);
+            let mut durations = durations;
+            if let (Some(observed), Some(expected)) = (observed, durations.next()) {
+                if durations.all(|other| other == expected) && observed != expected {
+                    return degrade(TimeDurationMismatch);
                 }
-                Modality::Intended | Modality::Scheduled
-                    if !bounding
-                        && last.is_some_and(later)
-                        && first.is_some_and(|first| {
-                            difference(origin, first.upper).is_some_and(|delta| delta > 0)
-                        }) =>
-                {
-                    return Err(ComposeReason::UnsplitTimeRange);
-                }
-                _ => {}
             }
         }
-        let value = time
-            .with_explanation(precision, anchor)
-            .map_err(|_| ComposeReason::InvalidFactTime)?;
-        Ok(Self { value })
     }
-
-    pub fn into_value(self) -> AssertionTime {
-        self.value
+    if let Some(created_at) = created_at {
+        let origin = created_at.value();
+        let later =
+            |endpoint: Endpoint| difference(endpoint.lower, origin).is_some_and(|delta| delta > 0);
+        match modality {
+            Modality::Actual
+                if first.is_some_and(later) || (!bounding && last.is_some_and(later)) =>
+            {
+                return degrade(TimeActualAfterCreatedAt);
+            }
+            Modality::Intended | Modality::Scheduled
+                if !bounding
+                    && last.is_some_and(later)
+                    && first.is_some_and(|first| {
+                        difference(origin, first.upper).is_some_and(|delta| delta > 0)
+                    }) =>
+            {
+                return degrade(TimeUnsplitRange);
+            }
+            _ => {}
+        }
     }
+    Ok(time)
 }
 
 const DAY: i128 = 86_400_000_000_000;

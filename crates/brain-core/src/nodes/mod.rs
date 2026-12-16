@@ -14,6 +14,7 @@ pub mod relation;
 pub mod source_context;
 pub mod statement;
 
+pub use default_assertion::year_from_reference;
 pub use default_assertion::{
     Alias, AnchorOffset, AnchorRelation, Assertion, AssertionError, AssertionKind, AssertionParts,
     AssertionTime, AssertionTimeBound, AssertionTimeBounds, AssertionTimeError, Attachment,
@@ -23,7 +24,7 @@ pub use default_assertion::{
     Predicate as AssertionPredicate, PredicateResolution, Quantity, QuantityOf, QuantityParts,
     QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, Role,
     SegmentSource, Source, SourceContext, SourceContextError, SourceContextParts, StructuralSlot,
-    TimeAnchor, Value, ValueError, Zone,
+    TimeAnchor, Value, ValueError, YearSide, Zone,
 };
 pub use entity::{Entity, EntityAttributes, EntityType};
 pub use event::{

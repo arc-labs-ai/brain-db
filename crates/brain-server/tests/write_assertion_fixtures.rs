@@ -14,7 +14,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason,
+    AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason, ComposeDisposition,
+    ComposeReason,
 };
 use brain_core::nodes::relation::{GenericRelation, GenericRelationSlot};
 use brain_core::nodes::source_context::Locale;
@@ -920,7 +921,7 @@ async fn check_view(
     let AdmitReceiptView::Completed {
         outcomes: admitted,
         downgrades,
-        ..
+        diagnostics,
     } = &receipt.admit
     else {
         panic!("admission receipt: {:?}", receipt.admit);
@@ -933,7 +934,12 @@ async fn check_view(
         .script
         .rows
         .iter()
-        .filter(|row| row.outcome.as_deref().unwrap_or("admitted") == "admitted")
+        .filter(|row| {
+            matches!(
+                row.outcome.as_deref().unwrap_or("admitted"),
+                "admitted" | "time_degraded"
+            )
+        })
         .count();
     assert_eq!(
         set.assertions.total() as usize,
@@ -950,19 +956,30 @@ async fn check_view(
         let local = ordinal as u32 + 1;
         assert_eq!((compose.ordinal, admit.ordinal), (local, local));
         match script.outcome.as_deref().unwrap_or("admitted") {
-            "invalid_edtf" => {
-                let refusal = compose.outcome.refusal().unwrap();
-                assert_eq!(refusal.reason(), ComposeReason::InvalidEdtf);
+            "time_degraded" => {
+                assert_eq!(compose.outcome, ComposeDisposition::Decoded);
+                let AdmissionDisposition::Admitted(id) = admit.disposition else {
+                    panic!(
+                        "{} candidate {ordinal}: {:?}",
+                        case.oracle["id"], admit.disposition
+                    );
+                };
+                let row = set
+                    .assertions()
+                    .iter()
+                    .find(|row| row.assertion_id == id)
+                    .unwrap();
+                let time = row.time().unwrap();
+                assert_eq!(time.value, None);
+                assert_eq!(time.precision, TimePrecision::Unknown);
                 assert_eq!(
-                    refusal.path().to_string(),
-                    format!("facts[{ordinal}].time.value")
+                    time.span.map(|span| span.slice(text).unwrap()),
+                    script.time.as_ref().map(|time| string(&time["text"]))
                 );
-                assert_eq!(
-                    admit.disposition,
-                    AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-                        ComposeReason::InvalidEdtf
-                    ))
-                );
+                let path = format!("facts[{ordinal}].time.value").parse().unwrap();
+                assert!(diagnostics.rows().iter().any(|row| row.0.ordinal == local
+                    && row.0.kind == AdmissionDiagnosticKind::TimeInvalidEdtf
+                    && row.0.path == Some(path)));
             }
             "quote_not_found" => {
                 let refusal = compose.outcome.refusal().unwrap();

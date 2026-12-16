@@ -578,16 +578,6 @@ pub enum ComposeReason {
     InvalidPredicate,
     #[error("fact source or relay is invalid")]
     InvalidSource,
-    #[error("fact time is inconsistent with its precision or anchor")]
-    InvalidFactTime,
-    #[error("fact time is not valid EDTF")]
-    InvalidEdtf,
-    #[error("duration and time range disagree")]
-    DurationRangeMismatch,
-    #[error("actual fact occurs after source creation")]
-    ActualAfterCreatedAt,
-    #[error("planned time range crosses source creation")]
-    UnsplitTimeRange,
     #[error("fact does not match the compose schema")]
     InvalidSchema,
     #[error("time expression is malformed")]

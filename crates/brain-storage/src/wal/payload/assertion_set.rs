@@ -713,7 +713,9 @@ reason_tags!(diagnostic_tag, read_diagnostic, AdmissionDiagnosticKind, "admissio
     3 => UnresolvedTimeAnchor,
     4 => StringifiedFieldRepaired, 5 => QuoteNormalized, 6 => MissingFactLink,
     7 => AmbiguousFactLink, 8 => SelfFactLink, 9 => InvalidFactLink,
-    10 => SlotQuoteNotFound, 11 => SlotQuoteAmbiguous,
+    10 => SlotQuoteNotFound, 11 => SlotQuoteAmbiguous, 12 => TimeInvalidEdtf,
+    13 => TimePrecisionMismatch, 14 => TimeDurationMismatch, 15 => TimeActualAfterCreatedAt,
+    16 => TimeUnsplitRange, 17 => TimeYearFromReference,
 );
 
 fn write_compose_reason(out: &mut Writer, reason: ComposeReason) -> CodecResult<()> {
@@ -732,11 +734,6 @@ fn write_compose_reason(out: &mut Writer, reason: ComposeReason) -> CodecResult<
         ComposeReason::QuoteAmbiguous => 11,
         ComposeReason::InvalidPredicate => 12,
         ComposeReason::InvalidSource => 13,
-        ComposeReason::InvalidFactTime => 14,
-        ComposeReason::InvalidEdtf => 15,
-        ComposeReason::DurationRangeMismatch => 16,
-        ComposeReason::ActualAfterCreatedAt => 17,
-        ComposeReason::UnsplitTimeRange => 18,
         ComposeReason::InvalidSchema => 19,
     };
     out.byte(tag)
@@ -757,11 +754,6 @@ fn read_compose_reason(r: &mut Reader<'_>) -> CodecResult<ComposeReason> {
         11 => ComposeReason::QuoteAmbiguous,
         12 => ComposeReason::InvalidPredicate,
         13 => ComposeReason::InvalidSource,
-        14 => ComposeReason::InvalidFactTime,
-        15 => ComposeReason::InvalidEdtf,
-        16 => ComposeReason::DurationRangeMismatch,
-        17 => ComposeReason::ActualAfterCreatedAt,
-        18 => ComposeReason::UnsplitTimeRange,
         19 => ComposeReason::InvalidSchema,
         tag => {
             return Err(AssertionSetCodecError::Tag {
@@ -1508,8 +1500,8 @@ mod tests {
         let memory = brain_core::MemoryId::pack(1, 1, 1);
         let key = DerivationKey::new(memory, DerivationGeneration::new(1).unwrap()).unwrap();
         let refusal = ComposeRefusal::new(
-            ComposeReason::InvalidEdtf,
-            "facts[0].time.value".parse().unwrap(),
+            ComposeReason::QuoteNotFound,
+            "facts[0].quote".parse().unwrap(),
         );
         let compose = ComposeRows::new(
             vec![],
@@ -1545,6 +1537,16 @@ mod tests {
                     ordinal: 1,
                     kind: AdmissionDiagnosticKind::SlotQuoteNotFound,
                     path: Some("facts[0].roles[1].quote".parse().unwrap()),
+                },
+                AdmissionDiagnostic {
+                    ordinal: 1,
+                    kind: AdmissionDiagnosticKind::TimeInvalidEdtf,
+                    path: Some("facts[0].time.value".parse().unwrap()),
+                },
+                AdmissionDiagnostic {
+                    ordinal: 1,
+                    kind: AdmissionDiagnosticKind::TimeYearFromReference,
+                    path: Some("facts[0].time.value".parse().unwrap()),
                 },
             ],
         )

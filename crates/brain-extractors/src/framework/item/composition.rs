@@ -27,8 +27,8 @@ use crate::framework::{
     fact_validation::{fact_path, ValidationPath},
 };
 use FactField::{
-    Anchor, BaseForm, Circumstances, Definition, Links, Precision, Predicate as PredicateField,
-    Quote, RelayedBy, Roles, Source, Target, Time, Value as ValueField, Who,
+    BaseForm, Circumstances, Definition, Links, Predicate as PredicateField, Quote, RelayedBy,
+    Roles, Source, Target, Time, Who,
 };
 
 pub fn response_schema() -> &'static Value {
@@ -429,6 +429,27 @@ impl Evidence<'_, '_> {
         Ok(found.span())
     }
 
+    /// Locates an optional quote; a quote that is missing or ambiguous is dropped with a
+    /// typed diagnostic instead of refusing the fact.
+    fn locate_optional(
+        &mut self,
+        text: &str,
+        path: FactFieldPath,
+    ) -> Result<Option<Span>, ComposeRefusal> {
+        match self.locate(text, path) {
+            Ok(span) => Ok(Some(span)),
+            Err(refusal) => {
+                let kind = match refusal.reason() {
+                    ComposeReason::QuoteNotFound => AdmissionDiagnosticKind::SlotQuoteNotFound,
+                    ComposeReason::QuoteAmbiguous => AdmissionDiagnosticKind::SlotQuoteAmbiguous,
+                    _ => return Err(refusal),
+                };
+                self.diagnostics.push((kind, path));
+                Ok(None)
+            }
+        }
+    }
+
     fn bind_slot(
         &mut self,
         surface: Surface,
@@ -540,12 +561,10 @@ impl Fact {
         )?;
         let modality = self.modality.into();
         let time_path = path.field(Time);
-        let time_span = self
-            .time
-            .quote
-            .as_deref()
-            .map(|quote| evidence.locate(quote, time_path.field(Quote)))
-            .transpose()?;
+        let time_span = match self.time.quote.as_deref() {
+            Some(quote) => evidence.locate_optional(quote, time_path.field(Quote))?,
+            None => None,
+        };
         let time_quote = time_span
             .map(|span| span.slice(evidence.text).map(|text| (text, span)))
             .transpose()
@@ -567,13 +586,6 @@ impl Fact {
         } else {
             AssertionKind::Event
         };
-        let time_fault = if self.time.precision.trim().is_empty() {
-            Precision
-        } else if self.time.value.is_none() && self.time.precision.as_ref() == "unknown" {
-            Anchor
-        } else {
-            ValueField
-        };
         let circumstances_path = path.field(Circumstances);
         let mut bound_circumstances = Vec::with_capacity(self.circumstances.len());
         let mut dropped = Vec::new();
@@ -591,7 +603,7 @@ impl Fact {
                 }
             }
         }
-        let time = FactTime::new(
+        let (time, time_note) = FactTime::new(
             self.time.value,
             self.time.precision,
             self.time.anchor,
@@ -607,16 +619,13 @@ impl Fact {
                     _ => None,
                 }),
         )
-        .map_err(|reason| {
-            time_path
-                .field(match reason {
-                    ComposeReason::MalformedCitation => Quote,
-                    ComposeReason::InvalidFactTime => time_fault,
-                    _ => ValueField,
-                })
-                .refuse(reason)
-        })?
-        .into_value();
+        .map_err(|reason| time_path.field(Quote).refuse(reason))?
+        .into_parts();
+        if let Some(note) = time_note {
+            evidence
+                .diagnostics
+                .push((note.kind, time_path.field(note.field)));
+        }
         let mut roles = Vec::with_capacity(self.roles.len() + 2);
         let mut circumstances = Vec::with_capacity(bound_circumstances.len() + 1);
         let mut occupied = HashSet::new();
@@ -711,15 +720,12 @@ impl Fact {
         if bound_quantity && target.is_some() {
             roles.retain(|field| !matches!(field, CandidateRole::Qualifier { label, .. } if matches!(label.as_ref(), "quantity_of" | "quantity_referent")));
         }
+        let time_citation = time.span().map(CitationRef::Text);
         circumstances.push(CandidateRole::Slot {
             slot: StructuralSlot::Time,
             value: CandidateSlot::Time(Box::new(
-                ProposedTime::new(
-                    time,
-                    ProposedTimeUse::Standalone,
-                    time_span.map(CitationRef::Text),
-                )
-                .map_err(|reason| time_path.refuse(reason))?,
+                ProposedTime::new(time, ProposedTimeUse::Standalone, time_citation)
+                    .map_err(|reason| time_path.refuse(reason))?,
             )),
         });
         for (label, slot, refusal) in dropped {

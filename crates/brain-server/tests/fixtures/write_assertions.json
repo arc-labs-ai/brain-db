@@ -2561,7 +2561,7 @@
         {
           "surface": "etiqueta",
           "evidence": "etiqueta final",
-          "outcome": "invalid_edtf",
+          "outcome": "time_degraded",
           "kind": "state",
           "polarity": "positive",
           "modality": "actual",

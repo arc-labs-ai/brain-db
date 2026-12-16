@@ -10,6 +10,8 @@ const SECOND: i128 = 1_000_000_000;
 const MINUTE: i128 = 60 * SECOND;
 const HOUR: i128 = 60 * MINUTE;
 const DAY: i128 = 24 * HOUR;
+/// A leap year, against which a yearless month and day is checked.
+const LEAP_YEAR: i32 = 2000;
 const UNRESOLVED: AssertionTimeBounds = AssertionTimeBounds {
     start: AssertionTimeBound::Unresolved,
     end: AssertionTimeBound::Unresolved,
@@ -671,12 +673,32 @@ impl ParsedDate {
         };
         let (period, unspecified) = if let Some((date, clock)) = value.split_once('T') {
             let date = DateComponents::parse(date)?;
-            if date.width != Some(Duration::nanos(DAY)) || date.unspecified {
+            if date.width != Some(Duration::nanos(DAY)) {
                 return None;
             }
             let clock = parse_clock(clock)?;
+            let Some(year) = date.year else {
+                CivilDateTime::new(
+                    LEAP_YEAR,
+                    date.month,
+                    date.day,
+                    clock.hour,
+                    clock.minute,
+                    clock.second,
+                    clock.fraction,
+                )
+                .ok()?;
+                return Some(Self {
+                    period: None,
+                    uncertain: true,
+                    approximate,
+                });
+            };
+            if date.unspecified {
+                return None;
+            }
             let start = CivilDateTime::new(
-                date.year?,
+                year,
                 date.month,
                 date.day,
                 clock.hour,
@@ -745,6 +767,9 @@ impl DateComponents {
         if year.len() != 4 || fields.next().is_some() {
             return None;
         }
+        if year == "XXXX" {
+            return (sign > 0).then(|| Self::yearless(month?, day)).flatten();
+        }
 
         let year_digits = year.trim_end_matches('X');
         if !digits(year_digits) || year_digits.len() < 2 {
@@ -788,6 +813,25 @@ impl DateComponents {
             day,
             width,
             unspecified,
+        })
+    }
+}
+
+impl DateComponents {
+    /// A month, or a month and day, stated without a year: valid in some year, never bounded.
+    fn yearless(month: &str, day: Option<&str>) -> Option<Self> {
+        let month = fixed_digits(month, 2).filter(|month| (1..=12).contains(month))?;
+        let (day, width) = match day {
+            Some(day) => (fixed_digits(day, 2)?, Duration::nanos(DAY)),
+            None => (1, Duration::months(1)),
+        };
+        CivilDateTime::new(LEAP_YEAR, month, day, 0, 0, 0, 0).ok()?;
+        Some(Self {
+            year: None,
+            month,
+            day,
+            width: Some(width),
+            unspecified: true,
         })
     }
 }
@@ -902,7 +946,7 @@ fn civil_nanos(civil: CivilDateTime) -> i128 {
         + i128::from(nano)
 }
 
-fn civil_from_nanos(nanos: i128) -> Option<CivilDateTime> {
+pub fn civil_from_nanos(nanos: i128) -> Option<CivilDateTime> {
     let days = i64::try_from(nanos.div_euclid(DAY))
         .ok()?
         .checked_add(719_468)?;

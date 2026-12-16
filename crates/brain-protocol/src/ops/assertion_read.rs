@@ -912,11 +912,6 @@ enum ComposeReasonCodec {
     QuoteAmbiguous,
     InvalidPredicate,
     InvalidSource,
-    InvalidFactTime,
-    InvalidEdtf,
-    DurationRangeMismatch,
-    ActualAfterCreatedAt,
-    UnsplitTimeRange,
     InvalidSchema,
     MalformedCandidate,
     MalformedCitation,
@@ -1199,6 +1194,12 @@ enum AdmissionDiagnosticKindCodec {
     UnresolvedTimeAnchor,
     SlotQuoteNotFound,
     SlotQuoteAmbiguous,
+    TimeInvalidEdtf,
+    TimePrecisionMismatch,
+    TimeDurationMismatch,
+    TimeActualAfterCreatedAt,
+    TimeUnsplitRange,
+    TimeYearFromReference,
 }
 
 /// Native provenance and creation time carried separately from memory text.

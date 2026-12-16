@@ -4,7 +4,7 @@ use brain_core::nodes::assertion_derivation::{
     AssertionRole, AssertionRoleBinding, AssertionSchema, ComposeLimits, SchemaGenerationId,
     SchemaViewLimits,
 };
-use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts, Zone};
+use brain_core::nodes::{AssertionTime, CreatedAt, SourceContext, SourceContextParts, Zone};
 use brain_core::time::{TimePoint, TimePrecision, ZoneOffset};
 use brain_core::MemoryId;
 use serde_json::json;
@@ -29,6 +29,21 @@ fn fixture_with_roles(
     text: &str,
     document: Value,
     roles: Box<[AssertionRole]>,
+) -> ComposedAssertions {
+    let created_at = CreatedAt::new(
+        TimePoint::Instant(1_749_721_200_000_000_000),
+        TimePrecision::Minute,
+        Some(Zone::Offset(ZoneOffset::UTC)),
+    )
+    .unwrap();
+    fixture_at(text, document, roles, Some(created_at))
+}
+
+fn fixture_at(
+    text: &str,
+    document: Value,
+    roles: Box<[AssertionRole]>,
+    created_at: Option<CreatedAt>,
 ) -> ComposedAssertions {
     let predicates = if roles.is_empty() {
         Box::default()
@@ -55,14 +70,7 @@ fn fixture_with_roles(
     )
     .unwrap();
     let mut source: SourceContextParts = SourceContextParts {
-        created_at: Some(
-            CreatedAt::new(
-                TimePoint::Instant(1_749_721_200_000_000_000),
-                TimePrecision::Minute,
-                Some(Zone::Offset(ZoneOffset::UTC)),
-            )
-            .unwrap(),
-        ),
+        created_at,
         creator: Some(
             brain_core::nodes::source_context::SourceIdentity::new("Ana".into()).unwrap(),
         ),
@@ -161,7 +169,8 @@ fn a_repeated_fact_quote_is_ambiguous_but_its_slot_can_be_scoped() {
 }
 
 #[test]
-fn required_fields_and_nonempty_predicate_source_and_unknown_time_are_checked() {
+fn required_fields_and_nonempty_predicate_and_source_are_checked_and_an_unexplained_unknown_time_degrades(
+) {
     let mut rows = vec![];
     for key in ["predicate", "source", "time", "basis"] {
         let mut row = fact("Ana arrived");
@@ -185,8 +194,13 @@ fn required_fields_and_nonempty_predicate_source_and_unknown_time_are_checked() 
             ComposeReason::InvalidSchema,
             ComposeReason::InvalidPredicate,
             ComposeReason::InvalidSource,
-            ComposeReason::InvalidFactTime,
         ]
+    );
+    assert_time_degraded(
+        &output,
+        6,
+        AdmissionDiagnosticKind::TimePrecisionMismatch,
+        "facts[6].time.anchor",
     );
 }
 
@@ -222,17 +236,37 @@ fn malformed_ordered_relays_are_refused_at_the_source_field() {
 }
 
 #[test]
-fn source_inference_and_the_time_quote_are_preserved() {
+fn source_inference_and_the_time_quote_are_preserved_and_an_unlocated_time_quote_is_dropped() {
     let quote = "Lee says the lamp should stay on during June 1–3";
     let mut row = fact(quote);
     row["source"] = json!({"who": "Lee", "relayed_by": "Ana"});
     row["basis"] = json!("inferred");
     row["modality"] = json!("recommended");
     row["time"] = json!({"value": "2025-06-01/2025-06-03", "precision": "unknown_within_range", "anchor": null, "quote": "June 1–3"});
-    let mut invalid = row.clone();
-    invalid["time"]["quote"] = json!("June 1–4");
-    let output = fixture(quote, json!({"assertions": [row, invalid]}));
-    assert_eq!(rejections(&output), [ComposeReason::QuoteNotFound]);
+    let mut uncited = row.clone();
+    uncited["time"]["quote"] = json!("June 1–4");
+    let output = fixture(quote, json!({"assertions": [row, uncited]}));
+    assert!(rejections(&output).is_empty());
+    let CandidateOutcome::Decoded(kept) = &output.as_slice()[1].outcome else {
+        panic!("a time quote that is not in the text keeps the fact")
+    };
+    let CandidateSlot::Time(kept) = kept.parts().circumstances[0].value() else {
+        panic!()
+    };
+    assert_eq!(kept.value().text(), None);
+    assert_eq!(kept.value().value(), Some("2025-06-01/2025-06-03"));
+    assert_eq!(
+        output
+            .diagnostics()
+            .iter()
+            .map(|row| (row.ordinal, row.kind, row.path.unwrap().to_string()))
+            .collect::<Vec<_>>(),
+        [(
+            2,
+            AdmissionDiagnosticKind::SlotQuoteNotFound,
+            "facts[1].time.quote".to_owned()
+        )]
+    );
     let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
         panic!()
     };
@@ -252,7 +286,7 @@ fn source_inference_and_the_time_quote_are_preserved() {
 }
 
 #[test]
-fn exact_duration_and_modality_are_checked_against_the_interval() {
+fn a_time_disagreeing_with_its_duration_or_modality_degrades_and_keeps_the_fact() {
     let rows: Vec<_> = [
         ("2025-05-01/2025-05-02", "actual", "2 days"),
         ("2025-05-01/2025-05-03", "actual", "2 days"),
@@ -280,15 +314,19 @@ fn exact_duration_and_modality_are_checked_against_the_interval() {
     })
     .collect();
     let output = fixture("Ana worked.", json!({"assertions": rows}));
-    assert_eq!(
-        rejections(&output),
-        [
-            ComposeReason::DurationRangeMismatch,
-            ComposeReason::InvalidEdtf,
-            ComposeReason::ActualAfterCreatedAt,
-            ComposeReason::UnsplitTimeRange,
-        ]
-    );
+    assert!(rejections(&output).is_empty());
+    for (index, kind) in [
+        (1, AdmissionDiagnosticKind::TimeDurationMismatch),
+        (3, AdmissionDiagnosticKind::TimeInvalidEdtf),
+        (4, AdmissionDiagnosticKind::TimeActualAfterCreatedAt),
+        (5, AdmissionDiagnosticKind::TimeUnsplitRange),
+    ] {
+        assert_time_degraded(&output, index, kind, &format!("facts[{index}].time.value"));
+    }
+    for index in [0, 2, 6] {
+        assert!(time_of(&output, index).value().is_some());
+    }
+    assert_eq!(output.diagnostics().len(), 4);
 }
 
 #[test]
@@ -370,20 +408,242 @@ fn assert_refusal(output: &ComposedAssertions, index: usize, reason: ComposeReas
     assert_eq!(refusal.path().to_string(), path);
 }
 
+fn time_of(output: &ComposedAssertions, index: usize) -> &AssertionTime {
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[index].outcome else {
+        panic!(
+            "fact {index} should be admitted: {:?}",
+            output.as_slice()[index]
+        );
+    };
+    candidate
+        .parts()
+        .circumstances
+        .iter()
+        .find_map(|field| match field.value() {
+            CandidateSlot::Time(time) => Some(time.value()),
+            _ => None,
+        })
+        .expect("every fact carries a time")
+}
+
+fn assert_time_degraded(
+    output: &ComposedAssertions,
+    index: usize,
+    kind: AdmissionDiagnosticKind,
+    path: &str,
+) {
+    let time = time_of(output, index);
+    assert_eq!(time.value(), None);
+    assert_eq!(time.precision(), TimePrecision::Unknown);
+    assert_eq!(time.explanation().map(|(label, _)| label), Some("unknown"));
+    assert!(output.diagnostics().iter().any(|row| {
+        row.ordinal == index as u32 + 1
+            && row.kind == kind
+            && row.path.map(|path| path.to_string()).as_deref() == Some(path)
+    }));
+}
+
+/// The cited text of every non-time role and circumstance of an admitted fact.
+fn cited_fields(output: &ComposedAssertions, index: usize, text: &str) -> Vec<String> {
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[index].outcome else {
+        panic!("fact {index} should be admitted");
+    };
+    candidate
+        .fields()
+        .filter(|field| !matches!(field.value(), CandidateSlot::Time(_)))
+        .filter_map(|field| match field.value().citation() {
+            Some(CitationRef::Text(span)) => Some(span.slice(text).unwrap().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn timed_fact(quote: &str, roles: Value, time: Value, modality: &str) -> Value {
+    let mut row = fact(quote);
+    row["roles"] = roles;
+    row["time"] = time;
+    row["modality"] = json!(modality);
+    row
+}
+
 #[test]
-fn a_bad_time_value_names_the_value_field() {
+fn a_bad_time_value_keeps_the_fact_and_names_the_value_field() {
     let mut row = fact("Ana arrived");
     row["time"]["value"] = json!("2025-02-30");
     let output = fixture(
         "Ana arrived",
         json!({"assertions": [fact("Ana arrived"), row]}),
     );
-    assert_refusal(
+    assert!(rejections(&output).is_empty());
+    assert_time_degraded(
         &output,
         1,
-        ComposeReason::InvalidEdtf,
+        AdmissionDiagnosticKind::TimeInvalidEdtf,
         "facts[1].time.value",
     );
+}
+
+#[test]
+fn an_invalid_time_degrades_to_its_cited_text_across_domains_and_keeps_every_role() {
+    struct Case {
+        text: &'static str,
+        quote: &'static str,
+        roles: Value,
+        time: Value,
+        path: &'static str,
+        kind: AdmissionDiagnosticKind,
+    }
+    let cases = [
+        // Contract: a signing date with no year, written in a non-EDTF form.
+        Case {
+            text: "Acme Corp agreed to renew the contract; Maria Chen signed it on March 3.",
+            quote: "Maria Chen signed it on March 3",
+            roles: json!([{"role": "subject", "quote": "Maria Chen"}, {"role": "object", "quote": "it"}]),
+            time: json!({"value": "--03-03", "precision": "day", "anchor": "signing date", "quote": "March 3"}),
+            path: "facts[0].time.value",
+            kind: AdmissionDiagnosticKind::TimeInvalidEdtf,
+        },
+        // Clinical: a weekday-relative start with no reference date to resolve it.
+        Case {
+            text: "Patient reports chest pain since Tuesday.",
+            quote: "Patient reports chest pain since Tuesday",
+            roles: json!([{"role": "subject", "quote": "Patient"}, {"role": "object", "quote": "chest pain"}]),
+            time: json!({"value": "Tuesday/..", "precision": "day", "anchor": "since Tuesday", "quote": "since Tuesday"}),
+            path: "facts[0].time.value",
+            kind: AdmissionDiagnosticKind::TimeInvalidEdtf,
+        },
+        // System log: a malformed timestamp on an error line.
+        Case {
+            text: "2026-13-45T25:61Z ERROR disk sda1 full on host db-7",
+            quote: "2026-13-45T25:61Z ERROR disk sda1 full on host db-7",
+            roles: json!([{"role": "subject", "quote": "disk sda1"}, {"role": "location", "quote": "host db-7"}]),
+            time: json!({"value": "2026-13-45T25:61Z", "precision": "minute", "anchor": null, "quote": "2026-13-45T25:61Z"}),
+            path: "facts[0].time.value",
+            kind: AdmissionDiagnosticKind::TimeInvalidEdtf,
+        },
+        // Ticket: no value and a precision that claims one.
+        Case {
+            text: "Lee closed ticket T-12 sometime.",
+            quote: "Lee closed ticket T-12",
+            roles: json!([{"role": "subject", "quote": "Lee"}, {"role": "object", "quote": "ticket T-12"}]),
+            time: json!({"value": null, "precision": "day", "anchor": "unstated", "quote": "sometime"}),
+            path: "facts[0].time.precision",
+            kind: AdmissionDiagnosticKind::TimePrecisionMismatch,
+        },
+    ];
+    for case in cases {
+        let quotes: Vec<String> = case
+            .roles
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|role| role["quote"].as_str().unwrap().to_owned())
+            .collect();
+        let row = timed_fact(case.quote, case.roles, case.time.clone(), "actual");
+        let output = fixture_at(
+            case.text,
+            json!({"assertions": [row]}),
+            Box::default(),
+            None,
+        );
+        assert!(rejections(&output).is_empty(), "{}", case.text);
+        assert_time_degraded(&output, 0, case.kind, case.path);
+        let time = time_of(&output, 0);
+        let quote = case.time["quote"].as_str().unwrap();
+        assert_eq!(time.text(), Some(quote));
+        assert_eq!(
+            time.span().map(|span| span.slice(case.text).unwrap()),
+            Some(quote)
+        );
+        assert_eq!(
+            time.explanation().and_then(|(_, anchor)| anchor),
+            case.time["anchor"].as_str()
+        );
+        assert_eq!(cited_fields(&output, 0, case.text), quotes, "{}", case.text);
+    }
+}
+
+#[test]
+fn a_yearless_date_is_kept_unresolved_without_a_reference_time() {
+    let text = "Acme Corp agreed to renew the contract; Maria Chen signed it on March 3.";
+    let row = timed_fact(
+        "Maria Chen signed it on March 3",
+        json!([{"role": "subject", "quote": "Maria Chen"}, {"role": "object", "quote": "it"}]),
+        json!({"value": "XXXX-03-03", "precision": "day", "anchor": "signing date", "quote": "March 3"}),
+        "actual",
+    );
+    let output = fixture_at(text, json!({"assertions": [row]}), Box::default(), None);
+    let time = time_of(&output, 0);
+    assert_eq!(time.value(), Some("XXXX-03-03"));
+    assert_eq!(time.precision(), TimePrecision::Day);
+    assert_eq!(time.text(), Some("March 3"));
+    assert_eq!(
+        time.resolve(|_| None).start(),
+        brain_core::nodes::AssertionTimeBound::Unresolved
+    );
+    assert!(output.diagnostics().is_empty());
+    assert_eq!(cited_fields(&output, 0, text), ["Maria Chen", "it"]);
+}
+
+#[test]
+fn a_yearless_date_takes_its_year_from_the_reference_time_on_the_modality_side() {
+    // Reference: 2025-06-12T09:40Z.
+    for (text, quote, value, modality, expected) in [
+        (
+            "Maria Chen signed the lease on March 3.",
+            "Maria Chen signed the lease on March 3",
+            "XXXX-03-03",
+            "actual",
+            "2025-03-03?",
+        ),
+        (
+            "Dr. Rao noted the rash began on 08-14.",
+            "the rash began on 08-14",
+            "XXXX-08-14",
+            "actual",
+            "2024-08-14?",
+        ),
+        (
+            "Mia's party is booked for May 2.",
+            "Mia's party is booked for May 2",
+            "XXXX-05-02",
+            "scheduled",
+            "2026-05-02?",
+        ),
+        (
+            "The audit is due in September.",
+            "The audit is due in September",
+            "XXXX-09",
+            "required",
+            "2025-09?",
+        ),
+    ] {
+        let row = timed_fact(
+            quote,
+            json!([]),
+            json!({"value": value, "precision": "day", "anchor": "year unstated", "quote": null}),
+            modality,
+        );
+        let output = fixture(text, json!({"assertions": [row]}));
+        let time = time_of(&output, 0);
+        assert_eq!(time.value(), Some(expected), "{text}");
+        assert!(matches!(
+            time.resolve(|_| None).start(),
+            brain_core::nodes::AssertionTimeBound::Uncertain(_)
+        ));
+        assert_eq!(
+            output
+                .diagnostics()
+                .iter()
+                .map(|row| (row.kind, row.path.unwrap().to_string()))
+                .collect::<Vec<_>>(),
+            [(
+                AdmissionDiagnosticKind::TimeYearFromReference,
+                "facts[0].time.value".to_owned()
+            )],
+            "{text}"
+        );
+    }
 }
 
 #[test]
