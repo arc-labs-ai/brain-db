@@ -749,21 +749,27 @@ impl<'de> serde::Deserialize<'de> for MemoryRelatedRequest {
     }
 }
 
+/// One related memory, listed once per group.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryRelatedItem {
     pub memory: MemoryListItem,
+    /// Every entity or relation-pair id the memory shares with the anchor
+    /// memory in a shared group; empty in the other groups.
     #[serde(
         default,
-        skip_serializing_if = "Option::is_none",
-        with = "crate::cbor::opt_byte_array16"
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::cbor::vec_byte_array16"
     )]
-    pub via: Option<WireUuid>,
+    pub via: Vec<WireUuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryRelatedGroup {
     pub group: MemoryRelatedGroupKind,
+    /// Distinct related memories when `count_exact`; otherwise the group's
+    /// evidence pair count, an upper bound on them.
     pub count: u64,
+    pub count_exact: bool,
     /// Items in descending strength order.
     pub items: Vec<MemoryRelatedItem>,
     /// Empty when the page exhausts the results.

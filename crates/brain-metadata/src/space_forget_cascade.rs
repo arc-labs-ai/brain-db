@@ -51,11 +51,9 @@ use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
 use crate::relation::ops::{relation_before_image, relation_tombstone, SpaceRelation};
 use crate::space_assertion::AssertionProjection;
 use crate::space_derivation::{
-    discard_document, outstanding_extraction_write, related_error, SpaceDerivationCorruption,
-    SpaceDerivationError,
+    discard_document, outstanding_extraction_write, SpaceDerivationCorruption, SpaceDerivationError,
 };
 use crate::space_history::{HistoryRelation, HistoryStatement};
-use crate::space_related::{set_related_membership, RelatedAnchor};
 use crate::space_schema::{SchemaRebuildError, SchemaRebuildState};
 use crate::space_settlement::SettlementError;
 use crate::space_stats::GraphRowTable;
@@ -411,14 +409,12 @@ pub fn withdraw_fact_projections(
                     txn.open_multimap_table(ASSERTION_RELATION_EVIDENCE)?
                         .remove(source.key(), id.to_bytes())?;
                     if let Some(withdrawal) = source.withdraw_relation(txn, id.to_bytes(), at)? {
-                        set_related_membership(
+                        crate::space_derivation::refresh_relation_pair(
                             txn,
                             scope,
-                            RelatedAnchor::Relation(u128::from_be_bytes(id.to_bytes())),
                             memory,
-                            None,
-                        )
-                        .map_err(related_error)?;
+                            id.to_bytes(),
+                        )?;
                         relations.push((memory, withdrawal));
                     }
                 }

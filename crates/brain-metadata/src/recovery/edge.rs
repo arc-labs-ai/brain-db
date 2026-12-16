@@ -66,6 +66,7 @@ impl fmt::Display for LoggedEdgeKind {
                 EdgeKind::Supports => "supports",
                 EdgeKind::References => "references",
                 EdgeKind::PartOf => "part_of",
+                EdgeKind::Supersedes => "supersedes",
             },
             EdgeKindRef::Mentions => "mentions",
             EdgeKindRef::Typed(id) => return write!(f, "typed:{}", id.raw()),

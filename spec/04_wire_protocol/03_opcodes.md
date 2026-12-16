@@ -349,7 +349,8 @@ when `include_memories`; edges are `Relation` (entity↔entity, relations table)
 `Fact` (entity↔entity, from an entity-object statement), `HasStatement`
 (entity→value statement), and `Mentions` (memory→entity). With
 `include_memory_edges`, the cognitive edge kinds (`Caused`, `FollowedBy`,
-`DerivedFrom`, `SimilarTo`, `Contradicts`, `Supports`, `References`, `PartOf`)
+`DerivedFrom`, `SimilarTo`, `Contradicts`, `Supports`, `References`, `PartOf`,
+`Supersedes`)
 are carried in the same edge vocabulary, so one export covers both layers.
 An entity reached only through a statement is still emitted as a node even
 when no statement *names* it — otherwise the edge that references it would

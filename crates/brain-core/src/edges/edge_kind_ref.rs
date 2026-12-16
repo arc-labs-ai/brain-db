@@ -158,6 +158,7 @@ fn edge_kind_from_u8(b: u8) -> Option<EdgeKind> {
         5 => EdgeKind::Supports,
         6 => EdgeKind::References,
         7 => EdgeKind::PartOf,
+        8 => EdgeKind::Supersedes,
         _ => return None,
     })
 }

@@ -64,7 +64,7 @@ The `origin` field marks whether an edge was:
 
 The distinction is informational: an auto-derived edge can be reproduced from the write it came from, an explicit one cannot. Nothing in the engine treats the two differently on the FORGET or cleanup paths.
 
-## 2. The eight edge kinds
+## 2. The nine edge kinds
 
 The fixed set of edge types:
 
@@ -78,6 +78,7 @@ The fixed set of edge types:
 | `SUPPORTS` | 5 | no | Source supports/evidences target's claim |
 | `REFERENCES` | 6 | no | Source references target (citation, link) |
 | `PART_OF` | 7 | no | Source is a part of (sub-component of) target |
+| `SUPERSEDES` | 8 | no | Source states a newer value of a fact target stated |
 
 The numeric values start at **0**, and they are the on-disk and on-wire encoding.
 
@@ -124,6 +125,8 @@ Three gates shape it:
 - **A topical floor.** A candidate predecessor whose cosine to the new memory is under `topical_threshold` (default 0.4) is dropped, so adjacency alone cannot chain "I had lunch" to "deployed to prod". The floor is deliberately permissive: it exists to cut unrelated pairs, not to re-rank related ones, and a tighter value severs genuine threads whose consecutive turns shift topic.
 
 It builds a chain, not a fan: three memories arriving in rapid succession are linked in sequence. It does not backfill existing memories.
+
+**Thread succession.** Publishing a memory's assertion set also links the memories that continue one thread, whatever session or time gap separates them. Two memories continue one thread when a fact of each states the same predicate of the same subject entity (one `(subject, predicate)` statement cell), or relates the same two entities under the same relation type. Within each thread key the memory follows its nearest earlier memory and is followed by its nearest later one, ordered by when each memory's fact holds — event time, then validity start, then the memory's ingestion time — with ties broken by memory id, so arrival order never decides direction. A memory contributes at most 8 thread keys, and placing one key reads at most 64 statements or relations. These edges carry `derived_by = 6` (assertion links); each publication of the memory's assertion set first removes the links its previous set implied. An earlier memory arriving between two linked ones adds its own two edges and leaves the existing edge between them.
 
 **Used by.** Timeline queries, narrative reconstruction.
 
@@ -226,9 +229,25 @@ This deriver is why the graph retriever is not a no-op on a deployment that neve
 
 **Used by.** Hierarchical retrieval a client has constructed for itself.
 
+### 2.9 SUPERSEDES
+
+`source` states a newer value of a fact that `target` stated, so the target's value no longer holds.
+
+**Use cases.**
+- "Sensor T-12 now reads 36.1 C" supersedes "Sensor T-12 read 37.5 C".
+- "Acme cut the renewal to $45,000" supersedes "Acme renewed at $48,000".
+
+**Direction.** The newer memory is the source; the memory whose value it displaced is the target. The direction follows when each value holds, not arrival order: an earlier value arriving after a later one is the target.
+
+**Weight.** 1.0.
+
+**Auto-derivation.** Written when a memory's assertion set is published: a statement that displaces another memory's statement in its `(subject, predicate)` cell, a statement recorded already displaced by another memory's, and a relation that supersedes another memory's relation each link the two memories, with `derived_by = 6`. Forgetting either memory removes the edge; republishing the newer memory's assertion set replaces it. MEMORY_RELATED lists the pair in `supersedes` and `superseded_by`.
+
+**Used by.** Update history, MEMORY_RELATED, graph export.
+
 ## 3. Why this set, this size
 
-The set is small (8 types). Brain considered:
+The set is small (9 types). Brain considered:
 
 - **Smaller** (3–4 types). Loses too much expressiveness; agents would have to encode edge semantics into separate fields.
 - **Larger** (15–20+ types). Each new type has cost: more code paths, more test cases, more user confusion. The marginal value of more types beyond eight wasn't clear.
@@ -240,6 +259,7 @@ The chosen eight cover:
 - Similarity: `SIMILAR_TO`.
 - Logical: `CONTRADICTS`, `SUPPORTS`.
 - Structural: `REFERENCES`, `PART_OF`.
+- Revision: `SUPERSEDES`.
 
 The set of memory-to-memory kinds is fixed, and the expansion lever is elsewhere: a user declares a `relation_type` and gets a `Typed` edge between **entities** ([`08_relation.md`](08_relation.md)), sharing the same store. User-defined *memory-to-memory* kinds are not expressible.
 
@@ -315,7 +335,7 @@ Why the asymmetry: the forgotten memory's own edge rows are colocated and cheap 
 
 ## 9. Edge auto-derivation rules
 
-Four of the eight kinds have a deriver, and each is a **separate worker fed from the write path**, not a periodic scan. Each drains a per-shard channel the writer pushed into after commit, batches what it finds into a single `Write` of `Link` phases, and submits it through the unified write path — so every derived edge is WAL-durable, replayed on recovery, and published on the subscribe bus beside explicit ones. A full channel drops the enqueue with a warning; the encode itself never fails for a deriver's backpressure.
+Five of the nine kinds have a deriver, and each is a **separate worker fed from the write path**, not a periodic scan. Each drains a per-shard channel the writer pushed into after commit, batches what it finds into a single `Write` of `Link` phases, and submits it through the unified write path — so every derived edge is WAL-durable, replayed on recovery, and published on the subscribe bus beside explicit ones. A full channel drops the enqueue with a warning; the encode itself never fails for a deriver's backpressure.
 
 | Kind | Deriver | Fed by | Config section |
 |---|---|---|---|
@@ -323,6 +343,7 @@ Four of the eight kinds have a deriver, and each is a **separate worker fed from
 | `FOLLOWED_BY` | temporal-edge | ENCODE, after commit | `[workers.temporal_edge]` |
 | `CAUSED` | causal-edge | the extractor, after a causal statement commits | `[workers.causal_edge]` |
 | `DERIVED_FROM` | consolidation | its own clustering pass | `[workers] consolidation_interval_sec` |
+| `SUPERSEDES`, thread `FOLLOWED_BY` | assertion links | publication of a memory's assertion set, in the same transaction | none |
 
 The first three each have an `enabled` switch defaulting true; setting it false removes the worker and its channel entirely.
 

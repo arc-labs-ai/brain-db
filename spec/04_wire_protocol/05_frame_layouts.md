@@ -626,8 +626,9 @@ History entries carry `at` (Unix nanoseconds), `change`, and optional
 `relation_superseded`, `linked`, `unlinked`, `superseded`, `forgotten`,
 `restored` and `reextracted`. The trim watermark `truncated_before` is
 expressed in Unix nanoseconds. Each related group carries `group`, `count`,
-`items` and optional `next_cursor`. An item carries a `memory` list row
-and optional `via` evidence ID. See the
+`count_exact`, `items` and optional `next_cursor`. An item carries a `memory`
+list row and `via`, the evidence IDs it shares with the anchor memory (omitted
+when empty). Each related memory appears once per group. See the
 [history and related read guarantees](../05_operations/03_read_pipeline.md#memory-history-and-related-reads).
 
 ENCODE and MEMORY_SUPERSEDE accept optional `client_request_id` on the
@@ -2199,6 +2200,7 @@ enum GraphEdgeKind {
     // the cognitive edge kinds, carried in the same vocabulary
     Caused = 4, FollowedBy = 5, DerivedFrom = 6, SimilarTo = 7,
     Contradicts = 8, Supports = 9, References = 10, PartOf = 11,
+    Supersedes = 12,
 }
 ```
 

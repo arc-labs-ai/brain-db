@@ -42,10 +42,17 @@ returns the `as_of` validation error.
 
 MEMORY_RELATED returns the six groups `shared_entity`, `shared_relation`,
 `contradicts`, `supersedes`, `superseded_by` and `same_exchange`, or only
-the requested group. Each group returns its exact pair count and a page of
-memory rows in descending strength order. Rows are paired with the evidence
-ID in `via` when applicable. A memory sharing two entities contributes two
-pairs to `shared_entity`. Continue a group using both its name and its
+the requested group. Each group lists each related memory once, in descending strength order:
+a shared group places a memory at the strongest anchor it shares and names
+every anchor it shares in `via` (entity IDs in `shared_entity`, relation-pair
+IDs in `shared_relation`); the other groups carry an empty `via`. A memory
+sharing two entities is one row with two `via` IDs. `shared_relation` joins
+memories whose facts back a relation between the same two entities under the
+same relation type, whatever words each relation carries. `supersedes` and
+`superseded_by` follow the `SUPERSEDES` memory edges. `count` is the number of
+distinct related memories, exact (`count_exact = true`) when the group holds at
+most 1,024 evidence pairs; above that it is the pair count, an upper bound,
+with `count_exact = false`. Continue a group using both its name and its
 `next_cursor`. The native memory row includes lifecycle state and can carry
 `forgotten_at` and `restore_until` for a forgotten memory.
 
@@ -1232,6 +1239,7 @@ All eight kinds are directed. PLAN traverses two of them:
 | `Supports` | source supports target's claim | no |
 | `References` | source mentions target | no |
 | `PartOf` | source is part of target | no |
+| `Supersedes` | source states a newer value of target's fact | no |
 
 PLAN's forward traversal follows edges in their forward direction; backward traversal goes against. So a path:
 

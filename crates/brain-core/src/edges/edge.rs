@@ -30,6 +30,9 @@ pub enum EdgeKind {
     References = 6,
     /// `source` is part of `target`.
     PartOf = 7,
+    /// `source` states a newer value of a fact that `target` stated, so
+    /// `target`'s value no longer holds.
+    Supersedes = 8,
 }
 
 impl EdgeKind {
@@ -115,6 +118,7 @@ mod tests {
             (EdgeKind::Supports, 0.0),
             (EdgeKind::References, 0.0),
             (EdgeKind::PartOf, 0.0),
+            (EdgeKind::Supersedes, 0.0),
         ] {
             for weight in [lo, 1.0] {
                 assert_eq!(EdgeWeight::new(weight, kind).unwrap().get(), weight);

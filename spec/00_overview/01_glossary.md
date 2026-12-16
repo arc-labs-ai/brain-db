@@ -55,7 +55,7 @@ The same glossary is also hosted in [`../01_architecture/08_glossary.md`](../01_
 
 **Decay.** The background process that exponentially lowers salience over time, modeling the Ebbinghaus forgetting curve. It is recomputed as a closed form from the memory's immutable initial salience and creation time, so it is idempotent and restart-safe. It clamps at a floor and **never removes anything**: a decayed memory stays queryable at the floor indefinitely.
 
-**Edge.** A directed, typed link between two memories. Eight edge types: `CAUSED`, `FOLLOWED_BY`, `DERIVED_FROM`, `SIMILAR_TO`, `CONTRADICTS`, `SUPPORTS`, `REFERENCES`, `PART_OF`.
+**Edge.** A directed, typed link between two memories. Nine edge types: `CAUSED`, `FOLLOWED_BY`, `DERIVED_FROM`, `SIMILAR_TO`, `CONTRADICTS`, `SUPPORTS`, `REFERENCES`, `PART_OF`, `SUPERSEDES`.
 
 **Embedding.** The act of converting text to a vector. The result is a 384-dim `f32` vector (for `bge-small-en-v1.5`). Brain owns embedding; clients send text, vectors are internal.
 

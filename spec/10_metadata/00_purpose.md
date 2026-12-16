@@ -40,7 +40,7 @@ This document specifies the metadata + graph store. Together with the metadata a
 The metadata store holds:
 
 - **Memory metadata** — for each memory, its kind, session, salience, model fingerprint, slot ID, timestamps, etc.
-- **Edges** — relationships between memories: CAUSED, FOLLOWED_BY, DERIVED_FROM, SIMILAR_TO, CONTRADICTS, SUPPORTS, REFERENCES, PART_OF.
+- **Edges** — relationships between memories: CAUSED, FOLLOWED_BY, DERIVED_FROM, SIMILAR_TO, CONTRADICTS, SUPPORTS, REFERENCES, PART_OF, SUPERSEDES.
 - **Sessions** — named buckets memories belong to.
 - **Idempotency** — for replay protection: maps RequestId to the resulting MemoryId.
 - **Text** — memory text content (for ENCODE) and consolidated content.

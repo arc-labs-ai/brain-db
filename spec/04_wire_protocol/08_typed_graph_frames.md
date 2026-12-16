@@ -322,6 +322,16 @@ pub enum ResolutionOutcome {
 }
 ```
 
+Tier 1 is an exact name or alias. Tier 2 first tries the short-form rule: a
+candidate whose whitespace-separated tokens, after the Unicode and case fold
+name tags use, are a strict subset of the tokens of a live entity's canonical
+name or alias ("Acme" for "Acme Corp", "Chen" for "Maria Chen"). No token is
+dropped or treated specially. Exactly one such entity resolves at tier 2 with
+confidence 0.9; several are `Ambiguous` with up to 8 `candidate_ids` in ascending
+id order, and none is resolved. The rule applies with and without a type hint;
+with a hint it considers that type only, then falls back to the trigram match.
+A script written without spaces between words resolves by exact name or alias.
+
 #### Error responses
 
 - `INVALID_ARGUMENT` — empty `candidate_name`, oversized `session`.
