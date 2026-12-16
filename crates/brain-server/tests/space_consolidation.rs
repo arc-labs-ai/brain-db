@@ -386,7 +386,8 @@ async fn encode_dated(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_evidence() {
+async fn near_duplicates_consolidate_into_a_summary_said_at_its_latest_source_and_recall_keeps_evidence(
+) {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let scratch = tempfile::tempdir().expect("scratch for store copies");
     let provider = FixtureProvider::start(|request| {
@@ -455,7 +456,8 @@ async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_ev
     let summary = hits.iter().find(|hit| hit.text == SUMMARY).unwrap();
     assert_eq!(summary.kind, MemoryKindWire::Consolidated);
     assert!(![a, b, c, e].contains(&summary.memory_id));
-    assert_eq!(summary.created_at, None);
+    // The summary inherits the latest said-at of its sources.
+    assert_eq!(summary.created_at, Some((&created_at(LATEST)).into()));
     let (_, path) = active_records(data_dir.path(), TARGET, Some(scratch.path()));
     let records = open_copy(&path, scratch.path()).expect("open copied generation");
     let txn = records.read_txn().unwrap();
@@ -466,11 +468,15 @@ async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_ev
         .unwrap()
         .unwrap()
         .value();
-    assert!(row.sealed_source_context().is_empty());
+    assert!(!row.sealed_source_context().is_empty());
     assert_eq!(summary.ingested_at, row.ingested_at);
 
     let bounded_summary = recall(&mut svc, TARGET, "reports", Some(LATEST), 20).await;
     assert!(bounded_summary
+        .iter()
+        .any(|hit| hit.memory_id == summary.memory_id));
+    let after_summary = recall(&mut svc, TARGET, "reports", Some(LATEST + 1), 20).await;
+    assert!(after_summary
         .iter()
         .all(|hit| hit.memory_id != summary.memory_id));
 
@@ -969,6 +975,8 @@ async fn consolidated_summaries_are_derived_and_every_recall_candidate_is_accoun
             .find(|hit| hit.memory_id == *summary)
             .unwrap_or_else(|| panic!("{}: the summary leads its cue: {hits:?}", domain.name));
         assert_eq!(hit.kind, MemoryKindWire::Consolidated, "{}", domain.name);
+        // No source states a said-at, so the summary has none either.
+        assert_eq!(hit.created_at, None, "{}", domain.name);
         let Known::Exact { value: counts } = hit.counts else {
             panic!("{}: counts are exact: {hit:?}", domain.name);
         };

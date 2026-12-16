@@ -211,7 +211,7 @@ impl SpaceConsolidationAdapter {
         let (namespace, texts) = Arc::clone(&self.owner)
             .consolidation_texts(target, sources.clone())
             .await?;
-        let Some(texts) = texts else {
+        let Some(sources_read) = texts else {
             self.made.borrow_mut().forget(request);
             let mut memories = sources;
             memories.extend(also_settles);
@@ -224,12 +224,16 @@ impl SpaceConsolidationAdapter {
         let summary = match kept {
             Some(kept) => kept,
             None => {
-                let text = self.summarizer.summarize(&namespace, &texts).await?;
+                let text = self
+                    .summarizer
+                    .summarize(&namespace, &sources_read.texts)
+                    .await?;
                 let summary = self.embed(&namespace, target, text).await?;
                 self.made.borrow_mut().keep(request, summary.clone());
                 summary
             }
-        };
+        }
+        .said_at(sources_read.said_at);
         let applied = Arc::clone(&self.owner)
             .commit_consolidation(
                 target,

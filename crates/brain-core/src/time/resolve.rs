@@ -453,7 +453,8 @@ fn add_nanos(at: CivilDateTime, nanos: i128) -> Option<CivilDateTime> {
     civil_from_nanos(civil_nanos(at).checked_add(nanos)?)
 }
 
-fn civil_nanos(at: CivilDateTime) -> i128 {
+/// Nanoseconds from the Unix epoch to `at` read as UTC.
+pub fn civil_nanos(at: CivilDateTime) -> i128 {
     i128::from(days_from_civil(at)) * DAY
         + i128::from(at.hour) * HOUR
         + i128::from(at.minute) * MINUTE

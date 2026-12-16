@@ -184,6 +184,23 @@ impl CreatedAt {
     pub const fn zone(&self) -> Option<&Zone> {
         self.zone.as_ref()
     }
+
+    /// The position of this time on the timeline in Unix nanoseconds, used to
+    /// order said-at times: an instant as stored, a civil time shifted by its
+    /// written UTC offset, and a civil time without one read as UTC.
+    ///
+    /// - Email sent `2026-04-02T09:00+02:00` → `2026-04-02T07:00Z`.
+    /// - Chat stamped civil `2026-04-02T09:00`, no zone → `2026-04-02T09:00Z`.
+    #[must_use]
+    pub fn timeline_nanos(&self) -> i128 {
+        match (self.value, &self.zone) {
+            (TimePoint::Instant(nanos), _) => nanos,
+            (TimePoint::Civil(civil), Some(Zone::Offset(offset))) => {
+                civil.utc_nanos() - i128::from(offset.seconds_east()) * 1_000_000_000
+            }
+            (TimePoint::Civil(civil), _) => civil.utc_nanos(),
+        }
+    }
 }
 
 impl Source {

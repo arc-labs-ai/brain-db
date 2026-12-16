@@ -332,12 +332,13 @@ A Consolidated memory:
 - Has its own `MemoryId`.
 - Has its own vector (from embedding the summary text).
 - Has `DerivedFrom` edges to all source memories.
+- Carries the latest said-at (`source_context.created_at`) among its sources as its own `created_at`, in a source context holding only that time. When no source states a said-at it has none, and its relative times resolve against its own recorded ingestion time.
 - Starts at `DEFAULT_INITIAL_SALIENCE = 0.7`, with a 90-day half-life — slower decay than Episodic.
 - Is searchable like any other memory.
 
 Sources are still searchable too — RECALL returns the Consolidated alongside the Episodics, each on its own score, and the agent chooses what to use. A summary is withheld only when every one of its sources already ranks ahead of it; the trace names it in `filter_chain.dropped_by_summary` ([`03_read_pipeline.md`](../05_operations/03_read_pipeline.md)).
 
-A Consolidated memory is derived like any other memory: detection, composition, admission, entity grounding and HyPE questions run on its text.
+A Consolidated memory is derived like any other memory: detection, composition, admission, entity grounding and HyPE questions run on its text, with its inherited said-at (else its ingestion time) as the reference time.
 
 ### 27. The cost
 

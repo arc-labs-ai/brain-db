@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
 use brain_core::{MemoryId, MemoryKind, RequestId, Salience, SessionId, SubjectId, TrustTier};
 use brain_embed::VECTOR_DIM;
 use brain_metadata::tables::memory::MemorySubject;
@@ -45,12 +46,15 @@ const SETTLE_DOMAIN: &[u8] = b"space-consolidation-settle";
 const DIGEST_DOMAIN: &[u8] = b"space-consolidation-memory";
 const CONSOLIDATED_SALIENCE: f32 = 0.5;
 
-/// The text and embedding of a consolidated memory, made off the lane.
+/// The text and embedding of a consolidated memory, made off the lane, and
+/// the said-at it inherits: the latest said-at among its sources, or none
+/// when no source states one (its times then resolve against its ingestion).
 #[derive(Clone)]
 pub struct ConsolidatedSummary {
     text: String,
     vector: Box<[f32; VECTOR_DIM]>,
     embedding_model_fp: [u8; 16],
+    said_at: Option<CreatedAt>,
 }
 
 impl ConsolidatedSummary {
@@ -75,7 +79,14 @@ impl ConsolidatedSummary {
             text,
             vector,
             embedding_model_fp,
+            said_at: None,
         })
+    }
+
+    /// The summary dated at `said_at`, the latest said-at among its sources.
+    #[must_use]
+    pub fn said_at(self, said_at: Option<CreatedAt>) -> Self {
+        Self { said_at, ..self }
     }
 }
 
@@ -298,8 +309,9 @@ struct SealedMemory {
 
 /// Reserve the memory's slot, admit its subject's payload key and seal it as
 /// a `Consolidated` ENCODE of the step's request; its apply writes one
-/// `DerivedFrom` edge to each source. The memory takes its sources' subject and least tier. A
-/// custody publication whose outcome is unknown faults the space.
+/// `DerivedFrom` edge to each source. The memory takes its sources' subject
+/// and least tier, and the latest said-at among them as its own `created_at`.
+/// A custody publication whose outcome is unknown faults the space.
 fn seal_memory(
     ctx: &mut LaneCtx<'_>,
     bare: &SpaceConsolidation,
@@ -330,8 +342,28 @@ fn seal_memory(
         .memory_id_for_slot(slot)
         .map_err(unavailable)?;
     let digest = memory_digest(request_id, bare.sources(), &summary.text);
+    let source_context = summary
+        .said_at
+        .map(|created_at| {
+            SourceContext::new(
+                SourceContextParts {
+                    created_at: Some(created_at),
+                    creator: None,
+                    submitter: None,
+                    audience: Vec::new(),
+                    source: None,
+                    attachments: Vec::new(),
+                    lang: None,
+                    region: None,
+                    segments: Vec::new(),
+                },
+                &summary.text,
+            )
+        })
+        .transpose()
+        .map_err(invalid)?;
     let phase = Phase::UpsertMemory {
-        source_context: None,
+        source_context,
         id: memory_id,
         text: summary.text,
         vector: summary.vector,

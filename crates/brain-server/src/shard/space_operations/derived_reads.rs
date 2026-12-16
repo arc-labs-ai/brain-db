@@ -10,6 +10,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use brain_core::nodes::CreatedAt;
 use brain_core::{MemoryId, VECTOR_DIM};
 use brain_metadata::{
     consolidation_queue, entity_embed_queue, entity_vector_rows, link_queue, EmbedCandidate,
@@ -40,6 +41,14 @@ use super::{now_unix_nanos, SpaceOperations};
 /// Queue reads one entity load makes at most when every entity it reads has
 /// no readable name; each settles the unnamed entities it read.
 const UNNAMED_SETTLE_ROUNDS: usize = 8;
+
+/// The sources a consolidation summarises: each source's text, in order, and
+/// the latest said-at any of them states, which the consolidated memory
+/// inherits.
+pub struct ConsolidationSourceTexts {
+    pub texts: Vec<String>,
+    pub said_at: Option<CreatedAt>,
+}
 
 impl SpaceOperations {
     /// The spaces whose `kind` hint is set, resident spaces first.
@@ -137,14 +146,14 @@ impl SpaceOperations {
     }
 
     /// The namespace's name and the plaintext of each of `sources`, in
-    /// order, read from one published generation of the target without its
-    /// write lane. The texts are `None` when a source is no longer an active
-    /// memory with text.
+    /// order, with the latest said-at among them, read from one published
+    /// generation of the target without its write lane. The texts are `None`
+    /// when a source is no longer an active memory with text.
     pub async fn consolidation_texts(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
         sources: Vec<MemoryId>,
-    ) -> Result<(String, Option<Vec<String>>), SpaceDerivationPortError> {
+    ) -> Result<(String, Option<ConsolidationSourceTexts>), SpaceDerivationPortError> {
         let read = self.target_read(target).await?;
         let operations = Arc::clone(&self);
         glommio::executor()
@@ -153,17 +162,30 @@ impl SpaceOperations {
                     .namespace_name(target.namespace())
                     .map_err(port_error)?;
                 let mut texts = Vec::with_capacity(sources.len());
+                let mut said_at: Option<CreatedAt> = None;
                 for source in sources {
                     let content = read
                         .records()
                         .memory_content_get(source, read.keys())
                         .map_err(port_unavailable)?;
-                    match content.and_then(|(_, text, _)| text) {
-                        Some(text) => texts.push(text),
-                        None => return Ok((namespace, None)),
+                    let Some((row, Some(text), _)) = content else {
+                        return Ok((namespace, None));
+                    };
+                    let stated = row
+                        .open_source_context(Some(read.keys()), &text)
+                        .map_err(port_unavailable)?
+                        .and_then(|context| context.created_at().cloned());
+                    if let Some(stated) = stated {
+                        if said_at
+                            .as_ref()
+                            .is_none_or(|latest| stated.timeline_nanos() > latest.timeline_nanos())
+                        {
+                            said_at = Some(stated);
+                        }
                     }
+                    texts.push(text);
                 }
-                Ok((namespace, Some(texts)))
+                Ok((namespace, Some(ConsolidationSourceTexts { texts, said_at })))
             })
             .await
     }

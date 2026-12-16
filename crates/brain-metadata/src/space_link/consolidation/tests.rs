@@ -413,8 +413,10 @@ fn consolidation_refuses_invalid_steps_and_bodies() {
     ));
 }
 
+/// A summary carries the latest said-at of its sources as its own source
+/// context; the step accepts it.
 #[test]
-fn consolidation_rejects_source_context_on_a_generated_summary() {
+fn consolidation_accepts_a_summary_dated_with_its_sources_said_at() {
     let (_dir, db) = open();
     seed(&db, &[1, 2]);
     let keys = MintingFixtureKeys::new();
@@ -434,10 +436,8 @@ fn consolidation_rejects_source_context_on_a_generated_summary() {
         Vec::new(),
         Some(payload),
     );
-    assert!(matches!(
-        result,
-        Err(SpaceConsolidationInvalid::UnexpectedSourceContext)
-    ));
+    let step = result.unwrap();
+    assert!(step.memory().is_some());
     assert_eq!(queued(&db), [mem(1), mem(2)]);
 }
 

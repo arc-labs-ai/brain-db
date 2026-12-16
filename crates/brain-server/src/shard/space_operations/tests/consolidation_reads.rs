@@ -133,13 +133,16 @@ fn consolidation_texts_read_each_active_source_in_order() {
         let (one, two) = (fixture.memory(1), fixture.memory(2));
         linked(&fixture, &owner, &drain, batch(&fixture, 0.9)).await;
 
-        let (namespace, texts) = owner
+        let (namespace, read) = owner
             .clone()
             .consolidation_texts(first, vec![two, one])
             .await
             .unwrap();
         assert_eq!(namespace, NAMESPACE);
-        assert_eq!(texts, Some(vec![TEXT.to_owned(), TEXT.to_owned()]));
+        let read = read.unwrap();
+        assert_eq!(read.texts, vec![TEXT.to_owned(), TEXT.to_owned()]);
+        // Neither source states a said-at.
+        assert_eq!(read.said_at, None);
 
         // A source that is not an active memory of the space has no text.
         let (_, texts) = owner
@@ -147,7 +150,7 @@ fn consolidation_texts_read_each_active_source_in_order() {
             .consolidation_texts(first, vec![one, fixture.memory(9)])
             .await
             .unwrap();
-        assert_eq!(texts, None);
+        assert!(texts.is_none());
         owner.close().await;
     });
 }

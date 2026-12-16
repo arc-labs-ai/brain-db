@@ -165,6 +165,12 @@ impl CivilDateTime {
     pub const fn clock(self) -> (u8, u8, u8, u32) {
         (self.hour, self.minute, self.second, self.nanosecond)
     }
+
+    /// Nanoseconds from the Unix epoch to this civil time read as UTC.
+    #[must_use]
+    pub fn utc_nanos(self) -> i128 {
+        resolve::civil_nanos(self)
+    }
 }
 
 fn days_in_month(year: i32, month: u8) -> u8 {
