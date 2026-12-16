@@ -20,8 +20,8 @@ use brain_protocol::ops::memory::{
     RecallTraceWork,
 };
 use brain_protocol::{
-    ForgetMode, ForgetRequest, RecallRequest, RecallResponseFrame, RecallScopeWire, RequestBody,
-    ResponseBody,
+    ForgetMode, ForgetRequest, MatchedQuestionSourceWire, RecallRequest, RecallResponseFrame,
+    RecallScopeWire, RecallTraceRetrieverStatus, RequestBody, ResponseBody, RetrieverNameWire,
 };
 use serde_json::{json, Value};
 
@@ -51,11 +51,23 @@ const KEYWORDS: &[(&str, usize)] = &[
     ("fiddle", 1),
     ("bicycle", 2),
     ("pedaling", 2),
+    ("antibiotic", 3),
+    ("medication", 3),
+    ("begin", 4),
+    ("kickoff", 4),
+    ("plane", 5),
+    ("boarding", 5),
+    ("takeoff", 6),
+    ("liftoff", 6),
 ];
 
 const NOTEBOOK: &str = "The first notebook belongs to A. Johnson.";
 const JOURNAL: &str = "The second journal belongs to B. Smith.";
 const ARCHIVE: &str = "The third archive belongs to C. Martin.";
+const CLINIC: &str = "The clinic prescribed amoxicillin to D. Patel.";
+const STANDUP: &str = "The weekly standup starts at 9:30, not 9:00.";
+const FLIGHT: &str = "Flight QF12 departs from gate B7 at noon.";
+const DRAFT: &str = "The untitled draft mentions nothing in particular.";
 
 /// The questions each memory answers: (memory, question, answer quote).
 const QUESTIONS: &[(&str, &str, &str)] = &[
@@ -66,6 +78,14 @@ const QUESTIONS: &[(&str, &str, &str)] = &[
         "B. Smith",
     ),
     (ARCHIVE, "Who keeps the violin archive?", "C. Martin"),
+    (
+        CLINIC,
+        "Which antibiotic did D. Patel receive?",
+        "amoxicillin",
+    ),
+    (STANDUP, "What time does the weekly standup begin?", "9:30"),
+    (FLIGHT, "Which gate does the plane leave from?", "gate B7"),
+    (FLIGHT, "What is the takeoff hour for QF12?", "noon"),
 ];
 
 fn is_question(text: &str) -> bool {
@@ -419,6 +439,127 @@ async fn answered_questions_survive_restart_without_re_embedding() {
         0,
         "restart re-embedded answered questions"
     );
+    drop(client);
+    server.stop().await;
+}
+
+/// Asserts that `memory` came back carrying `question` as its matched
+/// question, with the answer range quoting `answer` from `text`, and that the
+/// trace names the answered-question lane among the retrievers that ran.
+fn assert_matched_question(
+    frame: &RecallResponseFrame,
+    memory: u128,
+    text: &str,
+    question: &str,
+    answer: &str,
+) {
+    let hit = frame
+        .memories
+        .iter()
+        .find(|hit| hit.memory_id == memory)
+        .expect("the memory is recalled");
+    let matched = hit
+        .matched_question
+        .as_ref()
+        .unwrap_or_else(|| panic!("{text:?} names the question it answered: {hit:?}"));
+    assert_eq!(matched.text, question);
+    assert_eq!(matched.source, MatchedQuestionSourceWire::Hyde);
+    let range = matched.answer_range.start as usize..matched.answer_range.end as usize;
+    assert_eq!(&text[range], answer, "the answer range quotes the memory");
+    assert!(
+        (matched.ordinal as usize) < QUESTIONS.iter().filter(|(m, _, _)| *m == text).count(),
+        "the ordinal indexes the memory's stored questions: {matched:?}"
+    );
+    let retrievers = &frame.trace.as_ref().expect("traced recall").retrievers;
+    assert!(
+        retrievers
+            .iter()
+            .any(|retriever| retriever.lane == RecallTraceLane::Hype
+                && retriever.name == RetrieverNameWire::Statement
+                && retriever.status == RecallTraceRetrieverStatus::Success
+                && retriever.candidate_count > 0),
+        "the trace names the answered-question lane: {retrievers:?}"
+    );
+}
+
+/// Whatever the domain, a cue that paraphrases one of a memory's stored
+/// questions returns that memory with the question it matched — the best one
+/// when the memory answers several — and the traced retrievers name the
+/// `hype` lane. A memory reached without an answered question carries none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recalled_memory_names_the_stored_question_its_cue_paraphrased_in_any_domain() {
+    support_harness::install_multi_namespace_bounds();
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let provider = composer().await;
+    let server = start(
+        data.path(),
+        &provider,
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+    )
+    .await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(SPACE, SUBJECT).await;
+
+    let mut events = Subscription::open(&server, SPACE).await;
+    let notebook = encode(&mut client, &mut events, SPACE, NOTEBOOK).await;
+    let clinic = encode(&mut client, &mut events, SPACE, CLINIC).await;
+    let standup = encode(&mut client, &mut events, SPACE, STANDUP).await;
+    let flight = encode(&mut client, &mut events, SPACE, FLIGHT).await;
+    let draft = encode(&mut client, &mut events, SPACE, DRAFT).await;
+    drop(events);
+
+    for (cue, memory, text, question, answer) in [
+        (
+            "fiddle",
+            notebook,
+            NOTEBOOK,
+            "Who keeps the violin notebook?",
+            "A. Johnson",
+        ),
+        (
+            "medication",
+            clinic,
+            CLINIC,
+            "Which antibiotic did D. Patel receive?",
+            "amoxicillin",
+        ),
+        (
+            "kickoff",
+            standup,
+            STANDUP,
+            "What time does the weekly standup begin?",
+            "9:30",
+        ),
+        (
+            "boarding",
+            flight,
+            FLIGHT,
+            "Which gate does the plane leave from?",
+            "gate B7",
+        ),
+        (
+            "liftoff",
+            flight,
+            FLIGHT,
+            "What is the takeoff hour for QF12?",
+            "noon",
+        ),
+    ] {
+        let frame = recall_by_question(&mut client, SPACE, cue, memory).await;
+        assert_matched_question(&frame, memory, text, question, answer);
+    }
+
+    let frame = recall(&mut client, SPACE, "untitled draft").await;
+    let hit = frame
+        .memories
+        .iter()
+        .find(|hit| hit.memory_id == draft)
+        .expect("the draft is recalled by its words");
+    assert_eq!(
+        hit.matched_question, None,
+        "a memory with no stored question names none"
+    );
+
     drop(client);
     server.stop().await;
 }

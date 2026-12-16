@@ -2528,6 +2528,10 @@ define predicate calibrated {
                 ordinal: 2,
                 source: brain_protocol::MatchedQuestionSourceWire::Turn,
                 text: "What does Ana like?".into(),
+                answer_range: brain_protocol::ops::memory::InspectTextRangeWire {
+                    start: 4,
+                    end: 10,
+                },
             }),
             matched_statements: vec![MatchedStatement {
                 text: "Ana likes coffee".into(),
@@ -2676,6 +2680,7 @@ define predicate calibrated {
             retrievers: vec![
                 RecallTraceRetriever {
                     name: RetrieverNameWire::Semantic,
+                    lane: brain_protocol::ops::memory::RecallTraceLane::Semantic,
                     status: RecallTraceRetrieverStatus::Success,
                     status_detail: String::new(),
                     latency_ms: 1.5,
@@ -2684,6 +2689,7 @@ define predicate calibrated {
                 },
                 RecallTraceRetriever {
                     name: RetrieverNameWire::Graph,
+                    lane: brain_protocol::ops::memory::RecallTraceLane::TypedGraph,
                     status: RecallTraceRetrieverStatus::Skipped,
                     status_detail: "no anchor".into(),
                     latency_ms: 0.0,

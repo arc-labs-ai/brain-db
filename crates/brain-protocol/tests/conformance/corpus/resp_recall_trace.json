@@ -85,7 +85,11 @@
         "matched_question": {
           "ordinal": 2,
           "source": "turn",
-          "text": "What does Ana like?"
+          "text": "What does Ana like?",
+          "answer_range": {
+            "start": 4,
+            "end": 10
+          }
         },
         "exchange": [
           {
@@ -283,6 +287,7 @@
       "retrievers": [
         {
           "name": 0,
+          "lane": "semantic",
           "status": 0,
           "status_detail": "",
           "latency_ms": 1.5,
@@ -291,6 +296,7 @@
         },
         {
           "name": 2,
+          "lane": "typed_graph",
           "status": 1,
           "status_detail": "no anchor",
           "latency_ms": 0.0,

@@ -366,6 +366,42 @@ pub fn source_hype_questions(
     Ok(questions)
 }
 
+/// One stored question of `source` with its ordinal among the source's
+/// questions, the order [`source_hype_questions`] reads them in. `None` when
+/// `id` is not a stored question of `source` or its document cannot be read.
+pub fn source_hype_question(
+    txn: &ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    source: MemoryId,
+    id: StatementId,
+    subject: Option<SubjectId>,
+    keys: &dyn SubjectDataKeys,
+) -> Result<Option<(u32, DerivedSearchDocument)>, SpaceDerivationError> {
+    if source.namespace() != scope.namespace() {
+        return Ok(None);
+    }
+    let table = match txn.open_table(HYPE_QUESTIONS) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let wanted = id.to_bytes();
+    for (ordinal, row) in (0u32..).zip(
+        table
+            .range(source_range(scope, source))?
+            .take(MAX_ANSWERED_QUESTIONS),
+    ) {
+        if row?.0.value().3 == wanted {
+            let document = super::read_derived_search_document(
+                txn, identity, scope, source, id, subject, keys,
+            )?;
+            return Ok(document.map(|document| (ordinal, document)));
+        }
+    }
+    Ok(None)
+}
+
 /// Stored question rows of the generation, with or without a vector.
 pub fn hype_question_count(txn: &ReadTransaction) -> Result<u64, SpaceDerivationError> {
     match txn.open_table(HYPE_QUESTIONS) {

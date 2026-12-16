@@ -695,6 +695,7 @@ impl CoverageHit {
             exchange: self.exchange,
             speaker: self.speaker,
             matched_statements: self.facts,
+            matched_question: None,
             statement_supported: self.statement_supported,
         }
     }

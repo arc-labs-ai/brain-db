@@ -20,7 +20,7 @@ use brain_metadata::tables::lexical_postings::{
 };
 use brain_metadata::tables::memory::MemoryMetadata;
 use brain_planner::executor::statement_lanes::{
-    StatementExhaustion, StatementLane, StatementLanes, HYPE_LANE,
+    statement_trace_lane, StatementExhaustion, StatementLane, StatementLanes, HYPE_LANE,
 };
 use brain_planner::executor::{
     execute_event_operator, statement_vector_cue, EventDistinctProjection, EventIncompleteReason,
@@ -54,7 +54,8 @@ use brain_protocol::envelope::response::{
 use brain_protocol::ops::memory::{
     validate_event_operator, EventIncompleteReasonWire, EventOperandWire, EventOperatorWire,
     EventPageValueWire, EventProjectionWire, EventResultWire, EventValueWire, EventWitnessWire,
-    EventWitnessesWire, TraceSpan, EVENT_MAX_FILTERS_PER_KIND, EVENT_MAX_INTERSECT_OPERANDS,
+    EventWitnessesWire, RecallTraceLane, TraceSpan, EVENT_MAX_FILTERS_PER_KIND,
+    EVENT_MAX_INTERSECT_OPERANDS,
 };
 use brain_protocol::{
     ExchangeMember, MemoryKindWire, MemoryLifecycleWire, MemoryListStateWire, RetrieverNameWire,
@@ -1290,6 +1291,7 @@ impl ResidentRecall {
                 .ok_or_else(|| OpError::Internal("missing recall row projection".into()))?
                 .into_fields();
             let (matched_statements, statement_supported) = hit.take_statement_support();
+            let matched_question = hit.take_matched_question();
             let weight = hit.weight();
             let exchange = hit.take_exchange();
             let speaker = hit.take_speaker();
@@ -1361,7 +1363,7 @@ impl ResidentRecall {
                 memory_id: memory_id.raw(),
                 text,
                 matched_statements,
-                matched_question: None,
+                matched_question,
                 exchange,
                 similarity_score: similarity,
                 confidence: similarity,
@@ -1603,7 +1605,7 @@ impl<'a> From<&'a RecallLaneMetrics> for ResidentTraceLane<'a> {
 struct ResidentTraceStages<'a> {
     lexical: Option<ResidentTraceLane<'a>>,
     lexical_source: Option<&'static str>,
-    statements: Vec<ResidentTraceLane<'a>>,
+    statements: Vec<(RecallTraceLane, ResidentTraceLane<'a>)>,
     statement_sources: &'a [RecallTraceStatementSource],
     semantic: Option<ResidentTraceLane<'a>>,
     graph: Option<ResidentTraceLane<'a>>,
@@ -1628,9 +1630,8 @@ impl<'a> From<&'a ExactRecallMetrics> for ResidentTraceStages<'a> {
             lexical: metrics.lexical().map(ResidentTraceLane::from),
             lexical_source: metrics.lexical_source(),
             statements: metrics
-                .lanes()
-                .filter(|(retriever, _)| *retriever == Retriever::Statement)
-                .map(|(_, lane)| ResidentTraceLane::from(lane))
+                .statement_lanes()
+                .map(|(tag, lane)| (statement_trace_lane(tag), ResidentTraceLane::from(lane)))
                 .collect(),
             statement_sources: metrics.statement_sources(),
             semantic: metrics.semantic().map(ResidentTraceLane::from),
@@ -1684,14 +1685,18 @@ fn resident_wire_count(count: u64) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
+/// The trace entry of one retriever lane; `trace_lane` names the lane, which
+/// tells apart the statement lanes that share the `Statement` retriever.
 fn resident_trace_retriever(
     retriever: Retriever,
+    trace_lane: RecallTraceLane,
     lane: Option<&ResidentTraceLane<'_>>,
 ) -> RecallTraceRetriever {
     let name = retriever_to_wire_name(retriever);
     let Some(lane) = lane else {
         return RecallTraceRetriever {
             name,
+            lane: trace_lane,
             status: RecallTraceRetrieverStatus::Skipped,
             status_detail: "no query signal".into(),
             latency_ms: 0.0,
@@ -1722,6 +1727,7 @@ fn resident_trace_retriever(
     };
     RecallTraceRetriever {
         name,
+        lane: trace_lane,
         status: RecallTraceRetrieverStatus::Success,
         status_detail,
         latency_ms: lane.operator.elapsed().as_secs_f64() * 1000.0,
@@ -1778,7 +1784,11 @@ fn resident_recall_trace(
             })
             .collect(),
     });
-    let mut lexical = resident_trace_retriever(Retriever::Lexical, stages.lexical.as_ref());
+    let mut lexical = resident_trace_retriever(
+        Retriever::Lexical,
+        RecallTraceLane::MemoryLexical,
+        stages.lexical.as_ref(),
+    );
     if let Some(source) = stages.lexical_source {
         write!(lexical.status_detail, " source={source}").expect("writing to String");
     }
@@ -1786,17 +1796,23 @@ fn resident_recall_trace(
     lexical.status_detail.push_str(&stages.operators);
     let mut retrievers = vec![
         lexical,
-        resident_trace_retriever(Retriever::Semantic, stages.semantic.as_ref()),
+        resident_trace_retriever(
+            Retriever::Semantic,
+            RecallTraceLane::Semantic,
+            stages.semantic.as_ref(),
+        ),
     ];
-    for statements in &stages.statements {
+    for (trace_lane, statements) in &stages.statements {
         retrievers.push(resident_trace_retriever(
             Retriever::Statement,
+            *trace_lane,
             Some(statements),
         ));
     }
     if stages.graph.is_some() {
         retrievers.push(resident_trace_retriever(
             Retriever::Graph,
+            RecallTraceLane::TypedGraph,
             stages.graph.as_ref(),
         ));
     }

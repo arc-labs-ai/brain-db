@@ -20,6 +20,7 @@ use brain_metadata::tables::edge::{
     derived_by as edge_derived_by, list_memory_edges_from_checked, origin as edge_origin, EdgeData,
     MemoryEdgePage,
 };
+use brain_metadata::tables::entity_mention::MentionKeyError;
 use brain_metadata::tables::statement::{
     subject_kind_byte, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
 };
@@ -36,7 +37,10 @@ use brain_protocol::ops::memory::{
     RecallTraceRanks, RecallTraceSlot, RecallTraceSlotEntity, RecallTraceSlotResolution,
     RecallTraceStop, RecallTraceWork, TraceReadBackend, TraceTimeBounds, WantWire,
 };
-use brain_protocol::{MatchedStatement, ServerRequestId, MAX_EXCHANGE_TEXT_BYTES};
+use brain_protocol::{
+    InspectTextRangeWire, MatchedQuestion, MatchedQuestionSourceWire, MatchedStatement,
+    ServerRequestId, MAX_EXCHANGE_TEXT_BYTES,
+};
 
 use crate::config::StatementCandidateLimit;
 use crate::executor::{
@@ -99,8 +103,8 @@ use occurrences::OccurrenceRead;
 use reverse::{reverse_candidates, ReverseSource};
 use statements::{
     statement_matches, statement_trace_lane, AdmittedStatementLane, ClaimEvidenceRanking,
-    StatementEvidencePair, StatementExhaustion, StatementLane, StatementLaneProbe, StatementLanes,
-    StatementMatchRead, StatementProjection,
+    MatchedQuestions, StatementEvidencePair, StatementExhaustion, StatementLane,
+    StatementLaneProbe, StatementLanes, StatementMatchRead, StatementProjection,
 };
 use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads};
 
@@ -933,6 +937,7 @@ pub struct ResidentMemoryHit {
     assertion: Option<PromotedAssertion>,
     speaker: Option<String>,
     matched_statements: Vec<MatchedStatement>,
+    matched_question: Option<MatchedQuestion>,
     exchange: Vec<ExchangeMember>,
     statement_supported: bool,
     row: MemoryMetadata,
@@ -969,6 +974,11 @@ impl ResidentMemoryHit {
 
     pub fn take_matched_statements(&mut self) -> Vec<MatchedStatement> {
         std::mem::take(&mut self.matched_statements)
+    }
+
+    /// Takes the stored answered question that brought this memory into the recall.
+    pub fn take_matched_question(&mut self) -> Option<MatchedQuestion> {
+        self.matched_question.take()
     }
 
     /// Takes the facts and their support flag, which stays true even when no fact renders
@@ -2553,6 +2563,7 @@ impl ResidentSpaceUse {
 
                     let mut claim_evidence = ClaimEvidenceRanking::default();
                     let mut by_memory: HashMap<MemoryId, Vec<StatementId>> = HashMap::new();
+                    let mut questions = MatchedQuestions::default();
                     let mut seen_support = HashSet::new();
                     let mut statement_trace = StatementTracePairs::default();
                     let statement_start = metrics.is_some().then(Instant::now);
@@ -2613,6 +2624,7 @@ impl ResidentSpaceUse {
                                 .support
                                 .extend(support.into_iter().take(available));
                         }
+                        questions.add(lane.tag(), matches.take_questions());
                         for (memory, statements) in matches.take_support() {
                             by_memory.entry(memory).or_default().extend(
                                 statements
@@ -2977,6 +2989,7 @@ impl ResidentSpaceUse {
                         selection,
                         &weights,
                         &promotions,
+                        &questions,
                         &mut payload_keys,
                         metrics.as_mut(),
                     )?;
@@ -3186,6 +3199,7 @@ impl ResidentSpaceUse {
         selection: CoverageSelection,
         weights: &HashMap<MemoryId, RecallWeight>,
         promotions: &HashMap<MemoryId, occurrences::AssertionPromotion>,
+        questions: &MatchedQuestions,
         keys: &mut RecallKeys<'_, K, F>,
         metrics: Option<&mut ExactRecallMetrics>,
     ) -> RecallResult<Vec<ResidentMemoryHit>>
@@ -3284,6 +3298,9 @@ impl ResidentSpaceUse {
             hit.assertion = promotions
                 .get(&id)
                 .map(occurrences::AssertionPromotion::assertion);
+            if let Some(question) = questions.get(id) {
+                hit.matched_question = self.matched_question(read, &hit.row, question, keys)?;
+            }
             hit.created_at =
                 if let Some(pending) = overlay.and_then(|overlay| overlay.encodes.get(&id)) {
                     pending
@@ -3319,6 +3336,56 @@ impl ResidentSpaceUse {
             metrics.hydration = Some(measured);
         }
         Ok(hits)
+    }
+
+    /// Reads the stored answered question `question` of the hit's memory. `None`
+    /// when it is no longer one of the memory's questions or the caller's keys
+    /// cannot open it.
+    fn matched_question<K, F>(
+        &self,
+        read: RecallRead<'_>,
+        row: &MemoryMetadata,
+        question: StatementId,
+        keys: &mut RecallKeys<'_, K, F>,
+    ) -> RecallResult<Option<MatchedQuestion>>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        let subject = row.subject();
+        let subject_keys = keys.for_subject(read.context, subject)?;
+        let stored = match brain_metadata::source_hype_question(
+            read.snapshot.txn,
+            self.identity(),
+            RowScope::new(self.records.namespace, self.identity().space()),
+            row.memory_id(),
+            question,
+            subject,
+            subject_keys,
+        ) {
+            Ok(stored) => stored,
+            Err(brain_metadata::SpaceDerivationError::Seal(
+                MentionKeyError::NoSubjectKey
+                | MentionKeyError::NoSpaceKey
+                | MentionKeyError::Unreadable
+                | MentionKeyError::VariantMismatch,
+            )) => None,
+            Err(error) => {
+                return Err(ResidentSpaceRecordsError::SearchIndex(error.to_string()).into())
+            }
+        };
+        Ok(stored.map(|(ordinal, document)| {
+            let range = document.span().byte_range();
+            MatchedQuestion {
+                ordinal,
+                source: MatchedQuestionSourceWire::Hyde,
+                text: document.text().to_owned(),
+                answer_range: InspectTextRangeWire {
+                    start: range.start,
+                    end: range.end,
+                },
+            }
+        }))
     }
 
     /// Label surfaced memories with at most [`TRACE_TEXT_BYTES`] of text.

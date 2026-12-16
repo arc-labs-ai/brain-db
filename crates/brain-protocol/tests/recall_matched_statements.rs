@@ -81,6 +81,10 @@ fn recall_round_trips_populated_and_empty_statement_matches() {
                 ordinal: 3,
                 source: MatchedQuestionSourceWire::Hyde,
                 text: "What coffee did Ana try?".into(),
+                answer_range: brain_protocol::ops::memory::InspectTextRangeWire {
+                    start: 0,
+                    end: 19,
+                },
             }),
             matched_statements: vec![
                 MatchedStatement {

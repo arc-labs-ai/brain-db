@@ -986,6 +986,7 @@ mod tests {
                 retrievers: vec![
                     RecallTraceRetriever {
                         name: crate::shared::enums::RetrieverNameWire::Semantic,
+                        lane: crate::ops::memory::RecallTraceLane::Semantic,
                         status: RecallTraceRetrieverStatus::Success,
                         status_detail: String::new(),
                         latency_ms: 1.5,
@@ -994,6 +995,7 @@ mod tests {
                     },
                     RecallTraceRetriever {
                         name: crate::shared::enums::RetrieverNameWire::Graph,
+                        lane: crate::ops::memory::RecallTraceLane::TypedGraph,
                         status: RecallTraceRetrieverStatus::Skipped,
                         status_detail: "no anchor".into(),
                         latency_ms: 0.0,

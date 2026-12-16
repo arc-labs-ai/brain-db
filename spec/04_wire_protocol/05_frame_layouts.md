@@ -1252,8 +1252,9 @@ exact-space path projects at most four distinct matched statements per memory
 and can return fewer when its text allowance runs out.
 
 `matched_question` follows `matched_statements` in the encoded map. Its value
-is CBOR null or a map with `ordinal` (uint32), `source` (`hyde` or `turn`)
-and `text`. Traced hits carry the same value. See
+is CBOR null or a map with `ordinal` (uint32), `source` (`hyde` or `turn`),
+`text` and `answer_range` (a map with `start` and `end`, uint32 byte offsets
+into the memory text, half-open). Traced hits carry the same value. See
 [post-ranking question selection](../05_operations/03_read_pipeline.md#matched-question).
 
 `exchange` is required and follows `matched_question`.
@@ -1370,6 +1371,7 @@ struct RecallTraceScore {
 
 struct RecallTraceRetriever {
     name: RetrieverNameWire,
+    lane: RecallTraceLane,                   // snake_case; tells apart the statement lanes, `hype` for answered questions
     status: RecallTraceRetrieverStatus,      // Success | Skipped | Timeout | Failure
     status_detail: String,                   // why it was skipped or how it failed
     latency_ms: f64,
