@@ -4,7 +4,7 @@ use brain_core::nodes::assertion_derivation::{
     AssertionRole, AssertionRoleBinding, AssertionSchema, ComposeLimits, DetectedMatch,
     DetectionLabel, DetectionLabelGroup, DetectionLabelId, SchemaGenerationId, SchemaViewLimits,
 };
-use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts, Zone};
+use brain_core::nodes::{CreatedAt, ReferenceBasis, SourceContext, SourceContextParts, Zone};
 use brain_core::time::{TimePoint, TimePrecision, ZoneOffset};
 use brain_core::MemoryId;
 use serde_json::json;
@@ -42,6 +42,23 @@ fn fixture_detected(
     text: &str,
     document: Value,
     roles: Box<[AssertionRole]>,
+    named: &[&str],
+) -> ComposedAssertions {
+    let created_at = CreatedAt::new(
+        TimePoint::Instant(1_749_721_200_000_000_000),
+        TimePrecision::Minute,
+        Some(Zone::Offset(ZoneOffset::UTC)),
+    )
+    .unwrap();
+    compose_with_origin(text, document, roles, Some(created_at), 0, named)
+}
+
+fn compose_with_origin(
+    text: &str,
+    document: Value,
+    roles: Box<[AssertionRole]>,
+    created_at: Option<CreatedAt>,
+    ingested_at: u64,
     named: &[&str],
 ) -> ComposedAssertions {
     let groups = if named.is_empty() {
@@ -85,14 +102,7 @@ fn fixture_detected(
     )
     .unwrap();
     let mut source: SourceContextParts = SourceContextParts {
-        created_at: Some(
-            CreatedAt::new(
-                TimePoint::Instant(1_749_721_200_000_000_000),
-                TimePrecision::Minute,
-                Some(Zone::Offset(ZoneOffset::UTC)),
-            )
-            .unwrap(),
-        ),
+        created_at,
         creator: Some(
             brain_core::nodes::source_context::SourceIdentity::new("Ana".into()).unwrap(),
         ),
@@ -135,7 +145,10 @@ fn fixture_detected(
     .unwrap();
     let input = ComposeInput::new(
         text,
-        Some(&source),
+        crate::framework::assertion_stages::MemoryOrigin {
+            source: Some(&source),
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(ingested_at),
+        },
         &findings,
         &schema,
         deadline,
@@ -1051,6 +1064,7 @@ fn a_verbless_fact_that_is_no_other_facts_argument_stays_a_fact() {
         ]}),
     );
     assert_eq!(decoded_count(&output), 1);
+}
 
 #[test]
 fn a_stated_property_is_decoded_with_its_normalized_name_and_cardinality() {
@@ -1093,4 +1107,138 @@ fn a_fact_without_its_property_field_is_refused_at_that_field() {
     row.as_object_mut().unwrap().remove("property");
     let output = fixture("Ana arrived.", json!({"assertions": [row]}));
     assert_eq!(rejections(&output), [ComposeReason::InvalidSchema]);
+}
+
+const INGESTED_WEDNESDAY_2026_12_16: u64 = 1_797_415_200_000_000_000;
+const SAID_THURSDAY_2026_04_02: i128 = 1_775_120_400_000_000_000;
+
+/// One fact per domain whose time is relative or partial: (quote, modality, model value, precision).
+fn relative_facts(values: [&str; 4]) -> Vec<(String, Value)> {
+    [
+        ("I paid the rent last month", "actual", "last month", "month"),
+        ("Deploy the billing fix next Monday", "scheduled", "next Monday", "day"),
+        ("The valve has been stuck since Tuesday", "actual", "since Tuesday", "day"),
+        ("She started amlodipine last month", "actual", "last month", "month"),
+    ]
+    .into_iter()
+    .zip(values)
+    .map(|((quote, modality, phrase, precision), value)| {
+        let mut row = fact(quote);
+        row["modality"] = json!(modality);
+        row["time"] = json!({"value": value, "precision": precision, "anchor": "relative to the reference time", "quote": phrase});
+        (quote.to_owned(), row)
+    })
+    .collect()
+}
+
+fn decoded_times(output: &ComposedAssertions) -> Vec<brain_core::nodes::AssertionTime> {
+    output
+        .as_slice()
+        .iter()
+        .map(|row| {
+            let CandidateOutcome::Decoded(candidate) = &row.outcome else {
+                panic!("{:?}", row.outcome)
+            };
+            let CandidateSlot::Time(time) = candidate.parts().circumstances[0].value() else {
+                panic!()
+            };
+            time.value().clone()
+        })
+        .collect()
+}
+
+fn compose_relative(
+    values: [&str; 4],
+    created_at: Option<CreatedAt>,
+) -> (Vec<brain_core::nodes::AssertionTime>, ComposedAssertions) {
+    let facts = relative_facts(values);
+    let text = facts
+        .iter()
+        .map(|(quote, _)| format!("{quote}."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let rows: Vec<_> = facts.into_iter().map(|(_, row)| row).collect();
+    let output = compose_with_origin(
+        &text,
+        json!({"assertions": rows}),
+        Box::default(),
+        created_at,
+        INGESTED_WEDNESDAY_2026_12_16,
+        &[],
+    );
+    (decoded_times(&output), output)
+}
+
+#[test]
+fn relative_times_without_a_said_at_resolve_against_the_ingestion_time() {
+    let (times, _) = compose_relative(["2026-11", "2026-12-21", "2026-12-15/..", "2026-11"], None);
+    let expected = [
+        ("2026-11", TimePrecision::Month),
+        ("2026-12-21", TimePrecision::Day),
+        ("2026-12-15/..", TimePrecision::Day),
+        ("2026-11", TimePrecision::Month),
+    ];
+    for (time, (value, precision)) in times.iter().zip(expected) {
+        assert_eq!(time.value(), Some(value));
+        assert_eq!(time.precision(), precision);
+        assert_eq!(time.zone(), &Zone::Offset(ZoneOffset::UTC));
+        assert_eq!(
+            time.explanation().unwrap().reference,
+            Some(ReferenceBasis::IngestedAt)
+        );
+    }
+}
+
+#[test]
+fn relative_times_with_a_said_at_resolve_against_the_said_at() {
+    let said_at = CreatedAt::new(
+        TimePoint::Instant(SAID_THURSDAY_2026_04_02),
+        TimePrecision::Minute,
+        Some(Zone::Offset(ZoneOffset::UTC)),
+    )
+    .unwrap();
+    let (times, _) = compose_relative(
+        ["2026-03", "2026-04-06", "2026-03-31/..", "2026-03"],
+        Some(said_at),
+    );
+    assert_eq!(times.len(), 4);
+    for time in &times {
+        assert_eq!(
+            time.explanation().unwrap().reference,
+            Some(ReferenceBasis::SaidAt)
+        );
+    }
+}
+
+#[test]
+fn an_actual_fact_after_the_ingestion_time_is_refused_without_a_said_at() {
+    let rows: Vec<_> = relative_facts(["2026-11", "2026-12-21", "2026-12-15/..", "2026-11"])
+        .into_iter()
+        .map(|(quote, mut row)| {
+            row["modality"] = json!("actual");
+            (quote, row)
+        })
+        .collect();
+    let text = rows
+        .iter()
+        .map(|(quote, _)| format!("{quote}."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let output = compose_with_origin(
+        &text,
+        json!({"assertions": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>()}),
+        Box::default(),
+        None,
+        INGESTED_WEDNESDAY_2026_12_16,
+        &[],
+    );
+    assert_eq!(rejections(&output), [ComposeReason::ActualAfterCreatedAt]);
+}
+
+#[test]
+fn recomposing_with_the_recorded_ingestion_time_yields_identical_times() {
+    let values = ["2026-11", "2026-12-21", "2026-12-15/..", "2026-11"];
+    let (first, _) = compose_relative(values, None);
+    let (replayed, _) = compose_relative(values, None);
+    assert_eq!(first, replayed);
 }

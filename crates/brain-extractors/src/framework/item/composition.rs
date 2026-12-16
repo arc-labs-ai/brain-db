@@ -591,9 +591,7 @@ impl Fact {
                     .field(Quote)
                     .refuse(ComposeReason::MalformedCitation)
             })?;
-        let created = input
-            .source()
-            .and_then(|source| source.created_at_for(span));
+        let reference = input.reference_time_for(span);
         let kind = if let Some([kind]) = declared.map(|definition| definition.kinds.as_ref()) {
             *kind
         } else if self.time.quote.is_none()
@@ -633,7 +631,7 @@ impl Fact {
             self.time.precision,
             self.time.anchor,
             time_quote,
-            created,
+            reference.as_ref(),
             modality,
             bound_circumstances
                 .iter()

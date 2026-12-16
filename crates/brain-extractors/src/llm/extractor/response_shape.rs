@@ -1,7 +1,7 @@
 use brain_core::nodes::assertion_derivation::{
     CandidateOutcome, ComposeFailure, DetectedSpan, LabelGroupKind,
 };
-use brain_core::nodes::{CreatedAt, Zone};
+use brain_core::nodes::{CreatedAt, ReferenceBasis, Zone};
 use brain_core::time::TimePoint;
 use serde_json::{json, Value};
 
@@ -21,6 +21,7 @@ pub fn compose_memory(input: &ComposeInput<'_>) -> Result<String, ComposeFailure
         })
         .collect();
     let source = input.source();
+    let reference = input.reference_time();
     let audience: Vec<_> = source
         .into_iter()
         .flat_map(|source| source.audience())
@@ -44,7 +45,8 @@ pub fn compose_memory(input: &ComposeInput<'_>) -> Result<String, ComposeFailure
         .collect();
     serde_json::to_string(&json!({
         "text": text,
-        "created_at": source.and_then(|source| source.created_at()).and_then(created_at),
+        "created_at": created_at(reference.at()),
+        "created_at_basis": basis_name(reference.basis()),
         "creator": source.and_then(|source| source.creator()).map(|creator| creator.name()),
         "audience": audience,
         "lang": source.and_then(|source| source.lang()),
@@ -173,6 +175,13 @@ fn created_at(created_at: &CreatedAt) -> Option<String> {
     ))
 }
 
+fn basis_name(basis: ReferenceBasis) -> &'static str {
+    match basis {
+        ReferenceBasis::SaidAt => "said_at",
+        ReferenceBasis::IngestedAt => "ingested_at",
+    }
+}
+
 fn slot_name(slot: brain_core::nodes::StructuralSlot) -> &'static str {
     use brain_core::nodes::StructuralSlot::*;
     match slot {
@@ -243,7 +252,9 @@ fn prior_fact(
     let time = parts.circumstances.iter().find_map(|field| {
         let CandidateSlot::Time(time) = field.value() else { return None };
         let time = time.value();
-        let (precision, anchor) = time.explanation().unwrap_or(("unknown", None));
+        let (precision, anchor) = time
+            .explanation()
+            .map_or(("unknown", None), |explanation| (explanation.precision, explanation.anchor));
         Some(json!({"value": time.value(), "precision": precision, "anchor": anchor, "quote": time.text()}))
     });
     let attribution_name =

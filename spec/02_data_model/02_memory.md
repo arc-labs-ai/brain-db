@@ -73,23 +73,30 @@ through recovery.
   stays civil. An explicit Unix instant retains its absolute basis. A
   segment can supply its own `created_at` and `creator` over a cited span.
   Agreement among covering segment times supplies the segment time.
-  Conflicting covering times leave the source-clock reference unresolved.
+  Conflicting covering times leave the reference unresolved.
   With no covering segment time the memory's source creation time applies,
   if supplied.
 - **Brain `ingested_at`** is the mandatory audit and timeline stamp in Unix
   nanoseconds, assigned when Brain accepts the write and preserved through
-  replay. Missing source time remains absent. Ingest and extraction clocks
-  never supply source or assertion time.
+  replay. Missing source time remains absent: `ingested_at` never becomes the
+  memory's `created_at`. It is the reference time for a citation that no source
+  time covers, so relative expressions in a memory without a said-at still
+  resolve. The extraction clock never supplies a reference or assertion time.
 - **Assertion `time`** describes when one fact happens or holds. An event
   can fall within an interval, and a state can hold over an interval. Each
   assertion can have its own time with precision, zone, approximation and
   source citation. Open and unknown bounds are distinct.
 
-A relative-time proposal such as “yesterday” can name `created_at` as its
-reference. This refers to the source creation time applicable to the
-citation, including a covering segment's time when supplied. The stored time
-retains the cited expression and any normalized value, with `anchor` null.
-When the time remains unresolved, `value` is null.
+Every derivation has a reference time for each citation: the said-at (the
+covering segment's `created_at`, else the memory's `created_at`), else the
+memory's `ingested_at`. Compose receives the memory-wide reference as
+`created_at` with `created_at_basis` `said_at` or `ingested_at`, and each
+segment's own `created_at`. A relative-time proposal such as “yesterday” or
+“last month” resolves against that reference. The stored time retains the
+cited expression and any normalized value, with `anchor` null, and its
+`explanation.reference` records `said_at` or `ingested_at`. When the time
+remains unresolved, `value` is null. Re-derivation and replay read the
+recorded `ingested_at`, so they resolve to the same values.
 
 An assertion-relative proposal such as “ten minutes after the backup”
 references another assertion. Its stored `TimeAnchor` carries the target's
@@ -138,7 +145,7 @@ entity identity can remain a literal with a recorded downgrade.
 | Circumstance | Meaning and allowed values |
 |---|---|
 | `location` | Physical or logical place, as entity or literal. |
-| `time` | At most one typed time value. The expression's `text` and `span` cite the utterance. The value retains EDTF (or an ISO 8601 time of day such as `T09:30` for a clock time stated without a date, whose bounds stay unresolved), `precision`, `zone`, `approximate` and an optional assertion `anchor` with a relation and optional offset. Write-time facts also retain the precision label and the source of the temporal anchor in `explanation`. `UnknownWithinRange` marks a fact bounded by a time interval. |
+| `time` | At most one typed time value. The expression's `text` and `span` cite the utterance. The value retains EDTF (or an ISO 8601 time of day such as `T09:30` for a clock time stated without a date, whose bounds stay unresolved), `precision`, `zone`, `approximate` and an optional assertion `anchor` with a relation and optional offset. Write-time facts also retain the precision label, the source of the temporal anchor and the reference basis (`said_at` or `ingested_at`) in `explanation`. `UnknownWithinRange` marks a fact bounded by a time interval. |
 | `reason` | Cause or purpose, as a literal or assertion with an optional `purpose` flag. |
 | `manner` | Means or manner, as literal text. |
 | `condition` | When the proposition applies, as a literal or assertion. |

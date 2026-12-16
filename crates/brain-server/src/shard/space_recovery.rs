@@ -6425,6 +6425,7 @@ define predicate met {
                     source
                         .open_source_context(Some(keys), MEETING_TEXT)
                         .unwrap(),
+                    brain_core::nodes::IngestedAt::from_commit_clock(source.ingested_at),
                     Arc::clone(vocabulary.schema()),
                 )
                 .unwrap();
@@ -7868,6 +7869,7 @@ define predicate met {
             DerivationKey::new(memory, DerivationGeneration::new(1).unwrap()).unwrap(),
             source_revision,
             None,
+            brain_core::nodes::IngestedAt::from_commit_clock(0),
             Arc::clone(vocabulary.schema()),
         )
         .unwrap();

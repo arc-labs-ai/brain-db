@@ -158,7 +158,10 @@ fn run_observed(
             },
         },
         &composer,
-        None,
+        MemoryOrigin {
+            source: None,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+        },
         ExtractionPlan {
             compose: ComposeStageLimits {
                 max_document_bytes: 8192,
@@ -282,7 +285,10 @@ fn a_followup_quantity_can_refer_to_a_prior_total() {
     .unwrap();
     let input = ComposeInput::new(
         text,
-        None,
+        MemoryOrigin {
+            source: None,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+        },
         &findings,
         &schema,
         deadline,

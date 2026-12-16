@@ -10,7 +10,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use super::assertion::SlotRole;
-use super::{Assertion, AssertionKind, SourceContext, StructuralSlot};
+use super::{Assertion, AssertionKind, IngestedAt, ReferenceTime, SourceContext, StructuralSlot};
 use crate::{EntityTypeId, MemoryId, PredicateId, RelationTypeId};
 
 pub use answered_questions::{
@@ -423,6 +423,7 @@ pub struct DerivationAttemptContext {
     key: DerivationKey,
     source_revision: NonZeroU64,
     source: Option<SourceContext>,
+    ingested_at: IngestedAt,
     schema: Arc<AssertionSchema>,
 }
 
@@ -431,14 +432,28 @@ impl DerivationAttemptContext {
         key: DerivationKey,
         source_revision: u64,
         source: Option<SourceContext>,
+        ingested_at: IngestedAt,
         schema: Arc<AssertionSchema>,
     ) -> Result<Self, DerivationError> {
         Ok(Self {
             key,
             source_revision: check_source_revision(source_revision)?,
             source,
+            ingested_at,
             schema,
         })
+    }
+
+    /// The memory's recorded ingestion time, identical on every replay of its write.
+    #[must_use]
+    pub const fn ingested_at(&self) -> IngestedAt {
+        self.ingested_at
+    }
+
+    /// The time a cited span's relative expressions resolve against.
+    #[must_use]
+    pub fn reference_time_for(&self, citation: crate::time::Span) -> Option<ReferenceTime> {
+        ReferenceTime::for_citation(self.source.as_ref(), self.ingested_at, citation)
     }
 
     #[must_use]

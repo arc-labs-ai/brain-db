@@ -411,6 +411,7 @@ impl<'a> FixtureExtraction<'a> {
             DerivationKey::new(memory_id, DerivationGeneration::new(generation).unwrap()).unwrap(),
             1,
             None,
+            brain_core::nodes::IngestedAt::from_commit_clock(0),
             Arc::clone(self.vocabulary.schema()),
         )
         .unwrap();

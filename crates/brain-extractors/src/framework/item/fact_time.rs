@@ -1,5 +1,7 @@
 use brain_core::nodes::assertion_derivation::ComposeReason;
-use brain_core::nodes::{AssertionTime, AssertionTimeBound, CreatedAt, Modality, Zone};
+use brain_core::nodes::{
+    AssertionTime, AssertionTimeBound, CreatedAt, Modality, ReferenceTime, Zone,
+};
 use brain_core::time::{Span, TimePoint, TimePrecision, ZoneOffset};
 use time::{Date, Month, PrimitiveDateTime, Time, UtcOffset};
 
@@ -13,7 +15,7 @@ impl FactTime {
         precision: Box<str>,
         anchor: Option<Box<str>>,
         quote: Option<(&str, Span)>,
-        created_at: Option<&CreatedAt>,
+        reference: Option<&ReferenceTime>,
         modality: Modality,
         durations: impl Iterator<Item = i128>,
     ) -> Result<Self, ComposeReason> {
@@ -45,7 +47,7 @@ impl FactTime {
         let zone = value
             .as_deref()
             .and_then(written_offset)
-            .or_else(|| created_at.and_then(created_offset))
+            .or_else(|| reference.and_then(|reference| created_offset(reference.at())))
             .map_or(Zone::Floating, Zone::Offset);
         let time = AssertionTime::new(
             quote.map(|(text, _)| text.into()),
@@ -93,8 +95,8 @@ impl FactTime {
                 }
             }
         }
-        if let Some(created_at) = created_at {
-            let origin = created_at.value();
+        if let Some(reference) = reference {
+            let origin = reference.at().value();
             let later = |endpoint: Endpoint| {
                 difference(endpoint.lower, origin).is_some_and(|delta| delta > 0)
             };
@@ -117,7 +119,7 @@ impl FactTime {
             }
         }
         let value = time
-            .with_explanation(precision, anchor)
+            .with_explanation(precision, anchor, reference.map(ReferenceTime::basis))
             .map_err(|_| ComposeReason::InvalidFactTime)?;
         Ok(Self { value })
     }

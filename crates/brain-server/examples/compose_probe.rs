@@ -915,6 +915,7 @@ mod probe {
             DerivationKey::new(store.memory, DerivationGeneration::new(1)?)?,
             SOURCE_REVISION,
             source_context,
+            brain_core::nodes::IngestedAt::from_commit_clock(0),
             Arc::clone(schema),
         )?;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -925,7 +926,7 @@ mod probe {
             let record_failure = |failure| call_failures.borrow_mut().push(failure);
             let input = ComposeInput::new(
                 &fixture.text,
-                attempt.source_context(),
+                brain_extractors::framework::assertion_stages::MemoryOrigin::of_attempt(&attempt),
                 &findings,
                 schema,
                 Instant::now() + window_timeout,

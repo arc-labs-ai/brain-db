@@ -194,6 +194,44 @@ pub struct SegmentSource {
     creator: Option<SourceIdentity>,
 }
 
+/// The clock a memory's relative and partial times resolve against.
+///
+/// - Email "Call me next Monday" with a sent time → `basis=said_at`.
+/// - Chat "Paid rent last month" with no source time → `basis=ingested_at`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ReferenceBasis {
+    /// The source's own creation time, from the covering segment or the memory.
+    ///
+    /// - Email "Call me next Monday" → `reference=message sent time`.
+    /// - Legal filing "Witness: I saw it yesterday" → `reference=testimony time`.
+    SaidAt,
+
+    /// Brain's acceptance time of the memory, used when the source states none.
+    ///
+    /// - Chat "Paid rent last month" → `reference=Brain commit time`.
+    /// - Sensor log "Valve stuck since Tuesday" → `reference=Brain commit time`.
+    IngestedAt,
+}
+
+/// The reference time that relative and partial expressions in a memory resolve against.
+///
+/// - Email "Call me next Monday" sent 2026-04-02 → `basis=said_at, at=2026-04-02`.
+/// - Chat "Paid rent last month" accepted 2026-12-16 → `basis=ingested_at, at=2026-12-16`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferenceTime {
+    /// Which clock supplied the reference.
+    ///
+    /// - Email "Call me next Monday" → `basis=said_at`.
+    /// - Chat "Paid rent last month" → `basis=ingested_at`.
+    basis: ReferenceBasis,
+
+    /// The reference point at its known precision and zone.
+    ///
+    /// - Email "Call me next Monday" → `at=2026-04-02T09:00+02:00, precision=minute`.
+    /// - Chat "Paid rent last month" → `at=instant(2026-12-16T10:00:00.000000123Z), precision=nanos`.
+    at: CreatedAt,
+}
+
 /// Brain's acceptance timestamp in Unix nanoseconds.
 ///
 /// - System event "Backup completed" → `ingested_at=Brain commit time`.

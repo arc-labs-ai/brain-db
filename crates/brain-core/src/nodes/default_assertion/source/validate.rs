@@ -5,8 +5,8 @@ use crate::time::{Span, SpanError, TimePoint, TimePrecision};
 
 use super::super::Zone;
 use super::{
-    Attachment, AudienceMember, CreatedAt, IngestedAt, SegmentSource, Source, SourceContext,
-    SourceContextParts,
+    Attachment, AudienceMember, CreatedAt, IngestedAt, ReferenceBasis, ReferenceTime,
+    SegmentSource, Source, SourceContext, SourceContextParts,
 };
 
 const MAX_IDENTIFIER_BYTES: usize = 256;
@@ -251,6 +251,63 @@ impl SegmentSource {
 
     fn covers(&self, citation: Span) -> bool {
         self.span.start() <= citation.start() && citation.end() <= self.span.end()
+    }
+}
+
+impl ReferenceTime {
+    /// The memory-wide reference: the source's `created_at`, else the ingestion time.
+    #[must_use]
+    pub fn of_memory(source: Option<&SourceContext>, ingested_at: IngestedAt) -> Self {
+        source
+            .and_then(SourceContext::created_at)
+            .map_or_else(|| Self::ingested(ingested_at), Self::said)
+    }
+
+    /// The reference for a cited span: the covering segments' shared `created_at`, else the
+    /// memory-wide reference. Covering segments that state different times give none.
+    #[must_use]
+    pub fn for_citation(
+        source: Option<&SourceContext>,
+        ingested_at: IngestedAt,
+        citation: Span,
+    ) -> Option<Self> {
+        let mut times = source
+            .into_iter()
+            .flat_map(SourceContext::segments)
+            .filter(|segment| segment.covers(citation))
+            .filter_map(SegmentSource::created_at);
+        match times.next() {
+            Some(time) => times.all(|other| other == time).then(|| Self::said(time)),
+            None => Some(Self::of_memory(source, ingested_at)),
+        }
+    }
+
+    fn said(at: &CreatedAt) -> Self {
+        Self {
+            basis: ReferenceBasis::SaidAt,
+            at: at.clone(),
+        }
+    }
+
+    fn ingested(ingested_at: IngestedAt) -> Self {
+        Self {
+            basis: ReferenceBasis::IngestedAt,
+            at: CreatedAt {
+                value: TimePoint::Instant(i128::from(ingested_at.unix_nanos())),
+                precision: TimePrecision::Nanos,
+                zone: None,
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn basis(&self) -> ReferenceBasis {
+        self.basis
+    }
+
+    #[must_use]
+    pub const fn at(&self) -> &CreatedAt {
+        &self.at
     }
 }
 

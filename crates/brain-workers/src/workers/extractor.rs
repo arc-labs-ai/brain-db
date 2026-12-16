@@ -91,7 +91,7 @@ use brain_extractors::classifier::ClassifierDetectionConfig;
 use brain_extractors::framework::assertion_stages::{
     extract_assertions_observed, ComposePort, ComposeStageLimits, ComposeWindowLimits,
     ComposeWindowsError, DetectInput, DetectLimits, DetectPort, ExtractionObservation,
-    ExtractionPlan, StageFuture, StageOutput,
+    ExtractionPlan, MemoryOrigin, StageFuture, StageOutput,
 };
 use brain_extractors::framework::extractor::BatchRowOutcome;
 use brain_extractors::{
@@ -2252,7 +2252,7 @@ async fn derive_space_attempt(
         detector,
         detect,
         composer,
-        attempt.source_context(),
+        MemoryOrigin::of_attempt(attempt),
         ExtractionPlan {
             compose: ComposeStageLimits {
                 max_document_bytes: brain_protocol::MAX_PAYLOAD_BYTES,
@@ -15197,7 +15197,14 @@ define kind audit_entry {
             )
             .unwrap();
             SpaceDerivationInput::new(
-                DerivationAttemptContext::new(key, write_lsn, None, Arc::new(schema)).unwrap(),
+                DerivationAttemptContext::new(
+                    key,
+                    write_lsn,
+                    None,
+                    brain_core::nodes::IngestedAt::from_commit_clock(0),
+                    Arc::new(schema),
+                )
+                .unwrap(),
                 text,
                 "acme".into(),
                 SessionId::from(3),

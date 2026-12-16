@@ -6,11 +6,7 @@ use brain_core::nodes::assertion_derivation::{
 };
 use brain_core::nodes::{
     Assertion, AssertionError, AssertionKind, AssertionParts, AssertionPredicate, AssertionTime,
-    AssertionTimeBound, AssertionTimeError, Attribution, AttributionAgent, AttributionBasis,
-    Circumstance, Citation, CitedValue, CreatedAt, Fallback, IngestedAt, Link, LinkKind, Modality,
-    Polarity, PredicateResolution, Quantity, QuantityParts, QuantitySpans, QuantityUnit,
-    QuantityValue, Recurrence, Role, SourceContext, SourceContextParts, StructuralSlot, Value,
-    ValueError, Zone,
+    AssertionTimeBound, AssertionTimeError, Attribution, AttributionAgent, AttributionBasis, Circumstance, Citation, CitedValue, CreatedAt, Fallback, IngestedAt, Link, LinkKind, Modality, Polarity, PredicateResolution, Quantity, QuantityParts, QuantitySpans, QuantityUnit, QuantityValue, Recurrence, ReferenceBasis, ReferenceTime, Role, SegmentSource, SourceContext, SourceContextParts, StructuralSlot, Value, ValueError, Zone,
 };
 use brain_core::time::{
     resolve, resolve_absolute, resolve_in_calendar, Alignment, AnchorFailure, Bound, CivilDateTime,
@@ -1670,4 +1666,128 @@ fn undated_clock_times_keep_a_time_of_day_value_in_any_domain() {
         ),
         None
     );
+}
+
+fn said(seconds: i128) -> CreatedAt {
+    CreatedAt::new(
+        utc(seconds),
+        TimePrecision::Minute,
+        Some(Zone::Offset(ZoneOffset::UTC)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn reference_time_is_the_said_at_else_the_recorded_ingestion_time() {
+    const INGESTED: u64 = 1_797_415_200_000_000_123;
+    let ingested = IngestedAt::from_commit_clock(INGESTED);
+    // Personal chat with no source time: every citation resolves against ingestion.
+    let chat = "I paid the rent last month.";
+    for source in [
+        None,
+        Some(SourceContext::new(source_parts(), chat).unwrap()),
+    ] {
+        let whole = ReferenceTime::of_memory(source.as_ref(), ingested);
+        let cited =
+            ReferenceTime::for_citation(source.as_ref(), ingested, citation(chat, "last month"))
+                .unwrap();
+        for reference in [whole, cited] {
+            assert_eq!(reference.basis(), ReferenceBasis::IngestedAt);
+            assert_eq!(
+                reference.at().value(),
+                TimePoint::Instant(i128::from(INGESTED))
+            );
+            assert_eq!(reference.at().precision(), TimePrecision::Nanos);
+            assert_eq!(reference.at().zone(), None);
+        }
+    }
+
+    // Email with a sent time: the said-at wins over ingestion.
+    let email = "Call me next Monday.";
+    let sent = said(1_775_120_400);
+    let source = SourceContext::new(
+        SourceContextParts {
+            created_at: Some(sent.clone()),
+            ..source_parts()
+        },
+        email,
+    )
+    .unwrap();
+    let reference =
+        ReferenceTime::for_citation(Some(&source), ingested, citation(email, "next Monday"))
+            .unwrap();
+    assert_eq!(reference.basis(), ReferenceBasis::SaidAt);
+    assert_eq!(reference.at(), &sent);
+}
+
+#[test]
+fn a_segment_said_at_governs_its_citations_and_conflicting_segments_give_no_reference() {
+    let ingested = IngestedAt::from_commit_clock(1_797_415_200_000_000_000);
+    // Legal filing quoting two testimonies taken on different days, with no filing time.
+    let text = "Witness A: I saw it since Tuesday. Witness B: I left on Friday.";
+    let first = citation(text, "Witness A: I saw it since Tuesday.");
+    let second = citation(text, "Witness B: I left on Friday.");
+    let whole = Span::new(0, u32::try_from(text.len()).unwrap()).unwrap();
+    let filing = |segments| {
+        SourceContext::new(
+            SourceContextParts {
+                segments,
+                ..source_parts()
+            },
+            text,
+        )
+        .unwrap()
+    };
+    let source = filing(vec![
+        SegmentSource::new(first, Some(said(1_775_120_400)), None),
+        SegmentSource::new(second, Some(said(1_775_206_800)), None),
+    ]);
+    let reference = |source: &SourceContext, quote| {
+        ReferenceTime::for_citation(Some(source), ingested, citation(text, quote))
+    };
+    let inside = reference(&source, "since Tuesday").unwrap();
+    assert_eq!(inside.basis(), ReferenceBasis::SaidAt);
+    assert_eq!(inside.at(), &said(1_775_120_400));
+    assert_eq!(
+        reference(&source, "on Friday").unwrap().at(),
+        &said(1_775_206_800)
+    );
+    let outside = ReferenceTime::for_citation(Some(&source), ingested, whole).unwrap();
+    assert_eq!(outside.basis(), ReferenceBasis::IngestedAt);
+
+    let nested = filing(vec![
+        SegmentSource::new(first, Some(said(1_775_120_400)), None),
+        SegmentSource::new(whole, Some(said(1_775_293_200)), None),
+    ]);
+    assert_eq!(reference(&nested, "since Tuesday"), None);
+    assert_eq!(
+        reference(&nested, "on Friday").unwrap().at(),
+        &said(1_775_293_200)
+    );
+}
+
+#[test]
+fn time_explanation_records_the_reference_basis() {
+    // Sensor log and clinical note: the explanation names the clock the time resolved against.
+    for basis in [ReferenceBasis::IngestedAt, ReferenceBasis::SaidAt] {
+        let time = AssertionTime::new(
+            Some("since Tuesday".into()),
+            None,
+            Some("2026-12-15/..".into()),
+            TimePrecision::Day,
+            Zone::Offset(ZoneOffset::UTC),
+            false,
+            None,
+        )
+        .unwrap()
+        .with_explanation(
+            "day".into(),
+            Some("since the prior Tuesday".into()),
+            Some(basis),
+        )
+        .unwrap();
+        let explanation = time.explanation().unwrap();
+        assert_eq!(explanation.reference, Some(basis));
+        assert_eq!(explanation.precision, "day");
+    }
 }
