@@ -376,6 +376,7 @@ impl ResidentSpaceUse {
                 .flat_map(SpeakerCue::aliases)
                 .map(|name| (name, true)),
         );
+        let mut probed = Vec::new();
         for (term, speaker) in probes {
             lookup()?;
             let digest = key.as_ref().map(|key| {
@@ -390,26 +391,42 @@ impl ResidentSpaceUse {
                 .map(|digest| postings.term_postings(digest))
                 .transpose()
                 .map_err(ResidentSpaceRecordsError::from)?;
-            let idf = if speaker {
-                0.0
+            let df = if speaker {
+                None
             } else {
                 let df = term_postings
                     .as_ref()
                     .map_or(0, |postings| postings.document_frequency());
-                let df = match &overlay_corpus {
+                Some(match &overlay_corpus {
                     Some(view) => view
                         .document_frequency(term, digest.as_ref(), df)
                         .map_err(ResidentSpaceRecordsError::from)?,
                     None => df,
-                };
-                let idf = stats
-                    .inverse_document_frequency(df)
-                    .map_err(ResidentSpaceRecordsError::from)?;
-                if overlay.is_some() {
-                    overlay_terms.insert(term, idf);
-                }
-                idf
+                })
             };
+            probed.push((term, df, term_postings));
+        }
+        // When the cue holds a term that tells the space's memories apart, a
+        // cue term found in half of them or more adds no evidence and is not
+        // matched.
+        let discriminating = probed
+            .iter()
+            .any(|(_, df, _)| df.is_some_and(|df| stats.discriminates(df)));
+        for (term, df, term_postings) in probed {
+            let idf = match df {
+                None => 0.0,
+                Some(df) if discriminating && !stats.discriminates(df) => continue,
+                Some(df) => {
+                    let idf = stats
+                        .inverse_document_frequency(df)
+                        .map_err(ResidentSpaceRecordsError::from)?;
+                    if overlay.is_some() {
+                        overlay_terms.insert(term, idf);
+                    }
+                    idf
+                }
+            };
+            let speaker = df.is_none();
             let Some(term_postings) = term_postings else {
                 continue;
             };

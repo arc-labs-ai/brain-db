@@ -176,7 +176,13 @@ fn project_row<'a>(
     let mut mentions = Vec::new();
     let mut mention = |entity, role: Option<StructuralSlot>, citation| {
         let (provenance, text) = match citation {
-            Citation::Span(span) => (MentionCitation::Span(span), cited_text(span, input.text())?),
+            Citation::Span(span) => (
+                MentionCitation::Span(span),
+                match candidate.mention_name(span) {
+                    Some(name) => name,
+                    None => cited_text(span, input.text())?,
+                },
+            ),
             Citation::Creator => (
                 MentionCitation::Creator,
                 input
