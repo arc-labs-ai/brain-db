@@ -68,7 +68,10 @@ use crate::space_forget_cascade::{
 use crate::space_history::{
     append_history, HistoryChange, HistoryEvent, HistoryEvidence, HistoryStoreError,
 };
-use crate::space_related::{set_related_membership, RelatedAnchor, RelatedIndexError};
+use crate::space_related::{
+    refresh_relation_pair_membership, set_related_membership, RelatedAnchor, RelatedIndexError,
+    RelatedPairError,
+};
 use crate::space_schema::{
     SchemaRebuildError, SchemaRebuildState, SchemaRebuildTicket, SchemaTicketOutcome,
 };
@@ -110,6 +113,7 @@ mod batch;
 mod documents;
 mod hype;
 mod hype_graph;
+mod memory_links;
 mod receipts;
 mod requeue;
 mod restatement;
@@ -310,6 +314,8 @@ pub enum SpaceDerivationError {
     StatementVectors(#[source] crate::SpaceEntityVectorsError),
     #[error("edge operation: {0}")]
     Edge(#[from] EdgeOpError),
+    #[error("memory link: {0}")]
+    Links(#[from] crate::tables::edge::ScopedEdgeError),
     #[error("redb table: {0}")]
     Table(#[from] redb::TableError),
     #[error("redb storage: {0}")]
@@ -2096,6 +2102,19 @@ pub fn related_error(error: RelatedIndexError) -> SpaceDerivationError {
     }
 }
 
+/// Refreshes `memory`'s membership in the relation-pair group of `relation`.
+pub fn refresh_relation_pair(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    relation: [u8; 16],
+) -> Result<(), SpaceDerivationError> {
+    refresh_relation_pair_membership(txn, scope, memory, relation).map_err(|error| match error {
+        RelatedPairError::Index(error) => related_error(error),
+        RelatedPairError::Edge(error) => error.into(),
+    })
+}
+
 /// Related-memory strength of a confidence in thousandths.
 fn confidence_strength(confidence: f32) -> u32 {
     (confidence * 1_000.0).round() as u32
@@ -2178,14 +2197,7 @@ fn record_published_assertions(
             continue;
         }
         history.record(memory, change, Some(memory));
-        set_related_membership(
-            txn,
-            scope,
-            RelatedAnchor::Relation(u128::from_be_bytes(before.id)),
-            memory,
-            None,
-        )
-        .map_err(related_error)?;
+        refresh_relation_pair(txn, scope, memory, before.id)?;
     }
     let mentioned: HashSet<EntityId> = rows.entities.iter().copied().collect();
     for entity in previous
@@ -2213,12 +2225,13 @@ fn record_published_assertions(
         .map_err(related_error)?;
     }
     for relation in &rows.relations {
-        let confidence = txn
+        if txn
             .open_table(RELATION_METADATA_TABLE)?
             .get(&relation.to_bytes())?
-            .ok_or(RelationOpError::NotFound(*relation))?
-            .value()
-            .confidence;
+            .is_none()
+        {
+            return Err(RelationOpError::NotFound(*relation).into());
+        }
         if !evidenced_before.contains(relation) {
             history.record(
                 memory,
@@ -2226,33 +2239,31 @@ fn record_published_assertions(
                 Some(memory),
             );
         }
-        set_related_membership(
-            txn,
-            scope,
-            RelatedAnchor::Relation(u128::from_be_bytes(relation.to_bytes())),
-            memory,
-            Some(confidence_strength(confidence)),
-        )
-        .map_err(related_error)?;
+        refresh_relation_pair(txn, scope, memory, relation.to_bytes())?;
     }
     Ok(())
 }
 
 /// Records a relation `predecessor` superseded by a new one: each memory that
-/// evidenced it logs the supersession and leaves the relation's related group.
+/// evidenced it logs the supersession and leaves the relation's related group,
+/// and `newer`, the memory whose relation superseded it, supersedes it.
 fn record_relation_supersession(
     txn: &WriteTransaction,
     scope: RowScope,
     predecessor: RelationPredecessor,
     history: &mut DerivationHistory,
+    newer: Option<(MemoryId, &mut memory_links::Supersessions)>,
 ) -> Result<(), SpaceDerivationError> {
     let (before, evidence) = predecessor.into_parts();
-    let anchor = RelatedAnchor::Relation(u128::from_be_bytes(before.id));
     let mut seen = HashSet::new();
+    let mut newer = newer;
     for memory in evidence.into_iter().map(MemoryId::from_be_bytes) {
         if seen.insert(memory) {
             history.record(memory, HistoryChange::RelationSuperseded(before), None);
-            set_related_membership(txn, scope, anchor, memory, None).map_err(related_error)?;
+            refresh_relation_pair(txn, scope, memory, before.id)?;
+            if let Some((by, supersessions)) = newer.as_mut() {
+                supersessions.record(*by, memory);
+            }
         }
     }
     Ok(())
@@ -2482,6 +2493,14 @@ fn apply_space_derivation_member(
                     set.rows.key().memory_id(),
                     &published,
                     &mut history,
+                )?;
+                memory_links::publish_memory_links(
+                    txn,
+                    derivation.identity,
+                    scope,
+                    set.rows.key().memory_id(),
+                    &published,
+                    derivation.derived_at_unix_nanos,
                 )?;
                 published.history = history;
                 rows = published;
@@ -2959,6 +2978,7 @@ struct GraphRows {
     documents: Vec<SpaceStatementDocument>,
     counts: DerivedCounts,
     search_documents: Vec<DerivedSearchDocument>,
+    supersessions: memory_links::Supersessions,
 }
 
 /// What a re-derivation withdrew from its source's previous assertion set,
@@ -3113,20 +3133,13 @@ fn apply_graph(
                 at,
             )?;
             if let (true, Some(predecessor)) = (commit, predecessor) {
-                record_relation_supersession(txn, scope, predecessor, &mut rows.history)?;
+                record_relation_supersession(txn, scope, predecessor, &mut rows.history, None)?;
             }
             if commit {
                 for &memory in &relation.evidence {
                     rows.history
                         .record(memory, HistoryChange::RelationAdded(id.to_bytes()), None);
-                    set_related_membership(
-                        txn,
-                        scope,
-                        RelatedAnchor::Relation(u128::from_be_bytes(id.to_bytes())),
-                        memory,
-                        Some(confidence_strength(relation.confidence)),
-                    )
-                    .map_err(related_error)?;
+                    refresh_relation_pair(txn, scope, memory, id.to_bytes())?;
                 }
             }
             let from_name = entity_name(txn, keys, from)?.unwrap_or_default();
@@ -3532,7 +3545,15 @@ fn apply_prepared_assertion_set(
                 }
             };
             let stored = ending.stored_id(statement.id);
-            record_cell_ending(txn, scope, memory, stored, &ending, &mut rows.history)?;
+            record_cell_ending(
+                txn,
+                scope,
+                memory,
+                stored,
+                &ending,
+                &mut rows.history,
+                &mut rows.supersessions,
+            )?;
             fact_id = Some(stored);
             AssertionProjection::Statement(stored).record(txn, memory, posting_time, at)?;
             rows.statements.push(stored);
@@ -3658,7 +3679,13 @@ fn apply_prepared_assertion_set(
                 at,
             )?;
             if let Some(predecessor) = predecessor {
-                record_relation_supersession(txn, scope, predecessor, &mut rows.history)?;
+                record_relation_supersession(
+                    txn,
+                    scope,
+                    predecessor,
+                    &mut rows.history,
+                    Some((memory, &mut rows.supersessions)),
+                )?;
             }
             projections.record_relation(txn, id, relation)?;
             AssertionProjection::Relation(relation).record(txn, memory, posting_time, at)?;
@@ -3838,6 +3865,7 @@ fn record_cell_ending(
     stored: StatementId,
     ending: &crate::statement::CellEnding,
     history: &mut DerivationHistory,
+    supersessions: &mut memory_links::Supersessions,
 ) -> Result<(), SpaceDerivationError> {
     use crate::statement::CellEnding;
     let evidence = |id: StatementId| -> Result<Vec<MemoryId>, SpaceDerivationError> {
@@ -3866,15 +3894,24 @@ fn record_cell_ending(
                             HistoryChange::FactSuperseded(old.to_bytes()),
                             Some(memory),
                         );
+                        supersessions.record(memory, evidenced);
                     }
                 }
             }
         }
         CellEnding::Lost { winner } => {
-            let by = evidence(*winner)?
+            let winners: Vec<MemoryId> = evidence(*winner)?
                 .into_iter()
-                .find(|evidenced| *evidenced != memory);
-            history.record(memory, HistoryChange::FactSuperseded(stored.to_bytes()), by);
+                .filter(|evidenced| *evidenced != memory)
+                .collect();
+            for &newer in &winners {
+                supersessions.record(newer, memory);
+            }
+            history.record(
+                memory,
+                HistoryChange::FactSuperseded(stored.to_bytes()),
+                winners.first().copied(),
+            );
         }
         CellEnding::Admitted | CellEnding::Folded { .. } | CellEnding::Contested { .. } => {}
     }
@@ -8226,6 +8263,7 @@ mod tests {
     mod corrections;
     mod described_subjects;
     mod liveness;
+    mod memory_links;
     mod naming;
     mod supersession;
 }

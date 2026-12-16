@@ -1162,3 +1162,143 @@ fn names_compose_marks_ground_inside_longer_phrases_with_their_referent_label() 
     );
     assert_eq!(output.names().len(), 4);
 }
+
+/// Grounds one composed fact whose roles are `roles` over `text`, written by
+/// `creator` when there is one, and renders each role as `Slot=detected`,
+/// `Slot#named`, `Slot@Creator` for the memory's creator, or `Slot:'literal'`.
+fn ground_roles(text: &str, creator: Option<&str>, roles: Value, detected: &[&str]) -> Vec<String> {
+    use brain_core::nodes::assertion_derivation::CandidateSourceRole;
+    use brain_core::nodes::source_context::SourceIdentity;
+    use brain_core::nodes::{SourceContext, SourceContextParts};
+
+    let schema = schema();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let source = creator.map(|creator| {
+        SourceContext::new(
+            SourceContextParts {
+                created_at: None,
+                creator: Some(SourceIdentity::new(creator.into()).unwrap()),
+                submitter: None,
+                audience: Vec::new(),
+                source: None,
+                attachments: Vec::new(),
+                lang: None,
+                region: None,
+                segments: Vec::new(),
+            },
+            text,
+        )
+        .unwrap()
+    });
+    let findings = DetectInput {
+        memory_id: MemoryId::NULL,
+        text,
+        schema: &schema,
+        deadline,
+        limits: DetectLimits {
+            max_group_windows: 1,
+            max_findings: 8,
+        },
+    }
+    .complete(
+        detected
+            .iter()
+            .map(|found| {
+                let start = text.find(found).unwrap() as u32;
+                DetectedMatch {
+                    label: DetectionLabelId(0),
+                    span: Span::new(start, start + found.len() as u32).unwrap(),
+                    score: 0.9,
+                }
+            })
+            .collect(),
+    )
+    .unwrap();
+    let input = ComposeInput::new(
+        text,
+        MemoryOrigin {
+            source: source.as_ref(),
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+        },
+        &findings,
+        &schema,
+        deadline,
+        ComposeStageLimits {
+            max_document_bytes: 8192,
+            candidates: ComposeLimits {
+                max_candidates: 16,
+                max_roles: 32,
+            },
+        },
+    )
+    .unwrap();
+    let mut composed = fact(text, "unused");
+    composed["roles"] = roles;
+    let mut rows = composition::decode(input, &json!({"assertions": [composed]}).to_string())
+        .unwrap()
+        .into_value()
+        .into_candidates()
+        .into_vec();
+    ground::bind(&input, findings.value(), &[], &mut rows, 32);
+    let CandidateOutcome::Decoded(candidate) = &rows[0].outcome else {
+        panic!("{rows:?}");
+    };
+    candidate
+        .parts()
+        .roles
+        .iter()
+        .map(|role| match role.value() {
+            CandidateSlot::Entity(entity) => match entity.reference {
+                CandidateEntityRef::Finding(id) => {
+                    let span = findings.value().get(id).unwrap().span;
+                    format!("{:?}={}", role.slot(), span.slice(text).unwrap())
+                }
+                CandidateEntityRef::Named(_) => {
+                    format!("{:?}#{}", role.slot(), entity.resolved_name().unwrap())
+                }
+                CandidateEntityRef::Source(CandidateSourceRole::Creator) => {
+                    format!("{:?}@Creator", role.slot())
+                }
+                CandidateEntityRef::Source(other) => format!("{:?}@{other:?}", role.slot()),
+            },
+            CandidateSlot::Literal { text, .. } => format!("{:?}:'{text}'", role.slot()),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_first_person_kin_role_named_as_the_creator_binds_to_the_creator_in_any_domain() {
+    for (text, creator, kin, first_person) in [
+        ("My sister Leah moved to Denver.", "Ana", "Leah", "My"),
+        (
+            "My manager Tom approved the deploy.",
+            "Priya Nair",
+            "Tom",
+            "My",
+        ),
+        ("मेरी बहन लीला दिल्ली गई।", "अना", "लीला", "मेरी"),
+    ] {
+        let roles = json!([
+            {"role": "subject", "quote": kin, "name": kin},
+            {"role": "object", "quote": first_person, "name": creator},
+        ]);
+        assert_eq!(
+            ground_roles(text, Some(creator), roles, &[kin]),
+            [format!("Subject={kin}"), "Object@Creator".to_owned()],
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_first_person_role_without_a_creator_stays_an_unbound_literal() {
+    let roles = json!([
+        {"role": "subject", "quote": "Leah", "name": "Leah"},
+        {"role": "object", "quote": "My"},
+    ]);
+    assert_eq!(
+        ground_roles("My sister Leah moved to Denver.", None, roles, &["Leah"]),
+        ["Subject=Leah", "Object:'My'"]
+    );
+}

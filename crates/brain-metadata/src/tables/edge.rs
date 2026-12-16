@@ -60,7 +60,7 @@ use redb::{
 };
 
 use crate::space_history::HistoryLinkState;
-use crate::space_related::set_edge_contradiction;
+use crate::space_related::set_edge_related_link;
 
 use super::memory_counts::{
     adjust_inspect_link_count, apply_memory_count_delta, purge_inspect_link_counts,
@@ -161,7 +161,10 @@ pub mod derived_by {
     /// ExtractorWorker — writes `Mentions` edges from a memory to each
     /// entity its text resolved to.
     pub const EXTRACTOR_WORKER: u8 = 5;
-    // 6..=255 reserved for future workers.
+    /// Assertion publication — writes the `Supersedes` and thread
+    /// `FollowedBy` edges a memory's published facts imply.
+    pub const ASSERTION_LINKS: u8 = 6;
+    // 7..=255 reserved for future workers.
 }
 
 // ---------------------------------------------------------------------------
@@ -658,7 +661,7 @@ impl<'txn> ScopedEdgeWriter<'txn> {
         for pair in link_key_pairs(from, kind, to, disambiguator) {
             self.set_inspect_link(pair.forward, active.then_some(data))?;
         }
-        set_edge_contradiction(
+        set_edge_related_link(
             self.txn,
             self.scope,
             from,
@@ -723,7 +726,7 @@ impl<'txn> ScopedEdgeWriter<'txn> {
             },
             capture,
         )?;
-        set_edge_contradiction(self.txn, self.scope, from, kind, to, disambiguator, None)?;
+        set_edge_related_link(self.txn, self.scope, from, kind, to, disambiguator, None)?;
         Ok(before)
     }
 
@@ -731,7 +734,7 @@ impl<'txn> ScopedEdgeWriter<'txn> {
     pub fn count_removed_row(&self, key: EdgeKey) -> Result<(), ScopedEdgeError> {
         self.apply_count_delta(key, -1)?;
         self.set_inspect_link(key, None)?;
-        set_edge_contradiction(
+        set_edge_related_link(
             self.txn,
             self.scope,
             key.from,
@@ -1009,7 +1012,7 @@ fn range_scan(
 // Memory-only edge convenience.
 // ---------------------------------------------------------------------------
 
-const BUILTIN_LINK_KINDS: [EdgeKind; 8] = [
+const BUILTIN_LINK_KINDS: [EdgeKind; 9] = [
     EdgeKind::Caused,
     EdgeKind::FollowedBy,
     EdgeKind::DerivedFrom,
@@ -1018,6 +1021,7 @@ const BUILTIN_LINK_KINDS: [EdgeKind; 8] = [
     EdgeKind::Supports,
     EdgeKind::References,
     EdgeKind::PartOf,
+    EdgeKind::Supersedes,
 ];
 
 const _: () = {
@@ -1031,6 +1035,7 @@ const _: () = {
             EdgeKind::Supports => 5,
             EdgeKind::References => 6,
             EdgeKind::PartOf => 7,
+            EdgeKind::Supersedes => 8,
         }
     }
 

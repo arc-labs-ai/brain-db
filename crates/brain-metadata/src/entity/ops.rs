@@ -1668,6 +1668,95 @@ pub fn entity_resolve_scored(
     Ok(out)
 }
 
+/// What a short form names among a scope's live entities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShortFormMatch {
+    /// No live entity's name or alias extends the short form.
+    None,
+    /// Exactly one live entity's name or alias extends it.
+    Unique(EntityId),
+    /// Several do, in ascending id order; the short form names none of them.
+    Ambiguous(Vec<EntityId>),
+}
+
+/// The most entities an ambiguous short form lists.
+pub const SHORT_FORM_CANDIDATES_MAX: usize = 8;
+
+/// Resolve a short form of a name — "Acme" for "Acme Corp", "Maria" for
+/// "Maria Chen" — among the live entities of `scope`, of `entity_type` or of
+/// every indexed type when `None`.
+///
+/// A surface is a short form of a spelling when its whitespace-separated
+/// tokens, after the Unicode and case fold every name tag uses, are a strict
+/// subset of the spelling's tokens. Every token counts; none is dropped. The
+/// spellings compared are each candidate's canonical name and aliases, and
+/// candidates come from the bounded trigram index, which holds every
+/// spelling whose trigrams cover the surface's. Merged entities count as their
+/// survivor. A surface naming one entity's spelling exactly is not a short
+/// form; callers resolve exact names first.
+pub fn entity_resolve_short_form(
+    rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_type: Option<EntityTypeId>,
+    surface: &str,
+) -> Result<ShortFormMatch, EntityOpError> {
+    use crate::entity::trigram::candidates_for_query;
+
+    let normalized = normalize_name(surface);
+    let tokens: HashSet<&str> = normalized.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Ok(ShortFormMatch::None);
+    }
+    let extends = |spelling: &str| {
+        let spelling = normalize_name(spelling);
+        let theirs: HashSet<&str> = spelling.split_whitespace().collect();
+        tokens.len() < theirs.len() && tokens.iter().all(|token| theirs.contains(token))
+    };
+    let type_ids = match entity_type {
+        Some(id) => vec![id.raw()],
+        None => indexed_type_ids(rtxn)?,
+    };
+    let mut scanned = HashSet::new();
+    let mut matched = std::collections::BTreeSet::new();
+    for tid in type_ids {
+        for candidate in candidates_for_query(rtxn, scope, EntityTypeId::from(tid), &normalized)? {
+            if !scanned.insert(candidate) {
+                continue;
+            }
+            let Some(entity) = entity_get(rtxn, keys, candidate)? else {
+                continue;
+            };
+            let named = entity
+                .canonical_name
+                .as_deref()
+                .into_iter()
+                .chain(entity.aliases.iter().map(String::as_str))
+                .any(extends);
+            if !named {
+                continue;
+            }
+            match resolve_survivor(rtxn, keys, candidate) {
+                Ok(survivor) => {
+                    matched.insert(survivor);
+                }
+                Err(EntityOpError::NotFound(_) | EntityOpError::Tombstoned(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(match matched.len() {
+        0 => ShortFormMatch::None,
+        1 => ShortFormMatch::Unique(*matched.first().expect("one match")),
+        _ => ShortFormMatch::Ambiguous(
+            matched
+                .into_iter()
+                .take(SHORT_FORM_CANDIDATES_MAX)
+                .collect(),
+        ),
+    })
+}
+
 /// Wtxn-capable mirror of [`entity_resolve_canonical_all_types`]. Exact
 /// tag match across every registered entity type, evaluated inside an
 /// open write transaction. Used by the extractor's coined-subject path to

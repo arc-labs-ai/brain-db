@@ -1419,7 +1419,7 @@
     "name": "resp_memory_related",
     "opcode": "0x00B6",
     "kind": "response",
-    "payload_len": 756
+    "payload_len": 770
   },
   {
     "name": "req_memory_supersede",

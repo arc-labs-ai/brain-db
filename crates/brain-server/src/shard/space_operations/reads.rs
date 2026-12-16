@@ -877,7 +877,7 @@ mod tests {
         let first_group = &related.groups[0];
         assert_eq!(first_group.count, 2);
         assert_eq!(first_group.items[0].memory.memory_id, peer.raw());
-        assert_eq!(first_group.items[0].via, Some(42_u128.to_be_bytes()));
+        assert_eq!(first_group.items[0].via, [42_u128.to_be_bytes()]);
         let next_group = view
             .related(related_request(group, first_group.next_cursor.clone()))
             .unwrap();

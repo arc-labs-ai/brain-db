@@ -2224,7 +2224,11 @@ fn derivation_refusal(
         | SpaceDerivationError::Edge(
             brain_metadata::tables::edge::EdgeOpError::Storage(_)
             | brain_metadata::tables::edge::EdgeOpError::Table(_),
-        ) => MetadataSinkError::Transient(detail),
+        )
+        | SpaceDerivationError::Links(brain_metadata::tables::edge::ScopedEdgeError::Edge(
+            brain_metadata::tables::edge::EdgeOpError::Storage(_)
+            | brain_metadata::tables::edge::EdgeOpError::Table(_),
+        )) => MetadataSinkError::Transient(detail),
         SpaceDerivationError::Seal(
             MentionKeyError::NoSubjectKey
             | MentionKeyError::NoSpaceKey
@@ -2234,6 +2238,7 @@ fn derivation_refusal(
         | SpaceDerivationError::Invalid(_)
         | SpaceDerivationError::MissingLsn => MetadataSinkError::ScopeMismatch(detail),
         SpaceDerivationError::Seal(_)
+        | SpaceDerivationError::Links(_)
         | SpaceDerivationError::Corruption(_)
         | SpaceDerivationError::Settlement(_)
         | SpaceDerivationError::StatementVectors(_)

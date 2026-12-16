@@ -7,7 +7,8 @@ use std::ops::Bound::{Excluded, Included};
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
-use crate::tables::edge::{origin, EdgeData, EdgeOpError};
+use crate::tables::edge::{origin, range_bounds, EdgeData, EdgeKey, EdgeOpError, EDGES_TABLE};
+use crate::tables::relation::RELATION_METADATA_TABLE;
 use crate::tables::scope::RowScope;
 
 type Prefix = (u32, [u8; 16], u8, u128);
@@ -103,23 +104,42 @@ impl RelatedGroup {
         )
     }
 
-    fn via(self, value: u128) -> Option<u128> {
-        matches!(self, Self::SharedEntity | Self::SharedRelation).then_some(value)
+    /// Whether an item names the anchors it shares with the owner.
+    fn shows_via(self) -> bool {
+        matches!(self, Self::SharedEntity | Self::SharedRelation)
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RelatedAnchor {
     Entity(u128),
-    Relation(u128),
+    /// Two entities joined by one relation type, whatever wording each
+    /// memory's relation carries; see [`RelatedAnchor::relation_pair`].
+    RelationPair(u128),
     Exchange(u128),
 }
 
 impl RelatedAnchor {
+    /// The anchor of every relation of `relation_type` from `from` to `to`:
+    /// memories whose facts back a relation between the same two entities
+    /// under the same type share it.
+    #[must_use]
+    pub fn relation_pair(from: [u8; 16], relation_type: u32, to: [u8; 16]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"brain:related-relation-pair");
+        hasher.update(&from);
+        hasher.update(&relation_type.to_be_bytes());
+        hasher.update(&to);
+        let digest = hasher.finalize();
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest.as_bytes()[..16]);
+        Self::RelationPair(u128::from_be_bytes(id))
+    }
+
     fn parts(self) -> (RelatedGroup, u128) {
         match self {
             Self::Entity(id) => (RelatedGroup::SharedEntity, id),
-            Self::Relation(id) => (RelatedGroup::SharedRelation, id),
+            Self::RelationPair(id) => (RelatedGroup::SharedRelation, id),
             Self::Exchange(id) => (RelatedGroup::SameExchange, id),
         }
     }
@@ -299,8 +319,87 @@ pub fn set_related_link(
 
 const LINKS: TableDefinition<LinkKey, u32> = TableDefinition::new("__related_links");
 
-/// Projects an explicit contradiction edge into the two related views.
-pub fn set_edge_contradiction(
+/// Sets `memory`'s membership in the relation-pair group that `relation`
+/// belongs to: the strongest confidence, in thousandths, among the current
+/// relations of that pair the memory evidences, or no membership when it
+/// evidences none. A relation row that is gone, or joins a non-entity
+/// endpoint, changes nothing.
+pub fn refresh_relation_pair_membership(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    relation: [u8; 16],
+) -> Result<(), RelatedPairError> {
+    let sidecar = txn.open_table(RELATION_METADATA_TABLE)?;
+    let Some(row) = sidecar.get(&relation)?.map(|row| row.value()) else {
+        return Ok(());
+    };
+    let Some((from, to)) = row.entity_endpoints() else {
+        return Ok(());
+    };
+    let relation_type = brain_core::RelationTypeId::from(row.relation_type_id);
+    let (anchor, target) = (NodeRef::Entity(from), NodeRef::Entity(to));
+    let (low, high) = range_bounds(anchor, Some(EdgeKindRef::Typed(relation_type)));
+    let witness = memory.to_be_bytes();
+    let mut strength = None;
+    let edges = txn.open_table(EDGES_TABLE)?;
+    for entry in edges.range(low.as_slice()..=high.as_slice())? {
+        let (key, _) = entry?;
+        let key = EdgeKey::decode(key.value())?;
+        if key.from != anchor || key.to != target {
+            continue;
+        }
+        let Some(candidate) = sidecar.get(&key.disambiguator)?.map(|row| row.value()) else {
+            continue;
+        };
+        if scope.owns(candidate.namespace_id, candidate.space_id_bytes)
+            && candidate.is_current()
+            && candidate.evidence_inline.contains(&witness)
+        {
+            let confidence = (candidate.confidence * 1_000.0).round() as u32;
+            strength = strength.max(Some(confidence));
+        }
+    }
+    drop((edges, sidecar));
+    set_related_membership(
+        txn,
+        scope,
+        RelatedAnchor::relation_pair(from.to_bytes(), row.relation_type_id, to.to_bytes()),
+        memory,
+        strength,
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RelatedPairError {
+    #[error(transparent)]
+    Index(#[from] RelatedIndexError),
+    #[error(transparent)]
+    Edge(#[from] EdgeOpError),
+}
+
+impl From<redb::TableError> for RelatedPairError {
+    fn from(error: redb::TableError) -> Self {
+        Self::Index(error.into())
+    }
+}
+
+impl From<redb::StorageError> for RelatedPairError {
+    fn from(error: redb::StorageError) -> Self {
+        Self::Index(error.into())
+    }
+}
+
+impl From<crate::tables::edge::EdgeKeyError> for RelatedPairError {
+    fn from(error: crate::tables::edge::EdgeKeyError) -> Self {
+        Self::Edge(error.into())
+    }
+}
+
+/// Projects a memory edge that relates two memories into their related
+/// views: an explicit contradiction, and a supersession of any origin.
+pub fn set_edge_related_link(
     txn: &WriteTransaction,
     scope: RowScope,
     from: NodeRef,
@@ -309,21 +408,24 @@ pub fn set_edge_contradiction(
     disambiguator: [u8; 16],
     data: Option<&EdgeData>,
 ) -> Result<(), EdgeOpError> {
-    let (
-        NodeRef::Memory(source),
-        EdgeKindRef::Builtin(EdgeKind::Contradicts),
-        NodeRef::Memory(target),
-    ) = (from, kind, to)
+    let (NodeRef::Memory(source), EdgeKindRef::Builtin(kind), NodeRef::Memory(target)) =
+        (from, kind, to)
     else {
         return Ok(());
     };
-    let strength = data
-        .filter(|edge| edge.origin == origin::EXPLICIT)
-        .map(|edge| edge.weight.abs().to_bits());
+    let (link, data) = match kind {
+        EdgeKind::Contradicts => (
+            RelatedLink::Contradicts,
+            data.filter(|edge| edge.origin == origin::EXPLICIT),
+        ),
+        EdgeKind::Supersedes => (RelatedLink::Supersedes, data),
+        _ => return Ok(()),
+    };
+    let strength = data.map(|edge| edge.weight.abs().to_bits());
     set_related_link(
         txn,
         scope,
-        RelatedLink::Contradicts,
+        link,
         source,
         target,
         u128::from_be_bytes(disambiguator),
@@ -356,15 +458,24 @@ impl RelatedCursor {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// One related memory, listed once per group, with every evidence id the
+/// owner shares with it in that group (empty for link groups).
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelatedCandidate {
     pub memory: MemoryId,
-    pub via: Option<u128>,
+    pub via: Vec<u128>,
 }
+
+/// The most evidence pairs a shared group's distinct-memory count reads. A
+/// larger group reports its pair count as an upper bound.
+pub const RELATED_COUNT_SCAN: u64 = 1_024;
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct RelatedPage {
+    /// Distinct related memories when `count_exact`; otherwise the group's
+    /// evidence pair count, an upper bound on them.
     pub count: u64,
+    pub count_exact: bool,
     pub items: Vec<RelatedCandidate>,
     pub next: Option<RelatedCursor>,
     positions: Vec<RelatedCursor>,
@@ -379,9 +490,11 @@ impl RelatedPage {
 
 /// Reads one group from the caller-held space snapshot. Cursor scope and
 /// visibility are checked by the caller. Counts and pages share that snapshot.
-/// Shared groups count (memory, via) pairs and order them by descending
-/// strength, ascending memory id, then ascending anchor id. The cursor retains
-/// the anchor id even when the group does not display it.
+/// Every group lists each related memory once. A shared group places a memory
+/// at its strongest anchor (descending strength, ascending memory id, then
+/// ascending anchor id) and names every anchor it shares in `via`; it counts
+/// distinct memories exactly up to [`RELATED_COUNT_SCAN`] evidence pairs. The
+/// cursor retains the anchor id even when the group does not display it.
 pub fn related_page(
     txn: &ReadTransaction,
     scope: RowScope,
@@ -409,12 +522,13 @@ fn query_page(
     let end = (u32::MAX, u128::MAX);
     let mut page = RelatedPage {
         count: 0,
+        count_exact: true,
         items: Vec::new(),
         next: None,
         positions: Vec::new(),
     };
     let mut last = None;
-    let mut push = |rank: Rank, anchor, witness| {
+    let mut push = |rank: Rank, anchor, via: Vec<u128>| {
         if page.items.len() == limit {
             page.next = last;
             return false;
@@ -424,7 +538,7 @@ fn query_page(
         page.positions.push(position);
         page.items.push(RelatedCandidate {
             memory: MemoryId::from_raw(rank.1),
-            via: group.via(witness),
+            via,
         });
         true
     };
@@ -434,21 +548,21 @@ fn query_page(
         let postings = txn.open_table(POSTINGS)?;
         let mut streams = Vec::new();
         let mut heads = BinaryHeap::new();
+        let mut anchors = Vec::new();
+        let mut pairs: u64 = 0;
         for entry in memberships.range((owner, 0)..=(owner, u128::MAX))? {
             let (key, score) = entry?;
             let via = key.value().1;
             let posting = at(owner, via);
             let own_key = (posting, rank(score.value(), memory.raw()));
+            anchors.push((via, own_key));
             let peers = counts
                 .get(posting)?
                 .ok_or(RelatedIndexError::Count)?
                 .value()
                 .checked_sub(1)
                 .ok_or(RelatedIndexError::Count)?;
-            page.count = page
-                .count
-                .checked_add(peers)
-                .ok_or(RelatedIndexError::Count)?;
+            pairs = pairs.checked_add(peers).ok_or(RelatedIndexError::Count)?;
 
             let lower = match after {
                 Some(cursor) if via <= cursor.via => Excluded((posting, cursor.rank)),
@@ -476,14 +590,54 @@ fn query_page(
             }
         }
 
+        // A memory sharing several anchors appears in each of their streams;
+        // only its strongest position is listed, carrying every shared anchor.
+        let shared_anchors = |peer: u128, position: (Rank, u128)| {
+            let mut canonical = true;
+            let mut via = Vec::new();
+            for &(anchor, _) in &anchors {
+                let Some(score) = memberships.get((at(owner, peer), anchor))? else {
+                    continue;
+                };
+                via.push(anchor);
+                if (rank(score.value(), peer), anchor) < position {
+                    canonical = false;
+                }
+            }
+            Ok::<_, RelatedIndexError>(canonical.then_some(via))
+        };
         while let Some(Reverse((rank, via, stream))) = heads.pop() {
-            if !push(rank, via, via) {
-                break;
+            if let Some(shared) = shared_anchors(rank.1, (rank, via))? {
+                let shown = if group.shows_via() {
+                    shared
+                } else {
+                    Vec::new()
+                };
+                if !push(rank, via, shown) {
+                    break;
+                }
             }
             if let Some((key, _)) = streams[stream].next().transpose()? {
                 visit();
                 heads.push(Reverse((key.value().1, via, stream)));
             }
+        }
+        if pairs <= RELATED_COUNT_SCAN {
+            let mut distinct = std::collections::HashSet::new();
+            for &(via, own_key) in &anchors {
+                let posting = at(owner, via);
+                for entry in postings.range((posting, (0, 0))..=(posting, end))? {
+                    let (key, _) = entry?;
+                    let key = key.value();
+                    if key != own_key {
+                        distinct.insert(key.1 .1);
+                    }
+                }
+            }
+            page.count = distinct.len() as u64;
+        } else {
+            page.count = pairs;
+            page.count_exact = false;
         }
         return Ok(page);
     }
@@ -499,9 +653,9 @@ fn query_page(
         None => Included((owner, (0, 0))),
     };
     for entry in peers.range((lower, Included((owner, end))))? {
-        let (key, via) = entry?;
+        let (key, _) = entry?;
         visit();
-        if !push(key.value().1, 0, via.value()) {
+        if !push(key.value().1, 0, Vec::new()) {
             break;
         }
     }
@@ -773,7 +927,7 @@ mod tests {
 
         let w = db.begin_write().unwrap();
         let group = SourceGroup::from_group_id(1);
-        let entries = [0.7, 0.9, 0.8].map(|score| {
+        let entries = [0.9, 0.7, 0.8].map(|score| {
             EvidenceEntry::from_parts(memory(3), group, score, 1, ExtractorId::from(0))
         });
         let evidence =
@@ -809,7 +963,7 @@ mod tests {
             )
             .unwrap();
         }
-        for anchor in [RelatedAnchor::Relation(30), RelatedAnchor::Exchange(40)] {
+        for anchor in [RelatedAnchor::RelationPair(30), RelatedAnchor::Exchange(40)] {
             for id in [owner, memory(2)] {
                 set_related_membership(&w, scope, anchor, id, Some(0)).unwrap();
             }
@@ -817,24 +971,25 @@ mod tests {
         w.commit().unwrap();
         let pairs = db.begin_read().unwrap();
         let first = measure(&pairs);
-        assert_eq!(first.count, 27);
+        assert_eq!(first.count, 23);
         let shared = RelatedGroup::SharedEntity;
         let read = |snapshot: &ReadTransaction, id, group, after| {
             related_page(snapshot, scope, id, group, 2, after).unwrap()
         };
-        let candidate = |slot, via| RelatedCandidate {
+        let candidate = |slot, via: &[u128]| RelatedCandidate {
             memory: memory(slot),
-            via: Some(via),
+            via: via.to_vec(),
         };
-        let expected: Vec<_> = [candidate(5, 1001), candidate(3, 1001)]
+        // Each memory once, at its strongest anchor, naming every anchor it
+        // shares with the owner.
+        let expected: Vec<_> = [candidate(5, &[10, 1001]), candidate(3, &[10, 1001])]
             .into_iter()
-            .chain((2..=24).flat_map(|slot| {
-                [
-                    Some(candidate(slot, 10)),
-                    matches!(slot, 2 | 4).then(|| candidate(slot, 1001)),
-                ]
-                .into_iter()
-                .flatten()
+            .chain((2..=24).filter(|slot| !matches!(slot, 3 | 5)).map(|slot| {
+                if matches!(slot, 2 | 4) {
+                    candidate(slot, &[10, 1001])
+                } else {
+                    candidate(slot, &[10])
+                }
             }))
             .collect();
 
@@ -846,7 +1001,8 @@ mod tests {
         }
         for limit in [1, 100] {
             let page = related_page(&pairs, scope, owner, shared, limit, None).unwrap();
-            assert_eq!(page.count, 27);
+            assert_eq!(page.count, 23);
+            assert!(page.count_exact);
             assert_eq!(page.items, expected[..limit.min(expected.len())]);
         }
 
@@ -856,8 +1012,9 @@ mod tests {
         for chunk in expected.chunks(2) {
             let mut visits = 0;
             let page = query_page(&pairs, scope, owner, shared, 2, cursor, || visits += 1).unwrap();
-            assert!(visits <= 2 * (2 + 1));
-            assert_eq!(page.count, 27);
+            // Two anchors, two rows, and at most two duplicate positions skipped.
+            assert!(visits <= 2 * (2 + 1) + 2);
+            assert_eq!(page.count, 23);
             assert_eq!(page.items, chunk);
             cursor = page.next.map(|cursor| {
                 let (strength, memory, via) = cursor.parts();
@@ -868,12 +1025,12 @@ mod tests {
         assert_eq!(paged, expected);
         assert_eq!(cursor, None);
         for (id, group, peer, via) in [
-            (owner, RelatedGroup::SharedRelation, memory(2), Some(30)),
-            (owner, RelatedGroup::SameExchange, memory(2), None),
-            (owner, RelatedGroup::Contradicts, memory(3), None),
-            (memory(3), RelatedGroup::Contradicts, owner, None),
-            (owner, RelatedGroup::Supersedes, memory(4), None),
-            (memory(4), RelatedGroup::SupersededBy, owner, None),
+            (owner, RelatedGroup::SharedRelation, memory(2), vec![30]),
+            (owner, RelatedGroup::SameExchange, memory(2), vec![]),
+            (owner, RelatedGroup::Contradicts, memory(3), vec![]),
+            (memory(3), RelatedGroup::Contradicts, owner, vec![]),
+            (owner, RelatedGroup::Supersedes, memory(4), vec![]),
+            (memory(4), RelatedGroup::SupersededBy, owner, vec![]),
         ] {
             let page = read(&pairs, id, group, None);
             assert_eq!(page.count, 1);
@@ -909,8 +1066,11 @@ mod tests {
         w.commit().unwrap();
         let removed = db.begin_read().unwrap();
         let page = measure(&removed);
-        assert_eq!(page.count, 25);
-        assert_eq!(page.items, [candidate(5, 1001), candidate(2, 1001)]);
+        assert_eq!(page.count, 23);
+        assert_eq!(
+            page.items,
+            [candidate(5, &[10, 1001]), candidate(2, &[1001])]
+        );
         for (id, group) in [
             (owner, RelatedGroup::Contradicts),
             (memory(3), RelatedGroup::Contradicts),
@@ -929,7 +1089,7 @@ mod tests {
         w.commit().unwrap();
         let page = measure(&db.begin_read().unwrap());
         assert_eq!(page.count, 22);
-        assert_eq!(page.items, [candidate(3, 10), candidate(4, 10)]);
+        assert_eq!(page.items, [candidate(3, &[10]), candidate(4, &[10])]);
 
         let w = db.begin_write().unwrap();
         set_related_membership(&w, scope, entity, memory(6), Some(990)).unwrap();
@@ -940,7 +1100,7 @@ mod tests {
             .into_iter()
             .chain(7..=24)
             .chain([3])
-            .map(|slot| candidate(slot, 10))
+            .map(|slot| candidate(slot, &[10]))
             .collect();
         let full = related_page(&reranked, scope, owner, shared, 100, None).unwrap();
         assert_eq!(full.count, page.count);

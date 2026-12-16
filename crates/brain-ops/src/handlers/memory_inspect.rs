@@ -253,6 +253,7 @@ fn edge_kind_to_wire(kind: EdgeKind) -> EdgeKindWire {
         EdgeKind::Supports => EdgeKindWire::Supports,
         EdgeKind::References => EdgeKindWire::References,
         EdgeKind::PartOf => EdgeKindWire::PartOf,
+        EdgeKind::Supersedes => EdgeKindWire::Supersedes,
     }
 }
 
@@ -1186,12 +1187,13 @@ impl<'a> MemoryLifecycleRead<'a> {
                 bytes_left = remaining;
                 items.push(MemoryRelatedItem {
                     memory: detail.memory,
-                    via: item.via.map(u128::to_be_bytes),
+                    via: item.via.iter().map(|via| via.to_be_bytes()).collect(),
                 });
             }
             groups.push(MemoryRelatedGroup {
                 group: related_wire(group),
                 count: page.count,
+                count_exact: page.count_exact,
                 items,
                 next_cursor: next.map_or_else(Vec::new, |position| {
                     let (strength, peer, via) = position.parts();
@@ -2121,6 +2123,7 @@ mod tests {
             EdgeKind::Supports,
             EdgeKind::References,
             EdgeKind::PartOf,
+            EdgeKind::Supersedes,
         ];
         for kind in all {
             let wire = edge_kind_to_wire(kind);

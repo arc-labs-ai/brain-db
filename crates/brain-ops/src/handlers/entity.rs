@@ -467,6 +467,10 @@ fn resolve_by_name(
             .map_err(OpError::from)?;
             ids = distinct_survivors(rtxn, keys, alias_hits)?;
         }
+        if ids.is_empty() {
+            return resolve_short_form(rtxn, keys, scope, None, &req.candidate_name)
+                .map(|found| Some(found.unwrap_or_else(resolve_not_found)));
+        }
         return Ok(Some(match ids.as_slice() {
             [id] => EntityResolveResponse {
                 outcome: ResolutionOutcomeWire::Resolved,
@@ -525,7 +529,12 @@ fn resolve_by_name(
         }));
     }
 
-    // Tier 2: trigram fuzzy match.
+    // Tier 2: a short form of exactly one entity's name, then a trigram
+    // fuzzy match.
+    if let Some(found) = resolve_short_form(rtxn, keys, scope, Some(type_id), &req.candidate_name)?
+    {
+        return Ok(Some(found));
+    }
     let candidate_trigrams = extract_trigrams(&candidate_norm);
     let trigram_candidates = candidates_for_query(rtxn, scope, type_id, &candidate_norm)
         .map_err(|e| OpError::Internal(format!("trigram lookup: {e}")))?;
@@ -570,6 +579,45 @@ fn resolve_by_name(
             audit_id: [0; 16],
         }),
     })
+}
+
+/// Confidence of a short form that names exactly one entity.
+const SHORT_FORM_CONFIDENCE: f32 = 0.9;
+
+/// Tier 2's short-form rule: a candidate whose tokens are a strict subset of
+/// exactly one live entity's name or alias resolves to it; one that several
+/// entities extend is ambiguous and lists them; `None` when none does.
+fn resolve_short_form(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: brain_metadata::RowScope,
+    entity_type: Option<EntityTypeId>,
+    candidate: &str,
+) -> Result<Option<EntityResolveResponse>, OpError> {
+    use brain_metadata::entity::ops::{entity_resolve_short_form, ShortFormMatch};
+    Ok(
+        match entity_resolve_short_form(rtxn, keys, scope, entity_type, candidate)
+            .map_err(OpError::from)?
+        {
+            ShortFormMatch::None => None,
+            ShortFormMatch::Unique(id) => Some(EntityResolveResponse {
+                outcome: ResolutionOutcomeWire::Resolved,
+                tier: 2,
+                confidence: SHORT_FORM_CONFIDENCE,
+                resolved_entity: id.to_bytes(),
+                candidate_ids: Vec::new(),
+                audit_id: [0; 16],
+            }),
+            ShortFormMatch::Ambiguous(ids) => Some(EntityResolveResponse {
+                outcome: ResolutionOutcomeWire::Ambiguous,
+                tier: 2,
+                confidence: SHORT_FORM_CONFIDENCE,
+                resolved_entity: [0; 16],
+                candidate_ids: ids.iter().map(|id| id.to_bytes()).collect(),
+                audit_id: [0; 16],
+            }),
+        },
+    )
 }
 
 /// The text tier 3 embeds: the candidate name, then a space and at most the
@@ -1184,5 +1232,173 @@ mod tests {
             *id == priya.to_bytes() || proposers.iter().any(|p| p.to_bytes() == *id)
         }));
         assert_eq!(get(proposers[0]), vec![nair.to_bytes()]);
+    }
+
+    /// Puts each `(spellings, type)` as one entity of `scope`: the first
+    /// spelling names it, the rest are its aliases.
+    fn put_named(
+        db: &MetadataDb,
+        scope: RowScope,
+        entities: &[(&[&str], EntityTypeId)],
+    ) -> Vec<EntityId> {
+        use brain_metadata::entity::ops::{entity_mention_record, put_assertion_entity};
+        let keys = fixture_entity_keys();
+        let wtxn = db.write_txn().unwrap();
+        let mention = |spelling: &str| {
+            MentionWrite::named(
+                FIXTURE_SUBJECT,
+                SessionId::DEFAULT,
+                MemoryId::from_raw(1),
+                1,
+                spelling,
+            )
+        };
+        let ids = entities
+            .iter()
+            .map(|(spellings, entity_type)| {
+                let id = EntityId::new();
+                if entity_type.raw() == 0 {
+                    put_assertion_entity(
+                        &wtxn,
+                        &keys,
+                        scope,
+                        id,
+                        *entity_type,
+                        None,
+                        &mention(spellings[0]),
+                    )
+                    .unwrap();
+                } else {
+                    entity_put(
+                        &wtxn,
+                        &keys,
+                        scope,
+                        id,
+                        *entity_type,
+                        &mention(spellings[0]),
+                    )
+                    .unwrap();
+                }
+                for alias in &spellings[1..] {
+                    entity_mention_record(&wtxn, &keys, id, &mention(alias)).unwrap();
+                }
+                id
+            })
+            .collect();
+        wtxn.commit().unwrap();
+        ids
+    }
+
+    fn resolve(
+        db: &MetadataDb,
+        scope: RowScope,
+        name: &str,
+        entity_type_hint: u32,
+    ) -> EntityResolveResponse {
+        let rtxn = db.read_txn().unwrap();
+        entity_resolve_in(
+            &rtxn,
+            scope,
+            &fixture_entity_keys(),
+            EntityResolveRequest {
+                candidate_name: name.into(),
+                resolution_context: String::new(),
+                entity_type_hint,
+                allow_create: false,
+                act_as: None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_short_form_resolves_to_the_one_entity_whose_name_it_shortens_in_any_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fixture_store(&dir);
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let open = EntityTypeId(0);
+        let ids = put_named(
+            &db,
+            scope,
+            &[
+                (&["Acme Corp"], open),
+                (&["Maria Chen"], open),
+                (&["Sensor T-12"], open),
+                (&["Robert Smith", "Bob Smith"], open),
+                (&["Hôpital Saint Louis"], open),
+            ],
+        );
+        for (surface, expected) in [
+            ("Acme", ids[0]),
+            ("maria", ids[1]),
+            ("CHEN", ids[1]),
+            ("T-12", ids[2]),
+            ("Bob", ids[3]),
+            ("hôpital louis", ids[4]),
+        ] {
+            let answer = resolve(&db, scope, surface, 0);
+            assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved, "{surface}");
+            assert_eq!(answer.resolved_entity, expected.to_bytes(), "{surface}");
+            assert_eq!(answer.tier, 2, "{surface}");
+        }
+        // An exact name keeps tier 1; a surface that adds a token, or shares
+        // only part of one, names nothing.
+        assert_eq!(resolve(&db, scope, "Maria Chen", 0).tier, 1);
+        for surface in ["Acme Corp Ltd", "Mari", "Acme Inc"] {
+            assert_eq!(
+                resolve(&db, scope, surface, 0).outcome,
+                ResolutionOutcomeWire::NotFound,
+                "{surface}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_form_of_several_entities_returns_them_as_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fixture_store(&dir);
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let open = EntityTypeId(0);
+        let ids = put_named(
+            &db,
+            scope,
+            &[
+                (&["Maria Chen"], open),
+                (&["Maria Lopez"], open),
+                (&["payments-api"], open),
+                (&["Warehouse B"], open),
+                (&["Warehouse C"], open),
+            ],
+        );
+        for (surface, expected) in [("Maria", [ids[0], ids[1]]), ("warehouse", [ids[3], ids[4]])] {
+            let answer = resolve(&db, scope, surface, 0);
+            assert_eq!(
+                answer.outcome,
+                ResolutionOutcomeWire::Ambiguous,
+                "{surface}"
+            );
+            assert_eq!(answer.resolved_entity, [0; 16], "{surface}");
+            let mut expected = expected.map(|id| id.to_bytes()).to_vec();
+            expected.sort_unstable();
+            assert_eq!(answer.candidate_ids, expected, "{surface}");
+        }
+        // Another space's entities are never candidates.
+        let other = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xCD; 16]);
+        assert_eq!(
+            resolve(&db, other, "Maria", 0).outcome,
+            ResolutionOutcomeWire::NotFound
+        );
+    }
+
+    #[test]
+    fn a_typed_short_form_resolves_within_its_hinted_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fixture_store(&dir);
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let ids = put_named(&db, scope, &[(&["Priya Patel"], EntityType::PERSON_ID)]);
+        let answer = resolve(&db, scope, "Priya", EntityType::PERSON_ID.raw());
+        assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved);
+        assert_eq!(answer.resolved_entity, ids[0].to_bytes());
+        assert_eq!(answer.tier, 2);
     }
 }

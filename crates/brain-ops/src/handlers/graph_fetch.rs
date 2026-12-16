@@ -810,6 +810,7 @@ fn builtin_edge_label(kind: EdgeKind) -> &'static str {
         EdgeKind::Supports => "supports",
         EdgeKind::References => "references",
         EdgeKind::PartOf => "part_of",
+        EdgeKind::Supersedes => "supersedes",
     }
 }
 
@@ -1383,7 +1384,7 @@ mod tests {
             );
             assert!(!builtin_edge_label(k).is_empty());
         }
-        assert_eq!(seen.len(), 8);
+        assert_eq!(seen.len(), 9);
     }
 
     /// Symmetric kinds collapse onto one id-ordered representative, so the
@@ -1409,7 +1410,7 @@ mod tests {
         }
     }
 
-    const ALL_EDGE_KINDS: [EdgeKind; 8] = [
+    const ALL_EDGE_KINDS: [EdgeKind; 9] = [
         EdgeKind::Caused,
         EdgeKind::FollowedBy,
         EdgeKind::DerivedFrom,
@@ -1418,6 +1419,7 @@ mod tests {
         EdgeKind::Supports,
         EdgeKind::References,
         EdgeKind::PartOf,
+        EdgeKind::Supersedes,
     ];
 
     #[test]

@@ -995,7 +995,7 @@ The MemoryId at the target of the edge.
 
 #### kind
 
-One of the eight edge kinds:
+One of the nine edge kinds:
 
 - `CAUSED` — source led to target (causal precedence).
 - `FOLLOWED_BY` — source then target (temporal sequence).
@@ -1005,6 +1005,7 @@ One of the eight edge kinds:
 - `SUPPORTS` — source supports target's claim.
 - `REFERENCES` — source mentions target.
 - `PART_OF` — source is part of target.
+- `SUPERSEDES` — source states a newer value of a fact target stated.
 
 #### weight
 

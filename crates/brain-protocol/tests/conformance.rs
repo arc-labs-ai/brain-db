@@ -1838,12 +1838,13 @@ fn memory_lifecycle_cases() -> Vec<Case> {
         groups: vec![MemoryRelatedGroup {
             group: MemoryRelatedGroupKind::SharedEntity,
             count: 3,
+            count_exact: true,
             items: vec![MemoryRelatedItem {
                 memory: MemoryListItem {
                     memory_id: replacement_id,
                     ..sample_memory_list_response().items.remove(1)
                 },
-                via: Some(EID),
+                via: vec![EID],
             }],
             next_cursor: vec![0x2b, 0, 0xff],
         }],
