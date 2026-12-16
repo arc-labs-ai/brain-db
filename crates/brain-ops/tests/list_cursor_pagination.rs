@@ -6,17 +6,19 @@ use brain_metadata::StatementWriteTransaction;
 use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
 
 use brain_core::{
-    Entity, EntityId, EntityType, EvidenceRef, ExtractorId, MemoryId, Polarity, Relation,
-    RelationId, SessionId, SpaceId, Statement, StatementId, StatementKind, StatementObject,
-    StatementValue, SubjectRef, TrustTier, WriterChannel,
+    EntityId, EntityKind, EvidenceRef, ExtractorId, MemoryId, Polarity, Relation, RelationId,
+    SessionId, SpaceId, Statement, StatementId, StatementKind, StatementObject, StatementValue,
+    SubjectRef, TrustTier, WriterChannel,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::api_keys::bits::FULL;
-use brain_metadata::entity::ops::{entity_put_named, normalize_name};
+use brain_metadata::entity::ops::{put_assertion_entity, MentionWrite, OPEN_ASSERTION_ENTITY_TYPE};
 use brain_metadata::relation::{ops::relation_create, types::relation_type_intern_or_get};
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::crud::statement_create;
-use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+use brain_metadata::tables::entity_mention::{
+    fixture_entity_keys, AttributeIntent, MentionPayload, FIXTURE_SUBJECT,
+};
 use brain_metadata::tables::relation::RelationAttribution;
 use brain_metadata::tables::scope::DeclScope;
 use brain_metadata::{RowScope, SpacePlacements};
@@ -107,22 +109,21 @@ fn build_fixture() -> PublishedSpace {
 
 fn seed_entity(txn: &redb::WriteTransaction, scope: RowScope, id: u32, name: &str) -> [u8; 16] {
     let id = EntityId::from_bytes((u128::from(id) + 1).to_be_bytes());
-    let entity = Entity::new_active(
-        id,
-        EntityType::PERSON_ID,
-        name.to_owned(),
-        normalize_name(name),
-        1,
-    );
-    entity_put_named(
+    let mention = MentionWrite {
+        subject: Some(FIXTURE_SUBJECT),
+        session: SessionId::DEFAULT,
+        memory_id: MemoryId::from_raw(1),
+        recorded_at_unix_nanos: 1,
+        payload: MentionPayload::new(name, AttributeIntent::Set(Vec::new())),
+    };
+    put_assertion_entity(
         txn,
         &fixture_entity_keys(),
         scope,
-        &entity,
-        Some(FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
-        MemoryId::from_raw(1),
-        1,
+        id,
+        OPEN_ASSERTION_ENTITY_TYPE,
+        EntityKind::new("person").as_ref(),
+        &mention,
     )
     .unwrap();
     id.to_bytes()
@@ -206,9 +207,9 @@ fn seed_relation(
 
 fn entity_page(fix: &PublishedSpace, c: RequestCaller, limit: u32, cursor: Vec<u8>) -> Page {
     let req = EntityListRequest {
-        entity_type_id: 1,
+        entity_type_id: 0,
         name_prefix: String::new(),
-        kind: String::new(),
+        kind: "person".into(),
         mention_count_min: 0,
         include_tombstoned: false,
         include_merged: false,
@@ -399,9 +400,9 @@ fn entity_list_pages_cover_every_row_once() {
 
     // (d) A malformed cursor is rejected.
     let bad = EntityListRequest {
-        entity_type_id: 1,
+        entity_type_id: 0,
         name_prefix: String::new(),
-        kind: String::new(),
+        kind: "person".into(),
         mention_count_min: 0,
         include_tombstoned: false,
         include_merged: false,

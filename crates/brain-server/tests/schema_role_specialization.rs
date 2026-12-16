@@ -457,7 +457,8 @@ async fn user_roles_specialise_structural_slots() {
                 "slot": "recipient", "value": entity_finding(&prompt, FRESH_ENTITIES[1])
             }));
             let mut wrong_value = matching.clone();
-            wrong_value["roles"][2]["value"] = json!({"literal": {"text": "undesignated station"}});
+            // A recipient the memory spells as plain words, not an entity.
+            wrong_value["roles"][2]["value"] = literal(FRESH, "along");
             let mut wrong_quantity_target = matching.clone();
             wrong_quantity_target["circumstances"][0]["value"]["quantity"]["of"] =
                 json!({"role": "receiver"});
@@ -654,7 +655,7 @@ async fn user_roles_specialise_structural_slots() {
     );
     assert_eq!(
         wrong_value.roles()[2].value,
-        AssertionValueView::Literal("undesignated station".into())
+        AssertionValueView::Literal("along".into())
     );
     let AssertionValueView::Quantity(quantity) = &wrong_quantity_target.circumstances()[0].value
     else {

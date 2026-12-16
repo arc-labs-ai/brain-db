@@ -260,7 +260,16 @@ fn uncovered_mention_triggers_one_followup_and_duplicate_facts_merge() {
     else {
         panic!("resolved role should be grounded");
     };
-    assert_eq!(entity.resolved_name(), Some("LEE"));
+    // The composer's uncited "LEE" is the memory's own "Lee": the role is
+    // grounded at the detected name, not kept as the composer's spelling.
+    assert!(
+        matches!(
+            entity.reference,
+            brain_core::nodes::assertion_derivation::CandidateEntityRef::Finding(_)
+        ),
+        "{entity:?}"
+    );
+    assert_eq!(entity.resolved_name(), None);
     assert_eq!(
         second.parts().links[0].target,
         CandidateRef::Local(output.as_slice()[0].ordinal)

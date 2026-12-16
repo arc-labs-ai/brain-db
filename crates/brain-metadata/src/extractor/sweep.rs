@@ -678,15 +678,15 @@ mod reclaim_tests {
     use crate::aids::question::statement_question_put;
     use crate::aids::tables::STATEMENT_QUESTION_VECTORS_TABLE;
     use crate::aids::AidsCache;
-    use crate::entity::ops::{entity_put_named, normalize_name};
+    use crate::entity::ops::{put_assertion_entity, MentionWrite, OPEN_ASSERTION_ENTITY_TYPE};
     use crate::schema::predicate::{predicate_intern, predicate_set_retention};
     use crate::statement::crud::{statement_create, statement_get};
     use crate::statement::tombstone::{statement_retract, statement_tombstone};
+    use crate::tables::entity_mention::{AttributeIntent, MentionPayload};
     use crate::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use brain_core::{
-        Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
-        PredicateId, Slot, Statement, StatementObject, SubjectRef, TombstoneReason,
-        INLINE_EVIDENCE_CAP,
+        EntityId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, PredicateId, Slot, Statement,
+        StatementObject, SubjectRef, TombstoneReason, INLINE_EVIDENCE_CAP,
     };
     use smallvec::SmallVec;
 
@@ -737,23 +737,22 @@ mod reclaim_tests {
 
     fn make_entity(db: &mut crate::MetadataDb, name: &str) -> EntityId {
         let id = EntityId::new();
-        let e = Entity::new_active(
-            id,
-            EntityType::PERSON_ID,
-            name.to_string(),
-            normalize_name(name),
-            T0,
-        );
+        let mention = MentionWrite {
+            subject: Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
+            session: brain_core::SessionId::DEFAULT,
+            memory_id: brain_core::MemoryId::from_raw(1),
+            recorded_at_unix_nanos: 0,
+            payload: MentionPayload::new(name, AttributeIntent::Set(Vec::new())),
+        };
         let wtxn = db.write_txn().unwrap();
-        entity_put_named(
+        put_assertion_entity(
             &wtxn,
             &crate::tables::entity_mention::fixture_entity_keys(),
             test_scope(),
-            &e,
-            Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
-            brain_core::MemoryId::from_raw(1),
-            0,
+            id,
+            OPEN_ASSERTION_ENTITY_TYPE,
+            brain_core::EntityKind::new("person").as_ref(),
+            &mention,
         )
         .unwrap();
         wtxn.commit().unwrap();
@@ -1307,15 +1306,16 @@ mod reclaim_tests {
 #[cfg(all(test, not(miri)))]
 mod supersession_sweep_tests {
     use super::*;
-    use crate::entity::ops::{entity_put_named, normalize_name};
+    use crate::entity::ops::{put_assertion_entity, MentionWrite, OPEN_ASSERTION_ENTITY_TYPE};
     use crate::schema::predicate::predicate_intern;
     use crate::statement::crud::{statement_create, statement_get};
+    use crate::tables::entity_mention::{AttributeIntent, MentionPayload};
     use crate::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use crate::tables::scope::RowScope;
     use crate::tables::statement::STATEMENTS_BY_SESSION_TABLE;
     use brain_core::{
-        Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
-        PredicateId, Statement, StatementObject, SubjectRef, INLINE_EVIDENCE_CAP,
+        EntityId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, PredicateId, Statement,
+        StatementObject, SubjectRef, INLINE_EVIDENCE_CAP,
     };
     use smallvec::SmallVec;
 
@@ -1367,23 +1367,22 @@ mod supersession_sweep_tests {
 
     fn make_entity(db: &mut crate::MetadataDb, name: &str) -> EntityId {
         let id = EntityId::new();
-        let e = Entity::new_active(
-            id,
-            EntityType::PERSON_ID,
-            name.to_string(),
-            normalize_name(name),
-            T0,
-        );
+        let mention = MentionWrite {
+            subject: Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
+            session: brain_core::SessionId::DEFAULT,
+            memory_id: brain_core::MemoryId::from_raw(1),
+            recorded_at_unix_nanos: 0,
+            payload: MentionPayload::new(name, AttributeIntent::Set(Vec::new())),
+        };
         let wtxn = db.write_txn().unwrap();
-        entity_put_named(
+        put_assertion_entity(
             &wtxn,
             &crate::tables::entity_mention::fixture_entity_keys(),
             test_scope(),
-            &e,
-            Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
-            brain_core::MemoryId::from_raw(1),
-            0,
+            id,
+            OPEN_ASSERTION_ENTITY_TYPE,
+            brain_core::EntityKind::new("person").as_ref(),
+            &mention,
         )
         .unwrap();
         wtxn.commit().unwrap();

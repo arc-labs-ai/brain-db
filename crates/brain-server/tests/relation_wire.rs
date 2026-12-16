@@ -1075,11 +1075,7 @@ fn sorted_targets(body: ResponseBody) -> Vec<[u8; 16]> {
     let ResponseBody::RelationListFrom(page) = body else {
         panic!("expected RelationListFrom, got {body:?}");
     };
-    let mut targets: Vec<_> = page
-        .items
-        .into_iter()
-        .map(|row| row.to_entity)
-        .collect();
+    let mut targets: Vec<_> = page.items.into_iter().map(|row| row.to_entity).collect();
     targets.sort_unstable();
     targets
 }

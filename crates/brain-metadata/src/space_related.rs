@@ -926,9 +926,17 @@ mod tests {
         assert_eq!(measure(&small), first);
 
         let w = db.begin_write().unwrap();
-        let group = SourceGroup::from_group_id(1);
-        let entries = [0.9, 0.7, 0.8].map(|score| {
-            EvidenceEntry::from_parts(memory(3), group, score, 1, ExtractorId::from(0))
+        // One memory cites the claim from three source groups; a repeated
+        // citation of one group is one entry, the first. The memory relates
+        // at its strongest distinct citation.
+        let entries = [(1, 0.7), (2, 0.9), (3, 0.8), (1, 0.95)].map(|(group, score)| {
+            EvidenceEntry::from_parts(
+                memory(3),
+                SourceGroup::from_group_id(group),
+                score,
+                1,
+                ExtractorId::from(0),
+            )
         });
         let evidence =
             crate::statement::pack_evidence_entries(&w, scope, entries.into(), 1).unwrap();

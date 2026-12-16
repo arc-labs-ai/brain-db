@@ -700,10 +700,12 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_a_label
     let (nate, _) = client.extracted_entity(PEOPLE, CREATOR).await;
     let (joanna, _) = client.extracted_entity(PEOPLE, AUDIENCE).await;
 
-    // The win, taking part and the excitement are statements about Nate with
-    // their resolved objects: the win is stated by Nate even though the
-    // excitement gives it as its reason. The unresolved evaluation and the
-    // object-less greeting are not.
+    // The win and taking part are statements about Nate with their resolved
+    // objects: the win is stated by Nate even though the excitement gives it
+    // as its reason. The greeting states its recipient, Joanna, as its value.
+    // The unresolved evaluation is not a statement, and neither is the
+    // excitement: its object is a value the memory never spells, so it is
+    // left out as ungrounded and the fact cites no time to state instead.
     let mut listed: Vec<_> = statements(&mut client, PEOPLE)
         .await
         .into_iter()
@@ -734,10 +736,10 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_a_label
                 StatementKindWire::Event
             ),
             (
-                "find".to_owned(),
+                "greet".to_owned(),
                 nate,
-                text(RESOLVED_WIN),
-                StatementKindWire::Fact
+                StatementObjectWire::EntityRef(joanna),
+                StatementKindWire::Event
             ),
             (
                 "win".to_owned(),

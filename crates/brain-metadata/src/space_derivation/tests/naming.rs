@@ -264,11 +264,13 @@ fn a_named_referent_is_one_entity_with_its_proper_name_and_kind_in_each_domain()
             "{}",
             named.text
         );
-        for spelling in [named.subject, named.object, named.later] {
+        // The descriptions that referred to the referent mention it under
+        // its name and never become its spellings.
+        for description in [named.subject, named.later] {
             assert!(
-                entity.canonical_name.as_deref() == Some(spelling)
-                    || entity.aliases.iter().any(|alias| alias == spelling),
-                "{}: {spelling} is a mention of the one entity: {:?}",
+                entity.canonical_name.as_deref() != Some(description)
+                    && !entity.aliases.iter().any(|alias| alias == description),
+                "{}: {description} referred to the entity but became its spelling: {:?}",
                 named.text,
                 entity.aliases
             );

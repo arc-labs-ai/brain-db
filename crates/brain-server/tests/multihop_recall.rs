@@ -925,11 +925,15 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
         TraceEvidenceId::Event(events[0].to_bytes())
     ));
 
-    for (cue, relation) in [
-        ("beacon", RecallTraceSlotResolution::Unknown),
+    // "beacon" is in every memory. Alone it is the cue's only evidence; beside
+    // terms that tell memories apart it adds none, so the memory sharing only
+    // "beacon" with the cue is no passage candidate.
+    for (cue, relation, unmatched) in [
+        ("beacon", RecallTraceSlotResolution::Unknown, None),
         (
             "routes archives beacon",
             RecallTraceSlotResolution::Ambiguous { matches: 2 },
+            Some(missing),
         ),
     ] {
         let answer = recall(&mut client, request(cue, 10, true)).await;
@@ -938,7 +942,11 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
         assert_relevance_only(&answer, OccurrenceWalk, matched);
         assert!(!returned(&answer, denied));
         for source in std::iter::once(matched).chain(rejected_sources) {
-            assert!(returned(&answer, source), "passage candidate {source:032x}");
+            assert_eq!(
+                returned(&answer, source),
+                Some(source) != unmatched,
+                "{cue:?}: passage candidate {source:032x}"
+            );
         }
         assert!(answer
             .memories

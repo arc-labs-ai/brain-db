@@ -7,14 +7,16 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use brain_core::{
-    Cardinality, EdgeKindRef, Entity, EntityId, EntityType, EvidenceRef, ExtractorId, MemoryId,
-    NodeRef, Polarity, Relation, RelationId, SessionId, SpaceId, Statement, StatementId,
-    StatementKind, StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+    Cardinality, EdgeKindRef, EntityId, EntityKind, EvidenceRef, ExtractorId, MemoryId, NodeRef,
+    Polarity, Relation, RelationId, SessionId, SpaceId, Statement, StatementId, StatementKind,
+    StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::api_keys::bits::FULL;
-use brain_metadata::entity::ops::{entity_put_named, normalize_name};
-use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+use brain_metadata::entity::ops::{put_assertion_entity, MentionWrite, OPEN_ASSERTION_ENTITY_TYPE};
+use brain_metadata::tables::entity_mention::{
+    fixture_entity_keys, AttributeIntent, MentionPayload, FIXTURE_SUBJECT,
+};
 use brain_metadata::{InMemoryEntityKeys, RowScope, SpacePlacements};
 use brain_ops::{NativeSpaceRead, OpError};
 use brain_protocol::envelope::request::RequestBody;
@@ -85,22 +87,21 @@ fn seed_entity(
     id: EntityId,
     name: &str,
 ) {
-    let entity = Entity::new_active(
-        id,
-        EntityType::PERSON_ID,
-        name.to_owned(),
-        normalize_name(name),
-        1,
-    );
-    entity_put_named(
+    let mention = MentionWrite {
+        subject: Some(FIXTURE_SUBJECT),
+        session: SessionId::DEFAULT,
+        memory_id: MemoryId::from_raw(1),
+        recorded_at_unix_nanos: 1,
+        payload: MentionPayload::new(name, AttributeIntent::Set(Vec::new())),
+    };
+    put_assertion_entity(
         txn,
         keys,
         scope,
-        &entity,
-        Some(FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
-        MemoryId::from_raw(1),
-        1,
+        id,
+        OPEN_ASSERTION_ENTITY_TYPE,
+        EntityKind::new("person").as_ref(),
+        &mention,
     )
     .unwrap();
 }

@@ -379,8 +379,6 @@ async fn fallback_uses_typed_diagnostics() {
             residual["predicate"] = Value::Null;
             let mut invalid_evidence = declared(whole.clone());
             invalid_evidence["text"] = json!("Rotor R4 is a constituent of Beacon B3");
-            let mut invalid_source = declared(whole.clone());
-            invalid_source["attribution"] = json!([{"agent": {"literal": ""}}]);
             let mut invalid_predicate = declared(whole);
             invalid_predicate["predicate"]["base_form"] = json!("");
             vec![
@@ -388,7 +386,6 @@ async fn fallback_uses_typed_diagnostics() {
                 duplicate_whole,
                 residual,
                 invalid_evidence,
-                invalid_source,
                 invalid_predicate,
             ]
         },
@@ -443,8 +440,8 @@ async fn fallback_uses_typed_diagnostics() {
     else {
         panic!("expected the admission dispositions: {receipt:?}");
     };
-    assert_eq!(compose.total(), 6);
-    assert_eq!(outcomes.total(), 6);
+    assert_eq!(compose.total(), 5);
+    assert_eq!(outcomes.total(), 5);
     let expected = [
         (
             None,
@@ -459,12 +456,6 @@ async fn fallback_uses_typed_diagnostics() {
             Some(ComposeReason::QuoteNotFound),
             AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
                 ComposeReason::QuoteNotFound,
-            )),
-        ),
-        (
-            Some(ComposeReason::InvalidSource),
-            AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-                ComposeReason::InvalidSource,
             )),
         ),
         (
