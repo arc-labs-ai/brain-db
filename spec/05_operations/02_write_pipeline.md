@@ -1353,8 +1353,14 @@ Each stage uses that snapshot.
    and links. A role filler quoting words that denote one identifiable referent
    also carries the composer's `name` for that referent, without the
    surrounding words ("Our team standup" → `team standup`, "Patient's
-   lisinopril" → `lisinopril`), in any language. The same reply proposes up to three questions the memory
-   answers, each with a verbatim answer quote (HyPE).
+   lisinopril" → `lisinopril`), in any language. The same reply proposes up to
+   three questions the memory answers, each with a verbatim answer quote
+   (HyPE), and lists the proper names the memory mentions, each spelled exactly
+   as written with a kind from the active referent labels (`name_kinds` in the
+   task). Every whole-word occurrence of a listed name inside the unit is a
+   marked name; a name not found is dropped and never refuses the facts. A
+   role's `name` says which referent the role holds; the `names` list carries
+   the kind of each proper name and every name the roles do not hold.
 4. **Locate and validate** resolves exact quotes first and Unicode-normalized
    equivalents second. Missing or ambiguous quotes produce typed rejections.
    Schema, calendar, duration and modality checks run per fact. A repair of a
@@ -1362,20 +1368,34 @@ Each stage uses that snapshot.
 5. **Recover uncovered mentions** makes one additional request when detections
    remain outside the evidence of the accepted facts. Results use the same
    validation and merge by evidence, predicate sense and fact fields.
-6. **Ground entities** links quoted and resolved participant values to referent
-   findings. A named role links to the finding inside its quote that spells the
-   name, or to the source identity of that name; otherwise it stays a named
-   referent cited by its quote, which the owner resolves by name in the space
-   and creates when the name is new. Findings inside a quote that do not spell
-   its referent stay the fact's referent qualifiers and never replace it.
-   The owner resolves grounded names and types against the space.
-   A role or qualifier that repeats the fact's own time expression is stored
-   as that typed time, and one whose text is an amount with a unit, in a slot
-   that holds quantities, is stored as a typed quantity; neither is grounded
-   nor named.
-   It records a distinct resolved spelling as a bounded alias mention with
-   the source memory and cited span. A conflicting spelling enters the
-   existing entity merge review.
+6. **Ground entities** links quoted and resolved participant values to
+   referent findings and to marked names that no finding covers, and keeps
+   every other referent inside a fact's evidence as a `referent` qualifier.
+   A named role links to the referent (finding or marked name) inside its
+   quote that spells the name, taking its label, or to the source identity of
+   that name; otherwise it stays a named referent cited by its quote, which the
+   owner resolves by name in the space and creates when the name is new.
+   Referents inside a quote that do not spell its referent stay the fact's
+   referent qualifiers and never replace it. A role or qualifier that repeats
+   the fact's own time expression is stored as that typed time, and one whose
+   text is an amount with a unit, in a slot that holds quantities, is stored as
+   a typed quantity; neither is grounded nor named.
+   The owner resolves grounded names and types against the space; a marked
+   name that names no entity creates one. It records a distinct resolved
+   spelling as a bounded alias mention with the source memory and cited span.
+   A conflicting spelling enters the existing entity merge review.
+   At admission the owner also reaches entities the space already knows: a
+   participant, place or qualifier value whose cited text is the name or an
+   alias of exactly one live entity (or one this admission resolved) becomes
+   that entity, and inside each fact's quote the longest span of at most
+   eight letter-or-digit runs that names such an entity, and that no filler
+   of the fact already links, becomes a `referent` qualifier. Known-name
+   matching never creates an entity.
+   An entity created from labelled evidence (a finding, a marked name, or a
+   source agent whose referent findings agree on one label) carries the
+   label key as its open kind (`person`, `organization`, `place`, `thing` or
+   a user label). The kind is not a declared type, never takes part in
+   identity, and is fixed when the entity is created.
    Unlinked values can remain literals.
 7. **Admit and store** checks assertion and reference invariants, binds declared
    predicates when the role shapes match, stamps the pinned schema generation

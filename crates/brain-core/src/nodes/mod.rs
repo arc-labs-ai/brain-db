@@ -23,7 +23,7 @@ pub use default_assertion::{
     EntityTypeResolution, Fallback, IngestedAt, Link, LinkKind, Modality, Polarity,
     Predicate as AssertionPredicate, PredicateResolution, PropertyError, PropertyValues, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceTime, Role, SegmentSource, Source, SourceContext, SourceContextError, SourceContextParts, StateProperty, StructuralSlot, TimeAnchor, TimeExplanationRef, Value, ValueError, YearSide, Zone,
 };
-pub use entity::{Entity, EntityAttributes, EntityType};
+pub use entity::{Entity, EntityAttributes, EntityKind, EntityType};
 pub use event::{
     EpisodeId, EventContribution, EventDistinctKey, EventId, EventIdentity, EventInterval,
     EventParticipant, EventRecord, EventRole, EventSourceKey, EventTime, EventTimeAnchor,

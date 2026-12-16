@@ -1732,11 +1732,11 @@ pub fn entity_list_by_type(
     scope: RowScope,
     type_id: EntityTypeId,
 ) -> Result<Vec<Entity>, EntityOpError> {
-    let page = entity_list_by_type_page(
+    let page = entity_list_page(
         rtxn,
         keys,
         scope,
-        type_id,
+        Some(type_id),
         &EntityListFilter {
             include_tombstoned: true,
             include_merged: true,
@@ -1766,64 +1766,91 @@ pub struct EntityListFilter {
     pub name_prefix_norm: Option<String>,
 }
 
-/// One keyset page of a `(scope, type)` entity listing.
+/// The position of one row in a space's entity listing: its type, then its
+/// id. A keyset page resumes strictly after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EntityListKey {
+    pub type_id: EntityTypeId,
+    pub id: [u8; 16],
+}
+
+/// One keyset page of a space's entity listing.
 pub struct EntityListPage {
-    /// The admitted rows, in ascending EntityId order.
+    /// The admitted rows, in ascending `(type, id)` order.
     pub rows: Vec<Entity>,
     /// `true` when at least one more admitted row exists past the last
     /// row on this page.
     pub has_more: bool,
-    /// EntityId of the last emitted row — the resume point the caller
+    /// The key of the last emitted row — the resume point the caller
     /// folds into the next cursor. `None` on an empty page.
-    pub last_id: Option<[u8; 16]>,
+    pub last: Option<EntityListKey>,
 }
 
-/// Keyset (seek) page over entities of a `(scope, type)`.
+/// Keyset (seek) page over the entities of `scope`: of one type when
+/// `type_id` is `Some`, of every type when it is `None`.
 ///
-/// Ascending EntityId order matches the wire cursor's resume contract, so
-/// every row is emitted on exactly one page with no overlap or gap while
-/// the underlying rows are unchanged.
-pub fn entity_list_by_type_page(
+/// Ascending `(type, id)` order matches the wire cursor's resume contract,
+/// so every row is emitted on exactly one page with no overlap or gap while
+/// the underlying rows are unchanged. The walk reads only `scope`'s rows.
+pub fn entity_list_page(
     rtxn: &ReadTransaction,
     keys: &dyn EntityKeys,
     scope: RowScope,
-    type_id: EntityTypeId,
+    type_id: Option<EntityTypeId>,
     filter: &EntityListFilter,
-    after_id: Option<[u8; 16]>,
+    after: Option<EntityListKey>,
     limit: usize,
 ) -> Result<EntityListPage, EntityOpError> {
     let idx = rtxn.open_table(ENTITY_BY_TYPE_TABLE)?;
     let primary = rtxn.open_table(ENTITIES_TABLE)?;
-    let lo: ByTypeKey = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        type_id.raw(),
-        after_id.unwrap_or([0u8; 16]),
-    );
+    let (first_type, last_type) =
+        type_id.map_or((0, u32::MAX), |type_id| (type_id.raw(), type_id.raw()));
+    let lo: ByTypeKey = match after {
+        Some(after) => (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            after.type_id.raw().max(first_type),
+            after.id,
+        ),
+        None => (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            first_type,
+            [0u8; 16],
+        ),
+    };
     let hi: ByTypeKey = (
         scope.namespace_id,
         scope.space_id_bytes,
-        type_id.raw(),
+        last_type,
         [0xFFu8; 16],
     );
 
     let mut rows = Vec::new();
     let mut has_more = false;
-    let mut last_id: Option<[u8; 16]> = None;
+    let mut last = None;
+    if lo > hi {
+        return Ok(EntityListPage {
+            rows,
+            has_more,
+            last,
+        });
+    }
 
     for entry in idx.range(lo..=hi)? {
         let (k, _) = entry?;
         let (k_ns, k_space, k_type, k_id) = k.value();
-        if k_ns != scope.namespace_id || k_space != scope.space_id_bytes || k_type != type_id.raw()
-        {
+        if k_ns != scope.namespace_id || k_space != scope.space_id_bytes {
             continue;
         }
-        // Resume strictly after the cursor id (the inclusive range starts
-        // AT `after_id`, so skip that exact row).
-        if let Some(a) = after_id {
-            if k_id <= a {
-                continue;
-            }
+        let key = EntityListKey {
+            type_id: EntityTypeId(k_type),
+            id: k_id,
+        };
+        // Resume strictly after the cursor key (the inclusive range starts
+        // AT it, so skip that exact row).
+        if after.is_some_and(|after| key <= after) {
+            continue;
         }
         let Some(g) = primary.get(&k_id)? else {
             continue;
@@ -1855,14 +1882,14 @@ pub fn entity_list_by_type_page(
             has_more = true;
             break;
         }
-        last_id = Some(k_id);
+        last = Some(key);
         rows.push(m.render(name.as_ref()));
     }
 
     Ok(EntityListPage {
         rows,
         has_more,
-        last_id,
+        last,
     })
 }
 
@@ -2209,25 +2236,28 @@ pub fn entity_put(
     mention: &MentionWrite,
 ) -> Result<(), EntityOpError> {
     require_entity_type_exists(wtxn, entity_type)?;
-    put_identity(wtxn, keys, scope, entity_id, entity_type, mention)
+    put_identity(wtxn, keys, scope, entity_id, entity_type, None, mention)
 }
 
 /// Graph rows use zero in the type index for assertion entities with open types.
 pub const OPEN_ASSERTION_ENTITY_TYPE: EntityTypeId = EntityTypeId(0);
 
+/// Create an assertion entity with the open `kind` its creating evidence
+/// gives it. The kind is fixed for the entity's lifetime, so every count
+/// derived from it stays consistent across later citations and forgets.
 pub fn put_assertion_entity(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,
     scope: RowScope,
     entity_id: EntityId,
     entity_type: EntityTypeId,
+    kind: Option<&brain_core::EntityKind>,
     mention: &MentionWrite,
 ) -> Result<(), EntityOpError> {
-    if entity_type == OPEN_ASSERTION_ENTITY_TYPE {
-        put_identity(wtxn, keys, scope, entity_id, entity_type, mention)
-    } else {
-        entity_put(wtxn, keys, scope, entity_id, entity_type, mention)
+    if entity_type != OPEN_ASSERTION_ENTITY_TYPE {
+        require_entity_type_exists(wtxn, entity_type)?;
     }
+    put_identity(wtxn, keys, scope, entity_id, entity_type, kind, mention)
 }
 
 fn put_identity(
@@ -2236,6 +2266,7 @@ fn put_identity(
     scope: RowScope,
     entity_id: EntityId,
     entity_type: EntityTypeId,
+    kind: Option<&brain_core::EntityKind>,
     mention: &MentionWrite,
 ) -> Result<(), EntityOpError> {
     let tag = keys.name_tag(entity_type, &normalize_name(&mention.payload.spelling))?;
@@ -2260,7 +2291,8 @@ fn put_identity(
         }
     }
 
-    let row = EntityMetadata::new_identity(entity_id, scope, entity_type, tag);
+    let mut row = EntityMetadata::new_identity(entity_id, scope, entity_type, tag);
+    row.kind = kind.map(|kind| kind.as_str().to_owned());
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
         t.put_graph_row(wtxn, &row.entity_id_bytes, &row)?;
@@ -2335,6 +2367,8 @@ pub fn entity_put_named(
 #[derive(Clone, Copy)]
 pub enum AssertionEntityEvidence {
     Finding(SpanId),
+    /// A name cited by its span in the memory text.
+    Text(brain_core::time::Span),
 }
 
 pub enum AssertionEntityResolution<'a> {
@@ -2366,12 +2400,28 @@ pub fn resolve_assertion_entity<'a>(
             .flatten()
             .filter(|text| text.len() <= MAX_SLOT_SPAN_BYTES)
         }),
+        AssertionEntityEvidence::Text(span) => span
+            .slice(input.text())
+            .ok()
+            .filter(|text| text.len() <= MAX_SLOT_SPAN_BYTES),
     };
     let Some(spelling) = spelling.filter(|spelling| !spelling.trim().is_empty()) else {
         return Ok(AssertionEntityResolution::Unresolved);
     };
-
     let scope = RowScope::new(input.namespace(), input.identity().space());
+    resolve_assertion_spelling(txn, keys, scope, entity_type, spelling)
+}
+
+/// Resolve `spelling` against the names and aliases of `entity_type` in
+/// `scope`: the one live entity it names, `Vacant` when it names none, and
+/// `Unresolved` when it names several or a dead one.
+pub fn resolve_assertion_spelling<'a>(
+    txn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_type: EntityTypeId,
+    spelling: &'a str,
+) -> Result<AssertionEntityResolution<'a>, EntityOpError> {
     let tag = name_tag_of(keys, entity_type, spelling)?;
     let typed_key = (
         scope.namespace_id,

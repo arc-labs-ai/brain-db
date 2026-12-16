@@ -329,7 +329,7 @@ pub enum ResolutionOutcome {
 
 ### ENTITY_LIST (0x0137)
 
-Paginated scan over the entity table. Cheap for small deployments; the query router is the better path for production-sized graphs.
+Keyset-paginated scan over the effective space's entities, in ascending `(entity_type_id, entity_id)` order. `entity_type_id = 0` lists every type, including assertion entities of open type `0`; a nonzero id lists that type only. The walk reads only the space's `entity_by_type` rows, so a page costs one page. The cursor is `namespace_id(4) ‖ space_id(16) ‖ entity_type_id(4, big-endian) ‖ entity_id(16)` of the last row; a cursor minted for another space is refused.
 
 #### Request body — `EntityListRequest`
 
@@ -405,6 +405,7 @@ pub struct EntityTombstoneResponse {
 pub struct EntityView {
     pub entity_id: WireUuid,
     pub entity_type_id: u32,
+    pub kind: Option<String>,               // open kind: referent label key of the creating evidence
     pub canonical_name: Option<String>,     // None = unnamed (no readable mention)
     pub normalized_name: Option<String>,    // server-computed; None exactly when canonical_name is
     pub aliases: Vec<String>,
@@ -418,7 +419,7 @@ pub struct EntityView {
 }
 ```
 
-Field semantics mirror `brain_core::Entity`. An unnamed entity — one whose every mention is archived or sealed under an erased subject's key — carries `None` names and timestamps, never `""` or `0`; a client choosing a display placeholder chooses it itself. One projection used by `GET`, `UPDATE`, `RENAME`, and `LIST` to avoid divergent response shapes.
+Field semantics mirror `brain_core::Entity`. `kind` is the open, coarse kind of the thing — `person`, `organization`, `place`, `thing` or a user detection label — taken from the labelled evidence that created the entity; it is not a declared type and is `None` for an entity created without labelled evidence. An unnamed entity — one whose every mention is archived or sealed under an erased subject's key — carries `None` names and timestamps, never `""` or `0`; a client choosing a display placeholder chooses it itself. One projection used by `GET`, `UPDATE`, `RENAME`, and `LIST` to avoid divergent response shapes.
 
 #### What `EntityView` deliberately omits
 

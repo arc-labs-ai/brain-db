@@ -353,13 +353,29 @@ impl CandidateQuantity {
 pub enum CandidateEntityRef {
     Finding(SpanId),
     Source(CandidateSourceRole),
-    /// Words the composer quoted for a role and named as one identifiable
-    /// referent; the entity's spelling is its resolved name.
+    /// A referent the composer named, cited by a text span: either a role's
+    /// quoted words carrying the composer's name for the one identifiable
+    /// referent they denote (the entity's spelling is that resolved name), or
+    /// an occurrence of a proper name the composer listed (the spelling is the
+    /// cited text), with the referent label for its kind when one matches.
     ///
     /// - Chat "Our team standup is at 9:30" → quote `Our team standup`, name `team standup`.
     /// - Clinical note "Patient's lisinopril was stopped" → quote `Patient's lisinopril`,
     ///   name `lisinopril`.
-    Named(CitationRef),
+    /// - Ticket "the payments-api connection-pool leak" → listed `payments-api`, kind `thing`.
+    Named(NamedMention),
+}
+
+/// The text span a composer-named referent cites and the active referent
+/// label for the kind the model gave, when one matches.
+///
+/// - Ticket "the payments-api connection-pool leak" → `span("payments-api"), label=thing`.
+/// - Clinical note "Dr. Imani's follow-up plan" → `span("Dr. Imani"), label=person`.
+/// - Chat "Our team standup is at 9:30" → `span("Our team standup"), label=None`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct NamedMention {
+    pub span: Span,
+    pub label: Option<DetectionLabelId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -386,11 +402,18 @@ impl CandidateEntity {
 
     /// A role's quoted words naming one identifiable referent spelled `name`.
     pub fn named(
-        quote: CitationRef,
+        quote: Span,
         name: &str,
         proposed_type: Option<AssertionEntityType>,
     ) -> Result<Self, ComposeReason> {
-        let mut entity = Self::new(CandidateEntityRef::Named(quote), proposed_type, false);
+        let mut entity = Self::new(
+            CandidateEntityRef::Named(NamedMention {
+                span: quote,
+                label: None,
+            }),
+            proposed_type,
+            false,
+        );
         entity.record_resolved_name(name)?;
         Ok(entity)
     }
@@ -434,9 +457,9 @@ impl CandidateSlot {
                 ..
             }) => Some(CitationRef::Finding(*id)),
             Self::Entity(CandidateEntity {
-                reference: CandidateEntityRef::Named(quote),
+                reference: CandidateEntityRef::Named(named),
                 ..
-            }) => Some(*quote),
+            }) => Some(CitationRef::Text(named.span)),
             Self::Literal { citation, .. }
             | Self::Quantity { citation, .. }
             | Self::Assertion { citation, .. } => match citation {
@@ -1152,6 +1175,7 @@ pub struct ComposedAssertions {
     window_failures: Box<[ComposeWindowFailure]>,
     diagnostics: Box<[AdmissionDiagnostic]>,
     questions: AnsweredQuestions,
+    names: Box<[NamedMention]>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1184,6 +1208,7 @@ impl ComposedAssertions {
             window_failures: Box::default(),
             diagnostics: Box::default(),
             questions: AnsweredQuestions::default(),
+            names: Box::default(),
         })
     }
 
@@ -1226,6 +1251,22 @@ impl ComposedAssertions {
     #[must_use]
     pub fn questions(&self) -> &AnsweredQuestions {
         &self.questions
+    }
+
+    /// The proper names the same compose call marked, at most
+    /// [`MAX_DETECTED_SPANS`] distinct spans in ascending span order.
+    #[must_use]
+    pub fn with_names(mut self, mut names: Vec<NamedMention>) -> Self {
+        names.sort_unstable_by_key(|name| (name.span.start(), name.span.end(), name.label));
+        names.dedup_by_key(|name| name.span);
+        names.truncate(MAX_DETECTED_SPANS);
+        self.names = names.into_boxed_slice();
+        self
+    }
+
+    #[must_use]
+    pub fn names(&self) -> &[NamedMention] {
+        &self.names
     }
 
     /// A finding counts as used when a decoded candidate cites its ID.

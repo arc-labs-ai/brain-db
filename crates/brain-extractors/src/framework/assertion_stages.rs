@@ -452,13 +452,9 @@ impl<'a> ComposeInput<'a> {
                 let slot_path = path.field(group).item(index)?;
                 let value = field.value();
                 match value {
-                    CandidateSlot::Entity(entity) => match entity.reference {
-                        CandidateEntityRef::Named(quote) if entity.resolved_name().is_some() => {
-                            self.verify_citation(quote).map(drop)
-                        }
-                        reference => self.check_entity(reference),
-                    }
-                    .map_err(|reason| slot_path.field(FactField::Quote).refuse(reason))?,
+                    CandidateSlot::Entity(entity) => self
+                        .check_entity(entity.reference)
+                        .map_err(|reason| slot_path.field(FactField::Quote).refuse(reason))?,
                     CandidateSlot::Time(time) => {
                         let malformed = || {
                             path.field(FactField::Time)
@@ -532,7 +528,8 @@ impl<'a> ComposeInput<'a> {
         Ok(())
     }
 
-    /// A named quote is an entity only as a role filler carrying its name.
+    /// A finding must be a referent finding; a named referent must cite text
+    /// of the memory and carry only a referent label.
     fn check_entity(&self, entity: CandidateEntityRef) -> Result<(), ComposeReason> {
         match entity {
             CandidateEntityRef::Finding(id) => {
@@ -545,8 +542,16 @@ impl<'a> ComposeInput<'a> {
                 }
                 Ok(())
             }
+            CandidateEntityRef::Named(named) => {
+                self.verify_citation(CitationRef::Text(named.span))?;
+                if named.label.is_some_and(|label| {
+                    self.schema.detection_labels().kind(label) != Some(LabelGroupKind::Entity)
+                }) {
+                    return Err(ComposeReason::MalformedCitation);
+                }
+                Ok(())
+            }
             CandidateEntityRef::Source(_) => Ok(()),
-            CandidateEntityRef::Named(_) => Err(ComposeReason::MalformedCandidate),
         }
     }
 

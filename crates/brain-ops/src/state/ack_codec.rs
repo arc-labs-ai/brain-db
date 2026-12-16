@@ -21,7 +21,7 @@ use std::convert::TryFrom;
 
 use brain_core::MemoryId;
 use brain_core::{
-    Entity, EntityAttributes, EntityId, EntityTypeId, MergeId, RelationId, StatementId,
+    Entity, EntityAttributes, EntityId, EntityKind, EntityTypeId, MergeId, RelationId, StatementId,
 };
 use brain_storage::wal::record::Lsn;
 
@@ -48,6 +48,8 @@ pub enum CodecError {
     LengthOverflow(u32),
     #[error("presence byte must be 0 or 1, got {0}")]
     BadPresence(u8),
+    #[error("entity kind is not a label key")]
+    BadEntityKind,
 }
 
 // ---------------------------------------------------------------------------
@@ -492,6 +494,7 @@ fn read_supersede_replacement_id(c: &mut Cursor<'_>) -> Result<SupersedeReplacem
 fn write_entity(out: &mut Vec<u8>, e: &Entity) {
     out.extend_from_slice(&e.id.to_bytes());
     write_u32(out, e.entity_type.raw());
+    write_opt_string(out, e.kind.as_ref().map(EntityKind::as_str));
     write_opt_string(out, e.canonical_name.as_deref());
     write_opt_string(out, e.normalized_name.as_deref());
     write_len(out, e.aliases.len());
@@ -518,6 +521,10 @@ fn write_entity(out: &mut Vec<u8>, e: &Entity) {
 fn read_entity(c: &mut Cursor<'_>) -> Result<Entity, CodecError> {
     let id = EntityId::from_bytes(c.bytes16()?);
     let entity_type = EntityTypeId::from(c.u32()?);
+    let kind = match c.opt_string()? {
+        Some(kind) => Some(EntityKind::new(&kind).ok_or(CodecError::BadEntityKind)?),
+        None => None,
+    };
     let canonical_name = c.opt_string()?;
     let normalized_name = c.opt_string()?;
     let alias_count = c.count(4)?;
@@ -541,6 +548,7 @@ fn read_entity(c: &mut Cursor<'_>) -> Result<Entity, CodecError> {
     Ok(Entity {
         id,
         entity_type,
+        kind,
         canonical_name,
         normalized_name,
         aliases,

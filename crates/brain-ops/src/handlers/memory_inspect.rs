@@ -575,6 +575,7 @@ impl<'a> MemoryLifecycleRead<'a> {
                         id: id.to_bytes(),
                         name: entity.canonical_name,
                         type_qname: qnames.resolve(self.txn, entity.entity_type.raw()),
+                        kind: entity.kind.map(String::from),
                         aliases: entity.aliases,
                     });
                     key.4 = u64::MAX;

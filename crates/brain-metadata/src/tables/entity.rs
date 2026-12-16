@@ -36,7 +36,8 @@ use crate::impl_redb_rkyv_value;
 use crate::tables::entity_mention::{NameTag, NAME_TAG_LEN, NO_NAME_TAG};
 use crate::tables::scope::RowScope;
 use brain_core::{
-    Entity, EntityAttributes, EntityId, EntityTypeId, NamespaceId, SpaceId, SubjectId,
+    Entity, EntityAttributes, EntityId, EntityKind, EntityType, EntityTypeId, NamespaceId, SpaceId,
+    SubjectId,
 };
 use redb::TableDefinition;
 
@@ -236,6 +237,10 @@ pub struct EntityMetadata {
     pub merged_into_bytes: Option<[u8; 16]>,
     pub embedding_version: u32,
     pub flags: u32,
+    /// The open, coarse kind of the thing: the detection label key of the
+    /// first labelled evidence that named it. Schema vocabulary, never a
+    /// spelling. `None` until labelled evidence names the entity.
+    pub kind: Option<String>,
 }
 
 impl EntityMetadata {
@@ -257,7 +262,22 @@ impl EntityMetadata {
             merged_into_bytes: None,
             embedding_version: 0,
             flags: 0,
+            kind: None,
         }
+    }
+
+    /// The entity's open kind, when labelled evidence gave it one.
+    #[must_use]
+    pub fn kind(&self) -> Option<EntityKind> {
+        self.kind.as_deref().and_then(EntityKind::new)
+    }
+
+    /// Whether the entity is a person: the person entity type, or the
+    /// `person` kind.
+    #[must_use]
+    pub fn is_person(&self) -> bool {
+        self.entity_type() == EntityType::PERSON_ID
+            || self.kind().is_some_and(|kind| kind.is_person())
     }
 
     #[must_use]
@@ -342,6 +362,7 @@ impl EntityMetadata {
         Entity {
             id: self.entity_id(),
             entity_type: self.entity_type(),
+            kind: self.kind(),
             normalized_name: canonical_name
                 .as_deref()
                 .map(crate::entity::ops::normalize_name),

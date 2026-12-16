@@ -72,7 +72,7 @@
 
 use std::collections::BTreeMap;
 
-use brain_core::{EntityId, EntityType, EntityTypeId, MemoryId};
+use brain_core::{EntityId, EntityTypeId, MemoryId};
 use brain_crypto::{generate_kek, Binding, CryptoError, KeyRing, SealedSecret};
 use brain_storage::SpaceIdentity;
 use redb::{ReadableTable, TableDefinition, WriteTransaction};
@@ -1418,7 +1418,7 @@ fn count_citation_transition(
     let is_person = wtxn
         .open_table(ENTITIES_TABLE)?
         .get(survivor.to_bytes())?
-        .is_some_and(|row| row.value().entity_type() == EntityType::PERSON_ID);
+        .is_some_and(|row| row.value().is_person());
     apply_memory_count_delta(
         wtxn,
         scope,

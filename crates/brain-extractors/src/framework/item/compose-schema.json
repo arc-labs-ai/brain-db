@@ -13,11 +13,19 @@
       "items": {
         "$ref": "#/$defs/question"
       }
+    },
+    "names": {
+      "type": "array",
+      "description": "Every proper name the memory mentions: a named person, organisation or group, place, or named thing or product, including a name inside a longer phrase. name is the name exactly as written; kind is one of name_kinds.",
+      "items": {
+        "$ref": "#/$defs/name"
+      }
     }
   },
   "required": [
     "assertions",
-    "questions"
+    "questions",
+    "names"
   ],
   "additionalProperties": false,
   "$defs": {
@@ -34,6 +42,22 @@
       "required": [
         "question",
         "answer"
+      ],
+      "additionalProperties": false
+    },
+    "name": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "kind"
       ],
       "additionalProperties": false
     },
@@ -197,7 +221,9 @@
               "anyOf": [
                 {
                   "type": "array",
-                  "items": {"type": "string"}
+                  "items": {
+                    "type": "string"
+                  }
                 },
                 {
                   "type": "string"

@@ -313,7 +313,7 @@ Each primary table stays id-keyed with the owner scope on the row value; each se
 | `merge_log` | (timestamp, merge_id) | MergeRecord | Entity merges |
 | `entity_merge_audit_overflow` | AuditId | rerouted-id list | Overflow for a merge that moved many rows |
 | `merge_review_queue` / `merge_review_by_status` | (scope, EntityId) / (status, …) | ReviewItem / () | Ambiguous-band resolutions awaiting re-check |
-| `entity_by_type` | (namespace_id, space_id, entity_type_id, EntityId) | () | Type-filtered `ENTITY_LIST` |
+| `entity_by_type` | (namespace_id, space_id, entity_type_id, EntityId) | () | `ENTITY_LIST`, one type or every type of the space |
 | `entity_vectors` | EntityId | vector bytes | Durable entity embeddings for tier-3 resolution |
 | `entity_types_by_scope` | (namespace_id, space_id, name) | EntityTypeId | Type name → id. `space_id` all-zero is the namespace-wide base; a non-zero space is an overlay only that space resolves. Lookup walks `(ns, space) → (ns, base) → (SYSTEM, base)`, narrowest first |
 | `predicates_by_scope` | (qname, space_id) | PredicateId | Predicate name → id, same base/overlay rule. `qname` leads because it already carries the namespace (`"namespace:name"`), and a qname-first key keeps every space's copy of one name a contiguous range, so "is this declared in any space" is a range scan |
@@ -509,7 +509,7 @@ The entity tables introduced in §15 carry additional structure for the resolver
 
 ```
 key:   EntityId (16 bytes)
-value: rkyv-serialized Entity (namespace_id, space_id, canonical_name, aliases, type, attributes, mention_count, timestamps, merged_into, embedding_version)
+value: rkyv-serialized Entity (namespace_id, space_id, canonical_name, aliases, type, kind, attributes, mention_count, timestamps, merged_into, embedding_version)
 ```
 
 The owner `(namespace_id, space_id)` scope is stored on the row value; the primary lookup is id-keyed and does not scope-check (the handler filters by the row's scope).

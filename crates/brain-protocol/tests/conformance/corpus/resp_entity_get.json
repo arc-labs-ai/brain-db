@@ -85,6 +85,7 @@
         68
       ],
       "entity_type_id": 1,
+      "kind": "person",
       "canonical_name": "Ada",
       "normalized_name": "ada",
       "aliases": [

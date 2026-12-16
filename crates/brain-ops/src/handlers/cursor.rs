@@ -208,6 +208,77 @@ pub fn paginate_within<T>(
     (items, next)
 }
 
+/// Encoded length of a keyed cursor: `namespace_id(4) + space_id(16) +
+/// sort key(4) + last_id(16)`.
+const KEYED_CURSOR_LEN: usize = CURSOR_LEN + 4;
+
+/// Encode a continuation token for a listing ordered by `(sort key, id)`:
+/// resume strictly after `last` within `scope`.
+#[must_use]
+pub fn encode_keyed(scope: RowScope, last: (u32, [u8; 16])) -> Vec<u8> {
+    let mut out = Vec::with_capacity(KEYED_CURSOR_LEN);
+    out.extend_from_slice(&scope.namespace_id.to_le_bytes());
+    out.extend_from_slice(&scope.space_id_bytes);
+    out.extend_from_slice(&last.0.to_be_bytes());
+    out.extend_from_slice(&last.1);
+    out
+}
+
+/// Decode the optional keyed request cursor: `None` when empty (first
+/// page), otherwise the `(sort key, id)` to resume strictly after.
+///
+/// Rejects a truncated, over-long, or out-of-tenant cursor with
+/// [`OpError::InvalidRequest`].
+pub fn decode_keyed_opt(
+    scope: RowScope,
+    cursor: &[u8],
+) -> Result<Option<(u32, [u8; 16])>, OpError> {
+    if cursor.is_empty() {
+        return Ok(None);
+    }
+    if cursor.len() != KEYED_CURSOR_LEN {
+        return Err(OpError::InvalidRequest("malformed cursor".into()));
+    }
+    let (scoped, key) = cursor.split_at(4 + 16);
+    let mut id_cursor = scoped.to_vec();
+    id_cursor.extend_from_slice(&key[4..]);
+    let id = decode(scope, &id_cursor)?;
+    let mut sort = [0u8; 4];
+    sort.copy_from_slice(&key[..4]);
+    Ok(Some((u32::from_be_bytes(sort), id)))
+}
+
+/// Keep a prefix of `items`, already sorted by `key_of`, within the budget;
+/// the token names the last kept row's key when rows remain past it,
+/// whether on this candidate list (`more_beyond` false) or beyond it.
+pub fn paginate_keyed<T>(
+    scope: RowScope,
+    mut items: Vec<T>,
+    more_beyond: bool,
+    budget: PageBudget,
+    key_of: impl Fn(&T) -> (u32, [u8; 16]),
+    size_of: impl Fn(&T) -> usize,
+) -> (Vec<T>, Vec<u8>) {
+    let mut fill = budget.start();
+    for item in items.iter().take(budget.max_rows) {
+        if !fill.admit(size_of(item)) || fill.remaining_bytes.is_none() {
+            break;
+        }
+    }
+    let rows = fill.rows;
+    let has_more = more_beyond || items.len() > rows;
+    items.truncate(rows);
+    let next = if has_more {
+        items
+            .last()
+            .map(|last| encode_keyed(scope, key_of(last)))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    (items, next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

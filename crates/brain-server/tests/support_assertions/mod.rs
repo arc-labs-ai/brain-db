@@ -30,7 +30,7 @@ use crate::support_extraction_provider::Provider;
 use crate::support_harness::{self, KeywordDispatcher, ProviderKey, Server};
 
 pub const SPACE: Space = Space::new("assertions", "invariants");
-const SUBJECT: &str = "test-reader";
+pub const SUBJECT: &str = "test-reader";
 const FIXTURE_SCHEMA: &str = include_str!("../fixtures/assertion-invariants.brain");
 
 type Completion = Box<dyn Fn(&Value) -> Vec<Value> + Send>;

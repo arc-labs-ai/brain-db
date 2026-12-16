@@ -47,8 +47,8 @@ use crate::StatementWriteTransaction;
 use std::collections::BTreeMap;
 
 use brain_core::{
-    canonical_pair, EdgeKindRef, EntityId, EntityType, EntityTypeId, MemoryId, MergeId, NodeRef,
-    RelationId, RelationTypeId, StatementId, StatementKind, StatementObject,
+    canonical_pair, EdgeKindRef, EntityId, EntityTypeId, MemoryId, MergeId, NodeRef, RelationId,
+    RelationTypeId, StatementId, StatementKind, StatementObject,
 };
 use redb::{ReadableTable, WriteTransaction};
 
@@ -836,7 +836,7 @@ fn adjust_merged_memory_entity_counts(
     let survivor_is_person = loop {
         let row = load_entity(wtxn, survivor)?;
         let Some(next) = row.merged_into() else {
-            break row.entity_type() == EntityType::PERSON_ID;
+            break row.is_person();
         };
         if hops == MERGE_REDIRECT_MAX_HOPS {
             return Err(EntityOpError::MergeRedirectCycle(direct_survivor).into());
@@ -844,7 +844,7 @@ fn adjust_merged_memory_entity_counts(
         survivor = next;
         hops += 1;
     };
-    let merged_is_person = load_entity(wtxn, merged)?.entity_type() == EntityType::PERSON_ID;
+    let merged_is_person = load_entity(wtxn, merged)?.is_person();
     let survivor_tree = entity_merged_from_inside_wtxn(wtxn, scope, survivor)?;
     let merged_tree = entity_merged_from_inside_wtxn(wtxn, scope, merged)?;
     let merged_entities: Vec<_> = std::iter::once(merged)

@@ -85,6 +85,7 @@
         68
       ],
       "entity_type_id": 4,
+      "kind": null,
       "canonical_name": "Ada Lovelace",
       "normalized_name": "ada lovelace",
       "aliases": [

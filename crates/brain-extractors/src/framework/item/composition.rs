@@ -5,7 +5,7 @@ mod schema_validation;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use brain_core::nodes::assertion::MAX_QUANTITIES;
+use brain_core::nodes::assertion::{MAX_QUANTITIES, MAX_SLOT_SPAN_BYTES};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AnsweredQuestion, AnsweredQuestions,
     AssertionCandidate, AssertionCandidateParts, AssertionPredicateDef, CandidateAttribution,
@@ -15,6 +15,9 @@ use brain_core::nodes::assertion_derivation::{
     ComposedCandidate, FactField, FactFieldPath, FactLinkKind, LabelGroupKind, ProposedTime,
     ProposedTimeUse, RoleMultiplicity, RoleValueKind, MAX_DERIVATION_CANDIDATES,
     MAX_SLOT_DOWNGRADES,
+};
+use brain_core::nodes::assertion_derivation::{
+    DetectionLabelId, LabelGroupKind, NamedMention, MAX_DETECTED_SPANS,
 };
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, Modality, Polarity,
@@ -58,11 +61,14 @@ fn decode_document(
     let fields = envelope
         .as_object_mut()
         .filter(|fields| {
-            fields.len() == 1 + usize::from(fields.contains_key("questions"))
+            fields.len()
+                == 1 + usize::from(fields.contains_key("questions"))
+                    + usize::from(fields.contains_key("names"))
                 && fields.contains_key("assertions")
         })
         .ok_or(ComposeFailure::InvalidOutput)?;
     let proposed_questions = fields.remove("questions");
+    let proposed_names = fields.remove("names");
     let assertions = fields
         .get_mut("assertions")
         .ok_or(ComposeFailure::InvalidOutput)?;
@@ -106,6 +112,7 @@ fn decode_document(
     let scope = input.window_span().or(full);
     let locator = QuoteLocator::new(input.memory_text());
     let questions = answered_questions(proposed_questions, &locator, scope);
+    let names = named_mentions(proposed_names, input, scope);
     let mut identities = HashMap::new();
     let mut diagnostics = Vec::new();
     let mut pending_links = Vec::with_capacity(assertions.len());
@@ -229,7 +236,86 @@ fn decode_document(
             value
                 .with_diagnostics(diagnostics.into_boxed_slice())
                 .with_questions(questions)
+                .with_names(names)
         })
+    })
+}
+
+/// Every occurrence inside the extraction scope of each proper name compose
+/// listed, as whole words, with the active referent label matching its kind.
+/// A malformed name or an unknown kind never refuses the assertions: the
+/// first is dropped, the second keeps the name without a label.
+fn named_mentions(
+    proposed: Option<Value>,
+    input: ComposeInput<'_>,
+    scope: Option<Span>,
+) -> Vec<NamedMention> {
+    #[derive(Deserialize)]
+    struct Proposed {
+        name: String,
+        kind: String,
+    }
+    let (Some(Value::Array(rows)), Some(scope)) = (proposed, scope) else {
+        return Vec::new();
+    };
+    let text = input.memory_text();
+    let mut names = Vec::new();
+    for row in rows {
+        let Ok(Proposed { name, kind }) = serde_json::from_value::<Proposed>(row) else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() || name.len() > MAX_SLOT_SPAN_BYTES {
+            continue;
+        }
+        let label = referent_label(input, &kind);
+        for span in whole_word_occurrences(text, scope, name) {
+            if names.len() == MAX_DETECTED_SPANS {
+                return names;
+            }
+            names.push(NamedMention { span, label });
+        }
+    }
+    names
+}
+
+/// The active referent label whose key names `kind`.
+pub fn referent_label(input: ComposeInput<'_>, kind: &str) -> Option<DetectionLabelId> {
+    let kind = kind.trim();
+    input
+        .schema()
+        .detection_labels()
+        .groups()
+        .iter()
+        .filter(|group| group.kind == LabelGroupKind::Entity)
+        .flat_map(|group| group.labels.iter())
+        .find(|label| {
+            label
+                .key
+                .rsplit(':')
+                .next()
+                .is_some_and(|key| key.eq_ignore_ascii_case(kind))
+        })
+        .map(|label| label.id)
+}
+
+/// Occurrences of `name` in `scope` not adjoining another letter or digit.
+fn whole_word_occurrences<'a>(
+    text: &'a str,
+    scope: Span,
+    name: &'a str,
+) -> impl Iterator<Item = Span> + 'a {
+    let start = scope.start() as usize;
+    let window = text.get(start..scope.end() as usize).unwrap_or_default();
+    window.match_indices(name).filter_map(move |(offset, _)| {
+        let from = start + offset;
+        let to = from + name.len();
+        let before = text[..from].chars().next_back();
+        let after = text[to..].chars().next();
+        if before.is_some_and(char::is_alphanumeric) || after.is_some_and(char::is_alphanumeric) {
+            return None;
+        }
+        Span::new(u32::try_from(from).ok()?, u32::try_from(to).ok()?).ok()
     })
 }
 
@@ -716,7 +802,7 @@ impl Fact {
                 let name_path = path.field(Roles).item(index)?.field(Name);
                 match value {
                     CandidateSlot::Literal {
-                        citation: CandidateCitation::Quote(quote),
+                        citation: CandidateCitation::Quote(CitationRef::Text(quote)),
                         ..
                     } => {
                         value = CandidateSlot::Entity(

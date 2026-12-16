@@ -991,7 +991,8 @@ impl TryFrom<MemoryLifecycleFields> for MemoryLifecycleWire {
 pub struct MemoryRowCounts {
     pub statements: u64,
     pub entities: u64,
-    /// Entities of the built-in Person type; included in `entities`.
+    /// Entities of the built-in Person type or of the `person` kind;
+    /// included in `entities`.
     pub people: u64,
     pub relations: u64,
     pub links_in: u64,
@@ -1290,6 +1291,9 @@ pub struct InspectEntityWire {
     pub id: WireUuid,
     pub name: Option<String>,
     pub type_qname: String,
+    /// The entity's open kind (`person`, `organization`, `place`, `thing`
+    /// or a user detection label); `None` when no labelled evidence named it.
+    pub kind: Option<String>,
     pub aliases: Vec<String>,
 }
 
