@@ -2716,6 +2716,10 @@ pub struct RecallTraceResolution {
 pub struct RecallTraceRetriever {
     /// Semantic, Lexical, Statement, or Graph.
     pub name: RetrieverNameWire,
+    /// The lane this entry reports. Several statement lanes share the
+    /// `Statement` name; the lane tells them apart (`hype` for answered
+    /// questions).
+    pub lane: RecallTraceLane,
     /// Terminal status of the lane.
     pub status: RecallTraceRetrieverStatus,
     /// Human-readable detail for the non-terminal statuses: the skip reason
@@ -2918,13 +2922,16 @@ pub struct MatchedStatement {
     pub event_at_unix_nanos: Option<u64>,
 }
 
-/// The indexed question that matched a recalled memory.
+/// The stored answered question that matched a recalled memory.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MatchedQuestion {
+    /// Position among the memory's stored questions, as MEMORY_INSPECT lists them.
     pub ordinal: u32,
     pub source: MatchedQuestionSourceWire,
     pub text: String,
+    /// The bytes of the memory's text that answer the question.
+    pub answer_range: InspectTextRangeWire,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

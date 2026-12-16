@@ -117,8 +117,8 @@ pub use documents::{
     read_space_search_documents, DerivedDocumentKind, DerivedDocumentPath, DerivedSearchDocument,
 };
 pub use hype::{
-    hype_question_count, hype_vector_page, source_hype_questions, HypeCursor, HypeQuestion,
-    HypeVector, HypeVectorPage, HypeVectorRow,
+    hype_question_count, hype_vector_page, source_hype_question, source_hype_questions, HypeCursor,
+    HypeQuestion, HypeVector, HypeVectorPage, HypeVectorRow,
 };
 pub use hype_graph::{
     cited_entity_names, entity_questions, source_question_entities, QuestionPosting,

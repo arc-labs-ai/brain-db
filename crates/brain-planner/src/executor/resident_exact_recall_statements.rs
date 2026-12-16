@@ -122,6 +122,37 @@ pub fn record_relevance_mode(
     }
 }
 
+/// The answered question that matched each source memory of a recall: the
+/// best-ranked question of the most specific lane that matched it. The
+/// answered-question vector lane (`hype`) comes first, then the
+/// question-subject lane, then lexical matches on question text.
+#[derive(Default)]
+pub struct MatchedQuestions {
+    by_memory: HashMap<MemoryId, (u8, StatementId)>,
+}
+
+impl MatchedQuestions {
+    /// Adds the questions the lane tagged `tag` matched.
+    pub fn add(&mut self, tag: &str, questions: HashMap<MemoryId, StatementId>) {
+        let priority = match tag {
+            HYPE_LANE => 0,
+            crate::executor::QUESTION_SUBJECT_LANE => 1,
+            _ => 2,
+        };
+        for (memory, question) in questions {
+            let entry = self.by_memory.entry(memory).or_insert((priority, question));
+            if priority < entry.0 {
+                *entry = (priority, question);
+            }
+        }
+    }
+
+    /// The question document that matched `memory`, if any did.
+    pub fn get(&self, memory: MemoryId) -> Option<StatementId> {
+        self.by_memory.get(&memory).map(|&(_, question)| question)
+    }
+}
+
 /// One fusion ranking over the source memories promoted by statement scorers.
 #[derive(Default)]
 pub struct ClaimEvidenceRanking {
@@ -178,11 +209,17 @@ pub struct StatementMatches {
     pub ranked: Vec<RankedItem>,
     pub exhaustion: Option<StatementExhaustion>,
     by_memory: HashMap<MemoryId, Vec<StatementId>>,
+    questions: HashMap<MemoryId, StatementId>,
     promotions: Vec<StatementEvidencePair>,
     support: Vec<StatementEvidencePair>,
 }
 
 impl StatementMatches {
+    /// Takes the best-ranked answered question this lane matched per source memory.
+    pub fn take_questions(&mut self) -> HashMap<MemoryId, StatementId> {
+        std::mem::take(&mut self.questions)
+    }
+
     /// Takes promotion and support pairs captured only when tracing is enabled.
     pub fn take_trace_pairs(&mut self) -> (Vec<StatementEvidencePair>, Vec<StatementEvidencePair>) {
         (
@@ -1190,6 +1227,11 @@ where
                     }
                     PassageVote::RelevanceOnly(memory) => *memory,
                 };
+                if let Candidate::Document(hit) = candidate.address {
+                    if hit.kind == DerivedDocumentKind::GeneratedQuestion {
+                        result.questions.entry(memory).or_insert(hit.id);
+                    }
+                }
                 if !promoted.insert((candidate.lane, memory)) {
                     record_vote(
                         trace.as_deref_mut(),

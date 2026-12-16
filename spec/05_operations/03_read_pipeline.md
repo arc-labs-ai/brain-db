@@ -653,9 +653,17 @@ using their stored vectors. Hard-forgotten and erased memories are ineligible.
 
 ### Matched question
 
-`matched_question` is null on exact-space RECALL: answered questions reach a
-memory through the `hype` lane, whose trace rows name the question documents
-that matched.
+A hit's `matched_question` is the stored answered question that brought the
+memory into the recall: among the question documents the statement lanes
+admitted for that memory, the best-ranked one of the most specific lane — the
+answered-question vector lane first, then the question-subject lane (both
+traced as the `hype` lane), then lexical matches on question text. It carries
+the question text, its ordinal among the memory's stored questions (the order
+MEMORY_INSPECT lists them), `source = hyde` and `answer_range`, the half-open
+byte range of the memory text that answers it. It is null when no stored
+question of the memory was admitted, when the question was replaced since, or
+when the caller's keys cannot open it. Several statement lanes share the
+`Statement` retriever name; each trace retriever entry names its `lane`.
 
 ### Time axes
 
@@ -870,6 +878,7 @@ for lanes that produce ranked items:
 ```rust
 struct RecallTraceRetriever {
     name: RetrieverNameWire,
+    lane: RecallTraceLane,                  // memory_lexical | semantic | statement_lexical | statement_vector | hype | typed_graph
     status: RecallTraceRetrieverStatus,     // Success | Skipped | Timeout | Failure
     status_detail: String,                  // skip reason / error message
     latency_ms: f64,                        // 0.0 when skipped

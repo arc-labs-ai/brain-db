@@ -85,7 +85,11 @@
         "matched_question": {
           "ordinal": 2,
           "source": "turn",
-          "text": "What does Ana like?"
+          "text": "What does Ana like?",
+          "answer_range": {
+            "start": 4,
+            "end": 10
+          }
         },
         "exchange": [
           {
