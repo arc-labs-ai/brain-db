@@ -99,9 +99,11 @@ families is [17.01 Signals](../17_observability/01_signals.md); families that
 are declared but not yet emitted are marked there and in
 [17.03 Alerts](../17_observability/03_alerts.md).
 
-The debug snapshot is a point-in-time structure for one shard with four populated fields: `workers` (the scheduler snapshot), `pending_requests`
+The debug snapshot is a point-in-time structure for one shard with five populated fields: `workers` (the scheduler snapshot), `pending_requests`
 (the shard's dispatch-queue depth), `derivation_queue` (the extraction
-backlog), and `in_memory_state_summary` (HNSW plus storage stats).
+backlog), `in_memory_state_summary` (HNSW plus storage stats), and
+`space_consolidation` (failed consolidation attempts in all and by reason,
+clusters given up by reason, and the last failure's reason and Unix time).
 `pending_requests` and `derivation_queue` are deliberately separate: the first
 is requests waiting milliseconds for the executor, the second is memories
 waiting minutes to hours to become graph, and summing them hides both.

@@ -404,7 +404,9 @@ struct FakeOwner {
     queue: RefCell<BTreeSet<u64>>,
     nodes: RefCell<BTreeMap<MemoryId, ConsolidationFacts>>,
     commits: RefCell<Vec<ConsolidationCommit>>,
-    fail_commit: Cell<Option<SpaceDerivationPortError>>,
+    fail_commit: Cell<Option<ConsolidationCommitError>>,
+    /// Every consolidating commit fails its summary with this reason.
+    fail_summaries: Cell<Option<ConsolidationFailure>>,
     cleared: Cell<usize>,
     loads: Cell<usize>,
 }
@@ -452,14 +454,13 @@ impl SpaceConsolidationPort for FakeOwner {
         })
     }
 
-    fn commit(
-        &self,
-        _: SpaceDerivationTarget,
-        commit: ConsolidationCommit,
-    ) -> PortFuture<'_, ConsolidationApplied> {
+    fn commit(&self, _: SpaceDerivationTarget, commit: ConsolidationCommit) -> CommitFuture<'_> {
         Box::pin(async move {
             if let Some(error) = self.fail_commit.take() {
                 return Err(error);
+            }
+            if let (Some(failure), true) = (self.fail_summaries.get(), commit.consolidates()) {
+                return Err(ConsolidationCommitError::Summary(failure));
             }
             let (settles, applied) = match &commit {
                 ConsolidationCommit::Consolidate {
@@ -498,12 +499,58 @@ impl SpaceConsolidationPort for FakeOwner {
     }
 }
 
+/// The failure state a worker keeps across passes.
+#[derive(Default)]
+struct Ledger {
+    clusters: RefCell<ClusterAttempts>,
+    metrics: ConsolidationMetrics,
+}
+
+impl Ledger {
+    fn view(&self) -> FailureLedger<'_> {
+        FailureLedger {
+            clusters: &self.clusters,
+            metrics: &self.metrics,
+        }
+    }
+}
+
+fn pass_at(
+    owner: &dyn SpaceConsolidationPort,
+    retry: &RefCell<SpaceBackoff>,
+    ledger: &Ledger,
+    now: u64,
+) -> ConsolidationPassReport {
+    block_on(run_consolidation_pass(
+        owner,
+        retry,
+        &ledger.view(),
+        64,
+        now,
+        &|| false,
+    ))
+}
+
 fn pass(
     owner: &FakeOwner,
     retry: &RefCell<SpaceBackoff>,
     budget: usize,
 ) -> ConsolidationPassReport {
-    block_on(run_consolidation_pass(owner, retry, budget, NOW, &|| false))
+    let ledger = Ledger::default();
+    block_on(run_consolidation_pass(
+        owner,
+        retry,
+        &ledger.view(),
+        budget,
+        NOW,
+        &|| false,
+    ))
+}
+
+fn unavailable(reason: &str) -> Option<ConsolidationCommitError> {
+    Some(ConsolidationCommitError::Owner(
+        SpaceDerivationPortError::Unavailable(reason.into()),
+    ))
 }
 
 fn pairs() -> Vec<(u64, ConsolidationFacts)> {
@@ -547,11 +594,7 @@ fn pass_stops_at_the_consolidation_budget_and_keeps_the_rest_queued() {
 #[test]
 fn failed_commit_keeps_the_queue_and_defers_the_space() {
     let owner = FakeOwner::with(&[1, 2], pairs());
-    owner
-        .fail_commit
-        .set(Some(SpaceDerivationPortError::Unavailable(
-            "summariser".into(),
-        )));
+    owner.fail_commit.set(unavailable("commit lane"));
     let retry = RefCell::new(SpaceBackoff::default());
     let report = pass(&owner, &retry, 64);
     assert_eq!(report.faults, 1);
@@ -572,11 +615,11 @@ fn failed_commit_keeps_the_queue_and_defers_the_space() {
 #[test]
 fn missing_credential_is_no_fault_and_waits_its_long_delay() {
     let owner = FakeOwner::with(&[1, 2], pairs());
-    owner
-        .fail_commit
-        .set(Some(SpaceDerivationPortError::NoCredential(
+    owner.fail_commit.set(Some(ConsolidationCommitError::Owner(
+        SpaceDerivationPortError::NoCredential(
             "namespace `acme` has no LLM provider credential".into(),
-        )));
+        ),
+    )));
     let retry = RefCell::new(SpaceBackoff::default());
     let report = pass(&owner, &retry, 64);
     assert_eq!((report.no_credential, report.faults), (1, 0));
@@ -588,13 +631,9 @@ fn missing_credential_is_no_fault_and_waits_its_long_delay() {
     assert!(retry.borrow().space_due(target(), NOW + wait));
 
     // A fault after the credential arrives starts at the first fault delay.
-    owner
-        .fail_commit
-        .set(Some(SpaceDerivationPortError::Unavailable(
-            "provider".into(),
-        )));
+    owner.fail_commit.set(unavailable("commit lane"));
     let later = NOW + wait;
-    let report = block_on(run_consolidation_pass(&owner, &retry, 64, later, &|| false));
+    let report = pass_at(&owner, &retry, &Ledger::default(), later);
     assert_eq!(report.faults, 1);
     assert!(retry
         .borrow()
@@ -604,11 +643,11 @@ fn missing_credential_is_no_fault_and_waits_its_long_delay() {
 #[test]
 fn full_write_queue_defers_until_its_retry_hint() {
     let owner = FakeOwner::with(&[1, 2], pairs());
-    owner
-        .fail_commit
-        .set(Some(SpaceDerivationPortError::QueueFull {
+    owner.fail_commit.set(Some(ConsolidationCommitError::Owner(
+        SpaceDerivationPortError::QueueFull {
             retry_after_ms: 250,
-        }));
+        },
+    )));
     let retry = RefCell::new(SpaceBackoff::default());
     let report = pass(&owner, &retry, 64);
     assert_eq!(report.queue_full, 1);
@@ -641,11 +680,7 @@ fn load_answering_another_space_is_refused() {
                 })
             })
         }
-        fn commit(
-            &self,
-            t: SpaceDerivationTarget,
-            c: ConsolidationCommit,
-        ) -> PortFuture<'_, ConsolidationApplied> {
+        fn commit(&self, t: SpaceDerivationTarget, c: ConsolidationCommit) -> CommitFuture<'_> {
             self.0.commit(t, c)
         }
         fn clear_pending(&self, t: SpaceDerivationTarget) -> PortFuture<'_, bool> {
@@ -654,7 +689,7 @@ fn load_answering_another_space_is_refused() {
     }
     let owner = Elsewhere(FakeOwner::with(&[1], Vec::new()));
     let retry = RefCell::new(SpaceBackoff::default());
-    let report = block_on(run_consolidation_pass(&owner, &retry, 64, NOW, &|| false));
+    let report = pass_at(&owner, &retry, &Ledger::default(), NOW);
     assert_eq!(report.faults, 1);
     assert!(owner.0.commits.borrow().is_empty());
 }
@@ -689,19 +724,14 @@ fn consolidation_faults_back_off_and_log_only_transitions() {
     }
 
     let owner = FakeOwner::with(&[1, 2], pairs());
-    let fail_next_commit = || {
-        owner
-            .fail_commit
-            .set(Some(SpaceDerivationPortError::Unavailable(
-                "test provider".into(),
-            )));
-    };
+    let fail_next_commit = || owner.fail_commit.set(unavailable("commit lane"));
     let retry = RefCell::new(SpaceBackoff::default());
     let events = Arc::new(Mutex::new(Vec::new()));
     let _subscriber = tracing::subscriber::set_default(HealthEvents(events.clone()));
     let mut failing = FailingSpaces::default();
+    let ledger = Ledger::default();
     let mut run_at = |now| {
-        let report = block_on(run_consolidation_pass(&owner, &retry, 64, now, &|| false));
+        let report = pass_at(&owner, &retry, &ledger, now);
         for (target, health) in report.health {
             failing.observe(target, health);
         }
@@ -721,4 +751,170 @@ fn consolidation_faults_back_off_and_log_only_transitions() {
     failing.observe(target(), SpaceHealth::Recovered);
     assert_eq!(*events.lock().unwrap(), [Level::WARN, Level::INFO]);
     assert!(owner.pending.borrow().is_empty());
+}
+
+#[test]
+fn a_persistent_summary_failure_is_counted_and_gives_the_cluster_up_after_bounded_attempts() {
+    let owner = FakeOwner::with(&[1, 2, 7], pairs());
+    owner
+        .fail_summaries
+        .set(Some(ConsolidationFailure::Truncated));
+    let retry = RefCell::new(SpaceBackoff::default());
+    let ledger = Ledger::default();
+    let base = u64::from(FAULT_BACKOFF_BASE_MS) * MS;
+
+    // Each attempt before the last fails, keeps the queue and defers the space.
+    for (attempt, at) in [(1, NOW), (2, NOW + base)] {
+        let report = pass_at(&owner, &retry, &ledger, at);
+        assert_eq!((report.faults, report.abandoned), (1, 0));
+        assert_eq!(*owner.queue.borrow(), BTreeSet::from([1, 2, 7]));
+        assert_eq!(
+            report.health,
+            [(
+                target(),
+                SpaceHealth::Fault {
+                    retry_after_ms: FAULT_BACKOFF_BASE_MS << (attempt - 1),
+                    cause: FaultCause::Summary {
+                        failure: ConsolidationFailure::Truncated,
+                        attempts: attempt,
+                    },
+                },
+            )]
+        );
+    }
+
+    // The last attempt gives the cluster up: its memories and the commit's
+    // other loaded memories leave the queue, and the hint clears.
+    let report = pass_at(&owner, &retry, &ledger, NOW + 3 * base);
+    assert_eq!((report.faults, report.abandoned), (0, 1));
+    assert_eq!(
+        report.health[0],
+        (
+            target(),
+            SpaceHealth::Abandoned {
+                failure: ConsolidationFailure::Truncated,
+                attempts: MAX_CLUSTER_ATTEMPTS,
+                sources: 2,
+            },
+        )
+    );
+    assert!(owner.queue.borrow().is_empty());
+    assert!(owner.pending.borrow().is_empty(), "the hint clears");
+    assert_eq!(
+        owner.commits.borrow().as_slice(),
+        [ConsolidationCommit::Settle {
+            memories: vec![mem(1), mem(2), mem(7)],
+        }]
+    );
+
+    let metrics = ledger.metrics.snapshot();
+    assert_eq!(
+        metrics.failures(ConsolidationFailure::Truncated),
+        u64::from(MAX_CLUSTER_ATTEMPTS)
+    );
+    assert_eq!(metrics.total_failures(), u64::from(MAX_CLUSTER_ATTEMPTS));
+    assert_eq!(metrics.abandoned(ConsolidationFailure::Truncated), 1);
+    assert_eq!(
+        metrics.last_failure(),
+        Some((
+            ConsolidationFailure::Truncated,
+            (NOW + 3 * base) / 1_000_000_000
+        ))
+    );
+
+    // Nothing is retried after the cluster was given up.
+    let loads = owner.loads.get();
+    let report = pass_at(&owner, &retry, &ledger, NOW + 3_600 * 1_000 * MS);
+    assert_eq!(report.spaces, 0);
+    assert_eq!(owner.loads.get(), loads);
+}
+
+#[test]
+fn a_transient_summary_failure_defers_the_space_and_never_gives_the_cluster_up() {
+    let owner = FakeOwner::with(&[1, 2], pairs());
+    owner
+        .fail_summaries
+        .set(Some(ConsolidationFailure::ProviderUnavailable));
+    let retry = RefCell::new(SpaceBackoff::default());
+    let ledger = Ledger::default();
+    let minute = 60_000 * MS;
+    for step in 0..2 * u64::from(MAX_CLUSTER_ATTEMPTS) {
+        let report = pass_at(&owner, &retry, &ledger, NOW + step * minute);
+        assert_eq!((report.faults, report.abandoned), (1, 0));
+    }
+    assert_eq!(*owner.queue.borrow(), BTreeSet::from([1, 2]));
+    assert!(owner.commits.borrow().is_empty());
+    let metrics = ledger.metrics.snapshot();
+    assert_eq!(
+        metrics.failures(ConsolidationFailure::ProviderUnavailable),
+        2 * u64::from(MAX_CLUSTER_ATTEMPTS)
+    );
+    assert_eq!(
+        metrics.abandoned(ConsolidationFailure::ProviderUnavailable),
+        0
+    );
+}
+
+#[test]
+fn a_cluster_that_consolidates_forgets_its_failed_attempts() {
+    let owner = FakeOwner::with(&[1, 2], pairs());
+    owner
+        .fail_summaries
+        .set(Some(ConsolidationFailure::EmptyReply));
+    let retry = RefCell::new(SpaceBackoff::default());
+    let ledger = Ledger::default();
+    let base = u64::from(FAULT_BACKOFF_BASE_MS) * MS;
+    pass_at(&owner, &retry, &ledger, NOW);
+    pass_at(&owner, &retry, &ledger, NOW + base);
+
+    owner.fail_summaries.set(None);
+    let report = pass_at(&owner, &retry, &ledger, NOW + 3 * base);
+    assert_eq!(report.consolidated, 1);
+    let attempts = ledger
+        .clusters
+        .borrow_mut()
+        .fail(target(), &[mem(1), mem(2)]);
+    assert_eq!(attempts, 1, "a fresh count after the cluster consolidated");
+}
+
+#[test]
+fn an_owner_fault_is_counted_under_the_owner_reason() {
+    let owner = FakeOwner::with(&[1, 2], pairs());
+    owner.fail_commit.set(unavailable("commit lane"));
+    let ledger = Ledger::default();
+    let report = pass_at(&owner, &RefCell::default(), &ledger, NOW);
+    assert_eq!(
+        report.health,
+        [(
+            target(),
+            SpaceHealth::Fault {
+                retry_after_ms: FAULT_BACKOFF_BASE_MS,
+                cause: FaultCause::Owner("space derivation unavailable: commit lane".into()),
+            },
+        )]
+    );
+    assert_eq!(
+        ledger
+            .metrics
+            .snapshot()
+            .failures(ConsolidationFailure::Owner),
+        1
+    );
+}
+
+#[test]
+fn cluster_attempts_forget_the_oldest_cluster_past_capacity() {
+    let mut attempts = ClusterAttempts::default();
+    for slot in 0..=CLUSTER_ATTEMPTS_CAPACITY as u64 {
+        attempts.fail(target(), &[mem(slot)]);
+    }
+    assert_eq!(
+        attempts.fail(target(), &[mem(0)]),
+        1,
+        "the oldest was forgotten"
+    );
+    assert_eq!(
+        attempts.fail(target(), &[mem(CLUSTER_ATTEMPTS_CAPACITY as u64)]),
+        2
+    );
 }

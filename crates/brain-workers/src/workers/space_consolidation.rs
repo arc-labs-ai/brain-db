@@ -38,14 +38,24 @@
 //! is retried after its backoff. A namespace with no LLM credential is not a
 //! fault: its space is retried after [`NO_CREDENTIAL_RETRY_MS`]. The hint is
 //! cleared only when a load finds the queue empty.
+//!
+//! # Failures
+//!
+//! Every failed attempt is counted by its [`ConsolidationFailure`] reason in
+//! [`ConsolidationMetrics`]. A space entering failure, or failing for a new
+//! reason, logs one WARN with the reason; a repeat of the same reason logs at
+//! DEBUG. A cluster whose summary fails [`MAX_CLUSTER_ATTEMPTS`] times for a
+//! persistent reason is given up: its memories and the commit's `also_settles`
+//! leave the queue unconsolidated in one settle-only commit, with one WARN.
 
 use std::cell::RefCell;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use brain_core::derivation_timing::{
@@ -69,6 +79,13 @@ use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
 use crate::error::WorkerError;
 use crate::worker::Worker;
+
+mod failure;
+
+pub use failure::{
+    ClusterAttempts, ConsolidationFailure, ConsolidationMetrics, ConsolidationMetricsSnapshot,
+    CLUSTER_ATTEMPTS_CAPACITY, MAX_CLUSTER_ATTEMPTS,
+};
 
 /// Spaces listed per pass; the owner lists resident spaces first.
 pub const SPACE_CONSOLIDATION_TARGETS_PER_CYCLE: usize = 2;
@@ -567,6 +584,21 @@ pub enum ConsolidationApplied {
     Settled,
 }
 
+/// Why a commit wrote nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum ConsolidationCommitError {
+    /// The owner's answer, with the meaning it has for every port call.
+    #[error(transparent)]
+    Owner(#[from] SpaceDerivationPortError),
+    /// The cluster's summary or its embedding could not be made.
+    #[error("cluster summary failed: {0}")]
+    Summary(ConsolidationFailure),
+}
+
+/// The future of one [`SpaceConsolidationPort::commit`].
+pub type CommitFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ConsolidationApplied, ConsolidationCommitError>> + 'a>>;
+
 /// The exact-space owner as the consolidation worker sees it.
 ///
 /// - `pending_spaces` lists spaces whose `SpaceWork::Consolidation` hint is
@@ -576,7 +608,8 @@ pub enum ConsolidationApplied {
 ///   generation; no loaded memory means the queue was empty at the read.
 /// - `commit` applies one [`ConsolidationCommit`] as one record on the
 ///   space's write lane, summarising and embedding a cluster off the lane
-///   first. An error commits nothing.
+///   first. An error commits nothing; a summary or embedding that cannot be
+///   made answers [`ConsolidationCommitError::Summary`] with its reason.
 /// - `clear_pending` clears the space's `Consolidation` hint only when its
 ///   queue is still empty at the clear, and answers whether it cleared.
 /// - `QueueFull` from any call means the space's write queue is full; the
@@ -601,39 +634,114 @@ pub trait SpaceConsolidationPort {
         &self,
         target: SpaceDerivationTarget,
         commit: ConsolidationCommit,
-    ) -> PortFuture<'_, ConsolidationApplied>;
+    ) -> CommitFuture<'_>;
     fn clear_pending(&self, target: SpaceDerivationTarget) -> PortFuture<'_, bool>;
 }
 
 /// Changes in the health of individual spaces reached by a pass.
 #[derive(Debug, PartialEq, Eq)]
 enum SpaceHealth {
-    Fault { retry_after_ms: u32 },
+    Fault {
+        retry_after_ms: u32,
+        cause: FaultCause,
+    },
+    /// A cluster was given up after its last persistent failure.
+    Abandoned {
+        failure: ConsolidationFailure,
+        attempts: u32,
+        sources: usize,
+    },
     Recovered,
     Removed,
 }
 
+/// What failed in a space's turn.
+#[derive(Debug, PartialEq, Eq)]
+enum FaultCause {
+    /// A cluster's summary or embedding, and the cluster's failed attempts
+    /// for persistent reasons so far.
+    Summary {
+        failure: ConsolidationFailure,
+        attempts: u32,
+    },
+    /// The owner, with its answer.
+    Owner(String),
+}
+
+impl FaultCause {
+    fn reason(&self) -> ConsolidationFailure {
+        match self {
+            Self::Summary { failure, .. } => *failure,
+            Self::Owner(_) => ConsolidationFailure::Owner,
+        }
+    }
+}
+
+/// The spaces whose consolidation is failing, and the reason each last
+/// failed with.
 #[derive(Default)]
 struct FailingSpaces {
-    targets: HashSet<SpaceDerivationTarget>,
+    targets: HashMap<SpaceDerivationTarget, ConsolidationFailure>,
 }
 
 impl FailingSpaces {
     fn observe(&mut self, target: SpaceDerivationTarget, health: SpaceHealth) {
         match health {
-            SpaceHealth::Fault { retry_after_ms } => {
-                if self.targets.len() < SPACE_BACKOFF_CAPACITY && self.targets.insert(target) {
+            SpaceHealth::Fault {
+                retry_after_ms,
+                cause,
+            } => {
+                let reason = cause.reason();
+                let known = self.targets.get(&target).copied();
+                if known.is_none() && self.targets.len() >= SPACE_BACKOFF_CAPACITY {
+                    return;
+                }
+                self.targets.insert(target, reason);
+                let (attempts, owner) = match &cause {
+                    FaultCause::Summary { attempts, .. } => (*attempts, None),
+                    FaultCause::Owner(error) => (0, Some(error.as_str())),
+                };
+                if known == Some(reason) {
+                    debug!(
+                        target: "brain_workers::space_consolidation",
+                        namespace = target.namespace().raw(),
+                        space = %target.space().0,
+                        reason = reason.as_str(),
+                        attempts,
+                        owner_error = owner,
+                        retry_after_ms,
+                        "space consolidation step failed again",
+                    );
+                } else {
                     warn!(
                         target: "brain_workers::space_consolidation",
                         namespace = target.namespace().raw(),
                         space = %target.space().0,
+                        reason = reason.as_str(),
+                        attempts,
+                        owner_error = owner,
                         retry_after_ms,
                         "space consolidation step failed; the queue and its hint are kept",
                     );
                 }
             }
+            SpaceHealth::Abandoned {
+                failure,
+                attempts,
+                sources,
+            } => {
+                warn!(
+                    target: "brain_workers::space_consolidation",
+                    namespace = target.namespace().raw(),
+                    space = %target.space().0,
+                    reason = failure.as_str(),
+                    attempts,
+                    sources,
+                    "space consolidation gave up a cluster; its memories left the queue unconsolidated",
+                );
+            }
             SpaceHealth::Recovered => {
-                if self.targets.remove(&target) {
+                if self.targets.remove(&target).is_some() {
                     info!(
                         target: "brain_workers::space_consolidation",
                         namespace = target.namespace().raw(),
@@ -662,6 +770,8 @@ struct ConsolidationPassReport {
     stale: usize,
     /// Settle-only commits.
     settled: usize,
+    /// Clusters given up after their last persistent failure.
+    abandoned: usize,
     /// Spaces whose hint the owner cleared.
     cleared: usize,
     /// Listed spaces skipped because their retry instant had not come.
@@ -695,6 +805,7 @@ impl ConsolidationPassReport {
             consolidated = self.consolidated,
             stale = self.stale,
             settled = self.settled,
+            abandoned = self.abandoned,
             cleared = self.cleared,
             backing_off = self.backing_off,
             queue_full = self.queue_full,
@@ -717,6 +828,11 @@ enum SpaceEnd {
     /// the queue waits for a later pass.
     Paused,
     Failed(SpaceDerivationPortError),
+    /// A cluster's summary failed and the cluster was not given up.
+    SummaryFailed {
+        failure: ConsolidationFailure,
+        attempts: u32,
+    },
 }
 
 /// The bounds one pass shares across its spaces.
@@ -727,17 +843,25 @@ struct PassBudget<'s> {
     timing: StageCycle,
 }
 
+/// What the worker remembers across passes about failing clusters, and the
+/// counters it reports them to.
+struct FailureLedger<'a> {
+    clusters: &'a RefCell<ClusterAttempts>,
+    metrics: &'a ConsolidationMetrics,
+}
+
 /// Consolidate the queues of at most [`SPACE_CONSOLIDATION_TARGETS_PER_CYCLE`]
 /// hinted spaces, loading at most `budget` queued memories and committing at
 /// most [`CONSOLIDATIONS_PER_CYCLE`] clusters in all.
 ///
 /// A space whose retry instant has not come at `now` is skipped. A full write
-/// queue or an owner fault defers that space only; the pass goes on with the
-/// next space. A refused pending-space listing with `QueueFull` holds back
-/// the whole pass until its retry hint.
+/// queue, an owner fault or a failed summary defers that space only; the pass
+/// goes on with the next space. A refused pending-space listing with
+/// `QueueFull` holds back the whole pass until its retry hint.
 async fn run_consolidation_pass(
     port: &dyn SpaceConsolidationPort,
     retry: &RefCell<SpaceBackoff>,
+    ledger: &FailureLedger<'_>,
     budget: usize,
     now: u64,
     stop: &dyn Fn() -> bool,
@@ -763,6 +887,9 @@ async fn run_consolidation_pass(
                 %error,
                 "listing spaces with pending consolidation failed; retried next cycle",
             );
+            ledger
+                .metrics
+                .record_failure(ConsolidationFailure::Owner, unix_secs(now));
             report.faults += 1;
             return report;
         }
@@ -783,7 +910,7 @@ async fn run_consolidation_pass(
         }
         report.spaces += 1;
         let examined = report.examined;
-        match drain_space(port, target, &mut pass, &mut report).await {
+        match drain_space(port, target, ledger, now, &mut pass, &mut report).await {
             SpaceEnd::Drained => {
                 retry.borrow_mut().forget(target);
                 report.health.push((target, SpaceHealth::Recovered));
@@ -816,16 +943,31 @@ async fn run_consolidation_pass(
                 );
             }
             SpaceEnd::Failed(
-                SpaceDerivationPortError::Refused(_)
+                error @ (SpaceDerivationPortError::Refused(_)
                 | SpaceDerivationPortError::Unavailable(_)
-                | SpaceDerivationPortError::MissingContributor { .. },
+                | SpaceDerivationPortError::MissingContributor { .. }),
             ) => {
+                let delay_ms = retry.borrow_mut().fault(target, now);
+                ledger
+                    .metrics
+                    .record_failure(ConsolidationFailure::Owner, unix_secs(now));
+                report.faults += 1;
+                report.health.push((
+                    target,
+                    SpaceHealth::Fault {
+                        retry_after_ms: delay_ms,
+                        cause: FaultCause::Owner(error.to_string()),
+                    },
+                ));
+            }
+            SpaceEnd::SummaryFailed { failure, attempts } => {
                 let delay_ms = retry.borrow_mut().fault(target, now);
                 report.faults += 1;
                 report.health.push((
                     target,
                     SpaceHealth::Fault {
                         retry_after_ms: delay_ms,
+                        cause: FaultCause::Summary { failure, attempts },
                     },
                 ));
             }
@@ -841,6 +983,8 @@ async fn run_consolidation_pass(
 async fn drain_space(
     port: &dyn SpaceConsolidationPort,
     target: SpaceDerivationTarget,
+    ledger: &FailureLedger<'_>,
+    now: u64,
     pass: &mut PassBudget<'_>,
     report: &mut ConsolidationPassReport,
 ) -> SpaceEnd {
@@ -885,13 +1029,23 @@ async fn drain_space(
             let mut sources = [MemoryId::NULL; MAX_CONSOLIDATION_LOAD];
             sources[..members.len()].copy_from_slice(members);
             sources[members.len()..count].copy_from_slice(additional);
+            let cluster = match &commit {
+                ConsolidationCommit::Consolidate {
+                    cluster,
+                    also_settles,
+                } => Some(FailedCluster {
+                    sources: cluster.sources().to_vec(),
+                    also_settles: also_settles.clone(),
+                }),
+                ConsolidationCommit::Settle { .. } => None,
+            };
             let result = port.commit(target, commit).await;
             let outcome = match result.as_ref() {
                 Ok(_) => TimingOutcome::Success,
-                Err(
+                Err(ConsolidationCommitError::Owner(
                     SpaceDerivationPortError::QueueFull { .. }
                     | SpaceDerivationPortError::NoCredential(_),
-                ) => TimingOutcome::Deferred,
+                )) => TimingOutcome::Deferred,
                 Err(_) => TimingOutcome::Failed,
             };
             let sample = StageSample {
@@ -907,11 +1061,26 @@ async fn drain_space(
                 );
                 port.observe_consolidation(target, memory, sample);
             }
+            if let (Ok(_), Some(cluster)) = (&result, &cluster) {
+                ledger
+                    .clusters
+                    .borrow_mut()
+                    .forget(target, &cluster.sources);
+            }
             match result {
                 Ok(ConsolidationApplied::Consolidated(_)) => report.consolidated += 1,
                 Ok(ConsolidationApplied::Stale) => report.stale += 1,
                 Ok(ConsolidationApplied::Settled) => report.settled += 1,
-                Err(error) => return SpaceEnd::Failed(error),
+                Err(ConsolidationCommitError::Owner(error)) => return SpaceEnd::Failed(error),
+                Err(ConsolidationCommitError::Summary(failure)) => {
+                    match summary_failed(port, target, ledger, now, cluster, failure).await {
+                        Ok(given_up) => {
+                            report.abandoned += 1;
+                            report.health.push((target, given_up));
+                        }
+                        Err(end) => return end,
+                    }
+                }
             }
             if consolidates {
                 pass.consolidations = pass.consolidations.saturating_sub(1);
@@ -920,6 +1089,65 @@ async fn drain_space(
         pass.examined = pass.examined.saturating_sub(loaded);
         report.examined += loaded;
     }
+}
+
+/// The memories of a consolidating commit.
+struct FailedCluster {
+    sources: Vec<MemoryId>,
+    also_settles: Vec<MemoryId>,
+}
+
+/// Counts a failed cluster summary. A cluster whose persistent failures
+/// reach [`MAX_CLUSTER_ATTEMPTS`] is given up: its sources and `also_settles`
+/// leave the queue in one settle-only commit, answered as
+/// `Ok(SpaceHealth::Abandoned)`. Otherwise the space's turn ends as answered.
+async fn summary_failed(
+    port: &dyn SpaceConsolidationPort,
+    target: SpaceDerivationTarget,
+    ledger: &FailureLedger<'_>,
+    now: u64,
+    cluster: Option<FailedCluster>,
+    failure: ConsolidationFailure,
+) -> Result<SpaceHealth, SpaceEnd> {
+    ledger.metrics.record_failure(failure, unix_secs(now));
+    let transient = SpaceEnd::SummaryFailed {
+        failure,
+        attempts: 0,
+    };
+    let Some(cluster) = cluster.filter(|_| failure.is_persistent()) else {
+        return Err(transient);
+    };
+    let attempts = ledger.clusters.borrow_mut().fail(target, &cluster.sources);
+    if attempts < MAX_CLUSTER_ATTEMPTS {
+        return Err(SpaceEnd::SummaryFailed { failure, attempts });
+    }
+    let sources = cluster.sources.len();
+    let mut memories = cluster.sources.clone();
+    memories.extend(cluster.also_settles);
+    match port
+        .commit(target, ConsolidationCommit::Settle { memories })
+        .await
+    {
+        Ok(_) => {}
+        Err(ConsolidationCommitError::Owner(error)) => return Err(SpaceEnd::Failed(error)),
+        Err(ConsolidationCommitError::Summary(failure)) => {
+            return Err(SpaceEnd::SummaryFailed { failure, attempts })
+        }
+    }
+    ledger
+        .clusters
+        .borrow_mut()
+        .forget(target, &cluster.sources);
+    ledger.metrics.record_abandoned(failure);
+    Ok(SpaceHealth::Abandoned {
+        failure,
+        attempts,
+        sources,
+    })
+}
+
+fn unix_secs(unix_nanos: u64) -> u64 {
+    unix_nanos / 1_000_000_000
 }
 
 fn now_unix_nanos() -> u64 {
@@ -934,7 +1162,9 @@ pub struct SpaceConsolidationWorker {
     config: WorkerConfig,
     port: Rc<dyn SpaceConsolidationPort>,
     retry: RefCell<SpaceBackoff>,
+    clusters: RefCell<ClusterAttempts>,
     failing: RefCell<FailingSpaces>,
+    metrics: Arc<ConsolidationMetrics>,
 }
 
 impl SpaceConsolidationWorker {
@@ -943,8 +1173,18 @@ impl SpaceConsolidationWorker {
             config: WorkerConfig::defaults_for(WorkerKind::SpaceConsolidation),
             port,
             retry: RefCell::new(SpaceBackoff::default()),
+            clusters: RefCell::new(ClusterAttempts::default()),
             failing: RefCell::new(FailingSpaces::default()),
+            metrics: Arc::new(ConsolidationMetrics::new()),
         }
+    }
+
+    /// Reports failures to `metrics`, shared with the shard's metrics and
+    /// admin snapshot.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<ConsolidationMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     #[must_use]
@@ -975,9 +1215,14 @@ impl Worker for SpaceConsolidationWorker {
             let started = Instant::now();
             let deadline = CycleDeadline::new(started, self.config.max_runtime);
             let stop = || ctx.is_shutdown() || deadline.expired();
+            let ledger = FailureLedger {
+                clusters: &self.clusters,
+                metrics: &self.metrics,
+            };
             let report = run_consolidation_pass(
                 self.port.as_ref(),
                 &self.retry,
+                &ledger,
                 self.config.batch_size,
                 now_unix_nanos(),
                 &stop,

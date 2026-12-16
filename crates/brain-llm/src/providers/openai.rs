@@ -613,8 +613,9 @@ impl Negotiator for ChatCall {
 
 /// Which request features this 400 says the model refuses.
 ///
-/// Matched on the error's own `param` / `code` fields rather than its prose,
-/// which is not a stable interface. Narrow on purpose: a 400 that merely
+/// Matched on the error's own `param` / `code` fields; the message is read
+/// only for the parameter name an endpoint left out of `param` (see
+/// [`refused_param`]). Narrow on purpose: a 400 that merely
 /// mentions a field somewhere else is a different fault and keeps its own
 /// error rather than silently losing part of the call.
 fn refused_features(body: &str) -> Features {
@@ -622,11 +623,12 @@ fn refused_features(body: &str) -> Features {
         return Features::none();
     };
     let error = &payload["error"];
+    let param = refused_param(error);
     let mut features = Features::none();
-    if error["param"] == "temperature" && error["code"] == "unsupported_value" {
+    if param == Some("temperature") && error["code"] == "unsupported_value" {
         features = features.with(Feature::ExplicitTemperature);
     }
-    if error["param"] == "reasoning_effort"
+    if param == Some("reasoning_effort")
         && matches!(
             error["code"].as_str(),
             Some("unsupported_parameter" | "unsupported_value")
@@ -638,10 +640,33 @@ fn refused_features(body: &str) -> Features {
     // malformed arrives under `invalid_json_schema`. The first says the model
     // cannot enforce schemas, the second says this schema is bad, and only the
     // first is a fact about the model worth remembering.
-    if error["param"] == "response_format" && error["code"] != "invalid_json_schema" {
+    if param == Some("response_format") && error["code"] != "invalid_json_schema" {
         features = features.with(Feature::SchemaEnforcement);
     }
     features
+}
+
+/// The parameter a `400` names: its `param` field, or, when an
+/// OpenAI-compatible endpoint sends `param: null` with an
+/// `unsupported_value` / `unsupported_parameter` code, the quoted name that
+/// opens the message (`Unsupported value: 'temperature' does not …`). Any
+/// other message names nothing.
+fn refused_param(error: &serde_json::Value) -> Option<&str> {
+    if let Some(param) = error["param"].as_str() {
+        return Some(param);
+    }
+    if !matches!(
+        error["code"].as_str(),
+        Some("unsupported_value" | "unsupported_parameter")
+    ) {
+        return None;
+    }
+    let message = error["message"].as_str()?;
+    let rest = message
+        .strip_prefix("Unsupported value: '")
+        .or_else(|| message.strip_prefix("Unsupported parameter: '"))?;
+    let (name, _) = rest.split_once('\'')?;
+    (!name.is_empty()).then_some(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -1274,6 +1299,40 @@ mod tests {
         server.abort();
     }
 
+    /// An OpenAI-compatible proxy that refuses an explicit temperature with
+    /// `param: null` still has the temperature negotiated away, so the call
+    /// succeeds at the model's default.
+    #[tokio::test]
+    async fn a_param_less_temperature_refusal_is_negotiated_away() {
+        let refusal = json!({"error": {
+            "message": "Unsupported value: 'temperature' does not support 0.3 with this model. Only the default (1) value is supported.",
+            "type": "invalid_request_error",
+            "param": null,
+            "code": "unsupported_value",
+        }})
+        .to_string();
+        let (base, seen, server) =
+            reasoning_refusal_endpoint("param-less-temperature", refusal).await;
+        crate::egress::enable_test_development();
+        let client = OpenAIClient::with_endpoint(
+            Arc::new(TenantGate::new(1, 1 << 20)),
+            "gpt-4.1-mini",
+            "sk-test",
+            base,
+        );
+        let mut request = LlmRequest::new("gpt-4.1-mini", "summarise this");
+        request.temperature = 0.3;
+        request.timeout = Duration::from_secs(5);
+
+        client.complete(request).await.unwrap();
+
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].get("temperature").is_some(), "{}", seen[0]);
+        assert!(seen[1].get("temperature").is_none(), "{}", seen[1]);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn malformed_or_unrequested_reasoning_effort_is_terminal() {
         for (model, code, expected_effort) in [
@@ -1796,6 +1855,35 @@ mod tests {
         "code": "unsupported_value"
       }
     }"#;
+
+    /// The refusals an OpenAI-compatible proxy sent with `param: null`,
+    /// naming the parameter only in the message.
+    #[test]
+    fn a_refusal_naming_its_parameter_only_in_the_message_is_recognised() {
+        let temperature = r#"{"error":{"message":"Unsupported value: 'temperature' does not support 0.3 with this model. Only the default (1) value is supported.","type":"invalid_request_error","param":null,"code":"unsupported_value"}}"#;
+        let effort = r#"{"error":{"message":"Unsupported value: 'reasoning_effort' does not support 'none' with this model. Supported values are: 'low', 'medium', 'high', and 'xhigh'.","type":"invalid_request_error","param":null,"code":"unsupported_value"}}"#;
+        assert_eq!(
+            refused_features(temperature),
+            Features::of(Feature::ExplicitTemperature)
+        );
+        assert_eq!(
+            refused_features(effort),
+            Features::of(Feature::ReasoningEffort)
+        );
+    }
+
+    /// A message is read for the parameter name only under a refusal code
+    /// and only at its opening.
+    #[test]
+    fn a_param_less_message_names_nothing_without_a_refusal_code() {
+        for body in [
+            r#"{"error":{"message":"Unsupported value: 'temperature' does not support 0.3","type":"invalid_request_error","param":null,"code":"model_not_found"}}"#,
+            r#"{"error":{"message":"Bad request. Unsupported value: 'temperature'","type":"invalid_request_error","param":null,"code":"unsupported_value"}}"#,
+            r#"{"error":{"message":"Unsupported value: '' is empty","type":"invalid_request_error","param":null,"code":"unsupported_value"}}"#,
+        ] {
+            assert!(refused_features(body).is_empty(), "{body}");
+        }
+    }
 
     #[test]
     fn a_temperature_refusal_is_recognised() {

@@ -69,7 +69,15 @@ struct FixtureProvider {
 }
 
 impl FixtureProvider {
+    /// Answers each request with `reply`'s text, finished cleanly.
     async fn start(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        Self::start_finishing(move |request| (reply(request), "stop")).await
+    }
+
+    /// Answers each request with `reply`'s text and finish reason.
+    async fn start_finishing(
+        reply: impl Fn(&str) -> (String, &'static str) + Send + Sync + 'static,
+    ) -> Self {
         brain_llm::egress::configure(brain_llm::EgressPolicy::Development);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -85,13 +93,13 @@ impl FixtureProvider {
                 let reply = Arc::clone(&reply);
                 tokio::spawn(async move {
                     let request = read_request(&mut stream).await;
-                    let content = reply(&request);
+                    let (content, finish_reason) = reply(&request);
                     served.lock().unwrap().push(request);
                     let body = serde_json::json!({
                         "model": "fixture-chat",
                         "choices": [{
                             "message": {"role": "assistant", "content": content},
-                            "finish_reason": "stop",
+                            "finish_reason": finish_reason,
                         }],
                         "usage": {"prompt_tokens": 1, "completion_tokens": 1},
                     })
@@ -376,6 +384,10 @@ async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_ev
     );
     assert!(request.contains(INVOICE) && request.contains(INVOICE_AGAIN));
     assert!(!request.contains(LUNCH), "only the cluster is summarised");
+    assert!(
+        !request.contains("\"temperature\"") && !request.contains("\"response_format\""),
+        "the summary asks for nothing a model may refuse: {request}"
+    );
 
     let sibling = recall(&mut svc, SIBLING, "invoice", None, 20).await;
     assert!(
@@ -528,5 +540,93 @@ define predicate traveled_to {
         );
         tokio::time::sleep(POLL_INTERVAL).await;
     }
+    server.stop().await;
+}
+
+/// A provider that cuts every summary off at its output budget fails the
+/// cluster visibly under `truncated`, a bounded number of times, and the
+/// cluster is then given up: its memories leave the queue unconsolidated and
+/// the worker stops asking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_summary_cut_off_at_its_budget_fails_visibly_then_gives_the_cluster_up() {
+    use brain_workers::workers::space_consolidation::{ConsolidationFailure, MAX_CLUSTER_ATTEMPTS};
+
+    let data_dir = tempfile::tempdir().expect("isolated data directory");
+    let scratch = tempfile::tempdir().expect("scratch for store copies");
+    let provider = FixtureProvider::start_finishing(|request| {
+        if request.contains(CONSOLIDATION_PROMPT) {
+            ("K. Lane reports that the".into(), "length")
+        } else {
+            (NO_FACTS.into(), "stop")
+        }
+    })
+    .await;
+    let server = start_with_real_keystore_and_provider(
+        data_dir.path(),
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+        ProviderKey {
+            namespace: NAMESPACE,
+            provider: "openai",
+            base_url: &provider.base_url,
+            model: "fixture-chat",
+            api_key: API_KEY,
+        },
+    )
+    .await;
+    let mut svc = Client::connect(&server, &[NAMESPACE]).await;
+    svc.create_space(TARGET, SUBJECT).await;
+    let mut events = Subscription::open(&server, TARGET).await;
+    for text in [INVOICE, INVOICE_AGAIN] {
+        let written = svc.encode(TARGET, SUBJECT, text).await;
+        events.wait_for_settlement(written.lsn).await;
+    }
+
+    let shard = &server.handles[0];
+    let started = Instant::now();
+    loop {
+        shard
+            .worker_control("space_consolidation".into(), WorkerAction::RunNow)
+            .await
+            .expect("the shard answers");
+        let metrics = shard.space_consolidation_metrics().snapshot();
+        let backlog = consolidation_backlog(data_dir.path(), scratch.path());
+        if metrics.abandoned(ConsolidationFailure::Truncated) == 1 && backlog == (false, 0) {
+            assert_eq!(
+                metrics.failures(ConsolidationFailure::Truncated),
+                u64::from(MAX_CLUSTER_ATTEMPTS)
+            );
+            assert_eq!(
+                metrics.last_failure().map(|(reason, _)| reason),
+                Some(ConsolidationFailure::Truncated)
+            );
+            break;
+        }
+        assert!(
+            started.elapsed() < POLL_DEADLINE,
+            "the cluster was never given up: {metrics:?} backlog {backlog:?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+
+    let hits = recall(&mut svc, TARGET, "invoice", None, 20).await;
+    assert!(
+        hits.iter()
+            .all(|hit| hit.kind != MemoryKindWire::Consolidated),
+        "a cut-off summary is never stored: {hits:?}"
+    );
+    let asked = provider.consolidations().len();
+    assert_eq!(asked, MAX_CLUSTER_ATTEMPTS as usize);
+    for _ in 0..3 {
+        shard
+            .worker_control("space_consolidation".into(), WorkerAction::RunNow)
+            .await
+            .expect("the shard answers");
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    assert_eq!(
+        provider.consolidations().len(),
+        asked,
+        "a given-up cluster is not retried"
+    );
     server.stop().await;
 }

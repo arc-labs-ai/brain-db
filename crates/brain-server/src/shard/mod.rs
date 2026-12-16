@@ -1920,6 +1920,10 @@ pub struct ShardHandle {
     temporal_edge_metrics: Option<Arc<brain_ops::TemporalEdgeMetrics>>,
     /// CausalEdgeWorker metrics. Same shape.
     causal_edge_metrics: Option<Arc<brain_ops::CausalEdgeMetrics>>,
+    /// Space consolidation failure counters. Wired on every shard; they stay
+    /// at zero on a shard that runs no consolidation worker.
+    space_consolidation_metrics:
+        Arc<brain_workers::workers::space_consolidation::ConsolidationMetrics>,
     /// LLM cache sweeper metrics. Wired on every spawned shard. The sweeper
     /// itself is registered only when the shard opened an LLM cache and the
     /// worker is enabled, so a family standing at zero is a sweeper that is
@@ -1980,6 +1984,7 @@ impl ShardHandle {
             extractor_metrics: None,
             temporal_edge_metrics: None,
             causal_edge_metrics: None,
+            space_consolidation_metrics: Arc::default(),
             llm_cache_sweep_metrics: None,
             confidence_sweep_metrics: Arc::new(brain_ops::ConfidenceSweepMetrics::new()),
             retriever_metrics: Arc::new(brain_ops::RetrieverMetrics::new()),
@@ -2062,6 +2067,14 @@ impl ShardHandle {
     #[must_use]
     pub fn causal_edge_metrics(&self) -> Option<Arc<brain_ops::CausalEdgeMetrics>> {
         self.causal_edge_metrics.clone()
+    }
+
+    /// The space consolidation worker's failure counters for this shard.
+    #[must_use]
+    pub fn space_consolidation_metrics(
+        &self,
+    ) -> &brain_workers::workers::space_consolidation::ConsolidationMetrics {
+        &self.space_consolidation_metrics
     }
 
     /// Read-only handle to the LLM cache sweeper's metric state.
@@ -5622,6 +5635,10 @@ fn spawn_shard_with_bounds(
     let extractor_metrics_for_closure = extractor_metrics_for_handle.clone();
     let temporal_edge_metrics_for_closure = temporal_edge_metrics_for_handle.clone();
     let causal_edge_metrics_for_closure = causal_edge_metrics_for_handle.clone();
+    let space_consolidation_metrics_for_handle =
+        Arc::new(brain_workers::workers::space_consolidation::ConsolidationMetrics::new());
+    let space_consolidation_metrics_for_closure =
+        Arc::clone(&space_consolidation_metrics_for_handle);
     // LLM cache sweep metrics are always constructed: whether the
     // sweeper actually runs depends on `OpsContext.llm_cache` (set
     // inside the executor closure once `build_llm_deps` completes),
@@ -6721,7 +6738,8 @@ fn spawn_shard_with_bounds(
                             space_consolidation_adapter::ClusterSummarizer::new(resolver),
                             Arc::clone(&real_writer),
                         )),
-                    );
+                    )
+                    .with_metrics(Arc::clone(&space_consolidation_metrics_for_closure));
                 scheduler
                     .register(Rc::new(worker), ops.clone())
                     .expect("register SpaceConsolidationWorker");
@@ -6958,6 +6976,7 @@ fn spawn_shard_with_bounds(
         extractor_metrics: extractor_metrics_for_handle,
         temporal_edge_metrics: temporal_edge_metrics_for_handle,
         causal_edge_metrics: causal_edge_metrics_for_handle,
+        space_consolidation_metrics: space_consolidation_metrics_for_handle,
         llm_cache_sweep_metrics: Some(llm_cache_sweep_metrics_for_handle),
         confidence_sweep_metrics: confidence_sweep_metrics_for_handle,
         retriever_metrics: retriever_metrics_for_handle,
