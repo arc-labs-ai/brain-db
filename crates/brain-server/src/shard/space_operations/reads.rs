@@ -719,22 +719,11 @@ impl SpaceOperations {
             query
         };
         let span = tracing::Span::current();
-        let stores = self.stores.clone();
-        let namespace = key.namespace();
         let (result, stages) = glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     let mut stages = brain_ops::handlers::recall::ResidentRecallStages::default();
                     let keys = published.keys();
-                    // Retrieval aids are never authoritative: without the
-                    // namespace store the recall answers with no matched questions.
-                    let query = match stores.get(namespace) {
-                        Ok(store) => query.with_namespace_store(store),
-                        Err(error) => {
-                            tracing::debug!(%error, "recall without matched questions: namespace store unavailable");
-                            query
-                        }
-                    };
                     let result = query
                         .with_occurrence_names(Arc::clone(keys))
                         .execute_recorded(

@@ -32,9 +32,6 @@ use brain_storage::wal::payload::{
     encode_failed_derivation_receipt, AssertionSetCodecLimits, SpaceDerivationBody,
     SpaceDerivationEntry, SpaceDerivationOrigin, MAX_DERIVATION_RECORD_BYTES,
 };
-use brain_storage::wal::payload::{
-    QuestionPublicationFailureCode, QuestionPublicationSettlementOutcome,
-};
 use brain_storage::{wal::Lsn, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
@@ -113,8 +110,8 @@ pub use documents::{
     read_space_search_documents, DerivedDocumentKind, DerivedDocumentPath, DerivedSearchDocument,
 };
 pub use hype::{
-    hype_question_count, hype_vector_page, HypeCursor, HypeQuestion, HypeVector, HypeVectorPage,
-    HypeVectorRow,
+    hype_question_count, hype_vector_page, source_hype_questions, HypeCursor, HypeQuestion,
+    HypeVector, HypeVectorPage, HypeVectorRow,
 };
 pub use hype_graph::{
     cited_entity_names, entity_questions, source_question_entities, QuestionPosting,
@@ -140,12 +137,6 @@ const RECEIPTS: TableDefinition<[u8; 17], &[u8]> =
     TableDefinition::new("__space_derivation_receipts");
 const SUPERSEDED_RECEIPTS: TableDefinition<([u8; 17], u64), &[u8]> =
     TableDefinition::new("__space_superseded_derivation_receipts");
-type QuestionPublicationKey = ([u8; 16], u64);
-const PENDING_QUESTION_PUBLICATIONS: TableDefinition<QuestionPublicationKey, ()> =
-    TableDefinition::new("__pending_question_publications");
-const QUESTION_PUBLICATION_REVISIONS: TableDefinition<[u8; 16], (u64, Option<u8>)> =
-    TableDefinition::new("__question_publication_revisions");
-const QUESTION_PUBLICATION_PAGE_MAX: usize = 64;
 /// Maximum question text length in UTF-8 bytes accepted by any stage.
 pub const MAX_ARTIFACT_QUESTION_BYTES: usize = 256;
 const RECEIPT_TAG: [u8; 4] = *b"BDRV";
@@ -1405,13 +1396,8 @@ impl SpaceDerivation {
                 request_id,
                 request_digest: request_hash,
             },
-            SpaceDerivationOrigin::QuestionPublicationSettlement { .. } => {
-                return Err(SpaceDerivationCorruption::BodyEncoding.into());
-            }
         };
-        let entry_body = entry
-            .body()
-            .ok_or(SpaceDerivationCorruption::BodyEncoding)?;
+        let entry_body = entry.body();
         let subject = entry.subject().map(SubjectId::from_bytes);
         let plain = open_derivation_seal(identity, origin, subject, entry_body.as_bytes(), keys)?;
         let text = if let (
@@ -1542,7 +1528,7 @@ impl SpaceDerivation {
     ) -> Result<bool, SpaceDerivationError> {
         let (
             SpaceDerivationOrigin::Extraction { memory_id },
-            Some(SpaceDerivationBody::AssertionSet(sealed)),
+            SpaceDerivationBody::AssertionSet(sealed),
         ) = (entry.origin(), entry.body())
         else {
             return Err(SpaceDerivationCorruption::BodyEncoding.into());
@@ -1927,27 +1913,6 @@ pub fn memory_obligation(root: WriteKey, memory_id: MemoryId, stage: Stage) -> O
     Obligation::new(stage, memory_id.to_be_bytes(), root.lsn())
 }
 
-/// The outcome of settling a committed question publication revision.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum QuestionPublicationOutcome {
-    Settled,
-    StaleRevision,
-    AlreadySettled,
-}
-
-fn publication_failure(outcome: QuestionPublicationSettlementOutcome) -> Option<FailureCause> {
-    use QuestionPublicationFailureCode as Code;
-    match outcome {
-        QuestionPublicationSettlementOutcome::Published => None,
-        QuestionPublicationSettlementOutcome::Failed(code) => Some(match code {
-            Code::PermanentProviderFailure => FailureCause::PermanentProviderFailure,
-            Code::RetryExhausted => FailureCause::RetryExhausted,
-            Code::PublicationFailed => FailureCause::PublicationFailed,
-            Code::InvalidData => FailureCause::InvalidData,
-        }),
-    }
-}
-
 fn failure_cause_code(cause: FailureCause) -> u8 {
     match cause {
         FailureCause::PermanentProviderFailure => 1,
@@ -1955,160 +1920,6 @@ fn failure_cause_code(cause: FailureCause) -> u8 {
         FailureCause::PublicationFailed => 3,
         FailureCause::InvalidData => 4,
     }
-}
-
-/// Remove the publication and withdraw its exact revision's open progress.
-pub fn remove_question_publication(
-    txn: &WriteTransaction,
-    memory: MemoryId,
-) -> Result<(), SpaceDerivationError> {
-    let key = memory.to_be_bytes();
-    let mut revisions = txn.open_table(QUESTION_PUBLICATION_REVISIONS)?;
-    if let Some(previous) = revisions.remove(key)? {
-        let (revision, _) = previous.value();
-        txn.open_table(PENDING_QUESTION_PUBLICATIONS)?
-            .remove((key, revision))?;
-        if let Some(root) = memory_write_root(txn, memory).map_err(derivation_settlement_error)? {
-            crate::space_settlement::withdraw_question_vectors(
-                txn,
-                root,
-                question_vector_obligation(memory, revision),
-            )
-            .map_err(derivation_settlement_error)?;
-        }
-    }
-    Ok(())
-}
-
-/// Records the question revision a committed extraction published for
-/// `memory`, replacing any earlier revision. A revision with questions awaits
-/// vector publication; one without leaves nothing pending.
-pub fn record_question_publication(
-    txn: &WriteTransaction,
-    memory: MemoryId,
-    revision: u64,
-    has_questions: bool,
-) -> Result<(), SpaceDerivationError> {
-    remove_question_publication(txn, memory)?;
-    let key = memory.to_be_bytes();
-    txn.open_table(QUESTION_PUBLICATION_REVISIONS)?
-        .insert(key, (revision, None))?;
-    if has_questions {
-        txn.open_table(PENDING_QUESTION_PUBLICATIONS)?
-            .insert((key, revision), ())?;
-    }
-    Ok(())
-}
-
-impl crate::MetadataDb {
-    /// Page pending publications in (memory, revision) order within this space.
-    /// Pass the last returned pair as the exclusive cursor for the next page.
-    pub fn pending_question_publications(
-        txn: &ReadTransaction,
-        after: Option<(MemoryId, u64)>,
-        limit: usize,
-    ) -> Result<Vec<(MemoryId, u64)>, SpaceDerivationError> {
-        use std::ops::Bound::{Excluded, Unbounded};
-
-        let table = match txn.open_table(PENDING_QUESTION_PUBLICATIONS) {
-            Ok(table) => table,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let lower = after.map_or(Unbounded, |(memory, revision)| {
-            Excluded((memory.to_be_bytes(), revision))
-        });
-        let entries = table.range((lower, Unbounded))?;
-        entries
-            .take(limit.min(QUESTION_PUBLICATION_PAGE_MAX))
-            .map(|entry| {
-                let (key, _) = entry?;
-                let (memory, revision) = key.value();
-                Ok((MemoryId::from_be_bytes(memory), revision))
-            })
-            .collect()
-    }
-
-    /// Read whether the exact committed revision still awaits publication.
-    pub fn question_publication_pending(
-        txn: &ReadTransaction,
-        memory: MemoryId,
-        revision: u64,
-    ) -> Result<bool, SpaceDerivationError> {
-        match txn.open_table(PENDING_QUESTION_PUBLICATIONS) {
-            Ok(table) => Ok(table.get((memory.to_be_bytes(), revision))?.is_some()),
-            Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    /// Settle work only for the current revision. The caller rolls back on error.
-    pub fn settle_question_publication(
-        txn: &WriteTransaction,
-        memory: MemoryId,
-        revision: u64,
-        failure: Option<FailureCause>,
-    ) -> Result<QuestionPublicationOutcome, SpaceDerivationError> {
-        let memory = memory.to_be_bytes();
-        let mut revisions = txn.open_table(QUESTION_PUBLICATION_REVISIONS)?;
-        let current = revisions.get(memory)?.map(|entry| entry.value().0);
-        if current != Some(revision) {
-            return Ok(QuestionPublicationOutcome::StaleRevision);
-        }
-        let mut pending = txn.open_table(PENDING_QUESTION_PUBLICATIONS)?;
-        if pending.remove((memory, revision))?.is_none() {
-            return Ok(QuestionPublicationOutcome::AlreadySettled);
-        }
-        if let Some(cause) = failure {
-            revisions.insert(memory, (revision, Some(failure_cause_code(cause))))?;
-        }
-        Ok(QuestionPublicationOutcome::Settled)
-    }
-}
-
-fn settle_question_publication_with_progress(
-    txn: &WriteTransaction,
-    memory: MemoryId,
-    revision: u64,
-    failure: Option<FailureCause>,
-    operation: WriteKey,
-    at: u64,
-) -> Result<(), SpaceDerivationError> {
-    if crate::MetadataDb::settle_question_publication(txn, memory, revision, failure)?
-        != QuestionPublicationOutcome::Settled
-    {
-        return Ok(());
-    }
-    let Some(root) = memory_write_root(txn, memory).map_err(derivation_settlement_error)? else {
-        return Ok(());
-    };
-    let obligation = question_vector_obligation(memory, revision);
-    if !obligation_is_open(txn, root, obligation).map_err(derivation_settlement_error)? {
-        return Ok(());
-    }
-    let change = match failure {
-        None => ProgressChange::Complete {
-            obligation,
-            count: 1,
-            successors: vec![],
-        },
-        Some(cause) => ProgressChange::Fail { obligation, cause },
-    };
-    let start = batch::publication_start_key(operation);
-    apply_transition(
-        txn,
-        Transition::new(start, root, ProgressChange::Start(obligation)).with_event_time(at),
-    )
-    .map_err(derivation_settlement_error)?;
-    apply_transition(
-        txn,
-        Transition::new(operation, root, change).with_event_time(at),
-    )
-    .map_err(derivation_settlement_error)?;
-    if failure.is_some() {
-        record_failed_memory_write(txn, memory, root)?;
-    }
-    Ok(())
 }
 
 fn record_failed_memory_write(
@@ -2121,10 +1932,6 @@ fn record_failed_memory_write(
         .insert(item, (root.lsn(), root.member()))?;
     txn.open_table(MEMORY_WRITES)?.remove(item)?;
     Ok(())
-}
-
-fn question_vector_obligation(memory: MemoryId, revision: u64) -> Obligation {
-    Obligation::new(Stage::QuestionVectors, memory.to_be_bytes(), revision)
 }
 
 pub fn outstanding_extraction_write(
@@ -5568,7 +5375,7 @@ mod tests {
     }
 
     #[test]
-    fn memories_space_derivation_commit_unified() {
+    fn space_derivation_record_refuses_duplicate_origins() {
         use brain_storage::wal::payload::{
             SpaceDerivationEntry, SpaceDerivationOrigin, SpaceDerivationPayload,
         };
@@ -5577,7 +5384,6 @@ mod tests {
         let keys = keys();
         let txn = db.write_txn().unwrap();
         crate::extraction_queue_enqueue(&txn, id, AT).unwrap();
-        record_question_publication(&txn, id, 2, true).unwrap();
         txn.commit().unwrap();
         let derivation = abandoned(id);
         let duplicates = [abandoned(id), abandoned(id)];
@@ -5598,22 +5404,12 @@ mod tests {
             identity(),
             NAMESPACE,
             AT,
-            vec![
-                SpaceDerivationEntry::new(
-                    SpaceDerivationOrigin::Extraction { memory_id: id },
-                    Some(SUBJECT.to_bytes()),
-                    derivation.seal_wal_body(&keys).unwrap(),
-                )
-                .unwrap(),
-                SpaceDerivationEntry::question_publication_settlement(
-                    id,
-                    2,
-                    QuestionPublicationSettlementOutcome::Failed(
-                        QuestionPublicationFailureCode::RetryExhausted,
-                    ),
-                )
-                .unwrap(),
-            ],
+            vec![SpaceDerivationEntry::new(
+                SpaceDerivationOrigin::Extraction { memory_id: id },
+                Some(SUBJECT.to_bytes()),
+                derivation.seal_wal_body(&keys).unwrap(),
+            )
+            .unwrap()],
         )
         .unwrap();
         let applied =
@@ -5621,72 +5417,6 @@ mod tests {
                 .unwrap();
         assert_eq!(applied.len(), 1);
         assert_eq!(len(&db, RECEIPTS), 1);
-        let snapshot = db.read_txn().unwrap();
-        assert!(!crate::MetadataDb::question_publication_pending(&snapshot, id, 2).unwrap());
-        let revisions = snapshot.open_table(QUESTION_PUBLICATION_REVISIONS).unwrap();
-        assert_eq!(
-            revisions.get(id.to_be_bytes()).unwrap().unwrap().value(),
-            (2, Some(2))
-        );
-    }
-
-    #[test]
-    fn memories_question_publication_settle_replay() {
-        use brain_storage::wal::payload::{SpaceDerivationEntry, SpaceDerivationPayload};
-
-        let (_dir, db, id) = fixture();
-        let txn = db.write_txn().unwrap();
-        record_question_publication(&txn, id, 2, true).unwrap();
-        txn.commit().unwrap();
-
-        let apply = |revision, outcome, lsn| {
-            let record = SpaceDerivationPayload::new(
-                identity(),
-                NAMESPACE,
-                AT,
-                vec![
-                    SpaceDerivationEntry::question_publication_settlement(id, revision, outcome)
-                        .unwrap(),
-                ],
-            )
-            .unwrap();
-            let record = SpaceDerivationPayload::decode(&record.encode()).unwrap();
-            commit_space_derivations(
-                db.statement_write_txn().unwrap(),
-                &record,
-                &keys(),
-                Lsn(lsn),
-            )
-            .unwrap();
-        };
-        let check = |revision, pending, cause| {
-            let txn = db.read_txn().unwrap();
-            assert_eq!(
-                crate::MetadataDb::question_publication_pending(&txn, id, revision).unwrap(),
-                pending
-            );
-            let revisions = txn.open_table(QUESTION_PUBLICATION_REVISIONS).unwrap();
-            assert_eq!(
-                revisions.get(id.to_be_bytes()).unwrap().unwrap().value(),
-                (revision, cause)
-            );
-        };
-
-        use QuestionPublicationSettlementOutcome::{Failed, Published};
-        let failure = Failed(QuestionPublicationFailureCode::RetryExhausted);
-        apply(2, failure, 3);
-        check(2, false, Some(2));
-        apply(2, failure, 3);
-        apply(2, Failed(QuestionPublicationFailureCode::InvalidData), 4);
-        check(2, false, Some(2));
-
-        let txn = db.write_txn().unwrap();
-        record_question_publication(&txn, id, 5, true).unwrap();
-        txn.commit().unwrap();
-        apply(2, failure, 3);
-        check(5, true, None);
-        apply(5, Published, 6);
-        check(5, false, None);
     }
 
     #[test]

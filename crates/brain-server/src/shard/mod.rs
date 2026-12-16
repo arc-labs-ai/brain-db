@@ -106,7 +106,6 @@ use std::sync::Arc;
 use brain_core::{BackfillId, BackfillProgress, BackfillRequest, MemoryId, ShardId, SlotVersion};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
-use brain_index::hype_hnsw::{hype_default_params, HypeHnswIndex, HypeQuestionId};
 use brain_index::tantivy_shard::LexicalCoverage;
 use brain_index::{HnswError, HnswIndex, IndexParams, PendingCapacity, SharedHnsw, SpaceAddress};
 use brain_metadata::cascade::ForgetGrace;
@@ -1753,13 +1752,6 @@ pub enum ShardError {
         source: brain_workers::RebuildError,
     },
 
-    #[error("shard {shard_id} HyPE question index startup recovery failed: {source}")]
-    QuestionIndexRecovery {
-        shard_id: ShardId,
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
-
     /// The shard's space registry could not be sized from its bounds.
     #[error("space registry startup failed: {0}")]
     SpaceRegistry(String),
@@ -1908,10 +1900,6 @@ pub struct ShardHandle {
     /// Memories queued for derivation in this shard's space generations.
     derivation_backlog: space_operations::SpaceDerivationBacklog,
     hype_cleanup: Arc<brain_ops::handlers::HypeCleanup>,
-    #[cfg(test)]
-    question_index: Option<Arc<parking_lot::RwLock<HypeHnswIndex>>>,
-    #[cfg(test)]
-    semantic_retriever: Option<Arc<dyn brain_index::SemanticRetriever>>,
     shard_id: ShardId,
     tx: Sender<ShardRequest>,
     #[cfg(feature = "telemetry")]
@@ -1998,8 +1986,6 @@ impl ShardHandle {
             namespace_stores: None,
             derivation_backlog: space_operations::SpaceDerivationBacklog::default(),
             hype_cleanup: Arc::default(),
-            question_index: None,
-            semantic_retriever: None,
             shard_id,
             tx,
             dispatch_permits: flume::bounded(0).1,
@@ -5049,7 +5035,6 @@ struct ShardBootSummary {
     arena_used: u64,
     memory_hnsw: usize,
     entity_hnsw: usize,
-    question_index_points: usize,
     lexical_indexes: usize,
     lexical_initialised: usize,
     lexical_rebuilt: usize,
@@ -5129,7 +5114,6 @@ impl ShardBootSummary {
             arena_used = self.arena_used,
             memory_hnsw = self.memory_hnsw,
             entity_hnsw = self.entity_hnsw,
-            question_index_points = self.question_index_points,
             lexical_indexes = self.lexical_indexes,
             lexical_initialised = self.lexical_initialised,
             lexical_rebuilt = self.lexical_rebuilt,
@@ -5328,83 +5312,6 @@ fn configure_shard_metadata(
         Some(maintainers) => metadata.with_statement_maintainers(Arc::clone(maintainers)),
         None => metadata,
     }
-}
-
-fn load_question_index(
-    stores: &rebuild::NamespaceSweep,
-) -> Result<HypeHnswIndex, Box<dyn std::error::Error + Send + Sync>> {
-    use brain_metadata::aids::hype::hype_visit_vectors;
-    use brain_metadata::tables::memory::MEMORIES_TABLE;
-    use brain_metadata::{ArtifactReader, HypeOpError, RowScope};
-
-    type RecoveryError = Box<dyn std::error::Error + Send + Sync>;
-
-    let mut index = HypeHnswIndex::new(hype_default_params())?;
-    stores.try_visit(
-        |namespace, store| {
-            // The namespace opener reports failures to attach the aid cache.
-            let Some(aids) = store.aids() else {
-                return Ok(());
-            };
-            let aid_txn = match aids.read_txn() {
-                Ok(txn) => txn,
-                Err(error) => {
-                    warn!(namespace = namespace.raw(), %error, "namespace aid cache unreadable");
-                    return Ok(());
-                }
-            };
-            let mut read = None;
-            let mut current_memory = None;
-            let mut revision = None;
-            let result = hype_visit_vectors(
-                &aid_txn,
-                |(id, stored_revision, ordinal, vector)| -> Result<(), RecoveryError> {
-                    if current_memory != Some(id) {
-                        let (memories, txn) = match read {
-                            Some(ref read) => read,
-                            None => {
-                                let txn = store.read_txn()?;
-                                let memories = txn.open_table(MEMORIES_TABLE)?;
-                                read.insert((memories, txn))
-                            }
-                        };
-                        current_memory = Some(id);
-                        revision = None;
-                        if let Some(memory) = memories.get(id.to_be_bytes())? {
-                            let memory = memory.value();
-                            if !memory.is_hard_forgotten() {
-                                let scope = RowScope::from_bytes(
-                                    memory.namespace_id,
-                                    memory.space_id_bytes,
-                                );
-                                let reader =
-                                    ArtifactReader::open(txn, store.subject_keys(), scope)?;
-                                revision = reader.questions_revision(id)?;
-                            }
-                        }
-                    }
-                    if revision == Some(stored_revision) {
-                        index.insert(HypeQuestionId::new(id, stored_revision, ordinal), &vector);
-                    }
-                    Ok(())
-                },
-            );
-            match result {
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<HypeOpError>(),
-                        Some(HypeOpError::Table(redb::TableError::TableDoesNotExist(_)))
-                    ) =>
-                {
-                    // Without a question table, the namespace has no committed questions.
-                    Ok(())
-                }
-                result => result,
-            }
-        },
-        |reason| -> RecoveryError { reason.into() },
-    )?;
-    Ok(index)
 }
 
 fn spawn_shard_with_bounds(
@@ -5702,14 +5609,6 @@ fn spawn_shard_with_bounds(
             source: tantivy_recovery::RecoveryError::Stores(reason),
         }
     })?;
-    let question_index = load_question_index(&tenant_stores)
-        .map_err(|source| ShardError::QuestionIndexRecovery { shard_id, source })?;
-    summary.question_index_points = question_index.len();
-    let question_index = Arc::new(parking_lot::RwLock::new(question_index));
-    #[cfg(test)]
-    let question_index_for_test = Arc::clone(&question_index);
-    #[cfg(test)]
-    let (retriever_tx, retriever_rx) = flume::bounded(1);
     let startup_records = reconciled_wal.startup_records(&stores)?;
     let mut recovery = tantivy_recovery::LexicalRecovery::for_startup(
         &lexical_indexes,
@@ -5979,15 +5878,14 @@ fn spawn_shard_with_bounds(
                     EntityHnswIndex::new(EntityHnswParams::default())
                         .expect("EntityHnswIndex::new"),
                 ));
-            // The semantic retriever shares the shard memory and question graphs.
+            // The semantic retriever shares the shard memory graph.
             let semantic_retriever_concrete =
                 brain_ops::index::semantic_retriever::BrainSemanticRetriever::new(
                     dispatcher.clone(),
                     hnsw_shared.clone(),
                     None,
                     stores_for_closure.clone(),
-                )
-                .with_hype_index(Arc::clone(&question_index));
+                );
             // A cue embedded by any model other than the redb binding
             // is refused before any index is read.
             let semantic_retriever_concrete = match embedding_model_fp_active {
@@ -5997,10 +5895,6 @@ fn spawn_shard_with_bounds(
             let semantic_retriever_concrete = Arc::new(semantic_retriever_concrete);
             let semantic_retriever_for_ops: Arc<dyn brain_index::SemanticRetriever> =
                 semantic_retriever_concrete;
-            #[cfg(test)]
-            retriever_tx
-                .send(Arc::clone(&semantic_retriever_for_ops))
-                .expect("test handle awaits the boot retriever");
             // Per-shard graph retriever. Reads the entity / relation /
             // statement redb tables of the namespace the request carries,
             // resolved per walk from the store set rather than from one
@@ -6307,10 +6201,6 @@ fn spawn_shard_with_bounds(
             .and_then(|operations| operations.with_history_retention(cfg.history_retention))
             .map(|operations| {
                 let operations = operations
-                    .with_question_lifecycle(space_operations::QuestionLifecycle::new(
-                        Arc::clone(&hype_cleanup_for_shard),
-                        Arc::clone(&question_index),
-                    ))
                     .with_forget_grace(forget_grace)
                     .with_list_visit_budget(space_operations::ListVisitBudget::new(
                         list_visit_budget,
@@ -7215,14 +7105,6 @@ fn spawn_shard_with_bounds(
         namespace_stores: Some(stores),
         derivation_backlog,
         hype_cleanup,
-        #[cfg(test)]
-        question_index: Some(question_index_for_test),
-        #[cfg(test)]
-        semantic_retriever: Some(
-            retriever_rx
-                .recv()
-                .expect("shard boot published its retriever"),
-        ),
         shard_id,
         tx,
         dispatch_permits,
@@ -10641,221 +10523,6 @@ mod tests {
             "the per-space graph build must run on a shard, or no large tenant \
              ever gets its own graph"
         );
-    }
-
-    #[test]
-    fn memories_question_index_stream_load() {
-        use brain_core::NamespaceId;
-        use brain_metadata::aids::tables::{
-            HYPE_QUESTION_KEY_BYTES, HYPE_QUESTION_VECTORS_TABLE, HYPE_VECTOR_BYTES,
-        };
-        use brain_metadata::{AidsCache, HypeOpError};
-        use brain_planner::executor::context::{FixtureKeySources, NamespaceStores};
-
-        let (dir, keys, caller) = space_operations::published_encode_fixture();
-        let config = || stub_spawn_config(dir.path()).with_generation_custody(Some(keys.clone()));
-        let shard_id = 0;
-        let shard_root = dir.path().join(shard_id.to_string());
-        let paths = ShardPaths::at(&shard_root);
-        let (namespace, aid_path) = {
-            let shared = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
-            let namespace = NamespaceId::from(intern_ns(&shared, &caller.namespace));
-            let stores = NamespaceStores::new(shared, shard_root)
-                .with_key_sources(Arc::new(FixtureKeySources));
-            let store = stores.get(namespace).unwrap();
-            let aids = store.aids().unwrap();
-            let write = aids.write_txn().unwrap();
-            write
-                .inner()
-                .open_table(HYPE_QUESTION_VECTORS_TABLE)
-                .unwrap()
-                .insert(
-                    [0; HYPE_QUESTION_KEY_BYTES + 1].as_slice(),
-                    &[0; HYPE_VECTOR_BYTES],
-                )
-                .unwrap();
-            write.commit().unwrap();
-            (namespace, aids.path().to_path_buf())
-        };
-
-        let exclusive_aid = AidsCache::open(&aid_path).unwrap();
-        let events = crate::logging::capture_json(|| {
-            let (handle, joiner) =
-                spawn_shard(shard_id, config()).expect("boot with aid unavailable");
-            assert!(handle.question_index.as_ref().unwrap().read().is_empty());
-            drop(handle);
-            joiner.join().unwrap();
-        });
-        let warnings: Vec<_> = events
-            .iter()
-            .filter(|event| {
-                event["level"] == "WARN" && event["fields"]["namespace"] == namespace.raw()
-            })
-            .collect();
-        assert_eq!(warnings.len(), 1, "namespace warnings: {warnings:?}");
-        assert_eq!(
-            warnings[0]["fields"]["message"],
-            "namespace aid cache unavailable"
-        );
-        drop(exclusive_aid);
-
-        match spawn_shard(shard_id, config()) {
-            Err(ShardError::QuestionIndexRecovery {
-                shard_id: failed_shard,
-                source,
-            }) => {
-                assert_eq!(failed_shard, shard_id);
-                assert!(matches!(
-                    source.downcast_ref::<HypeOpError>(),
-                    Some(HypeOpError::CorruptKey { len, .. })
-                        if *len == HYPE_QUESTION_KEY_BYTES + 1
-                ));
-            }
-            Err(error) => panic!("expected question index recovery error, got {error}"),
-            Ok((handle, joiner)) => {
-                drop(handle);
-                joiner.join().unwrap();
-                panic!("boot accepted a malformed durable question key");
-            }
-        }
-    }
-
-    #[test]
-    fn memories_question_index_wiring() {
-        use brain_core::{MemoryKind, NamespaceId, SessionId, TrustTier};
-        use brain_metadata::aids::tables::{HYPE_QUESTION_KEY_BYTES, HYPE_QUESTION_VECTORS_TABLE};
-        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-        use brain_metadata::tables::memory_artifacts::{ArtifactQuestion, ArtifactQuestionSource};
-        use brain_metadata::tables::memory_payload::{put_artifact_questions, MemoryKeying};
-        use brain_metadata::{AidsCache, RowScope};
-        use brain_planner::executor::context::{FixtureKeySources, NamespaceStores};
-
-        let (dir, keys, caller) = space_operations::published_encode_fixture();
-        let config = || stub_spawn_config(dir.path()).with_generation_custody(Some(keys.clone()));
-        let shard_root = dir.path().join("0");
-        let paths = ShardPaths::at(&shard_root);
-        let mut vector = [0.0; VECTOR_DIM];
-        vector[0] = 1.0;
-        let committed = Lsn(9);
-        let ordinal = 0;
-
-        let (namespace, id, aid_path) = {
-            let shared = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
-            let namespace = NamespaceId::from(intern_ns(&shared, &caller.namespace));
-            let stores = NamespaceStores::new(shared, shard_root)
-                .with_key_sources(Arc::new(FixtureKeySources));
-            let store = stores.get(namespace).unwrap();
-            let id = MemoryId::pack(namespace.raw(), 1, 1);
-            let row = MemoryMetadata::new_active(
-                id,
-                namespace,
-                caller.space_id,
-                SessionId(1),
-                id.slot(),
-                1,
-                None,
-                TrustTier::Asserted,
-                MemoryKind::Episodic,
-                NO_MODEL,
-                0.5,
-                8,
-                1_700_000_000_000_000_000,
-            );
-            let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
-            let keying = MemoryKeying::of_row(scope, &row).unwrap();
-            let write = store.write_txn().unwrap();
-            write
-                .open_table(MEMORIES_TABLE)
-                .unwrap()
-                .insert(id.to_be_bytes(), row)
-                .unwrap();
-            brain_metadata::memory_frames::append_memory_frame(&store, &write, id, &vector)
-                .unwrap();
-            put_artifact_questions(
-                &write,
-                store.subject_keys(),
-                &keying,
-                committed,
-                vec![ArtifactQuestion {
-                    ordinal: u32::from(ordinal),
-                    text: "Which question was committed?".into(),
-                    source: ArtifactQuestionSource::Templated,
-                    answer: None,
-                }],
-            )
-            .unwrap();
-            write.commit().unwrap();
-
-            let aids = store.aids().unwrap();
-            let write = aids.write_txn().unwrap();
-            brain_metadata::hype_vector_put(&write, id, committed.raw(), ordinal, &vector).unwrap();
-            {
-                // Seed the stale row alongside the committed row.
-                let mut table = write
-                    .inner()
-                    .open_table(HYPE_QUESTION_VECTORS_TABLE)
-                    .unwrap();
-                let mut key = [0; HYPE_QUESTION_KEY_BYTES];
-                key[..16].copy_from_slice(&id.to_be_bytes());
-                key[16..24].copy_from_slice(&committed.raw().to_be_bytes());
-                key[24] = ordinal;
-                let stored_vector = table.get(key.as_slice()).unwrap().unwrap().value();
-                key[16..24].copy_from_slice(&(committed.raw() - 1).to_be_bytes());
-                table.insert(key.as_slice(), stored_vector).unwrap();
-            }
-            write.commit().unwrap();
-            (namespace, id, aids.path().to_path_buf())
-        };
-
-        let (handle, joiner) = spawn_shard(0, config()).expect("boot with both revisions");
-        let scores = handle
-            .semantic_retriever
-            .as_ref()
-            .unwrap()
-            .hype_scores_for_query(&vector, 2);
-        assert_eq!(scores.len(), 1);
-        assert_eq!(scores[0].0, id);
-        {
-            let index = handle.question_index.as_ref().unwrap().read();
-            assert_eq!(index.len(), 1);
-            let hits = index
-                .search(&vector, 2, |memory| {
-                    (memory == id).then_some(committed.raw())
-                })
-                .unwrap();
-            assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].0, HypeQuestionId::new(id, committed.raw(), ordinal));
-        }
-        drop(handle);
-        joiner.join().unwrap();
-
-        let _exclusive_aid = AidsCache::open(&aid_path).unwrap();
-        let warnings = crate::logging::capture_json(|| {
-            let (handle, joiner) = spawn_shard(0, config()).expect("boot without an aid cache");
-            assert!(handle.question_index.as_ref().unwrap().read().is_empty());
-            assert!(handle
-                .semantic_retriever
-                .as_ref()
-                .unwrap()
-                .hype_scores_for_query(&vector, 2)
-                .is_empty());
-            drop(handle);
-            joiner.join().unwrap();
-        });
-        let repairs: Vec<_> = warnings
-            .iter()
-            .filter(|event| {
-                event["level"] == "WARN" && event["fields"]["namespace"] == namespace.raw()
-            })
-            .collect();
-        let [repair] = repairs.as_slice() else {
-            panic!("expected one aid-cache repair warning, got {repairs:?}");
-        };
-        assert_eq!(
-            repair["fields"]["message"],
-            "namespace aid cache unavailable"
-        );
-        assert!(repair["fields"]["error"].is_string());
     }
 
     #[test]

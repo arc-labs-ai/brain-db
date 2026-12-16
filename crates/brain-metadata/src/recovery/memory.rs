@@ -49,9 +49,9 @@ use std::collections::HashSet;
 
 #[cfg(target_os = "linux")]
 use crate::cascade::{CascadeHistory, ForgetGrace};
+use crate::space_derivation::remove_memory_write_identity;
 #[cfg(target_os = "linux")]
 use crate::space_derivation::{admit_memory_write, apply_schema_page};
-use crate::space_derivation::{remove_memory_write_identity, remove_question_publication};
 #[cfg(target_os = "linux")]
 use crate::space_session_index::refile_session_memory;
 #[cfg(target_os = "linux")]
@@ -3562,8 +3562,6 @@ impl MetadataDb {
         };
 
         if let Some(c) = coords {
-            remove_question_publication(wtxn, p.memory_id).map_err(transient)?;
-
             // Drop the timeline-index entry — a tombstoned memory must not
             // surface as a temporal predecessor for future encodes.
             {

@@ -100,10 +100,8 @@ impl HypeQuestion {
         let answer = question.answer();
         Self {
             text: question.text().to_owned(),
-            answer: SourceSpan {
-                start: answer.start(),
-                end: answer.end(),
-            },
+            answer: SourceSpan::new(answer.start(), answer.end())
+                .expect("an answer span is ordered"),
             vector,
             entities: Vec::new(),
         }
@@ -134,7 +132,8 @@ impl HypeQuestion {
     }
 
     fn validate(&self) -> Result<(), SpaceDerivationInvalid> {
-        let span = brain_core::time::Span::new(self.answer.start, self.answer.end)
+        let range = self.answer.byte_range();
+        let span = brain_core::time::Span::new(range.start, range.end)
             .map_err(|_| SpaceDerivationInvalid::SourceSpan)?;
         AnsweredQuestion::new(&self.text, span).map_err(|_| SpaceDerivationInvalid::Question)?;
         if self.text.trim() != self.text {
@@ -256,7 +255,8 @@ pub fn replace_hype_questions(
     let mut documents = Vec::with_capacity(questions.len());
     for question in questions {
         let id = question.document_id(source);
-        let evidence = EvidenceSpan::new(source, text, question.answer.start, question.answer.end)
+        let range = question.answer.byte_range();
+        let evidence = EvidenceSpan::new(source, text, range.start, range.end)
             .map_err(|_| SpaceDerivationInvalid::SourceSpan)?;
         let document = DerivedSearchDocument::new(
             id,
@@ -331,6 +331,40 @@ pub struct HypeVectorPage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HypeCursor(HypeKey);
+
+/// The source's stored questions as their generated-question documents, in
+/// document-id order: at most [`MAX_ANSWERED_QUESTIONS`]. Empty for a source
+/// that is not live in the scope or whose subject keys are gone.
+pub fn source_hype_questions(
+    txn: &ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    source: MemoryId,
+    subject: Option<SubjectId>,
+    keys: &dyn SubjectDataKeys,
+) -> Result<Vec<DerivedSearchDocument>, SpaceDerivationError> {
+    if source.namespace() != scope.namespace() {
+        return Ok(Vec::new());
+    }
+    let table = match txn.open_table(HYPE_QUESTIONS) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut questions = Vec::with_capacity(MAX_ANSWERED_QUESTIONS);
+    for row in table
+        .range(source_range(scope, source))?
+        .take(MAX_ANSWERED_QUESTIONS)
+    {
+        let id = StatementId::from_bytes(row?.0.value().3);
+        if let Some(document) =
+            super::read_derived_search_document(txn, identity, scope, source, id, subject, keys)?
+        {
+            questions.push(document);
+        }
+    }
+    Ok(questions)
+}
 
 /// Stored question rows of the generation, with or without a vector.
 pub fn hype_question_count(txn: &ReadTransaction) -> Result<u64, SpaceDerivationError> {

@@ -20,7 +20,6 @@ use brain_metadata::tables::edge::{
     derived_by as edge_derived_by, list_memory_edges_from_checked, origin as edge_origin, EdgeData,
     MemoryEdgePage,
 };
-use brain_metadata::tables::memory_artifacts::ArtifactQuestionSource;
 use brain_metadata::tables::statement::{
     subject_kind_byte, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
 };
@@ -37,10 +36,7 @@ use brain_protocol::ops::memory::{
     RecallTraceRanks, RecallTraceSlot, RecallTraceSlotEntity, RecallTraceSlotResolution,
     RecallTraceStop, RecallTraceWork, TraceReadBackend, TraceTimeBounds, WantWire,
 };
-use brain_protocol::{
-    MatchedQuestion, MatchedQuestionSourceWire, MatchedStatement, ServerRequestId,
-    MAX_EXCHANGE_TEXT_BYTES,
-};
+use brain_protocol::{MatchedStatement, ServerRequestId, MAX_EXCHANGE_TEXT_BYTES};
 
 use crate::config::StatementCandidateLimit;
 use crate::executor::{
@@ -261,7 +257,6 @@ pub struct ExactRecallInputs<'a> {
     eligibility: Option<RecallEligibility<'a>>,
     restorable_tombstones: bool,
     hit_row_projector: Option<&'a HitRowProjector<'a>>,
-    question_aids: Option<&'a brain_metadata::AidsCache>,
     statements: StatementLanes<'a>,
     statement_candidates: StatementCandidateLimit,
     vector: Option<QueryVector<'a>>,
@@ -337,7 +332,6 @@ impl<'a> ExactRecallInputs<'a> {
             eligibility: None,
             restorable_tombstones: false,
             hit_row_projector: None,
-            question_aids: None,
             statements: StatementLanes::default(),
             statement_candidates: StatementCandidateLimit::default(),
             vector,
@@ -401,15 +395,6 @@ impl<'a> ExactRecallInputs<'a> {
     #[must_use]
     pub fn with_hit_row_projector(mut self, project: &'a HitRowProjector<'a>) -> Self {
         self.hit_row_projector = Some(project);
-        self
-    }
-
-    /// Name each semantic hit's best-matching generated question from the
-    /// space's question vectors. Without them every hit has no matched
-    /// question; the hits and their order are unchanged.
-    #[must_use]
-    pub fn with_question_aids(mut self, aids: &'a brain_metadata::AidsCache) -> Self {
-        self.question_aids = Some(aids);
         self
     }
 
@@ -1272,7 +1257,6 @@ fn usage_fault(error: SpaceUsageError) -> QueryExecutionError {
 
 pub struct ExactRecallOutput {
     hits: Vec<ResidentMemoryHit>,
-    matched_questions: HashMap<MemoryId, (MatchedQuestion, f32)>,
     claim: Option<ClaimOutcome>,
     metrics: Option<ExactRecallMetrics>,
 }
@@ -1280,11 +1264,6 @@ pub struct ExactRecallOutput {
 impl ExactRecallOutput {
     pub fn into_parts(self) -> (Vec<ResidentMemoryHit>, Option<ExactRecallMetrics>) {
         (self.hits, self.metrics)
-    }
-
-    /// Takes the winning committed questions and their exact similarity scores.
-    pub fn take_matched_questions(&mut self) -> HashMap<MemoryId, (MatchedQuestion, f32)> {
-        std::mem::take(&mut self.matched_questions)
     }
 
     /// The declared cell as the pinned generation holds it; present exactly when the plan carried a claim lane.
@@ -2280,7 +2259,6 @@ impl ResidentSpaceUse {
         };
         let mut trace = new_trace()?;
         let mut hits = Vec::new();
-        let mut matched_questions = HashMap::new();
         if let (Some(metrics), Some(claim)) = (&mut metrics, plan.claim()) {
             metrics.register(claim.leaf());
         }
@@ -3008,26 +2986,6 @@ impl ResidentSpaceUse {
                     if let Some(project) = inputs.hit_row_projector {
                         snapshot.project_hit_rows(&hits, project, || context.check())?;
                     }
-                    if let (Some(lane), Some(aids)) = (&pipeline.semantic, inputs.question_aids) {
-                        let vectors = aids.read_txn().map_err(ResidentSpaceRecordsError::from)?;
-                        let scope = RowScope::new(self.records.namespace, self.identity().space());
-                        for hit in &hits {
-                            context.check()?;
-                            if hit.row_source.is_pending()
-                                || hit.ranking.contributing.iter().all(|contribution| {
-                                    contribution.retriever == Retriever::Statement
-                                })
-                            {
-                                continue;
-                            }
-                            let keys = payload_keys.for_subject(context, hit.row.subject())?;
-                            let questions =
-                                committed_recall_questions(&vectors, txn, scope, &hit.row, keys)?;
-                            if let Some(winner) = best_recall_question(questions, lane.vector.1) {
-                                matched_questions.insert(hit.row.memory_id(), winner);
-                            }
-                        }
-                    }
                     Ok(hits)
                 })?;
             } else if let (Some(metrics), Some(elapsed)) = (&mut metrics, tokenize_elapsed) {
@@ -3058,7 +3016,6 @@ impl ResidentSpaceUse {
         context.check()?;
         Ok(ExactRecallOutput {
             hits,
-            matched_questions,
             claim,
             metrics,
         })
@@ -3851,36 +3808,6 @@ fn visit_exact_vector_rows(
     }
     checkpoint()?;
     Ok(visited)
-}
-
-fn best_recall_question(
-    questions: Vec<brain_metadata::HypeStoredQuestion>,
-    query: &[f32; VECTOR_DIM],
-) -> Option<(MatchedQuestion, f32)> {
-    questions
-        .into_iter()
-        .filter_map(|question| {
-            let source = match question.source {
-                ArtifactQuestionSource::Hyde => MatchedQuestionSourceWire::Hyde,
-                ArtifactQuestionSource::Turn => MatchedQuestionSourceWire::Turn,
-                ArtifactQuestionSource::Templated => return None,
-            };
-            let score = crate::vsa::cosine(query, &question.vector);
-            score.is_finite().then_some((
-                MatchedQuestion {
-                    ordinal: u32::from(question.ordinal),
-                    source,
-                    text: question.text,
-                },
-                score,
-            ))
-        })
-        .max_by(|(a, score_a), (b, score_b)| {
-            score_a
-                .partial_cmp(score_b)
-                .expect("question scores are finite")
-                .then_with(|| b.ordinal.cmp(&a.ordinal))
-        })
 }
 
 fn exact_vector_score(

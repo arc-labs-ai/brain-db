@@ -11,17 +11,13 @@
 //! never await.
 
 use std::convert::Infallible;
-use std::sync::Arc;
 
-use brain_core::{MemoryId, NamespaceId, RequestId};
+use brain_core::{NamespaceId, RequestId};
 use brain_crypto::GenerationBindingId;
-use brain_index::hype_hnsw::HypeHnswIndex;
-use brain_metadata::tables::memory_payload::ArtifactReader;
 use brain_metadata::{
     BackfillVisit, GenerationReadKeys, SpaceEncodeReceipt, SpaceEntityVectorsApplied,
     SpaceLinkApplied, SpacePlacement, SpaceStatementVectorsApplied, SpaceWork,
 };
-use brain_ops::handlers::{HypeCleanup, HypeWorkerError};
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
 use brain_ops::{AdminRestoreOutcome, OpError};
@@ -30,15 +26,11 @@ use brain_planner::executor::{ResidentSpaceRead, ResidentSpaceUse, ResidentSpace
 use brain_protocol::envelope::response::{MemoryFeedbackResponse, ResponseBody, TxnCommitResponse};
 use brain_protocol::{ReextractResponse, StatementCreateResponse};
 use brain_storage::layout::SpacePaths;
-use brain_storage::wal::{
-    payload::{SpaceTransactionOperationPayload, SpaceTransactionPayload},
-    Lsn, WalRecord,
-};
+use brain_storage::wal::{Lsn, WalRecord};
 use brain_storage::{SpaceGenerationPaths, SpaceIdentity};
 use brain_workers::workers::space_consolidation::ConsolidationApplied;
 use brain_workers::workers::space_link::LinkCommit;
 use brain_workers::workers::SpaceDerivationTarget;
-use parking_lot::RwLock;
 
 use super::admin::{
     BackfillWrite, PendingBackfill, PendingReextract, PendingRequeue, PendingRestore,
@@ -49,7 +41,7 @@ use super::consolidation::{ConsolidationWrite, PendingConsolidation};
 use super::custody::NamespaceCustody;
 use super::derivation::{
     BatchAnswer, ClaimWrite, DerivationBatch, GraphWrite, HintClear, PendingClaim,
-    PendingDerivations, PendingGraph, PendingQuestionPublication, QuestionPublicationWrite,
+    PendingDerivations, PendingGraph,
 };
 use super::derived_index::{EntityVectorsWrite, LinkWrite, PendingEntityVectors, PendingLinks};
 use super::edit::{EditWrite, PendingEdit};
@@ -115,7 +107,6 @@ pub enum SlotWrite {
     Edit(EditWrite, LaneReply<ResponseBody>),
     /// An extractor batch: one derivation record of up to 16 members.
     Derivations(DerivationBatch, LaneReply<BatchAnswer>),
-    QuestionPublication(QuestionPublicationWrite, LaneReply<()>),
     /// Clear a work hint when the exact-space writer sees no work for it.
     ClearHint(HintClear, LaneReply<bool>),
     /// MEMORY_FEEDBACK: one usage record counting the caller's verdicts.
@@ -212,14 +203,6 @@ impl SlotJob for DerivationBatch {
 
     fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
         SlotWrite::Derivations(self, reply)
-    }
-}
-
-impl SlotJob for QuestionPublicationWrite {
-    type Output = ();
-
-    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
-        SlotWrite::QuestionPublication(self, reply)
     }
 }
 
@@ -371,7 +354,6 @@ impl SlotWrite {
             Self::Graph(_, reply) => Reply::Graph(reply, Err(refusal)),
             Self::Edit(_, reply) => Reply::Edit(reply, Err(refusal)),
             Self::Derivations(_, reply) => Reply::Derivations(reply, Err(refusal)),
-            Self::QuestionPublication(_, reply) => Reply::QuestionPublication(reply, Err(refusal)),
             Self::ClearHint(_, reply) => Reply::ClearHint(reply, Err(refusal)),
             Self::Usage(_, reply) => Reply::Usage(reply, Err(refusal)),
             Self::RecallUsage(_, reply) => Reply::RecallUsage(reply, Err(refusal)),
@@ -739,7 +721,6 @@ enum Reply {
     Graph(LaneReply<ResponseBody>, Result<Box<ResponseBody>, OpError>),
     Edit(LaneReply<ResponseBody>, Result<Box<ResponseBody>, OpError>),
     Derivations(LaneReply<BatchAnswer>, Result<BatchAnswer, OpError>),
-    QuestionPublication(LaneReply<()>, Result<(), OpError>),
     ClearHint(LaneReply<bool>, Result<bool, OpError>),
     RecallUsage(LaneReply<usize>, Result<usize, OpError>),
     HistoryExpiry(LaneReply<usize>, Result<usize, OpError>),
@@ -796,24 +777,6 @@ enum Reply {
 }
 
 impl Answer {
-    fn restored_memory(&self) -> bool {
-        matches!(
-            &self.0,
-            Reply::Restore(_, Ok(AdminRestoreOutcome::Restored))
-        )
-    }
-
-    pub fn question_update_failed(&mut self, error: HypeWorkerError) {
-        let error = unavailable(error);
-        match &mut self.0 {
-            Reply::Transaction(_, result) if result.is_ok() => *result = Err(error),
-            Reply::Single(_, result) if result.is_ok() => *result = Err(error),
-            Reply::SessionForget(_, result) if result.is_ok() => *result = Err(error),
-            Reply::Restore(_, result) if result.is_ok() => *result = Err(error),
-            _ => {}
-        }
-    }
-
     pub fn publish_replacement(&mut self, events: &brain_ops::EventBus) {
         if let Reply::Encode(_, Ok(answer)) = &mut self.0 {
             answer.publish_replacement(events);
@@ -836,7 +799,6 @@ impl Answer {
             Reply::Graph(reply, result) => reply.send(result.map(|body| *body)),
             Reply::Edit(reply, result) => reply.send(result.map(|body| *body)),
             Reply::Derivations(reply, result) => reply.send(result),
-            Reply::QuestionPublication(reply, result) => reply.send(result),
             Reply::ClearHint(reply, result) => reply.send(result),
             Reply::Usage(reply, result) => reply.send(result),
             Reply::RecallUsage(reply, result) => reply.send(result),
@@ -881,7 +843,6 @@ pub enum PendingWrite {
     Graph(PendingGraph, LaneReply<ResponseBody>),
     Edit(Box<PendingEdit>, LaneReply<ResponseBody>),
     Derivations(PendingDerivations, LaneReply<BatchAnswer>),
-    QuestionPublication(PendingQuestionPublication, LaneReply<()>),
     Usage(Box<PendingUsage>, LaneReply<MemoryFeedbackResponse>),
     RecallUsage(PendingRecallUsage, LaneReply<usize>),
     Schema(Box<PendingSchema>, LaneReply<ResponseBody>),
@@ -930,124 +891,6 @@ impl PendingWrite {
     }
 }
 
-/// Updates the shard's recall graph from committed space writes.
-pub struct QuestionLifecycle {
-    owner: Arc<HypeCleanup>,
-    index: Arc<RwLock<HypeHnswIndex>>,
-}
-
-impl QuestionLifecycle {
-    pub fn new(owner: Arc<HypeCleanup>, index: Arc<RwLock<HypeHnswIndex>>) -> Self {
-        Self { owner, index }
-    }
-
-    pub async fn apply(
-        &self,
-        change: QuestionChange,
-        lexical: &[LexicalChange],
-        stores: &NamespaceStores,
-        published: &Arc<PublishedRead>,
-    ) -> Result<(), HypeWorkerError> {
-        match change {
-            QuestionChange::Retire => {
-                let retired: Vec<_> = lexical
-                    .iter()
-                    .filter_map(|change| match change {
-                        LexicalChange::MemoryForgotten { id, .. } => Some(*id),
-                        _ => None,
-                    })
-                    .collect();
-                if !retired.is_empty() {
-                    self.owner
-                        .retire_question_points(Arc::clone(&self.index), retired)
-                        .await?;
-                }
-            }
-            QuestionChange::Restore(memory) => {
-                let stores = stores.clone();
-                let published = Arc::clone(published);
-                self.owner
-                    .restore_question_points(Arc::clone(&self.index), memory, move || {
-                        let read = published.read().map_err(question_storage)?;
-                        read.records()
-                            .with_scoped_snapshot(question_storage, |txn, scope| {
-                                let artifacts = ArtifactReader::open(txn, Some(read.keys()), scope)
-                                    .map_err(question_storage)?;
-                                let Some(revision) = artifacts
-                                    .questions_revision(memory)
-                                    .map_err(question_storage)?
-                                else {
-                                    return Ok(None);
-                                };
-                                let store = stores
-                                    .get(published.namespace())
-                                    .map_err(question_storage)?;
-                                let Some(aids) = store.aids() else {
-                                    return Ok(None);
-                                };
-                                let txn = aids.read_txn().map_err(question_storage)?;
-                                let questions = brain_metadata::hype_question_vectors_by_memory(
-                                    &txn, &artifacts, memory, revision,
-                                )
-                                .map_err(question_storage)?;
-                                Ok(Some((
-                                    revision,
-                                    questions
-                                        .into_iter()
-                                        .map(|q| (q.ordinal, q.vector))
-                                        .collect(),
-                                )))
-                            })
-                    })
-                    .await?;
-            }
-        }
-        Ok(())
-    }
-}
-
-fn question_storage(error: impl std::fmt::Display) -> HypeWorkerError {
-    HypeWorkerError::Storage(error.to_string())
-}
-
-pub enum QuestionChange {
-    Retire,
-    Restore(MemoryId),
-}
-
-impl QuestionChange {
-    pub fn applies_to(&self, answer: &Answer) -> bool {
-        match self {
-            Self::Retire => true,
-            Self::Restore(_) => answer.restored_memory(),
-        }
-    }
-}
-
-impl PendingWrite {
-    pub fn question_change(&self, record: &WalRecord) -> Option<QuestionChange> {
-        match self {
-            Self::Restore(..) => {
-                let restore = SpaceTransactionPayload::decode(&record.payload)
-                    .expect("a staged restore encodes a space transaction");
-                let [member] = restore.members() else {
-                    unreachable!("a staged restore has one WAL member");
-                };
-                let SpaceTransactionOperationPayload::Restore(restore) = member.payload() else {
-                    unreachable!("a staged restore has a restore WAL member");
-                };
-                Some(QuestionChange::Restore(restore.memory_id))
-            }
-            Self::Transaction(..) | Self::Single(..) | Self::SessionForget(..)
-                if matches!(self.memory_transition(), Some(MemoryTransition::Retire)) =>
-            {
-                Some(QuestionChange::Retire)
-            }
-            _ => None,
-        }
-    }
-}
-
 /// A finished write: its effect on the space and its caller's answer.
 pub struct Finished {
     effect: Effect,
@@ -1078,7 +921,6 @@ fn marks_statement_vectors(write: &SlotWrite) -> bool {
         | SlotWrite::Encode(..)
         | SlotWrite::ContentHit(..)
         | SlotWrite::ClearHint(..)
-        | SlotWrite::QuestionPublication(..)
         | SlotWrite::Usage(..)
         | SlotWrite::RecallUsage(..)
         | SlotWrite::Schema(..)
@@ -1148,12 +990,6 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
             reply,
             Reply::Derivations,
             PendingWrite::Derivations,
-        ),
-        SlotWrite::QuestionPublication(job, reply) => attach(
-            job.stage(ctx),
-            reply,
-            Reply::QuestionPublication,
-            PendingWrite::QuestionPublication,
         ),
         SlotWrite::ClearHint(job, reply) => attach(
             job.stage(ctx),
@@ -1322,13 +1158,6 @@ pub fn finish(
             Finished {
                 effect,
                 answer: Answer(Reply::Derivations(reply, result)),
-            }
-        }
-        PendingWrite::QuestionPublication(pending, reply) => {
-            let (effect, result) = pending.finish(ctx, outcome);
-            Finished {
-                effect,
-                answer: Answer(Reply::QuestionPublication(reply, result)),
             }
         }
         PendingWrite::Usage(pending, reply) => {

@@ -1543,6 +1543,7 @@ mod tests {
                             intent,
                             subject: None,
                             predecessor,
+                            pipelined: false,
                         }
                     };
                     let submit = |job| {

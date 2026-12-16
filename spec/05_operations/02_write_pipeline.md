@@ -546,17 +546,6 @@ returned keywords and reads the stored embedding separately when requested.
 ([Section writer](../../crates/brain-metadata/src/tables/memory_payload.rs#L1265),
 [inspect projection](../../crates/brain-ops/src/handlers/memory_inspect.rs#L312).)
 
-Question-vector publication is tracked internally as `QuestionVectors`
-(persisted byte 7). Settlement accepts it as a successor of extraction
-completion when a revision has questions to publish. The seven-value
-`ReportedStage` projects it as extraction in pipeline summaries, status
-counts, list and detail rows, failures and lifecycle subscriptions.
-Exact-space assertion-set extraction currently stores no Questions section,
-so its revisions open no question-vector obligation.
-([Settlement stage and projection](../../crates/brain-metadata/src/space_settlement.rs#L84),
-[successor validation](../../crates/brain-metadata/src/space_settlement.rs#L1165).)
-
-
 Traced `MEMORY_INSPECT` reads a page of canonical assertion rows and a page
 of each sealed receipt collection from the authorized owner snapshot. Each
 page carries the collection total and a continuation when more rows are

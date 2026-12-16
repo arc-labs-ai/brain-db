@@ -630,7 +630,7 @@ Entity / statement / relation / schema / audit mutations go through the same WAL
 | 0x64 | Reserved | Retired standalone RESTORE_MEMORY |
 | 0x65 | SPACE_ENCODE | exact-space memory write (§5) |
 | 0x66 | SPACE_TRANSACTION | exact-space transaction, including source-aware ENCODE, grouped memory lifecycle (§6), session, schema-page requeue and backfill members |
-| 0x68 | SPACE_DERIVATION | generation-scoped assertion publication or settlement, a separately authored graph write, or a question publication settlement |
+| 0x68 | SPACE_DERIVATION | generation-scoped assertion publication or settlement, or a separately authored graph write |
 | 0x6C | SPACE_SCHEMA | checked schema activation and initial rebuild state |
 
 `SpaceDerivationPayload` is the sole WAL carrier that publishes assertion
@@ -641,13 +641,12 @@ rebuild-ticket outcome. A terminal settlement has its own extraction body
 and leaves the last complete set intact. Request-origin graph writes use
 their own body. An abandoned extraction settlement records its failure cause
 (permanent provider failure, retry exhausted, publication failed or invalid
-data), which space status reports. The derivation record schema byte is `4`.
-Entry origin tag `0` is extraction and `1` is request; both carry a subject
+data), which space status reports. The derivation record schema byte is `3`.
+Entry origin tag `0` is extraction and `1` is request; each carries a subject
 presence byte, a body tag (`0` assertion set, `1` terminal settlement, `2`
-authored graph) and the length-prefixed seal. Origin tag `2` is a question
-publication settlement: the 16-byte memory ID, the committed revision as
-`u64` LE and an outcome byte (`0` published, `1`–`4` the failure cause in the
-order above). It carries no subject and no body. The encoder checks the origin/body pairing and the whole
+authored graph) and the length-prefixed seal. An assertion set carries the
+memory's answered questions (HyPE) with their embeddings and the entities
+each asks about, so replay rebuilds them without an embedder call. The encoder checks the origin/body pairing and the whole
 encoded derivation record cap before append.
 
 #### 21.1 Canonical assertion-set fragment

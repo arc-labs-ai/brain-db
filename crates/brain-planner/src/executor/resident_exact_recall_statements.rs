@@ -703,7 +703,7 @@ impl StatementLane<'_> {
 pub fn statement_trace_lane(tag: &str) -> RecallTraceLane {
     match tag {
         "statement_vector" => RecallTraceLane::StatementVector,
-        HYPE_LANE => RecallTraceLane::Hype,
+        HYPE_LANE | crate::executor::QUESTION_SUBJECT_LANE => RecallTraceLane::Hype,
         "subject" => RecallTraceLane::StatementSubject,
         _ => RecallTraceLane::StatementLexical,
     }

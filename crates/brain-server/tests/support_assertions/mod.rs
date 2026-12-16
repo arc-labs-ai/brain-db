@@ -670,10 +670,7 @@ pub fn replay_replacement(
                 entry.subject().map(SubjectId::from_bytes),
                 payload.derived_at_unix_nanos(),
                 DerivationSeal {
-                    bytes: entry
-                        .body()
-                        .expect("extraction entries carry a body")
-                        .as_bytes(),
+                    bytes: entry.body().as_bytes(),
                     source_text: Some(text),
                 },
                 &keys,

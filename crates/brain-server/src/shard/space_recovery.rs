@@ -1308,17 +1308,7 @@ impl ReplayGeneration {
             self.pin
                 .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
             let applied = commit_space_derivations(txn, record, keys, lsn).map_err(refused)?;
-            let graph_entries = record
-                .entries()
-                .iter()
-                .filter(|entry| {
-                    !matches!(
-                        entry.origin(),
-                        SpaceDerivationOrigin::QuestionPublicationSettlement { .. }
-                    )
-                })
-                .count();
-            let erased = (graph_entries - applied.len()) as u64;
+            let erased = (record.entries().len() - applied.len()) as u64;
             if erased > 0 {
                 debug!(
                     wal_lsn = lsn.raw(),
@@ -1333,22 +1323,7 @@ impl ReplayGeneration {
         let mut erased = 0;
         let proof = self.db.read_txn().map_err(unavailable)?;
         for (index, entry) in record.entries().iter().enumerate() {
-            if let SpaceDerivationOrigin::QuestionPublicationSettlement {
-                memory_id,
-                revision,
-                ..
-            } = entry.origin()
-            {
-                if MetadataDb::question_publication_pending(&proof, memory_id, revision)
-                    .map_err(refused)?
-                {
-                    return Err(unproven_derivation(identity, lsn));
-                }
-                continue;
-            }
-            let Some(body) = entry.body() else {
-                return Err(unproven_derivation(identity, lsn));
-            };
+            let body = entry.body();
             let subject = entry.subject().map(SubjectId::from_bytes);
             if withdrawn.as_ref().is_some_and(|withdrawn| withdrawn[index])
                 && matches!(body, SpaceDerivationBody::AssertionSet(_))
@@ -1469,7 +1444,7 @@ impl ReplayGeneration {
         let sources = txn.open_table(MEMORIES_TABLE).map_err(unavailable)?;
         let mut candidates = Vec::with_capacity(record.entries().len());
         for entry in record.entries() {
-            let (Some(origin @ DerivationOrigin::Extraction { memory_id: memory }), Some(body)) =
+            let (origin @ DerivationOrigin::Extraction { memory_id: memory }, body) =
                 (derivation_origin(entry.origin()), entry.body())
             else {
                 candidates.push(None);
@@ -1577,7 +1552,7 @@ impl ReplayGeneration {
 
     /// A derivation record inside a pending repair must already hold every
     /// entry's receipt at the record's LSN, and each extraction origin's queue
-    /// row must be settled. A publication settlement may have been superseded.
+    /// row must be settled.
     fn verify_derivation(
         &self,
         lsn: Lsn,
@@ -1586,26 +1561,13 @@ impl ReplayGeneration {
         let identity = self.pin.identity();
         let txn = self.db.read_txn().map_err(unavailable)?;
         for entry in record.entries() {
-            let committed = match (derivation_origin(entry.origin()), entry.body()) {
-                (Some(origin), Some(body)) => {
-                    derivation_committed(&txn, identity, origin, lsn, body)?
-                }
-                (None, _) => {
-                    let SpaceDerivationOrigin::QuestionPublicationSettlement {
-                        memory_id,
-                        revision,
-                        ..
-                    } = entry.origin()
-                    else {
-                        unreachable!(
-                            "only question publication settlements have no derivation origin"
-                        )
-                    };
-                    !MetadataDb::question_publication_pending(&txn, memory_id, revision)
-                        .map_err(|error| derivation_refusal(identity, lsn, error))?
-                }
-                (Some(_), None) => false,
-            };
+            let committed = derivation_committed(
+                &txn,
+                identity,
+                derivation_origin(entry.origin()),
+                lsn,
+                entry.body(),
+            )?;
             if !committed {
                 return Err(unproven_derivation(identity, lsn));
             }
@@ -2156,21 +2118,19 @@ fn withdrawn_receipt_lsn(
     }
 }
 
-/// The derivation origin a graph or assertion entry applies under; a question
-/// publication settlement has none.
-fn derivation_origin(origin: SpaceDerivationOrigin) -> Option<DerivationOrigin> {
+/// The derivation origin a graph or assertion entry applies under.
+fn derivation_origin(origin: SpaceDerivationOrigin) -> DerivationOrigin {
     match origin {
         SpaceDerivationOrigin::Extraction { memory_id } => {
-            Some(DerivationOrigin::Extraction { memory_id })
+            DerivationOrigin::Extraction { memory_id }
         }
         SpaceDerivationOrigin::Request {
             request_id,
             request_hash,
-        } => Some(DerivationOrigin::Request {
+        } => DerivationOrigin::Request {
             request_id,
             request_digest: request_hash,
-        }),
-        SpaceDerivationOrigin::QuestionPublicationSettlement { .. } => None,
+        },
     }
 }
 

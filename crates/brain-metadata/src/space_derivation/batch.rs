@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 
-use brain_core::{MemoryId, NamespaceId};
+use brain_core::NamespaceId;
 use brain_storage::{
     wal::{
         payload::{SpaceDerivationOrigin, SpaceDerivationPayload},
@@ -20,9 +20,9 @@ use brain_storage::{
 use crate::{StatementWriteTransaction, WriteKey};
 
 use super::{
-    advance_next_lsn, apply_space_derivation_member, publication_failure,
-    settle_question_publication_with_progress, DerivationHistory, DerivationOrigin, DerivationSeal,
-    SpaceDerivation, SpaceDerivationApplied, SpaceDerivationError, SpaceDerivationInvalid,
+    advance_next_lsn, apply_space_derivation_member, DerivationHistory, DerivationOrigin,
+    DerivationSeal, SpaceDerivation, SpaceDerivationApplied, SpaceDerivationError,
+    SpaceDerivationInvalid,
 };
 use crate::entity::ops::EntityOpError;
 use crate::extraction::queue::ExtractionQueueError;
@@ -40,15 +40,7 @@ use redb::ReadableTable;
 /// The most derivations one record carries.
 pub const MAX_DERIVATIONS_PER_RECORD: usize = 16;
 
-// Terminal publication transitions use the raw WAL member index. Starts and
-// graph transitions use disjoint ranges so mixed records can apply every step.
-pub fn publication_start_key(terminal: WriteKey) -> WriteKey {
-    WriteKey::new(
-        terminal.lsn(),
-        terminal.member() + MAX_DERIVATIONS_PER_RECORD as u32,
-    )
-}
-
+// Graph transitions use a range disjoint from the raw WAL member index.
 pub fn graph_progress_key(lsn: Lsn, member: u32) -> WriteKey {
     WriteKey::new(
         lsn.raw(),
@@ -80,7 +72,7 @@ pub fn check_space_derivations(
     check_members(db_txn, &members, keys)
 }
 
-/// A live graph batch or a WAL record containing graphs and publication settlements.
+/// A live graph batch or a WAL record of derivations.
 pub enum SpaceDerivationBatch<'a> {
     Graphs(&'a [SpaceDerivation]),
     Record(&'a SpaceDerivationPayload),
@@ -104,14 +96,11 @@ impl<'a> From<&'a SpaceDerivationPayload> for SpaceDerivationBatch<'a> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BatchOrigin {
-    Graph([u8; 17]),
-    Publication(MemoryId),
-}
+/// A member's origin identity within its batch.
+type BatchOrigin = [u8; 17];
 
 /// Applies every member in order, advances the next LSN, and commits atomically.
-/// The returned graph outcomes omit settlements and erased-subject entries.
+/// The returned graph outcomes omit erased-subject entries.
 /// An empty, oversized, mixed-owner or repeated-origin batch commits nothing.
 /// A record with only erased-subject entries leaves the next LSN untouched.
 pub fn commit_space_derivations<'a>(
@@ -151,35 +140,13 @@ pub fn commit_space_derivations<'a>(
                     index,
                     batch_owner,
                     owner(graph),
-                    BatchOrigin::Graph(graph.origin.key()),
+                    graph.origin.key(),
                 )?;
                 Cow::Borrowed(graph)
             }
             SpaceDerivationBatch::Record(record) => {
                 let entry = &record.entries()[index];
                 let origin = match entry.origin() {
-                    SpaceDerivationOrigin::QuestionPublicationSettlement {
-                        memory_id,
-                        revision,
-                        outcome,
-                    } => {
-                        register_member(
-                            &mut seen,
-                            index,
-                            batch_owner,
-                            batch_owner,
-                            BatchOrigin::Publication(memory_id),
-                        )?;
-                        settle_question_publication_with_progress(
-                            &txn,
-                            memory_id,
-                            revision,
-                            publication_failure(outcome),
-                            WriteKey::new(lsn.raw(), index as u32),
-                            record.derived_at_unix_nanos(),
-                        )?;
-                        continue;
-                    }
                     SpaceDerivationOrigin::Extraction { memory_id } => {
                         DerivationOrigin::Extraction { memory_id }
                     }
@@ -191,13 +158,7 @@ pub fn commit_space_derivations<'a>(
                         request_digest: request_hash,
                     },
                 };
-                register_member(
-                    &mut seen,
-                    index,
-                    batch_owner,
-                    batch_owner,
-                    BatchOrigin::Graph(origin.key()),
-                )?;
+                register_member(&mut seen, index, batch_owner, batch_owner, origin.key())?;
                 let subject = entry.subject().map(SubjectId::from_bytes);
                 match SpaceDerivation::open(
                     record.identity(),
@@ -206,10 +167,7 @@ pub fn commit_space_derivations<'a>(
                     subject,
                     record.derived_at_unix_nanos(),
                     DerivationSeal {
-                        bytes: entry
-                            .body()
-                            .ok_or(super::SpaceDerivationCorruption::BodyEncoding)?
-                            .as_bytes(),
+                        bytes: entry.body().as_bytes(),
                         source_text: None,
                     },
                     keys,

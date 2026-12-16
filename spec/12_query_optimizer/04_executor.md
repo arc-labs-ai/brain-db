@@ -77,8 +77,9 @@ through the question-entity index (at most the lane's candidate share per
 entity), and each question reaches the memory that answers it. A question that
 asks about more of the cue's entities ranks first. Like the answered-question
 lane, it shares the statement allowance over the generated-question bucket and
-promotes only a live, visible source. Its trace rows use the statement-subject
-lane with the generated-question bucket.
+promotes only a live, visible source. Its trace rows name the `hype` lane with
+the generated-question bucket, so every answered-question contribution reports
+in one trace lane.
 
 Sequential stages yield to other tasks at their await points. Where a stage
 fans out — several lanes, or several shards for a namespace-scoped recall — it

@@ -55,7 +55,7 @@ impl SubscriptionMetrics {
 
 use brain_core::{MemoryId, ShardId, SpaceId};
 use brain_metadata::{
-    FailureCause, HistoryForgetMode, JournalItem, Obligation, ReportedStage, Stage, WriteEvent,
+    FailureCause, HistoryForgetMode, JournalItem, Obligation, ReportedStage, WriteEvent,
 };
 use brain_ops::{parse_filter, EventEnvelope, ParsedFilter};
 use brain_protocol::codec::opcode::Opcode;
@@ -508,25 +508,18 @@ impl Delivery {
                     }
                     self.metrics.record_lag(last_missed - first_missed + 1);
                 }
-                let mut entries = page.events().iter();
-                while let Some(&(item, memory_id)) = entries.next() {
+                for &(item, memory_id) in page.events() {
                     let cursor = self.cursor(item.position());
-                    let delivered = if self
-                        .withhold_extraction_completion(item, entries.as_slice())
-                        .await?
-                    {
-                        self.slot.advance_cursor(cursor)
-                    } else {
-                        self.slot
-                            .deliver_journal_entry(
-                                &self.frame_tx,
-                                &self.filter,
-                                cursor,
-                                item,
-                                memory_id,
-                            )
-                            .await
-                    };
+                    let delivered = self
+                        .slot
+                        .deliver_journal_entry(
+                            &self.frame_tx,
+                            &self.filter,
+                            cursor,
+                            item,
+                            memory_id,
+                        )
+                        .await;
                     if !delivered {
                         return Ok(());
                     }
@@ -558,37 +551,6 @@ impl Delivery {
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 },
             }
-        }
-    }
-
-    async fn withhold_extraction_completion(
-        &self,
-        completion: JournalItem,
-        remaining: &[(JournalItem, Option<MemoryId>)],
-    ) -> Result<bool, OpError> {
-        if let Some(admitted) =
-            question_vector_successor(completion, remaining.iter().map(|&(item, _)| item))
-        {
-            return Ok(admitted);
-        }
-        let mut after = remaining
-            .last()
-            .map_or(completion.position(), |(item, _)| item.position());
-        loop {
-            let page = self.owner.read_events(after, PAGE_LIMIT).await?;
-            // A lagged page cannot establish that extraction had no successors.
-            if page.missed().is_some() {
-                return Ok(true);
-            }
-            let Some((last, _)) = page.events().last() else {
-                return Ok(false);
-            };
-            if let Some(admitted) =
-                question_vector_successor(completion, page.events().iter().map(|&(item, _)| item))
-            {
-                return Ok(admitted);
-            }
-            after = last.position();
         }
     }
 
@@ -716,34 +678,6 @@ fn project_obligation(work: Obligation) -> LifecycleObligation {
     }
 }
 
-/// Successor admissions immediately follow their completion in the journal
-/// (brain-metadata/src/space_settlement.rs:1182–1185).
-/// An exhausted page needs lookahead to resolve the handoff.
-fn question_vector_successor(
-    completion: JournalItem,
-    entries: impl IntoIterator<Item = JournalItem>,
-) -> Option<bool> {
-    if !matches!(
-        completion.event(),
-        WriteEvent::Completed { obligation, .. } if obligation.stage() == Stage::Extraction
-    ) {
-        return Some(false);
-    }
-    for entry in entries {
-        if entry.write() != completion.write() || entry.attempt() != completion.attempt() {
-            return Some(false);
-        }
-        match entry.event() {
-            WriteEvent::Queued(work) if work.stage() == Stage::QuestionVectors => {
-                return Some(true)
-            }
-            WriteEvent::Queued(_) => {}
-            _ => return Some(false),
-        }
-    }
-    None
-}
-
 fn lifecycle_frame(
     stream_id: u32,
     cursor: SubscriptionCursor,
@@ -753,8 +687,6 @@ fn lifecycle_frame(
     let state = match item.event() {
         WriteEvent::Accepted => LifecycleState::Accepted,
         WriteEvent::RepairStarted => LifecycleState::RepairStarted,
-        // Question-vector admission continues the extraction stage.
-        WriteEvent::Queued(work) if work.stage() == Stage::QuestionVectors => return Ok(None),
         WriteEvent::Queued(work) => LifecycleState::Queued {
             obligation: project_obligation(work),
         },
@@ -919,6 +851,7 @@ pub fn build_cancel_stream_ack_frame(
 mod slot_reclaim_tests {
     use super::*;
     use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
+    use brain_metadata::Stage;
     use brain_protocol::envelope::response::EventType;
     use std::time::Duration;
 
@@ -1006,24 +939,8 @@ mod slot_reclaim_tests {
         );
     }
 
-    enum ExtractionOutcome {
-        NoQuestions,
-        Published,
-        PublicationFailed,
-    }
-
     #[test]
     fn memories_extraction_completed_once() {
-        assert_extraction_events(ExtractionOutcome::NoQuestions);
-        assert_extraction_events(ExtractionOutcome::Published);
-    }
-
-    #[test]
-    fn memories_question_vector_stage_events() {
-        assert_extraction_events(ExtractionOutcome::PublicationFailed);
-    }
-
-    fn assert_extraction_events(result: ExtractionOutcome) {
         use brain_metadata::{
             apply_transition, initialize_settlement, read_events, ProgressChange, Transition,
             WriteKey,
@@ -1032,46 +949,10 @@ mod slot_reclaim_tests {
 
         let write = WriteKey::new(1, 0);
         let extraction = Obligation::new(Stage::Extraction, [2; 16], 5);
-        let vectors = Obligation::new(Stage::QuestionVectors, [2; 16], 6);
         let extraction_wire = LifecycleObligation {
             stage: LifecycleStage::Extraction,
             item: [2; 16],
             token: 5,
-        };
-        let vectors_wire = LifecycleObligation {
-            stage: LifecycleStage::Extraction,
-            item: [2; 16],
-            token: 6,
-        };
-        let (outcome, terminal) = match result {
-            ExtractionOutcome::PublicationFailed => (
-                Some(ProgressChange::Fail {
-                    obligation: vectors,
-                    cause: FailureCause::PublicationFailed,
-                }),
-                LifecycleState::Failed {
-                    stage: LifecycleStage::Extraction,
-                    cause: LifecycleFailureCause::PublicationFailed,
-                },
-            ),
-            ExtractionOutcome::Published => (
-                Some(ProgressChange::Complete {
-                    obligation: vectors,
-                    count: 2,
-                    successors: vec![],
-                }),
-                LifecycleState::Completed {
-                    obligation: vectors_wire,
-                    count: 2,
-                },
-            ),
-            ExtractionOutcome::NoQuestions => (
-                None,
-                LifecycleState::Completed {
-                    obligation: extraction_wire,
-                    count: 1,
-                },
-            ),
         };
 
         let db = redb::Database::builder()
@@ -1079,8 +960,7 @@ mod slot_reclaim_tests {
             .unwrap();
         let txn = db.begin_write().unwrap();
         initialize_settlement(&txn).unwrap();
-        let has_questions = outcome.is_some();
-        let mut changes = vec![
+        let changes = vec![
             ProgressChange::Accept {
                 obligations: vec![extraction],
             },
@@ -1088,12 +968,9 @@ mod slot_reclaim_tests {
             ProgressChange::Complete {
                 obligation: extraction,
                 count: 1,
-                successors: has_questions.then_some(vectors).into_iter().collect(),
+                successors: vec![],
             },
         ];
-        if let Some(outcome) = outcome {
-            changes.extend([ProgressChange::Start(vectors), outcome]);
-        }
         for (i, change) in changes.into_iter().enumerate() {
             let transition = Transition::new(WriteKey::new(i as u64 + 1, 0), write, change);
             apply_transition(&txn, transition).unwrap();
@@ -1105,13 +982,7 @@ mod slot_reclaim_tests {
             .into_parts();
         let memory_id = MemoryId::from(42u128);
         let mut states = Vec::new();
-        let mut entries = events.iter().copied();
-        while let Some(item) = entries.next() {
-            if question_vector_successor(item, entries.clone())
-                .expect("fixture includes the full successor run")
-            {
-                continue;
-            }
+        for item in events.iter().copied() {
             let cursor = SubscriptionCursor {
                 generation: [4; 16],
                 position: item.position(),
@@ -1133,21 +1004,21 @@ mod slot_reclaim_tests {
                 }
             }
         }
-        let mut expected = vec![
-            LifecycleState::Queued {
-                obligation: extraction_wire,
-            },
-            LifecycleState::Started {
-                obligation: extraction_wire,
-            },
-        ];
-        if has_questions {
-            expected.push(LifecycleState::Started {
-                obligation: vectors_wire,
-            });
-        }
-        expected.push(terminal);
-        assert_eq!(states, expected);
+        assert_eq!(
+            states,
+            vec![
+                LifecycleState::Queued {
+                    obligation: extraction_wire,
+                },
+                LifecycleState::Started {
+                    obligation: extraction_wire,
+                },
+                LifecycleState::Completed {
+                    obligation: extraction_wire,
+                    count: 1,
+                },
+            ]
+        );
     }
 
     #[tokio::test]

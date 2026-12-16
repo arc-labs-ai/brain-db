@@ -41,9 +41,7 @@ use brain_metadata::tables::entity_mention::{
     mentions_of_memory_bounds, ENTITY_MENTIONS_BY_MEMORY_TABLE,
 };
 use brain_metadata::tables::memory::MemoryMetadata;
-use brain_metadata::tables::memory_artifacts::{
-    ArtifactQuestionSource, ArtifactSection, ArtifactSectionData, SourceSpan,
-};
+use brain_metadata::tables::memory_artifacts::{ArtifactSection, ArtifactSectionData, SourceSpan};
 use brain_metadata::tables::relation::{
     relation_from_metadata, CURRENT_RELATIONS_BY_MEMORY, RELATION_METADATA_TABLE,
 };
@@ -84,7 +82,6 @@ use super::memory_detail::{memory_detail_in, visible_memory_in, MemoryDetailErro
 const MAX_ENTITIES: usize = 200;
 const MAX_RELATIONS: usize = 200;
 const MAX_LINKS_PER_DIRECTION: NonZeroUsize = NonZeroUsize::new(256).unwrap();
-const MAX_QUESTIONS: usize = 64;
 const MAX_KEYWORD_TERMS: usize = 512;
 
 /// What an inspection reads beside the request: the clock and restore window
@@ -399,7 +396,7 @@ impl<'a> MemoryLifecycleRead<'a> {
         } else {
             None
         };
-        let questions = inspect_questions(&artifacts, memory, limit)?;
+        let questions = self.questions(row, limit)?;
         let statements = self.statements(memory, as_of, limit)?;
         let exchange = self.exchange(
             row,
@@ -441,6 +438,36 @@ impl<'a> MemoryLifecycleRead<'a> {
             assertion_inspect: None,
             diagnostics: None,
         })
+    }
+
+    /// The questions the memory answers, from the generation's HyPE store.
+    fn questions(
+        &self,
+        row: &MemoryMetadata,
+        limit: usize,
+    ) -> Result<MemoryInspectSection<InspectQuestionWire>, OpError> {
+        let documents = brain_metadata::source_hype_questions(
+            self.txn,
+            self.generation,
+            self.scope,
+            row.memory_id(),
+            row.subject(),
+            self.keys,
+        )
+        .map_err(lifecycle_storage)?;
+        let total = documents.len() as u64;
+        let questions = documents
+            .into_iter()
+            .take(limit)
+            .zip(0u32..)
+            .map(|(document, ordinal)| InspectQuestionWire {
+                ordinal,
+                text: document.text().to_owned(),
+                source: MatchedQuestionSourceWire::Hyde,
+                answer_range: Some(inspect_text_range(document.span())),
+            })
+            .collect();
+        Ok(counted(questions, total))
     }
 
     fn statements(
@@ -1240,41 +1267,6 @@ fn inspect_text_range(span: SourceSpan) -> InspectTextRangeWire {
         start: range.start,
         end: range.end,
     }
-}
-
-fn inspect_questions(
-    reader: &ArtifactReader<'_>,
-    memory: MemoryId,
-    limit: usize,
-) -> Result<MemoryInspectSection<InspectQuestionWire>, OpError> {
-    let mut questions = Vec::new();
-    let mut total = 0;
-    if let Some(page) = reader
-        .section(memory, ArtifactSection::Questions, MAX_QUESTIONS)
-        .map_err(lifecycle_storage)?
-    {
-        let ArtifactSectionData::Questions(items) = page.data else {
-            return Err(lifecycle_storage("invalid inspection questions artifact"));
-        };
-        total = page.total - items.len();
-        for item in items {
-            let source = match item.source {
-                ArtifactQuestionSource::Hyde => MatchedQuestionSourceWire::Hyde,
-                ArtifactQuestionSource::Turn => MatchedQuestionSourceWire::Turn,
-                ArtifactQuestionSource::Templated => continue,
-            };
-            total += 1;
-            if questions.len() < limit.min(MAX_QUESTIONS) {
-                questions.push(InspectQuestionWire {
-                    ordinal: item.ordinal,
-                    text: item.text,
-                    source,
-                    answer_range: item.answer.map(|answer| inspect_text_range(answer.span())),
-                });
-            }
-        }
-    }
-    Ok(counted(questions, total as u64))
 }
 
 fn inspect_indexing(

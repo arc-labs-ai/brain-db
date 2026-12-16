@@ -190,12 +190,6 @@ pub enum ResidentSpaceRecordsError {
     AnatomyLinks(#[from] brain_metadata::tables::edge::MemoryLinkPageError),
     #[error(transparent)]
     AnatomyArtifact(#[from] ArtifactSectionError),
-    #[error("cannot open recall question vectors: {0}")]
-    RecallQuestionCache(#[from] brain_metadata::AidsCacheError),
-    #[error("cannot read recall question artifacts: {0}")]
-    RecallQuestionArtifact(#[source] ArtifactSectionError),
-    #[error("cannot read recall question vectors: {0}")]
-    RecallQuestionVectors(#[from] brain_metadata::HypeOpError),
     #[error("space search exceeds its {resource} budget of {limit}")]
     SearchBudget { resource: &'static str, limit: u64 },
     #[error("exact-generation memory edge reads require a nonzero result limit")]
@@ -2367,29 +2361,6 @@ impl ResidentSpaceUse {
             *self.identity().space().0.as_bytes(),
         )?)
     }
-}
-
-fn committed_recall_questions(
-    vectors: &brain_metadata::aids::AidRead,
-    txn: &redb::ReadTransaction,
-    scope: RowScope,
-    row: &MemoryMetadata,
-    keys: &dyn SubjectDataKeys,
-) -> Result<Vec<brain_metadata::HypeStoredQuestion>, ResidentSpaceRecordsError> {
-    let artifacts = ArtifactReader::open(txn, Some(keys), scope)?;
-    let id = row.memory_id();
-    let revision = match artifacts.questions_revision(id) {
-        Ok(Some(revision)) => revision,
-        Ok(None)
-        | Err(ArtifactSectionError {
-            source: MemoryPayloadError::NoRow,
-            ..
-        }) => return Ok(Vec::new()),
-        Err(source) => return Err(ResidentSpaceRecordsError::RecallQuestionArtifact(source)),
-    };
-    Ok(brain_metadata::hype_question_vectors_by_memory(
-        vectors, &artifacts, id, revision,
-    )?)
 }
 
 /// A counted reader of one published generation: the shared records and one

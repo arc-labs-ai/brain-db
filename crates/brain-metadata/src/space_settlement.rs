@@ -86,7 +86,6 @@ pub enum Stage {
     StatementVectors,
     AutoEdges,
     TemporalEdges,
-    QuestionVectors,
 }
 
 impl Stage {
@@ -97,7 +96,7 @@ impl Stage {
         Self::StatementVectors,
     ];
 
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 7] = [
         Self::Extraction,
         Self::EntityResolution,
         Self::StatementIndexing,
@@ -105,7 +104,6 @@ impl Stage {
         Self::StatementVectors,
         Self::AutoEdges,
         Self::TemporalEdges,
-        Self::QuestionVectors,
     ];
 
     const PROJECTED: [Self; 7] = [
@@ -127,14 +125,13 @@ impl Stage {
             Self::StatementVectors => 4,
             Self::AutoEdges => 5,
             Self::TemporalEdges => 6,
-            Self::QuestionVectors => 7,
         }
     }
 
     /// The lifecycle stage that owns this work in read projections.
     pub fn reported(self) -> ReportedStage {
         match self {
-            Self::Extraction | Self::QuestionVectors => ReportedStage::Extraction,
+            Self::Extraction => ReportedStage::Extraction,
             Self::EntityResolution => ReportedStage::EntityResolution,
             Self::StatementIndexing => ReportedStage::StatementIndexing,
             Self::LexicalPublication => ReportedStage::LexicalPublication,
@@ -289,7 +286,6 @@ pub enum ProgressChange {
     },
     Skip(Obligation),
     SkipExtractionOnAdmission(Obligation),
-    Withdraw(Obligation),
     Replace {
         obligation: Obligation,
         replacement: Obligation,
@@ -355,7 +351,6 @@ pub enum WriteEvent {
         obligation: Obligation,
         count: u64,
     },
-    /// For question vectors this records withdrawal of the publication revision.
     Skipped(Obligation),
     Replaced {
         obligation: Obligation,
@@ -468,13 +463,7 @@ impl MemoryPipeline {
     }
 
     pub fn stage(&self, stage: Stage) -> Option<PipelineStage> {
-        let entry = self.stages[stage.index()];
-        if stage != Stage::Extraction {
-            return entry;
-        }
-        self.stages[Stage::QuestionVectors.index()]
-            .filter(|vectors| entry.is_none_or(|extraction| extraction.attempt <= vectors.attempt))
-            .or(entry)
+        self.stages[stage.index()]
     }
 
     pub fn stages(&self) -> impl Iterator<Item = (ReportedStage, PipelineStage)> + '_ {
@@ -501,11 +490,7 @@ impl MemoryPipeline {
     pub fn processing_stage(&self) -> Option<ReportedStage> {
         Stage::PROJECTED
             .into_iter()
-            .find(|stage| {
-                self.outstanding[stage.index()] != 0
-                    || (*stage == Stage::Extraction
-                        && self.outstanding[Stage::QuestionVectors.index()] != 0)
-            })
+            .find(|stage| self.outstanding[stage.index()] != 0)
             .map(Stage::reported)
     }
 
@@ -568,9 +553,6 @@ impl MemoryPipeline {
             }
             WriteEvent::Failed(failure) => {
                 self.summary = PipelineSummary::Failed(failure);
-                if self.outstanding[Stage::QuestionVectors.index()] != 0 {
-                    self.stages[Stage::Extraction.index()] = None;
-                }
                 self.outstanding.fill(0);
                 for stage in &mut self.stages {
                     if stage.is_some_and(|entry| {
@@ -1261,7 +1243,6 @@ impl Effects {
             | ProgressChange::Retry(obligation)
             | ProgressChange::Skip(obligation)
             | ProgressChange::SkipExtractionOnAdmission(obligation)
-            | ProgressChange::Withdraw(obligation)
             | ProgressChange::Complete { obligation, .. }
             | ProgressChange::Replace { obligation, .. }
             | ProgressChange::Fail { obligation, .. } => *obligation,
@@ -1286,15 +1267,6 @@ impl Effects {
                         "completion requires a running obligation",
                     ));
                 }
-                if obligation.stage != Stage::Extraction
-                    && successors
-                        .iter()
-                        .any(|work| work.stage == Stage::QuestionVectors)
-                {
-                    return Err(SettlementError::Invalid(
-                        "question vectors require extraction completion",
-                    ));
-                }
                 self.release(key, obligation.stage, current, summary)?;
                 self.events
                     .push(WriteEvent::Completed { obligation, count });
@@ -1310,11 +1282,6 @@ impl Effects {
                         "extraction admission skip requires an extraction obligation",
                     ));
                 }
-                if obligation.stage == Stage::QuestionVectors {
-                    return Err(SettlementError::Invalid(
-                        "question vectors cannot be skipped",
-                    ));
-                }
                 if current != WorkState::Queued {
                     return Err(SettlementError::Invalid(
                         "skip requires a queued obligation",
@@ -1325,16 +1292,6 @@ impl Effects {
                 if skip_dependents {
                     self.skip_extraction_dependents(obligation, None);
                 }
-            }
-            ProgressChange::Withdraw(_) => {
-                if obligation.stage != Stage::QuestionVectors {
-                    return Err(SettlementError::Invalid(
-                        "withdrawal requires a question-vector obligation",
-                    ));
-                }
-                self.release(key, obligation.stage, current, summary)?;
-                // Question-vector withdrawal projects as skipped extraction work.
-                self.events.push(WriteEvent::Skipped(obligation));
             }
             ProgressChange::Replace { replacement, .. } => {
                 if replacement.stage != obligation.stage || replacement.item != obligation.item {
@@ -1453,27 +1410,6 @@ pub fn append_history_notices(
     Ok(())
 }
 
-/// Withdraw the exact revision when its publication is removed in this transaction.
-pub fn withdraw_question_vectors(
-    txn: &WriteTransaction,
-    write: WriteKey,
-    obligation: Obligation,
-) -> Result<(), SettlementError> {
-    if !obligation_is_open(txn, write, obligation)? {
-        return Ok(());
-    }
-    // Removing the exact obligation makes replay idempotent without a WAL member.
-    apply_transition(
-        txn,
-        Transition {
-            operation: None,
-            write,
-            change: ProgressChange::Withdraw(obligation),
-            at_unix_nanos: None,
-        },
-    )
-}
-
 /// Skip queued extraction and its dependent stages in the admission transaction.
 pub fn skip_extraction_on_admission(
     txn: &WriteTransaction,
@@ -1511,19 +1447,6 @@ pub fn apply_transition(
             return Ok(());
         }
     }
-    if let ProgressChange::Accept { obligations } | ProgressChange::Repair { obligations } =
-        &transition.change
-    {
-        if obligations
-            .iter()
-            .any(|work| work.stage == Stage::QuestionVectors)
-        {
-            return Err(SettlementError::Invalid(
-                "question vectors require extraction completion",
-            ));
-        }
-    }
-
     let mut pending = txn.open_table(PENDING)?;
     let mut failed = txn.open_table(FAILED)?;
     let mut failure_order = txn.open_table(FAILURE_ORDER)?;
@@ -1739,7 +1662,6 @@ mod tests {
                 ReportedStage::StatementVectors,
                 ReportedStage::AutoEdges,
                 ReportedStage::TemporalEdges,
-                ReportedStage::Extraction,
             ]
         );
 
@@ -1987,138 +1909,6 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn memories_question_vector_stage() {
-        let root = WriteKey::new(1, 0);
-        let extraction = Obligation::new(Stage::Extraction, [1; 16], 1);
-        let vectors = Obligation::new(Stage::QuestionVectors, [1; 16], 1);
-        let cause = FailureCause::PublicationFailed;
-
-        for outcome in [
-            ProgressChange::Withdraw(vectors),
-            ProgressChange::Complete {
-                obligation: vectors,
-                count: 1,
-                successors: vec![],
-            },
-            ProgressChange::Fail {
-                obligation: vectors,
-                cause,
-            },
-        ] {
-            let db = generation();
-            let apply = |lsn, change| {
-                let txn = db.begin_write().unwrap();
-                match apply_transition(&txn, Transition::new(WriteKey::new(lsn, 0), root, change)) {
-                    Ok(()) => {
-                        txn.commit().unwrap();
-                        Ok(())
-                    }
-                    Err(error) => {
-                        txn.abort().unwrap();
-                        Err(error)
-                    }
-                }
-            };
-            let projection = || {
-                let txn = db.begin_read().unwrap();
-                let pipeline = read_pipeline(&txn, root).unwrap().unwrap();
-                let counts = read_status(&txn).unwrap().counts(ReportedStage::Extraction);
-                (pipeline, counts)
-            };
-
-            assert!(matches!(
-                apply(
-                    1,
-                    ProgressChange::Accept {
-                        obligations: vec![vectors]
-                    }
-                ),
-                Err(SettlementError::Invalid(
-                    "question vectors require extraction completion"
-                ))
-            ));
-            apply(
-                1,
-                ProgressChange::Accept {
-                    obligations: vec![extraction],
-                },
-            )
-            .unwrap();
-            assert!(matches!(
-                apply(2, ProgressChange::Start(vectors)),
-                Err(SettlementError::Invalid("unknown obligation token"))
-            ));
-            assert!(matches!(
-                apply(2, ProgressChange::Withdraw(extraction)),
-                Err(SettlementError::Invalid(
-                    "withdrawal requires a question-vector obligation"
-                ))
-            ));
-            apply(2, ProgressChange::Start(extraction)).unwrap();
-            apply(
-                3,
-                ProgressChange::Complete {
-                    obligation: extraction,
-                    count: 1,
-                    successors: vec![vectors],
-                },
-            )
-            .unwrap();
-
-            let (queued, counts) = projection();
-            assert_eq!(queued.processing_stage(), Some(ReportedStage::Extraction));
-            let stages: Vec<_> = queued
-                .stages()
-                .map(|(stage, entry)| (stage, entry.state()))
-                .collect();
-            assert_eq!(
-                stages,
-                [(ReportedStage::Extraction, PipelineStageState::Queued)]
-            );
-            assert_eq!((counts.queued(), counts.running()), (1, 0));
-            assert!(matches!(
-                apply(4, ProgressChange::Skip(vectors)),
-                Err(SettlementError::Invalid(
-                    "question vectors cannot be skipped"
-                ))
-            ));
-
-            apply(4, ProgressChange::Start(vectors)).unwrap();
-            let (running, counts) = projection();
-            assert_eq!(running.processing_stage(), Some(ReportedStage::Extraction));
-            assert_eq!(
-                running.stage(Stage::Extraction).unwrap().state(),
-                PipelineStageState::Started
-            );
-            assert_eq!((counts.queued(), counts.running()), (0, 1));
-
-            let expected = match outcome {
-                ProgressChange::Withdraw(_) => PipelineStageState::Skipped,
-                ProgressChange::Fail { .. } => PipelineStageState::Failed(cause),
-                _ => PipelineStageState::Completed,
-            };
-            apply(5, outcome).unwrap();
-            let (terminal, counts) = projection();
-            assert_eq!(terminal.processing_stage(), None);
-            assert_eq!(terminal.stage(Stage::Extraction).unwrap().state(), expected);
-            assert_eq!(counts.pending(), 0);
-            if matches!(
-                expected,
-                PipelineStageState::Completed | PipelineStageState::Skipped
-            ) {
-                assert!(terminal.settled());
-            } else {
-                let failure = terminal.failure().unwrap();
-                assert_eq!(
-                    (failure.stage(), failure.cause()),
-                    (ReportedStage::Extraction, cause)
-                );
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
     fn extraction_off_skip_projects_all_dependents() {
         use brain_core::MemoryId;
         use brain_storage::wal::Lsn;
@@ -2177,7 +1967,7 @@ mod tests {
                 (ReportedStage::TemporalEdges, Queued),
             ]
         );
-        assert_eq!(live.outstanding, [0, 0, 0, 0, 0, 1, 1, 0]);
+        assert_eq!(live.outstanding, [0, 0, 0, 0, 0, 1, 1]);
         assert_eq!(live.summary(), PipelineSummary::Processing);
 
         let txn = db.begin_write().unwrap();

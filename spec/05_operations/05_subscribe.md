@@ -111,16 +111,6 @@ completes at search visibility. Statement-vector work remains in flight until
 the committed vector is available to retrieval or the work is durably
 withdrawn.
 
-Question-vector publication reports as stage 0 (extraction). Its `queued`
-transition emits no frame. Its `started`, `retrying`, `completed` and
-`failed` transitions use the extraction stage. For each extraction revision,
-`completed` arrives once, after its question vectors publish. A revision
-with no questions emits `completed` when extraction finishes. If publication
-fails, the extraction stage emits `failed` with the publication failure
-cause. Use `settled` to recognize a successful write attempt with all
-required work complete.
-([Lifecycle projection](../../crates/brain-server/src/network/subscribe.rs#L718).)
-
 ## 4. Settlement and repair
 
 The lifecycle journal and SPACE_STATUS reflect the same committed

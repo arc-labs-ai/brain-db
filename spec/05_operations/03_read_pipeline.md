@@ -653,18 +653,9 @@ using their stored vectors. Hard-forgotten and erased memories are ineligible.
 
 ### Matched question
 
-After ranking, the semantic lane uses its query vector to score each returned
-memory's committed question vectors by cosine. It reads the latest committed
-Questions revision through the namespace aid cache attached to resident
-records. Pending and statement-only hits are excluded. Of the eligible
-`hyde` and `turn` questions, the highest finite score wins, with ties going
-to the lowest ordinal. `matched_question` is null when there is no eligible
-committed vector or the semantic lane or aid cache is absent. This projection
-preserves membership, order and scores. With tracing enabled (`trace: true` on the native request), hits carry
-the same `matched_question` and the trace carries no matched-question score.
-([Projection](../../crates/brain-planner/src/executor/resident_exact_recall.rs#L2618),
-[revision lookup](../../crates/brain-planner/src/executor/resident_space_records.rs#L1849),
-[selection](../../crates/brain-planner/src/executor/resident_exact_recall.rs#L3404).)
+`matched_question` is null on exact-space RECALL: answered questions reach a
+memory through the `hype` lane, whose trace rows name the question documents
+that matched.
 
 ### Time axes
 

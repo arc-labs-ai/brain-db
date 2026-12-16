@@ -699,8 +699,6 @@ fn purge_memories(
         let memory = MemoryId::from_be_bytes(*id);
         #[cfg(target_os = "linux")]
         crate::recovery::purge_source_derivation(wtxn, &row, at_unix_nanos)?;
-        crate::space_derivation::remove_question_publication(wtxn, memory)
-            .map_err(purge_storage_error)?;
         crate::space_derivation::remove_memory_write_identity(wtxn, memory)
             .map_err(purge_storage_error)?;
         memory_vector_pointer_remove(wtxn, memory)?;
@@ -2839,108 +2837,6 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn memories_question_publication_removal_paths() {
-        use crate::space_derivation::admit_memory_write;
-        use crate::tables::entity_mention::FIXTURE_SUBJECT;
-        use crate::tables::memory::MemorySubject;
-        use crate::{QuestionPublicationOutcome, WriteKey};
-        use brain_storage::wal::Lsn;
-
-        let (_dir, db) = open_db();
-        let namespace = NamespaceId::from(10);
-        let space = [1; 16];
-        let identity = counted_purge_identity(RowScope::from_bytes(namespace.raw(), space));
-        let memory = |slot| MemoryId::pack(namespace.raw(), slot, 1);
-        let txn = db.write_txn().unwrap();
-        space_create(
-            &txn,
-            db.space_keys(),
-            namespace.raw(),
-            space,
-            "s".into(),
-            T0,
-            None,
-        )
-        .unwrap();
-        for slot in 1..=10 {
-            let id = memory(slot);
-            admit_memory_write(&txn, id, Lsn(slot), 0, T0).unwrap();
-            let row = MemoryMetadata::new_active(
-                id,
-                namespace,
-                identity.space(),
-                SessionId(4),
-                slot,
-                1,
-                Some(MemorySubject::new(FIXTURE_SUBJECT).unwrap()),
-                brain_core::TrustTier::Observed,
-                MemoryKind::Episodic,
-                [0; 16],
-                0.5,
-                0,
-                T0,
-            );
-            txn.open_table(MEMORIES_TABLE)
-                .unwrap()
-                .insert(&row.memory_id_bytes, &row)
-                .unwrap();
-            memory_scope_index_put(&txn, namespace.raw(), space, row.memory_id_bytes).unwrap();
-        }
-        txn.commit().unwrap();
-
-        let publish = |slot, revision| {
-            let txn = db.write_txn().unwrap();
-            crate::record_question_publication(&txn, memory(slot), revision, true).unwrap();
-            txn.commit().unwrap();
-        };
-        let assert_lookup = |slot, revision, expected| {
-            let read = db.read_txn().unwrap();
-            assert_eq!(
-                WriteKey::new(slot, 0).memory_id(&read).unwrap(),
-                expected,
-                "write lookup for slot {slot}",
-            );
-            assert_eq!(
-                MetadataDb::question_publication_pending(&read, memory(slot), revision).unwrap(),
-                expected.is_some(),
-                "pending publication for slot {slot}",
-            );
-        };
-        let assert_revision_removed = |slot, revision| {
-            let txn = db.write_txn().unwrap();
-            assert_eq!(
-                MetadataDb::settle_question_publication(&txn, memory(slot), revision, None)
-                    .unwrap(),
-                QuestionPublicationOutcome::StaleRevision,
-            );
-        };
-
-        publish(1, 11);
-        publish(2, 12);
-        assert_lookup(1, 11, Some(memory(1)));
-        assert_lookup(2, 12, Some(memory(2)));
-
-        db.apply_reclaim(
-            13,
-            &ReclaimPayload {
-                slot_id: 1,
-                old_version: 1,
-                new_version: 2,
-                memory_id: memory(1),
-                at_unix_nanos: T0 + 1,
-            },
-        )
-        .unwrap();
-        assert_lookup(1, 11, None);
-        assert_revision_removed(1, 11);
-        assert_lookup(2, 12, Some(memory(2)));
-
-        assert_eq!(purge(&db, namespace.raw(), space).memories, 9);
-        assert_lookup(2, 12, None);
-        assert_revision_removed(2, 12);
-    }
-
     #[test]
     fn space_erase_removes_vector_pointer_and_accepts_its_absence() {
         for has_pointer in [true, false] {

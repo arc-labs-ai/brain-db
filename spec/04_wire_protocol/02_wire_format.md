@@ -334,7 +334,7 @@ payload is two CBOR empty maps (`a0 a0`).
 | `first_failure`, `latest_failure` | failure map or CBOR null, each key present |
 | `schema_rederivation` | required map |
 
-`extraction_pending` includes queued and running extraction and question-vector work.
+`extraction_pending` includes queued and running extraction work.
 
 A failure map has `write_lsn` (uint64), `member` (uint32), `stage` (uint8),
 and `cause` (uint8). The stage and cause codes are shared with the

@@ -288,6 +288,7 @@ impl Client {
             .call(RequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: None,
                 act_as: act_as(),
+                extraction: Default::default(),
             }))
             .await;
         assert!(

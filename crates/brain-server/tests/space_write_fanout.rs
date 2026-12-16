@@ -40,9 +40,7 @@ use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::envelope::ResponseEnvelope;
 use brain_protocol::receipt::Stage;
 use brain_protocol::shared::enums::ErrorCodeWire;
-use brain_protocol::{
-    Frame, MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire,
-};
+use brain_protocol::{Frame, MemoryListDirWire, MemoryListRequest, MemoryListSortWire};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedReadHalf;
@@ -300,6 +298,7 @@ async fn create_space(conn: &Conn) {
         .call(&RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: None,
+            extraction: Default::default(),
         }))
         .await;
     assert!(
@@ -397,13 +396,15 @@ async fn listed_memories(conn: &Conn) -> Vec<u128> {
                 limit: LIST_PAGE,
                 cursor: cursor.clone(),
                 kinds: Vec::new(),
-                include_tombstoned: false,
-                time_axis: MemoryListTimeAxisWire::Created,
-                from_unix_nanos: 0,
-                to_unix_nanos: 0,
-                salience_min: 0.0,
-                salience_max: 1.0,
-                text_contains: String::new(),
+                q: None,
+                state: Default::default(),
+                pipeline: None,
+                speaker: None,
+                entity: None,
+                session: None,
+                ids: Vec::new(),
+                ingested_from: None,
+                ingested_to: None,
                 act_as: None,
             }))
             .await;

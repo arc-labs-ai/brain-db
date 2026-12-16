@@ -188,7 +188,10 @@ async fn recall(client: &mut Client, space: Space, cue: &str) -> RecallResponseF
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: Default::default(),
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
@@ -207,7 +210,8 @@ async fn recall(client: &mut Client, space: Space, cue: &str) -> RecallResponseF
     frame
 }
 
-/// The sources the question-entity lane admitted in this traced recall.
+/// The sources the answered-question (`hype`) trace lane admitted in this
+/// traced recall once the question-entity lane read questions.
 fn question_entity_sources(frame: &RecallResponseFrame) -> Vec<u128> {
     let Some(multihop) = frame
         .trace
@@ -218,7 +222,7 @@ fn question_entity_sources(frame: &RecallResponseFrame) -> Vec<u128> {
     };
     let read_questions = multihop.lanes.as_ref().is_some_and(|lanes| {
         lanes.rows.iter().any(|row| {
-            row.lane == RecallTraceLane::StatementSubject
+            row.lane == RecallTraceLane::Hype
                 && row.statement_bucket == Some(RecallTraceStatementBucket::GeneratedQuestions)
                 && row.work == RecallTraceWork::Candidates
                 && row.consumed > 0
@@ -235,7 +239,7 @@ fn question_entity_sources(frame: &RecallResponseFrame) -> Vec<u128> {
                 .rows
                 .iter()
                 .filter(|row| {
-                    row.lane == RecallTraceLane::StatementSubject
+                    row.lane == RecallTraceLane::Hype
                         && row.admission == RecallTraceAdmission::Admitted
                 })
                 .filter_map(|row| row.source_memory_id)

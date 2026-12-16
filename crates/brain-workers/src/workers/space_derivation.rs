@@ -16,9 +16,7 @@ use brain_core::{
     MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, StatementId, SubjectId, VECTOR_DIM,
 };
 use brain_extractors::framework::assertion_stages::StageOutput;
-use brain_metadata::tables::memory_artifacts::ArtifactQuestion;
 use brain_metadata::{DerivedCounts, SpaceStatementDocument};
-use brain_storage::wal::payload::QuestionPublicationSettlementOutcome;
 
 pub type PortFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, SpaceDerivationPortError>> + 'a>>;
@@ -368,13 +366,6 @@ impl SpaceDerivationMember {
     }
 }
 
-/// The owner settled the revision, or it no longer awaits publication.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QuestionPublicationSettled {
-    Settled,
-    Stale,
-}
-
 /// The exact-space owner as the extractor sees it.
 ///
 /// - `QueueFull` ends work on the space until its retry delay elapses.
@@ -435,27 +426,6 @@ pub trait SpaceDerivationPort {
         target: SpaceDerivationTarget,
         ids: Vec<MemoryId>,
     ) -> PortFuture<'_, Vec<SpaceDerivationInput>>;
-    /// Read the questions and their revision from one committed snapshot.
-    fn committed_questions(
-        &self,
-        target: SpaceDerivationTarget,
-        memory: MemoryId,
-    ) -> PortFuture<'_, Option<(u64, Vec<ArtifactQuestion>)>>;
-    /// Page the target's pending publications after an exclusive cursor.
-    fn pending_question_publications(
-        &self,
-        target: SpaceDerivationTarget,
-        after: Option<(MemoryId, u64)>,
-        limit: NonZeroUsize,
-    ) -> PortFuture<'_, Vec<(MemoryId, u64)>>;
-    /// Settle a publication only while its exact revision is pending.
-    fn settle_question_publication(
-        &self,
-        target: SpaceDerivationTarget,
-        memory: MemoryId,
-        revision: u64,
-        outcome: QuestionPublicationSettlementOutcome,
-    ) -> PortFuture<'_, QuestionPublicationSettled>;
     fn commit_batch(
         &self,
         target: SpaceDerivationTarget,

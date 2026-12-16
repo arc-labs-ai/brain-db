@@ -117,8 +117,6 @@ impl MetadataDb {
                 )?;
             }
             // By-id cleanup is safe even if a prior apply already removed the row.
-            crate::space_derivation::remove_question_publication(&wtxn, p.memory_id)
-                .map_err(transient)?;
             crate::space_derivation::remove_memory_write_identity(&wtxn, p.memory_id)
                 .map_err(transient)?;
             memory_payload::remove_artifacts(&wtxn, p.memory_id).map_err(transient)?;

@@ -696,7 +696,6 @@ pub struct ResidentRecall {
     memory_retriever: Option<Arc<dyn brain_index::LexicalRetriever>>,
     planner_config: PlannerConfig,
     trace_identity: Option<(&'static str, ServerRequestId)>,
-    namespace_store: Option<brain_planner::SharedMetadataDb>,
 }
 
 /// How a recall's query-cue embed went, as its trace reports it.
@@ -938,15 +937,7 @@ impl ResidentRecall {
             occurrence_names: None,
             statement_lanes: StatementLanes::default(),
             planner_config: ctx.planner_ctx.config,
-            namespace_store: None,
         })
-    }
-
-    /// Read matched questions from this namespace store's retrieval aids. The
-    /// handle keeps the store resident until the recall finishes.
-    pub fn with_namespace_store(mut self, store: brain_planner::SharedMetadataDb) -> Self {
-        self.namespace_store = Some(store);
-        self
     }
 
     pub fn with_occurrence_names(mut self, keys: Arc<brain_metadata::GenerationReadKeys>) -> Self {
@@ -1135,7 +1126,6 @@ impl ResidentRecall {
             ));
         }
         let statement_lanes = std::mem::take(&mut self.statement_lanes);
-        let namespace_store = self.namespace_store.take();
         let req = &self.request;
         let limit = req.max_results as usize;
         let now = crate::clock::now_unix_nanos();
@@ -1239,9 +1229,6 @@ impl ResidentRecall {
         if let Some((build, request)) = self.trace_identity {
             inputs = inputs.with_trace_identity(build, request);
         }
-        if let Some(aids) = namespace_store.as_deref().and_then(|store| store.aids()) {
-            inputs = inputs.with_question_aids(aids);
-        }
         if req.state == MemoryListStateWire::Forgotten {
             inputs = inputs.with_restorable_tombstones();
         }
@@ -1293,7 +1280,6 @@ impl ResidentRecall {
             ),
         )?;
         let claim_outcome = output.take_claim();
-        let mut matched_questions = output.take_matched_questions();
         let (matches, metrics) = output.into_parts();
         let mut ids = Vec::with_capacity(matches.len());
         let mut memories = Vec::with_capacity(matches.len());
@@ -1375,9 +1361,7 @@ impl ResidentRecall {
                 memory_id: memory_id.raw(),
                 text,
                 matched_statements,
-                matched_question: matched_questions
-                    .remove(&row.memory_id())
-                    .map(|(question, _)| question),
+                matched_question: None,
                 exchange,
                 similarity_score: similarity,
                 confidence: similarity,
@@ -3583,7 +3567,6 @@ pub mod tests {
             memory_retriever: None,
             planner_config: PlannerConfig::default(),
             trace_identity: None,
-            namespace_store: None,
         };
         let deadline = QueryDeadline::new(
             Instant::now() + Duration::from_secs(30),
@@ -3669,7 +3652,6 @@ pub mod tests {
             memory_retriever: None,
             planner_config: PlannerConfig::default(),
             trace_identity: None,
-            namespace_store: None,
         }
     }
 

@@ -15,9 +15,9 @@ use super::{QueryExecutionError, ResidentSpaceRecordsError};
 use crate::plan::recall::{SlotResolution, StatementBucket};
 
 /// The tag of the lane that reaches answered questions from the cue's subject
-/// entities. Its trace rows use the statement-subject lane with the
-/// generated-question bucket.
-pub const QUESTION_SUBJECT_LANE: &str = "subject";
+/// entities. Its trace rows use the `hype` lane with the generated-question
+/// bucket, like every answered-question contribution.
+pub const QUESTION_SUBJECT_LANE: &str = "hype_subject";
 
 /// Scores generated questions by the cue entities they ask about.
 pub struct QuestionSubjectScorer;
