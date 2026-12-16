@@ -718,6 +718,8 @@ reason_tags!(diagnostic_tag, read_diagnostic, AdmissionDiagnosticKind, "admissio
     16 => TimeUnsplitRange, 17 => TimeYearFromReference,
 );
 
+/// Compose reason tags are dense from 0; `MalformedTimeAt` carries a fact
+/// path and is never stored.
 fn write_compose_reason(out: &mut Writer, reason: ComposeReason) -> CodecResult<()> {
     let tag = match reason {
         ComposeReason::MalformedCandidate => 0,
@@ -726,16 +728,16 @@ fn write_compose_reason(out: &mut Writer, reason: ComposeReason) -> CodecResult<
         ComposeReason::MalformedQuantity => 3,
         ComposeReason::LimitExceeded => 4,
         ComposeReason::MalformedTimeAt(_) => return Err(AssertionSetCodecError::FactPath),
-        ComposeReason::SchemaMismatch => 6,
-        ComposeReason::InvalidSlot => 7,
-        ComposeReason::InvalidReference => 8,
-        ComposeReason::DuplicateIdentity => 9,
-        ComposeReason::QuoteNotFound => 10,
-        ComposeReason::QuoteAmbiguous => 11,
-        ComposeReason::InvalidPredicate => 12,
-        ComposeReason::InvalidSource => 13,
-        ComposeReason::InvalidSchema => 19,
-        ComposeReason::NounPhraseDecomposition => 20,
+        ComposeReason::SchemaMismatch => 5,
+        ComposeReason::InvalidSlot => 6,
+        ComposeReason::InvalidReference => 7,
+        ComposeReason::DuplicateIdentity => 8,
+        ComposeReason::QuoteNotFound => 9,
+        ComposeReason::QuoteAmbiguous => 10,
+        ComposeReason::InvalidPredicate => 11,
+        ComposeReason::InvalidSource => 12,
+        ComposeReason::InvalidSchema => 13,
+        ComposeReason::NounPhraseDecomposition => 14,
     };
     out.byte(tag)
 }
@@ -747,16 +749,16 @@ fn read_compose_reason(r: &mut Reader<'_>) -> CodecResult<ComposeReason> {
         2 => ComposeReason::MalformedTime,
         3 => ComposeReason::MalformedQuantity,
         4 => ComposeReason::LimitExceeded,
-        6 => ComposeReason::SchemaMismatch,
-        7 => ComposeReason::InvalidSlot,
-        8 => ComposeReason::InvalidReference,
-        9 => ComposeReason::DuplicateIdentity,
-        10 => ComposeReason::QuoteNotFound,
-        11 => ComposeReason::QuoteAmbiguous,
-        12 => ComposeReason::InvalidPredicate,
-        13 => ComposeReason::InvalidSource,
-        19 => ComposeReason::InvalidSchema,
-        20 => ComposeReason::NounPhraseDecomposition,
+        5 => ComposeReason::SchemaMismatch,
+        6 => ComposeReason::InvalidSlot,
+        7 => ComposeReason::InvalidReference,
+        8 => ComposeReason::DuplicateIdentity,
+        9 => ComposeReason::QuoteNotFound,
+        10 => ComposeReason::QuoteAmbiguous,
+        11 => ComposeReason::InvalidPredicate,
+        12 => ComposeReason::InvalidSource,
+        13 => ComposeReason::InvalidSchema,
+        14 => ComposeReason::NounPhraseDecomposition,
         tag => {
             return Err(AssertionSetCodecError::Tag {
                 section: "compose reason",
@@ -823,7 +825,9 @@ mod row {
         AnchorOffset, AnchorRelation, AssertionEntityType, AssertionKind, AssertionParts,
         AssertionPredicate, AssertionTime, Attribution, AttributionAgent, AttributionBasis,
         Circumstance, Citation, CitedValue, CreatedAt, EntityTypeResolution, Fallback, Link,
-        LinkKind, Modality, Polarity, PredicateResolution, PropertyValues, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis, Role, StateProperty, TimeAnchor, Zone,
+        LinkKind, Modality, Polarity, PredicateResolution, PropertyValues, Quantity, QuantityOf,
+        QuantityParts, QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question,
+        Recurrence, ReferenceBasis, Role, StateProperty, TimeAnchor, Zone,
     };
     use brain_core::time::{CivilDateTime, TimePoint, TimePrecision, ZoneOffset};
 
@@ -1519,6 +1523,69 @@ mod row {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_compose_reasons_and_admission_diagnostics_use_dense_unique_tags() {
+        let reasons = [
+            ComposeReason::MalformedCandidate,
+            ComposeReason::MalformedCitation,
+            ComposeReason::MalformedTime,
+            ComposeReason::MalformedQuantity,
+            ComposeReason::LimitExceeded,
+            ComposeReason::SchemaMismatch,
+            ComposeReason::InvalidSlot,
+            ComposeReason::InvalidReference,
+            ComposeReason::DuplicateIdentity,
+            ComposeReason::QuoteNotFound,
+            ComposeReason::QuoteAmbiguous,
+            ComposeReason::InvalidPredicate,
+            ComposeReason::InvalidSource,
+            ComposeReason::InvalidSchema,
+            ComposeReason::NounPhraseDecomposition,
+        ];
+        for (tag, reason) in reasons.into_iter().enumerate() {
+            let mut out = Writer {
+                bytes: Vec::new(),
+                max: 1,
+            };
+            write_compose_reason(&mut out, reason).unwrap();
+            assert_eq!(out.bytes, [tag as u8], "{reason:?}");
+            assert_eq!(
+                read_compose_reason(&mut Reader::new(&out.bytes)).unwrap(),
+                reason
+            );
+        }
+        assert!(read_compose_reason(&mut Reader::new(&[reasons.len() as u8])).is_err());
+
+        let diagnostics = [
+            AdmissionDiagnosticKind::DeclaredRoleMismatch,
+            AdmissionDiagnosticKind::DeclaredValueMismatch,
+            AdmissionDiagnosticKind::MissingTimeAnchor,
+            AdmissionDiagnosticKind::UnresolvedTimeAnchor,
+            AdmissionDiagnosticKind::StringifiedFieldRepaired,
+            AdmissionDiagnosticKind::QuoteNormalized,
+            AdmissionDiagnosticKind::MissingFactLink,
+            AdmissionDiagnosticKind::AmbiguousFactLink,
+            AdmissionDiagnosticKind::SelfFactLink,
+            AdmissionDiagnosticKind::InvalidFactLink,
+            AdmissionDiagnosticKind::SlotQuoteNotFound,
+            AdmissionDiagnosticKind::SlotQuoteAmbiguous,
+            AdmissionDiagnosticKind::TimeInvalidEdtf,
+            AdmissionDiagnosticKind::TimePrecisionMismatch,
+            AdmissionDiagnosticKind::TimeDurationMismatch,
+            AdmissionDiagnosticKind::TimeActualAfterCreatedAt,
+            AdmissionDiagnosticKind::TimeUnsplitRange,
+            AdmissionDiagnosticKind::TimeYearFromReference,
+        ];
+        for (tag, kind) in diagnostics.into_iter().enumerate() {
+            assert_eq!(diagnostic_tag(kind), tag as u8, "{kind:?}");
+            assert_eq!(
+                read_diagnostic(&mut Reader::new(&[tag as u8])).unwrap(),
+                kind
+            );
+        }
+        assert!(read_diagnostic(&mut Reader::new(&[diagnostics.len() as u8])).is_err());
+    }
 
     #[test]
     fn assertion_set_wal_preserves_refusal_paths_and_repair_multiplicity() {
