@@ -788,6 +788,17 @@ impl CorpusStats {
         Ok(Self { documents, tokens })
     }
 
+    /// Whether a term held by `frequency` documents tells documents apart:
+    /// it occurs at all and in fewer than half of them. This is where the
+    /// Robertson–Spärck Jones relevance weight `ln((N − n + 0.5) / (n + 0.5))`
+    /// is positive; a term in half the documents or more is at least as
+    /// likely in a document that does not answer as in one that does.
+    /// Robertson and Zaragoza, "The Probabilistic Relevance Framework: BM25
+    /// and Beyond", <https://doi.org/10.1561/1500000019>.
+    pub const fn discriminates(self, frequency: u64) -> bool {
+        frequency > 0 && frequency.saturating_mul(2) < self.documents
+    }
+
     /// Lucene's non-negative BM25 inverse document frequency.
     /// <https://lucene.apache.org/core/10_3_1/core/org/apache/lucene/search/similarities/BM25Similarity.html>
     pub fn inverse_document_frequency(self, frequency: u64) -> Result<f64, LexicalPostingsError> {
@@ -1299,5 +1310,22 @@ mod tests {
         r.open_multimap_table(LEXICAL_FORWARD_TABLE).unwrap();
         r.open_table(LEXICAL_KEY_TABLE).unwrap();
         r.open_table(LEXICAL_KEY_ID_TABLE).unwrap();
+    }
+
+    #[test]
+    fn a_term_in_half_the_memories_or_more_never_tells_them_apart() {
+        let stats = |documents| CorpusStats {
+            documents,
+            tokens: documents,
+        };
+        assert!(stats(16).discriminates(1));
+        assert!(stats(16).discriminates(7));
+        assert!(!stats(16).discriminates(8));
+        assert!(!stats(16).discriminates(16));
+        assert!(!stats(16).discriminates(0));
+        assert!(!stats(1).discriminates(1));
+        assert!(!stats(2).discriminates(1));
+        assert!(stats(3).discriminates(1));
+        assert!(!stats(u64::MAX).discriminates(u64::MAX / 2 + 1));
     }
 }

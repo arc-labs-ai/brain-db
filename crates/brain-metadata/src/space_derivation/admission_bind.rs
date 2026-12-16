@@ -1,7 +1,7 @@
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionReason, AssertionCandidate, AssertionId,
     AssertionPredicateDef, AssertionRole, CandidateAttribution, CandidateAttributionAgent,
-    CandidateCitation, CandidateEntity, CandidateEntityRef, CandidatePredicate, CandidateQuantity,
+    CandidateCitation, CandidateEntityRef, CandidatePredicate, CandidateQuantity,
     CandidateQuantityOf, CandidateRef, CandidateRole, CandidateSlot, CandidateSourceRole,
     CitationRef, DetectedSpan, DetectionLabelId, DowngradeReason, ProposedTime, ProposedTimeUse,
     RoleMultiplicity, RoleValueKind, ScalarKind, SlotDowngrade,
@@ -64,6 +64,18 @@ pub struct BoundCandidate {
     downgrades: Vec<SlotDowngrade>,
     diagnostics: Vec<AdmissionDiagnostic>,
     aliases: Vec<ResolvedAlias>,
+    references: Vec<Reference>,
+}
+
+/// A role's quoted words that refer to an entity without being its name: a
+/// pronoun, relative or demonstrative word, place adverb or descriptive
+/// phrase the composer resolved to the referent it named. The entity is
+/// mentioned at `span` under `name`; the quoted words never become a
+/// spelling of the entity.
+#[derive(Clone, Debug)]
+struct Reference {
+    span: Span,
+    name: Box<str>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -96,6 +108,16 @@ impl BoundCandidate {
 
     pub fn aliases(&self) -> &[ResolvedAlias] {
         &self.aliases
+    }
+
+    /// The spelling an entity mention cited at `span` is recorded under: the
+    /// referent's name when the quoted words there only refer to it, `None`
+    /// when the quoted words are themselves a name of the entity.
+    pub fn mention_name(&self, span: Span) -> Option<&str> {
+        self.references
+            .iter()
+            .find(|reference| reference.span == span)
+            .map(|reference| &*reference.name)
     }
 
     pub fn into_parts(self) -> (Assertion, Vec<SlotDowngrade>, Vec<AdmissionDiagnostic>) {
@@ -148,6 +170,7 @@ impl<'a> AdmissionBindings<'a> {
         let mut diagnostics = Vec::new();
         let mut downgrades = Vec::new();
         let mut aliases = Vec::new();
+        let mut references = Vec::new();
         let mut fields = Vec::with_capacity(candidate.filler_count());
         for (index, field) in candidate.fields().enumerate() {
             let (bound, reason, time_diagnostic) = self.bind_field(field, span)?;
@@ -172,12 +195,7 @@ impl<'a> AdmissionBindings<'a> {
                 }
             }
             if let (
-                CandidateSlot::Entity(
-                    reference @ CandidateEntity {
-                        reference: CandidateEntityRef::Finding(_),
-                        ..
-                    },
-                ),
+                CandidateSlot::Entity(entity),
                 CitedValue {
                     value: Value::Entity { id, .. },
                     citation: Citation::Span(span),
@@ -185,18 +203,27 @@ impl<'a> AdmissionBindings<'a> {
                 },
             ) = (field.value(), &bound.value)
             {
-                if let Some(spelling) = reference.resolved_name() {
+                if let Some(name) = entity.resolved_name() {
                     let surface = span
                         .slice(self.input.text())
                         .map_err(|_| AdmissionReason::InvalidCitation)?;
                     if crate::entity::ops::normalize_name(surface)
-                        != crate::entity::ops::normalize_name(spelling)
+                        != crate::entity::ops::normalize_name(name)
                     {
-                        aliases.push(ResolvedAlias {
-                            entity: *id,
-                            span: *span,
-                            spelling: spelling.into(),
-                        });
+                        match entity.reference {
+                            CandidateEntityRef::Finding(_) if is_name_sized(name) => {
+                                aliases.push(ResolvedAlias {
+                                    entity: *id,
+                                    span: *span,
+                                    spelling: name.into(),
+                                });
+                            }
+                            CandidateEntityRef::Named(_) => references.push(Reference {
+                                span: *span,
+                                name: name.into(),
+                            }),
+                            CandidateEntityRef::Finding(_) | CandidateEntityRef::Source(_) => {}
+                        }
                     }
                 }
             }
@@ -275,6 +302,7 @@ impl<'a> AdmissionBindings<'a> {
             downgrades,
             diagnostics,
             aliases,
+            references,
         })
     }
 
@@ -846,6 +874,13 @@ pub fn names_known_entity(text: &str, span: Span, resolver: &dyn AdmissionResolv
                 .is_some()
         })
     })
+}
+
+/// Whether `spelling` is short enough to be a name: at most
+/// [`MAX_KNOWN_NAME_WORDS`] words, the longest run a known name is matched
+/// over. A longer spelling is a description and never an alias.
+pub fn is_name_sized(spelling: &str) -> bool {
+    word_spans(spelling).len() <= MAX_KNOWN_NAME_WORDS
 }
 
 /// Byte ranges of the word runs of `text`: maximal runs of letters and digits.
