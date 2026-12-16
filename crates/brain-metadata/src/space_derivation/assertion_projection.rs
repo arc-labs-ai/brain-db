@@ -11,8 +11,8 @@ use brain_core::{
             CandidateSourceRole, MAX_DERIVATION_CANDIDATES,
         },
         statement::{StatementObject, StatementValue},
-        Assertion, AttributionAgent, Citation, CitedValue, PredicateResolution, QuantityOf,
-        StructuralSlot, Value,
+        Assertion, AttributionAgent, Citation, CitedValue, PredicateResolution, Quantity,
+        QuantityOf, QuantityValue, StructuralSlot, Value,
     },
     time::Span,
     EntityId, EntityTypeId, PredicateId, RelationTypeId,
@@ -56,6 +56,9 @@ pub enum ProjectedPredicate {
     /// The assertion's open sense; the owner files it under the space's open
     /// predicate for that base form and definition.
     Open,
+    /// The property of the subject the open assertion states a value of; the
+    /// owner files it under the space's predicate for that property name.
+    Property,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -276,24 +279,66 @@ fn project_predicate(
 /// object also gives a `related_to` edge from subject to object. Entities in
 /// other slots (recipient, participant, destination, location) reach the graph
 /// only as the assertion's generic edges.
+///
+/// An assertion that states the value of a property of its subject files its
+/// statement under that property instead of its sense, so every value of one
+/// property of one subject meets in one cell whatever verb stated it. The
+/// value is the object, or the stated quantity when the object is absent.
 fn project_open(assertion: &Assertion) -> (Option<StatementEffect>, Option<EdgeEffect>) {
-    let (Some(subject), Some(object)) = (
-        slot_filler(assertion, StructuralSlot::Subject).and_then(entity),
-        slot_filler(assertion, StructuralSlot::Object),
-    ) else {
+    let Some(subject) = slot_filler(assertion, StructuralSlot::Subject).and_then(entity) else {
         return (None, None);
     };
-    let edge = entity(object).map(|to| EdgeEffect {
+    let object = slot_filler(assertion, StructuralSlot::Object);
+    let edge = object.and_then(entity).map(|to| EdgeEffect {
         relation: ProjectedRelation::Open,
         from: subject,
         to,
     });
-    let statement = statement_object(object).map(|object| StatementEffect {
-        subject,
-        predicate: ProjectedPredicate::Open,
-        object,
-    });
+    let statement = if assertion.property().is_some() {
+        property_value(assertion, object).map(|object| StatementEffect {
+            subject,
+            predicate: ProjectedPredicate::Property,
+            object,
+        })
+    } else {
+        object
+            .and_then(statement_object)
+            .map(|object| StatementEffect {
+                subject,
+                predicate: ProjectedPredicate::Open,
+                object,
+            })
+    };
     (statement, edge)
+}
+
+/// The value a property assertion states: its object, else its first stated
+/// quantity as amount and unit.
+fn property_value(assertion: &Assertion, object: Option<&CitedValue>) -> Option<StatementObject> {
+    if let Some(value) = object.and_then(|object| match &object.value {
+        Value::Quantity(quantity) => Some(quantity_text(quantity)),
+        _ => statement_object(object),
+    }) {
+        return Some(value);
+    }
+    fillers(assertion).find_map(|(slot, filler)| match (&filler.value, slot) {
+        (Value::Quantity(quantity), StructuralSlot::Quantity) => Some(quantity_text(quantity)),
+        _ => None,
+    })
+}
+
+/// A quantity as the text a reader compares values by: `36.1 C`, `30–60 days`.
+fn quantity_text(quantity: &Quantity) -> StatementObject {
+    let mut text = match quantity.value() {
+        QuantityValue::Value(value) => value.to_string(),
+        QuantityValue::Range { low, high } => format!("{low}\u{2013}{high}"),
+    };
+    let unit = quantity.unit().text.trim();
+    if !unit.is_empty() {
+        text.push(' ');
+        text.push_str(unit);
+    }
+    StatementObject::Value(StatementValue::Text(text))
 }
 
 /// The filler a projection reads from one structural slot.
@@ -363,7 +408,12 @@ fn projects_row_predicate(assertion: &Assertion, effects: &AssertionEffects<'_>)
             (ProjectedPredicate::Declared(id), Some(PredicateResolution::Declared(declared))) => {
                 id == declared
             }
-            (ProjectedPredicate::Open, Some(PredicateResolution::Open)) => true,
+            (ProjectedPredicate::Open, Some(PredicateResolution::Open)) => {
+                assertion.property().is_none()
+            }
+            (ProjectedPredicate::Property, Some(PredicateResolution::Open)) => {
+                assertion.property().is_some()
+            }
             _ => false,
         }
     });

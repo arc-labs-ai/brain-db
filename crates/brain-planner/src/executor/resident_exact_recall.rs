@@ -986,13 +986,16 @@ impl ResidentMemoryHit {
 }
 
 /// What a recall reads about one hit beyond its fused rank, at the recall's
-/// read time. Nothing here is stored: salience decays and the stale flag
+/// read time. Nothing here is stored: salience decays and the withdrawn share
 /// follows the claims as they stand when the recall runs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RecallWeight {
     salience_now: f32,
     usage: SpaceMemoryUsage,
-    stale: bool,
+    /// The share of the claims the memory evidences that an operation
+    /// withdrew, in `[0, 1]`; 0 for a memory evidencing no claim or more
+    /// claims than a recall reads.
+    withdrawn: f32,
 }
 
 impl RecallWeight {
@@ -1017,7 +1020,12 @@ impl RecallWeight {
     /// evidences was withdrawn by an operation: superseded, retracted or
     /// voided. A contested claim keeps its evidence current.
     pub fn is_stale(&self) -> bool {
-        self.stale
+        self.withdrawn >= 1.0
+    }
+
+    /// The share of the memory's claims withdrawn by an operation, in `[0, 1]`.
+    pub fn withdrawn_share(&self) -> f32 {
+        self.withdrawn
     }
 
     /// The largest [`factor`](Self::factor) any weight reaches: full
@@ -1025,12 +1033,15 @@ impl RecallWeight {
     pub const MAX_FACTOR: f64 = 1.5;
 
     /// The multiplier on the hit's RRF score:
-    /// `(0.5 + 0.5·salience_now) · prior`, halved for stale evidence, with
-    /// `salience_now` read within `[0, 1]`. Never above [`Self::MAX_FACTOR`].
+    /// `(0.5 + 0.5·salience_now) · prior · (1 − 0.5·withdrawn)`, with
+    /// `salience_now` and the withdrawn share read within `[0, 1]`: a memory
+    /// whose every claim was withdrawn is halved, and one whose claims were
+    /// partly superseded by later memories loses that share of the half.
+    /// Never above [`Self::MAX_FACTOR`].
     pub fn factor(&self) -> f64 {
         let salience = 0.5 + 0.5 * f64::from(self.salience_now.clamp(0.0, 1.0));
-        let stale = if self.stale { 0.5 } else { 1.0 };
-        salience * f64::from(self.prior()) * stale
+        let current = 1.0 - 0.5 * f64::from(self.withdrawn.clamp(0.0, 1.0));
+        salience * f64::from(self.prior()) * current
     }
 }
 
@@ -1200,13 +1211,13 @@ impl RecallWeigher {
             Ok(Some(RecallWeight {
                 salience_now,
                 usage,
-                stale: false,
+                withdrawn: 0.0,
             }))
         })
     }
 
-    /// `weight` with its stale flag read from the claims committed `memory`
-    /// evidences.
+    /// `weight` with its withdrawn share read from the claims committed
+    /// `memory` evidences.
     fn with_evidence(
         &self,
         mut weight: RecallWeight,
@@ -1214,20 +1225,21 @@ impl RecallWeigher {
     ) -> RecallResult<RecallWeight> {
         #[cfg(test)]
         self.evidence_accesses.set(self.evidence_accesses.get() + 1);
-        weight.stale = self.evidence_withdrawn(memory)?;
+        weight.withdrawn = self.evidence_withdrawn(memory)?;
         Ok(weight)
     }
 
-    /// Whether `memory` evidences between one and [`STALE_EVIDENCE_CLAIMS`]
-    /// claims and every one was withdrawn by an operation.
-    fn evidence_withdrawn(&self, memory: MemoryId) -> RecallResult<bool> {
+    /// The share of the claims `memory` evidences that were withdrawn by an
+    /// operation, when it evidences between one and [`STALE_EVIDENCE_CLAIMS`]
+    /// claims; 0 otherwise.
+    fn evidence_withdrawn(&self, memory: MemoryId) -> RecallResult<f32> {
         let memory = memory.to_be_bytes();
         let (namespace, space) = (self.scope.namespace_id, self.scope.space_id_bytes);
         let entries = self
             .evidence
             .range((namespace, space, memory, [0; 16])..=(namespace, space, memory, [0xFF; 16]))
             .map_err(ResidentSpaceRecordsError::from)?;
-        let mut claims = 0_usize;
+        let (mut claims, mut withdrawn) = (0_usize, 0_usize);
         for entry in entries {
             let (key, _) = entry.map_err(ResidentSpaceRecordsError::from)?;
             let Some(claim) = self
@@ -1238,11 +1250,18 @@ impl RecallWeigher {
                 continue;
             };
             claims += 1;
-            if claims > STALE_EVIDENCE_CLAIMS || !withdrawn_by_operation(claim.value().currency) {
-                return Ok(false);
+            if claims > STALE_EVIDENCE_CLAIMS {
+                return Ok(0.0);
+            }
+            if withdrawn_by_operation(claim.value().currency) {
+                withdrawn += 1;
             }
         }
-        Ok(claims > 0)
+        Ok(if claims == 0 {
+            0.0
+        } else {
+            withdrawn as f32 / claims as f32
+        })
     }
 }
 
@@ -4754,7 +4773,7 @@ mod weight_tests {
                 row_visits += 1;
                 if let Some(weight) = weigher.weigh(row, false).unwrap() {
                     let id = row.memory_id();
-                    assert!(!weigher.with_evidence(weight, id).unwrap().stale);
+                    assert!(!weigher.with_evidence(weight, id).unwrap().is_stale());
                     surviving.push(id);
                 }
             }
@@ -4854,6 +4873,37 @@ mod weight_tests {
         assert_eq!(
             items.map(|item| item.id),
             [contested.memory_id(), retracted.memory_id()].map(RankedItemId::Memory)
+        );
+    }
+
+    /// A memory whose stated value a later memory superseded ranks below an
+    /// equally matched memory whose claims all hold, even when its other
+    /// claims are current: the sensor note whose reading was replaced, the
+    /// contract note whose price was renegotiated.
+    #[test]
+    fn a_memory_with_a_superseded_claim_ranks_below_an_equal_current_memory() {
+        let space = Space::new();
+        let [earlier, later] = [1, 2].map(|slot| space.memory(slot, 0.6));
+        space.claim(earlier.memory_id(), currency_byte::SUPERSEDED);
+        space.claim(earlier.memory_id(), currency_byte::CURRENT);
+        space.claim(earlier.memory_id(), currency_byte::CURRENT);
+        space.claim(later.memory_id(), currency_byte::CURRENT);
+        space.claim(later.memory_id(), currency_byte::CURRENT);
+
+        let weigh = |row: &MemoryMetadata| space.weigh(row, T0, 0.0).unwrap();
+        assert!(!weigh(&earlier).is_stale());
+        assert!((weigh(&earlier).withdrawn_share() - 1.0 / 3.0).abs() < 1e-6);
+        assert_eq!(weigh(&later).withdrawn_share(), 0.0);
+        assert!(weigh(&earlier).factor() < weigh(&later).factor());
+
+        let mut items = [
+            fused(earlier.memory_id(), weigh(&earlier)),
+            fused(later.memory_id(), weigh(&later)),
+        ];
+        order_weighted(&mut items);
+        assert_eq!(
+            items.map(|item| item.id),
+            [later.memory_id(), earlier.memory_id()].map(RankedItemId::Memory)
         );
     }
 }

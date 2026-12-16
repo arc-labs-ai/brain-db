@@ -265,7 +265,7 @@ pub fn cited_candidate(text: &str, evidence: &str, kind: AssertionKind) -> Value
         "circumstances": [],
         "polarity": "positive",
         "modality": Modality::Actual,
-        "recurrence": "single",
+        "recurrence": "single", "property": null,
         "attribution": [],
         "links": [],
         "nested": false
@@ -771,6 +771,7 @@ pub fn replay_replacement(
         polarity: Polarity::Positive,
         modality: Modality::Actual,
         recurrence: Recurrence::Single,
+        property: None,
         attribution: Vec::new(),
         links: Vec::new(),
         nested: false,

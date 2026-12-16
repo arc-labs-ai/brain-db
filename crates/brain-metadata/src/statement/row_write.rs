@@ -82,7 +82,10 @@ pub fn insert_new_statement(
 }
 
 impl StatementWriteTransaction {
-    /// Publish an extracted fact and its checked citation spans through the statement lifecycle.
+    /// Publish an extracted fact and its checked citation spans through the
+    /// statement lifecycle, and report how its `(subject, predicate)` cell
+    /// resolved it: admitted, superseding earlier claims, superseded on
+    /// arrival, folded into a re-asserted claim or contested.
     pub fn create_canonical_statement(
         &self,
         scope: RowScope,
@@ -91,7 +94,7 @@ impl StatementWriteTransaction {
         fact: &CanonicalFact,
         keys: &dyn SubjectDataKeys,
         now_unix_nanos: u64,
-    ) -> Result<StatementId, StatementOpError> {
+    ) -> Result<CellEnding, StatementOpError> {
         validate_canonical_statement_shape(statement, fact)?;
         let entries = resolve_evidence_entries(self, scope, &statement.evidence)?;
         let mut by_source = HashMap::<MemoryId, Vec<&EvidenceSpan>>::new();
@@ -123,7 +126,6 @@ impl StatementWriteTransaction {
             return Err(mismatched_evidence);
         }
         insert_canonical_statement(self, scope, session, statement, fact, now_unix_nanos)
-            .map(|ending| ending.stored_id(statement.id))
     }
 
     /// Publish an authored fact whose contributor references cite entire source memories.

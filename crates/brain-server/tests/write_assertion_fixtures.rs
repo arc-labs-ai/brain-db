@@ -462,7 +462,7 @@ fn compose(case: &Case, prompt: &Value) -> Value {
                 "resolution": resolution},
             "roles": row.roles.iter().map(|filler| compose_filler(prompt, text, filler)).collect::<Vec<_>>(),
             "circumstances": circumstances,
-            "polarity": row.polarity, "modality": row.modality, "recurrence": row.recurrence,
+            "polarity": row.polarity, "modality": row.modality, "recurrence": row.recurrence, "property": null,
             "attribution": attribution, "links": [], "nested": false,
         })
     }).collect();

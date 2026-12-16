@@ -574,7 +574,7 @@ fn tournament_fact(
         "id": id, "quote": quote,
         "predicate": {"base_form": base_form, "definition": definition},
         "roles": roles, "circumstances": circumstances, "polarity": "positive",
-        "modality": "actual", "recurrence": "single", "basis": "stated", "links": [],
+        "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [],
         "time": time, "source": {"who": CREATOR, "relayed_by": null}
     })
 }

@@ -67,7 +67,7 @@ async fn boot(data: &Path) -> (Server, Client, Provider) {
                 "predicate": {"base_form": "record", "definition": "Capture an item in a record."},
                 "roles": [{"role": "subject", "quote": "Iris"}, {"role": "object", "quote": "amber"}],
                 "circumstances": [], "polarity": "positive", "modality": "actual",
-                "recurrence": "single", "basis": "stated", "links": [],
+                "recurrence": "single", "property": null, "basis": "stated", "links": [],
                 "time": {"value": EVENT_TIMESTAMP, "precision": "second", "anchor": "explicit UTC timestamp", "quote": EVENT_TIMESTAMP},
                 "source": {"who": "unknown creator", "relayed_by": null}
             })]

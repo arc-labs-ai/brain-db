@@ -131,7 +131,7 @@ fn composed_fact(prompt: &Value, text: &str, evidence: &str, object: Value) -> V
         "circumstances": [],
         "polarity": "positive",
         "modality": "actual",
-        "recurrence": "single",
+        "recurrence": "single", "property": null,
         "attribution": [],
         "links": [],
         "nested": false

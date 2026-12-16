@@ -107,3 +107,21 @@ statement text index and statement vectors like declared ones, and FORGET,
 replay and space purge treat them alike. Open assertions mint no
 relation-type IDs; their typed edges use the system `related_to`. Unstructured and
 nested assertions have no standalone fact edges.
+
+An open assertion that carries a `property` files its statement under the
+space's predicate for that property instead of its sense, so every value one
+subject is given for one property meets in one `(subject, predicate)` cell
+whatever verb stated it. The registry row is `brain:<stem>--<digest>` bound
+only in that space, with the digest over the normalized property name in a
+digest domain no sense shares, and the property name as its description. The
+first use declares the cardinality: a `one` property is stateful and
+volatile, a `many` property is neither. The statement's value is the
+assertion's object, or its first stated quantity as amount and unit when the
+object is absent. It is a standing claim (statement kind `Fact`, even for an
+event assertion) whose `valid_from` is the assertion's resolved start, or the
+memory's said-at when the resolved time is the said-at's own period at a
+coarser precision or when no time resolved; it carries no `valid_to` until a
+later value closes it. The cell then resolves it by the statement resolution
+ladder ([`07_statement.md`](../02_data_model/07_statement.md#supersession-of-stated-property-values)).
+A declared predicate keeps its declared cardinality: a `property` on a
+declared assertion is stored but does not re-file its statement.

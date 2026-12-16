@@ -111,8 +111,12 @@ assertion's schema generation identifies the vocabulary used for admission.
 
 The envelope carries the identity, `text`, `span`, `kind` (`event` or
 `state`), optional `predicate`, `roles`, `circumstances`, `polarity`,
-`modality`, `recurrence`, ordered `attribution`, `links`, `nested` and
-`fallback`. A predicate records `base_form`, `definition`, optional cited
+`modality`, `recurrence`, optional `property`, ordered `attribution`,
+`links`, `nested` and `fallback`. `property` names the property of the
+subject whose value the object states — its normalized name (lowercased,
+whitespace runs collapsed) and `values`, `one` when the subject holds a single
+value of it at a time or `many` when values accumulate — and only an
+assertion with a predicate carries it. A predicate records `base_form`, `definition`, optional cited
 `text` and `span`, `lang` and `resolution`. An open predicate keeps its
 source-language sense. A declared predicate binds to the active schema's
 predicate ID and role shapes. Admission obtains entity evidence and

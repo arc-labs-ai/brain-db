@@ -15,7 +15,7 @@ use crate::framework::assertion_stages::{ComposeStageLimits, DetectInput, Detect
 fn fact(quote: &str) -> Value {
     json!({
         "id": null, "quote": quote, "predicate": {"base_form": "arrive", "definition": "reach a place"},
-        "roles": [], "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
+        "roles": [], "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
         "source": {"who": "Ana", "relayed_by": null}, "basis": "stated", "links": []
     })
@@ -825,4 +825,47 @@ fn compose_keeps_the_questions_a_memory_answers_with_located_answers() {
     assert_eq!(questions[0].answer().slice(text).unwrap(), "Paris");
     let without = fixture(text, json!({"assertions": [fact("Ana arrived in Paris.")]}));
     assert!(without.questions().is_empty());
+}
+
+#[test]
+fn a_stated_property_is_decoded_with_its_normalized_name_and_cardinality() {
+    let mut reading = fact("Ana arrived");
+    reading["property"] = json!({"name": " Arrival  Gate ", "values": "one"});
+    let mut hobby = fact("Lee departed");
+    hobby["property"] = json!({"name": "hobby", "values": "many"});
+    let mut blank = fact("Kim waited");
+    blank["property"] = json!({"name": "  ", "values": "one"});
+    let output = fixture(
+        "Ana arrived. Lee departed. Kim waited.",
+        json!({"assertions": [reading, hobby, blank]}),
+    );
+    assert_eq!(rejections(&output), []);
+    let properties: Vec<_> = output
+        .as_slice()
+        .iter()
+        .map(|row| match &row.outcome {
+            CandidateOutcome::Decoded(candidate) => candidate
+                .parts()
+                .property
+                .as_ref()
+                .map(|property| (property.name().to_owned(), property.values())),
+            CandidateOutcome::Rejected(refusal) => panic!("{refusal}"),
+        })
+        .collect();
+    assert_eq!(
+        properties,
+        [
+            Some(("arrival gate".to_owned(), PropertyValues::One)),
+            Some(("hobby".to_owned(), PropertyValues::Many)),
+            None,
+        ]
+    );
+}
+
+#[test]
+fn a_fact_without_its_property_field_is_refused_at_that_field() {
+    let mut row = fact("Ana arrived");
+    row.as_object_mut().unwrap().remove("property");
+    let output = fixture("Ana arrived.", json!({"assertions": [row]}));
+    assert_eq!(rejections(&output), [ComposeReason::InvalidSchema]);
 }

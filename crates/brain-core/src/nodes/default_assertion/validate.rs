@@ -6,7 +6,8 @@ use crate::time::{Span, SpanError};
 use super::{
     Assertion, AssertionKind, AssertionParts, AssertionTime, AssertionTimeError, Attribution,
     AttributionAgent, Circumstance, Citation, CitedValue, Fallback, Link, Modality, Polarity,
-    Predicate, PredicateResolution, Recurrence, Role, StructuralSlot, Value, ValueError,
+    Predicate, PredicateResolution, Recurrence, Role, StateProperty, StructuralSlot, Value,
+    ValueError,
 };
 
 const MAX_TEXT_BYTES: usize = 4096;
@@ -53,6 +54,8 @@ pub enum AssertionError {
     TimeCitation,
     #[error("invalid assertion time citation")]
     Time(#[source] AssertionTimeError),
+    #[error("a stated property requires a predicate")]
+    PropertyWithoutPredicate,
 }
 
 impl Assertion {
@@ -78,6 +81,9 @@ impl Assertion {
         )?;
         check_limit(parts.links.len(), "assertion links", MAX_LINKS)?;
         check_fallback(&parts)?;
+        if parts.property.is_some() && parts.predicate.is_none() {
+            return Err(AssertionError::PropertyWithoutPredicate);
+        }
         if let Some(predicate) = &parts.predicate {
             predicate
                 .validate_for_text(memory_text)
@@ -168,6 +174,12 @@ impl Assertion {
     #[must_use]
     pub const fn recurrence(&self) -> Recurrence {
         self.parts.recurrence
+    }
+
+    /// The property of the subject whose value the object states, if any.
+    #[must_use]
+    pub const fn property(&self) -> Option<&StateProperty> {
+        self.parts.property.as_ref()
     }
 
     #[must_use]

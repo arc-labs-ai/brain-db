@@ -632,6 +632,7 @@ impl AssertionFixture {
             polarity: Polarity::Positive,
             modality: Modality::Actual,
             recurrence: Recurrence::Single,
+            property: None,
             attribution: Vec::new(),
             links: Vec::new(),
             nested: false,

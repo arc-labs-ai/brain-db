@@ -1,0 +1,485 @@
+//! A later value of a single-valued property a memory states supersedes the
+//! earlier value another memory stated, whatever verb stated either; values of
+//! a many-valued property accumulate; values stated for one instant contest.
+
+use super::liveness::{vocabulary, FixtureExtraction};
+use super::*;
+use crate::statement::statement_get;
+use brain_core::nodes::{PropertyValues, StateProperty};
+use brain_core::truth::Currency;
+
+/// One stated value: the memory text, the predicate surface, the subject and
+/// value quotes, and the timestamp quote dating it.
+struct Stated {
+    text: &'static str,
+    surface: &'static str,
+    subject: &'static str,
+    value: &'static str,
+    at: &'static str,
+}
+
+/// One domain's pair of values for one property of one subject.
+struct Domain {
+    label: &'static str,
+    property: &'static str,
+    earlier: Stated,
+    later: Stated,
+}
+
+const DOMAINS: [Domain; 3] = [
+    Domain {
+        label: "thing",
+        property: "Temperature  Reading",
+        earlier: Stated {
+            text: "At 2023-03-01T14:02:00Z Sensor T-12 read 37.5 C.",
+            surface: "read",
+            subject: "Sensor T-12",
+            value: "37.5 C",
+            at: "2023-03-01T14:02:00Z",
+        },
+        later: Stated {
+            text: "Recalibrated; at 2023-03-06T09:00:00Z Sensor T-12 now shows 36.1 C.",
+            surface: "shows",
+            subject: "Sensor T-12",
+            value: "36.1 C",
+            at: "2023-03-06T09:00:00Z",
+        },
+    },
+    Domain {
+        label: "organization",
+        property: "annual price",
+        earlier: Stated {
+            text: "On 2023-03-03T00:00:00Z Acme Corp renewed at $48,000 per year.",
+            surface: "renewed",
+            subject: "Acme Corp",
+            value: "$48,000 per year",
+            at: "2023-03-03T00:00:00Z",
+        },
+        later: Stated {
+            text: "On 2023-04-10T00:00:00Z Acme Corp cut the price to $45,000 per year.",
+            surface: "cut",
+            subject: "Acme Corp",
+            value: "$45,000 per year",
+            at: "2023-04-10T00:00:00Z",
+        },
+    },
+    Domain {
+        label: "person",
+        property: "blood pressure",
+        earlier: Stated {
+            text: "At 2023-02-01T08:00:00Z Ravi Kumar measured 150/95.",
+            surface: "measured",
+            subject: "Ravi Kumar",
+            value: "150/95",
+            at: "2023-02-01T08:00:00Z",
+        },
+        later: Stated {
+            text: "At 2023-02-15T08:00:00Z Ravi Kumar dropped to 130/85.",
+            surface: "dropped",
+            subject: "Ravi Kumar",
+            value: "130/85",
+            at: "2023-02-15T08:00:00Z",
+        },
+    },
+];
+
+fn property(name: &str, values: PropertyValues) -> StateProperty {
+    StateProperty::new(name, values).unwrap()
+}
+
+/// Publishes `stated` from `memory_id` at `lsn` and returns the stored id of
+/// its property statement.
+fn publish(
+    db: &crate::MetadataDb,
+    vocabulary: &ActiveVocabulary,
+    memory_id: MemoryId,
+    lsn: u64,
+    label: &str,
+    stated: &Stated,
+    property: StateProperty,
+) -> StatementId {
+    if memory_id != memory(1) {
+        seed_memory(db, memory_id, Some(SUBJECT));
+    }
+    let mut input = FixtureExtraction::new(vocabulary, stated.text, &[(stated.subject, label)]);
+    let name = property.name().to_owned();
+    input.stated_value(
+        stated.surface,
+        &[stated.subject, stated.value],
+        Some(stated.at),
+        property,
+    );
+    let (applied, _) = input.publish(db, memory_id, lsn);
+    let documents = applied.into_documents();
+    let [document] = documents.as_slice() else {
+        panic!("one property statement per stated value: {documents:?}");
+    };
+    assert_eq!(document.predicate_name, name);
+    assert_eq!(document.object_text, stated.value);
+    document.id
+}
+
+fn statement(db: &crate::MetadataDb, id: StatementId) -> Statement {
+    statement_get(&db.read_txn().unwrap(), id).unwrap().unwrap()
+}
+
+/// The history changes `memory` logged, with the memory each names as cause.
+fn history(db: &crate::MetadataDb, memory: MemoryId) -> Vec<(HistoryChange, Option<MemoryId>)> {
+    let read = db.read_txn().unwrap();
+    let snapshot = crate::HistorySnapshot::open(&read, db.history_retention(), AT).unwrap();
+    snapshot
+        .page(memory, None, std::num::NonZeroUsize::new(100).unwrap())
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|entry| (entry.event.change, entry.event.by_memory))
+        .collect()
+}
+
+/// Unix nanoseconds of a `YYYY-MM-DDTHH:MM:SSZ` timestamp.
+fn nanos(timestamp: &str) -> u64 {
+    let field = |range: std::ops::Range<usize>| timestamp[range].parse::<i64>().unwrap();
+    let (year, month, day) = (field(0..4), field(5..7), field(8..10));
+    let (year, month) = if month <= 2 {
+        (year - 1, month + 9)
+    } else {
+        (year, month - 3)
+    };
+    let era = year.div_euclid(400);
+    let of_era = year - era * 400;
+    let of_year = (153 * month + 2) / 5 + day - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    let seconds = days * 86_400 + field(11..13) * 3_600 + field(14..16) * 60 + field(17..19);
+    u64::try_from(seconds).unwrap() * 1_000_000_000
+}
+
+#[test]
+fn a_later_value_of_a_single_valued_property_supersedes_the_earlier_value_in_each_domain() {
+    for domain in &DOMAINS {
+        let (_dir, db, first) = fixture();
+        let vocabulary = vocabulary(&db);
+        let one = || property(domain.property, PropertyValues::One);
+        let old = publish(
+            &db,
+            &vocabulary,
+            first,
+            10,
+            domain.label,
+            &domain.earlier,
+            one(),
+        );
+        let new = publish(
+            &db,
+            &vocabulary,
+            memory(2),
+            11,
+            domain.label,
+            &domain.later,
+            one(),
+        );
+
+        let (old_row, new_row) = (statement(&db, old), statement(&db, new));
+        assert_eq!(old_row.subject, new_row.subject, "one subject entity");
+        assert_eq!(
+            old_row.predicate, new_row.predicate,
+            "one property predicate"
+        );
+        assert_eq!(old_row.kind, new_row.kind);
+        assert_eq!(
+            old_row.currency,
+            Currency::Superseded,
+            "{}",
+            domain.property
+        );
+        assert_eq!(old_row.superseded_by, Some(new));
+        assert_eq!(
+            old_row.valid_from_unix_nanos,
+            Some(nanos(domain.earlier.at))
+        );
+        assert_eq!(old_row.valid_to_unix_nanos, Some(nanos(domain.later.at)));
+        assert_eq!(new_row.currency, Currency::Current);
+        assert_eq!(new_row.supersedes, Some(old));
+        assert_eq!(new_row.chain_root, old_row.chain_root);
+        assert_eq!(new_row.valid_to_unix_nanos, None);
+        assert_eq!(old_row.predicate, new_row.predicate);
+
+        assert!(history(&db, first).contains(&(
+            HistoryChange::FactSuperseded(old.to_bytes()),
+            Some(memory(2))
+        )));
+        assert!(history(&db, memory(2))
+            .iter()
+            .all(|(change, _)| !matches!(change, HistoryChange::FactSuperseded(_))));
+    }
+}
+
+#[test]
+fn an_earlier_value_arriving_after_a_later_one_is_recorded_already_superseded() {
+    let domain = &DOMAINS[1];
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    let one = || property(domain.property, PropertyValues::One);
+    let later = publish(
+        &db,
+        &vocabulary,
+        first,
+        10,
+        domain.label,
+        &domain.later,
+        one(),
+    );
+    let earlier = publish(
+        &db,
+        &vocabulary,
+        memory(2),
+        11,
+        domain.label,
+        &domain.earlier,
+        one(),
+    );
+
+    let (later_row, earlier_row) = (statement(&db, later), statement(&db, earlier));
+    assert_eq!(later_row.currency, Currency::Current);
+    assert_eq!(earlier_row.currency, Currency::Superseded);
+    assert_eq!(earlier_row.superseded_by, Some(later));
+    assert!(history(&db, memory(2)).contains(&(
+        HistoryChange::FactSuperseded(earlier.to_bytes()),
+        Some(first)
+    )));
+}
+
+#[test]
+fn different_values_stated_for_one_instant_contest_the_property() {
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    let one = || property("notice period", PropertyValues::One);
+    let at = "2023-05-01T00:00:00Z";
+    let stated = |text, value| Stated {
+        text,
+        surface: "requires",
+        subject: "Lena Ortiz",
+        value,
+        at,
+    };
+    let sixty = publish(
+        &db,
+        &vocabulary,
+        first,
+        10,
+        "person",
+        &stated(
+            "At 2023-05-01T00:00:00Z Lena Ortiz requires 60 days.",
+            "60 days",
+        ),
+        one(),
+    );
+    let thirty = publish(
+        &db,
+        &vocabulary,
+        memory(2),
+        11,
+        "person",
+        &stated(
+            "At 2023-05-01T00:00:00Z Lena Ortiz requires 30 days.",
+            "30 days",
+        ),
+        one(),
+    );
+    for id in [sixty, thirty] {
+        let row = statement(&db, id);
+        assert_eq!(row.currency, Currency::Contested);
+        assert_eq!(row.superseded_by, None);
+        assert_eq!(row.valid_to_unix_nanos, None);
+    }
+    let subject = match statement(&db, sixty).subject {
+        SubjectRef::Entity(entity) => entity,
+        other => panic!("entity subject expected: {other:?}"),
+    };
+    let txn = db.write_txn().unwrap();
+    let contest =
+        crate::statement::contest_claims(&txn, scope(), subject, statement(&db, sixty).predicate)
+            .unwrap();
+    let mut contested: Vec<_> = contest.iter().map(|claim| claim.id).collect();
+    contested.sort_unstable();
+    let mut expected = vec![sixty, thirty];
+    expected.sort_unstable();
+    assert_eq!(contested, expected);
+}
+
+#[test]
+fn values_of_a_many_valued_property_accumulate() {
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    let many = || property("hobby", PropertyValues::Many);
+    let stated = |text, value, at| Stated {
+        text,
+        surface: "plays",
+        subject: "Leah",
+        value,
+        at,
+    };
+    let chess = publish(
+        &db,
+        &vocabulary,
+        first,
+        10,
+        "person",
+        &stated(
+            "On 2023-01-05T00:00:00Z Leah plays chess.",
+            "chess",
+            "2023-01-05T00:00:00Z",
+        ),
+        many(),
+    );
+    let cello = publish(
+        &db,
+        &vocabulary,
+        memory(2),
+        11,
+        "person",
+        &stated(
+            "On 2023-02-05T00:00:00Z Leah plays the cello.",
+            "the cello",
+            "2023-02-05T00:00:00Z",
+        ),
+        many(),
+    );
+    for id in [chess, cello] {
+        let row = statement(&db, id);
+        assert_eq!(row.currency, Currency::Current);
+        assert_eq!((row.superseded_by, row.supersedes), (None, None));
+        assert_eq!(row.valid_to_unix_nanos, None);
+    }
+    assert!(history(&db, first)
+        .iter()
+        .all(|(change, _)| !matches!(change, HistoryChange::FactSuperseded(_))));
+}
+
+/// The rows a supersession leaves, in a form two databases can compare.
+type Settled = Vec<(Currency, Option<u64>, Option<u64>, bool, bool)>;
+
+fn settle(domain: &Domain) -> Settled {
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    let one = || property(domain.property, PropertyValues::One);
+    let old = publish(
+        &db,
+        &vocabulary,
+        first,
+        10,
+        domain.label,
+        &domain.earlier,
+        one(),
+    );
+    seed_memory(&db, memory(2), Some(SUBJECT));
+    let mut input = FixtureExtraction::new(
+        &vocabulary,
+        domain.later.text,
+        &[(domain.later.subject, domain.label)],
+    );
+    input.stated_value(
+        domain.later.surface,
+        &[domain.later.subject, domain.later.value],
+        Some(domain.later.at),
+        one(),
+    );
+    let derivation = input.prepare(&db, memory(2), AT);
+    let applied = commit(&db, &derivation, 11).unwrap();
+    let new = applied.into_documents()[0].id;
+    let before = [old, new].map(|id| statement(&db, id));
+    let replayed = commit(&db, &derivation, 11).unwrap();
+    assert!(
+        replayed.into_documents().is_empty(),
+        "a replay writes nothing"
+    );
+    let after = [old, new].map(|id| statement(&db, id));
+    assert_eq!(before, after, "a replay leaves the cell as it was");
+    after
+        .iter()
+        .map(|row| {
+            (
+                row.currency,
+                row.valid_from_unix_nanos,
+                row.valid_to_unix_nanos,
+                row.superseded_by == Some(new),
+                row.supersedes == Some(old),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_supersession_replays_identically() {
+    for domain in &DOMAINS {
+        let first = settle(domain);
+        assert_eq!(first, settle(domain));
+        assert_eq!(
+            first,
+            vec![
+                (
+                    Currency::Superseded,
+                    Some(nanos(domain.earlier.at)),
+                    Some(nanos(domain.later.at)),
+                    true,
+                    false,
+                ),
+                (
+                    Currency::Current,
+                    Some(nanos(domain.later.at)),
+                    None,
+                    false,
+                    true,
+                ),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_value_dated_to_its_said_at_period_starts_at_the_said_at_instant() {
+    const DAY: u64 = 86_400_000_000_000;
+    let (day, said) = (100 * DAY, 100 * DAY + 37_800_000_000_000);
+    // "as of the creation date" at day precision: the said-at is finer.
+    assert_eq!(
+        property_valid_from(Some(day), Some(day + DAY), Some(said)),
+        Some(said)
+    );
+    // A stated earlier time stands.
+    assert_eq!(
+        property_valid_from(Some(day - DAY), Some(day), Some(said)),
+        Some(day - DAY)
+    );
+    // No resolved time: the said-at; neither: unknown.
+    assert_eq!(property_valid_from(None, None, Some(said)), Some(said));
+    assert_eq!(property_valid_from(None, None, None), None);
+}
+
+#[test]
+fn a_sealed_derivation_keeps_the_stated_property() {
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    let stated = &DOMAINS[0].earlier;
+    let mut input = FixtureExtraction::new(&vocabulary, stated.text, &[(stated.subject, "thing")]);
+    input.stated_value(
+        stated.surface,
+        &[stated.subject, stated.value],
+        Some(stated.at),
+        property("temperature reading", PropertyValues::One),
+    );
+    let derivation = input.prepare(&db, first, AT);
+    let sealed = derivation.seal_body(&keys()).unwrap();
+    let opened = SpaceDerivation::open(
+        identity(),
+        NAMESPACE,
+        derivation.origin(),
+        Some(SUBJECT),
+        AT,
+        DerivationSeal {
+            bytes: &sealed,
+            source_text: Some(stated.text),
+        },
+        &keys(),
+    )
+    .unwrap();
+    assert_eq!(opened, derivation);
+}

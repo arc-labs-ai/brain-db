@@ -627,6 +627,7 @@ fn assert_scoped_replacement(
                         polarity: Polarity::Positive,
                         modality: Modality::Actual,
                         recurrence: Recurrence::Single,
+                        property: None,
                         attribution: vec![],
                         links: vec![CandidateLink {
                             kind: LinkKind::Supports,

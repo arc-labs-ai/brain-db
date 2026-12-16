@@ -1013,6 +1013,7 @@ fn assertion_parts(text: &str) -> AssertionParts {
         polarity: Polarity::Positive,
         modality: Modality::Actual,
         recurrence: Recurrence::Single,
+        property: None,
         attribution: vec![],
         links: vec![],
         nested: false,

@@ -1137,6 +1137,30 @@ impl OpenPredicateName {
 
     #[must_use]
     pub fn new(base_form: &str, definition: &str) -> Self {
+        let mut hash = blake3::Hasher::new_derive_key("brain:open-predicate-sense");
+        hash.update(&(base_form.len() as u64).to_be_bytes());
+        hash.update(base_form.as_bytes());
+        hash.update(definition.as_bytes());
+        Self::digested(base_form, &hash)
+    }
+
+    /// The registry name of a stated property: the stem of the normalized
+    /// property name and a digest over that name alone, in a digest domain no
+    /// open sense shares.
+    ///
+    /// - Sensor "T-12 now reads 36.1 C" (`temperature reading`) →
+    ///   `temperature_reading--<digest>`.
+    /// - Contract "the renewal drops to $45,000 per year" (`annual price`) →
+    ///   `annual_price--<digest>`.
+    #[must_use]
+    pub fn property(property: &brain_core::nodes::StateProperty) -> Self {
+        let mut hash = blake3::Hasher::new_derive_key("brain:state-property");
+        hash.update(property.name().as_bytes());
+        Self::digested(property.name(), &hash)
+    }
+
+    fn digested(readable: &str, hash: &blake3::Hasher) -> Self {
+        let base_form = readable;
         let mut stem = String::new();
         let mut chars = 0;
         let mut gap = false;
@@ -1162,10 +1186,6 @@ impl OpenPredicateName {
         if stem.is_empty() {
             stem.push_str("open");
         }
-        let mut hash = blake3::Hasher::new_derive_key("brain:open-predicate-sense");
-        hash.update(&(base_form.len() as u64).to_be_bytes());
-        hash.update(base_form.as_bytes());
-        hash.update(definition.as_bytes());
         let digest = hash.finalize();
         let mut name = stem;
         name.push_str(OPEN_PREDICATE_SEPARATOR);
@@ -1259,6 +1279,71 @@ pub fn predicate_intern_open(
         description: definition.to_owned(),
         is_stateful: false,
         volatile: false,
+    };
+    let row = PredicateDefinition::from_predicate_with_origin(
+        &pred,
+        now_unix_nanos,
+        SchemaOrigin::ImplicitFromWrite { first_seen_lsn },
+    );
+    wtxn.open_table(PREDICATES_TABLE)?
+        .insert(&row.predicate_id, &row)?;
+    wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?
+        .insert(&(space, q.as_str()), &row.predicate_id)?;
+    Ok(pred.id)
+}
+
+/// The predicate a stated property projects under in one exact space.
+///
+/// The registry row is `brain:<OpenPredicateName::property>` bound in exactly
+/// `space`: one normalized property name maps to one id per space. The row
+/// carries the property name as its description, no kind, object or subject
+/// constraint, and `ImplicitFromWrite` origin at `first_seen_lsn`. The first
+/// use declares the cardinality: a property holding one value at a time is
+/// stateful and volatile, so a later value supersedes an earlier one by world
+/// time; a property whose values accumulate is neither. A later use of the
+/// name resolves to the same row whatever cardinality it states.
+///
+/// # Errors
+/// [`PredicateOpError::AlreadyExists`] when the name is bound to a row with
+/// another description, and storage errors.
+pub fn predicate_intern_property(
+    wtxn: &WriteTransaction,
+    space: [u8; 16],
+    property: &brain_core::nodes::StateProperty,
+    first_seen_lsn: u64,
+    now_unix_nanos: u64,
+) -> Result<PredicateId, PredicateOpError> {
+    let namespace = crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
+    let name = OpenPredicateName::property(property);
+    validate_name(name.as_str())?;
+    let q = qname(namespace, name.as_str());
+    if let Some(id_raw) = scope_get_exact_wtxn(wtxn, q.as_str(), space)? {
+        let matches = wtxn
+            .open_table(PREDICATES_TABLE)?
+            .get(&id_raw)?
+            .is_some_and(|row| row.value().description == property.name());
+        if matches {
+            return Ok(PredicateId::from(id_raw));
+        }
+        return Err(PredicateOpError::AlreadyExists {
+            qname: q,
+            existing_id: PredicateId::from(id_raw),
+        });
+    }
+    let single = property.values() == brain_core::nodes::PropertyValues::One;
+    let next_id_raw = predicate_next_id(wtxn)?;
+    let pred = Predicate {
+        id: PredicateId::from(next_id_raw),
+        namespace: namespace.to_owned(),
+        name: name.as_str().to_owned(),
+        kind_constraint: None,
+        object_type_constraint_byte: 0,
+        object_entity_type_id: 0,
+        subject_entity_type_id: 0,
+        schema_version: 0,
+        description: property.name().to_owned(),
+        is_stateful: single,
+        volatile: single,
     };
     let row = PredicateDefinition::from_predicate_with_origin(
         &pred,
