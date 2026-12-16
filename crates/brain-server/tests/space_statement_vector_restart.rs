@@ -15,14 +15,17 @@ use brain_protocol::{
 
 use brain_server::config;
 
+mod support_compose;
 mod support_derived;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
 use support_derived::{
     active_records, memory_bytes, open_copy, wait_hint_cleared, Client, Space, Subscription,
     POLL_DEADLINE, POLL_INTERVAL,
 };
-use support_harness::{start_with_statement_vectors, KeywordDispatcher};
+use support_harness::KeywordDispatcher;
 
 const NAMESPACE: &str = "tenant_statement_vector_restart";
 const SPACE: Space = Space::new(NAMESPACE, "restart");
@@ -145,15 +148,43 @@ async fn recall(client: &mut Client, cue: &str) -> RecallResponseFrame {
     frame
 }
 
+/// Declare the extraction fixture schema in [`SPACE`], so each claim memory
+/// derives its named entity.
+async fn declare_extraction(server: &support_harness::Server) {
+    let token = server.mint_with_may_act(
+        "svc",
+        SPACE.id(),
+        brain_metadata::api_keys::bits::ACT_AS | support_compose::GRANT,
+        vec![NAMESPACE.into()],
+    );
+    let mut provisioner = Client::connect_with_token(server, &token).await;
+    let (_, declared) = provisioner
+        .call(support_compose::declare_names(
+            NAMESPACE,
+            SPACE.act_as(SUBJECT),
+        ))
+        .await;
+    support_compose::assert_declared(&declared);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn statement_vectors_survive_real_keystore_restart() {
     support_harness::install_multi_namespace_bounds();
     let data = tempfile::tempdir().expect("isolated real-keystore data");
     let scratch = tempfile::tempdir().expect("scratch for store copies");
     let writer = KeywordDispatcher::new(KEYWORDS, MODEL);
-    let server = start_with_statement_vectors(data.path(), writer.clone(), |_| {}).await;
+    let provider = support_compose::composer().await;
+    let server = support_compose::start_with_statement_vectors(
+        data.path(),
+        &[NAMESPACE],
+        &provider,
+        writer.clone(),
+        |_| {},
+    )
+    .await;
     let mut client = Client::connect(&server, &[NAMESPACE]).await;
     client.create_space(SPACE, SUBJECT).await;
+    declare_extraction(&server).await;
 
     let mut events = Subscription::open(&server, SPACE).await;
     let mut memories = Vec::with_capacity(CLAIMS.len());
@@ -183,7 +214,14 @@ async fn statement_vectors_survive_real_keystore_restart() {
     server.stop().await;
 
     let restarted = KeywordDispatcher::new(KEYWORDS, MODEL);
-    let server = start_with_statement_vectors(data.path(), restarted.clone(), |_| {}).await;
+    let server = support_compose::start_with_statement_vectors(
+        data.path(),
+        &[NAMESPACE],
+        &provider,
+        restarted.clone(),
+        |_| {},
+    )
+    .await;
     let mut client = Client::connect(&server, &[NAMESPACE]).await;
     let (reopened_identity, reopened_records) =
         active_records(data.path(), SPACE, Some(scratch.path()));

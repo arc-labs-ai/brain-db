@@ -238,6 +238,11 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             let mut outcomes = [None, None];
             let window = exchange.resolve_window(&row, |memory| -> RecallResult<_> {
                 let index = usize::from(linked[0] != Some(memory));
+                tracing::trace!(
+                    target: "brain_planner::exchange_lookup",
+                    anchor_slot = id.slot(),
+                    "read exchange neighbour"
+                );
                 match self.evidence.source(memory)? {
                     Ok(neighbour) => Ok(Some(neighbour)),
                     Err(refusal) => {

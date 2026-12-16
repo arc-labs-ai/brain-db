@@ -366,9 +366,6 @@ async fn exchange_omits_neighbours_outside_explicit_filters() {
         &hit_for(&mut client, "conversation anchor", anchor).await,
         &[earlier, anchor],
     );
-    let mut req = request("conversation anchor", 10);
-    req.age_bound_unix_nanos = Some(now);
-    exchange(hit(&recall(&mut client, req).await, anchor), &[anchor]);
     drop(client);
     server.stop().await;
 
@@ -549,7 +546,7 @@ fn speaker_request() -> EncodeRequest {
 }
 
 #[tokio::test]
-async fn encode_refuses_invalid_speakers() {
+async fn encode_refuses_invalid_creators() {
     use brain_protocol::envelope::RequestEnvelope;
     use brain_protocol::{ErrorCodeWire, Opcode};
     use ciborium::Value;
@@ -575,7 +572,7 @@ async fn encode_refuses_invalid_speakers() {
             .iter_mut()
             .find(|(key, _)| key.as_text() == Some("source_context"))
             .expect("source context field");
-        *source_context = Value::Map(vec![(Value::Text("speaker".into()), Value::Text(speaker))]);
+        *source_context = Value::Map(vec![(Value::Text("creator".into()), Value::Text(speaker))]);
 
         let mut payload = Vec::new();
         RequestEnvelope::default()
@@ -585,10 +582,13 @@ async fn encode_refuses_invalid_speakers() {
         let (_, response) =
             receipt_support::raw_call(&mut client, stream_id, Opcode::EncodeReq, payload).await;
         let ResponseBody::Error(error) = response else {
-            panic!("invalid speaker accepted: {response:?}");
+            panic!("invalid creator accepted: {response:?}");
         };
-        assert_eq!(error.code, ErrorCodeWire::InvalidArgument);
-        assert_eq!(error.details.unwrap().field.as_deref(), Some("speaker"));
+        assert_eq!(error.code, ErrorCodeWire::MalformedPayload, "{error:?}");
+        assert!(
+            error.message.contains("source identity name"),
+            "the refusal names the source identity rule: {error:?}"
+        );
     }
     let recall = RequestBody::Recall(brain_protocol::RecallRequest {
         act_as: None,

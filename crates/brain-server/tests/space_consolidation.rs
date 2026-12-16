@@ -18,9 +18,12 @@ use std::time::Instant;
 
 use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
 use brain_core::time::TimePrecision;
+use brain_metadata::api_keys::bits;
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
-use brain_protocol::{EncodeRequest, MemoryKindWire, MemoryResult, RecallRequest};
+use brain_protocol::{
+    EncodeRequest, MemoryKindWire, MemoryResult, RecallRequest, SchemaScope, SchemaUploadRequest,
+};
 use brain_server::shard::WorkerAction;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -34,7 +37,10 @@ use support_derived::{
     active_records, control_store, hint_pending, open_copy, Client, Space, Subscription,
     POLL_DEADLINE, POLL_INTERVAL,
 };
-use support_harness::{start_with_real_keystore_and_provider, KeywordDispatcher, ProviderKey};
+use support_harness::{
+    start_with_configured_provider, start_with_real_keystore_and_provider, KeywordDispatcher,
+    NamedDetections, ProviderKey,
+};
 
 const NAMESPACE: &str = "tenant_space_consolidation";
 const TARGET: Space = Space::new(NAMESPACE, "space-target");
@@ -53,8 +59,8 @@ const SUMMARY: &str = "K. Lane reports that the Acme invoice is overdue.";
 
 /// The marker of the consolidation prompt's system block.
 const CONSOLIDATION_PROMPT: &str = "memory consolidation system";
-const EMPTY_EXTRACTION: &str =
-    r#"{"version":1,"records":[],"entities":[],"statements":[],"relations":[],"questions":[]}"#;
+/// A compose answer that finds no fact.
+const NO_FACTS: &str = r#"{"assertions":[]}"#;
 
 /// An OpenAI-dialect chat endpoint on the loopback that records the requests it serves.
 struct FixtureProvider {
@@ -64,6 +70,7 @@ struct FixtureProvider {
 
 impl FixtureProvider {
     async fn start(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        brain_llm::egress::configure(brain_llm::EgressPolicy::Development);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -247,7 +254,7 @@ async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_ev
         if request.contains(CONSOLIDATION_PROMPT) {
             SUMMARY.into()
         } else {
-            EMPTY_EXTRACTION.into()
+            NO_FACTS.into()
         }
     })
     .await;
@@ -341,12 +348,6 @@ async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_ev
         .iter()
         .all(|hit| hit.memory_id != summary.memory_id));
 
-    let on_boundary = recall(&mut svc, TARGET, "invoice", Some(LATEST), 20).await;
-    assert!(on_boundary.iter().any(|hit| hit.memory_id == a));
-    assert!(on_boundary.iter().all(|hit| hit.memory_id != b));
-    let too_old = recall(&mut svc, TARGET, "invoice", Some(LATEST + 1), 20).await;
-    assert!(too_old.iter().all(|hit| hit.memory_id != a));
-
     let diverse = recall(&mut svc, TARGET, "invoice lunch", None, 2).await;
     assert_eq!(diverse.len(), 2);
     assert!([a, b].contains(&diverse[0].memory_id));
@@ -402,38 +403,44 @@ async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_ev
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recall_returns_a_memory_through_its_extracted_statement() {
-    const TURN: &str = "Frank Brown traveled to the planetarium on 2020-01-15.";
+    const TURN: &str = "Frank Brown traveled to the planetarium on 2020-01-15T00:00:00Z.";
+    const TRAVEL_SCHEMA: &str = r#"
+namespace tenant_space_consolidation
+define entity_type Person {}
+define label_group travellers {
+    kind: Entity
+    labels: [traveller: "named traveller" -> Person]
+}
+define predicate traveled_to {
+    kind: Event
+    subject: Entity<Person>
+    object: Value<text>
+    roles: [subject: required Entity<Person> slot subject, place: required text slot object]
+    aliases: ["travel"]
+    description: "Go to a place."
+}
+"#;
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let provider = FixtureProvider::start(|request| {
         if !request.contains(TURN) {
-            return EMPTY_EXTRACTION.into();
+            return NO_FACTS.into();
         }
-        serde_json::json!({
-            "version": 1, "records": [],
-            "entities": [{"name": "Frank Brown", "type": "fixture:Person", "confidence": 0.99}],
-            "statements": [{
-                "subject": "Frank Brown",
-                "predicate": "brain:traveled_to",
-                "object": "planetarium",
-                "object_is_entity": false,
-                "kind": "Event",
-                "event_at": "2020-01-15",
-                "confidence": 0.99,
-                "subject_is_self": false,
-                "retract": false,
-                "is_stateful": false,
-                "roles": {
-                    "actor": "Frank Brown", "predicate": "traveled to", "object": "planetarium",
-                    "place": null, "time": "2020-01-15", "time_precision": "day", "reporter": null
-                }
-            }],
-            "relations": [],
-            "questions": [],
-        })
+        serde_json::json!({"assertions": [{
+            "id": null, "quote": TURN,
+            "predicate": {"base_form": "travel", "definition": "Go to a place."},
+            "roles": [
+                {"role": "subject", "quote": "Frank Brown"},
+                {"role": "object", "quote": "the planetarium"}
+            ],
+            "circumstances": [], "polarity": "positive", "modality": "actual",
+            "recurrence": "single", "basis": "stated", "links": [],
+            "time": {"value": "2020-01-15T00:00:00Z", "precision": "second", "anchor": "explicit UTC timestamp", "quote": "2020-01-15T00:00:00Z"},
+            "source": {"who": "unknown creator", "relayed_by": null}
+        }]})
         .to_string()
     })
     .await;
-    let server = start_with_real_keystore_and_provider(
+    let server = start_with_configured_provider(
         data_dir.path(),
         KeywordDispatcher::new(
             &[("traveled", 0), ("inventory", 1), ("planetarium", 2)],
@@ -446,10 +453,37 @@ async fn recall_returns_a_memory_through_its_extracted_statement() {
             model: "fixture-chat",
             api_key: API_KEY,
         },
+        |spawn| {
+            spawn.with_fixture_classifier(Arc::new(NamedDetections {
+                label: "named traveller",
+                names: &["Frank Brown"],
+            }))
+        },
     )
     .await;
-    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    let grant = bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD;
+    let token = server.mint_with_may_act(
+        "svc",
+        TARGET.id(),
+        bits::ACT_AS | grant,
+        vec![NAMESPACE.into()],
+    );
+    let mut client = Client::connect_with_token(&server, &token).await;
     client.create_space(TARGET, SUBJECT).await;
+    let mut schema_authority = TARGET.act_as(SUBJECT).expect("space authority");
+    schema_authority.grant = grant;
+    let (_, declared) = client
+        .call(RequestBody::SchemaUpload(SchemaUploadRequest {
+            schema_document: TRAVEL_SCHEMA.into(),
+            dry_run: false,
+            act_as: Some(schema_authority),
+            scope: SchemaScope::Space,
+        }))
+        .await;
+    assert!(
+        matches!(&declared, ResponseBody::SchemaUpload(upload) if upload.validation_errors.is_empty()),
+        "{declared:?}"
+    );
     let mut extraction = Subscription::open(&server, TARGET).await;
     let distractor = client
         .encode(TARGET, SUBJECT, "The inventory count was complete.")

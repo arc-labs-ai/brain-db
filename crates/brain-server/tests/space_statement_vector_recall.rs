@@ -29,14 +29,18 @@ use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::Layer;
 
+mod support_compose;
 mod support_derived;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
 
 use support_derived::{
     active_records, memory_bytes, namespace_paths, open_copy, read_one_frame, wait_hint_cleared,
     Client, Space, Subscription, FLAG_EOS, POLL_DEADLINE, POLL_INTERVAL,
 };
-use support_harness::{start_with_statement_vectors, KeywordDispatcher, Server};
+use support_extraction_provider::Provider;
+use support_harness::{KeywordDispatcher, Server};
 
 const SPACE: Space = Space::new("tenant_statement_vector_recall", "claims");
 const SUBJECT: &str = "reader";
@@ -45,7 +49,7 @@ const MODEL: [u8; 16] = [0xE3; 16];
 const VALUE: &str = "relic";
 const CUE: &str = "artifact";
 const CLAIM_EVIDENCE: &str = "A. Johnson kept a notebook for B. Smith.";
-const MEMORY: &str = "A. Johnson met B. Smith on 2024-03-01.";
+const MEMORY: &str = "A. Johnson met B. Smith on 2024-03-01T00:00:00Z.";
 const ALLOWANCE: u64 = 7;
 
 static HARNESS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -83,13 +87,26 @@ struct Fixture {
     data: TempDir,
     copies: TempDir,
     dispatcher: Arc<KeywordDispatcher>,
+    provider: Provider,
     width: u16,
 }
 
+/// A service principal that may also declare the space's schema.
+async fn connect(server: &Server) -> Client {
+    let token = server.mint_with_may_act(
+        "svc",
+        SPACE.id(),
+        brain_metadata::api_keys::bits::ACT_AS | support_compose::GRANT,
+        vec![SPACE.namespace.into()],
+    );
+    Client::connect_with_token(server, &token).await
+}
+
 impl Fixture {
-    fn new(width: u16) -> Self {
+    async fn new(width: u16) -> Self {
         support_harness::install_multi_namespace_bounds();
         Self {
+            provider: support_compose::composer().await,
             data: tempfile::tempdir().expect("isolated real-keystore data"),
             copies: tempfile::tempdir().expect("store copies"),
             dispatcher: KeywordDispatcher::new(
@@ -107,20 +124,34 @@ impl Fixture {
     }
 
     async fn boot(&self) -> (Server, Client) {
-        let server =
-            start_with_statement_vectors(self.data.path(), self.dispatcher.clone(), |cfg| {
+        let server = support_compose::start_with_statement_vectors(
+            self.data.path(),
+            &[SPACE.namespace],
+            &self.provider,
+            self.dispatcher.clone(),
+            |cfg| {
                 cfg.statement_vectors.width = self.width;
                 cfg.retrieval.query_embed_hedge_ms = 0;
                 cfg.workers.extractor.interval_ms = 50;
-            })
-            .await;
-        let client = Client::connect(&server, &[SPACE.namespace]).await;
+            },
+        )
+        .await;
+        let client = connect(&server).await;
         (server, client)
     }
 
+    /// Create the space with names typed and composed facts left out of its
+    /// statements, so the space's statements are the claims a test creates.
     async fn create_space(&self) -> (Server, Client, [u8; 16], u128) {
         let (server, mut client) = self.boot().await;
         client.create_space(SPACE, SUBJECT).await;
+        let (_, declared) = client
+            .call(support_compose::declare_names(
+                SPACE.namespace,
+                SPACE.act_as(SUBJECT),
+            ))
+            .await;
+        support_compose::assert_declared(&declared);
         let mut events = Subscription::open(&server, SPACE).await;
         let encoded = client.encode(SPACE, SUBJECT, CLAIM_EVIDENCE).await;
         events.wait_for_settlement(encoded.lsn).await;
@@ -342,7 +373,7 @@ async fn wait_for_vector_lane(client: &mut Client, cue: &str, lanes: usize) -> R
 #[tokio::test]
 async fn semantic_statement_recall_reuses_the_cue_embedding() {
     let _harness = HARNESS.lock().await;
-    let fixture = Fixture::new(256);
+    let fixture = Fixture::new(256).await;
     let (server, mut client, entity, evidence) = fixture.create_space().await;
     fixture
         .create_claims(&mut client, entity, evidence, [VALUE, "jasper"])
@@ -418,7 +449,7 @@ fn statement_vector_probe_has_bounded_scoring_work() {
 #[tokio::test]
 async fn statement_vector_lane_survives_concurrent_statement_writes() {
     let _harness = HARNESS.lock().await;
-    let fixture = Fixture::new(256);
+    let fixture = Fixture::new(256).await;
     let (server, mut reader, entity, evidence) = fixture.create_space().await;
     let mut writer = Client::connect(&server, &[SPACE.namespace]).await;
     fixture
@@ -488,7 +519,7 @@ async fn over_capacity_statement_set_drops_the_lane_without_scoring() {
     )
     .expect("install the statement-vector turn observer");
     let width = VECTOR_DIM as u16;
-    let fixture = Fixture::new(width);
+    let fixture = Fixture::new(width).await;
     let (server, mut client, entity, evidence) = fixture.create_space().await;
     let machine = active();
     let cap = space_registry_bounds(machine, machine.requests_per_shard)
@@ -574,7 +605,7 @@ async fn over_capacity_statement_set_drops_the_lane_without_scoring() {
 #[tokio::test]
 async fn unadmitted_statement_vector_lane_leaves_lexical_the_whole_allowance() {
     let _harness = HARNESS.lock().await;
-    let fixture = Fixture::new(256);
+    let fixture = Fixture::new(256).await;
     let (server, mut client, entity, evidence) = fixture.create_space().await;
     fixture
         .create_claims(
@@ -624,18 +655,32 @@ async fn unadmitted_statement_vector_lane_leaves_lexical_the_whole_allowance() {
     server.stop().await;
 }
 
-const EVENT_CUE: &str = "1709251200000000000";
+/// The instant of the memory's dated fact, 2024-03-01T00:00:00Z.
+const EVENT_AT: &str = "1709251200000000000";
+/// A cue only the memory's statement document answers: its predicate.
+const STATEMENT_CUE: &str = support_compose::PREDICATE;
 
-async fn boot_lexical(data: &std::path::Path) -> (Server, Client) {
+/// Boot with the extraction fixtures; the provider answers for as long as the
+/// returned handle lives.
+async fn boot_lexical(data: &std::path::Path) -> (Server, Client, Provider) {
     support_harness::install_multi_namespace_bounds();
-    let dispatcher = KeywordDispatcher::new(&[(MEMORY, 1), (EVENT_CUE, 2)], MODEL);
-    let server = support_harness::start_with_real_keystore_with_dispatcher(data, dispatcher).await;
-    let client = Client::connect(&server, &[SPACE.namespace]).await;
-    (server, client)
+    let dispatcher = KeywordDispatcher::new(&[(MEMORY, 1), (STATEMENT_CUE, 2)], MODEL);
+    let provider = support_compose::composer().await;
+    let server =
+        support_compose::start(data, SPACE.namespace, &provider, dispatcher, |spawn| spawn).await;
+    let client = connect(&server).await;
+    (server, client, provider)
 }
 
 async fn extracted_event(client: &mut Client) -> (u128, [u8; 16]) {
     client.create_space(SPACE, SUBJECT).await;
+    let (_, declared) = client
+        .call(support_compose::declare(
+            SPACE.namespace,
+            SPACE.act_as(SUBJECT),
+        ))
+        .await;
+    support_compose::assert_declared(&declared);
     let memory = client.encode(SPACE, SUBJECT, MEMORY).await.memory_id;
     let evidence = EvidenceRefWire::Inline(vec![memory_bytes(memory)]);
     let request = StatementListRequest {
@@ -660,7 +705,7 @@ async fn extracted_event(client: &mut Client) -> (u128, [u8; 16]) {
                 panic!("STATEMENT_LIST failed: {response:?}");
             };
             if let Some(event) = list.items.iter().find(|row| {
-                row.event_at_unix_nanos.to_string() == EVENT_CUE && row.evidence == evidence
+                row.event_at_unix_nanos.to_string() == EVENT_AT && row.evidence == evidence
             }) {
                 return event.statement_id;
             }
@@ -668,7 +713,7 @@ async fn extracted_event(client: &mut Client) -> (u128, [u8; 16]) {
         }
     })
     .await
-    .expect("deterministic temporal extraction produces the dated Event");
+    .expect("the composed dated fact is a statement citing the memory");
     (memory, event)
 }
 
@@ -686,7 +731,7 @@ fn promoted(answer: &RecallResponseFrame, memory: u128, statement: [u8; 16]) -> 
 async fn wait_for_lexical_promotion(client: &mut Client, memory: u128, statement: [u8; 16]) {
     tokio::time::timeout(POLL_DEADLINE, async {
         loop {
-            let answer = recall(client, EVENT_CUE, "").await;
+            let answer = recall(client, STATEMENT_CUE, "").await;
             if promoted(&answer, memory, statement) {
                 assert_eq!(
                     statement_limits(&answer).len(),
@@ -712,7 +757,7 @@ async fn wait_for_lexical_promotion(client: &mut Client, memory: u128, statement
 async fn memory_anchored_lexical_recall_promotes_source() {
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated data");
-    let (server, mut client) = boot_lexical(data.path()).await;
+    let (server, mut client, _provider) = boot_lexical(data.path()).await;
     let (memory, event) = extracted_event(&mut client).await;
     wait_for_lexical_promotion(&mut client, memory, event).await;
     drop(client);
@@ -723,7 +768,7 @@ async fn memory_anchored_lexical_recall_promotes_source() {
 async fn memory_anchored_lexical_recall_survives_tantivy_recovery() {
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated data");
-    let (server, mut client) = boot_lexical(data.path()).await;
+    let (server, mut client, _provider) = boot_lexical(data.path()).await;
     let (memory, event) = extracted_event(&mut client).await;
     wait_for_lexical_promotion(&mut client, memory, event).await;
     drop(client);
@@ -738,7 +783,7 @@ async fn memory_anchored_lexical_recall_survives_tantivy_recovery() {
             .join(brain_storage::layout::STATEMENTS_TANTIVY_DIR);
     std::fs::remove_dir_all(&index).expect("discard the derived statement index");
 
-    let (server, mut client) = boot_lexical(data.path()).await;
+    let (server, mut client, _provider) = boot_lexical(data.path()).await;
     wait_for_lexical_promotion(&mut client, memory, event).await;
     drop(client);
     server.stop().await;
@@ -748,12 +793,12 @@ async fn memory_anchored_lexical_recall_survives_tantivy_recovery() {
 async fn memory_anchored_lexical_recall_excludes_withdrawn_event() {
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated data");
-    let (server, mut client) = boot_lexical(data.path()).await;
+    let (server, mut client, _provider) = boot_lexical(data.path()).await;
     let (memory, event) = extracted_event(&mut client).await;
     wait_for_lexical_promotion(&mut client, memory, event).await;
 
     retract(&server, event).await;
-    let answer = recall(&mut client, EVENT_CUE, "").await;
+    let answer = recall(&mut client, STATEMENT_CUE, "").await;
     assert!(!promoted(&answer, memory, event));
     assert!(!answer.memories.iter().any(|hit| {
         hit.memory_id == memory
@@ -769,7 +814,7 @@ async fn memory_anchored_lexical_recall_excludes_withdrawn_event() {
 async fn entity_anchored_lexical_recall_still_renders_the_claim() {
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated data");
-    let (server, mut client) = boot_lexical(data.path()).await;
+    let (server, mut client, _provider) = boot_lexical(data.path()).await;
     let (memory, _) = extracted_event(&mut client).await;
     let (entity, _) = client.extracted_entity(SPACE, ENTITY).await;
     let statement = create(&mut client, claim(entity, memory, VALUE)).await;
@@ -881,7 +926,7 @@ async fn statement_records_repair_on_boot_and_reopen_cleanly() {
     )
     .expect("capture structured startup events");
     let data = tempfile::tempdir().expect("isolated data");
-    let (server, mut client) = boot_lexical(data.path()).await;
+    let (server, mut client, _provider) = boot_lexical(data.path()).await;
     let (memory, statement) = extracted_event(&mut client).await;
     wait_for_lexical_promotion(&mut client, memory, statement).await;
     drop(client);
@@ -891,7 +936,7 @@ async fn statement_records_repair_on_boot_and_reopen_cleanly() {
     leave_records_dirty(&records);
 
     for _ in 0..2 {
-        let (server, mut client) = boot_lexical(data.path()).await;
+        let (server, mut client, _provider) = boot_lexical(data.path()).await;
         wait_for_lexical_promotion(&mut client, memory, statement).await;
         drop(client);
         server.stop().await;
@@ -904,7 +949,7 @@ async fn irreparable_statement_records_leave_sibling_space_serving() {
     let _harness = HARNESS.lock().await;
     let sibling = Space::new(SPACE.namespace, "healthy");
     let data = tempfile::tempdir().expect("isolated data");
-    let (server, mut client) = boot_lexical(data.path()).await;
+    let (server, mut client, _provider) = boot_lexical(data.path()).await;
     client.create_space(SPACE, SUBJECT).await;
     client.create_space(sibling, SUBJECT).await;
     drop(client);
@@ -919,7 +964,7 @@ async fn irreparable_statement_records_leave_sibling_space_serving() {
         .set_len(10)
         .expect("truncate the dirty generation beyond repair");
 
-    let (server, mut client) = boot_lexical(data.path()).await;
+    let (server, mut client, _provider) = boot_lexical(data.path()).await;
     let (_, response) = client
         .call(RequestBody::Encode(brain_protocol::EncodeRequest {
             source_context: None,
