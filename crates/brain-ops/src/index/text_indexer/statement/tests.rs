@@ -584,3 +584,111 @@ fn statement_update_is_searchable_when_memory_holds_all_writer_permits() {
         memory_task.await;
     })
 }
+
+/// Shard placement that withdraws the home generation from the registry
+/// while an open of the home space is admitting its scopes, the window
+/// between an open's start and its insert.
+#[derive(Debug)]
+struct WithdrawHomeDuringOpen {
+    inner: std::sync::Arc<crate::index::text_indexer::ShardLexicalDirs>,
+    remaining: std::sync::Mutex<usize>,
+    registry: std::sync::OnceLock<std::sync::Weak<brain_index::LexicalIndexes>>,
+}
+
+impl brain_index::LexicalDirs for WithdrawHomeDuringOpen {
+    fn dir(
+        &self,
+        space: SpaceAddress,
+        scope: brain_index::LexicalScope,
+    ) -> Result<std::path::PathBuf, brain_index::LexicalOpenError> {
+        self.inner.dir(space, scope)
+    }
+
+    fn generation(
+        &self,
+        space: SpaceAddress,
+    ) -> Result<Option<brain_index::LexicalGenerationIdentity>, brain_index::LexicalOpenError> {
+        self.inner.generation(space)
+    }
+
+    fn admit(
+        &self,
+        space: SpaceAddress,
+        identity: brain_index::LexicalGenerationIdentity,
+        scope: brain_index::LexicalScope,
+    ) -> Result<brain_index::tantivy_shard::KeyedLexicalDirectory, brain_index::LexicalOpenError>
+    {
+        let fire = space == home() && scope == brain_index::LexicalScope::MemoryText && {
+            let mut remaining = self.remaining.lock().expect("remaining");
+            let fire = *remaining > 0;
+            *remaining = remaining.saturating_sub(1);
+            fire
+        };
+        if fire {
+            if let Some(indexes) = self.registry.get().and_then(std::sync::Weak::upgrade) {
+                indexes.withdraw_generation(space, identity);
+            }
+        }
+        self.inner.admit(space, identity, scope)
+    }
+}
+
+/// A statement batch whose writer checkout keeps racing a withdrawal of its
+/// space's own generation stays pending and is indexed by a later flush,
+/// rather than being dropped.
+#[test]
+fn a_batch_whose_checkout_is_withdrawn_is_requeued_and_indexed() {
+    run_in_glommio(|| async {
+        let (_dir, dirs, plain, _) = fresh_shard_with_dirs();
+        let handle = plain.get(home()).expect("read home").statements.clone();
+        drop(plain);
+        let withdrawing = std::sync::Arc::new(WithdrawHomeDuringOpen {
+            inner: dirs,
+            remaining: std::sync::Mutex::new(4),
+            registry: std::sync::OnceLock::new(),
+        });
+        let indexes = std::sync::Arc::new(brain_index::LexicalIndexes::new(
+            withdrawing.clone(),
+            brain_index::DEFAULT_RESIDENT_SPACES,
+            brain_index::WriterPermits::new(brain_index::DEFAULT_WRITER_PERMITS),
+        ));
+        withdrawing
+            .registry
+            .set(std::sync::Arc::downgrade(&indexes))
+            .expect("registry is set once");
+
+        let policy = CommitPolicy::new(1, Duration::from_millis(40));
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
+        dispatcher
+            .dispatch(StatementTextOp::Upsert {
+                namespace: NS,
+                id: StatementId::from([41u8; 16]),
+                subject_canonical_name: "Farah".into(),
+                predicate_id: 1,
+                predicate_name: "collects".into(),
+                object_text: "astrolabes".into(),
+                kind: StatementKind::Fact,
+                confidence: 0.8,
+                extracted_at_unix_ms: 0,
+                space: home_space(),
+                session_id: 0,
+            })
+            .await
+            .expect("the indexer accepts the op");
+        let got = wait_for_count(
+            || count_hits_on_field(&handle.index, "object_text", "astrolabes"),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            *withdrawing.remaining.lock().expect("remaining"),
+            0,
+            "every armed withdrawal raced a checkout",
+        );
+        assert_eq!(got, 1, "the withdrawn batch is indexed by a later flush");
+
+        drop(dispatcher);
+        task.await;
+    })
+}

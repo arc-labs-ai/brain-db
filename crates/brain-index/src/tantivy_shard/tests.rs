@@ -828,3 +828,190 @@ fn commit_generation_starts_at_zero_and_is_shared_across_clones() {
     counter.fetch_add(1, std::sync::atomic::Ordering::Release);
     assert_eq!(shard.memory_text.commit_generation(), 2);
 }
+
+// ---------------------------------------------------------------------------
+// Generation withdrawal during an open.
+// ---------------------------------------------------------------------------
+
+/// Lexical placement that withdraws one generation from the registry while an
+/// open of `trigger` is admitting its scopes, the window between an open's
+/// start and its insert.
+#[derive(Debug)]
+pub struct WithdrawDuringOpen {
+    inner: TestDirs,
+    trigger: SpaceAddress,
+    withdrawn: SpaceAddress,
+    remaining: std::sync::atomic::AtomicUsize,
+    registry: std::sync::OnceLock<std::sync::Weak<LexicalIndexes>>,
+}
+
+impl WithdrawDuringOpen {
+    /// A registry over `root` whose next `times` opens of `trigger` each see
+    /// `withdrawn`'s generation withdrawn mid-open.
+    pub fn registry(
+        root: &Path,
+        trigger: SpaceAddress,
+        withdrawn: SpaceAddress,
+        times: usize,
+    ) -> (Arc<LexicalIndexes>, Arc<Self>) {
+        let dirs = Arc::new(Self {
+            inner: TestDirs::at(root),
+            trigger,
+            withdrawn,
+            remaining: std::sync::atomic::AtomicUsize::new(0),
+            registry: std::sync::OnceLock::new(),
+        });
+        let indexes = Arc::new(LexicalIndexes::new(
+            Arc::clone(&dirs) as Arc<dyn LexicalDirs>,
+            8,
+            WriterPermits::new(4),
+        ));
+        dirs.registry
+            .set(Arc::downgrade(&indexes))
+            .expect("registry is set once");
+        dirs.arm(times);
+        (indexes, dirs)
+    }
+
+    /// Withdraw on each of the next `times` opens of the trigger space.
+    pub fn arm(&self, times: usize) {
+        self.remaining
+            .store(times, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn take_one(&self) -> bool {
+        let mut left = self.remaining.load(std::sync::atomic::Ordering::SeqCst);
+        while left > 0 {
+            match self.remaining.compare_exchange(
+                left,
+                left - 1,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(now) => left = now,
+            }
+        }
+        false
+    }
+
+    /// How many armed withdrawals have not fired.
+    pub fn remaining(&self) -> usize {
+        self.remaining.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl LexicalDirs for WithdrawDuringOpen {
+    fn dir(
+        &self,
+        space: SpaceAddress,
+        scope: LexicalScope,
+    ) -> Result<PathBuf, super::LexicalOpenError> {
+        self.inner.dir(space, scope)
+    }
+
+    fn generation(
+        &self,
+        space: SpaceAddress,
+    ) -> Result<Option<crate::LexicalGenerationIdentity>, super::LexicalOpenError> {
+        self.inner.generation(space)
+    }
+
+    fn admit(
+        &self,
+        space: SpaceAddress,
+        identity: crate::LexicalGenerationIdentity,
+        scope: LexicalScope,
+    ) -> Result<super::KeyedLexicalDirectory, super::LexicalOpenError> {
+        let fire = space == self.trigger && scope == LexicalScope::MemoryText && self.take_one();
+        if fire {
+            let withdrawn = self
+                .inner
+                .generation(self.withdrawn)?
+                .expect("fixture generation");
+            if let Some(indexes) = self.registry.get().and_then(std::sync::Weak::upgrade) {
+                indexes.withdraw_generation(self.withdrawn, withdrawn);
+            }
+        }
+        self.inner.admit(space, identity, scope)
+    }
+}
+
+/// A cold space opens on the first try while another space's generation is
+/// withdrawn during that open: a withdrawal refuses only opens of the
+/// generation it names.
+#[test]
+fn a_cold_open_succeeds_while_another_spaces_generation_is_withdrawn() {
+    let dir = TempDir::new().expect("tempdir");
+    let (indexes, dirs) = WithdrawDuringOpen::registry(dir.path(), space(1), space(2), 1);
+    let resident_two = indexes.get(space(2));
+    assert_eq!(dirs.remaining(), 1, "opening the other space fires nothing");
+    resident_two.expect("open two");
+
+    let one = indexes.get(space(1)).expect("cold open of one");
+    assert_eq!(dirs.remaining(), 0, "the withdrawal fired during the open");
+    assert_eq!(one.space, space(1));
+    assert!(indexes.is_resident(space(1)));
+    assert!(
+        !indexes.is_resident(space(2)),
+        "the withdrawn generation left the resident set"
+    );
+}
+
+/// An open whose own generation is withdrawn before it is inserted is
+/// refused as withdrawn, caches nothing, and the next open succeeds.
+#[test]
+fn an_open_racing_its_own_generations_withdrawal_is_refused_then_reopens() {
+    let dir = TempDir::new().expect("tempdir");
+    let (indexes, dirs) = WithdrawDuringOpen::registry(dir.path(), space(1), space(1), 1);
+    let refused = indexes.get(space(1));
+    assert!(
+        matches!(refused, Err(super::LexicalOpenError::Withdrawn { space: refused }) if refused == space(1)),
+        "{refused:?}"
+    );
+    assert!(!indexes.is_resident(space(1)));
+    assert_eq!(dirs.remaining(), 0);
+    let reopened = indexes.get(space(1)).expect("reopen after the withdrawal");
+    assert!(indexes.is_resident(space(1)));
+    assert!(indexes.owns(&reopened));
+}
+
+/// Concurrent opens of distinct cold spaces all succeed while generations of
+/// other spaces are withdrawn throughout.
+#[test]
+fn concurrent_cold_opens_survive_unrelated_withdrawals() {
+    let dir = TempDir::new().expect("tempdir");
+    let indexes = Arc::new(LexicalIndexes::new(
+        Arc::new(TestDirs::at(dir.path())),
+        64,
+        WriterPermits::new(4),
+    ));
+    let dirs = TestDirs::at(dir.path());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let withdrawer = {
+        let indexes = Arc::clone(&indexes);
+        let stop = Arc::clone(&stop);
+        let others: Vec<_> = (100..110)
+            .map(|raw| (space(raw), dirs.generation(space(raw)).unwrap().unwrap()))
+            .collect();
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for (other, identity) in &others {
+                    indexes.withdraw_generation(*other, *identity);
+                }
+            }
+        })
+    };
+    let openers: Vec<_> = (1..=16)
+        .map(|raw| {
+            let indexes = Arc::clone(&indexes);
+            std::thread::spawn(move || indexes.get(space(raw)).map(|lexical| lexical.space))
+        })
+        .collect();
+    for (raw, opener) in (1..=16).zip(openers) {
+        let opened = opener.join().expect("opener thread");
+        assert_eq!(opened.expect("first-try cold open"), space(raw));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    withdrawer.join().expect("withdrawer thread");
+}

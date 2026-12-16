@@ -25,8 +25,8 @@ use tantivy::{DocAddress, IndexReader, ReloadPolicy, Searcher, TantivyDocument, 
 use thiserror::Error;
 
 use super::{
-    BrainTokenizer, IndexHandle, LexicalFrontier, LexicalIndexes, LexicalScope, SpaceAddress,
-    SpaceLexical,
+    BrainTokenizer, IndexHandle, LexicalFrontier, LexicalIndexes, LexicalOpenError, LexicalScope,
+    SpaceAddress, SpaceLexical,
 };
 use crate::LexicalGenerationIdentity;
 
@@ -280,6 +280,10 @@ pub enum LexicalError {
     Timeout(u32),
     #[error("internal: {0}")]
     Internal(String),
+    /// The space's generation was withdrawn from readers on every attempt to
+    /// open it for this read. Nothing was read; the same read may be retried.
+    #[error("lexical index for space `{space}` was withdrawn on each of {attempts} opens")]
+    Withdrawn { space: SpaceAddress, attempts: u32 },
 }
 
 // ---------------------------------------------------------------------------
@@ -402,6 +406,13 @@ impl MemoryReader {
     }
 }
 
+/// How many times one read opens a space's index when each open is refused
+/// because that generation was withdrawn while it opened. A withdrawal
+/// completes before the refused open returns, so a reopen succeeds unless the
+/// same generation is withdrawn again; the bound keeps a read that races
+/// repeated withdrawals to a few synchronous opens.
+const WITHDRAWN_OPEN_ATTEMPTS: u32 = 3;
+
 /// Production `LexicalRetriever` implementation. Each space's readers are its
 /// own; rebuilding one space replaces only that space's bundle. A cached reader
 /// reloads only when that space's own commit generation has advanced,
@@ -436,15 +447,30 @@ impl TantivyLexicalRetriever {
     }
 
     /// The space's readers, or `None` when the space has no lexical index on
-    /// disk. A read never creates a space's index directories.
+    /// disk. A read never creates a space's index directories. An open refused
+    /// because its own generation was withdrawn meanwhile is reopened, at most
+    /// [`WITHDRAWN_OPEN_ATTEMPTS`] times in all, and then answers
+    /// [`LexicalError::Withdrawn`].
     fn readers_for(
         &self,
         space: SpaceAddress,
         expected: Option<LexicalGenerationIdentity>,
     ) -> Result<Option<Arc<SpaceReaders>>, LexicalError> {
-        let opened = match expected {
-            Some(identity) => self.indexes.get_existing_generation(space, identity),
-            None => self.indexes.get_existing(space),
+        let mut attempts = 1;
+        let opened = loop {
+            let opened = match expected {
+                Some(identity) => self.indexes.get_existing_generation(space, identity),
+                None => self.indexes.get_existing(space),
+            };
+            match opened {
+                Err(LexicalOpenError::Withdrawn { .. }) if attempts < WITHDRAWN_OPEN_ATTEMPTS => {
+                    attempts += 1;
+                }
+                Err(LexicalOpenError::Withdrawn { space }) => {
+                    return Err(LexicalError::Withdrawn { space, attempts });
+                }
+                opened => break opened,
+            }
         };
         let Some(lexical) = opened.map_err(|error| LexicalError::Internal(error.to_string()))?
         else {

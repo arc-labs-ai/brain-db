@@ -11,7 +11,8 @@ use brain_core::{
 use brain_index::tantivy_shard::retriever::LexicalDocumentKind;
 use brain_index::tantivy_shard::tokenizer::lexical_query_terms;
 use brain_index::{
-    LexicalFilters, LexicalGenerationIdentity, LexicalQuery, LexicalRetrieverConfig, SpaceAddress,
+    LexicalError, LexicalFilters, LexicalGenerationIdentity, LexicalQuery, LexicalRetrieverConfig,
+    SpaceAddress,
 };
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::embed_text::bound_embed_text;
@@ -208,6 +209,13 @@ impl StatementMatches {
 
 fn index_error(error: impl std::fmt::Display) -> ResidentSpaceRecordsError {
     ResidentSpaceRecordsError::SearchIndex(error.to_string())
+}
+
+fn lexical_error(error: LexicalError) -> ResidentSpaceRecordsError {
+    match error {
+        LexicalError::Withdrawn { .. } => ResidentSpaceRecordsError::SearchWithdrawn(error),
+        other => index_error(other),
+    }
 }
 
 struct MentionReads {
@@ -444,7 +452,7 @@ impl StatementScorer for LexicalStatementScorer<'_> {
                     ..LexicalRetrieverConfig::default()
                 },
             )
-            .map_err(index_error)?;
+            .map_err(lexical_error)?;
         query.check()?;
         Ok(candidates)
     }
@@ -492,7 +500,7 @@ impl StatementScorer for LexicalStatementScorer<'_> {
                     ..LexicalRetrieverConfig::default()
                 },
             )
-            .map_err(index_error)?;
+            .map_err(lexical_error)?;
         query.check()?;
         Ok(candidates
             .into_iter()

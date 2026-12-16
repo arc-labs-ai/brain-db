@@ -180,6 +180,10 @@ pub enum ResidentSpaceRecordsError {
     ZeroMemoryEdgeLimit,
     #[error("space search index: {0}")]
     SearchIndex(String),
+    /// The generation's lexical index was withdrawn from readers each time
+    /// this read opened it: the generation is draining. Nothing was read.
+    #[error("space search index: {0}")]
+    SearchWithdrawn(#[source] brain_index::LexicalError),
     #[error("lexical postings: {0}")]
     LexicalPostings(#[from] LexicalPostingsError),
     #[error("space statistics: {0}")]
@@ -194,8 +198,10 @@ pub enum ResidentSpaceRecordsError {
 
 impl ResidentSpaceRecordsError {
     /// The generation refused admission because its read lane is full, its
-    /// writer is held or it is draining. Nothing was read or written; the
-    /// same request can be admitted once a held permit is released.
+    /// writer is held or it is draining, or its lexical index was withdrawn
+    /// while this read opened it. Nothing was read or written; the same
+    /// request can be admitted once a held permit is released or the
+    /// generation is reopened.
     #[must_use]
     pub fn is_admission_busy(&self) -> bool {
         matches!(
@@ -204,7 +210,7 @@ impl ResidentSpaceRecordsError {
                 SpaceAccessError::ReadersAtCapacity
                     | SpaceAccessError::WriterHeld
                     | SpaceAccessError::Draining
-            )
+            ) | Self::SearchWithdrawn(_)
         )
     }
 }
@@ -2739,5 +2745,23 @@ mod access_tests {
         ] {
             assert!(!refused.is_admission_busy(), "{refused}");
         }
+    }
+
+    /// A read whose lexical index was withdrawn on every open is retryable
+    /// backpressure; any other search-index failure is not.
+    #[test]
+    fn a_search_withdrawn_on_every_open_is_retryable_admission_backpressure() {
+        let space = brain_index::SpaceAddress::new(
+            brain_core::NamespaceId::from(1),
+            brain_core::SpaceId::from([3u8; 16]),
+        );
+        let withdrawn =
+            ResidentSpaceRecordsError::SearchWithdrawn(brain_index::LexicalError::Withdrawn {
+                space,
+                attempts: 3,
+            });
+        assert!(withdrawn.is_admission_busy(), "{withdrawn}");
+        let failed = ResidentSpaceRecordsError::SearchIndex("search: corrupt segment".into());
+        assert!(!failed.is_admission_busy(), "{failed}");
     }
 }

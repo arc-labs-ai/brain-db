@@ -358,6 +358,7 @@ fn covered_memory_hits(
         Err(LexicalError::QueryParseFailed(_)) => return Ok(Err(Fallback::QueryRejected)),
         Err(LexicalError::Timeout(_)) => return Ok(Err(Fallback::SearchTimedOut)),
         Err(LexicalError::Internal(_)) => return Ok(Err(Fallback::SearchFailed)),
+        Err(LexicalError::Withdrawn { .. }) => return Ok(Err(Fallback::NoReader)),
     };
     let Some(frontier) = frontier else {
         return Ok(Err(Fallback::UnprovenFrontier));

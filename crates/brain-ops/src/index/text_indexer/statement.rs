@@ -628,12 +628,7 @@ async fn flush_space(
         Some(_) => {}
     }
 
-    let open = match writers
-        .checkout(space, |handle| {
-            StatementFields::resolve(handle).map_err(|error| error.to_string())
-        })
-        .await
-    {
+    let open = match checkout(writers, space).await {
         super::Checkout::Quiesced => {
             if let Some(ops) = pending.get_mut(&space) {
                 ops.retain(|op| {
@@ -660,7 +655,19 @@ async fn flush_space(
             );
             return true;
         }
-        super::Checkout::Failed(message) => {
+        super::Checkout::Failed(error @ super::writers::CheckoutError::Withdrawn(_)) => {
+            tracing::debug!(
+                target: "brain_ops::text_indexer",
+                namespace = space.namespace().raw(),
+                space = %space.space().0,
+                attempts = WITHDRAWN_CHECKOUT_ATTEMPTS,
+                %error,
+                "statement text writer checkout withdrawn; batch remains pending",
+            );
+            return true;
+        }
+        super::Checkout::Failed(error) => {
+            let message = error.to_string();
             if let Some(ops) = pending.remove(&space) {
                 *pending_total = pending_total.saturating_sub(ops.len());
                 for op in ops {
@@ -691,6 +698,40 @@ async fn flush_space(
     }
     writers.give_back(space, open);
     true
+}
+
+/// How many times one flush checks out a space's writer when each open is
+/// refused because that space's generation was withdrawn while it opened. A
+/// withdrawal completes before the refused open returns, so a second checkout
+/// succeeds unless the same generation is withdrawn again; past the bound the
+/// batch stays pending for the next flush.
+#[cfg(target_os = "linux")]
+const WITHDRAWN_CHECKOUT_ATTEMPTS: u32 = 3;
+
+/// Check out the space's statement writer, checking out again when the open
+/// raced a withdrawal of the space's own generation.
+#[cfg(target_os = "linux")]
+async fn checkout(
+    writers: &mut super::SpaceWriters<StatementFields>,
+    space: brain_index::SpaceAddress,
+) -> super::Checkout<StatementFields, super::writers::CheckoutError> {
+    let mut attempts = 1;
+    loop {
+        let checkout = writers
+            .checkout(space, |handle| {
+                StatementFields::resolve(handle)
+                    .map_err(|error| super::writers::CheckoutError::Schema(Box::new(error)))
+            })
+            .await;
+        match checkout {
+            super::Checkout::Failed(super::writers::CheckoutError::Withdrawn(_))
+                if attempts < WITHDRAWN_CHECKOUT_ATTEMPTS =>
+            {
+                attempts += 1;
+            }
+            checkout => return checkout,
+        }
+    }
 }
 
 /// Flush every space that has pending ops. Returns `false` on the first

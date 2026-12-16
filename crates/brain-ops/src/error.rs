@@ -854,16 +854,25 @@ mod tests {
         assert!(protocol.category().is_retryable());
     }
 
-    /// A full or draining generation answers Overloaded, which the wire
+    /// A full or draining generation, or one whose lexical index was
+    /// withdrawn on every open of a read, answers Overloaded, which the wire
     /// sends with a retry hint; any other records refusal keeps its own code.
     #[test]
     fn space_admission_refusal_is_backpressure() {
         use brain_planner::executor::SpaceAccessError;
 
+        let withdrawn = brain_index::LexicalError::Withdrawn {
+            space: brain_index::SpaceAddress::new(
+                brain_core::NamespaceId::from(1),
+                brain_core::SpaceId::from([3u8; 16]),
+            ),
+            attempts: 3,
+        };
         for busy in [
             ResidentSpaceRecordsError::Access(SpaceAccessError::ReadersAtCapacity),
             ResidentSpaceRecordsError::Access(SpaceAccessError::WriterHeld),
             ResidentSpaceRecordsError::Access(SpaceAccessError::Draining),
+            ResidentSpaceRecordsError::SearchWithdrawn(withdrawn),
         ] {
             let error = OpError::space_records(busy, OpError::RecallRecords);
             assert!(
