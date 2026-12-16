@@ -46,7 +46,9 @@ use crate::entity::ops::{
 };
 use crate::entity::types::entity_type_lookup;
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
-use crate::relation::ops::{relation_create_with_supersession, RelationOpError};
+use crate::relation::ops::{
+    relation_create_with_supersession, RelationOpError, RelationPredecessor,
+};
 use crate::relation::types::{
     relation_type_space_declared, relation_type_system_declared, RelationTypeOpError,
 };
@@ -57,8 +59,12 @@ use crate::space_assertion::{self, AssertionProjection, AssertionTableError, Spa
 use crate::space_edit::{EntitySpelling, ENTITY_SPELLINGS_MAX, ENTITY_SPELLING_MAX_BYTES};
 use crate::space_encode_receipt::DerivationSummary;
 use crate::space_entity_vectors::entity_embed_enqueue;
-use crate::space_forget_cascade::{AssertionMentionWrites, AssertionProjectionSource};
-use crate::space_history::{append_history, HistoryChange, HistoryEvent, HistoryStoreError};
+use crate::space_forget_cascade::{
+    AssertionMentionWrites, AssertionProjectionSource, RelationWithdrawal, StatementWithdrawal,
+};
+use crate::space_history::{
+    append_history, HistoryChange, HistoryEvent, HistoryEvidence, HistoryStoreError,
+};
 use crate::space_related::{set_related_membership, RelatedAnchor, RelatedIndexError};
 use crate::space_schema::{
     SchemaRebuildError, SchemaRebuildState, SchemaRebuildTicket, SchemaTicketOutcome,
@@ -2089,8 +2095,16 @@ fn confidence_strength(confidence: f32) -> u32 {
 }
 
 /// Records the history and related-memory membership of what an assertion set
-/// published for `memory`: each fact statement, each relation and each
-/// mentioned entity joins the memory's log and its related groups.
+/// changed for `memory`, net of the source's previous set:
+/// - a fact statement the memory newly evidences is added, and one its
+///   previous set alone kept live is retracted;
+/// - a relation the memory newly evidences is added; one it no longer
+///   evidences is tombstoned when it held the last evidence, otherwise loses
+///   the memory's evidence, and the memory leaves its related group;
+/// - each mentioned entity joins the memory's related groups, and an entity
+///   the memory no longer mentions leaves them.
+///
+/// A fact or relation both sets publish under one id is unchanged.
 fn record_published_assertions(
     txn: &StatementWriteTransaction,
     scope: RowScope,
@@ -2098,15 +2112,37 @@ fn record_published_assertions(
     rows: &GraphRows,
     history: &mut DerivationHistory,
 ) -> Result<(), SpaceDerivationError> {
+    let previous = &rows.previous;
+    let published_facts: HashSet<StatementId> = rows.statements.iter().copied().collect();
+    let published_relations: HashSet<RelationId> = rows.relations.iter().copied().collect();
     let statements = txn.open_statement_rows()?;
-    let mut seen = HashSet::with_capacity(rows.statements.len());
-    for id in rows.statements.iter().filter(|id| seen.insert(**id)) {
+    let is_fact = |id: StatementId| -> Result<bool, SpaceDerivationError> {
         let Some(row) = statements.get(&id.to_bytes())? else {
-            continue;
+            return Ok(false);
         };
         let statement = crate::tables::statement::statement_from_metadata(&row.value())
             .ok_or(StatementOpError::DecodeFailed)?;
-        if statement.kind == StatementKind::Fact {
+        Ok(statement.kind == StatementKind::Fact)
+    };
+    let mut cited_before = HashSet::with_capacity(previous.facts.len());
+    for (id, withdrawal) in &previous.facts {
+        if matches!(withdrawal, StatementWithdrawal::Untouched) {
+            continue;
+        }
+        cited_before.insert(*id);
+        if let StatementWithdrawal::Retired(before) = withdrawal {
+            if !published_facts.contains(id) && is_fact(*id)? {
+                history.record(
+                    memory,
+                    HistoryChange::FactRetracted(Arc::new(before.clone())),
+                    Some(memory),
+                );
+            }
+        }
+    }
+    let mut seen = HashSet::with_capacity(rows.statements.len());
+    for &id in &rows.statements {
+        if seen.insert(id) && !cited_before.contains(&id) && is_fact(id)? {
             history.record(
                 memory,
                 HistoryChange::FactAdded(id.to_bytes()),
@@ -2115,6 +2151,50 @@ fn record_published_assertions(
         }
     }
     drop(statements);
+    let mut evidenced_before = HashSet::with_capacity(previous.relations.len());
+    for withdrawal in &previous.relations {
+        let (before, change) = match withdrawal {
+            RelationWithdrawal::Tombstoned(before) => {
+                (before, HistoryChange::RelationTombstoned(*before))
+            }
+            RelationWithdrawal::EvidenceDropped(before) => (
+                before,
+                HistoryChange::EvidenceDropped(HistoryEvidence::Relation {
+                    before: *before,
+                    evidence: memory,
+                }),
+            ),
+        };
+        let id = RelationId::from_bytes(before.id);
+        evidenced_before.insert(id);
+        if published_relations.contains(&id) {
+            continue;
+        }
+        history.record(memory, change, Some(memory));
+        set_related_membership(
+            txn,
+            scope,
+            RelatedAnchor::Relation(u128::from_be_bytes(before.id)),
+            memory,
+            None,
+        )
+        .map_err(related_error)?;
+    }
+    let mentioned: HashSet<EntityId> = rows.entities.iter().copied().collect();
+    for entity in previous
+        .entities
+        .iter()
+        .filter(|entity| !mentioned.contains(entity))
+    {
+        set_related_membership(
+            txn,
+            scope,
+            RelatedAnchor::Entity(u128::from_be_bytes(entity.to_bytes())),
+            memory,
+            None,
+        )
+        .map_err(related_error)?;
+    }
     for entity in &rows.entities {
         set_related_membership(
             txn,
@@ -2132,11 +2212,13 @@ fn record_published_assertions(
             .ok_or(RelationOpError::NotFound(*relation))?
             .value()
             .confidence;
-        history.record(
-            memory,
-            HistoryChange::RelationAdded(relation.to_bytes()),
-            Some(memory),
-        );
+        if !evidenced_before.contains(relation) {
+            history.record(
+                memory,
+                HistoryChange::RelationAdded(relation.to_bytes()),
+                Some(memory),
+            );
+        }
         set_related_membership(
             txn,
             scope,
@@ -2145,6 +2227,26 @@ fn record_published_assertions(
             Some(confidence_strength(confidence)),
         )
         .map_err(related_error)?;
+    }
+    Ok(())
+}
+
+/// Records a relation `predecessor` superseded by a new one: each memory that
+/// evidenced it logs the supersession and leaves the relation's related group.
+fn record_relation_supersession(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    predecessor: RelationPredecessor,
+    history: &mut DerivationHistory,
+) -> Result<(), SpaceDerivationError> {
+    let (before, evidence) = predecessor.into_parts();
+    let anchor = RelatedAnchor::Relation(u128::from_be_bytes(before.id));
+    let mut seen = HashSet::new();
+    for memory in evidence.into_iter().map(MemoryId::from_be_bytes) {
+        if seen.insert(memory) {
+            history.record(memory, HistoryChange::RelationSuperseded(before), None);
+            set_related_membership(txn, scope, anchor, memory, None).map_err(related_error)?;
+        }
     }
     Ok(())
 }
@@ -2842,6 +2944,7 @@ pub fn read_failed_derivation_lsn(
 #[derive(Default)]
 struct GraphRows {
     history: DerivationHistory,
+    previous: PreviousProjection,
     statements: Vec<StatementId>,
     entities: Vec<EntityId>,
     relations: Vec<RelationId>,
@@ -2849,6 +2952,15 @@ struct GraphRows {
     documents: Vec<SpaceStatementDocument>,
     counts: DerivedCounts,
     search_documents: Vec<DerivedSearchDocument>,
+}
+
+/// What a re-derivation withdrew from its source's previous assertion set,
+/// held until the new set is published so history records the net change.
+#[derive(Default)]
+struct PreviousProjection {
+    facts: Vec<(StatementId, StatementWithdrawal)>,
+    relations: Vec<RelationWithdrawal>,
+    entities: Vec<EntityId>,
 }
 
 fn apply_graph(
@@ -2994,20 +3106,7 @@ fn apply_graph(
                 at,
             )?;
             if let (true, Some(predecessor)) = (commit, predecessor) {
-                let (before, evidence) = predecessor.into_parts();
-                let anchor = RelatedAnchor::Relation(u128::from_be_bytes(before.id));
-                let mut seen = HashSet::new();
-                for memory in evidence.into_iter().map(MemoryId::from_be_bytes) {
-                    if seen.insert(memory) {
-                        rows.history.record(
-                            memory,
-                            HistoryChange::RelationSuperseded(before),
-                            None,
-                        );
-                        set_related_membership(txn, scope, anchor, memory, None)
-                            .map_err(related_error)?;
-                    }
-                }
+                record_relation_supersession(txn, scope, predecessor, &mut rows.history)?;
             }
             if commit {
                 for &memory in &relation.evidence {
@@ -3179,15 +3278,20 @@ fn apply_prepared_assertion_set(
                 keys,
             )?;
             for &fact in document.facts() {
-                if facts.insert(fact)
-                    && projections.withdraw_statement(txn, fact, ASSERTION_WRITER, at)?
-                {
+                if !facts.insert(fact) {
+                    continue;
+                }
+                let withdrawal = projections.withdraw_statement(txn, fact, ASSERTION_WRITER, at)?;
+                if matches!(withdrawal, StatementWithdrawal::Retired(_)) {
                     rows.retracted.push(fact);
                     rows.counts.retracted += 1;
                 }
+                rows.previous.facts.push((fact, withdrawal));
             }
         }
-        projections.withdraw(txn, at)?;
+        let withdrawal = projections.withdraw(txn, at)?;
+        rows.previous.relations = withdrawal.relations;
+        rows.previous.entities = withdrawal.entities;
     }
     let mut ownership = AssertionMentionWrites::new(projections);
     let mut entities = HashSet::new();
@@ -3453,7 +3557,7 @@ fn apply_prepared_assertion_set(
                 Some(subject) => RelationAttribution::Subject { subject, keys },
                 None => RelationAttribution::Unattributed,
             };
-            let (relation, _) = relation_create_with_supersession(
+            let (relation, predecessor) = relation_create_with_supersession(
                 txn,
                 scope,
                 &attribution,
@@ -3461,6 +3565,9 @@ fn apply_prepared_assertion_set(
                 &relation,
                 at,
             )?;
+            if let Some(predecessor) = predecessor {
+                record_relation_supersession(txn, scope, predecessor, &mut rows.history)?;
+            }
             projections.record_relation(txn, id, relation)?;
             AssertionProjection::Relation(relation).record(txn, memory, posting_time, at)?;
             rows.relations.push(relation);

@@ -34,8 +34,8 @@ use std::collections::{btree_map::Entry, BTreeMap};
 use crate::StatementWriteTransaction;
 use brain_core::truth::WriterChannel;
 use brain_core::{
-    EdgeKindRef, EntityId, EvidenceOverflowId, EvidenceRef, MemoryId, NodeRef, RelationId,
-    RelationTypeId, StatementId, TombstoneReason,
+    EdgeKindRef, EntityId, EvidenceEntry, EvidenceOverflowId, EvidenceRef, MemoryId, NodeRef,
+    RelationId, RelationTypeId, StatementId, TombstoneReason,
 };
 use redb::{MultimapTableDefinition, ReadableTable, WriteTransaction};
 
@@ -48,10 +48,11 @@ use crate::entity::lifecycle::{entity_archive_memory, entity_forget_revert};
 use crate::entity::ops::EntityOpError;
 use crate::evidence_reclaim::{read_statement_evidence_entries_w, rescore_after_evidence_removal};
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
-use crate::relation::ops::relation_tombstone;
+use crate::relation::ops::{relation_before_image, relation_tombstone};
 use crate::space_derivation::{
     outstanding_extraction_write, SpaceDerivationCorruption, SpaceDerivationError,
 };
+use crate::space_history::{HistoryRelation, HistoryStatement};
 use crate::space_schema::{SchemaRebuildError, SchemaRebuildState};
 use crate::space_settlement::SettlementError;
 use crate::space_stats::GraphRowTable;
@@ -80,6 +81,33 @@ const ASSERTION_MENTION_EDGES: MultimapTableDefinition<AssertionForgetUndoKey, [
     MultimapTableDefinition::new("__space_assertion_mention_edges");
 const ASSERTION_RELATION_EVIDENCE: MultimapTableDefinition<AssertionForgetUndoKey, [u8; 16]> =
     MultimapTableDefinition::new("__space_assertion_relation_evidence");
+
+/// What withdrawing one source's evidence did to a statement.
+pub enum StatementWithdrawal {
+    /// The statement held no live evidence of the source, so nothing a reader
+    /// sees changed.
+    Untouched,
+    /// The source was the live statement's last evidence: it is retired.
+    Retired(HistoryStatement),
+    /// Other evidence keeps the statement live without the source's entry.
+    EvidenceDropped,
+}
+
+/// What withdrawing one source's evidence did to a relation it evidenced.
+pub enum RelationWithdrawal {
+    /// The source was the relation's last evidence: it is tombstoned.
+    Tombstoned(HistoryRelation),
+    /// Other evidence keeps the relation without the source.
+    EvidenceDropped(HistoryRelation),
+}
+
+/// The projections a source's previous assertion set no longer holds.
+pub struct AssertionWithdrawal {
+    /// Each relation the source evidenced, as it was before the withdrawal.
+    pub relations: Vec<RelationWithdrawal>,
+    /// Each entity the source mentioned.
+    pub entities: Vec<EntityId>,
+}
 
 /// Effects added by the active assertion set of one source.
 #[derive(Clone, Copy)]
@@ -144,31 +172,47 @@ impl AssertionProjectionSource {
         Ok(())
     }
 
+    /// Remove the source's evidence entry written by `writer` from the
+    /// statement, retiring the statement when no evidence remains.
     pub fn withdraw_statement(
         self,
         txn: &StatementWriteTransaction,
         id: StatementId,
         writer: WriterChannel,
         at: u64,
-    ) -> Result<bool, SpaceDerivationError> {
+    ) -> Result<StatementWithdrawal, SpaceDerivationError> {
         let mut statements = txn.open_statement_rows_mut()?;
         let Some(mut row) = statements.get(id.to_bytes())?.map(|row| row.value()) else {
-            return Ok(false);
+            return Ok(StatementWithdrawal::Untouched);
         };
         if row.scope() != self.scope {
             return Err(SpaceDerivationCorruption::WrongOwner.into());
         }
-        let mut evidence = read_statement_evidence_entries_w(txn, &row)?;
-        let count = evidence.len();
-        evidence.retain(|entry| entry.key() != (writer.source_group(), self.memory));
-        if evidence.len() == count {
-            return Ok(false);
+        let cited = |entry: &EvidenceEntry| entry.key() == (writer.source_group(), self.memory);
+        let (withdrawn, evidence): (Vec<_>, Vec<_>) = read_statement_evidence_entries_w(txn, &row)?
+            .into_iter()
+            .partition(cited);
+        if withdrawn.is_empty() {
+            return Ok(StatementWithdrawal::Untouched);
         }
+        let live = !row.is_tombstoned();
         if evidence.is_empty() {
+            let before = HistoryStatement {
+                id: row.statement_id_bytes,
+                confidence: row.confidence,
+                valid_from: row.valid_from_unix_nanos,
+                valid_to: row.valid_to_unix_nanos,
+                superseded_by: row.superseded_by_bytes,
+                tombstoned_at: row.tombstoned_at_unix_nanos,
+                evidence: withdrawn,
+            };
             drop(statements);
-            let retired = !row.is_tombstoned();
             statement_tombstone(txn, id, TombstoneReason::ExtractorRetraction, at)?;
-            return Ok(retired);
+            return Ok(if live {
+                StatementWithdrawal::Retired(before)
+            } else {
+                StatementWithdrawal::Untouched
+            });
         }
         if !evidence.iter().any(|entry| entry.memory_id == self.memory) {
             row.remove_canonical_citations(self.memory);
@@ -203,14 +247,24 @@ impl AssertionProjectionSource {
         statements.put_graph_row(&id.to_bytes(), &row)?;
         drop(statements);
         rescored.finish(txn)?;
-        Ok(false)
+        Ok(if live {
+            StatementWithdrawal::EvidenceDropped
+        } else {
+            StatementWithdrawal::Untouched
+        })
     }
 
+    /// Remove the source's mention citations, its mention edges and its
+    /// evidence on the relations it evidenced.
     pub fn withdraw(
         self,
         txn: &StatementWriteTransaction,
         at: u64,
-    ) -> Result<(), SpaceDerivationError> {
+    ) -> Result<AssertionWithdrawal, SpaceDerivationError> {
+        let mut withdrawal = AssertionWithdrawal {
+            relations: Vec::new(),
+            entities: Vec::new(),
+        };
         let key = self.key();
         let identity = crate::entity::mention_records_identity(txn, self.scope)
             .map_err(EntityOpError::from)?;
@@ -229,6 +283,7 @@ impl AssertionProjectionSource {
                 .remove_all(key)?
             {
                 let entity = EntityId::from_bytes(entry?.value());
+                withdrawal.entities.push(entity);
                 if !self.citations(txn, entity)?.is_empty() {
                     continue;
                 }
@@ -246,9 +301,11 @@ impl AssertionProjectionSource {
             .open_multimap_table(ASSERTION_RELATION_EVIDENCE)?
             .remove_all(key)?
         {
-            self.withdraw_relation(txn, entry?.value(), at)?;
+            if let Some(relation) = self.withdraw_relation(txn, entry?.value(), at)? {
+                withdrawal.relations.push(relation);
+            }
         }
-        Ok(())
+        Ok(withdrawal)
     }
 
     fn withdraw_relation(
@@ -256,19 +313,21 @@ impl AssertionProjectionSource {
         txn: &WriteTransaction,
         id: [u8; 16],
         at: u64,
-    ) -> Result<(), SpaceDerivationError> {
+    ) -> Result<Option<RelationWithdrawal>, SpaceDerivationError> {
         let (ns, space, memory) = self.key();
         let mut relations = txn.open_table(RELATION_METADATA_TABLE)?;
         let Some(mut row) = relations.get(id)?.map(|row| row.value()) else {
-            return Ok(());
+            return Ok(None);
         };
         if row.scope() != self.scope {
             return Err(SpaceDerivationCorruption::WrongOwner.into());
         }
+        let image = relation_before_image(RelationId::from_bytes(id), &row)?;
+        let live = !row.is_tombstoned();
         let before = row.evidence_inline.len();
         row.evidence_inline.retain(|source| *source != memory);
         if row.evidence_inline.len() == before {
-            return Ok(());
+            return Ok(None);
         }
         txn.open_table(RELATION_BY_EVIDENCE_TABLE)?
             .remove((ns, space, memory, id))?;
@@ -300,8 +359,9 @@ impl AssertionProjectionSource {
                 )?;
             }
             relation_tombstone(txn, RelationId::from_bytes(id), at)?;
+            return Ok(live.then_some(RelationWithdrawal::Tombstoned(image)));
         }
-        Ok(())
+        Ok(live.then_some(RelationWithdrawal::EvidenceDropped(image)))
     }
 
     fn discard_ownership(self, txn: &WriteTransaction) -> Result<(), SpaceForgetCascadeError> {

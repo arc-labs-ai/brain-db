@@ -2190,7 +2190,8 @@ impl ResidentSpaceUse {
             inputs.read_at_unix_nanos,
         )
         .with_overlay(inputs.overlay.as_ref())
-        .with_graph(inputs.graph_enabled);
+        .with_graph(inputs.graph_enabled)
+        .with_restorable_tombstones(inputs.restorable_tombstones && inputs.eligibility.is_some());
         Ok(Some(self.recall_read(snapshot, policy)?))
     }
 

@@ -59,15 +59,17 @@ async fn memories_recall_filters_before_rank_cutoff() {
 
     let mut target_events = Subscription::open(&server, SPACE).await;
     let mut sibling_events = Subscription::open(&server, SIBLING).await;
-    let text = "Alice catalogued one inventory entry alongside the other records.";
-    let foreign_text = "Alice catalogued the inventory in another space.";
+    // The fact quotes only the clause naming A. Alice, so no statement of the
+    // survivor matches the cue and only its memory text ranks for it.
+    let text = "A. Alice reviewed the other records; one inventory entry was catalogued.";
+    let foreign_text = "A. Alice catalogued the inventory in another space.";
     support_occurrence::script(
         &script,
         text,
         vec![support_occurrence::fact(
-            text,
-            "Alice",
-            "one inventory entry",
+            "A. Alice reviewed the other records",
+            "A. Alice",
+            "the other records",
         )],
     );
     support_occurrence::script(
@@ -75,7 +77,7 @@ async fn memories_recall_filters_before_rank_cutoff() {
         foreign_text,
         vec![support_occurrence::fact(
             foreign_text,
-            "Alice",
+            "A. Alice",
             "the inventory",
         )],
     );
@@ -83,10 +85,10 @@ async fn memories_recall_filters_before_rank_cutoff() {
     let foreign = encode_recall_fixture(&mut client, SIBLING, "archivist", foreign_text).await;
     target_events.wait_for_extraction(&[survivor]).await;
     sibling_events.wait_for_extraction(&[foreign]).await;
-    let entity = support_occurrence::entity(&mut client, SPACE, "Alice")
+    let entity = support_occurrence::entity(&mut client, SPACE, "A. Alice")
         .await
         .to_bytes();
-    let (foreign_entity, _) = client.extracted_entity(SIBLING, "Alice").await;
+    let (foreign_entity, _) = client.extracted_entity(SIBLING, "A. Alice").await;
     support_occurrence::script(&script, "inventory", Vec::new());
     let nearest = encode_recall_fixture(&mut client, SPACE, "editor", "inventory").await;
     for number in 0..7 {
@@ -235,26 +237,29 @@ async fn inspect_fixture(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_inspect_caps_sections_and_honors_as_of() {
     let data = tempfile::tempdir().expect("isolated storage");
-    let provider = support_extraction_provider::Provider::start(false, true).await;
-    let server = support_harness::start_with_real_keystore_and_provider(
+    let provider = support_compose::composer().await;
+    let server = support_compose::start(
         data.path(),
+        SPACE.namespace,
+        &provider,
         support_harness::KeywordDispatcher::new(&[("cedar", 0)], [0x35; 16]),
-        support_harness::ProviderKey {
-            namespace: SPACE.namespace,
-            provider: "openai",
-            base_url: &provider.base_url,
-            model: "fixture-chat",
-            api_key: "sk-fixture-inspect",
-        },
+        |spawn| spawn,
     )
     .await;
     let mut client = Client::connect(&server, &[SPACE.namespace]).await;
     client.create_space(SPACE, SUBJECT).await;
+    support_derived::declare_schema(
+        &server,
+        SPACE,
+        SUBJECT,
+        &support_compose::schema(SPACE.namespace),
+    )
+    .await;
     let mut events = Subscription::open(&server, SPACE).await;
     let source = "Cedar maple Cedar";
     let memory = encode_recall_fixture(&mut client, SPACE, "archivist", source).await;
     let fact_memory = client
-        .encode(SPACE, SUBJECT, support_extraction_provider::TURN)
+        .encode(SPACE, SUBJECT, "A. Johnson thanked B. Smith.")
         .await
         .memory_id;
     events.wait_for_extraction(&[fact_memory]).await;

@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+mod support_compose;
 mod support_derived;
 #[allow(dead_code, unused_imports)]
 mod support_extraction_provider;
@@ -23,6 +24,9 @@ const HOME: Space = Space::new("test", "lifecycle-home");
 const FOREIGN: Space = Space::new("test", "lifecycle-foreign");
 const OWNER: &str = "owner";
 const DEADLINE: Duration = Duration::from_secs(60);
+/// A fact between two detected people: it composes into a statement and a
+/// `brain:related_to` relation under the space's declared names schema.
+const FACT_TEXT: &str = "A. Johnson thanked B. Smith.";
 
 fn caller(space: Space) -> Option<ActAs> {
     space.act_as(OWNER)
@@ -835,16 +839,34 @@ async fn memories_lifecycle_restore_refusals_leave_tombstone_and_history_unchang
     server.stop().await;
 }
 
-fn extraction_provider<'a>(
-    provider: &'a support_extraction_provider::Provider,
-) -> support_harness::ProviderKey<'a> {
-    support_harness::ProviderKey {
-        namespace: HOME.namespace,
-        provider: "openai",
-        base_url: &provider.base_url,
-        model: "fixture-chat",
-        api_key: "sk-fixture-lifecycle",
-    }
+/// Boot on the deployment's real key material with `provider` composing for
+/// the home namespace and initials-form names detected.
+async fn start_composing(
+    data: &std::path::Path,
+    provider: &support_extraction_provider::Provider,
+) -> Server {
+    support_compose::start(
+        data,
+        HOME.namespace,
+        provider,
+        support_harness::stub_dispatcher(),
+        |spawn| spawn,
+    )
+    .await
+}
+
+/// Create both spaces and declare the names schema the composed facts
+/// resolve under in the home space.
+async fn create_composing_spaces(server: &Server) -> Client {
+    let client = create_spaces(server).await;
+    support_derived::declare_schema(
+        server,
+        HOME,
+        OWNER,
+        &support_compose::names_schema(HOME.namespace),
+    )
+    .await;
+    client
 }
 
 async fn wait_extraction(
@@ -923,16 +945,9 @@ async fn memories_lifecycle_failed_extraction_retries_and_adds_record_time_relat
         Some(serde_json::json!({"version": 1, "records": false}))
     })
     .await;
-    let server = support_harness::start_with_real_keystore_and_provider(
-        data.path(),
-        support_harness::stub_dispatcher(),
-        extraction_provider(&provider),
-    )
-    .await;
-    let mut client = create_spaces(&server).await;
-    let encoded = client
-        .encode(HOME, OWNER, support_extraction_provider::TURN)
-        .await;
+    let server = start_composing(data.path(), &provider).await;
+    let mut client = create_composing_spaces(&server).await;
+    let encoded = client.encode(HOME, OWNER, FACT_TEXT).await;
     let id = encoded.memory_id;
     wait_extraction(
         &mut client,
@@ -961,13 +976,8 @@ async fn memories_lifecycle_failed_extraction_retries_and_adds_record_time_relat
     server.stop().await;
     drop(provider);
 
-    let provider = support_extraction_provider::Provider::start(false, true).await;
-    let server = support_harness::start_with_real_keystore_and_provider(
-        data.path(),
-        support_harness::stub_dispatcher(),
-        extraction_provider(&provider),
-    )
-    .await;
+    let provider = support_compose::composer().await;
+    let server = start_composing(data.path(), &provider).await;
     let mut client = Client::connect(&server, &[HOME.namespace]).await;
     let mut subscriber = Peer::connect(&server, bits::RECALL).await;
     subscriber.subscribe(id, None).await;
@@ -1008,10 +1018,8 @@ async fn memories_lifecycle_skipped_extraction_requeues() {
 
     let data = tempfile::tempdir().unwrap();
     let server = support_harness::start_with_real_keystore_drain_disabled(data.path()).await;
-    let mut client = create_spaces(&server).await;
-    let encoded = client
-        .encode(HOME, OWNER, support_extraction_provider::TURN)
-        .await;
+    let mut client = create_composing_spaces(&server).await;
+    let encoded = client.encode(HOME, OWNER, FACT_TEXT).await;
     drop(client);
     server.stop().await;
 
@@ -1040,13 +1048,8 @@ async fn memories_lifecycle_skipped_extraction_requeues() {
     txn.commit().expect("commit skipped fixture");
     drop(db);
 
-    let provider = support_extraction_provider::Provider::start(false, true).await;
-    let server = support_harness::start_with_real_keystore_and_provider(
-        data.path(),
-        support_harness::stub_dispatcher(),
-        extraction_provider(&provider),
-    )
-    .await;
+    let provider = support_compose::composer().await;
+    let server = start_composing(data.path(), &provider).await;
     let mut client = Client::connect(&server, &[HOME.namespace]).await;
     wait_extraction(
         &mut client,

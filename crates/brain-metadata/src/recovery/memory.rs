@@ -1948,9 +1948,29 @@ impl PublishedSpaceRecords {
     ) -> Result<SpaceEncodeReceipt, MetadataSinkError> {
         let txn = db.write_txn().map_err(transient)?;
         self.require_encode_owner(db, &txn, namespace, active)?;
-        let receipt = self.write_space_encode(db, &txn, namespace, lsn, record, keys, lexical)?;
+        let receipt =
+            self.write_space_encode_stored(db, &txn, namespace, lsn, record, keys, lexical)?;
+        txn.commit().map_err(transient)?;
+        Ok(receipt)
+    }
+
+    /// Writes a synced ENCODE as [`Self::write_space_encode`] does and records
+    /// the memory's `Stored` history entry at the record's LSN in the same
+    /// transaction. A repeat of an already-written ENCODE records nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_space_encode_stored(
+        &self,
+        db: &MetadataDb,
+        txn: &redb::WriteTransaction,
+        namespace: NamespaceId,
+        lsn: Lsn,
+        record: &SpaceEncodePayload,
+        keys: &dyn SubjectDataKeys,
+        lexical: Option<&LexicalIndexing<'_>>,
+    ) -> Result<SpaceEncodeReceipt, MetadataSinkError> {
+        let receipt = self.write_space_encode(db, txn, namespace, lsn, record, keys, lexical)?;
         append_history(
-            &txn,
+            txn,
             receipt.memory_id(),
             receipt.ingested_at(),
             lsn.raw(),
@@ -1958,7 +1978,6 @@ impl PublishedSpaceRecords {
             db.history_retention(),
         )
         .map_err(history_replay_error)?;
-        txn.commit().map_err(transient)?;
         Ok(receipt)
     }
 
@@ -2328,7 +2347,6 @@ impl PublishedSpaceRecords {
                             member.timestamp_ns(),
                             payload,
                             true,
-                            keys.zip(lexical),
                         )?;
                         refile_session_memory(&txn, payload.memory_id).map_err(transient)?;
                         if restored {
@@ -3749,7 +3767,8 @@ impl MetadataDb {
         Ok(false)
     }
 
-    /// Re-activate a soft-forgotten memory owned by the record's scope.
+    /// Re-activate a soft-forgotten memory owned by the record's scope and
+    /// return the lexical postings its soft FORGET archived to the corpus.
     /// Queue the restored memory in the same transaction on link-deriving targets.
     /// Returns `true` only when the row went from soft-forgotten to active.
     fn apply_restore_in_txn(
@@ -3758,7 +3777,6 @@ impl MetadataDb {
         timestamp_ns: u64,
         p: &RestorePayload,
         derives_links: bool,
-        indexing: Option<(&dyn SubjectDataKeys, &LexicalIndexing<'_>)>,
     ) -> Result<bool, MetadataSinkError> {
         let mut restored = false;
         {
@@ -3833,50 +3851,6 @@ impl MetadataDb {
                         mem.tombstoned_at_unix_nanos = None;
                         t.insert(&key, &mem).map_err(transient)?;
                         drop(t);
-                        if restored && mem.superseded_by().is_none() {
-                            if let Some((keys, lexical)) = indexing {
-                                let text = crate::tables::memory_payload::open_text_in_write(
-                                    wtxn,
-                                    Some(keys),
-                                    p.memory_id,
-                                )
-                                .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?
-                                .ok_or_else(|| {
-                                    MetadataSinkError::Corruption(
-                                        "restored memory is missing its text payload".into(),
-                                    )
-                                })?;
-                                let text = std::str::from_utf8(&text).map_err(|error| {
-                                    MetadataSinkError::Corruption(error.to_string())
-                                })?;
-                                let keying = MemoryKeying::of_row(
-                                    RowScope::from_bytes(mem.namespace_id, mem.space_id_bytes),
-                                    &mem,
-                                )
-                                .map_err(|error| {
-                                    MetadataSinkError::Corruption(error.to_string())
-                                })?;
-                                let source = open_encode_source_context(
-                                    Some(keys),
-                                    &keying,
-                                    mem.sealed_source_context(),
-                                    text,
-                                )?;
-                                let speaker = source.as_ref().and_then(SourceContext::creator);
-                                lexical
-                                    .file(
-                                        wtxn,
-                                        mem.namespace_id,
-                                        p.space_id,
-                                        p.memory_id,
-                                        text,
-                                        speaker,
-                                    )
-                                    .map_err(|error| {
-                                        MetadataSinkError::Corruption(error.to_string())
-                                    })?;
-                            }
-                        }
                         record_lifecycle_transition(wtxn, p.memory_id, before, was_active, &mem)?;
                         if !was_active {
                             crate::registry::restore_space_memory(
@@ -4181,7 +4155,7 @@ mod tests {
 
     fn seed_restore(db: &MetadataDb, lsn: u64, at: u64, payload: &RestorePayload) {
         let txn = db.write_txn().unwrap();
-        MetadataDb::apply_restore_in_txn(&txn, lsn, at, payload, false, None).unwrap();
+        MetadataDb::apply_restore_in_txn(&txn, lsn, at, payload, false).unwrap();
         txn.commit().unwrap();
     }
 
@@ -5655,7 +5629,11 @@ mod tests {
                 let key =
                     lexical_key(&read, Some(&keys), NAMESPACE.raw(), identity.space()).unwrap();
                 let reader = PostingsReader::open(&read).unwrap();
-                for digest in [key.digest("cedar"), key.speaker_digest("Ada")] {
+                let creator = brain_core::nodes::SourceIdentity::new("Ada".into()).unwrap();
+                for digest in [
+                    key.digest("cedar"),
+                    key.speaker_digest(&creator.lookup_name()),
+                ] {
                     let ids = reader
                         .memories(&digest)
                         .unwrap()
@@ -6395,7 +6373,6 @@ mod tests {
                 namespace_id: SESSION_NS,
             },
             true,
-            None,
         )
         .unwrap();
         refile_session_memory(&write, memory_id).unwrap();
@@ -7163,8 +7140,7 @@ mod tests {
         };
         let apply = |lsn, at, payload: &RestorePayload| {
             let txn = db.write_txn().unwrap();
-            let changed =
-                MetadataDb::apply_restore_in_txn(&txn, lsn, at, payload, true, None).unwrap();
+            let changed = MetadataDb::apply_restore_in_txn(&txn, lsn, at, payload, true).unwrap();
             txn.commit().unwrap();
             changed
         };

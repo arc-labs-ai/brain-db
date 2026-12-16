@@ -904,6 +904,7 @@ pub struct RecallReadPolicy<'a> {
     deadline: &'a QueryDeadline,
     read_at: u64,
     graph: bool,
+    restorable_tombstones: bool,
 }
 
 impl<'a> RecallReadPolicy<'a> {
@@ -922,7 +923,17 @@ impl<'a> RecallReadPolicy<'a> {
             read_at,
             overlay: None,
             graph: false,
+            restorable_tombstones: false,
         }
+    }
+
+    /// Admit soft-forgotten sources as well as active ones. A hard-forgotten
+    /// source is never admitted; which tombstones are still restorable is the
+    /// source predicate's decision.
+    #[must_use]
+    pub fn with_restorable_tombstones(mut self, restorable: bool) -> Self {
+        self.restorable_tombstones = restorable;
+        self
     }
 
     #[must_use]
@@ -974,8 +985,7 @@ impl<'a> ResidentRecallRead<'a> {
         row.memory_id().namespace() == self.scope.namespace()
             && row.namespace() == self.scope.namespace()
             && row.space_id() == self.scope.space()
-            && row.is_active()
-            && !row.is_tombstoned()
+            && (row.is_active() || (self.policy.restorable_tombstones && !row.is_hard_forgotten()))
             && !self
                 .policy
                 .overlay
@@ -1909,7 +1919,7 @@ impl ResidentSpaceUse {
         }
         let analyzer = postings::ProcessLexicalAnalyzer;
         let lexical = LexicalIndexing::new(&analyzer, keys);
-        let receipt = self.records.pin.write_space_encode(
+        let receipt = self.records.pin.write_space_encode_stored(
             &self.records.db,
             &txn,
             self.records.namespace,
@@ -1942,7 +1952,7 @@ impl ResidentSpaceUse {
                 return Err(SpaceRecordsError::SchemaGenerationMismatch.into());
             }
             let lexical = LexicalIndexing::new(&analyzer, encode.keys);
-            receipts.push(self.records.pin.write_space_encode(
+            receipts.push(self.records.pin.write_space_encode_stored(
                 &self.records.db,
                 &txn,
                 self.records.namespace,

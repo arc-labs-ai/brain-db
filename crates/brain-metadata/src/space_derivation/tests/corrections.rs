@@ -361,3 +361,99 @@ fn a_replacement_that_withdraws_an_assertion_creates_no_entities_from_findings()
     assert_eq!(applied.outcome().receipt().counts().retracted, 1);
     assert_eq!(len(&db, ENTITIES_TABLE), 1);
 }
+
+/// The history changes `memory` logged at record time `at`, in log order.
+fn history_at(db: &crate::MetadataDb, memory: MemoryId, at: u64) -> Vec<HistoryChange> {
+    let read = db.read_txn().unwrap();
+    let snapshot = crate::HistorySnapshot::open(&read, db.history_retention(), AT).unwrap();
+    snapshot
+        .page(memory, None, std::num::NonZeroUsize::new(100).unwrap())
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|entry| entry.position.record_time() == at)
+        .map(|entry| entry.event.change)
+        .collect()
+}
+
+#[test]
+fn rederivation_logs_the_fact_it_retracts_and_not_the_supported_fact_it_keeps() {
+    let (_dir, db, first) = fixture();
+    let vocabulary = liveness::vocabulary(&db);
+    let text = "Alice likes tea. Alice likes coffee.";
+    let mut input = preference(&vocabulary, text, "Alice", "tea");
+    input.candidate(AssertionKind::State, "likes", &["Alice", "coffee"]);
+    let (applied, _) = input.publish(&db, first, 10);
+    let documents = applied.into_documents();
+    let find = |object| {
+        documents
+            .iter()
+            .find(|doc| doc.object_text == object)
+            .unwrap()
+            .id
+    };
+    let (tea, coffee) = (find("tea"), find("coffee"));
+    let mut published: Vec<_> = documents.iter().map(|doc| doc.id).collect();
+    published.sort_unstable();
+    let mut added: Vec<_> = history_at(&db, first, AT)
+        .into_iter()
+        .filter_map(|change| match change {
+            HistoryChange::FactAdded(id) => Some(StatementId::from_bytes(id)),
+            _ => None,
+        })
+        .collect();
+    added.sort_unstable();
+    assert_eq!(added, published, "the first set logs each fact it adds");
+    let second = memory(2);
+    seed_memory(&db, second, Some(SUBJECT));
+    let (other, _) =
+        preference(&vocabulary, "Alice likes coffee.", "Alice", "coffee").publish(&db, second, 11);
+    assert_eq!(other.into_documents()[0].id, coffee);
+
+    let kept = preference(&vocabulary, text, "Alice", "coffee");
+    let (_, applied) = replace_with_empty_generation(&db, kept, first, 13);
+    assert_eq!(applied.retracted(), &[tea]);
+    let changes = history_at(&db, first, LATER);
+    let [HistoryChange::FactRetracted(before)] = changes.as_slice() else {
+        panic!("the re-derivation logs only the retracted fact: {changes:?}");
+    };
+    assert_eq!(StatementId::from_bytes(before.id), tea);
+    assert_eq!(before.tombstoned_at, None, "the image is the live fact");
+    assert!(before.evidence.iter().all(|entry| entry.memory_id == first));
+    assert_eq!(claim(&db, coffee).currency, Currency::Current);
+}
+
+#[test]
+fn rederivation_that_drops_a_relationship_logs_its_tombstone() {
+    let (_dir, db, first) = fixture();
+    let vocabulary = liveness::vocabulary(&db);
+    let (applied, _) = employment(&vocabulary).publish(&db, first, 10);
+    let [relation] = applied.relations() else {
+        panic!("the declared relationship has one edge");
+    };
+    let relation = *relation;
+    assert!(history_at(&db, first, AT).contains(&HistoryChange::RelationAdded(relation.to_bytes())));
+
+    let empty = liveness::FixtureExtraction::new(&vocabulary, EMPLOYMENT, &[]);
+    replace_with_empty_generation(&db, empty, first, 13);
+    let changes = history_at(&db, first, LATER);
+    let tombstoned: Vec<_> = changes
+        .iter()
+        .filter_map(|change| match change {
+            HistoryChange::RelationTombstoned(before) => Some(before),
+            _ => None,
+        })
+        .collect();
+    let [before] = tombstoned.as_slice() else {
+        panic!("the re-derivation logs the dropped relationship once: {changes:?}");
+    };
+    assert_eq!(RelationId::from_bytes(before.id), relation);
+    assert_eq!(
+        HistoryChange::RelationTombstoned(**before).relation_before(first),
+        Some((relation.to_bytes(), Some(**before))),
+        "as-of reads before the re-derivation see the relationship"
+    );
+    assert!(!changes
+        .iter()
+        .any(|change| matches!(change, HistoryChange::RelationAdded(_))));
+}
