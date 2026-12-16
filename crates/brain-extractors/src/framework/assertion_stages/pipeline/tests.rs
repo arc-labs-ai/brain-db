@@ -330,6 +330,78 @@ fn a_followup_quantity_can_refer_to_a_prior_total() {
 }
 
 #[test]
+fn a_followup_fact_with_an_invalid_time_is_admitted_with_its_time_degraded() {
+    let text = "Acme Corp agreed to renew; Maria Chen signed it on March 3.";
+    let schema = schema();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let findings = DetectInput {
+        memory_id: MemoryId::NULL,
+        text,
+        schema: &schema,
+        deadline,
+        limits: DetectLimits {
+            max_group_windows: 1,
+            max_findings: 1,
+        },
+    }
+    .complete(Vec::new())
+    .unwrap();
+    let input = ComposeInput::new(
+        text,
+        None,
+        &findings,
+        &schema,
+        deadline,
+        ComposeStageLimits {
+            max_document_bytes: 8192,
+            candidates: ComposeLimits {
+                max_candidates: 16,
+                max_roles: 32,
+            },
+        },
+    )
+    .unwrap();
+    let prior = composition::decode(
+        input,
+        &json!({"assertions": [fact("Acme Corp agreed to renew", "Acme Corp")]}).to_string(),
+    )
+    .unwrap()
+    .into_value();
+    let followup = ComposeInput {
+        followup: Some(Followup {
+            prior: prior.as_slice(),
+            targets: &[],
+        }),
+        ..input
+    };
+    let mut signed = fact("Maria Chen signed it on March 3", "Maria Chen");
+    signed["time"] = json!({"value": "--03-03", "precision": "day", "anchor": "signing date", "quote": "March 3"});
+    let output = composition::decode(followup, &json!({"assertions": [signed]}).to_string())
+        .unwrap()
+        .into_value();
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+        panic!("{output:?}");
+    };
+    assert_eq!(candidate.parts().roles.len(), 1);
+    let time = candidate
+        .fields()
+        .find_map(|field| match field.value() {
+            brain_core::nodes::assertion_derivation::CandidateSlot::Time(time) => {
+                Some(time.value())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!((time.text(), time.value()), (Some("March 3"), None));
+    let diagnostic = output.diagnostics()[0];
+    assert_eq!(
+        diagnostic.kind,
+        brain_core::nodes::assertion_derivation::AdmissionDiagnosticKind::TimeInvalidEdtf
+    );
+    assert_eq!(diagnostic.path.unwrap().to_string(), "facts[0].time.value");
+}
+
+#[test]
 fn a_fact_quote_covering_all_mentions_skips_followup() {
     let (_, output, calls) = run(Some(Ok(())), true, 4096);
     assert_eq!(calls.len(), 1);

@@ -1791,3 +1791,113 @@ fn time_explanation_records_the_reference_basis() {
         assert_eq!(explanation.precision, "day");
     }
 }
+
+fn uncited_time(value: &str) -> Result<AssertionTime, brain_core::nodes::AssertionTimeError> {
+    AssertionTime::new(
+        None,
+        None,
+        Some(value.into()),
+        TimePrecision::Day,
+        Zone::Floating,
+        false,
+        None,
+    )
+}
+
+#[test]
+fn a_date_stated_without_a_year_is_valid_and_stays_unresolved() {
+    for value in [
+        "XXXX-03-03",
+        "XXXX-02-29",
+        "XXXX-09",
+        "XXXX-03-03T10:15",
+        "XXXX-03-03~",
+    ] {
+        let time = uncited_time(value).unwrap_or_else(|error| panic!("{value}: {error}"));
+        let bounds = time.resolve(|_| None);
+        assert_eq!(bounds.start(), AssertionTimeBound::Unresolved, "{value}");
+        assert_eq!(bounds.end(), AssertionTimeBound::Unresolved, "{value}");
+    }
+    for value in [
+        "XXXX-02-30",
+        "XXXX-13",
+        "XXXX",
+        "-XXXX-03-03",
+        "XXXX-03-XX",
+        "--03-03",
+        "XXXX-03-03T25:00",
+    ] {
+        assert!(uncited_time(value).is_err(), "{value}");
+    }
+}
+
+#[test]
+fn a_yearless_date_takes_the_nearest_year_on_the_side_its_modality_allows() {
+    use brain_core::nodes::{year_from_reference, YearSide};
+
+    let civil = |year, month, day| {
+        TimePoint::Civil(CivilDateTime::new(year, month, day, 12, 0, 0, 0).unwrap())
+    };
+    let reference = civil(2026, 6, 12);
+    for (value, side, expected) in [
+        // Contract signed on March 3, written in June: this year's March.
+        ("XXXX-03-03", YearSide::NotAfter, Some("2026-03-03?")),
+        // Clinical onset on August 14, written in June: last year's August.
+        ("XXXX-08-14", YearSide::NotAfter, Some("2025-08-14?")),
+        // Same day counts as not after and not before.
+        ("XXXX-06-12", YearSide::NotAfter, Some("2026-06-12?")),
+        ("XXXX-06-12", YearSide::NotBefore, Some("2026-06-12?")),
+        // Scheduled party on May 2: next year's May.
+        ("XXXX-05-02", YearSide::NotBefore, Some("2027-05-02?")),
+        // A rule due in a month: the reference month qualifies.
+        ("XXXX-06", YearSide::NotBefore, Some("2026-06?")),
+        ("XXXX-07", YearSide::NotAfter, Some("2025-07?")),
+        // Leap day: the nearest year that has one.
+        ("XXXX-02-29", YearSide::NotAfter, Some("2024-02-29?")),
+        ("XXXX-02-29", YearSide::NotBefore, Some("2028-02-29?")),
+        // A clock and an approximation are kept; the year is marked inferred.
+        (
+            "XXXX-03-03T10:15",
+            YearSide::NotAfter,
+            Some("2026-03-03T10:15?"),
+        ),
+        ("XXXX-03-03~", YearSide::NotAfter, Some("2026-03-03%")),
+        // A stated year and an interval are left alone.
+        ("2026-03-03", YearSide::NotAfter, None),
+        ("XXXX-03-01/XXXX-03-05", YearSide::NotAfter, None),
+    ] {
+        let dated = year_from_reference(value, reference, None, side);
+        assert_eq!(dated.as_deref(), expected, "{value} {side:?}");
+        if let Some(dated) = dated {
+            assert!(uncited_time(&dated).is_ok(), "{dated}");
+        }
+    }
+    // An instant reference is read in its offset: 2026-01-01T02:00+05:00 is still 2025 in UTC.
+    let instant = TimePoint::Instant(1_767_214_800 * SECOND);
+    let east = ZoneOffset::from_seconds(5 * 3600).unwrap();
+    assert_eq!(
+        year_from_reference("XXXX-12-31", instant, Some(east), YearSide::NotAfter).as_deref(),
+        Some("2025-12-31?")
+    );
+    assert_eq!(
+        year_from_reference("XXXX-12-31", instant, None, YearSide::NotAfter).as_deref(),
+        Some("2025-12-31?")
+    );
+    assert_eq!(
+        year_from_reference("XXXX-01-01", instant, Some(east), YearSide::NotAfter).as_deref(),
+        Some("2026-01-01?")
+    );
+    assert_eq!(
+        year_from_reference("XXXX-01-01", instant, None, YearSide::NotAfter).as_deref(),
+        Some("2025-01-01?")
+    );
+    assert_eq!(
+        YearSide::for_modality(Modality::Actual),
+        Some(YearSide::NotAfter)
+    );
+    assert_eq!(
+        YearSide::for_modality(Modality::Scheduled),
+        Some(YearSide::NotBefore)
+    );
+    assert_eq!(YearSide::for_modality(Modality::Possible), None);
+}

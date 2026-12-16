@@ -511,7 +511,7 @@ async fn every_candidate_is_admitted_or_receipted() {
     let memory = encode(&mut client, TEXT, None).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let view = assertions(&inspected);
-    assert_eq!(view.assertions.total(), 1);
+    assert_eq!(view.assertions.total(), 2);
     let receipt = view.receipt.as_ref().unwrap();
     let DetectReceiptView::Completed { findings } = &receipt.detect else {
         panic!("{receipt:?}")
@@ -537,12 +537,12 @@ async fn every_candidate_is_admitted_or_receipted() {
     let actual = outcomes.rows();
     assert_eq!(actual.len(), 4);
     assert_eq!(actual[0].outcome, ComposeDisposition::Decoded);
+    assert_eq!(actual[1].outcome, ComposeDisposition::Decoded);
     let refused = [
-        (ComposeReason::InvalidEdtf, "facts[1].time.value"),
         (ComposeReason::QuoteNotFound, "facts[2].quote"),
         (ComposeReason::InvalidSchema, "facts[4]"),
     ];
-    for (row, (reason, path)) in actual[1..].iter().zip(refused) {
+    for (row, (reason, path)) in actual[2..].iter().zip(refused) {
         let refusal = row.outcome.refusal().unwrap();
         assert_eq!(refusal.reason(), reason);
         assert_eq!(refusal.path().to_string(), path);
@@ -556,12 +556,14 @@ async fn every_candidate_is_admitted_or_receipted() {
         panic!("{receipt:?}");
     };
     assert_eq!(outcomes.rows().len(), actual.len());
-    assert_eq!(outcomes.rows()[0].ordinal, actual[0].ordinal);
-    assert_eq!(
-        outcomes.rows()[0].disposition,
-        AdmissionDisposition::Admitted(view.assertions()[0].assertion_id)
-    );
-    for (compose, admit) in actual[1..].iter().zip(&outcomes.rows()[1..]) {
+    for (index, admitted) in view.assertions().iter().enumerate() {
+        assert_eq!(outcomes.rows()[index].ordinal, actual[index].ordinal);
+        assert_eq!(
+            outcomes.rows()[index].disposition,
+            AdmissionDisposition::Admitted(admitted.assertion_id)
+        );
+    }
+    for (compose, admit) in actual[2..].iter().zip(&outcomes.rows()[2..]) {
         let Some(refusal) = compose.outcome.refusal() else {
             panic!("{compose:?}")
         };
@@ -577,6 +579,15 @@ async fn every_candidate_is_admitted_or_receipted() {
             && row.0.kind == AdmissionDiagnosticKind::SlotQuoteNotFound
             && row.0.path == Some("facts[3].roles[0].quote".parse().unwrap())
     }));
+    assert!(diagnostics.rows().iter().any(|row| {
+        row.0.ordinal == actual[1].ordinal
+            && row.0.kind == AdmissionDiagnosticKind::TimeInvalidEdtf
+            && row.0.path == Some("facts[1].time.value".parse().unwrap())
+    }));
+    let degraded = view.assertions()[1].time().unwrap();
+    assert_eq!(degraded.value, None);
+    assert_eq!(degraded.precision, TimePrecision::Unknown);
+    assert_eq!(degraded.span, Some(quote(TEXT, "yesterday")));
     server.stop().await;
 }
 

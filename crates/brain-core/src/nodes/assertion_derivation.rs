@@ -644,6 +644,24 @@ pub enum AdmissionDiagnosticKind {
     UnresolvedTimeAnchor,
     SlotQuoteNotFound,
     SlotQuoteAmbiguous,
+    /// The proposed time value is not EDTF this time model accepts; the fact keeps its
+    /// time as cited text with an unknown value.
+    TimeInvalidEdtf,
+    /// The proposed precision or anchor explanation contradicts the value; the fact keeps
+    /// its time as cited text with an unknown value.
+    TimePrecisionMismatch,
+    /// A stated duration disagrees with the proposed range; the fact keeps its time as
+    /// cited text with an unknown value.
+    TimeDurationMismatch,
+    /// An actual fact is dated after the source reference time; the fact keeps its time
+    /// as cited text with an unknown value.
+    TimeActualAfterCreatedAt,
+    /// A planned range crosses the source reference time; the fact keeps its time as
+    /// cited text with an unknown value.
+    TimeUnsplitRange,
+    /// A date stated without a year took its year from the source reference time, as the
+    /// nearest occurrence on the side the fact's modality allows.
+    TimeYearFromReference,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -661,6 +679,12 @@ impl AdmissionDiagnosticKind {
                 | Self::QuoteNormalized
                 | Self::SlotQuoteNotFound
                 | Self::SlotQuoteAmbiguous
+                | Self::TimeInvalidEdtf
+                | Self::TimePrecisionMismatch
+                | Self::TimeDurationMismatch
+                | Self::TimeActualAfterCreatedAt
+                | Self::TimeUnsplitRange
+                | Self::TimeYearFromReference
         )
     }
 }

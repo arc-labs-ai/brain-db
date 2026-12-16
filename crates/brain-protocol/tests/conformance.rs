@@ -6360,7 +6360,7 @@ fn trace_sample<T>(observed: u64, rows: Vec<T>) -> TraceSection<T> {
 }
 
 #[test]
-fn compose_field_path_roundtrips_with_stable_reason() {
+fn compose_refusals_and_admission_diagnostics_roundtrip_with_stable_wire_names() {
     use brain_core::nodes::assertion_derivation::{
         AdmissionDiagnostic, AdmissionDiagnosticKind, ComposeReason, ComposeRefusal,
     };
@@ -6369,19 +6369,19 @@ fn compose_field_path_roundtrips_with_stable_reason() {
     let row = ComposeReceiptRowView {
         ordinal: 2,
         outcome: ComposeDisposition::Refused(ComposeRefusal::new(
-            ComposeReason::InvalidEdtf,
-            "facts[1].time.value".parse().unwrap(),
+            ComposeReason::QuoteNotFound,
+            "facts[1].roles[0].quote".parse().unwrap(),
         )),
         time_path: None,
     };
     let mut bytes = Vec::new();
     ciborium::into_writer(&row, &mut bytes).unwrap();
     let wire = wire_map(&bytes);
-    assert_wire_text(&wire, &["outcome", "rejected", "reason"], "invalid_edtf");
+    assert_wire_text(&wire, &["outcome", "rejected", "reason"], "quote_not_found");
     assert_wire_text(
         &wire,
         &["outcome", "rejected", "path"],
-        "facts[1].time.value",
+        "facts[1].roles[0].quote",
     );
     assert_eq!(
         ciborium::from_reader::<ComposeReceiptRowView, _>(bytes.as_slice()).unwrap(),
@@ -6392,15 +6392,46 @@ fn compose_field_path_roundtrips_with_stable_reason() {
     ciborium::into_writer(&invalid, &mut bytes).unwrap();
     assert!(ciborium::from_reader::<ComposeReceiptRowView, _>(bytes.as_slice()).is_err());
 
-    let path = "facts[1].roles[4].quote";
-    for (kind, wire_reason) in [
+    for (kind, wire_reason, path) in [
         (
             AdmissionDiagnosticKind::SlotQuoteNotFound,
             "slot_quote_not_found",
+            "facts[1].roles[4].quote",
         ),
         (
             AdmissionDiagnosticKind::SlotQuoteAmbiguous,
             "slot_quote_ambiguous",
+            "facts[1].roles[4].quote",
+        ),
+        (
+            AdmissionDiagnosticKind::TimeInvalidEdtf,
+            "time_invalid_edtf",
+            "facts[1].time.value",
+        ),
+        (
+            AdmissionDiagnosticKind::TimePrecisionMismatch,
+            "time_precision_mismatch",
+            "facts[1].time.anchor",
+        ),
+        (
+            AdmissionDiagnosticKind::TimeDurationMismatch,
+            "time_duration_mismatch",
+            "facts[1].time.value",
+        ),
+        (
+            AdmissionDiagnosticKind::TimeActualAfterCreatedAt,
+            "time_actual_after_created_at",
+            "facts[1].time.value",
+        ),
+        (
+            AdmissionDiagnosticKind::TimeUnsplitRange,
+            "time_unsplit_range",
+            "facts[1].time.value",
+        ),
+        (
+            AdmissionDiagnosticKind::TimeYearFromReference,
+            "time_year_from_reference",
+            "facts[1].time.value",
         ),
     ] {
         let diagnostic = AdmissionDiagnosticView(AdmissionDiagnostic {

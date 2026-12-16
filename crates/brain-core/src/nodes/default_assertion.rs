@@ -17,9 +17,10 @@ pub use source::{
     Attachment, AudienceMember, CreatedAt, IngestedAt, ReferenceBasis, ReferenceTime,
     SegmentSource, Source, SourceContext, SourceContextError, SourceContextParts,
 };
+pub use time::year_from_reference;
 pub use time::{
     AnchorOffset, AnchorRelation, AssertionTime, AssertionTimeBound, AssertionTimeBounds,
-    AssertionTimeError, TimeAnchor, TimeExplanationRef, Zone,
+    AssertionTimeError, TimeAnchor, TimeExplanationRef, YearSide, Zone,
 };
 pub use validate::AssertionError;
 pub use value::{

@@ -502,7 +502,14 @@ when supplied. `value` is EDTF text or null when no value is established.
 A clock time stated without a date is an ISO 8601 time of day
 (`Thh:mm[:ss[.f]]` with an optional `Z` or offset, or an interval of two),
 whose bounds stay unresolved because it names no single position on the
-timeline. An EDTF interval can retain open or unknown bounds. `zone` uses the
+timeline. An EDTF interval can retain open or unknown bounds. A date stated
+without a year is `XXXX-MM` or `XXXX-MM-DD`, optionally with a clock; its
+bounds stay unresolved. Write-time derivation gives it the year of its nearest
+occurrence relative to the fact's reference time (the covering said-at, else
+the memory's recorded ingestion time) when the fact's modality picks a side
+(actual and counterfactual on or before; expected, intended, scheduled,
+desired, required, permitted and recommended on or after) and marks the value
+uncertain (`?`). `zone` uses the
 discriminants above. `anchor` is null or `{target, relation, offset}` with
 `target` a scoped assertion ID, `relation` one of `before`, `after`,
 `during`, `starts`, `ends`, `until`, and `offset` null, `{exact: duration}`

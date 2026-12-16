@@ -777,7 +777,7 @@ fn compose_fixture(
 }
 
 #[test]
-fn quote_compose_grounds_ordered_roles_and_receipts_invalid_time() {
+fn quote_compose_grounds_ordered_roles_and_degrades_an_invalid_time() {
     let owner = OwnerFixture::with_uploaded_schema();
     owner.seed_source();
     let findings = owner.detect_input().complete(owner.matches()).unwrap();
@@ -800,13 +800,19 @@ fn quote_compose_grounds_ordered_roles_and_receipts_invalid_time() {
             },
             ComposeReceiptRow {
                 ordinal: 2,
-                outcome: ComposeDisposition::Refused(ComposeRefusal::new(
-                    ComposeReason::InvalidEdtf,
-                    "facts[1].time.value".parse().unwrap()
-                ))
+                outcome: ComposeDisposition::Decoded
             },
         ]
     );
+    assert!(output.value().diagnostics().iter().any(|row| {
+        row.ordinal == 2
+            && row.kind == AdmissionDiagnosticKind::TimeInvalidEdtf
+            && row.path.unwrap().to_string() == "facts[1].time.value"
+    }));
+    let CandidateOutcome::Decoded(degraded) = &output.value().as_slice()[1].outcome else {
+        panic!("a fact with an invalid time keeps its roles")
+    };
+    assert_eq!(degraded.parts().roles.len(), 2);
     let CandidateOutcome::Decoded(candidate) = &output.value().as_slice()[0].outcome else {
         panic!()
     };

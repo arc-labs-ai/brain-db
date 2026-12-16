@@ -192,13 +192,9 @@ impl AdmissionCounts {
                 ComposeReason::MalformedCitation
                 | ComposeReason::QuoteNotFound
                 | ComposeReason::QuoteAmbiguous => &mut self.malformed_citation,
-                ComposeReason::MalformedTime
-                | ComposeReason::MalformedTimeAt(_)
-                | ComposeReason::InvalidFactTime
-                | ComposeReason::InvalidEdtf
-                | ComposeReason::DurationRangeMismatch
-                | ComposeReason::ActualAfterCreatedAt
-                | ComposeReason::UnsplitTimeRange => &mut self.malformed_time,
+                ComposeReason::MalformedTime | ComposeReason::MalformedTimeAt(_) => {
+                    &mut self.malformed_time
+                }
                 ComposeReason::MalformedQuantity => &mut self.malformed_quantity,
                 ComposeReason::LimitExceeded => &mut self.limit_exceeded,
                 ComposeReason::SchemaMismatch => &mut self.compose_schema_mismatch,

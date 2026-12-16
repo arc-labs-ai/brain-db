@@ -1107,7 +1107,22 @@ can be unavailable while compose and admission complete.
 When a role or circumstance quote cannot be located, the admission diagnostics
 carry `slot_quote_not_found` or `slot_quote_ambiguous` and the original quote
 field path. A surviving fact omits that filler. Losing a required filler
-refuses the fact with the corresponding compose reason and path.
+refuses the fact with the corresponding compose reason and path. A time quote
+that cannot be located gets the same diagnostic at `facts[i].time.quote`; the
+fact keeps its time without a citation.
+
+A fact time never refuses its fact. A time that fails validation is stored as
+its cited text and span with a null value, precision `unknown` and the model's
+anchor explanation, and the admission diagnostics name the cause at the time
+field: `time_invalid_edtf` (value is not accepted EDTF), `time_precision_mismatch`
+(precision or anchor explanation contradicts the value; the path names
+`precision`, `anchor` or `value`), `time_duration_mismatch` (a stated duration
+disagrees with the range), `time_actual_after_created_at` (an actual fact dated
+after its reference time) and `time_unsplit_range` (a planned range crossing
+the reference time). The reference time is the covering said-at, else the
+memory's recorded ingestion time (`explanation.reference`).
+`time_year_from_reference` records that a yearless date took its year from the
+reference time (see [wire format](02_wire_format.md)).
 
 
 The ENCODE receipt uses maps with `rows` (at most 64), `total` and
@@ -1115,14 +1130,13 @@ The ENCODE receipt uses maps with `rows` (at most 64), `total` and
 stage and row variants with [page maps](#63-memory_inspect_resp-0xa8).
 `total` counts the complete collection in both operations. Each candidate has a recorded admission disposition, including
 typed drops for compose rejections such as `quote_not_found`,
-`quote_ambiguous`, `invalid_schema`, `invalid_edtf`, `duration_range_mismatch`,
-`actual_after_created_at`, `unsplit_time_range` and `noun_phrase_decomposition`.
+`quote_ambiguous`, `invalid_schema` and `noun_phrase_decomposition`.
 `noun_phrase_decomposition` refuses a fact whose whole quote lies inside one quoted
 argument of another fact of the same memory and has no wording outside its own quoted
 arguments, so the text gives it no predicate of its own, unless two of its quoted
 arguments do not overlap and each contains a span detected in an entity label group
 (two distinct named referents); its path is the fact's `quote`. A rejected compose outcome
-has the shape `{"rejected": {"reason": "invalid_edtf", "path": "facts[1].time.value"}}`.
+has the shape `{"rejected": {"reason": "quote_not_found", "path": "facts[1].quote"}}`.
 The fact index and any array indexes are zero-based within the compose
 response. Paths use schema field names, including forms such as
 `facts[1].roles[0].quote` and `facts[3].quote`. The receipt ordinal identifies
