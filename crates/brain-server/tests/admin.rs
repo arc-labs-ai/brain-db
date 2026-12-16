@@ -2306,6 +2306,8 @@ async fn admin_debug_snapshot_reports_complete_shard_diagnostics() {
     assert_eq!(empty["partial"], false);
     assert_eq!(empty["derivation_queue"]["depth"], 0);
     assert_eq!(empty["recent_errors"], serde_json::json!([]));
+    assert_eq!(empty["space_consolidation"]["failures"], 0);
+    assert!(empty["space_consolidation"]["last_failure"].is_null());
 
     let (status, body) = http_get_authed(server.admin_addr, shard1).await;
     assert_eq!(status, 200, "{body}");

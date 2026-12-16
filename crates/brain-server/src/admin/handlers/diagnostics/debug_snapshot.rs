@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brain_http::body::ResponseBody;
+use brain_workers::workers::space_consolidation::{ConsolidationFailure, ConsolidationMetrics};
 use http::{Request, Response, StatusCode};
 use hyper::body::Incoming;
 use serde_json::json;
@@ -97,6 +98,7 @@ pub async fn debug_snapshot(
             })
             .collect::<Vec<_>>()
     });
+    let space_consolidation = consolidation_summary(shard.space_consolidation_metrics());
     let partial = derivation_queue.is_none()
         || in_memory_state_summary.is_none()
         || workers.is_none()
@@ -110,9 +112,34 @@ pub async fn debug_snapshot(
         "derivation_queue": derivation_queue,
         "in_memory_state_summary": in_memory_state_summary,
         "workers": workers,
+        "space_consolidation": space_consolidation,
         "recent_errors": recent_errors,
     });
     Ok(json_response(StatusCode::OK, format!("{body}\n")))
+}
+
+/// Failed consolidation attempts and given-up clusters by reason (reasons
+/// with a zero count are left out), and the last failure.
+fn consolidation_summary(metrics: &ConsolidationMetrics) -> serde_json::Value {
+    let snapshot = metrics.snapshot();
+    let by_reason = |count: &dyn Fn(ConsolidationFailure) -> u64| {
+        ConsolidationFailure::ALL
+            .into_iter()
+            .filter_map(|reason| {
+                let n = count(reason);
+                (n > 0).then(|| (reason.as_str().to_owned(), json!(n)))
+            })
+            .collect::<serde_json::Map<_, _>>()
+    };
+    json!({
+        "failures": snapshot.total_failures(),
+        "failures_by_reason": by_reason(&|reason| snapshot.failures(reason)),
+        "abandoned_by_reason": by_reason(&|reason| snapshot.abandoned(reason)),
+        "last_failure": snapshot.last_failure().map(|(reason, at)| json!({
+            "reason": reason.as_str(),
+            "at_unix": at,
+        })),
+    })
 }
 
 async fn collect<T>(
@@ -131,5 +158,37 @@ async fn collect<T>(
             warn!(shard_id, source, "debug snapshot read timed out");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consolidation_summary_reports_failures_by_reason_and_the_last_failure() {
+        let metrics = ConsolidationMetrics::new();
+        assert_eq!(
+            consolidation_summary(&metrics),
+            json!({
+                "failures": 0,
+                "failures_by_reason": {},
+                "abandoned_by_reason": {},
+                "last_failure": null,
+            })
+        );
+        metrics.record_failure(ConsolidationFailure::Truncated, 10);
+        metrics.record_failure(ConsolidationFailure::Truncated, 11);
+        metrics.record_failure(ConsolidationFailure::ProviderRejected, 12);
+        metrics.record_abandoned(ConsolidationFailure::ProviderRejected);
+        assert_eq!(
+            consolidation_summary(&metrics),
+            json!({
+                "failures": 3,
+                "failures_by_reason": {"provider_rejected": 1, "truncated": 2},
+                "abandoned_by_reason": {"provider_rejected": 1},
+                "last_failure": {"reason": "provider_rejected", "at_unix": 12},
+            })
+        );
     }
 }

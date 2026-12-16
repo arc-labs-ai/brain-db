@@ -204,6 +204,9 @@ brain_causal_edge_skipped_total{shard=, reason=}
 brain_causal_edge_predicate_whitelist_resolved{shard=}   # causal predicates resolved against the active schema
 brain_causal_edge_cycle_duration_seconds{shard=}
 brain_causal_edge_drops_total{shard=}
+
+brain_space_consolidation_failures_total{shard=, reason=}   # consolidation attempts that wrote nothing
+brain_space_consolidation_abandoned_total{shard=, reason=}  # clusters given up after repeated persistent failures
 ```
 
 Each derivation worker exposes the same four shapes — written, skipped, cycle

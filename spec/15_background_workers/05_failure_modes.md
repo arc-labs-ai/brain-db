@@ -81,6 +81,16 @@ Consolidation is billed to the tenant whose memories it consolidates: the namesp
 
 **Operator action.** Restore the summarization backend, or leave it disabled — consolidation is a no-op without one, not a failure.
 
+### 6.1 Exact-space consolidation fails a cluster
+
+The exact-space consolidation worker summarises each cluster through the namespace's own LLM credential and embeds the summary before committing it. The summary request asks for nothing a model may refuse — the provider's default temperature and reasoning effort, free text, and an output budget of 4096 tokens that leaves room for reasoning — and a reply cut off at that budget is not stored.
+
+**Detection.** Every failed attempt is counted by reason in `brain_space_consolidation_failures_total{shard,reason}`, and the shard's debug snapshot reports `space_consolidation` with the failures by reason, the clusters given up by reason, and the last failure's reason and time. A space entering failure, or failing for a new reason, logs one WARN naming the reason; a repeat of the same reason logs at DEBUG. No provider text is carried: the reason is one of `provider_rejected`, `credential_rejected`, `provider_throttled`, `provider_unavailable`, `malformed_reply`, `truncated`, `empty_reply`, `invalid_summary`, `embedding` or `owner`.
+
+**Response.** A failed attempt commits nothing and defers the space by its fault backoff. A cluster that fails three times for a persistent reason (`provider_rejected`, `malformed_reply`, `truncated`, `empty_reply`, `invalid_summary`) is given up: its memories leave the consolidation queue unconsolidated in one settle-only commit, counted in `brain_space_consolidation_abandoned_total{shard,reason}` with one WARN. A memory given up this way is queued again by the next strong `SimilarTo` edge written to it. A transient reason (`provider_throttled`, `provider_unavailable`, `credential_rejected`, `embedding`, `owner`) never gives a cluster up.
+
+**Operator action.** Read the reason. `provider_rejected` on every attempt means the registered model refuses the request as made; `credential_rejected` means the namespace's key needs replacing.
+
 ## 7. The decay worker creates database contention
 
 **Failure mode.** The decay worker's write transaction holds redb's single writer while a client write waits for it.

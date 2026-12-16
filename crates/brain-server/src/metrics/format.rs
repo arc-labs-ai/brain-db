@@ -91,6 +91,7 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     snap.request_metrics.expose_extraction_worker(&mut s);
     emit_temporal_edge_metrics(&mut s, snap.shards);
     emit_causal_edge_metrics(&mut s, snap.shards);
+    emit_space_consolidation_metrics(&mut s, snap.shards);
     emit_cue_cache_metrics(&mut s, snap.shards);
     emit_confidence_sweep_metrics(&mut s, snap.shards);
     emit_llm_cache_sweep_metrics(&mut s, snap.shards);
@@ -1234,6 +1235,55 @@ fn emit_temporal_edge_metrics(out: &mut String, shards: &[ShardHandle]) {
 /// temporal-edge emitter; adds a `predicate_whitelist_resolved` gauge
 /// for operator triage on no-schema deployments where the worker
 /// runs but never finds a causal predicate.
+/// The space consolidation worker's failed attempts and given-up clusters,
+/// by reason.
+fn emit_space_consolidation_metrics(out: &mut String, shards: &[ShardHandle]) {
+    use brain_workers::workers::space_consolidation::ConsolidationFailure;
+
+    let snapshots: Vec<_> = shards
+        .iter()
+        .map(|shard| {
+            (
+                shard.shard_id(),
+                shard.space_consolidation_metrics().snapshot(),
+            )
+        })
+        .collect();
+    emit_header(
+        out,
+        "brain_space_consolidation_failures_total",
+        "Space consolidation attempts that wrote nothing, by reason.",
+        "counter",
+    );
+    for (shard, snap) in &snapshots {
+        for reason in ConsolidationFailure::ALL {
+            let _ = writeln!(
+                out,
+                "brain_space_consolidation_failures_total{{shard=\"{shard}\",reason=\"{}\"}} {}",
+                reason.as_str(),
+                snap.failures(reason),
+            );
+        }
+    }
+    emit_header(
+        out,
+        "brain_space_consolidation_abandoned_total",
+        "Consolidation clusters given up after repeated persistent failures, by the last reason; \
+         their memories left the queue unconsolidated.",
+        "counter",
+    );
+    for (shard, snap) in &snapshots {
+        for reason in ConsolidationFailure::ALL {
+            let _ = writeln!(
+                out,
+                "brain_space_consolidation_abandoned_total{{shard=\"{shard}\",reason=\"{}\"}} {}",
+                reason.as_str(),
+                snap.abandoned(reason),
+            );
+        }
+    }
+}
+
 fn emit_causal_edge_metrics(out: &mut String, shards: &[ShardHandle]) {
     emit_header(
         out,
