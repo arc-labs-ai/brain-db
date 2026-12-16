@@ -10,21 +10,34 @@
 //! The detector finds initials-form names (`A. Johnson`) under the system
 //! schema's person label, and the scripted composer files one `mention` fact
 //! per memory citing them (`support_compose::facts`).
+//!
+//! A composed fact may fill its subject or object twice, with the verbatim
+//! surface ("I", "my first video game tournament") and the referent resolved
+//! from context (the creator, "Nate’s first video game tournament"). The
+//! statement reads the resolved referent. An entity outside subject and object
+//! (a greeting's recipient) gives a generic edge and no statement or
+//! `related_to` relation.
 
 #![cfg(target_os = "linux")]
 
 use std::path::Path;
 use std::sync::Arc;
 
+use brain_core::nodes::relation::GenericRelationSlot;
+use brain_core::nodes::source_context::SourceIdentity;
+use brain_core::nodes::{AudienceMember, CreatedAt, SourceContext, SourceContextParts, Zone};
+use brain_core::time::{CivilDateTime, TimePoint, TimePrecision};
 use brain_metadata::statement_vector_count;
 use brain_metadata::tables::predicate::PREDICATES_BY_SCOPE_TABLE;
 use brain_metadata::SpaceWork;
 use brain_protocol::{
-    RecallRequest, RecallResponseFrame, RecallScopeWire, RelationListFromRequest, RelationView,
-    RequestBody, ResponseBody, RetrieverNameWire, StatementListRequest, StatementObjectWire,
-    StatementValueWire, StatementView, TypedRelationView,
+    EncodeRequest, GenericRelationView, RecallRequest, RecallResponseFrame, RecallScopeWire,
+    RelationListFromRequest, RelationView, RequestBody, ResponseBody, RetrieverNameWire,
+    StatementKindWire, StatementListRequest, StatementObjectWire, StatementValueWire,
+    StatementView, TypedRelationView, WaitMode,
 };
 use redb::ReadableTable;
+use serde_json::{json, Value};
 
 use brain_server::config;
 
@@ -141,12 +154,8 @@ async fn statements(client: &mut Client, space: Space) -> Vec<StatementView> {
     }
 }
 
-/// The typed relations leaving `from`; open generic edges are left out.
-async fn typed_relations(
-    client: &mut Client,
-    space: Space,
-    from: [u8; 16],
-) -> Vec<TypedRelationView> {
+/// Every relation leaving `from`: typed relations and open generic edges.
+async fn relations_from(client: &mut Client, space: Space, from: [u8; 16]) -> Vec<RelationView> {
     let request = RequestBody::RelationListFrom(RelationListFromRequest {
         from_entity: from,
         relation_type_filter: String::new(),
@@ -163,6 +172,16 @@ async fn typed_relations(
         panic!("RELATION_LIST_FROM failed: {body:?}");
     };
     page.items
+}
+
+/// The typed relations leaving `from`; open generic edges are left out.
+async fn typed_relations(
+    client: &mut Client,
+    space: Space,
+    from: [u8; 16],
+) -> Vec<TypedRelationView> {
+    relations_from(client, space, from)
+        .await
         .into_iter()
         .filter_map(|edge| match edge {
             RelationView::Typed(edge) => Some(edge),
@@ -473,6 +492,242 @@ async fn each_space_coins_its_own_open_predicate() {
         assert_eq!(bindings[0].0, space.id(), "{space:?}: {bindings:?}");
         assert_eq!(bindings[0].1, people[0].predicate);
     }
+    drop(client);
+    server.stop().await;
+}
+
+/// A chat turn from Nate to Joanna.
+const TOURNAMENT_TURN: &str =
+    "Hey Joanna! That's cool! I won my first video game tournament last week - so exciting!";
+const CREATOR: &str = "Nate";
+const AUDIENCE: &str = "Joanna";
+const RESOLVED_TOURNAMENT: &str = "Nate’s first video game tournament";
+const RESOLVED_WIN: &str = "winning Nate’s first video game tournament";
+
+fn tournament_source() -> SourceContext {
+    let identity = |name: &str| SourceIdentity::new(name.into()).expect("valid source identity");
+    let created_at = CreatedAt::new(
+        TimePoint::Civil(CivilDateTime::new(2022, 1, 21, 19, 31, 0, 0).expect("valid date")),
+        TimePrecision::Minute,
+        Some(Zone::Floating),
+    )
+    .expect("valid creation time");
+    SourceContext::new(
+        SourceContextParts {
+            created_at: Some(created_at),
+            creator: Some(identity(CREATOR)),
+            submitter: None,
+            audience: vec![AudienceMember {
+                agent: identity(AUDIENCE),
+                primary: true,
+            }],
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        TOURNAMENT_TURN,
+    )
+    .expect("valid source context")
+}
+
+/// A stated fact by the creator with no links.
+fn tournament_fact(
+    id: Option<&str>,
+    quote: &str,
+    (base_form, definition): (&str, &str),
+    roles: Value,
+    circumstances: Value,
+    time: Value,
+) -> Value {
+    json!({
+        "id": id, "quote": quote,
+        "predicate": {"base_form": base_form, "definition": definition},
+        "roles": roles, "circumstances": circumstances, "polarity": "positive",
+        "modality": "actual", "recurrence": "single", "basis": "stated", "links": [],
+        "time": time, "source": {"who": CREATOR, "relayed_by": null}
+    })
+}
+
+/// The five facts a model composed for [`TOURNAMENT_TURN`]: a greeting to the
+/// audience, an unresolved evaluation, the win (nested as the reason of the
+/// excitement), taking part in the tournament, and the excitement. Subject
+/// and object of the win and of taking part are each given twice, as the
+/// verbatim surface and as the referent resolved from context.
+fn tournament_facts() -> Vec<Value> {
+    let today = |anchor: &str| json!({"value": "2022-01-21", "precision": "day", "anchor": anchor, "quote": null});
+    let last_week = json!({
+        "value": "2022-01-10/2022-01-16", "precision": "unknown_within_range",
+        "anchor": "the calendar week before the creation date", "quote": "last week"
+    });
+    let tournament_roles = json!([
+        {"role": "subject", "quote": "I"},
+        {"role": "subject", "value": CREATOR},
+        {"role": "object", "quote": "my first video game tournament"},
+        {"role": "object", "value": RESOLVED_TOURNAMENT}
+    ]);
+    let mut compete = tournament_fact(
+        None,
+        "I won my first video game tournament last week",
+        ("compete", "take part as a contestant in a competition"),
+        tournament_roles.clone(),
+        json!([]),
+        last_week.clone(),
+    );
+    compete["basis"] = json!("inferred");
+    let mut excitement = tournament_fact(
+        None,
+        "so exciting!",
+        (
+            "find",
+            "experience something as having a particular quality",
+        ),
+        json!([{"role": "subject", "value": CREATOR}, {"role": "object", "value": RESOLVED_WIN}]),
+        json!([{"kind": "evaluation", "quote": "so exciting"}]),
+        today("as of message creation"),
+    );
+    excitement["links"] = json!([{"relation": "reason", "target": "f3"}]);
+    vec![
+        tournament_fact(
+            None,
+            "Hey Joanna!",
+            ("greet", "address someone with a salutation"),
+            json!([{"role": "subject", "value": CREATOR}, {"role": "recipient", "value": AUDIENCE}]),
+            json!([]),
+            json!({"value": "2022-01-21T19:31:00", "precision": "second", "anchor": "at message creation", "quote": null}),
+        ),
+        tournament_fact(
+            None,
+            "That's cool!",
+            ("be", "have a quality in the speaker’s judgment"),
+            json!([{"role": "subject", "quote": "That"}, {"role": "object", "quote": "cool"}]),
+            json!([{"kind": "coreference", "value": "The referent of “That” is not identified in this memory."}]),
+            today("as of message creation"),
+        ),
+        tournament_fact(
+            Some("f3"),
+            "I won my first video game tournament last week",
+            ("win", "finish as the victor in a competition"),
+            tournament_roles,
+            json!([{"kind": "ordinal", "quote": "first"}]),
+            last_week,
+        ),
+        compete,
+        excitement,
+    ]
+}
+
+/// Answers the memory's compose call with [`tournament_facts`] and a recall
+/// follow-up with no further facts.
+async fn tournament_composer() -> Provider {
+    Provider::scripted(|request| {
+        let parts: Vec<Value> = request["messages"]
+            .as_array()?
+            .iter()
+            .filter_map(|message| serde_json::from_str(message["content"].as_str()?).ok())
+            .collect();
+        let task = parts.iter().find(|part| part["instruction"].is_string())?;
+        let facts = if task["target_mentions"].is_array() {
+            Vec::new()
+        } else {
+            tournament_facts()
+        };
+        Some(json!({"assertions": facts}))
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resolved_subject_and_object_project_a_statement_and_a_recipient_only_a_generic_edge() {
+    let _harness = HARNESS.lock().await;
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let provider = tournament_composer().await;
+    let server = boot(
+        data.path(),
+        &provider,
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+    )
+    .await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(PEOPLE, SUBJECT).await;
+    let mut events = Subscription::open(&server, PEOPLE).await;
+    let source = tournament_source();
+    let (_, reply) = client
+        .call(RequestBody::Encode(EncodeRequest {
+            text: TOURNAMENT_TURN.into(),
+            session_id: 0,
+            txn_id: None,
+            source_context: Some((&source).into()),
+            act_as: PEOPLE.act_as(SUBJECT),
+            wait: WaitMode::Ack,
+            allow_duplicates: false,
+        }))
+        .await;
+    let ResponseBody::Encode(encoded) = reply else {
+        panic!("ENCODE of the tournament turn failed: {reply:?}");
+    };
+    events.wait_for_extraction(&[encoded.memory_id]).await;
+    let (nate, _) = client.extracted_entity(PEOPLE, CREATOR).await;
+    let (joanna, _) = client.extracted_entity(PEOPLE, AUDIENCE).await;
+
+    // Taking part and the excitement are statements about Nate with their
+    // resolved objects; the nested win, the unresolved evaluation and the
+    // object-less greeting are not.
+    let mut listed: Vec<_> = statements(&mut client, PEOPLE)
+        .await
+        .into_iter()
+        .map(|statement| {
+            let base_form = statement
+                .predicate
+                .strip_prefix("brain:")
+                .and_then(|name| name.split_once("--"))
+                .map(|(base_form, _)| base_form.to_owned())
+                .unwrap_or_else(|| panic!("an open predicate: {}", statement.predicate));
+            (
+                base_form,
+                statement.subject,
+                statement.object,
+                statement.kind,
+            )
+        })
+        .collect();
+    listed.sort_by(|left, right| left.0.cmp(&right.0));
+    let text = |value: &str| StatementObjectWire::Value(StatementValueWire::Text(value.into()));
+    assert_eq!(
+        listed,
+        vec![
+            (
+                "compete".to_owned(),
+                nate,
+                text(RESOLVED_TOURNAMENT),
+                StatementKindWire::Event
+            ),
+            (
+                "find".to_owned(),
+                nate,
+                text(RESOLVED_WIN),
+                StatementKindWire::Fact
+            ),
+        ]
+    );
+
+    // The greeting links Nate to Joanna only through its recipient edge.
+    let edges = relations_from(&mut client, PEOPLE, nate).await;
+    let generic: Vec<&GenericRelationView> = edges
+        .iter()
+        .filter_map(|edge| match edge {
+            RelationView::Generic(edge) => Some(edge),
+            RelationView::Typed(_) => None,
+        })
+        .collect();
+    assert_eq!(edges.len(), generic.len(), "no typed relation: {edges:?}");
+    assert_eq!(generic.len(), 1, "{edges:?}");
+    let label = &generic[0].identity.label;
+    assert_eq!(
+        (generic[0].to_entity, label.slot(), label.base_form()),
+        (joanna, GenericRelationSlot::Recipient, "greet")
+    );
     drop(client);
     server.stop().await;
 }

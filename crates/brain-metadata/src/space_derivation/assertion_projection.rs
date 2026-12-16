@@ -236,12 +236,10 @@ fn project_predicate(
 ) -> (Option<StatementEffect>, Option<EdgeEffect>) {
     let bound_role = |ordinal: usize| {
         let role = predicate.roles.get(ordinal)?;
-        fillers(assertion)
-            .find(|(slot, filler)| {
-                *slot == role.structural_slot()
-                    && filler.schema_role.as_deref() == Some(&*role.name)
-            })
-            .map(|(_, filler)| filler)
+        projected_filler(fillers(assertion).filter_map(|(slot, filler)| {
+            (slot == role.structural_slot() && filler.schema_role.as_deref() == Some(&*role.name))
+                .then_some(filler)
+        }))
     };
     let (subject, object) = if let Some(relation) = predicate.relation {
         (
@@ -249,12 +247,9 @@ fn project_predicate(
             bound_role(usize::from(relation.to_role.ordinal())),
         )
     } else {
-        let structural_role = |slot| {
-            fillers(assertion).find_map(|(actual, filler)| (actual == slot).then_some(filler))
-        };
         (
-            structural_role(StructuralSlot::Subject),
-            structural_role(StructuralSlot::Object),
+            slot_filler(assertion, StructuralSlot::Subject),
+            slot_filler(assertion, StructuralSlot::Object),
         )
     };
     let (Some(subject), Some(object)) = (subject.and_then(entity), object) else {
@@ -278,13 +273,13 @@ fn project_predicate(
 
 /// An open sense projects from its structural subject and object: an entity
 /// subject with an entity or literal object gives a statement, and an entity
-/// object also gives a `related_to` edge from subject to object.
+/// object also gives a `related_to` edge from subject to object. Entities in
+/// other slots (recipient, participant, destination, location) reach the graph
+/// only as the assertion's generic edges.
 fn project_open(assertion: &Assertion) -> (Option<StatementEffect>, Option<EdgeEffect>) {
-    let structural_role =
-        |slot| fillers(assertion).find_map(|(actual, filler)| (actual == slot).then_some(filler));
     let (Some(subject), Some(object)) = (
-        structural_role(StructuralSlot::Subject).and_then(entity),
-        structural_role(StructuralSlot::Object),
+        slot_filler(assertion, StructuralSlot::Subject).and_then(entity),
+        slot_filler(assertion, StructuralSlot::Object),
     ) else {
         return (None, None);
     };
@@ -299,6 +294,27 @@ fn project_open(assertion: &Assertion) -> (Option<StatementEffect>, Option<EdgeE
         object,
     });
     (statement, edge)
+}
+
+/// The filler a projection reads from one structural slot.
+fn slot_filler(assertion: &Assertion, slot: StructuralSlot) -> Option<&CitedValue> {
+    projected_filler(
+        fillers(assertion).filter_map(|(actual, filler)| (actual == slot).then_some(filler)),
+    )
+}
+
+/// A slot may hold one referent twice, as its verbatim surface ("I", "my
+/// first tournament") and as its resolution (the creator, "Nate's first
+/// tournament"). A projection reads the referent that stands without its
+/// memory: an entity first, then a literal resolved from context, then a
+/// verbatim quote; among equals, the first filler.
+fn projected_filler<'a>(slot: impl Iterator<Item = &'a CitedValue>) -> Option<&'a CitedValue> {
+    slot.min_by_key(|filler| match (&filler.value, &filler.citation) {
+        (Value::Entity { .. }, _) => 0,
+        (Value::Literal(_), Citation::Span(_)) => 2,
+        (Value::Literal(_), _) => 1,
+        _ => 3,
+    })
 }
 
 fn statement_object(object: &CitedValue) -> Option<StatementObject> {
