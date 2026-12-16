@@ -1437,15 +1437,18 @@ struct RecallTraceEmbed {
 }
 
 struct RecallTraceFilterChain {
-    before: u32,
+    before: u32, after_salience: u32,
     after_type: u32, after_temporal: u32, after_confidence: u32,
-    after_tombstone: u32, after_supersession: u32, after_as_of: u32, after_limit: u32,
+    after_tombstone: u32, after_supersession: u32, after_as_of: u32,
+    after_summary: u32, after_limit: u32,
+    dropped_by_salience: Vec<RecallTraceDroppedId>,
     dropped_by_type: Vec<MemoryId>,
     dropped_by_temporal: Vec<MemoryId>,
     dropped_by_confidence: Vec<MemoryId>,
     dropped_by_tombstone: Vec<MemoryId>,
     dropped_by_supersession: Vec<RecallTraceDroppedId>,
     dropped_by_as_of: Vec<RecallTraceDroppedId>,
+    dropped_by_summary: Vec<RecallTraceDroppedId>,
     dropped_by_limit: Vec<RecallTraceDroppedId>,
 }
 

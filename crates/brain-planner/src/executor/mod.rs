@@ -54,7 +54,7 @@ pub use resident_space_records::{
     RecallLaneMetrics, RecallReadPolicy, RecordsFrontier, RecordsPhaseSnapshot,
     ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentRecallRead, ResidentSpaceRead,
     ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse, ResidentSpaceWrite,
-    StampedEncode,
+    StampedEncode, WeighingAccount,
 };
 pub use resident_space_vectors::{
     with_vector_snapshot, EntityHits, HypeAdmission, HypeHit, HypeRow, MemoryChange,

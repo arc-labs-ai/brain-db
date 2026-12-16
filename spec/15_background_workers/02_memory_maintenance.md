@@ -335,7 +335,9 @@ A Consolidated memory:
 - Starts at `DEFAULT_INITIAL_SALIENCE = 0.7`, with a 90-day half-life — slower decay than Episodic.
 - Is searchable like any other memory.
 
-Sources are still searchable too — RECALL might return the Consolidated and the Episodics. The agent can then choose what to use.
+Sources are still searchable too — RECALL returns the Consolidated alongside the Episodics, each on its own score, and the agent chooses what to use. A summary is withheld only when every one of its sources already ranks ahead of it; the trace names it in `filter_chain.dropped_by_summary` ([`03_read_pipeline.md`](../05_operations/03_read_pipeline.md)).
+
+A Consolidated memory is derived like any other memory: detection, composition, admission, entity grounding and HyPE questions run on its text.
 
 ### 27. The cost
 

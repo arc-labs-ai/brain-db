@@ -28,7 +28,7 @@ use brain_planner::executor::{
     ExactRecallInputs, ExactRecallMetrics, HypeAdmission, QueryDeadline, QueryExecutionError,
     RecallLaneMetrics, ResidentHypeScorer, ResidentRecallRead, ResidentSpaceRead,
     ResidentSpaceRecordsError, ResidentSpaceVectors, ResidentStatementVectorScorer,
-    StatementVectorAdmission, StatementVectorWidth,
+    StatementVectorAdmission, StatementVectorWidth, WeighingAccount,
 };
 use brain_planner::plan::recall::ScopedRecallLoweringError;
 use brain_planner::query::{
@@ -1612,9 +1612,9 @@ struct ResidentTraceStages<'a> {
     graph_only: &'a [RankedItemId],
     diagnostics: Option<&'a RecallTraceDiagnostics>,
     occurrence: brain_protocol::ops::memory::RecallTraceOccurrence,
-    fusion: Option<OperatorMetrics>,
     limit: Option<OperatorMetrics>,
     fusion_details: &'a [FusedItem],
+    weighing: Option<&'a WeighingAccount>,
     dropped_by_limit: &'a [RankedItemId],
     operators: String,
     elapsed: Duration,
@@ -1639,9 +1639,9 @@ impl<'a> From<&'a ExactRecallMetrics> for ResidentTraceStages<'a> {
             graph_only: metrics.graph_only(),
             diagnostics: Some(metrics.diagnostics()),
             occurrence: *metrics.occurrence(),
-            fusion: metrics.fusion(),
             limit: metrics.limit(),
             fusion_details: metrics.fusion_details(),
+            weighing: Some(metrics.weighing()),
             dropped_by_limit: metrics.dropped_by_limit(),
             operators: resident_operator_detail(metrics.observations()),
             elapsed: metrics.elapsed(),
@@ -1758,9 +1758,14 @@ fn resident_recall_trace(
     answer: &brain_planner::resolution::Answer,
 ) -> Option<Box<RecallTrace>> {
     let stages = stages?;
-    let before = stages.fusion.map_or(0, |operator| {
-        resident_wire_count(operator.counts().candidates())
-    });
+    let (before, after_salience, after_summary) = match stages.weighing {
+        Some(weighing) => (
+            resident_wire_count(weighing.fused()),
+            resident_wire_count(weighing.after_salience()),
+            resident_wire_count(weighing.after_summary()),
+        ),
+        None => (0, 0, 0),
+    };
     let after_limit = stages.limit.map_or(0, |operator| {
         resident_wire_count(operator.counts().candidates())
     });
@@ -1838,19 +1843,31 @@ fn resident_recall_trace(
             .collect(),
         filter_chain: RecallTraceFilterChain {
             before,
-            after_type: before,
-            after_temporal: before,
-            after_confidence: before,
-            after_tombstone: before,
-            after_supersession: before,
-            after_as_of: before,
+            after_salience,
+            after_type: after_salience,
+            after_temporal: after_salience,
+            after_confidence: after_salience,
+            after_tombstone: after_salience,
+            after_supersession: after_salience,
+            after_as_of: after_salience,
+            after_summary,
             after_limit,
+            dropped_by_salience: dropped_ids_wire(
+                stages
+                    .weighing
+                    .map_or(&[][..], WeighingAccount::dropped_by_salience),
+            ),
             dropped_by_type: Vec::new(),
             dropped_by_temporal: Vec::new(),
             dropped_by_confidence: Vec::new(),
             dropped_by_tombstone: Vec::new(),
             dropped_by_supersession: Vec::new(),
             dropped_by_as_of: Vec::new(),
+            dropped_by_summary: dropped_ids_wire(
+                stages
+                    .weighing
+                    .map_or(&[][..], WeighingAccount::dropped_by_summary),
+            ),
             dropped_by_limit: dropped_ids_wire(stages.dropped_by_limit),
         },
         rerank: Some(RecallTraceRerank {
@@ -2944,9 +2961,9 @@ pub mod tests {
             graph_only: &[reached],
             diagnostics: None,
             occurrence: Default::default(),
-            fusion: None,
             limit: None,
             fusion_details: &[],
+            weighing: None,
             dropped_by_limit: &[],
             operators: String::new(),
             elapsed: Duration::from_millis(4),
@@ -2982,9 +2999,9 @@ pub mod tests {
             graph_only: &[],
             diagnostics: None,
             occurrence: Default::default(),
-            fusion: None,
             limit: None,
             fusion_details: &[],
+            weighing: None,
             dropped_by_limit: &[],
             operators: String::new(),
             elapsed: Duration::ZERO,
@@ -3041,6 +3058,7 @@ pub mod tests {
             })
             .collect();
         let over_wire_count = u64::from(u32::MAX) + 1;
+        let weighing = WeighingAccount::new(over_wire_count + 1, &[], &[]);
         let stages = ResidentTraceStages {
             statements: Vec::new(),
             statement_sources: &[],
@@ -3064,9 +3082,9 @@ pub mod tests {
                 source_rows: 84,
                 posting_entries: 0,
             }),
-            fusion: Some(measured(0, over_wire_count + 1, 1)),
             limit: Some(measured(0, 1, 0)),
             fusion_details: &fusion_details,
+            weighing: Some(&weighing),
             dropped_by_limit: dropped,
             operators: resident_operator_detail([
                 ("lexical-access", Estimate::Estimated(0), None),
@@ -3234,6 +3252,13 @@ pub mod tests {
             };
             FUSED_CEILING
         ];
+        // Salience and summary drops keep at most 64 ids each (TRACE_SAMPLE).
+        let sampled_drop = RecallTraceDroppedId {
+            kind: RankedItemKindWire::Memory,
+            id: u128::MAX,
+        };
+        trace.filter_chain.dropped_by_salience = vec![sampled_drop; 64];
+        trace.filter_chain.dropped_by_summary = vec![sampled_drop; 64];
         // Each lane keeps 64 candidates, each text cut to 256 bytes
         // (brain-planner/src/executor/resident_exact_recall.rs TRACE_SAMPLE,
         // TRACE_TEXT_BYTES).

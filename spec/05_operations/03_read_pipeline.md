@@ -104,6 +104,17 @@ appear in `trace.assembly.graph_only`. The index walk processes at most 200
 entries per seed and obeys the query's edge-entry and fusion candidate ceilings.
 Claim lookup results through `resolved_cell` are returned in `claims`.
 
+**Consolidated memories rank on their own score, alongside their sources.**
+After weighing, a `Consolidated` candidate is withheld only when every memory
+it holds a `DerivedFrom` edge to already ranks ahead of it: it would add nothing
+the reader has not been given. A summary that ranks ahead of any of its sources,
+or whose sources are not candidates, is returned. A source is never removed in
+favour of its summary, and a summary never takes a source's score. A summary
+with no readable sources (none, only itself, or more than recall reads) is kept.
+The returned summary's sources are reachable through `include_edges`
+(`DerivedFrom`). Every withheld summary is named in
+`trace.filter_chain.dropped_by_summary`.
+
 **The rerank is a load gate, not a request flag.** There is no rerank field on
 `RecallRequest`, so there is nothing for a caller to opt into and no
 capability-refusal code to return. The one control is deploy-time
@@ -903,24 +914,30 @@ fusion.
 
 #### 21b. Per-filter-step drops
 
-The filter chain's survivor counts (`before`, `after_type`, `after_temporal`,
-`after_confidence`, `after_tombstone`, `after_supersession`, `after_as_of`,
-`after_limit`) are unchanged — always present, regardless of `trace`. Each step
-now also carries exactly which ids it removed. Four of the seven drop lists are
-plain memory-id lists; the last three are kind-tagged, because they can drop
-`Statement` and `Relation` items too — not just `Memory` ones:
+The filter chain's survivor counts (`before`, `after_salience`, `after_type`,
+`after_temporal`, `after_confidence`, `after_tombstone`, `after_supersession`,
+`after_as_of`, `after_summary`, `after_limit`) are always present, regardless of
+`trace`. `before` counts every fused candidate. Each step also carries exactly
+which ids it removed, so every fused candidate is either returned or named in
+exactly one drop list (each list holds at most 64 ids; the counts are exact).
+Four of the drop lists are plain memory-id lists; the others are kind-tagged,
+because they can drop `Statement` and `Relation` items too — not just `Memory`
+ones:
 
 ```rust
 struct RecallTraceFilterChain {
     before: u32,
+    after_salience: u32,   // salience at the read time reaches `salience_floor`
     after_type: u32,
     after_temporal: u32,
     after_confidence: u32,
     after_tombstone: u32,
     after_supersession: u32,
     after_as_of: u32,
+    after_summary: u32,    // Consolidated memories trailing all their sources withheld
     after_limit: u32,
     // full-detail only; empty on trace: false and on any step that dropped nothing
+    dropped_by_salience: Vec<RecallTraceDroppedId>,
     dropped_by_type: Vec<WireMemoryId>,
     dropped_by_temporal: Vec<WireMemoryId>,
     dropped_by_confidence: Vec<WireMemoryId>,
@@ -928,6 +945,7 @@ struct RecallTraceFilterChain {
     // kind-tagged — see below
     dropped_by_supersession: Vec<RecallTraceDroppedId>,
     dropped_by_as_of: Vec<RecallTraceDroppedId>,
+    dropped_by_summary: Vec<RecallTraceDroppedId>,
     dropped_by_limit: Vec<RecallTraceDroppedId>,
 }
 
@@ -970,7 +988,11 @@ three are different in kind, not just in practice:
   `filter_as_of` passes `Memory` / `Entity` / `Relation` through because
   bi-temporal validity is "a statement-layer property today" — so an as-of
   drop is definitionally a `Statement`.
-- **Limit** truncation runs last, after all six filters, over the fully
+- **Salience** and **summary** drops are always `Memory` items; they share
+  the kind-tagged shape so every drop list a caller joins on reads the same.
+  The salience step runs first, on the fused list; the summary step runs after
+  weighing (§ "Consolidated memories rank on their own score").
+- **Limit** truncation runs last, after all the filters, over the fully
   fused-and-filtered survivor list, which by then can hold any item kind
   that made it through the chain — so its drops need the same kind tag as
   supersession and as-of, for the same reason (a plain `WireMemoryId` can't

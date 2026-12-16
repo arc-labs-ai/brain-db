@@ -142,7 +142,7 @@ fn page(ranks: &[FusedItem], limit: usize) -> Page {
         .collect()
 }
 
-/// Weighs every candidate, orders, filters redundant summaries and takes `limit`: the recall
+/// Weighs every candidate, orders, withholds trailing summaries and takes `limit`: the recall
 /// without a bound. Returns the page and the graph seeds.
 fn unbounded(
     snapshot: &Snapshot,
@@ -185,14 +185,7 @@ fn unbounded(
         let lowest = ranks.last().map_or(0.0, |item| item.fused_score);
         ranks.extend(weigh_all(graph_ranks(graph, lowest)));
     }
-    let candidates: std::collections::HashSet<_> = direct
-        .iter()
-        .map(|(id, _)| *id)
-        .chain(graph.into_iter().flatten().map(|(id, _)| *id))
-        .collect();
-    summaries
-        .retain_novel(&mut ranks, |id| candidates.contains(&id), || Ok(()))
-        .unwrap();
+    summaries.withhold_trailing(&mut ranks, || Ok(())).unwrap();
     (page(&ranks, limit), seeds)
 }
 
@@ -227,8 +220,72 @@ fn bounded(
         ranks.extend(graph_ranks(graph, lowest));
     }
     weighing.weigh_candidates(snapshot, ranks).unwrap();
-    let (ranks, weights) = weighing.finish(|| Ok(())).unwrap();
+    let (ranks, weights, _) = weighing.finish(|| Ok(())).unwrap();
     (page(&ranks, limit), seeds, weights)
+}
+
+/// Every candidate weighing removes is reported: the faded one under the
+/// salience floor and the summary whose sources all rank ahead of it. A
+/// summary ahead of one of its sources stays on the page.
+#[test]
+fn weighing_reports_every_candidate_it_removes() {
+    let mut snapshot = Snapshot::default();
+    let (first, second, faded) = (id(1), id(2), id(3));
+    let (leading, trailing) = (id(10), id(11));
+    for source in [first, second] {
+        snapshot.add(source, memory(1.0, false));
+    }
+    snapshot.add(
+        faded,
+        Memory {
+            weight: None,
+            ..memory(1.0, false)
+        },
+    );
+    for summary in [leading, trailing] {
+        snapshot.add(
+            summary,
+            Memory {
+                kind: MemoryKind::Consolidated,
+                ..memory(1.0, false)
+            },
+        );
+        snapshot.derive(summary, first);
+        snapshot.derive(summary, second);
+    }
+    let direct = [
+        (first, 1.0),
+        (leading, 0.9),
+        (second, 0.8),
+        (faded, 0.7),
+        (trailing, 0.6),
+    ];
+
+    let mut weighing = BoundedWeighing::new(10).require_complete(true);
+    weighing
+        .weigh_candidates(
+            &mut snapshot,
+            direct
+                .iter()
+                .map(|(id, score)| fused(*id, *score))
+                .collect(),
+        )
+        .unwrap();
+    assert_eq!(weighing.len(), 4);
+    let (ranks, _, drops) = weighing.finish(|| Ok(())).unwrap();
+    assert_eq!(
+        page(&ranks, 10)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+        [first, leading, second]
+    );
+    assert_eq!(drops.under_salience(), [faded]);
+    assert_eq!(drops.trailing_summaries(), [trailing]);
+    assert_eq!(
+        ranks.len() + drops.under_salience().len() + drops.trailing_summaries().len(),
+        direct.len()
+    );
 }
 
 #[test]

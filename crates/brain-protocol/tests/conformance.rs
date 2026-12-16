@@ -2699,14 +2699,20 @@ define predicate calibrated {
                 },
             ],
             filter_chain: RecallTraceFilterChain {
-                before: 12,
+                before: 13,
+                after_salience: 12,
                 after_type: 12,
                 after_temporal: 10,
                 after_confidence: 8,
                 after_tombstone: 8,
                 after_supersession: 7,
                 after_as_of: 7,
+                after_summary: 6,
                 after_limit: 5,
+                dropped_by_salience: vec![RecallTraceDroppedId {
+                    kind: RankedItemKindWire::Memory,
+                    id: mid(),
+                }],
                 dropped_by_type: Vec::new(),
                 dropped_by_temporal: Vec::new(),
                 dropped_by_confidence: Vec::new(),
@@ -2717,6 +2723,10 @@ define predicate calibrated {
                 }],
                 dropped_by_as_of: vec![RecallTraceDroppedId {
                     kind: RankedItemKindWire::Relation,
+                    id: mid(),
+                }],
+                dropped_by_summary: vec![RecallTraceDroppedId {
+                    kind: RankedItemKindWire::Memory,
                     id: mid(),
                 }],
                 dropped_by_limit: vec![RecallTraceDroppedId {

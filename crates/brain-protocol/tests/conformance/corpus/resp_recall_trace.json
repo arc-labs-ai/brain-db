@@ -306,14 +306,22 @@
       ],
       "space_reads": [],
       "filter_chain": {
-        "before": 12,
+        "before": 13,
+        "after_salience": 12,
         "after_type": 12,
         "after_temporal": 10,
         "after_confidence": 8,
         "after_tombstone": 8,
         "after_supersession": 7,
         "after_as_of": 7,
+        "after_summary": 6,
         "after_limit": 5,
+        "dropped_by_salience": [
+          {
+            "kind": 0,
+            "id": 33059591799037110662230
+          }
+        ],
         "dropped_by_type": [],
         "dropped_by_temporal": [],
         "dropped_by_confidence": [],
@@ -327,6 +335,12 @@
         "dropped_by_as_of": [
           {
             "kind": 3,
+            "id": 33059591799037110662230
+          }
+        ],
+        "dropped_by_summary": [
+          {
+            "kind": 0,
             "id": 33059591799037110662230
           }
         ],

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef};
 use brain_index::RankedItemId;
@@ -14,6 +14,11 @@ type EdgeTable = redb::ReadOnlyTable<&'static [u8], EdgeData>;
 
 /// The `Consolidated` memories among one recall's weighed candidates, each
 /// with the sources it holds, in the order they were noted.
+///
+/// A summary is returned alongside its sources and ranks on its own score.
+/// It is withheld only when every source it holds already ranks ahead of it,
+/// so it would add nothing the reader has not already been given; a source
+/// is never removed in favour of its summary.
 #[derive(Default)]
 pub struct ConsolidatedHits {
     summaries: Vec<(MemoryId, Vec<MemoryId>)>,
@@ -26,51 +31,82 @@ impl ConsolidatedHits {
         self.summaries.push((summary, sources));
     }
 
-    /// Remove summaries whose sources are all represented in the candidate set.
-    pub fn retain_novel(
+    /// Removes from `ranks`, which is in returned order, every noted summary
+    /// whose sources all rank ahead of it, and returns the removed summaries
+    /// in rank order.
+    pub fn withhold_trailing(
         &self,
         ranks: &mut Vec<FusedItem>,
-        ranked: impl Fn(MemoryId) -> bool,
         mut checkpoint: impl FnMut() -> RecallResult<()>,
-    ) -> RecallResult<usize> {
-        let mut redundant = HashSet::new();
-        for (summary, sources) in &self.summaries {
-            checkpoint()?;
-            if SummaryCoverage::of(*summary, sources, &ranked) == SummaryCoverage::Represented {
-                redundant.insert(RankedItemId::Memory(*summary));
+    ) -> RecallResult<Vec<MemoryId>> {
+        if self.summaries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut positions = HashMap::with_capacity(ranks.len());
+        for (at, item) in ranks.iter().enumerate() {
+            if at.is_multiple_of(CHECKPOINT) {
+                checkpoint()?;
+            }
+            if let RankedItemId::Memory(id) = item.id {
+                positions.insert(id, at);
             }
         }
-        if redundant.is_empty() {
-            return Ok(0);
+        let mut withheld = HashSet::new();
+        for (summary, sources) in &self.summaries {
+            checkpoint()?;
+            let Some(&at) = positions.get(summary) else {
+                continue;
+            };
+            if SummaryPlace::of(*summary, at, sources, &positions) == SummaryPlace::Trailing {
+                withheld.insert(RankedItemId::Memory(*summary));
+            }
         }
-        let before = ranks.len();
-        ranks.retain(|item| !redundant.contains(&item.id));
-        Ok(before - ranks.len())
+        let mut removed = Vec::with_capacity(withheld.len());
+        ranks.retain(|item| match item.id {
+            RankedItemId::Memory(id) if withheld.contains(&item.id) => {
+                removed.push(id);
+                false
+            }
+            _ => true,
+        });
+        Ok(removed)
     }
 }
 
-/// Coverage is measured against the fused candidate set, before weighing
-/// or page limits. Empty, self-only and unreadable coverage confer no claim.
-#[derive(PartialEq, Eq)]
-enum SummaryCoverage {
+/// How often [`ConsolidatedHits::withhold_trailing`] checks the deadline
+/// while indexing positions.
+const CHECKPOINT: usize = 64;
+
+/// Where a summary ranks against the sources it holds. Empty, self-only and
+/// unreadable source lists place it [`SummaryPlace::Unknown`], which keeps it.
+#[derive(PartialEq, Eq, Debug)]
+enum SummaryPlace {
     Unknown,
-    RepresentsMissingSource,
-    Represented,
+    /// At least one source ranks behind it or is not a candidate: the
+    /// summary brings that source's content forward.
+    Leads,
+    /// Every source ranks ahead of it.
+    Trailing,
 }
 
-impl SummaryCoverage {
-    fn of(summary: MemoryId, sources: &[MemoryId], ranked: &impl Fn(MemoryId) -> bool) -> Self {
-        let mut coverage = Self::Unknown;
+impl SummaryPlace {
+    fn of(
+        summary: MemoryId,
+        at: usize,
+        sources: &[MemoryId],
+        positions: &HashMap<MemoryId, usize>,
+    ) -> Self {
+        let mut place = Self::Unknown;
         for &source in sources {
             if source == summary {
                 continue;
             }
-            if !ranked(source) {
-                return Self::RepresentsMissingSource;
+            match positions.get(&source) {
+                Some(&rank) if rank < at => place = Self::Trailing,
+                _ => return Self::Leads,
             }
-            coverage = Self::Represented;
         }
-        coverage
+        place
     }
 }
 
@@ -228,7 +264,8 @@ mod tests {
             wtxn.commit().unwrap();
         }
 
-        /// Notes every row, filter_summariess `ranks` in one snapshot and applies `limit`.
+        /// Notes every row, withholds trailing summaries from `ranks` in one
+        /// snapshot and applies `limit`. Returns how many summaries were withheld.
         fn filter_summaries(
             &self,
             rows: &[&MemoryMetadata],
@@ -247,16 +284,9 @@ mod tests {
                     hits.note(row.memory_id(), sources);
                 }
             }
-            let candidates: HashSet<_> = ranks.iter().map(|item| item.id).collect();
-            let removed = hits
-                .retain_novel(
-                    ranks,
-                    |id| candidates.contains(&RankedItemId::Memory(id)),
-                    || Ok(()),
-                )
-                .unwrap();
+            let removed = hits.withhold_trailing(ranks, || Ok(())).unwrap();
             ranks.truncate(limit);
-            removed
+            removed.len()
         }
     }
 
@@ -406,6 +436,55 @@ mod tests {
         assert_eq!(
             page(&ranks),
             [at(&kept, 0.9), at(&unlinked, 0.8), at(&linked, 0.7)]
+        );
+    }
+
+    /// A summary that ranks ahead of any one of its sources is returned
+    /// alongside them, on its own score.
+    #[test]
+    fn a_summary_ranked_ahead_of_a_source_is_returned_alongside_its_sources() {
+        let space = Space::new();
+        let [first, second, other] = [1, 2, 3].map(|slot| space.memory(slot, MemoryKind::Episodic));
+        let summary = space.memory(4, MemoryKind::Consolidated);
+        space.derive(&summary, &[&first, &second]);
+
+        let mut ranks = vec![
+            fused(&first, 0.9),
+            fused(&summary, 0.8),
+            fused(&other, 0.6),
+            fused(&second, 0.5),
+        ];
+        let rows = [&first, &summary, &other, &second];
+        assert_eq!(space.filter_summaries(&rows, None, &mut ranks, 10), 0);
+        assert_eq!(
+            page(&ranks),
+            [
+                at(&first, 0.9),
+                at(&summary, 0.8),
+                at(&other, 0.6),
+                at(&second, 0.5)
+            ]
+        );
+    }
+
+    /// The top-ranked summary is returned first and never takes a source's place.
+    #[test]
+    fn a_summary_ranked_first_keeps_its_rank_and_every_source() {
+        let space = Space::new();
+        let [first, second] = [1, 2].map(|slot| space.memory(slot, MemoryKind::Episodic));
+        let summary = space.memory(3, MemoryKind::Consolidated);
+        space.derive(&summary, &[&first, &second]);
+
+        let mut ranks = vec![
+            fused(&summary, 0.9),
+            fused(&first, 0.8),
+            fused(&second, 0.7),
+        ];
+        let rows = [&summary, &first, &second];
+        assert_eq!(space.filter_summaries(&rows, None, &mut ranks, 10), 0);
+        assert_eq!(
+            page(&ranks),
+            [at(&summary, 0.9), at(&first, 0.8), at(&second, 0.7)]
         );
     }
 }

@@ -2815,17 +2815,29 @@ pub struct RecallTraceDroppedId {
 
 /// Filter-chain survivor counts after each step, mirroring the pipeline's
 /// internal `FilterChainStats`. Each field is the number of candidates that
-/// survived that step; `before` is the pre-filter fused count.
+/// survived that step; `before` is the pre-filter fused count. Every fused
+/// candidate is either returned or named in exactly one `dropped_by_*` list
+/// (each list is capped at 64 ids; the counts are exact).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceFilterChain {
     pub before: u32,
+    /// Candidates whose salience at the read time reaches the recall's
+    /// `salience_floor`.
+    pub after_salience: u32,
     pub after_type: u32,
     pub after_temporal: u32,
     pub after_confidence: u32,
     pub after_tombstone: u32,
     pub after_supersession: u32,
     pub after_as_of: u32,
+    /// Candidates left once every `Consolidated` memory whose `DerivedFrom`
+    /// sources all rank ahead of it is withheld. A summary that ranks ahead
+    /// of any of its sources is returned alongside them.
+    pub after_summary: u32,
     pub after_limit: u32,
+    /// Only populated in full-detail mode: the memories under the recall's
+    /// salience floor (empty = nothing dropped here).
+    pub dropped_by_salience: Vec<RecallTraceDroppedId>,
     /// Only populated in full-detail mode: which memory ids were removed
     /// by this specific filter step (empty = nothing dropped here). This
     /// step only ever drops `Memory` items in practice, so it stays a
@@ -2855,6 +2867,11 @@ pub struct RecallTraceFilterChain {
     /// as-of filter removed, kind-tagged since this step drops `Statement`
     /// items (empty = nothing dropped here).
     pub dropped_by_as_of: Vec<RecallTraceDroppedId>,
+    /// Only populated in full-detail mode: the `Consolidated` memories
+    /// withheld because every source they derive from ranks ahead of them
+    /// (empty = nothing dropped here). Each one's sources are returned or
+    /// named in `dropped_by_limit`.
+    pub dropped_by_summary: Vec<RecallTraceDroppedId>,
     /// Only populated in full-detail mode: which ids the final `limit`
     /// truncation removed, kind-tagged since the truncated tail can
     /// contain any item kind (empty = nothing dropped here).
