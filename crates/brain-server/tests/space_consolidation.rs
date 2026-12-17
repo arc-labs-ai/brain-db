@@ -516,17 +516,19 @@ async fn near_duplicates_consolidate_into_a_summary_said_at_its_latest_source_an
     let too_old = recall(&mut svc, TARGET, "invoice", Some(LATEST + 1), 20).await;
     assert!(too_old.iter().all(|hit| hit.memory_id != a));
 
-    // Coverage keeps rank order: both near-duplicate sources stay distinct
-    // evidence ahead of the lunch memory, which the next slot returns.
+    // Coverage keeps both near-duplicate sources as distinct evidence beside
+    // the lunch memory. "invoice" is held by half the space's memories, so
+    // only "lunch" carries lexical weight and the page's order is the fused
+    // rank, not the sources first.
     let diverse = recall(&mut svc, TARGET, "invoice lunch", None, 3).await;
     let order: Vec<_> = diverse.iter().map(|hit| hit.memory_id).collect();
     assert_eq!(order.len(), 3, "{diverse:?}");
     assert!(
-        order[..2].contains(&a) && order[..2].contains(&b),
+        order.contains(&a) && order.contains(&b) && order.contains(&c),
         "{diverse:?}"
     );
-    assert_eq!(order[2], c);
-    assert_eq!(diverse[2].created_at, None);
+    let lunch = diverse.iter().find(|hit| hit.memory_id == c).unwrap();
+    assert_eq!(lunch.created_at, None);
 
     let consolidations = provider.consolidations();
     let [request] = consolidations.as_slice() else {
@@ -856,7 +858,8 @@ define predicate bears_on {
 "#;
 
 /// The provider's answer: a summary for a consolidation request, one fact
-/// about the named referent for a summary's composition, none otherwise.
+/// about the named referent for the composition of a source or a summary,
+/// none otherwise.
 fn domain_reply(request: &str) -> String {
     if request.contains(CONSOLIDATION_PROMPT) {
         return DOMAINS
@@ -864,14 +867,16 @@ fn domain_reply(request: &str) -> String {
             .find(|domain| request.contains(domain.sources[0]))
             .map_or_else(|| NO_FACTS.into(), |domain| domain.summary.into());
     }
-    let Some(domain) = DOMAINS
-        .iter()
-        .find(|domain| request.contains(domain.summary))
-    else {
+    let Some((domain, quote)) = DOMAINS.iter().find_map(|domain| {
+        std::iter::once(domain.summary)
+            .chain(domain.sources)
+            .find(|text| request.contains(text))
+            .map(|text| (domain, text))
+    }) else {
         return NO_FACTS.into();
     };
     serde_json::json!({"assertions": [{
-        "id": null, "quote": domain.summary,
+        "id": null, "quote": quote,
         "predicate": {"base_form": "concern", "definition": "Be the state of a referent.", "symmetric": false},
         "roles": [
             {"role": "subject", "quote": domain.referent},
@@ -886,7 +891,7 @@ fn domain_reply(request: &str) -> String {
 }
 
 /// Consolidated memories in three unrelated domains are derived like any
-/// memory — their named referent becomes an entity — and RECALL returns each
+/// memory — they bind the named referent their sources bind — and RECALL returns each
 /// summary alongside its sources when it leads one of them, withholds it only
 /// when both sources rank ahead, reaches its sources through `DerivedFrom`
 /// edges, and accounts for every fused candidate in the trace.

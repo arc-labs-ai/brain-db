@@ -466,9 +466,23 @@ async fn referring_words_are_mentions_never_aliases_in_every_domain_and_language
             "{surface:?} referred to {name} but became its alias: {aliases:?}"
         );
     }
-    // No referring word resolves to any entity of the space.
-    for (surface, _) in REFERENCES {
+    // No referring word resolves to any entity of the space, except a
+    // description that is the entity's own name behind leading words half
+    // the space's memories hold: that names the entity at tier 2.
+    for (surface, name) in REFERENCES {
         let answer = client.resolve(SPACE, surface, 0).await;
+        if surface
+            .strip_suffix(name)
+            .is_some_and(|leading| leading.ends_with(' '))
+        {
+            let named = client.resolve(SPACE, name, 0).await;
+            assert_eq!(
+                (answer.outcome, answer.tier, answer.resolved_entity),
+                (ResolutionOutcomeWire::Resolved, 2, named.resolved_entity),
+                "{surface:?} names {name}: {answer:?}"
+            );
+            continue;
+        }
         assert_eq!(
             answer.outcome,
             ResolutionOutcomeWire::NotFound,

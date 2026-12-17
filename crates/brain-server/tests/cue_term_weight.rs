@@ -121,7 +121,7 @@ impl brain_extractors::ClassifierModel for ListedDetections {
 fn fact(quote: &str, (base_form, definition): (&str, &str), roles: Value) -> Value {
     json!({
         "id": null, "quote": quote,
-        "predicate": {"base_form": base_form, "definition": definition},
+        "predicate": {"base_form": base_form, "definition": definition, "symmetric": false},
         "roles": roles, "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": null, "basis": "stated",
         "links": [],

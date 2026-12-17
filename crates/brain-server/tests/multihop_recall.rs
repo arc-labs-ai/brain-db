@@ -925,33 +925,67 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
         TraceEvidenceId::Event(events[0].to_bytes())
     ));
 
-    // "beacon" is in every memory. Alone it is the cue's only evidence; beside
-    // terms that tell memories apart it adds none, so the memory sharing only
-    // "beacon" with the cue is no passage candidate.
-    for (cue, relation, unmatched) in [
-        ("beacon", RecallTraceSlotResolution::Unknown, None),
-        (
-            "routes archives beacon",
-            RecallTraceSlotResolution::Ambiguous { matches: 2 },
-            Some(missing),
-        ),
-    ] {
-        let answer = recall(&mut client, request(cue, 10, true)).await;
-        assert_unresolved_relation(&answer, orchid, relation);
-        assert_relevance_only(&answer, StatementLexical, matched);
-        assert_relevance_only(&answer, OccurrenceWalk, matched);
-        assert!(!returned(&answer, denied));
-        for source in std::iter::once(matched).chain(rejected_sources) {
-            assert_eq!(
-                returned(&answer, source),
-                Some(source) != unmatched,
-                "{cue:?}: passage candidate {source:032x}"
-            );
-        }
-        assert!(answer
-            .memories
-            .iter()
-            .all(|hit| hit.matched_statements.is_empty()));
+    // "beacon" is in every memory. Alone it is the cue's only evidence: the
+    // statement and occurrence lanes admit the matched memory on it, and every
+    // memory is a passage candidate.
+    let answer = recall(&mut client, request("beacon", 10, true)).await;
+    assert_unresolved_relation(&answer, orchid, RecallTraceSlotResolution::Unknown);
+    assert_relevance_only(&answer, StatementLexical, matched);
+    assert_relevance_only(&answer, OccurrenceWalk, matched);
+    assert!(!returned(&answer, denied));
+    for source in std::iter::once(matched).chain(rejected_sources) {
+        assert!(
+            returned(&answer, source),
+            "beacon: passage candidate {source:032x}"
+        );
     }
+    assert!(answer
+        .memories
+        .iter()
+        .all(|hit| hit.matched_statements.is_empty()));
+
+    // Beside words that tell memories apart, "beacon" carries no weight in any
+    // lexical match: no statement or occurrence is admitted on it, and only the
+    // memory whose own words hold a telling word ("archived") is a candidate.
+    let cue = "routes archives beacon";
+    let answer = recall(&mut client, request(cue, 10, true)).await;
+    assert_unresolved_relation(
+        &answer,
+        orchid,
+        RecallTraceSlotResolution::Ambiguous { matches: 2 },
+    );
+    assert_eq!(
+        answer
+            .trace
+            .as_ref()
+            .expect("requested trace")
+            .diagnostics
+            .lexical_terms,
+        brain_index::lexical_terms("routes archives")
+    );
+    for lane in [StatementLexical, OccurrenceWalk] {
+        assert!(
+            multihop(&answer)
+                .dispositions
+                .as_ref()
+                .expect("evidence dispositions")
+                .rows
+                .iter()
+                .all(|row| row.lane != lane || row.admission != RecallTraceAdmission::Admitted),
+            "{lane:?} admitted a memory on a word every memory holds"
+        );
+    }
+    assert!(!returned(&answer, denied));
+    for source in std::iter::once(matched).chain(rejected_sources) {
+        assert_eq!(
+            returned(&answer, source),
+            source == wrong_relation,
+            "{cue:?}: passage candidate {source:032x}"
+        );
+    }
+    assert!(answer
+        .memories
+        .iter()
+        .all(|hit| hit.matched_statements.is_empty()));
     server.stop().await;
 }
