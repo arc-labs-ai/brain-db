@@ -307,6 +307,37 @@ impl SpaceDerivationMember {
         })
     }
 
+    /// A member resuming from the completed stage results an earlier attempt
+    /// produced from the same inputs.
+    pub fn resumed(
+        input: &SpaceDerivationInput,
+        findings: DetectedSpans,
+        composed: ComposedAssertions,
+    ) -> Result<Self, SpaceDerivationPortError> {
+        input.require_contributor()?;
+        Ok(Self {
+            attempt: Arc::clone(&input.active().attempt),
+            stages: SpaceDerivationStages::Completed { findings, composed },
+            question_embeddings: None,
+        })
+    }
+
+    /// The attempt and its completed stage results; none for a failed attempt.
+    pub fn into_completed(
+        self,
+    ) -> Option<(
+        Arc<DerivationAttemptContext>,
+        DetectedSpans,
+        ComposedAssertions,
+    )> {
+        match self.stages {
+            SpaceDerivationStages::Completed { findings, composed } => {
+                Some((self.attempt, findings, composed))
+            }
+            SpaceDerivationStages::Failed(_) => None,
+        }
+    }
+
     pub fn failed(
         input: &SpaceDerivationInput,
         receipt: DerivationReceipt,
