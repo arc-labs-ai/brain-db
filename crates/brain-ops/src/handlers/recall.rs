@@ -2115,6 +2115,7 @@ fn claim_view(claim: &brain_core::Statement) -> ClaimView {
         object_label,
         object_entity_id,
         state: ClaimStateWire::from(claim.currency),
+        polarity: brain_protocol::ops::statement::polarity_to_wire(claim.polarity),
         tier: claim.tier as u8,
         confidence: claim.confidence,
         valid_from_unix_nanos: claim.valid_from_unix_nanos.unwrap_or(0),

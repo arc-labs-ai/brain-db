@@ -1320,6 +1320,9 @@ pub struct InspectRelationWire {
     pub valid_from: u64,
     pub valid_to: Option<u64>,
     pub state: InspectRelationStateWire,
+    /// Whether the source affirms the relation or denies it.
+    #[serde(with = "crate::ops::assertion_read::PolarityCodec")]
+    pub polarity: brain_core::nodes::Polarity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2203,6 +2206,10 @@ pub struct ClaimView {
     /// The claim's stored state. `Contested` on every claim of a contested
     /// cell; `Current` on a `SINGULAR` or `SET` member.
     pub state: ClaimStateWire,
+    /// Whether the source affirms the value or denies it. A denied claim
+    /// says what the subject does not hold: it is never a value of its cell.
+    #[serde(with = "crate::ops::assertion_read::PolarityCodec")]
+    pub polarity: brain_core::nodes::Polarity,
     /// The claim's trust tier, as a `brain_core::TrustTier` discriminant.
     /// Every operation that moves a claim's currency requires the highest
     /// tier present in the cell, so a caller reads these to know whether it
@@ -2951,6 +2958,9 @@ pub struct MatchedStatement {
     pub subject: String,
     /// Absolute event time when the statement supplies one.
     pub event_at_unix_nanos: Option<u64>,
+    /// Whether the statement affirms or denies what `text` renders.
+    #[serde(with = "crate::ops::assertion_read::PolarityCodec")]
+    pub polarity: brain_core::nodes::Polarity,
 }
 
 /// The stored answered question that matched a recalled memory.
@@ -3150,6 +3160,10 @@ pub struct EnrichedStatement {
     #[serde(with = "crate::cbor::opt_byte_array16")]
     pub object_entity_id: Option<[u8; 16]>,
     pub confidence: f32,
+    /// Whether the source affirms the statement or denies it. A denied
+    /// statement says what its subject does not hold.
+    #[serde(with = "crate::ops::assertion_read::PolarityCodec")]
+    pub polarity: brain_core::nodes::Polarity,
     /// When the statement's EVENT happened, in unix nanos — the reified
     /// Time slot of an Event-kind statement. `None` for a statement with
     /// no event time, and then omitted from the wire map. Distinct from

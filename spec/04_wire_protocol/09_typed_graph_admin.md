@@ -427,6 +427,7 @@ pub struct StatementCreatedEvent {
     pub subject: WireUuid,
     pub predicate: String,
     pub confidence: f32,
+    pub polarity: Polarity,             // positive | negative
 }
 
 pub struct StatementSupersededEvent {

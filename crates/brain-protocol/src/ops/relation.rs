@@ -379,6 +379,16 @@ pub struct RelationView {
     pub tombstoned_at_unix_nanos: u64,
 }
 
+/// The wire polarity of a stored relation: affirmed is `positive`, denied
+/// `negative`.
+#[must_use]
+pub const fn relation_polarity(polarity: StoredPolarity) -> Polarity {
+    match polarity {
+        StoredPolarity::Affirmed => Polarity::Positive,
+        StoredPolarity::Denied => Polarity::Negative,
+    }
+}
+
 /// Project the qualification retained in the typed relation store.
 #[must_use]
 pub const fn typed_relation_qualification(
@@ -386,10 +396,7 @@ pub const fn typed_relation_qualification(
     modality: StoredModality,
 ) -> RelationQualification {
     RelationQualification {
-        polarity: match polarity {
-            StoredPolarity::Affirmed => Polarity::Positive,
-            StoredPolarity::Denied => Polarity::Negative,
-        },
+        polarity: relation_polarity(polarity),
         modality: match modality {
             StoredModality::Actual | StoredModality::Habitual => Modality::Actual,
             StoredModality::Planned => Modality::Intended,

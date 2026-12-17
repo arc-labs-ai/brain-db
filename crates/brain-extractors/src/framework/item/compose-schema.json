@@ -278,6 +278,41 @@
           "items": {
             "$ref": "#/$defs/link"
           }
+        },
+        "value_time": {
+          "description": "The value the fact states for its subject when that value is itself a time (a scheduled time, deadline, due date, opening hour); null otherwise. time stays when the fact holds.",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "value": {
+                  "type": "string"
+                },
+                "precision": {
+                  "type": "string"
+                },
+                "quote": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "value",
+                "precision",
+                "quote"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -293,7 +328,8 @@
         "time",
         "source",
         "basis",
-        "links"
+        "links",
+        "value_time"
       ],
       "additionalProperties": false
     },

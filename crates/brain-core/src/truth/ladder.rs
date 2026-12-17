@@ -160,6 +160,10 @@ pub enum Outcome {
     /// Both are current. A multi-valued cell holding distinct objects at any
     /// tiers, or a plan whose time has not arrived.
     Coexist,
+    /// The named claim takes the cell over at its own `valid_from`, which has
+    /// not come yet: both stay current, and the other claim holds only until
+    /// that instant.
+    Succeeds(Side),
     /// No claim is current over the contested scope.
     Contested(ContestScope),
 }
@@ -307,6 +311,16 @@ pub fn resolve(
         // the pair, so the rung reads both claims rather than one.
         let planned = |c: &Claim<'_>| c.valid_from.is_some_and(|f| f > now);
         if planned(left) || planned(right) {
+            // A dated plan follows the claim it is later than: that claim
+            // stays in force until the plan's start, and the plan from then.
+            if let (Some(l), Some(r)) = (left.valid_from, right.valid_from) {
+                if l != r {
+                    return Verdict::at(
+                        Rung::WorldTime,
+                        Outcome::Succeeds(if l > r { Side::Left } else { Side::Right }),
+                    );
+                }
+            }
             return Verdict::at(Rung::WorldTime, Outcome::Coexist);
         }
         // EQUAL `valid_from` carries no ordering and falls through to rung 4.
@@ -522,7 +536,7 @@ pub fn resolve_set(
                     defeats.push((holder, loser, true));
                 }
                 Outcome::OneClaim => one_claim.push((i, j)),
-                Outcome::Coexist => {}
+                Outcome::Coexist | Outcome::Succeeds(_) => {}
             }
         }
     }
@@ -1206,9 +1220,23 @@ mod tests {
         assert_eq!(v.rung, Rung::WorldTime);
         assert_eq!(
             v.outcome,
-            Outcome::Coexist,
-            "a plan must neither supersede nor contest the present claim"
+            Outcome::Succeeds(Side::Left),
+            "a plan neither supersedes nor contests the present claim; it follows it"
         );
+    }
+
+    /// A dated plan later than the present claim succeeds it at the plan's
+    /// start, from either side of the pair.
+    #[test]
+    fn a_dated_plan_succeeds_the_present_claim_at_its_start() {
+        let s = subj(1);
+        let (here, planned) = (ent(10), ent(11));
+        let cur = B::new(&s, &here, TrustTier::Observed).from(100);
+        let inc = B::new(&s, &planned, TrustTier::Observed).from(NOW + 500);
+        let v = resolve(&inc.c(), &cur.c(), &single(true), &NoHierarchy, NOW);
+        assert_eq!(v.outcome, Outcome::Succeeds(Side::Left));
+        let v = resolve(&cur.c(), &inc.c(), &single(true), &NoHierarchy, NOW);
+        assert_eq!(v.outcome, Outcome::Succeeds(Side::Right));
     }
 
     /// An ordering that does not exist is not invented: one dated claim against
@@ -1386,13 +1414,13 @@ mod tests {
 
         let v = resolve(&plan.c(), &present.c(), &p, &NoHierarchy, NOW);
         assert_eq!(v.rung, Rung::WorldTime);
-        assert_eq!(v.outcome, Outcome::Coexist);
+        assert_eq!(v.outcome, Outcome::Succeeds(Side::Left));
 
         let v = resolve(&present.c(), &plan.c(), &p, &NoHierarchy, NOW);
         assert_eq!(v.rung, Rung::WorldTime);
         assert_eq!(
             v.outcome,
-            Outcome::Coexist,
+            Outcome::Succeeds(Side::Right),
             "a plan must not retire the fact that is true today, from either side"
         );
     }

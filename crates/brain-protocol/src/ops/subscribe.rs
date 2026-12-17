@@ -424,6 +424,9 @@ pub struct StatementCreatedEvent {
     pub subject: WireUuid,
     pub predicate: String,
     pub confidence: f32,
+    /// Whether the source affirms the statement or denies it.
+    #[serde(with = "crate::ops::assertion_read::PolarityCodec")]
+    pub polarity: brain_core::nodes::Polarity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -709,6 +712,7 @@ mod tests {
             subject: uuid(11),
             predicate: "brain:has_role".into(),
             confidence: 0.85,
+            polarity: brain_core::nodes::Polarity::Negative,
         }));
     }
 

@@ -20,7 +20,7 @@ use brain_core::nodes::assertion_derivation::{DetectionLabelId, NamedMention, MA
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, KnownProperties, Modality,
     Polarity, PredicateResolution, PropertyValues, Recurrence, SourceContext, StateProperty,
-    StructuralSlot,
+    StructuralSlot, STATED_TIME_VALUE,
 };
 use brain_core::time::Span;
 use serde::Deserialize;
@@ -33,7 +33,7 @@ use crate::framework::{
 };
 use FactField::{
     BaseForm, Circumstances, Definition, Links, Name, Predicate as PredicateField, Quote,
-    RelayedBy, Roles, Source, Target, Time, Who,
+    RelayedBy, Roles, Source, Target, Time, ValueTime, Who,
 };
 
 pub fn response_schema() -> &'static Value {
@@ -496,6 +496,16 @@ struct Fact {
     source: Attribution,
     basis: Basis,
     links: Vec<WireLink>,
+    /// The value the fact states for its subject when that value is itself a
+    /// time; `time` stays when the fact holds.
+    value_time: Option<WireValueTime>,
+}
+
+#[derive(Deserialize)]
+struct WireValueTime {
+    value: Box<str>,
+    precision: Box<str>,
+    quote: Option<Box<str>>,
 }
 
 #[derive(Deserialize)]
@@ -801,6 +811,44 @@ impl Fact {
                 .diagnostics
                 .push((note.kind, time_path.field(note.field)));
         }
+        let value_time = match self.value_time {
+            Some(stated) => {
+                let value_path = path.field(ValueTime);
+                let value_span = match stated.quote.as_deref() {
+                    Some(quote) => evidence.locate_optional(quote, value_path.field(Quote))?,
+                    None => None,
+                };
+                let value_quote = value_span
+                    .map(|span| span.slice(evidence.text).map(|text| (text, span)))
+                    .transpose()
+                    .map_err(|_| {
+                        value_path
+                            .field(Quote)
+                            .refuse(ComposeReason::MalformedCitation)
+                    })?;
+                // A time a fact states as its value is the value as written:
+                // a yearless date keeps no year, since a value is not dated
+                // by when the fact holds.
+                let (value, note) = FactTime::new(
+                    Some(stated.value),
+                    stated.precision,
+                    None,
+                    value_quote,
+                    None,
+                    Modality::Actual,
+                    std::iter::empty(),
+                )
+                .map_err(|reason| value_path.field(Quote).refuse(reason))?
+                .into_parts();
+                if let Some(note) = note {
+                    evidence
+                        .diagnostics
+                        .push((note.kind, value_path.field(note.field)));
+                }
+                (value.value().is_some()).then_some((value, value_span))
+            }
+            None => None,
+        };
         let mut roles = Vec::with_capacity(self.roles.len() + 2);
         let mut circumstances = Vec::with_capacity(bound_circumstances.len() + 1);
         let mut occupied = HashSet::new();
@@ -808,6 +856,7 @@ impl Fact {
             declared,
             time: &time,
             time_span,
+            value_time: value_time.as_ref().map(|(time, span)| (time, *span)),
             quantity_room: MAX_QUANTITIES.saturating_sub(
                 bound_circumstances
                     .iter()
@@ -979,6 +1028,19 @@ impl Fact {
         if bound_quantity && target.is_some() {
             roles.retain(|field| !matches!(field, CandidateRole::Qualifier { label, .. } if matches!(label.as_ref(), "quantity_of" | "quantity_referent")));
         }
+        if let Some((stated, span)) = value_time {
+            roles.push(CandidateRole::Qualifier {
+                label: STATED_TIME_VALUE.into(),
+                value: CandidateSlot::Time(Box::new(
+                    ProposedTime::new(
+                        stated,
+                        ProposedTimeUse::Standalone,
+                        span.map(CitationRef::Text),
+                    )
+                    .map_err(|reason| path.field(ValueTime).refuse(reason))?,
+                )),
+            });
+        }
         let time_citation = time.span().map(CitationRef::Text);
         circumstances.push(CandidateRole::Slot {
             slot: StructuralSlot::Time,
@@ -1133,6 +1195,8 @@ struct ValueFillers<'a> {
     declared: Option<&'a AssertionPredicateDef>,
     time: &'a AssertionTime,
     time_span: Option<Span>,
+    /// The time the fact states as its value, and the words it cites.
+    value_time: Option<(&'a AssertionTime, Option<Span>)>,
     quantity_room: usize,
 }
 
@@ -1162,12 +1226,16 @@ impl ValueFillers<'_> {
         else {
             return Typed::Slot(value);
         };
-        if Some(*span) == self.time_span {
+        let stated = self
+            .value_time
+            .filter(|(_, stated)| *stated == Some(*span))
+            .map(|(time, _)| time);
+        if stated.is_some() || Some(*span) == self.time_span {
             if !self.admits(label, slot, &RoleValueKind::Time) {
                 return Typed::Slot(value);
             }
             let time = ProposedTime::new(
-                self.time.clone(),
+                stated.unwrap_or(self.time).clone(),
                 ProposedTimeUse::Standalone,
                 Some(CitationRef::Text(*span)),
             );

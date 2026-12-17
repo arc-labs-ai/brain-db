@@ -73,7 +73,17 @@ A `one` property is stateful and volatile, so in its cell:
 - a different value at the same `valid_from`, or against a value with no
   `valid_from`, contests the cell and is recorded as an open contradiction;
 - the same value is a re-assertion and folds into the row on record;
-- a value whose `valid_from` is in the future is a plan and coexists;
+- a value whose `valid_from` is in the future is a plan. A plan with a
+  `valid_from` later than a claim it meets takes the cell over at its own
+  start: both stay `Current`, and the earlier claim's `valid_to` is set to the
+  plan's start ("starting Monday the standup moves to 10:00" leaves 9:30 in
+  force until Monday and 10:00 from Monday, never both). A value stated
+  before a plan's start, after the plan, holds until that start. `valid_to`
+  only ever moves earlier. An entity merge that brings a plan and an earlier
+  claim into one cell hands it over the same way, and unmerge restores the
+  earlier claim's end while it is still the one the merge set. A plan and a
+  claim with the same `valid_from`, or a plan against a claim with none,
+  coexist;
 - a denied value (polarity `negative`: a value the memory rules out, corrects
   or replaces) contests only an affirmation of the same value, or of a value
   the refinement hierarchy places under it. Beside an affirmed different value,

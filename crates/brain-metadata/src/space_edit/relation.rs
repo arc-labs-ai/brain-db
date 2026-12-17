@@ -161,6 +161,7 @@ fn record_retirement(
             .target_node()
             .map_err(|_| RelationOpError::EndpointMismatch)?,
         relation_type_id: row.relation_type_id,
+        polarity: row.polarity(),
         valid_from: row.valid_from_unix_nanos,
         valid_to: row.valid_to_unix_nanos,
         superseded_by: row.superseded_by_bytes,

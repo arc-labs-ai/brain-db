@@ -36,6 +36,7 @@ fields! {
     Source => "source", Who => "who", RelayedBy => "relayed_by", Basis => "basis",
     Links => "links", Relation => "relation", Target => "target",
     Property => "property", Name => "name", Values => "values", Known => "known", Symmetric => "symmetric",
+    ValueTime => "value_time",
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -76,7 +77,7 @@ impl FactFieldPath {
         use FactField::{
             Anchor, BaseForm, Basis, Circumstances, Definition, Id, Kind, Known, Links, Modality,
             Name, Polarity, Precision, Predicate, Property, Quote, Recurrence, Relation, RelayedBy,
-            Role, Roles, Source, Symmetric, Target, Time, Value, Values, Who,
+            Role, Roles, Source, Symmetric, Target, Time, Value, ValueTime, Values, Who,
         };
         use FactPathSegment::{Field, Index};
         let valid = matches!(
@@ -94,9 +95,11 @@ impl FactFieldPath {
                     | Source
                     | Basis
                     | Links
+                    | ValueTime
             )] | [Field(Predicate), Field(BaseForm | Definition | Symmetric)]
                 | [Field(Property), Field(Name | Values | Known)]
                 | [Field(Time), Field(Value | Precision | Anchor | Quote)]
+                | [Field(ValueTime), Field(Value | Precision | Quote)]
                 | [Field(Source), Field(Who | RelayedBy)]
                 | [Field(Roles | Circumstances | Links), Index(_)]
                 | [

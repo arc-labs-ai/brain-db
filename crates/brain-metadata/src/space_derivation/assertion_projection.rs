@@ -13,7 +13,7 @@ use brain_core::{
         },
         statement::{StatementObject, StatementValue},
         Assertion, AttributionAgent, Citation, CitedValue, EntityKind, PredicateResolution,
-        Quantity, QuantityOf, QuantityValue, StructuralSlot, Value,
+        Quantity, QuantityOf, QuantityValue, Role, StructuralSlot, Value, STATED_TIME_VALUE,
     },
     time::{Span, TimePoint},
     EntityId, EntityTypeId, PredicateId, RelationTypeId,
@@ -400,6 +400,9 @@ fn stated_value(
     text: &str,
     property: bool,
 ) -> Option<StatementObject> {
+    if let Some(stated) = stated_time_value(assertion) {
+        return Some(stated);
+    }
     let value = |filler: &CitedValue| match &filler.value {
         Value::Quantity(quantity) if property => Some(quantity_text(quantity)),
         _ => object_about(subject, filler, text),
@@ -422,11 +425,90 @@ fn stated_value(
         fillers(assertion).find_map(|(slot, filler)| match (&filler.value, slot) {
             (Value::Time(time), StructuralSlot::Qualifiers) if time.span().is_some() => time
                 .value()
-                .or_else(|| time.text())
-                .map(|value| StatementObject::Value(StatementValue::Text(value.to_owned()))),
+                .map(canonical_time)
+                .or_else(|| time.text().map(str::to_owned))
+                .map(|value| StatementObject::Value(StatementValue::Text(value))),
             _ => None,
         })
     })
+}
+
+/// The time a fact states as its value (its `value` qualifier), typed so
+/// two statements of one time compare equal however the source wrote it:
+/// "7:30", "07:30" and "half past seven" → `T07:30`; "10 Uhr" and "10:00" →
+/// `T10:00`.
+fn stated_time_value(assertion: &Assertion) -> Option<StatementObject> {
+    assertion.roles().iter().find_map(|role| match role {
+        Role::Qualifier { label, value } if &**label == STATED_TIME_VALUE => match &value.value {
+            Value::Time(time) => time
+                .value()
+                .map(|value| StatementObject::Value(StatementValue::Text(canonical_time(value)))),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// One time of day in the single form two equal times share: `Thh:mm`, with
+/// seconds only when they are not zero (`T7:30` → `T07:30`, `T10` →
+/// `T10:00`, `T10:00:00` → `T10:00`). Any other value (a date, a period, a
+/// zoned time) is kept as resolved.
+#[must_use]
+pub fn canonical_time(value: &str) -> String {
+    let Some(clock) = value.strip_prefix('T') else {
+        return value.to_owned();
+    };
+    let mut parts = clock.split(':');
+    let field = |part: Option<&str>| {
+        part.filter(|part| {
+            (1..=2).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())
+        })
+        .and_then(|part| part.parse::<u8>().ok())
+    };
+    let (hour, minute, second, rest) = (parts.next(), parts.next(), parts.next(), parts.next());
+    let (Some(hour), None) = (field(hour), rest) else {
+        return value.to_owned();
+    };
+    let minute = match minute {
+        None => 0,
+        Some(minute) => match field(Some(minute)) {
+            Some(minute) => minute,
+            None => return value.to_owned(),
+        },
+    };
+    let second = match second {
+        None => 0,
+        Some(second) => match field(Some(second)) {
+            Some(second) => second,
+            None => return value.to_owned(),
+        },
+    };
+    if hour > 24 || minute > 59 || second > 60 {
+        return value.to_owned();
+    }
+    if second == 0 {
+        format!("T{hour:02}:{minute:02}")
+    } else {
+        format!("T{hour:02}:{minute:02}:{second:02}")
+    }
+}
+
+/// Whether a projected statement's value is the very time its fact cites
+/// ("the filing deadline is March 3" with time March 3): such a time says
+/// what the value is, never when the claim holds.
+#[must_use]
+pub fn value_is_cited_time(assertion: &Assertion, object: &StatementObject) -> bool {
+    let (Some(time), StatementObject::Value(StatementValue::Text(value))) =
+        (assertion.time(), object)
+    else {
+        return false;
+    };
+    if time.span().is_none() {
+        return false;
+    }
+    time.value()
+        .is_some_and(|cited| canonical_time(cited) == *value)
+        || time.text().is_some_and(|cited| cited == value)
 }
 
 /// A quantity as the text a reader compares values by: the canonical decimal
@@ -519,10 +601,11 @@ fn statement_object(object: &CitedValue, text: &str) -> Option<StatementObject> 
 fn cited_time(assertion: &Assertion) -> Option<StatementObject> {
     let time = assertion.time()?;
     time.span()?;
-    let value = time.value().or_else(|| time.text())?;
-    Some(StatementObject::Value(StatementValue::Text(
-        value.to_owned(),
-    )))
+    let value = time
+        .value()
+        .map(canonical_time)
+        .or_else(|| time.text().map(str::to_owned))?;
+    Some(StatementObject::Value(StatementValue::Text(value)))
 }
 
 fn cited_text(span: Span, text: &str) -> Result<&str, AdmissionReason> {
@@ -834,6 +917,27 @@ mod tests {
             ("-2.50", "-2.5"),
         ] {
             assert_eq!(canonical_decimal(written), canonical, "{written}");
+        }
+    }
+
+    /// One time of day compares equal however the source wrote it: ops
+    /// "7:30" / "07:30", German "10 Uhr" (hour precision) / "10:00", a log's
+    /// "10:00:00"; a date, a zoned time or a malformed value is kept.
+    #[test]
+    fn a_time_of_day_reads_in_one_form() {
+        for (written, canonical) in [
+            ("T7:30", "T07:30"),
+            ("T07:30", "T07:30"),
+            ("T10", "T10:00"),
+            ("T10:00:00", "T10:00"),
+            ("T10:00:30", "T10:00:30"),
+            ("T18:30Z", "T18:30Z"),
+            ("2027-03-03", "2027-03-03"),
+            ("XXXX-03-03", "XXXX-03-03"),
+            ("T25:00", "T25:00"),
+            ("Tnoon", "Tnoon"),
+        ] {
+            assert_eq!(canonical_time(written), canonical, "{written}");
         }
     }
 }

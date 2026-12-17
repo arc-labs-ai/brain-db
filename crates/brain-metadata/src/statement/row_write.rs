@@ -16,10 +16,11 @@ use redb::{ReadableTable, WriteTransaction};
 use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::memory_payload::{open_text_in_write, MemoryPayloadError};
+use crate::tables::merge::ValidityBound;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    evidence_overflow_key, EvidenceOverflow, OpenStatementRows, EVIDENCE_OVERFLOW_TABLE,
-    STATEMENTS_BY_SUBJECT_TABLE,
+    evidence_overflow_key, EvidenceOverflow, OpenStatementRows, StatementMetadata,
+    EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
 };
 
 use super::crud::{cell_index_set_current, statement_create_resolved, write_statement_rows};
@@ -614,4 +615,59 @@ mod tests {
         s.valid_to_unix_nanos = Some(T0 + 100);
         assert!(validate_statement_shape(&s).is_ok());
     }
+}
+
+/// Ends a current claim's world-time window at `end` when it runs past it,
+/// leaving its currency: the claim stays current and is in force only before
+/// `end`. Returns what reopens it, or `None` when nothing changed.
+pub fn close_validity(
+    wtxn: &StatementWriteTransaction,
+    scope: RowScope,
+    id: StatementId,
+    end: u64,
+) -> Result<Option<ValidityBound>, StatementOpError> {
+    let found: Option<StatementMetadata> = {
+        let t = wtxn.open_statement_rows()?;
+        let row = t.get(&id.to_bytes())?.map(|g| g.value());
+        row
+    };
+    let Some(mut m) = found else {
+        return Ok(None);
+    };
+    if m.scope() != scope || m.valid_to_unix_nanos.is_some_and(|to| to <= end) {
+        return Ok(None);
+    }
+    let bound = ValidityBound {
+        statement_id_bytes: m.statement_id_bytes,
+        valid_to_before: m.valid_to_unix_nanos,
+        valid_to_after: end,
+    };
+    m.valid_to_unix_nanos = Some(end);
+    let mut t = wtxn.open_statement_rows_mut()?;
+    t.put_graph_row(&m.statement_id_bytes, &m)?;
+    Ok(Some(bound))
+}
+
+/// Restores the end a [`close_validity`] replaced, only while the claim
+/// still ends where that close put it.
+pub fn reopen_validity(
+    wtxn: &StatementWriteTransaction,
+    scope: RowScope,
+    bound: &ValidityBound,
+) -> Result<(), StatementOpError> {
+    let found: Option<StatementMetadata> = {
+        let t = wtxn.open_statement_rows()?;
+        let row = t.get(&bound.statement_id_bytes)?.map(|g| g.value());
+        row
+    };
+    let Some(mut m) = found else {
+        return Ok(());
+    };
+    if m.scope() != scope || m.valid_to_unix_nanos != Some(bound.valid_to_after) {
+        return Ok(());
+    }
+    m.valid_to_unix_nanos = bound.valid_to_before;
+    let mut t = wtxn.open_statement_rows_mut()?;
+    t.put_graph_row(&m.statement_id_bytes, &m)?;
+    Ok(())
 }

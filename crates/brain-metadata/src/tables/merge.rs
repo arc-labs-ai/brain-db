@@ -135,6 +135,19 @@ pub struct CellResettle {
     /// The evidence each fold added to the claim it folded into, in the order
     /// the folds ran.
     pub folds: Vec<EvidenceFold>,
+    /// Every claim the re-resolution left current but closed at the start of
+    /// a dated plan that takes the cell over from it, in the order it closed
+    /// them.
+    pub bounds: Vec<ValidityBound>,
+}
+
+/// A current claim a merge closed at a plan's start. Unmerge restores
+/// `valid_to_before` only while the claim still ends at `valid_to_after`.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct ValidityBound {
+    pub statement_id_bytes: [u8; 16],
+    pub valid_to_before: Option<u64>,
+    pub valid_to_after: u64,
 }
 
 /// One relation re-routed off the merged entity during a merge. Stores

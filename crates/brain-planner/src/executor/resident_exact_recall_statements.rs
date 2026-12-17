@@ -1860,6 +1860,9 @@ fn render(
     let Some(subject) = mentions.name(scope, memory, statement.subject_entity_bytes, keys)? else {
         return Ok(None);
     };
+    let polarity = polarity_from_byte(statement.polarity)
+        .ok_or_else(|| index_error("invalid statement polarity"))?;
+    let wire_polarity = brain_protocol::ops::statement::polarity_to_wire(polarity);
     if let Some((id, assertion, time)) = assertion {
         if assertion.nested() || matches!(assertion.fallback(), Fallback::Unstructured { .. }) {
             return Ok(None);
@@ -1876,6 +1879,7 @@ fn render(
                 text: bound_embed_text(claim.text(), claim.text().len()).to_owned(),
                 subject,
                 event_at_unix_nanos,
+                polarity: wire_polarity,
             },
             time,
             proof: Some((id, claim.witness())),
@@ -1884,8 +1888,6 @@ fn render(
     let predicate = predicate_get(txn, PredicateId::from(statement.predicate_id))
         .map_err(index_error)?
         .ok_or_else(|| index_error("statement predicate missing"))?;
-    let polarity = polarity_from_byte(statement.polarity)
-        .ok_or_else(|| index_error("invalid statement polarity"))?;
     let object = decode_object(&statement.object_blob)
         .ok_or_else(|| index_error("invalid statement object"))?;
     let (mut object_label, entity) = claim_object_display(&object);
@@ -1907,6 +1909,7 @@ fn render(
             text,
             subject,
             event_at_unix_nanos: statement.event_at_unix_nanos,
+            polarity: wire_polarity,
         },
         time: None,
         proof: None,
@@ -2034,6 +2037,7 @@ mod tests {
                         text: id.to_bytes()[0].to_string(),
                         subject: "Ana".to_owned(),
                         event_at_unix_nanos: None,
+                        polarity: brain_core::nodes::Polarity::Positive,
                     },
                     time: None,
                     proof: None,

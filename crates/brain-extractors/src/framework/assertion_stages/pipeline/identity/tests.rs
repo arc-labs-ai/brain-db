@@ -43,7 +43,7 @@ fn fact(quote: &str, base_form: &str, roles: Value, property: Option<&str>) -> V
         "roles": roles, "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single",
         "property": property.map(|name| json!({"name": name, "values": "one", "known": null})),
-        "basis": "stated", "links": [],
+        "basis": "stated", "links": [], "value_time": null,
         "source": {"who": "unknown creator", "relayed_by": null},
         "time": {"value": null, "precision": "unknown", "anchor": "unstated", "quote": null},
     })

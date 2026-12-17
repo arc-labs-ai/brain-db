@@ -1072,3 +1072,36 @@ fn narrowing_a_set_drops_the_evidence_and_gaps_of_removed_claims() {
     assert!(answer.gaps.is_empty());
     assert_eq!(answer.evidence, vec![RankedItemId::Memory(memory(1))]);
 }
+
+// ---------------------------------------------------------------------------
+// A denied value is never a value of the cell.
+// ---------------------------------------------------------------------------
+
+fn denied(object: &str, cites: MemoryId) -> CellClaim {
+    let mut c = claim(object, cites);
+    c.statement.polarity = Polarity::Denied;
+    c
+}
+
+/// "Our standup is at 9:30, not 9:00": the denial stays current on record
+/// beside the value that holds, and the cell answers the held value alone.
+#[test]
+fn a_denied_value_is_not_an_answer_of_its_cell() {
+    let r = reading(
+        vec![claim("T09:30", memory(1)), denied("T09:00", memory(1))],
+        KindCardinality::Single,
+    );
+    let answer = resolve(&Resolution::of_cell(Want::Singular, &r, NOW)).expect("not refused");
+    match &answer.shape {
+        Shape::Singular(s) => assert_eq!(object_text(s), "T09:30"),
+        other => panic!("the held value answers the cell, got {other:?}"),
+    }
+}
+
+/// A cell holding only a denial has no value to answer.
+#[test]
+fn a_cell_holding_only_denials_answers_empty() {
+    let r = reading(vec![denied("lisinopril", memory(2))], KindCardinality::Set);
+    let answer = resolve(&Resolution::of_cell(Want::Set, &r, NOW)).expect("not refused");
+    assert!(answer.shape.is_empty_shape(), "got {:?}", answer.shape);
+}

@@ -41,7 +41,7 @@ fn fact(quote: &str, name: &str) -> Value {
         "id": "model-local", "quote": quote, "predicate": {"base_form": "move", "definition": "change location", "symmetric": false},
         "roles": [{"role": "subject", "value": name}], "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [],
-        "source": {"who": "unknown creator", "relayed_by": null},
+        "value_time": null, "source": {"who": "unknown creator", "relayed_by": null},
         "time": {"value": null, "precision": "unknown", "anchor": "unstated", "quote": null},
     })
 }
@@ -760,7 +760,7 @@ fn value_fact(quote: &str, roles: Value, circumstances: Value, time: Value) -> V
         "id": null, "quote": quote, "predicate": {"base_form": "be", "definition": "have a stated value", "symmetric": false},
         "roles": roles, "circumstances": circumstances, "polarity": "positive",
         "modality": "actual", "recurrence": "recurring", "property": null, "basis": "stated", "links": [],
-        "source": {"who": "unknown creator", "relayed_by": null}, "time": time,
+        "value_time": null, "source": {"who": "unknown creator", "relayed_by": null}, "time": time,
     })
 }
 

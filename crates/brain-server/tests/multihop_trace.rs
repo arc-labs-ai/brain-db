@@ -992,7 +992,7 @@ fn occurrence_candidates(evidence: &str) -> JsonValue {
         "modality": "actual", "recurrence": "single", "property": null,
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
         "source": {"who": "unknown creator", "relayed_by": null},
-        "basis": "stated", "links": [],
+        "basis": "stated", "links": [], "value_time": null,
     });
     let time = json!(occurrence["time"].to_string());
     occurrence["time"] = json!(time.to_string());

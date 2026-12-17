@@ -19,7 +19,7 @@ fn fact(quote: &str) -> Value {
         "id": null, "quote": quote, "predicate": {"base_form": "arrive", "definition": "reach a place", "symmetric": false},
         "roles": [], "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
-        "source": {"who": "Ana", "relayed_by": null}, "basis": "stated", "links": []
+        "source": {"who": "Ana", "relayed_by": null}, "basis": "stated", "links": [], "value_time": null
     })
 }
 
@@ -380,7 +380,7 @@ fn a_time_disagreeing_with_its_duration_or_modality_degrades_and_keeps_the_fact(
         ("2025-05-01/2025-05-03", "actual", "2 days"),
         ("2025-05-01/2025-05-03", "actual", "around 2 days"),
         ("2025-02-30", "actual", "2 days"),
-        ("2025-06-12/2025-06-13", "actual", "2 days"),
+        ("2025-06-13/2025-06-14", "actual", "2 days"),
         (
             "2025-06-12T08:00Z/2025-06-12T10:00Z",
             "scheduled",
@@ -415,6 +415,41 @@ fn a_time_disagreeing_with_its_duration_or_modality_degrades_and_keeps_the_fact(
         assert!(time_of(&output, index).value().is_some());
     }
     assert_eq!(output.diagnostics().len(), 4);
+}
+
+/// A period that has begun when it is said and runs past it is actual with
+/// its stated end: pool "closed until Friday" (`../2025-06-13`), clinic
+/// "from yesterday until Sunday", German "bis Freitag". One that begins
+/// after it was said is not actual.
+#[test]
+fn an_actual_period_is_judged_by_its_start_and_keeps_its_end() {
+    let rows: Vec<_> = [
+        ("../2025-06-13", true),
+        ("2025-06-11/2025-06-15", true),
+        ("2025-06-12/2025-06-20", true),
+        ("2025-06-13/2025-06-20", false),
+    ]
+    .into_iter()
+    .map(|(value, _)| {
+        let mut row = fact("Ana worked");
+        row["time"] = json!({"value": value, "precision": "day", "anchor": null, "quote": null});
+        row
+    })
+    .collect();
+    let output = fixture("Ana worked.", json!({"assertions": rows}));
+    for (index, kept) in [true, true, true, false].into_iter().enumerate() {
+        assert_eq!(
+            time_of(&output, index).value().is_some(),
+            kept,
+            "fact {index}"
+        );
+    }
+    assert_time_degraded(
+        &output,
+        3,
+        AdmissionDiagnosticKind::TimeActualAfterCreatedAt,
+        "facts[3].time.value",
+    );
 }
 
 #[test]
@@ -2221,4 +2256,96 @@ fn the_composer_marks_whether_a_relation_reads_the_same_both_ways() {
         let sense = &candidate.parts().predicate.as_ref().unwrap().sense;
         assert_eq!(sense.is_symmetric(), marked, "{text}");
     }
+}
+
+/// A time a fact states as its value takes its own typed slot, so the fact's
+/// time stays when the value holds: ops "Starting Monday the standup moves to
+/// 10:00", clinic (German) "Ab Montag öffnet die Praxis um 8 Uhr", legal
+/// "the filing deadline moved to March 3" (a yearless date keeps no year).
+#[test]
+fn a_time_valued_value_is_typed_beside_the_time_it_holds_from() {
+    for (text, value_quote, value, precision, time_quote, time_value) in [
+        (
+            "Starting Monday the standup moves to 10:00.",
+            "10:00",
+            "T10:00",
+            "minute",
+            Some("Starting Monday"),
+            Some("2025-06-16"),
+        ),
+        (
+            "Ab Montag öffnet die Praxis um 8 Uhr.",
+            "8 Uhr",
+            "T08:00",
+            "hour",
+            Some("Ab Montag"),
+            Some("2025-06-16"),
+        ),
+        (
+            "The court moved the filing deadline to March 3.",
+            "March 3",
+            "XXXX-03-03",
+            "day",
+            None,
+            None,
+        ),
+    ] {
+        let mut row = fact(text);
+        row["roles"] =
+            json!([{"role": "subject", "value": "Ana"}, {"role": "object", "quote": value_quote}]);
+        row["time"] = json!({"value": time_value, "precision": if time_value.is_some() { "day" } else { "unknown" },
+            "anchor": null, "quote": time_quote});
+        row["value_time"] = json!({"value": value, "precision": precision, "quote": value_quote});
+        if time_value.is_some() {
+            row["modality"] = json!("scheduled");
+        }
+        let output = fixture(text, json!({"assertions": [row]}));
+        let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+            panic!("{text}: the fact is admitted: {:?}", output.as_slice()[0]);
+        };
+        let stated: Vec<_> = candidate
+            .parts()
+            .roles
+            .iter()
+            .filter_map(|role| match role {
+                CandidateRole::Qualifier {
+                    label,
+                    value: CandidateSlot::Time(time),
+                } => Some((label.to_string(), time.value().value().map(str::to_owned))),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            stated.contains(&(STATED_TIME_VALUE.to_owned(), Some(value.to_owned()))),
+            "{text}: {stated:?}"
+        );
+        assert!(
+            !candidate.parts().roles.iter().any(|role| matches!(
+                role,
+                CandidateRole::Slot {
+                    slot: StructuralSlot::Object,
+                    ..
+                }
+            )),
+            "{text}: the quoted value is typed, never a literal object"
+        );
+        assert_eq!(
+            time_of(&output, 0).value(),
+            time_value,
+            "{text}: the fact's own time"
+        );
+    }
+}
+
+/// A fact whose value is no time states none: `value_time` null adds nothing.
+#[test]
+fn a_fact_without_a_time_value_has_no_value_qualifier() {
+    let text = "Ana arrived in Lima.";
+    let output = fixture(text, json!({"assertions": [fact(text)]}));
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+        panic!("admitted");
+    };
+    assert!(!candidate.parts().roles.iter().any(
+        |role| matches!(role, CandidateRole::Qualifier { label, .. } if label.as_ref() == STATED_TIME_VALUE)
+    ));
 }

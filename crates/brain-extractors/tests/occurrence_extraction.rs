@@ -169,7 +169,7 @@ fn fact(quote: &str, who: &str) -> Value {
         "id": null, "quote": quote, "predicate": {"base_form": "catalogue", "definition": "record in a catalogue", "symmetric": false},
         "roles": [], "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
-        "source": {"who": who, "relayed_by": null}, "basis": "stated", "links": [],
+        "source": {"who": who, "relayed_by": null}, "basis": "stated", "links": [], "value_time": null,
     })
 }
 

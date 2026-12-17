@@ -210,6 +210,7 @@ pub fn fetch_enrichment_for(
                     object_label,
                     object_entity_id,
                     confidence: stmt.confidence,
+                    polarity: brain_protocol::ops::statement::polarity_to_wire(stmt.polarity),
                     event_at_unix_nanos: stmt.event_at_unix_nanos,
                 });
             }

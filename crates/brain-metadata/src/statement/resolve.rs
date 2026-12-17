@@ -44,7 +44,7 @@ use crate::tables::contradiction::{
     contest_index_key, contradiction_outcome, ContestIndexKey, ContradictionAudit,
     STATEMENT_CONTRADICTION_AUDIT_TABLE,
 };
-use crate::tables::merge::{CellResettle, CurrencyReroute, EvidenceFold};
+use crate::tables::merge::{CellResettle, CurrencyReroute, EvidenceFold, ValidityBound};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     cell_index_bounds, statement_from_metadata, subject_kind_byte, EvidenceEntryRow,
@@ -55,6 +55,7 @@ use super::cell::{
     cell_has_open_dispute, claim_of, fact_intervals_overlap, fold_evidence_into, predicate_facts,
     restore_evidence, retire, store_confidence,
 };
+use super::row_write::{close_validity, reopen_validity};
 use super::StatementOpError;
 
 // ---------------------------------------------------------------------------
@@ -286,6 +287,7 @@ pub fn cell_resettle(
     let mut folds: Vec<EvidenceFold> = Vec::new();
     let mut contested: Vec<StatementId> = Vec::new();
     let mut opening: Option<StatementId> = None;
+    let mut bounds: Vec<ValidityBound> = Vec::new();
     for (kind, group) in by_kind {
         let kind_single =
             crate::schema::kind::kind_supersedes_w(wtxn, StatementKind::from_u8(kind))?;
@@ -299,6 +301,18 @@ pub fn cell_resettle(
                 Ok(h) => settle_run(&run, &facts, h, now_unix_nanos),
                 Err(_) => settle_run(&run, &facts, &NoHierarchy, now_unix_nanos),
             };
+            // A dated plan the merge brought together with the claim it is
+            // later than takes the cell over at its own start: the earlier
+            // claim stays current and ends there, as on the write path.
+            let hand_overs = match &declared {
+                Ok(h) => run_hand_overs(&run, &verdict, &facts, h, now_unix_nanos),
+                Err(_) => run_hand_overs(&run, &verdict, &facts, &NoHierarchy, now_unix_nanos),
+            };
+            for (ended, start) in hand_overs {
+                if let Some(bound) = close_validity(wtxn, scope, run[ended].id, start)? {
+                    bounds.push(bound);
+                }
+            }
             for (i, standing) in verdict.into_iter().enumerate() {
                 let claim = &run[i];
                 if claim.currency == Currency::Contested {
@@ -381,7 +395,7 @@ pub fn cell_resettle(
             now_unix_nanos,
         )?;
     }
-    if claims.is_empty() {
+    if claims.is_empty() && bounds.is_empty() {
         return Ok(None);
     }
     Ok(Some(CellResettle {
@@ -390,7 +404,49 @@ pub fn cell_resettle(
         contest_written: u8::from(contest_written),
         contest_before,
         folds,
+        bounds,
     }))
+}
+
+/// Every hand-over among the claims of a settled run that still stand
+/// current: the claim a dated plan succeeds, and the plan's start.
+fn run_hand_overs<H: Refinement>(
+    run: &[Statement],
+    verdict: &[Settled],
+    facts: &PredicateFacts,
+    hierarchy: &H,
+    now_unix_nanos: u64,
+) -> Vec<(usize, u64)> {
+    let standing: Vec<usize> = verdict
+        .iter()
+        .enumerate()
+        .filter(|(i, settled)| {
+            matches!(settled, Settled::Stands) && run[*i].currency == Currency::Current
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut hand_overs = Vec::new();
+    for (at, &i) in standing.iter().enumerate() {
+        for &j in &standing[at + 1..] {
+            let outcome = brain_core::resolve_claims(
+                &claim_of(&run[i]),
+                &claim_of(&run[j]),
+                facts,
+                hierarchy,
+                now_unix_nanos,
+            )
+            .outcome;
+            let (plan, ended) = match outcome {
+                Outcome::Succeeds(Side::Left) => (i, j),
+                Outcome::Succeeds(Side::Right) => (j, i),
+                _ => continue,
+            };
+            if let Some(start) = run[plan].valid_from_unix_nanos {
+                hand_overs.push((ended, start));
+            }
+        }
+    }
+    hand_overs
 }
 
 /// Undo one [`cell_resettle`] on the cell `(subject, predicate)` it ran on.
@@ -424,6 +480,9 @@ pub fn cell_resettle_revert(
                 }
             }
         }
+    }
+    for bound in resettle.bounds.iter().rev() {
+        reopen_validity(wtxn, scope, bound)?;
     }
     for fold in resettle.folds.iter().rev() {
         unfold_evidence(wtxn, scope, fold)?;

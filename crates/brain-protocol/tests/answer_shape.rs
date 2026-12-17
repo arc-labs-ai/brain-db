@@ -53,6 +53,7 @@ fn claim(id: u8, label: &str, state: ClaimStateWire, tier: u8) -> ClaimView {
         object_label: label.into(),
         object_entity_id: None,
         state,
+        polarity: brain_core::nodes::Polarity::Positive,
         tier,
         confidence: 0.75,
         valid_from_unix_nanos: 1_700_000_000_000_000_000,

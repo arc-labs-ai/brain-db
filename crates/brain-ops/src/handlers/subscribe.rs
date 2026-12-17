@@ -863,6 +863,7 @@ mod session_filter_tests {
                     subject: [2u8; 16],
                     predicate: "brain:has_role".into(),
                     confidence: 0.9,
+                    polarity: brain_core::nodes::Polarity::Positive,
                 })
             }),
             edge_payload: None,

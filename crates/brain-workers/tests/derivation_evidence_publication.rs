@@ -222,7 +222,7 @@ fn response(malformed: bool, organized: bool) -> Value {
         "circumstances": [{"kind": "location", "quote": "Paris"}],
         "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
         "time": {"value": "2024", "precision": "year", "anchor": null, "quote": "2024"},
-        "source": {"who": "Zoë", "relayed_by": null}, "basis": "stated", "links": [],
+        "source": {"who": "Zoë", "relayed_by": null}, "basis": "stated", "links": [], "value_time": null,
     })];
     if organized {
         assertions.push(json!({
@@ -231,7 +231,7 @@ fn response(malformed: bool, organized: bool) -> Value {
             "roles": [{"role": "subject", "value": "Alice"}, {"role": "object", "quote": "Atlas"}],
             "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
             "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
-            "source": {"who": "Zoë", "relayed_by": null}, "basis": "stated", "links": [],
+            "source": {"who": "Zoë", "relayed_by": null}, "basis": "stated", "links": [], "value_time": null,
         }));
     }
     json!({"assertions": assertions})

@@ -91,11 +91,13 @@ fn recall_round_trips_populated_and_empty_statement_matches() {
                     text: "Ana tried espresso.".into(),
                     subject: "Ana".into(),
                     event_at_unix_nanos: Some(1_700_000_000_000_000_001),
+                    polarity: brain_core::nodes::Polarity::Positive,
                 },
                 MatchedStatement {
                     text: "Ana likes coffee.".into(),
                     subject: "Ana".into(),
                     event_at_unix_nanos: None,
+                    polarity: brain_core::nodes::Polarity::Positive,
                 },
             ],
             ..hit(7)
