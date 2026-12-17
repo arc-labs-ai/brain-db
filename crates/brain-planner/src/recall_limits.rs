@@ -15,6 +15,16 @@ pub const GRAPH_SEEDS: usize = 3;
 pub const GRAPH_DEPTH: usize = 1;
 pub const GRAPH_FANOUT: usize = 200;
 pub const GRAPH_EDGE_ENTRIES: usize = RETURNED_EDGES as usize;
+/// Lane-fused memories the second hop starts from.
+pub const HOP_SEEDS: usize = 3;
+/// Bridge entities one hop seed is followed through.
+pub const HOP_BRIDGES: usize = 2;
+/// Memories one bridge may reach. A bridge more memories mention is a hub
+/// that cannot single out a neighbour, and the hop skips it.
+pub const HOP_FANOUT: usize = 8;
+/// Index reads one second hop may spend: each seed's own read, and per
+/// bridge its mention postings, its spelling lookup and one read per target.
+pub const HOP_READS: usize = HOP_SEEDS * (1 + HOP_BRIDGES * (1 + HOP_FANOUT + 1));
 /// Rows one declared cell may hold for claim recall; equal to the cell read cap.
 pub const CLAIM_ROWS: usize = crate::resolution::CELL_ROW_CAP;
 pub const TXN_OVERLAY_ENTRIES: usize = 4096;

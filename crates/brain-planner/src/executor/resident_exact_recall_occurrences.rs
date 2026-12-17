@@ -1,17 +1,26 @@
 use brain_core::nodes::EventId;
 use brain_core::time::TimePoint;
+use brain_index::tantivy_shard::tokenizer::lexical_terms;
+use brain_metadata::statement::statement_get;
+use brain_metadata::tables::entity_mention::{
+    citations_of_entity_bounds, mentions_of_entity_bounds, mentions_of_memory_bounds,
+    ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
+};
+use brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
 use brain_metadata::{
     event_postings, AssertionProjection, EventLookup, EventPosting, EventPostingStart,
     EventProjection, EventWitness, OccurrenceProjection, SpaceAssertionTable,
 };
+use brain_metadata::{EntityKeys, MentionPayload, MAX_OCCURRENCE_LOOKUP};
 use brain_protocol::ops::memory::{
-    RecallTraceLane, RecallTraceLaneBudget, RecallTraceOccurrence as OccurrenceRecallTrace,
+    RecallTraceHop, RecallTraceHopPath, RecallTraceLane, RecallTraceLaneBudget,
+    RecallTraceOccurrence as OccurrenceRecallTrace,
     RecallTraceOccurrenceCap as OccurrenceRecallCap, RecallTraceStop, RecallTraceWork,
 };
 
 use crate::executor::{RecallTraceSink, TraceRow};
 use crate::plan::recall::RecallSlots;
-use crate::recall_limits::GRAPH_DEPTH;
+use crate::recall_limits::{GRAPH_DEPTH, HOP_SEEDS};
 use crate::retrieval::filters::{assertion_time_matches, posted_time_matches};
 
 use super::cue_terms::WeightedCue;
@@ -19,9 +28,12 @@ use super::gate::{
     match_evidence_path, record_vote, EvidenceView, LiveEvidencePath, MatchedOperands,
     VoteAdmission, VoteRefusal,
 };
+use super::hop::{hop, HopBinding, HopGraph, HopMemory, HopReach, HopSpelled, HOP_DEPTH};
+use super::postings::LexicalTraversal;
 use super::statements::{record_relevance_mode, PassageVote};
 use super::*;
 use crate::executor::stance::default_graph_vote;
+use crate::executor::{statement_vector_cue, QuantizedVector, ResidentStatementVectors};
 
 /// Postings of one seed memory the walk reads; a longer memory's later
 /// postings are passed over and the walk goes on to the next seed.
@@ -30,6 +42,9 @@ const JOIN_SEEDS: usize = 4;
 const PEERS: usize = 8;
 const VISITS: usize = 64;
 const OCCURRENCE_CANDIDATES: usize = 256;
+/// Entities one memory's bindings list for the hop, and spellings read per bridge.
+const HOP_BINDINGS: usize = 64;
+const HOP_SPELLINGS: usize = 8;
 const HYDRATION_BYTES: usize = 16 * 1024;
 const DEADLINE_RESERVE: Duration = Duration::from_millis(1);
 const EXCHANGE_MEMBER_BYTES: usize = 96;
@@ -96,6 +111,45 @@ pub struct OccurrenceWalk {
     first_stop: Option<OccurrenceStop>,
     entry_limit: usize,
     seed_memories: Vec<MemoryId>,
+    hop: HopReach,
+}
+
+/// One memory graph reach found: its strongest reach, the walk's vote and
+/// the index of the hop path that reached it.
+struct Reached {
+    score: f64,
+    vote: Option<OccurrenceVote>,
+    path: Option<usize>,
+}
+
+/// Where a memory only graph reach found is placed: strictly below the
+/// lowest lane candidate, so it can never reorder lane evidence.
+#[derive(Clone, Copy)]
+struct LanePlacement {
+    floor: f64,
+    top: f64,
+}
+
+impl LanePlacement {
+    fn of(ranks: &[FusedItem]) -> Self {
+        let unranked = 1.0 / (f64::from(crate::retrieval::fusion::DEFAULT_K) + 1.0);
+        let scores = ranks.iter().map(|item| item.fused_score);
+        Self {
+            floor: scores.clone().reduce(f64::min).unwrap_or(unranked),
+            top: scores.reduce(f64::max).unwrap_or(unranked),
+        }
+    }
+
+    /// `reach` as a share of the strongest lane score, placed in the band
+    /// below the floor.
+    fn below_lanes(self, reach: f64) -> f64 {
+        let share = if self.top > 0.0 {
+            (reach / self.top).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.floor.next_down() * share
+    }
 }
 
 impl OccurrenceWalk {
@@ -117,21 +171,47 @@ impl OccurrenceWalk {
         self.first_stop.get_or_insert(OccurrenceStop::Limit(cap));
     }
 
+    /// Folds what the walk and the hop reached into `ranks`. Reach never
+    /// changes the score of a memory a lane found; it only records a `graph`
+    /// contribution. A memory only reach found is admitted strictly below
+    /// the lowest lane candidate, ordered among such memories by its reach.
     pub fn merge(
         mut self,
         ranks: &mut Vec<FusedItem>,
         candidate_limit: usize,
         mut trace: Option<&mut RecallTraceSink>,
     ) -> (OccurrenceRecallTrace, HashMap<MemoryId, AssertionPromotion>) {
-        if !self.votes.is_empty() {
-            let mut votes: Vec<_> = std::mem::take(&mut self.votes).into_iter().collect();
-            votes.sort_unstable_by(|(left_id, left), (right_id, right)| {
+        let hop = std::mem::take(&mut self.hop);
+        let mut reached: HashMap<MemoryId, Reached> = HashMap::new();
+        for (id, vote) in std::mem::take(&mut self.votes) {
+            reached.insert(
+                id,
+                Reached {
+                    score: vote.score,
+                    vote: Some(vote),
+                    path: None,
+                },
+            );
+        }
+        for (at, path) in hop.paths().iter().enumerate() {
+            let entry = reached.entry(path.target).or_insert(Reached {
+                score: path.path_score,
+                vote: None,
+                path: None,
+            });
+            entry.score = entry.score.max(path.path_score);
+            entry.path.get_or_insert(at);
+        }
+        let mut admitted = vec![false; hop.paths().len()];
+        if !reached.is_empty() {
+            let mut reached: Vec<_> = reached.into_iter().collect();
+            reached.sort_unstable_by(|(left_id, left), (right_id, right)| {
                 right
                     .score
                     .total_cmp(&left.score)
                     .then_with(|| left_id.cmp(right_id))
             });
-            let mut ranked: HashMap<MemoryId, usize> = ranks
+            let mut lane_found: HashMap<MemoryId, usize> = ranks
                 .iter()
                 .enumerate()
                 .filter_map(|(at, item)| match item.id {
@@ -139,19 +219,19 @@ impl OccurrenceWalk {
                     _ => None,
                 })
                 .collect();
+            let placement = LanePlacement::of(ranks);
             let mut capacity = candidate_limit
                 .saturating_sub(ranks.len())
                 .min(OCCURRENCE_CANDIDATES);
-            for (index, (id, vote)) in votes.into_iter().enumerate() {
+            self.trace.reached = reached.len();
+            for (index, (id, reach)) in reached.into_iter().enumerate() {
                 let contribution = RetrieverContribution {
                     retriever: Retriever::Graph,
                     rank: index as u32 + 1,
-                    raw_score: vote.score as f32,
+                    raw_score: reach.score as f32,
                 };
-                if let Some(&at) = ranked.get(&id) {
-                    let item = &mut ranks[at];
-                    item.fused_score += vote.score;
-                    item.contributing.push(contribution);
+                if let Some(&at) = lane_found.get(&id) {
+                    ranks[at].contributing.push(contribution);
                 } else if capacity == 0 {
                     self.stop(OccurrenceRecallCap::Candidates);
                     record_vote(trace.as_deref_mut(), LANE, Err(VoteRefusal::WorkLimit));
@@ -159,21 +239,46 @@ impl OccurrenceWalk {
                 } else {
                     capacity -= 1;
                     self.trace.admissions += 1;
-                    ranked.insert(id, ranks.len());
+                    if let Some(at) = reach.path {
+                        admitted[at] = true;
+                    }
+                    lane_found.insert(id, ranks.len());
                     ranks.push(FusedItem {
                         id: RankedItemId::Memory(id),
-                        fused_score: vote.score,
+                        fused_score: placement.below_lanes(reach.score),
                         contributing: vec![contribution],
                         rerank_score: None,
                     });
                 }
-                vote.passage.record(trace.as_deref_mut(), LANE);
-                if let Some(promotion) = vote.promotion {
-                    self.lexical_promotions.insert(id, promotion);
+                if let Some(vote) = reach.vote {
+                    vote.passage.record(trace.as_deref_mut(), LANE);
+                    if let Some(promotion) = vote.promotion {
+                        self.lexical_promotions.insert(id, promotion);
+                    }
                 }
             }
             sort_by_fused_score(ranks);
         }
+        self.trace.hop = RecallTraceHop {
+            reads: hop.reads(),
+            hubs_skipped: hop.hubs_skipped(),
+            steps_rejected_by_witness: hop.witness_rejects(),
+            paths: hop
+                .paths()
+                .iter()
+                .zip(admitted)
+                .map(|(path, admitted)| RecallTraceHopPath {
+                    seed: path.seed.raw(),
+                    r1: path.r1.statement().map(StatementId::to_bytes),
+                    entity: path.entity.to_bytes(),
+                    r2: path.r2.statement().map(StatementId::to_bytes),
+                    target: path.target.raw(),
+                    path_score: path.path_score,
+                    depth: HOP_DEPTH,
+                    admitted,
+                })
+                .collect(),
+        };
         if let Some(trace) = trace.filter(|_| {
             !matches!(
                 self.first_stop(),
@@ -207,35 +312,21 @@ impl OccurrenceWalk {
 
 #[derive(Clone, Copy)]
 enum WalkSeed {
-    Entity {
-        operand: usize,
-        entity: EntityId,
-    },
-    Memory {
-        source: MemoryId,
-        event: EventId,
-    },
-    /// A participant of a strong hit's events that the cue does not name:
-    /// the hop from that hit to the other memories about the participant.
-    Bridge {
-        source: MemoryId,
-        entity: EntityId,
-    },
+    Entity { operand: usize, entity: EntityId },
+    Memory { source: MemoryId, event: EventId },
 }
 
 impl WalkSeed {
     fn lookup(self) -> EventLookup {
         match self {
-            Self::Entity { entity, .. } | Self::Bridge { entity, .. } => {
-                EventLookup::Participant(entity, None)
-            }
+            Self::Entity { entity, .. } => EventLookup::Participant(entity, None),
             Self::Memory { event, .. } => EventLookup::Event(event),
         }
     }
 
     fn check(self, posting: &EventPosting) -> Result<(), VoteRefusal> {
         match self {
-            Self::Entity { entity, .. } | Self::Bridge { entity, .. }
+            Self::Entity { entity, .. }
                 if !posting.participants().iter().any(|&(id, _)| id == entity) =>
             {
                 Err(VoteRefusal::SubjectMismatch)
@@ -243,9 +334,7 @@ impl WalkSeed {
             Self::Memory { event, .. } if event != posting.event_id() => {
                 Err(VoteRefusal::MissingEvidence)
             }
-            Self::Memory { source, .. } | Self::Bridge { source, .. }
-                if source == posting.witness().memory() =>
-            {
+            Self::Memory { source, .. } if source == posting.witness().memory() => {
                 Err(VoteRefusal::Duplicate)
             }
             _ => Ok(()),
@@ -255,14 +344,8 @@ impl WalkSeed {
     fn admits(self, operands: MatchedOperands) -> bool {
         match self {
             Self::Entity { operand, .. } => operands.contains(operand),
-            Self::Memory { .. } | Self::Bridge { .. } => true,
+            Self::Memory { .. } => true,
         }
-    }
-
-    /// A bridge admits a neighbour on the shared participant alone: the
-    /// neighbour is the next hop, so it need not restate the cue.
-    fn bridges(self) -> bool {
-        matches!(self, Self::Bridge { .. })
     }
 }
 
@@ -277,7 +360,6 @@ enum PostingAdmission {
         operands: MatchedOperands,
     },
     RelevanceOnly(MemoryId),
-    Bridged(MemoryId),
 }
 
 impl PostingAdmission {
@@ -287,9 +369,7 @@ impl PostingAdmission {
                 Ok(PassageVote::Structured(path))
             }
             Self::Structured { .. } => Err(VoteRefusal::SubjectMismatch),
-            Self::RelevanceOnly(source) | Self::Bridged(source) => {
-                Ok(PassageVote::RelevanceOnly(source))
-            }
+            Self::RelevanceOnly(source) => Ok(PassageVote::RelevanceOnly(source)),
         }
     }
 }
@@ -303,6 +383,8 @@ struct LivePosting {
 
 struct Walker<'a, 'snapshot, 'trace> {
     view: EvidenceView<'a, 'snapshot>,
+    resident: &'a ResidentSpaceUse,
+    accepts: &'a dyn Fn(&MemoryMetadata) -> bool,
     identity: brain_storage::SpaceIdentity,
     scope: RowScope,
     read: RecallRead<'snapshot>,
@@ -347,7 +429,6 @@ impl Walker<'_, '_, '_> {
     fn check_posting<K, F>(
         &mut self,
         posting: &EventPosting,
-        bridged: bool,
         keys: &mut RecallKeys<'_, K, F>,
         weigher: &RecallWeigher,
     ) -> RecallResult<Result<(PostingAdmission, MemoryMetadata), VoteRefusal>>
@@ -359,10 +440,6 @@ impl Walker<'_, '_, '_> {
             Ok(live) => live,
             Err(reason) => return Ok(Err(reason)),
         };
-        if bridged {
-            let source = live.path.witness().memory_id();
-            return Ok(Ok((PostingAdmission::Bridged(source), live.source)));
-        }
         Ok(self.cue_admission(live))
     }
 
@@ -615,47 +692,6 @@ impl Walker<'_, '_, '_> {
         Ok(entries)
     }
 
-    /// Follows a bridge participant to the other memories about it. A
-    /// participant with more postings than the walk's fanout cannot single
-    /// out a neighbour, so it is passed over and the walk goes on.
-    fn follow_bridge<K, F>(
-        &mut self,
-        seed: WalkSeed,
-        score: f64,
-        keys: &mut RecallKeys<'_, K, F>,
-        weigher: &RecallWeigher,
-    ) -> RecallResult<()>
-    where
-        K: SubjectDataKeys,
-        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-    {
-        let mut postings = Vec::with_capacity(self.fanout);
-        let mut selective = true;
-        self.scan(seed.lookup(), |walk, posting| {
-            if postings.len() == walk.fanout {
-                selective = false;
-                return Ok(false);
-            }
-            postings.push(posting);
-            Ok(true)
-        })?;
-        if !selective {
-            record_vote(
-                self.diagnostics.as_deref_mut(),
-                LANE,
-                Err(VoteRefusal::WorkLimit),
-            );
-            return Ok(());
-        }
-        let mut seen = HashSet::new();
-        for posting in postings {
-            if !self.ready()? || !self.visit(seed, posting, score, &mut seen, keys, weigher)? {
-                break;
-            }
-        }
-        Ok(())
-    }
-
     /// Judges one posting reached from `seed` and stages its vote; reports
     /// whether the walk may go on.
     fn visit<K, F>(
@@ -690,7 +726,7 @@ impl Walker<'_, '_, '_> {
         let outcome = match seed.check(&posting) {
             Err(reason) => Err(reason),
             Ok(()) if !seen.insert(key) => Err(VoteRefusal::Duplicate),
-            Ok(()) => self.check_posting(&posting, seed.bridges(), keys, weigher)?,
+            Ok(()) => self.check_posting(&posting, keys, weigher)?,
         };
         match outcome.and_then(|(admission, row)| admission.into_vote(seed).map(|vote| (vote, row)))
         {
@@ -806,7 +842,6 @@ impl Walker<'_, '_, '_> {
         F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
     {
         let memory = memory_id_for_hydration(item.id)?;
-        let named = self.cue_entities();
         let select_posting =
             !matched_facts.is_empty() || lexical::selects_assertion_posting(item, self.slots);
         let lower = self
@@ -855,16 +890,6 @@ impl Walker<'_, '_, '_> {
             read += 1;
             walk.walk.trace.seeds += 1;
             let live = walk.live_posting(&posting, keys, weigher)?;
-            if let (true, Ok(_)) = (
-                expand && default_graph_vote(posting.qualifications()),
-                &live,
-            ) {
-                for &(entity, _) in posting.participants() {
-                    if !named.contains(&entity) && !reach.bridges.contains(&entity) {
-                        reach.bridges.push(entity);
-                    }
-                }
-            }
             match live.and_then(|live| walk.cue_admission(live)) {
                 Ok(_) => {
                     if select_posting
@@ -904,12 +929,11 @@ impl Walker<'_, '_, '_> {
     }
 }
 
-/// What a seed memory's own postings reach: the events it witnesses, and the
-/// participants of those events the cue does not name, in posting order.
+/// What a seed memory's own postings reach: the events it witnesses, in
+/// posting order.
 #[derive(Default)]
 struct SeedReach {
     events: Vec<EventId>,
-    bridges: Vec<EntityId>,
 }
 
 /// Whether `memory` is the source of an event assertion. An event-time bound
@@ -930,6 +954,8 @@ pub fn sources_events(txn: &redb::ReadTransaction, memory: MemoryId) -> RecallRe
 
 pub struct OccurrenceRead<'a, 'snapshot> {
     view: EvidenceView<'a, 'snapshot>,
+    resident: &'a ResidentSpaceUse,
+    accepts: &'a dyn Fn(&MemoryMetadata) -> bool,
     identity: brain_storage::SpaceIdentity,
     scope: RowScope,
     read: RecallRead<'snapshot>,
@@ -952,6 +978,8 @@ impl<'a, 'snapshot> OccurrenceRead<'a, 'snapshot> {
     ) -> Self {
         Self {
             view: EvidenceView::new(resident, read, inputs, accepts),
+            resident,
+            accepts,
             identity: resident.identity(),
             scope: RowScope::new(resident.records.namespace, resident.identity().space()),
             read,
@@ -1031,6 +1059,8 @@ where
         .map_err(storage)?;
     let mut walker = Walker {
         view: input.view,
+        resident: input.resident,
+        accepts: input.accepts,
         identity: input.identity,
         scope: input.scope,
         read: input.read,
@@ -1063,10 +1093,10 @@ where
     }
     let max_seeds = GRAPH_SEEDS.min(JOIN_SEEDS);
     let memory_seeds = seeds.len().min(max_seeds.saturating_sub(1));
-    let score = seeds.first().map_or_else(
+    let top = seeds.first().map_or_else(
         || 1.0 / (f64::from(crate::retrieval::fusion::DEFAULT_K) + 1.0),
         |item| item.fused_score,
-    ) * 0.5;
+    );
     let mut entities = Vec::new();
     for (position, operand) in input.slots.subjects().iter().enumerate() {
         if !walker.ready()? || entities.len() == max_seeds - memory_seeds {
@@ -1086,11 +1116,11 @@ where
                     operand: position,
                     entity,
                 },
-                score,
+                top,
                 keys,
                 weigher,
             )?;
-            walker.follow_generic(entity, walker.fanout - visited, score, keys, weigher)?;
+            walker.follow_generic(entity, walker.fanout - visited, top, keys, weigher)?;
         }
     }
     for item in seeds.iter().take(memory_seeds) {
@@ -1107,25 +1137,447 @@ where
                     source: memory,
                     event,
                 },
-                item.fused_score * 0.5,
-                keys,
-                weigher,
-            )?;
-        }
-        for entity in reach.bridges {
-            if !walker.ready()? {
-                break;
-            }
-            walker.follow_bridge(
-                WalkSeed::Bridge {
-                    source: memory,
-                    entity,
-                },
-                item.fused_score * 0.5,
+                item.fused_score,
                 keys,
                 weigher,
             )?;
         }
     }
+    let hop_seeds = seeds
+        .iter()
+        .take(HOP_SEEDS)
+        .map(|item| Ok((memory_id_for_hydration(item.id)?, item.fused_score)))
+        .collect::<RecallResult<Vec<_>>>()?;
+    let cue_entities = walker.cue_entities();
+    let similarity = input
+        .inputs
+        .statement_vectors
+        .zip(input.inputs.vector)
+        .and_then(|((vectors, width), (model, vector))| {
+            Some(StatementSimilarity {
+                vectors,
+                cue: statement_vector_cue(vector, width)?,
+                model,
+            })
+        });
+    let mut graph = HopRead {
+        names: input.inputs.inventory_keys,
+        similarity,
+        walker: &mut walker,
+        keys,
+        weigher,
+    };
+    let reach = hop(&mut graph, &hop_seeds, &cue_entities)?;
+    walker.walk.hop = reach;
     Ok(walker.walk)
+}
+
+/// The cue's similarity to resident statement vectors.
+struct StatementSimilarity<'a> {
+    vectors: &'a ResidentStatementVectors,
+    cue: QuantizedVector,
+    model: [u8; 16],
+}
+
+/// The hop's reads over this recall's pinned snapshot: only memories the
+/// recall may see, as of its read time.
+struct HopRead<'w, 'a, 'snapshot, 'trace, 'k, K, F> {
+    walker: &'w mut Walker<'a, 'snapshot, 'trace>,
+    keys: &'w mut RecallKeys<'k, K, F>,
+    weigher: &'w RecallWeigher,
+    names: Option<&'a dyn EntityKeys>,
+    similarity: Option<StatementSimilarity<'a>>,
+}
+
+impl<K, F> HopRead<'_, '_, '_, '_, '_, K, F>
+where
+    K: SubjectDataKeys,
+    F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+{
+    fn txn(&self) -> &redb::ReadTransaction {
+        self.walker.read.snapshot.txn
+    }
+
+    /// The entities the memory's statements name, then the ones its mention
+    /// index lists, at most [`HOP_BINDINGS`].
+    fn bindings(&self, memory: MemoryId) -> RecallResult<Vec<(EntityId, HopBinding)>> {
+        let scope = self.walker.scope;
+        let mut statements = Vec::new();
+        match self.txn().open_table(STATEMENTS_BY_EVIDENCE_TABLE) {
+            Ok(table) => {
+                let id = memory.to_be_bytes();
+                let low = (scope.namespace_id, scope.space_id_bytes, id, [0; 16]);
+                let high = (scope.namespace_id, scope.space_id_bytes, id, [0xff; 16]);
+                for entry in table.range(low..=high).map_err(storage)? {
+                    if statements.len() == HOP_BINDINGS {
+                        break;
+                    }
+                    let (key, _) = entry.map_err(storage)?;
+                    let Some(statement) =
+                        statement_get(self.txn(), StatementId::from_bytes(key.value().3))
+                            .map_err(storage)?
+                            .filter(|statement| !statement.tombstoned)
+                    else {
+                        continue;
+                    };
+                    let subject = match statement.subject {
+                        brain_core::SubjectRef::Entity(entity) => Some(entity),
+                        _ => None,
+                    };
+                    let object = match statement.object {
+                        brain_core::StatementObject::Entity(entity) => Some(entity),
+                        _ => None,
+                    };
+                    statements.extend(
+                        [subject, object]
+                            .into_iter()
+                            .flatten()
+                            .map(|entity| (entity, statement.id)),
+                    );
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(error) => return Err(storage(error).into()),
+        }
+        let ids: Vec<_> = statements.iter().map(|&(_, id)| id).collect();
+        let similarities = self.similarity.as_ref().map_or_else(
+            || vec![None; ids.len()],
+            |cue| cue.vectors.similarities(&cue.cue, cue.model, &ids),
+        );
+        let mut bindings: Vec<_> = statements
+            .into_iter()
+            .zip(similarities)
+            .map(|((entity, statement), similarity)| {
+                (
+                    entity,
+                    HopBinding::Statement {
+                        statement,
+                        similarity,
+                    },
+                )
+            })
+            .collect();
+        let index = self
+            .txn()
+            .open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)
+            .map_err(storage)?;
+        let (low, high) = mentions_of_memory_bounds(scope, memory);
+        for entry in index.range(low..=high).map_err(storage)? {
+            if bindings.len() >= HOP_BINDINGS {
+                break;
+            }
+            let (key, _) = entry.map_err(storage)?;
+            bindings.push((EntityId::from_bytes(key.value().3), HopBinding::Mention));
+        }
+        Ok(bindings)
+    }
+
+    /// The entity's stored spellings this recall can open, at most [`HOP_SPELLINGS`].
+    fn spellings(&self, entity: EntityId) -> RecallResult<Vec<String>> {
+        let Some(names) = self.names else {
+            return Ok(Vec::new());
+        };
+        let table = self
+            .txn()
+            .open_table(ENTITY_MENTIONS_TABLE)
+            .map_err(storage)?;
+        let (low, high) = mentions_of_entity_bounds(self.walker.scope, entity);
+        let mut spellings = Vec::new();
+        for entry in table.range(low..=high).map_err(storage)? {
+            if spellings.len() == HOP_SPELLINGS {
+                break;
+            }
+            let (_, row) = entry.map_err(storage)?;
+            let row = row.value();
+            let Ok(plain) = names.open_mention(row.subject(), &row.aad(), row.sealed()) else {
+                continue;
+            };
+            if let Ok(payload) = MentionPayload::decode(&plain) {
+                if !spellings.contains(&payload.spelling) {
+                    spellings.push(payload.spelling);
+                }
+            }
+        }
+        Ok(spellings)
+    }
+}
+
+impl<K, F> HopGraph for HopRead<'_, '_, '_, '_, '_, K, F>
+where
+    K: SubjectDataKeys,
+    F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+{
+    type Error = QueryExecutionError;
+
+    fn memory(&mut self, memory: MemoryId) -> RecallResult<Option<HopMemory>> {
+        if !self.walker.ready()? {
+            return Ok(None);
+        }
+        let Ok(source) = self.walker.view.source(memory)? else {
+            return Ok(None);
+        };
+        if source.ingested_at > self.walker.at || self.weigher.weigh(&source, false)?.is_none() {
+            return Ok(None);
+        }
+        let Ok(text) = self.walker.view.text(&source, self.keys)? else {
+            return Ok(None);
+        };
+        Ok(Some(HopMemory::new(text, self.bindings(memory)?)))
+    }
+
+    fn mentions(&mut self, entity: EntityId, limit: usize) -> RecallResult<Vec<MemoryId>> {
+        let mut found = Vec::new();
+        if !self.walker.ready()? {
+            return Ok(found);
+        }
+        let citations = self
+            .txn()
+            .open_table(ENTITY_MENTION_CITATIONS_TABLE)
+            .map_err(storage)?;
+        let (low, high) = citations_of_entity_bounds(self.walker.scope, entity);
+        for entry in citations
+            .range(low..=high)
+            .map_err(storage)?
+            .take(MAX_OCCURRENCE_LOOKUP)
+        {
+            if found.len() == limit {
+                return Ok(found);
+            }
+            let (_, row) = entry.map_err(storage)?;
+            let row = row.value();
+            if !row.is_archived() && !found.contains(&row.memory_id()) {
+                found.push(row.memory_id());
+            }
+        }
+        let occurrences = OccurrenceProjection::lookup(
+            self.txn(),
+            self.walker.scope,
+            entity,
+            MAX_OCCURRENCE_LOOKUP,
+        )
+        .map_err(storage)?;
+        for (assertion, _) in occurrences {
+            if found.len() == limit {
+                break;
+            }
+            if !found.contains(&assertion.memory_id()) {
+                found.push(assertion.memory_id());
+            }
+        }
+        Ok(found)
+    }
+
+    fn spelled(&mut self, entity: EntityId, limit: usize) -> RecallResult<HopSpelled> {
+        if !self.walker.ready()? {
+            return Ok(HopSpelled::default());
+        }
+        let spellings = self.spellings(entity)?;
+        let terms: HashSet<String> = spellings
+            .iter()
+            .flat_map(|spelling| lexical_terms(spelling))
+            .collect();
+        if terms.is_empty() {
+            return Ok(HopSpelled::new(spellings, Vec::new()));
+        }
+        let context = self.walker.read.context;
+        let hits = self.walker.resident.lexical_candidates_checked(
+            self.walker.read.snapshot.txn,
+            self.walker.read.table,
+            &terms,
+            &self.walker.accepts,
+            &mut *self.keys.fetch,
+            LexicalTraversal::new(limit, || context.check().map_err(QueryExecutionError::from)),
+        )?;
+        let memories = hits
+            .into_iter()
+            .filter_map(|hit| match hit.id {
+                RankedItemId::Memory(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        Ok(HopSpelled::new(spellings, memories))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::hop::HopPath;
+    use super::*;
+
+    fn memory(slot: u64) -> MemoryId {
+        MemoryId::pack(9, slot, 1)
+    }
+
+    fn lane(slot: u64, score: f64) -> FusedItem {
+        FusedItem {
+            id: RankedItemId::Memory(memory(slot)),
+            fused_score: score,
+            contributing: Vec::new(),
+            rerank_score: None,
+        }
+    }
+
+    fn vote(walk: &mut OccurrenceWalk, id: MemoryId, score: f64) {
+        walk.votes.insert(
+            id,
+            OccurrenceVote {
+                passage: PassageVote::RelevanceOnly(id),
+                score,
+                promotion: None,
+            },
+        );
+    }
+
+    fn path(seed: MemoryId, target: MemoryId, path_score: f64) -> HopPath {
+        HopPath {
+            seed,
+            r1: HopBinding::Mention,
+            entity: EntityId::from_bytes([7; 16]),
+            r2: HopBinding::Mention,
+            target,
+            path_score,
+        }
+    }
+
+    fn scores(ranks: &[FusedItem]) -> Vec<(MemoryId, f64)> {
+        ranks
+            .iter()
+            .map(|item| (memory_id_for_hydration(item.id).unwrap(), item.fused_score))
+            .collect()
+    }
+
+    /// Lane rankings of three unrelated spaces: clinic notes, depot logs,
+    /// incident reports.
+    fn domains() -> [Vec<FusedItem>; 3] {
+        [
+            vec![lane(1, 0.0952), lane(2, 0.0645), lane(3, 0.0323)],
+            vec![
+                lane(11, 0.0645),
+                lane(12, 0.0640),
+                lane(13, 0.0313),
+                lane(14, 0.0303),
+            ],
+            vec![lane(21, 0.0323), lane(22, 0.0161)],
+        ]
+    }
+
+    #[test]
+    fn a_graph_reach_never_raises_a_candidate_another_lane_found() {
+        for mut ranks in domains() {
+            let before = scores(&ranks);
+            let (top, last) = (before[0].0, before[before.len() - 1].0);
+            let mut walk = OccurrenceWalk::default();
+            vote(&mut walk, last, ranks[0].fused_score);
+            walk.hop = HopReach::of_paths(vec![path(top, last, 0.09)]);
+            let (trace, _) = walk.merge(&mut ranks, 100, None);
+            assert_eq!(
+                scores(&ranks),
+                before,
+                "lane scores and order are unchanged"
+            );
+            assert!(ranks
+                .iter()
+                .find(|item| item.id == RankedItemId::Memory(last))
+                .unwrap()
+                .contributing
+                .iter()
+                .any(|vote| vote.retriever == Retriever::Graph));
+            assert_eq!(trace.admissions, 0);
+            assert!(!trace.hop.paths[0].admitted);
+        }
+    }
+
+    #[test]
+    fn a_memory_only_the_graph_reaches_ranks_below_every_lane_candidate() {
+        for mut ranks in domains() {
+            let lanes = scores(&ranks);
+            let floor = lanes
+                .iter()
+                .map(|&(_, score)| score)
+                .fold(f64::MAX, f64::min);
+            let seed = lanes[0];
+            let mut walk = OccurrenceWalk::default();
+            vote(&mut walk, memory(500), seed.1);
+            walk.hop = HopReach::of_paths(vec![path(seed.0, memory(501), seed.1 * 0.9)]);
+            let (trace, _) = walk.merge(&mut ranks, 100, None);
+            let merged = scores(&ranks);
+            assert_eq!(
+                &merged[..lanes.len()],
+                &lanes[..],
+                "lane candidates keep the top"
+            );
+            for &(id, score) in &merged[lanes.len()..] {
+                assert!(
+                    score < floor && score < seed.1,
+                    "{id:?} {score} below {floor}"
+                );
+                assert!(score > 0.0);
+            }
+            assert_eq!(trace.admissions, 2);
+            assert!(trace.hop.paths[0].admitted);
+        }
+    }
+
+    #[test]
+    fn graph_lane_reports_its_candidates_in_candidate_count() {
+        for mut ranks in domains() {
+            let lanes = scores(&ranks);
+            let mut walk = OccurrenceWalk::default();
+            vote(&mut walk, lanes[1].0, lanes[0].1);
+            walk.hop = HopReach::of_paths(vec![
+                path(lanes[0].0, memory(700), 0.02),
+                path(lanes[0].0, lanes[1].0, 0.01),
+            ]);
+            let (trace, _) = walk.merge(&mut ranks, 100, None);
+            assert_eq!(
+                trace.reached, 2,
+                "one lane-found and one admitted memory reached"
+            );
+            assert_eq!(trace.admissions, 1);
+        }
+    }
+
+    #[test]
+    fn reach_never_inverts_lane_evidence() {
+        for mut ranks in domains() {
+            let lanes = scores(&ranks);
+            let seeds: Vec<_> = lanes.iter().take(HOP_SEEDS).collect();
+            let mut paths = Vec::new();
+            for (n, &&(seed, score)) in seeds.iter().enumerate() {
+                for k in 0..3_u64 {
+                    let similarity = 1.0 - 0.3 * k as f64;
+                    paths.push(path(
+                        seed,
+                        memory(900 + 10 * n as u64 + k),
+                        score * similarity,
+                    ));
+                }
+                paths.push(path(seed, lanes[lanes.len() - 1].0, score));
+            }
+            paths.sort_by(|left, right| right.path_score.total_cmp(&left.path_score));
+            let walk = OccurrenceWalk {
+                hop: HopReach::of_paths(paths.clone()),
+                ..OccurrenceWalk::default()
+            };
+            walk.merge(&mut ranks, 100, None);
+            let merged = scores(&ranks);
+            assert_eq!(&merged[..lanes.len()], &lanes[..]);
+            let admitted: Vec<_> = merged[lanes.len()..].iter().map(|&(id, _)| id).collect();
+            let mut by_path: Vec<_> = paths
+                .iter()
+                .filter(|path| admitted.contains(&path.target))
+                .map(|path| (path.path_score, path.target))
+                .collect();
+            by_path.sort_by(|left, right| right.0.total_cmp(&left.0).then(left.1.cmp(&right.1)));
+            by_path.dedup_by_key(|(_, target)| *target);
+            assert_eq!(
+                admitted,
+                by_path
+                    .into_iter()
+                    .map(|(_, target)| target)
+                    .collect::<Vec<_>>(),
+                "admitted memories follow their path scores"
+            );
+        }
+    }
 }

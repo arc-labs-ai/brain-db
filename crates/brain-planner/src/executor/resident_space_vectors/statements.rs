@@ -378,6 +378,32 @@ impl ResidentStatementVectors {
         StatementVectorHits { hits, scanned }
     }
 
+    /// The cue's score against each statement in `ids`, in order; `None` for
+    /// a statement without a resident vector, and for every statement while
+    /// the set is not warm for the cue's model.
+    pub fn similarities(
+        &self,
+        cue: &QuantizedVector,
+        cue_model: [u8; 16],
+        ids: &[StatementId],
+    ) -> Vec<Option<f32>> {
+        let set = self.set.read();
+        let StatementSet::Warm { rows, .. } = &*set else {
+            return vec![None; ids.len()];
+        };
+        let width = usize::from(rows.width.get());
+        if rows.model != Some(cue_model) || cue.values().len() != width {
+            return vec![None; ids.len()];
+        }
+        ids.iter()
+            .map(|id| {
+                let slot = *rows.index.get(id)? as usize;
+                let values = &rows.values[slot * width..(slot + 1) * width];
+                Some(score(values, rows.scales[slot], cue))
+            })
+            .collect()
+    }
+
     pub fn scanned_rows(&self) -> u64 {
         self.scanned_rows.load(AtomicOrdering::Relaxed)
     }
@@ -452,6 +478,17 @@ mod tests {
             StatementWarmStep::Published { rows: 1 }
         );
         set
+    }
+
+    #[test]
+    fn similarity_is_read_by_statement_id_and_absent_without_a_resident_vector() {
+        let set = warm(NonZeroUsize::new(3).unwrap());
+        let resident = StatementId::from_bytes(1_u128.to_be_bytes());
+        let missing = StatementId::from_bytes(2_u128.to_be_bytes());
+        let found = set.similarities(&vector(), MODEL, &[resident, missing]);
+        let expected = set.top_k(&vector(), MODEL, 1).hits()[0].1;
+        assert_eq!(found, [Some(expected), None]);
+        assert_eq!(set.similarities(&vector(), [2; 16], &[resident]), [None]);
     }
 
     #[test]
