@@ -256,7 +256,13 @@ fn shape_of(reading: &CellReading, asked: Want, now: u64) -> (Shape, ShapeOutcom
         return finish(Shape::Contested(claims), asked);
     }
 
-    let current: Vec<Statement> = reading.current(now).map(|c| c.statement.clone()).collect();
+    // A denied claim records a value the subject does not hold: it stays on
+    // record beside the value that holds and is never a value of the cell.
+    let current: Vec<Statement> = reading
+        .current(now)
+        .filter(|c| !c.statement.polarity.is_denied())
+        .map(|c| c.statement.clone())
+        .collect();
 
     match current.len() {
         0 => finish(Shape::Empty(empty_reason(reading)), asked),

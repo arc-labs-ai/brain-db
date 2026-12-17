@@ -36,6 +36,7 @@ struct EnrichedStatement {
     predicate: String,       // qname form: "namespace:name"
     object_label: String,    // entity canonical_name, scalar repr, or memory:/statement: ref
     confidence: f32,
+    polarity: Polarity,      // positive | negative: a denied statement says what the subject does not hold
 }
 
 struct EnrichedRelation {

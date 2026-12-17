@@ -130,10 +130,14 @@ weighing, recall asks every statement cell (subject entity, predicate) in which
 its statement or reverse lanes matched a candidate's statement. A candidate on
 the page whose claim in an asked cell no longer holds — superseded, contested,
 withdrawn, or past the end of its validity at the read time — is succeeded by
-every candidate holding that cell's current claim. A successor at or below its
+every candidate holding that cell's current claim. A denied claim (polarity
+`negative`) neither holds nor gives up its cell, and a claim whose
+`valid_from` is after the read time holds nothing yet. When no statement lane
+matched (a cold first read), recall asks every cell in which two or more page
+hits state claims. A successor at or below its
 predecessor takes the predecessor's score and the predecessor takes the
 successor's. A cell with no current claim (a contested cell) names no
-successor, and a cell no lane matched reorders nothing. The signal is the
+successor, and a cell nothing asked reorders nothing. The signal is the
 stored claim state; no model runs on the read path.
 
 **A summary never outranks its own sources on the page.** After weighing, a

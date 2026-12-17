@@ -24,7 +24,7 @@ use crate::tables::statement::{
 };
 
 use super::resolve::{contest_audit_id, contest_record, currency_to_byte, CellEnding};
-use super::row_write::{flip_by_subject_to_noncurrent, insert_new_statement};
+use super::row_write::{close_validity, flip_by_subject_to_noncurrent, insert_new_statement};
 use super::StatementOpError;
 
 // ---------------------------------------------------------------------------
@@ -198,7 +198,7 @@ fn decide<H: Refinement>(
                     _ => verdict.rung,
                 });
             }
-            Outcome::Coexist => {}
+            Outcome::Coexist | Outcome::Succeeds(_) => {}
         }
     }
 
@@ -223,6 +223,47 @@ fn decide<H: Refinement>(
         },
         None => CellVerdict::Admit,
     }
+}
+
+/// Where a dated plan hands a single-valued cell over: the claims on record
+/// the incoming claim takes over from at its own start (each closed at that
+/// start), and the instant a plan on record takes over from the incoming
+/// claim (its own end). Neither changes a currency: every claim stays current
+/// and in force over its own window.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Succession {
+    closes: Vec<StatementId>,
+    own_end: Option<u64>,
+}
+
+fn plan_succession<H: Refinement>(
+    incoming: &Statement,
+    cell: &[Statement],
+    facts: &PredicateFacts,
+    hierarchy: &H,
+    now_unix_nanos: u64,
+) -> Succession {
+    let incoming_claim = claim_of(incoming);
+    let mut succession = Succession::default();
+    for current in cell {
+        let verdict = brain_core::resolve_claims(
+            &incoming_claim,
+            &claim_of(current),
+            facts,
+            hierarchy,
+            now_unix_nanos,
+        );
+        match verdict.outcome {
+            Outcome::Succeeds(Side::Left) => succession.closes.push(current.id),
+            Outcome::Succeeds(Side::Right) => {
+                if let Some(start) = current.valid_from_unix_nanos {
+                    succession.own_end = Some(succession.own_end.map_or(start, |e| e.min(start)));
+                }
+            }
+            _ => {}
+        }
+    }
+    succession
 }
 
 // ---------------------------------------------------------------------------
@@ -270,6 +311,20 @@ pub fn resolve_cell(
     // that declares no hierarchy opens no edge table and nothing refines
     // anything, which is the precision-degrades-never-correctness default.
     let declared = crate::schema::hierarchy::DeclaredHierarchyW::open(wtxn, scope);
+    let succession = match &declared {
+        Ok(h) => plan_succession(incoming, &cell, &facts, h, now_unix_nanos),
+        Err(_) => plan_succession(incoming, &cell, &facts, &NoHierarchy, now_unix_nanos),
+    };
+    let incoming_owned;
+    let incoming = match succession.own_end {
+        Some(end) if incoming.valid_to_unix_nanos.is_none_or(|to| to > end) => {
+            let mut row = incoming.clone();
+            row.valid_to_unix_nanos = Some(end);
+            incoming_owned = row;
+            &incoming_owned
+        }
+        _ => incoming,
+    };
     let verdict = match &declared {
         Ok(h) => decide(incoming, &cell, &facts, h, now_unix_nanos),
         Err(e) => {
@@ -284,6 +339,14 @@ pub fn resolve_cell(
         }
     };
 
+    if matches!(verdict, CellVerdict::Admit | CellVerdict::Win { .. }) {
+        let start = incoming
+            .valid_from_unix_nanos
+            .unwrap_or(incoming.extracted_at_unix_nanos);
+        for id in &succession.closes {
+            close_validity(wtxn, scope, *id, start)?;
+        }
+    }
     match verdict {
         CellVerdict::Admit => {
             insert_current(wtxn, scope, session, incoming, now_unix_nanos)?;
@@ -481,7 +544,8 @@ pub fn retire(
         m.superseded_by_bytes = Some(by.to_bytes());
     }
     if let Some(end) = valid_to {
-        if m.valid_to_unix_nanos.is_none() && m.kind != StatementKind::Event.as_u8() {
+        if m.valid_to_unix_nanos.is_none_or(|to| to > end) && m.kind != StatementKind::Event.as_u8()
+        {
             m.valid_to_unix_nanos = Some(end);
         }
     }
@@ -1163,6 +1227,68 @@ mod tests {
             "a read declines to report it until its time arrives"
         );
         assert!(planned_row.is_current(T0 + 31 * DAY));
+    }
+
+    /// A dated plan hands the cell over at its start: before it the present
+    /// value is the one in force, from it the plan, and never both.
+    #[test]
+    fn a_dated_plan_takes_the_cell_over_at_its_start() {
+        let (_dir, db) = open_db();
+        let subj = make_entity(&db, "standup");
+        let pred = intern_single(&db, "start_time");
+        let w = own_channel(subj);
+        let mut here = claim(subj, pred, "T09:30", TrustTier::Observed, w);
+        here.valid_from_unix_nanos = Some(T0);
+        let mut planned = claim(subj, pred, "T10:00", TrustTier::Observed, w);
+        planned.valid_from_unix_nanos = Some(T0 + 4 * DAY);
+        write(&db, &here, T0);
+        write(&db, &planned, T0 + DAY);
+
+        let here_row = load(&db, here.id);
+        let planned_row = load(&db, planned.id);
+        assert_eq!(here_row.currency, Currency::Current);
+        assert_eq!(planned_row.currency, Currency::Current);
+        assert_eq!(here_row.valid_to_unix_nanos, Some(T0 + 4 * DAY));
+        for (at, want_here, want_plan) in [
+            (T0 + DAY, true, false),
+            (T0 + 4 * DAY - 1, true, false),
+            (T0 + 4 * DAY, false, true),
+            (T0 + 30 * DAY, false, true),
+        ] {
+            assert_eq!(here_row.is_current(at), want_here, "present at {at}");
+            assert_eq!(planned_row.is_current(at), want_plan, "plan at {at}");
+        }
+    }
+
+    /// A value stated after a plan was announced holds until the plan's start,
+    /// and supersedes the value it replaces from its own start.
+    #[test]
+    fn a_value_stated_before_a_plan_starts_holds_until_the_plan() {
+        let (_dir, db) = open_db();
+        let subj = make_entity(&db, "pickup");
+        let pred = intern_single(&db, "pickup_time");
+        let w = own_channel(subj);
+        let mut first = claim(subj, pred, "T07:30", TrustTier::Observed, w);
+        first.valid_from_unix_nanos = Some(T0);
+        let mut planned = claim(subj, pred, "T06:45", TrustTier::Observed, w);
+        planned.valid_from_unix_nanos = Some(T0 + 5 * DAY);
+        let mut interim = claim(subj, pred, "T07:00", TrustTier::Observed, w);
+        interim.valid_from_unix_nanos = Some(T0 + 2 * DAY);
+        write(&db, &first, T0);
+        write(&db, &planned, T0 + DAY);
+        write(&db, &interim, T0 + 2 * DAY);
+
+        let first_row = load(&db, first.id);
+        let interim_row = load(&db, interim.id);
+        let planned_row = load(&db, planned.id);
+        assert_eq!(first_row.currency, Currency::Superseded);
+        assert_eq!(first_row.valid_to_unix_nanos, Some(T0 + 2 * DAY));
+        assert_eq!(interim_row.currency, Currency::Current);
+        assert_eq!(interim_row.valid_to_unix_nanos, Some(T0 + 5 * DAY));
+        assert!(interim_row.is_current(T0 + 3 * DAY));
+        assert!(!interim_row.is_current(T0 + 5 * DAY));
+        assert!(planned_row.is_current(T0 + 5 * DAY));
+        assert!(!planned_row.is_current(T0 + 3 * DAY));
     }
 
     // ── re-assertion ─────────────────────────────────────────────────────

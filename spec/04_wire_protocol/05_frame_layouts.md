@@ -1189,6 +1189,7 @@ struct ClaimView {
     object_label: String,
     object_entity_id: Option<[u8; 16]>,     // CBOR byte string or null
     state: ClaimStateWire,
+    polarity: Polarity,                     // "positive" | "negative"
     tier: u8,
     confidence: f32,
     valid_from_unix_nanos: u64,
@@ -1204,7 +1205,7 @@ struct ClaimView {
 | `empty_reason` | Present for Empty. NoCell=0, NoCurrentClaim=1, NotInForce=2. |
 | `emptied_by_state` | Present for NoCurrentClaim. Claim states are Current=0, Superseded=1, Contested=2, Stale=3, Unsupported=4, Retracted=5, Voided=6, Unspecified=255. A contested cell resolves as Contested. |
 | `cell` | The resolved subject and predicate, omitted when no cell was declared. |
-| `claims` | One row for Singular, one page for Set, all contesting claims for Contested, and an empty array for other shapes. |
+| `claims` | One row for Singular, one page for Set, all contesting claims for Contested, and an empty array for other shapes. A denied claim (`polarity` `negative`) records a value its subject does not hold: it stays current on record but is never a member of Singular, Set or Contested, and a cell holding only denials resolves Empty. |
 | `claims_next_cursor` | Keyset cursor for Set, encoded as an array of unsigned bytes. Empty on the last page or when there is no next page. |
 | `evidence_complete` | Whether all cited memories are present in `memories`. For Passages, dropping any candidate makes it false. For Scalar and Empty it is true. A gap in evidence leaves the answer shape intact. |
 | `trace` | Omitted unless requested. |
@@ -1253,6 +1254,7 @@ struct MatchedStatement {
     text: String,                           // rendered subject, predicate and object
     subject: String,                        // subject spelling cited by the recalled memory
     event_at_unix_nanos: Option<u64>,        // absolute statement event time or CBOR null
+    polarity: Polarity,                      // "positive" | "negative": whether the statement affirms or denies `text`
 }
 
 struct ExchangeMember {
@@ -1269,7 +1271,7 @@ struct EdgeView { target: MemoryId, kind: EdgeKind, weight: f32 }
 
 struct GraphEnrichment {
     entities: Vec<EnrichedEntity>,           // { id, name, type_qname }
-    statements: Vec<EnrichedStatement>,      // { id, subject_name, predicate, object_label, object_entity_id, confidence, event_at_unix_nanos }
+    statements: Vec<EnrichedStatement>,      // { id, subject_name, predicate, object_label, object_entity_id, confidence, polarity, event_at_unix_nanos }
     relations: Vec<EnrichedRelation>,        // { from_name, predicate, to_name, polarity, modality }
 }
 ```
@@ -1795,7 +1797,7 @@ enum GraphEventPayload {
     EntityMerged(EntityMergedEvent),         // { survivor, merged, audit_id, confidence, statements_rerouted, relations_rerouted }
     EntityUnmerged(EntityUnmergedEvent),     // { restored_entity_id, from_survivor, audit_id }
     EntityTombstoned(EntityTombstonedEvent), // { entity_id, reason }
-    StatementCreated(StatementCreatedEvent), // { statement_id, kind, subject, predicate, confidence }
+    StatementCreated(StatementCreatedEvent), // { statement_id, kind, subject, predicate, confidence, polarity }
     StatementSuperseded(StatementSupersededEvent), // { old_statement_id, new_statement_id, chain_root }
     StatementTombstoned(StatementTombstonedEvent), // { statement_id, reason }
     RelationCreated(RelationCreatedEvent),   // { relation_id, relation_type, from, to }
@@ -2061,6 +2063,17 @@ struct MemoryInspectSection<T> {
     total: Option<u64>,
     truncated: bool,
 }
+
+struct InspectRelationWire {
+    id: [u8; 16],
+    subject: [u8; 16],
+    predicate: String,
+    object: [u8; 16],
+    valid_from: u64,
+    valid_to: Option<u64>,
+    state: InspectRelationStateWire,
+    polarity: Polarity,                     // "positive" | "negative", also on a relation read from history
+}
 ```
 
 Link rows carry `kind`, `direction`, `peer`, `weight`,
@@ -2212,7 +2225,7 @@ struct GraphEdge {
     modality: Option<Modality>,
     recurrence: Option<Recurrence>,
 }
-struct GraphStatementRef { statement_id: [u8; 16], predicate: String, state: ClaimStateWire }
+struct GraphStatementRef { statement_id: [u8; 16], predicate: String, state: ClaimStateWire, polarity: Polarity }
 
 #[repr(u8)]
 enum GraphNodeKind { Entity = 0, Statement = 1, Memory = 2 }

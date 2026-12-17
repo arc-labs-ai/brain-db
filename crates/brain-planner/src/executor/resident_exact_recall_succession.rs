@@ -32,6 +32,12 @@ impl Cell {
 pub enum Standing {
     Current,
     Retired,
+    /// A value the source denies: it says what the subject does not hold, so
+    /// its memory neither holds the cell nor gave the cell up.
+    Denied,
+    /// A value that takes effect later: its memory holds nothing yet and has
+    /// given nothing up.
+    Planned,
 }
 
 /// One claim a memory evidences: its cell and its standing.
@@ -79,6 +85,7 @@ impl SuccessionEvidence {
             Standing::Retired => {
                 self.retired.entry(memory).or_default().insert(claim.cell);
             }
+            Standing::Denied | Standing::Planned => {}
         }
     }
 
@@ -204,6 +211,44 @@ mod tests {
             assert_eq!(ids(&items), [newer, unrelated, older]);
             assert_eq!(items[0].fused_score, 0.9);
             assert_eq!(items[2].fused_score, 0.4);
+        }
+    }
+
+    /// A value that takes effect later holds nothing yet: before "starting
+    /// Monday, 10:00" begins, the memory stating 9:30 is not succeeded by it.
+    #[test]
+    fn a_planned_value_neither_holds_nor_gives_up_its_cell() {
+        let (older, newer) = (id(1), id(2));
+        let mut evidence = SuccessionEvidence::default();
+        evidence.ask(cell(1, 10));
+        evidence.hold(older, CellClaim::new(cell(1, 10), Standing::Current));
+        evidence.hold(newer, CellClaim::new(cell(1, 10), Standing::Planned));
+        assert!(evidence.pairs().is_empty());
+    }
+
+    /// "Our standup is at 9:30, not 9:00", then "the standup moves to 10:00":
+    /// the first memory still records the denied 9:00, which holds nothing,
+    /// so the memory holding 10:00 succeeds it. Same for a dose ("5 mg, not
+    /// 10 mg") and a delivery dock ("dock 3 instead of dock 1").
+    #[test]
+    fn a_denied_value_does_not_hold_the_cell_for_its_memory() {
+        for (subject, predicate) in [(1, 10), (2, 20), (3, 30)] {
+            let (older, newer) = (id(1), id(2));
+            let mut evidence = SuccessionEvidence::default();
+            evidence.ask(cell(subject, predicate));
+            evidence.hold(
+                older,
+                CellClaim::new(cell(subject, predicate), Standing::Retired),
+            );
+            evidence.hold(
+                older,
+                CellClaim::new(cell(subject, predicate), Standing::Denied),
+            );
+            evidence.hold(
+                newer,
+                CellClaim::new(cell(subject, predicate), Standing::Current),
+            );
+            assert_eq!(evidence.pairs(), [(newer, older)]);
         }
     }
 

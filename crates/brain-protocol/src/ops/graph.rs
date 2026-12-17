@@ -136,6 +136,10 @@ pub struct GraphStatementRef {
     /// The claim's state: `Current` or `Contested` unless the request
     /// included tombstoned rows.
     pub state: ClaimStateWire,
+    /// Whether the source affirms the claim or denies it; a denied claim is
+    /// never a value of its subject.
+    #[serde(with = "crate::ops::assertion_read::PolarityCodec")]
+    pub polarity: brain_core::nodes::Polarity,
 }
 
 /// One graph edge between two nodes, identified by their 16-byte ids.

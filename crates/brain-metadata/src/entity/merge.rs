@@ -2811,6 +2811,107 @@ mod tests {
         assert!(survivor.aliases.iter().any(|a| a == "Alyss"));
     }
 
+    fn make_dated_text_claim(
+        db: &MetadataDb,
+        subject: EntityId,
+        predicate: PredicateId,
+        value: &str,
+        valid_from: u64,
+    ) -> StatementId {
+        let mut s = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(brain_core::StatementValue::Text(value.into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            NOW,
+            1,
+        );
+        s.valid_from_unix_nanos = Some(valid_from);
+        let wtxn = db.statement_write_txn().unwrap();
+        let id =
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, NOW).unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    /// A dated plan stated about one name ("the Pier 4 ferry leaves at 7:15
+    /// from Monday") and the value in force stated about another ("the harbor
+    /// ferry leaves at 7:00"): merging the two names hands the cell over at
+    /// the plan's start, as a fresh write would. Both stay current, the
+    /// present value ends at the start, and unmerge reopens it. The same for
+    /// a standup time and a dose, from either side of the merge.
+    #[test]
+    fn a_merge_hands_a_single_valued_cell_to_a_dated_plan_at_its_start() {
+        const DAY: u64 = 86_400_000_000_000;
+        for (present_on_survivor, (now_value, planned_value)) in [
+            (true, ("T07:00", "T07:15")),
+            (false, ("T09:30", "T10:00")),
+            (true, ("10 mg", "5 mg")),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let mut db = fresh_db(&dir);
+            let survivor = person("PlanSurvivor");
+            let merged = person("PlanMerged");
+            put(&mut db, &survivor);
+            put(&mut db, &merged);
+            let pred = intern_single_text_pred(&db, "departure_time");
+            let (here, later) = if present_on_survivor {
+                (survivor.id, merged.id)
+            } else {
+                (merged.id, survivor.id)
+            };
+            let start = LATER + 4 * DAY;
+            let present = make_dated_text_claim(&db, here, pred, now_value, NOW - DAY);
+            let plan = make_dated_text_claim(&db, later, pred, planned_value, start);
+
+            do_merge(&db, survivor.id, merged.id);
+
+            let (present_row, plan_row) = (load_claim(&db, present), load_claim(&db, plan));
+            assert_eq!(
+                present_row.currency,
+                brain_core::Currency::Current,
+                "{now_value}"
+            );
+            assert_eq!(
+                plan_row.currency,
+                brain_core::Currency::Current,
+                "{planned_value}"
+            );
+            assert_eq!(present_row.valid_to_unix_nanos, Some(start), "{now_value}");
+            for (at, present_holds) in [
+                (LATER, true),
+                (start - 1, true),
+                (start, false),
+                (start + 30 * DAY, false),
+            ] {
+                assert_eq!(
+                    present_row.is_current(at),
+                    present_holds,
+                    "{now_value} at {at}"
+                );
+                assert_eq!(
+                    plan_row.is_current(at),
+                    !present_holds,
+                    "{planned_value} at {at}"
+                );
+            }
+
+            unmerge(&db, merged.id);
+            assert_eq!(
+                load_claim(&db, present).valid_to_unix_nanos,
+                None,
+                "unmerge reopens the value the merge closed"
+            );
+        }
+    }
+
     /// A single-valued cell that a merge fills with one claim from each
     /// entity keeps one current value when the ladder can order the pair,
     /// and opens a contest naming both when it cannot.

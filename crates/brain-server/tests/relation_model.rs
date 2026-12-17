@@ -122,7 +122,7 @@ fn fact(
         "predicate": {"base_form": base_form, "definition": definition, "symmetric": false},
         "roles": roles, "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": property, "basis": "stated",
-        "links": [],
+        "links": [], "value_time": null,
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
         "source": {"who": "unknown creator", "relayed_by": null}
     })

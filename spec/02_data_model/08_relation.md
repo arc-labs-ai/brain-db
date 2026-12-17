@@ -139,6 +139,12 @@ struct Relation {
 ```
 
 Assertion-derived edges preserve `polarity`, `modality` and `recurrence`.
+A denied fact that an affirmed fact of the same memory replaces (`corrects`,
+`instead_of`) about the same subject denies only the value it replaces: it
+projects no edge in a role whose filler the replacing fact also holds ("the
+landlord accepts 30 days notice from the tenant instead of 60" never denies
+that the landlord accepts notice from the tenant). A replaced subject and a
+plain denial keep every edge of the fact, negative.
 An explicitly authored relation starts positive, actual and single.
 `extracted_at` records extraction for audit. Any derived validity comes from
 the assertion's cited time bounds.

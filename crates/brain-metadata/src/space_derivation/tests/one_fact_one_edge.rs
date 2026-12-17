@@ -407,3 +407,132 @@ fn a_sealed_derivation_keeps_whether_each_sense_reads_both_ways() {
         }
     }
 }
+
+/// One replaced-value case: the affirmed fact, the denied one it replaces
+/// (or a plain denial without a replacer), and which entity pairs carry a
+/// negative edge afterwards.
+struct Replacement {
+    text: &'static str,
+    names: &'static [(&'static str, &'static str)],
+    held: Option<(&'static str, &'static str, &'static str, &'static str)>,
+    denied: (&'static str, &'static str, &'static str, &'static str),
+    negative: &'static [(&'static str, &'static str)],
+}
+
+/// A denied fact that an affirmed fact of the memory replaces denies only
+/// the role its replacer fills differently (prescription, delivery, notice);
+/// a plain denial and a replaced subject keep their whole denied relation.
+#[test]
+fn a_replaced_value_denies_only_the_value_it_replaces() {
+    use brain_core::nodes::assertion_derivation::{CandidateLink, CandidateRef};
+    use brain_core::nodes::{LinkKind, Polarity};
+    // (subject, verb, label of the shared qualifier, shared filler), with the
+    // object of the held fact first and the denied fact's object last.
+    let cases = [
+        Replacement {
+            text: "Dr. Imani prescribed amlodipine for the patient, not lisinopril.",
+            names: &[
+                ("Dr. Imani", "person"),
+                ("amlodipine", "thing"),
+                ("patient", "person"),
+                ("lisinopril", "thing"),
+            ],
+            held: Some(("Dr. Imani", "prescribed", "amlodipine", "patient")),
+            denied: ("Dr. Imani", "prescribed", "lisinopril", "patient"),
+            negative: &[("Dr. Imani", "lisinopril")],
+        },
+        Replacement {
+            text: "FreightCo delivered the pallets to warehouse B instead of warehouse A.",
+            names: &[
+                ("FreightCo", "organization"),
+                ("warehouse B", "place"),
+                ("pallets", "thing"),
+                ("warehouse A", "place"),
+            ],
+            held: Some(("FreightCo", "delivered", "warehouse B", "pallets")),
+            denied: ("FreightCo", "delivered", "warehouse A", "pallets"),
+            negative: &[("FreightCo", "warehouse A")],
+        },
+        Replacement {
+            text: "The tenant never gave notice to the landlord.",
+            names: &[
+                ("tenant", "person"),
+                ("landlord", "person"),
+                ("notice", "thing"),
+            ],
+            held: None,
+            denied: ("tenant", "gave", "notice", "landlord"),
+            negative: &[("tenant", "notice"), ("tenant", "landlord")],
+        },
+        Replacement {
+            text: "The truck from Reno, not the truck from Fresno, unloaded at dock 3.",
+            names: &[
+                ("truck from Reno", "thing"),
+                ("dock 3", "place"),
+                ("pallets", "thing"),
+                ("truck from Fresno", "thing"),
+            ],
+            held: Some(("truck from Reno", "unloaded", "dock 3", "dock 3")),
+            denied: ("truck from Fresno", "unloaded", "dock 3", "dock 3"),
+            negative: &[("truck from Fresno", "dock 3")],
+        },
+    ];
+    for case in &cases {
+        let (_dir, db, first) = fixture();
+        let schema = vocabulary(&db);
+        let names: Vec<(&str, &str)> = case
+            .names
+            .iter()
+            .copied()
+            .filter(|(name, _)| case.text.contains(name))
+            .collect();
+        let mut input = FixtureExtraction::new(&schema, case.text, &names);
+        let roles = |input: &FixtureExtraction<'_>,
+                     (subject, _, object, shared): (&str, &str, &str, &str)| {
+            let mut roles = vec![
+                subject_role(input.finding(subject)),
+                object_role(input.finding(object)),
+            ];
+            if shared != object {
+                roles.push(qualifier("beneficiary", input.finding(shared)));
+            }
+            roles
+        };
+        let denied_ordinal = if case.held.is_some() { 2 } else { 1 };
+        if let Some(held) = case.held {
+            let held_roles = roles(&input, held);
+            input.push_stated(
+                held.1,
+                held_roles,
+                Polarity::Positive,
+                vec![CandidateLink {
+                    kind: LinkKind::InsteadOf,
+                    target: CandidateRef::Local(denied_ordinal),
+                }],
+            );
+        }
+        let denied_roles = roles(&input, case.denied);
+        input.push_stated(case.denied.1, denied_roles, Polarity::Negative, Vec::new());
+        input.publish(&db, first, 10);
+        let read = db.read_txn().unwrap();
+        let name = |id: EntityId| {
+            crate::entity::ops::entity_get(&read, &keys(), id)
+                .unwrap()
+                .and_then(|entity| entity.canonical_name)
+                .unwrap_or_default()
+        };
+        let mut negative: Vec<(String, String)> = relations(&db)
+            .into_iter()
+            .filter(|edge| edge.polarity == brain_core::nodes::assertion::Polarity::Denied)
+            .map(|edge| (name(edge.from_entity), name(edge.to_entity)))
+            .collect();
+        negative.sort();
+        let mut want: Vec<(String, String)> = case
+            .negative
+            .iter()
+            .map(|(from, to)| ((*from).to_owned(), (*to).to_owned()))
+            .collect();
+        want.sort();
+        assert_eq!(negative, want, "{}", case.text);
+    }
+}

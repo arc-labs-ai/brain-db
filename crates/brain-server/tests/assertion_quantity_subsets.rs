@@ -31,7 +31,7 @@ fn fact(text: &str, predicate: &str, circumstances: Value) -> Value {
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
         "source": {"who": "unknown creator", "relayed_by": null},
         "basis": "stated",
-        "links": [],
+        "links": [], "value_time": null,
     })
 }
 

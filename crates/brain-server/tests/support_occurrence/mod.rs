@@ -88,7 +88,7 @@ pub fn fact(quote: &str, subject: &str, object: &str) -> Value {
         "predicate": {"base_form": "mention", "definition": "Name the participants of a statement.", "symmetric": false},
         "roles": [{"role": "subject", "quote": subject}, {"role": "object", "quote": object}],
         "circumstances": [], "polarity": "positive", "modality": "actual",
-        "recurrence": "single", "property": null, "basis": "stated", "links": [],
+        "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
         "source": {"who": "unknown creator", "relayed_by": null}
     })

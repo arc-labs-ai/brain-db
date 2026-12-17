@@ -224,9 +224,10 @@ fn checked(
         let later =
             |endpoint: Endpoint| difference(endpoint.lower, origin).is_some_and(|delta| delta > 0);
         match modality {
-            Modality::Actual
-                if first.is_some_and(later) || (!bounding && last.is_some_and(later)) =>
-            {
+            // An actual fact cannot start after it was said; a period that has
+            // started and runs on ("closed until Friday", "since Monday until
+            // the 20th") is actual and keeps its stated end.
+            Modality::Actual if first.is_some_and(later) => {
                 return degrade(TimeActualAfterCreatedAt);
             }
             Modality::Intended | Modality::Scheduled

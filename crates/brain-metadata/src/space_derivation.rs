@@ -102,8 +102,8 @@ use admission_bind::{
 };
 use admission_graph::ValidatedCandidateGraph;
 use assertion_projection::{
-    decode_assertion_effects, project_assertions, EntityCreation, MentionEffect,
-    ProjectedPredicate, ProjectedRelation, ReplayAssertionEffects,
+    decode_assertion_effects, project_assertions, value_is_cited_time, EntityCreation,
+    MentionEffect, ProjectedPredicate, ProjectedRelation, ReplayAssertionEffects,
 };
 
 mod admission_bind;
@@ -3419,6 +3419,8 @@ fn apply_prepared_assertion_set(
         lsn,
         at,
     )?;
+    let dated_starts = DatedStarts::of(&effects.assertions, &times);
+    let stated_ends = StatedEnds::of(&effects.assertions, &times, &dated_starts);
     for projected in effects.assertions {
         let row = projected.row;
         let assertion = row.assertion();
@@ -3438,19 +3440,24 @@ fn apply_prepared_assertion_set(
         let resolved_time = times[&id.ordinal()];
         let posting_time = crate::space_occurrence::EventPostingTime::new(row, resolved_time)?;
         AssertionProjection::Occurrence(id).record(txn, memory, posting_time, at)?;
-        let (time_start, time_end) = instant_bounds(resolved_time);
         let kind = assertion.kind();
-        let property = assertion.property().is_some()
-            && assertion
-                .predicate()
-                .is_some_and(|sense| sense.resolution() == PredicateResolution::Open);
-        let validity = FactValidity::of(
+        let property = states_open_property(assertion);
+        let mut validity = FactValidity::of(
             assertion,
-            kind,
-            property,
-            (time_start, time_end),
+            effects.statement.as_ref(),
+            resolved_time,
             effects.reference_unix_nanos,
+            &dated_starts,
         );
+        if let (true, None, Some(from), Some(statement)) = (
+            property,
+            validity.to,
+            validity.from,
+            effects.statement.as_ref(),
+        ) {
+            validity.to = StatedPiece::of(assertion, &statement.object)
+                .and_then(|piece| stated_ends.continuation(&piece, from));
+        }
         // The canonical predicate the fact states, the one identity its
         // statement is filed under and its edges are keyed by.
         let canonical = if effects.statement.is_some() || !effects.edges.is_empty() {
@@ -3819,36 +3826,219 @@ struct FactValidity {
 }
 
 impl FactValidity {
-    fn of(
+    /// An event happened at its resolved start and holds no window.
+    fn event((start, end): (Option<u64>, Option<u64>)) -> Self {
+        Self {
+            from: None,
+            to: None,
+            event_at: end.and(start),
+        }
+    }
+
+    /// A standing claim holds from [`standing_valid_from`] and ends where its
+    /// cited time states an end ("until Friday"). A period that only bounds
+    /// when a property value held ("during the June window") states no end
+    /// of that value.
+    fn standing(
         assertion: &brain_core::nodes::Assertion,
-        kind: AssertionKind,
         property: bool,
         (start, end): (Option<u64>, Option<u64>),
         reference: Option<u64>,
     ) -> Self {
-        if !property && kind == AssertionKind::Event {
-            return Self {
-                from: None,
-                to: None,
-                event_at: end.and(start),
-            };
-        }
         let time = assertion.time();
         let states_end = time.is_some_and(|time| time.states_end());
+        let bounding = time.is_some_and(|time| {
+            time.precision() == brain_core::time::TimePrecision::UnknownWithinRange
+        });
+        let start_unit_end = time.and_then(|time| match time.start_unit_end() {
+            AssertionTimeBound::Known(point) | AssertionTimeBound::Uncertain(point) => {
+                instant_nanos(point)
+            }
+            _ => None,
+        });
         // A time the fact only inherits from its memory, citing no words,
         // does not date the claim; the reference instant does.
         let cited = time
             .is_some_and(|time| time.span().is_some())
             .then_some(CitedPeriod {
                 start,
-                end,
-                states_end,
+                start_unit_end,
             });
         Self {
             from: standing_valid_from(cited, reference),
-            to: end.filter(|_| !property && states_end),
+            to: end.filter(|_| states_end && (!property || !bounding)),
             event_at: None,
         }
+    }
+
+    /// The validity of one projected fact. A fact whose cited time is the
+    /// value its statement states ("the filing deadline is March 3") is never
+    /// dated by that time: it holds from the earliest dated start the
+    /// memory's other facts give the same subject ("starting Monday the
+    /// standup moves to 10:00"), else from the reference instant.
+    fn of(
+        assertion: &brain_core::nodes::Assertion,
+        statement: Option<&assertion_projection::StatementEffect>,
+        resolved_time: Option<AssertionTimeBounds>,
+        reference: Option<u64>,
+        dated_starts: &DatedStarts,
+    ) -> Self {
+        let property = states_open_property(assertion);
+        if !property && assertion.kind() == AssertionKind::Event {
+            return Self::event(instant_bounds(resolved_time));
+        }
+        if statement.is_some_and(|statement| value_is_cited_time(assertion, &statement.object)) {
+            return Self {
+                from: dated_starts.of_subject(assertion).or(reference),
+                to: None,
+                event_at: None,
+            };
+        }
+        Self::standing(
+            assertion,
+            property,
+            validity_bounds(resolved_time),
+            reference,
+        )
+    }
+}
+
+/// Whether a fact states a value of a property under an open predicate.
+fn states_open_property(assertion: &brain_core::nodes::Assertion) -> bool {
+    assertion.property().is_some()
+        && assertion
+            .predicate()
+            .is_some_and(|sense| sense.resolution() == PredicateResolution::Open)
+}
+
+/// One stated value of one property of one subject, affirmed or denied.
+#[derive(Clone, Debug, PartialEq)]
+struct StatedPiece {
+    subject: EntityId,
+    property: String,
+    object: StatementObject,
+    affirmed: bool,
+}
+
+impl StatedPiece {
+    fn of(assertion: &brain_core::nodes::Assertion, object: &StatementObject) -> Option<Self> {
+        Some(Self {
+            subject: crate::space_assertion::subject_entity(assertion)?,
+            property: assertion.property()?.name().to_lowercase(),
+            object: object.clone(),
+            affirmed: assertion.polarity() == AssertionPolarity::Positive,
+        })
+    }
+}
+
+/// The stated ends of a memory's property values. The compose contract splits
+/// a fact that spans its said-at into the part already holding (actual, from
+/// the said-at) and the part to come (scheduled, from the next day to where
+/// the source says it ends): "until Friday the pool closes at 18:00", said on
+/// Thursday, is 18:00 today and 18:00 Friday to Friday. The pieces are one
+/// value, so a piece holding with no end ends where a piece of the same value
+/// that continues it does: one starting no later than a day after it and
+/// ending after its start.
+#[derive(Debug, Default)]
+struct StatedEnds(Vec<(StatedPiece, u64, u64)>);
+
+impl StatedEnds {
+    const CONTINUATION_GAP_NANOS: u64 = 86_400_000_000_000;
+
+    fn of(
+        assertions: &[ReplayAssertionEffects<'_>],
+        times: &BTreeMap<u32, Option<AssertionTimeBounds>>,
+        dated_starts: &DatedStarts,
+    ) -> Self {
+        let mut ends = Self::default();
+        for projected in assertions {
+            let assertion = projected.row.assertion();
+            let Some(statement) = projected.effects.statement.as_ref() else {
+                continue;
+            };
+            if assertion.nested() {
+                continue;
+            }
+            let Some(piece) = StatedPiece::of(assertion, &statement.object) else {
+                continue;
+            };
+            let validity = FactValidity::of(
+                assertion,
+                Some(statement),
+                times.get(&projected.row.id().ordinal()).copied().flatten(),
+                projected.effects.reference_unix_nanos,
+                dated_starts,
+            );
+            if let (Some(from), Some(to)) = (validity.from, validity.to) {
+                ends.record(piece, from, to);
+            }
+        }
+        ends
+    }
+
+    fn record(&mut self, piece: StatedPiece, from: u64, to: u64) {
+        self.0.push((piece, from, to));
+    }
+
+    /// The end of the latest-ending piece that continues `piece` held from
+    /// `from`.
+    fn continuation(&self, piece: &StatedPiece, from: u64) -> Option<u64> {
+        let reach = from.saturating_add(Self::CONTINUATION_GAP_NANOS);
+        self.0
+            .iter()
+            .filter(|(other, start, end)| other == piece && *start <= reach && *end > from)
+            .map(|(_, _, end)| *end)
+            .max()
+    }
+}
+
+/// The earliest dated start each subject's facts in one memory cite, read
+/// from every fact whose cited time says when it holds rather than what its
+/// value is.
+struct DatedStarts(HashMap<EntityId, u64>);
+
+impl DatedStarts {
+    fn of(
+        assertions: &[ReplayAssertionEffects<'_>],
+        times: &BTreeMap<u32, Option<AssertionTimeBounds>>,
+    ) -> Self {
+        let mut starts: HashMap<EntityId, u64> = HashMap::new();
+        for projected in assertions {
+            let assertion = projected.row.assertion();
+            if assertion.nested() || assertion.time().is_none_or(|time| time.span().is_none()) {
+                continue;
+            }
+            // A property value whose value is its own cited time says what the
+            // value is, not when anything holds; any other fact's cited time
+            // dates it ("moves ... starting the 21st").
+            if assertion.property().is_some()
+                && projected
+                    .effects
+                    .statement
+                    .as_ref()
+                    .is_some_and(|statement| value_is_cited_time(assertion, &statement.object))
+            {
+                continue;
+            }
+            let (Some(subject), Some(Some(bounds))) = (
+                crate::space_assertion::subject_entity(assertion),
+                times.get(&projected.row.id().ordinal()),
+            ) else {
+                continue;
+            };
+            if let (Some(start), _) = validity_bounds(Some(*bounds)) {
+                starts
+                    .entry(subject)
+                    .and_modify(|earliest| *earliest = (*earliest).min(start))
+                    .or_insert(start);
+            }
+        }
+        Self(starts)
+    }
+
+    fn of_subject(&self, assertion: &brain_core::nodes::Assertion) -> Option<u64> {
+        crate::space_assertion::subject_entity(assertion)
+            .and_then(|subject| self.0.get(&subject).copied())
     }
 }
 
@@ -3856,9 +4046,9 @@ impl FactValidity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CitedPeriod {
     start: Option<u64>,
-    end: Option<u64>,
-    /// Whether the time states where the claim ends ("until Friday").
-    states_end: bool,
+    /// The end of the calendar unit the stated start names ("since Monday" →
+    /// the end of that Monday).
+    start_unit_end: Option<u64>,
 }
 
 /// When a standing claim — a present-tense state or a stated property value
@@ -3866,26 +4056,27 @@ struct CitedPeriod {
 /// - no cited time ("Priya manages Warehouse B", "Maria is the procurement
 ///   lead"): the reference instant (the covering said-at, else the memory's
 ///   recorded ingestion time), since the claim is stated as holding now;
-/// - a cited period that contains the reference instant and states no end
-///   ("as of today", "this month"): the reference instant, the finer of the
-///   two;
-/// - any other cited period ("since March", "from Monday until Friday"): its
-///   start.
+/// - a cited period whose start names the calendar unit holding the
+///   reference instant ("as of today", "this month", "from today until
+///   Friday"): the reference instant, the finer of the two;
+/// - any other cited period ("since Monday" said on Thursday, "since March",
+///   "starting next Monday"): its start, the year of a yearless date as the
+///   time inferred it ("as of March 1" → the coming March 1).
 ///
 /// A later write of the same claim therefore supersedes an earlier one even
 /// when neither states a time, whatever verb or kind stated it.
 fn standing_valid_from(cited: Option<CitedPeriod>, reference: Option<u64>) -> Option<u64> {
     let Some(CitedPeriod {
         start,
-        end,
-        states_end,
+        start_unit_end,
     }) = cited
     else {
         return reference;
     };
     match (start, reference) {
         (Some(start), Some(reference))
-            if !states_end && start <= reference && end.is_none_or(|end| reference <= end) =>
+            if start <= reference
+                && start_unit_end.is_some_and(|unit_end| reference < unit_end) =>
         {
             Some(reference)
         }
@@ -4076,6 +4267,8 @@ impl LabelledEdges {
         let mut association_id = None;
         let mut edges = Vec::new();
         let mut positions = HashMap::new();
+        let replaced = ReplacedRoles::of(assertions);
+        let mut unstated = Vec::new();
         for projected in assertions {
             let assertion = projected.row.assertion();
             let related = projected
@@ -4122,6 +4315,9 @@ impl LabelledEdges {
                 };
                 let symmetric = role.slot() == GenericRelationSlot::Participant
                     || (role.slot() == GenericRelationSlot::Object && sense.is_symmetric());
+                if replaced.shares(assertion, projected.row.id().ordinal(), role, edge.to) {
+                    unstated.push(edges.len());
+                }
                 positions.insert((projected.row.id().ordinal(), edge.ordinal), edges.len());
                 edges.push(StatedEdge {
                     edge: edge_plan::LabelledEdge {
@@ -4147,12 +4343,15 @@ impl LabelledEdges {
                 });
             }
         }
-        let plan = edge_plan::plan(
+        let mut plan = edge_plan::plan(
             &edges
                 .iter()
                 .map(|stated| stated.edge.clone())
                 .collect::<Vec<_>>(),
         );
+        for index in unstated {
+            plan[index] = None;
+        }
         Ok(Self {
             edges,
             positions,
@@ -4166,6 +4365,86 @@ impl LabelledEdges {
     fn stated(&self, assertion: AssertionId, edge: Option<u32>) -> Option<Option<&StatedEdge>> {
         let position = *self.positions.get(&(assertion.ordinal(), edge))?;
         Some(self.plan[position].map(|winner| &self.edges[winner]))
+    }
+}
+
+/// What a denied fact that an affirmed fact of the same memory replaces
+/// (`corrects`, `instead_of`) does not deny: every role filler the replacing
+/// fact holds for the same subject. "The landlord accepts 30 days notice from
+/// the tenant instead of 60" denies the 60 days, never that the landlord
+/// accepts notice from the tenant; a replaced subject ("the truck from
+/// Fresno, not the one from Reno") shares no subject, so its whole fact stays
+/// denied, and a plain denial ("never gave notice to the landlord") is
+/// replaced by nothing.
+struct ReplacedRoles(HashMap<u32, Replacement>);
+
+/// The subject a replacing fact states and every (role, entity) filler it
+/// holds.
+struct Replacement {
+    subject: EntityId,
+    held: Vec<(brain_core::nodes::relation::RelationRole, EntityId)>,
+}
+
+impl ReplacedRoles {
+    fn of(assertions: &[ReplayAssertionEffects<'_>]) -> Self {
+        let mut replaced: HashMap<u32, Replacement> = HashMap::new();
+        for projected in assertions {
+            let replacer = projected.row.assertion();
+            if replacer.nested() || replacer.polarity() != AssertionPolarity::Positive {
+                continue;
+            }
+            let Some(subject) = crate::space_assertion::subject_entity(replacer) else {
+                continue;
+            };
+            let memory = projected.row.id().memory_id();
+            let Ok(links) = crate::space_assertion::entity_links(replacer, subject) else {
+                continue;
+            };
+            for link in replacer.links() {
+                if !link.kind.replaces_target() || link.target.memory_id() != memory {
+                    continue;
+                }
+                let replacement =
+                    replaced
+                        .entry(link.target.ordinal())
+                        .or_insert_with(|| Replacement {
+                            subject,
+                            held: Vec::new(),
+                        });
+                if replacement.subject != subject {
+                    continue;
+                }
+                for link in &links {
+                    let pair = (link.role.clone(), link.entity);
+                    if !replacement.held.contains(&pair) {
+                        replacement.held.push(pair);
+                    }
+                }
+            }
+        }
+        Self(replaced)
+    }
+
+    /// Whether a denied fact's edge in `role` to `to` is a filler its
+    /// replacer holds too, so the denial does not reach it.
+    fn shares(
+        &self,
+        assertion: &brain_core::nodes::Assertion,
+        ordinal: u32,
+        role: &brain_core::nodes::relation::RelationRole,
+        to: EntityId,
+    ) -> bool {
+        if assertion.polarity() != AssertionPolarity::Negative {
+            return false;
+        }
+        let Some(replacement) = self.0.get(&ordinal) else {
+            return false;
+        };
+        crate::space_assertion::subject_entity(assertion) == Some(replacement.subject)
+            && replacement
+                .held
+                .iter()
+                .any(|(held_role, entity)| held_role == role && *entity == to)
     }
 }
 
@@ -4217,6 +4496,20 @@ fn instant_nanos(point: brain_core::time::TimePoint) -> Option<u64> {
         brain_core::time::TimePoint::Instant(nanos) => u64::try_from(nanos).ok(),
         brain_core::time::TimePoint::Civil(_) => None,
     }
+}
+
+/// The bounds a standing claim's validity reads: a known point, or a point
+/// whose year the time inferred ("As of March 1" → the coming March 1).
+fn validity_bounds(bounds: Option<AssertionTimeBounds>) -> (Option<u64>, Option<u64>) {
+    let instant = |bound| match bound {
+        AssertionTimeBound::Known(point) | AssertionTimeBound::Uncertain(point) => {
+            instant_nanos(point)
+        }
+        _ => None,
+    };
+    bounds.map_or((None, None), |bounds| {
+        (instant(bounds.start()), instant(bounds.end()))
+    })
 }
 
 fn instant_bounds(bounds: Option<AssertionTimeBounds>) -> (Option<u64>, Option<u64>) {

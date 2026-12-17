@@ -25,7 +25,7 @@ pub use default_assertion::{
     PropertyValues, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit,
     QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceTime, Role, SegmentSource,
     Source, SourceContext, SourceContextError, SourceContextParts, StateProperty, StructuralSlot,
-    TimeAnchor, TimeExplanationRef, Value, ValueError, YearSide, Zone,
+    TimeAnchor, TimeExplanationRef, Value, ValueError, YearSide, Zone, STATED_TIME_VALUE,
 };
 pub use entity::{Entity, EntityAttributes, EntityKind, EntityType};
 pub use event::{

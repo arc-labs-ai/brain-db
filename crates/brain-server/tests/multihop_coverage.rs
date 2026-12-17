@@ -67,7 +67,7 @@ async fn boot(data: &Path) -> (Server, Client, Provider) {
                 "predicate": {"base_form": "record", "definition": "Capture an item in a record.", "symmetric": false},
                 "roles": [{"role": "subject", "quote": "Iris"}, {"role": "object", "quote": "amber"}],
                 "circumstances": [], "polarity": "positive", "modality": "actual",
-                "recurrence": "single", "property": null, "basis": "stated", "links": [],
+                "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,
                 "time": {"value": EVENT_TIMESTAMP, "precision": "second", "anchor": "explicit UTC timestamp", "quote": EVENT_TIMESTAMP},
                 "source": {"who": "unknown creator", "relayed_by": null}
             })]
@@ -279,6 +279,7 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
                     text: EVENT_TEXT.into(),
                     subject: "Iris".into(),
                     event_at_unix_nanos: Some(EVENT_TIME),
+                    polarity: brain_core::nodes::Polarity::Positive,
                 }]
             );
             let other_hit = hit(&answer.memories, other);

@@ -70,10 +70,25 @@ captions stay outside the utterance and its lexical input.
 precision, with the zone when known. A zone-free wall clock stays civil and
 missing said-at stays absent. The server's recorded-at clock is for auditing.
 Assertion event time and validity come from structured, cited evidence.
-A state holds from the start of the period its time places it in. The
-period's end closes the state only when the time states an end (an interval
-with a dated end, or an anchor that bounds it from above such as "until" or
-"before"); a state dated to a day ("as of today") stays open past that day.
+A state holds from the start of the period its time places it in, a start
+whose year the time inferred included ("as of March 1" → the coming March 1),
+unless the calendar unit that start names holds the reference instant ("as of
+today", "from today until Friday"), when it holds from the reference instant.
+An open period's start stands ("since Monday" said on Thursday holds from
+Monday). The period's end closes the state, a stated property value included,
+only when the time states an end (an interval with a dated end, or an anchor
+that bounds it from above such as "until" or "before"); a state dated to a day
+("as of today") stays open past that day, and a range that only bounds when a
+value held (`unknown_within_range`) ends nothing. An `actual` time is degraded
+only when its start lies after the memory's creation time; a period that has
+started and runs on keeps its stated end. A value holding from the reference
+instant with no end ends where a piece of the memory stating the same value of
+the same property of the same subject, with the same polarity, continues it:
+one starting no later than a day after it ("until Friday", composed as today
+and a scheduled piece to Friday). A fact whose cited time is the value its
+statement states ("the deadline is March 3") is never dated by that time: it
+holds from the earliest dated start the memory's other facts give the same
+subject, else from the reference instant.
 The active schema can bind typed source identities for the reporter or an
 assertion role. The reporter and the actors described by the utterance are
 separate roles.
@@ -1391,7 +1406,15 @@ Each stage uses that snapshot.
    value it rules out or replaces: it is kept with polarity `negative`, and
    one composed `positive` carries the repair `replaced_value_denied` at
    `facts[i].polarity` ("Give 5 ml instead of 10 ml" never stores 10 ml as
-   given).
+   given). A fact whose value is itself a time (a scheduled time, a deadline,
+   an opening hour) gives it in `value_time` (`{value, precision, quote}`,
+   required and nullable), and `time` says when the fact holds: "starting
+   Monday the pharmacy opens at 08:00" → `value_time` `T08:00`, `time` the
+   coming Monday. It is validated as an `actual` time without a reference, so a
+   yearless date keeps no year (`XXXX-03-03`), and is stored as the `value`
+   time qualifier, which is the statement's value. A time of day reads in one
+   form (`Thh:mm`, seconds only when not zero), so "7:30", "07:30" and
+   "10 Uhr"/"10:00" compare equal.
 5. **Recover uncovered mentions** makes one additional request when detections
    remain outside the evidence of the accepted facts. Results use the same
    validation and merge by evidence, predicate sense and fact fields.
@@ -1404,7 +1427,8 @@ Each stage uses that snapshot.
    owner resolves by name in the space and creates when the name is new.
    Referents inside a quote that do not spell its referent stay the fact's
    referent qualifiers and never replace it. A role or qualifier that repeats
-   the fact's own time expression is stored as that typed time, and one whose
+   the fact's own time expression, or its `value_time` quote, is stored as
+   that typed time, and one whose
    text is an amount with a unit, in a slot that holds quantities, is stored as
    a typed quantity; neither is grounded nor named.
    The owner resolves grounded names and types against the space; a marked

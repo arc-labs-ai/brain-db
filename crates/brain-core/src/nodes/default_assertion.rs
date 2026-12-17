@@ -224,6 +224,11 @@ pub enum Fallback {
     },
 }
 
+/// The qualifier label of the time a fact states as its value: "the standup
+/// moves to 10:00 starting Monday" → `value` = `T10:00`, beside the fact's own
+/// time (Monday), when that value holds.
+pub const STATED_TIME_VALUE: &str = "value";
+
 /// A cited participant, proposition, or qualifier in the structural assertion.
 ///
 /// - Chat "Mia called Ana" → `roles=[subject=Mia, recipient=Ana]`.

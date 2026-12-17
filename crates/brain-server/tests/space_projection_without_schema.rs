@@ -574,7 +574,7 @@ fn tournament_fact(
         "id": id, "quote": quote,
         "predicate": {"base_form": base_form, "definition": definition, "symmetric": false},
         "roles": roles, "circumstances": circumstances, "polarity": "positive",
-        "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [],
+        "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,
         "time": time, "source": {"who": CREATOR, "relayed_by": null}
     })
 }
@@ -839,7 +839,7 @@ fn cited_fact(
         "id": null, "quote": quote,
         "predicate": {"base_form": base_form, "definition": definition, "symmetric": false},
         "roles": roles, "circumstances": [], "polarity": "positive",
-        "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [],
+        "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,
         "time": time, "source": {"who": "unknown creator", "relayed_by": null}
     })
 }
@@ -1154,7 +1154,7 @@ fn value_fact(quote: &str, roles: Value, time: Value) -> Value {
         "id": null, "quote": quote,
         "predicate": {"base_form": "be", "definition": "have a stated value", "symmetric": false},
         "roles": roles, "circumstances": [], "polarity": "positive", "modality": "actual",
-        "recurrence": "recurring", "property": null, "basis": "stated", "links": [], "time": time,
+        "recurrence": "recurring", "property": null, "basis": "stated", "links": [], "value_time": null, "time": time,
         "source": {"who": "unknown creator", "relayed_by": null}
     })
 }
@@ -1443,7 +1443,7 @@ fn role_fact(
         "id": null, "quote": memory.trim_end_matches('.'),
         "predicate": {"base_form": base_form, "definition": definition, "symmetric": false},
         "roles": roles, "circumstances": circumstances, "polarity": "positive",
-        "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [],
+        "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
         "source": {"who": "unknown creator", "relayed_by": null}
     })

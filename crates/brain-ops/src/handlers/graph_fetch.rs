@@ -549,6 +549,7 @@ fn statement_rows(
         statement_id: id.to_bytes(),
         predicate: qname,
         state,
+        polarity: brain_protocol::ops::statement::polarity_to_wire(stmt.polarity),
     };
     // An entity object other than the subject is an edge between two
     // entities. An object that is the subject itself joins nothing, so it is

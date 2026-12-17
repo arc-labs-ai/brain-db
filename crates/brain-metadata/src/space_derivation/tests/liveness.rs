@@ -394,7 +394,47 @@ impl<'a> FixtureExtraction<'a> {
             .with_symmetric(self.symmetric),
             citation: Some(CitationRef::Text(span)),
         };
-        self.push_predicate(kind, predicate, roles, circumstances, property);
+        self.push_predicate(
+            kind,
+            predicate,
+            roles,
+            circumstances,
+            property,
+            (Polarity::Positive, Vec::new()),
+        );
+    }
+
+    /// An open candidate with its polarity and its links to earlier or later
+    /// candidates of the memory (by 1-based ordinal).
+    pub fn push_stated(
+        &mut self,
+        surface: &str,
+        roles: Vec<CandidateRole>,
+        polarity: Polarity,
+        links: Vec<brain_core::nodes::assertion_derivation::CandidateLink>,
+    ) {
+        let span = citation(self.text, surface);
+        let predicate = CandidatePredicate {
+            sense: AssertionPredicate::new(
+                surface.into(),
+                "fixture predicate".into(),
+                Some(surface.into()),
+                Some(span),
+                "en".into(),
+                PredicateResolution::Open,
+                self.text,
+            )
+            .unwrap(),
+            citation: Some(CitationRef::Text(span)),
+        };
+        self.push_predicate(
+            AssertionKind::Event,
+            predicate,
+            roles,
+            Vec::new(),
+            None,
+            (polarity, links),
+        );
     }
 
     /// A noun-phrase association between `roles` over the whole text.
@@ -403,7 +443,14 @@ impl<'a> FixtureExtraction<'a> {
             sense: AssertionPredicate::association(),
             citation: None,
         };
-        self.push_predicate(AssertionKind::State, predicate, roles, Vec::new(), None);
+        self.push_predicate(
+            AssertionKind::State,
+            predicate,
+            roles,
+            Vec::new(),
+            None,
+            (Polarity::Positive, Vec::new()),
+        );
     }
 
     fn push_predicate(
@@ -413,6 +460,10 @@ impl<'a> FixtureExtraction<'a> {
         roles: Vec<CandidateRole>,
         circumstances: Vec<CandidateRole>,
         property: Option<StateProperty>,
+        (polarity, links): (
+            Polarity,
+            Vec<brain_core::nodes::assertion_derivation::CandidateLink>,
+        ),
     ) {
         let ordinal = self.candidates.len() as u32 + 1;
         let assertion = AssertionCandidate::new(AssertionCandidateParts {
@@ -423,12 +474,12 @@ impl<'a> FixtureExtraction<'a> {
             kind,
             roles,
             circumstances,
-            polarity: Polarity::Positive,
+            polarity,
             modality: self.modality,
             recurrence: Recurrence::Single,
             property,
             attribution: Vec::new(),
-            links: Vec::new(),
+            links,
             nested: false,
             schema_generation: self.vocabulary.schema().schema_generation_id(),
         })

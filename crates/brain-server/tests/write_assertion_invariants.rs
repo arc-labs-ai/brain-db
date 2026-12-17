@@ -1218,7 +1218,7 @@ fn wire_fact(quote: &str, base_form: &str, roles: &[(&str, &str)]) -> Value {
         "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
         "property": null,
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
-        "source": {"who": "unknown creator", "relayed_by": null}, "basis": "stated", "links": []
+        "source": {"who": "unknown creator", "relayed_by": null}, "basis": "stated", "links": [], "value_time": null
     })
 }
 

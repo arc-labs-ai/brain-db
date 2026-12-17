@@ -436,37 +436,122 @@ fn a_supersession_replays_identically() {
 }
 
 /// One start rule for every present-tense standing claim, state or property
-/// value: uncited → the said-at instant; a cited open period around the
-/// said-at → the said-at; any other cited period → its start.
+/// value: uncited → the said-at instant; a cited start whose calendar unit
+/// holds the said-at → the said-at, the finer of the two; any other cited
+/// start → that start, open or closed, before or after the said-at.
 #[test]
 fn a_standing_claim_starts_where_its_cited_time_places_it_else_when_it_was_said() {
     const DAY: u64 = 86_400_000_000_000;
     let (day, said) = (100 * DAY, 100 * DAY + 37_800_000_000_000);
-    let period = |start, end, states_end| CitedPeriod {
+    let unit = |start: u64, length: u64| CitedPeriod {
         start: Some(start),
-        end: Some(end),
-        states_end,
+        start_unit_end: Some(start + length),
     };
     // Facilities "Priya manages Warehouse B", HR "Maria is the procurement
     // lead", clinic "Ravi is on amlodipine": no time cited — said-at.
     assert_eq!(standing_valid_from(None, Some(said)), Some(said));
-    // "As of today …": the cited day holds the said-at, which is finer.
-    assert_eq!(
-        standing_valid_from(Some(period(day, day + DAY, false)), Some(said)),
-        Some(said)
-    );
-    // "Since yesterday …": a cited earlier period stands.
-    assert_eq!(
-        standing_valid_from(Some(period(day - DAY, day, false)), Some(said)),
-        Some(day - DAY)
-    );
-    // "Closed from today until Friday": a stated interval starts at its start.
-    assert_eq!(
-        standing_valid_from(Some(period(day, day + 4 * DAY, true)), Some(said)),
-        Some(day)
-    );
     // No reference and no cited time: unknown.
     assert_eq!(standing_valid_from(None, None), None);
+    for (case, cited, want) in [
+        ("as of today", unit(day, DAY), said),
+        ("closed from today until Friday", unit(day, DAY), said),
+        ("this month's rate", unit(day - 10 * DAY, 30 * DAY), said),
+        ("since yesterday", unit(day - DAY, DAY), day - DAY),
+        (
+            "since Monday, said on Thursday",
+            unit(day - 3 * DAY, DAY),
+            day - 3 * DAY,
+        ),
+        (
+            "from Monday until Friday",
+            unit(day - 3 * DAY, DAY),
+            day - 3 * DAY,
+        ),
+        (
+            "starting next Monday",
+            unit(day + 4 * DAY, DAY),
+            day + 4 * DAY,
+        ),
+        (
+            "as of March 1, year inferred",
+            unit(day + 70 * DAY, DAY),
+            day + 70 * DAY,
+        ),
+    ] {
+        assert_eq!(
+            standing_valid_from(Some(cited), Some(said)),
+            Some(want),
+            "{case}"
+        );
+    }
+}
+
+/// "Until Friday the pool closes at 18:00", said on Thursday, arrives as
+/// two pieces: 18:00 holding from the said-at with no end, and 18:00 from
+/// Friday's start to its end. The piece holding now ends where the piece of
+/// the same value that continues it ends. Same for a clinic ("Ana takes 5 mg
+/// until the 20th") and a warehouse ("dock 3 is closed until Monday"). A
+/// different value, a denial, another subject or property, or a piece that
+/// starts later than the next day or ended before continues nothing.
+#[test]
+fn a_value_holding_now_ends_where_its_continuation_ends() {
+    const DAY: u64 = 86_400_000_000_000;
+    let (said, friday_start, friday_end) =
+        (100 * DAY + 15 * 3_600_000_000_000, 101 * DAY, 102 * DAY);
+    let text = |value: &str| StatementObject::Value(StatementValue::Text(value.to_owned()));
+    let piece = |subject: u8, property: &str, value: &str, affirmed: bool| StatedPiece {
+        subject: EntityId::from_bytes([subject; 16]),
+        property: property.to_owned(),
+        object: text(value),
+        affirmed,
+    };
+    for (subject, property, value, other) in [
+        (1, "closing time", "T18:00", "T20:00"),
+        (2, "dose", "5 mg", "10 mg"),
+        (3, "status", "closed", "open"),
+    ] {
+        let now = piece(subject, property, value, true);
+        let mut ends = StatedEnds::default();
+        ends.record(now.clone(), friday_start, friday_end);
+        assert_eq!(
+            ends.continuation(&now, said),
+            Some(friday_end),
+            "{property}"
+        );
+
+        // The latest-ending continuation wins.
+        ends.record(now.clone(), friday_start, friday_end + DAY);
+        assert_eq!(
+            ends.continuation(&now, said),
+            Some(friday_end + DAY),
+            "{property}"
+        );
+
+        let mut unrelated = StatedEnds::default();
+        unrelated.record(
+            piece(subject, property, other, true),
+            friday_start,
+            friday_end,
+        );
+        unrelated.record(
+            piece(subject, property, value, false),
+            friday_start,
+            friday_end,
+        );
+        unrelated.record(
+            piece(subject + 10, property, value, true),
+            friday_start,
+            friday_end,
+        );
+        unrelated.record(
+            piece(subject, "opening time", value, true),
+            friday_start,
+            friday_end,
+        );
+        unrelated.record(now.clone(), said + 2 * DAY, said + 5 * DAY);
+        unrelated.record(now.clone(), said - 3 * DAY, said);
+        assert_eq!(unrelated.continuation(&now, said), None, "{property}");
+    }
 }
 
 #[test]
@@ -538,4 +623,87 @@ fn an_undated_value_holds_from_its_ingestion_time_and_a_later_write_supersedes_i
         assert_eq!(new_row.currency, Currency::Current);
         assert_eq!(new_row.valid_from_unix_nanos, Some(later));
     }
+}
+
+/// A value that is itself the time its fact cites ("the filing deadline is
+/// March 3", "the next dose is due at 14:00 tomorrow", "the renewal date is
+/// June 30") never dates its claim: the claim holds from when it was said,
+/// not from the deadline, so it is no plan and supersedes the earlier value
+/// at once. A sibling fact of the memory dating the same subject's change
+/// ("moves ... starting the 21st") lends its start instead.
+#[test]
+fn a_time_valued_value_never_dates_its_claim() {
+    let said = nanos("2026-12-17T15:48:00Z");
+    for (label, text, subject, value) in [
+        (
+            "organization",
+            "Park Lane LLP filing deadline is 2027-03-03T00:00:00Z.",
+            "Park Lane LLP",
+            "2027-03-03T00:00:00Z",
+        ),
+        (
+            "person",
+            "Ravi Kumar next dose is due 2026-12-18T14:00:00Z.",
+            "Ravi Kumar",
+            "2026-12-18T14:00:00Z",
+        ),
+        (
+            "organization",
+            "Acme Corp renewal date is now 2027-06-30T00:00:00Z.",
+            "Acme Corp",
+            "2027-06-30T00:00:00Z",
+        ),
+    ] {
+        let (_dir, db, first) = fixture();
+        let vocabulary = vocabulary(&db);
+        let mut input = FixtureExtraction::new(&vocabulary, text, &[(subject, label)]);
+        input.ingested_at(said);
+        input.stated_value(
+            "is",
+            &[subject, value],
+            Some(value),
+            property("due time", PropertyValues::One),
+        );
+        let (applied, _) = input.publish(&db, first, 10);
+        let row = statement(&db, applied.into_documents()[0].id);
+        assert_eq!(row.valid_from_unix_nanos, Some(said), "{text}: {row:#?}");
+        assert_eq!(row.valid_to_unix_nanos, None, "{text}");
+    }
+
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    let text = "Standup Team moves 2026-12-21T00:00:00Z; Standup Team is 2026-12-21T10:00:00Z.";
+    let mut input = FixtureExtraction::new(&vocabulary, text, &[("Standup Team", "organization")]);
+    input.ingested_at(said);
+    input.candidate_with_timestamp(
+        AssertionKind::Event,
+        "moves",
+        &["Standup Team"],
+        Some("2026-12-21T00:00:00Z"),
+    );
+    input.stated_value(
+        "is",
+        &["Standup Team", "2026-12-21T10:00:00Z"],
+        Some("2026-12-21T10:00:00Z"),
+        property("start time", PropertyValues::One),
+    );
+    let (applied, _) = input.publish(&db, first, 10);
+    let documents = applied.into_documents();
+    let row = documents
+        .iter()
+        .map(|document| statement(&db, document.id))
+        .find(|row| {
+            matches!(
+                &row.object,
+                brain_core::nodes::statement::StatementObject::Value(
+                    brain_core::nodes::statement::StatementValue::Text(text)
+                ) if text.contains("10:00")
+            )
+        })
+        .expect("the start time statement");
+    assert_eq!(
+        row.valid_from_unix_nanos,
+        Some(nanos("2026-12-21T00:00:00Z")),
+        "the sibling's dated start: {row:#?}"
+    );
 }

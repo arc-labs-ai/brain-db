@@ -204,6 +204,24 @@ impl AssertionTime {
         anchor.resolve_interval(interval, self.precision, &self.zone)
     }
 
+    /// The end of the calendar unit the value's start names: the end of the
+    /// stated day for "since Monday" (`2026-12-14/..`), of the stated month
+    /// for "from March" (`2027-03/..`). Unresolved for a time of day, an
+    /// unplaced date and a value without a dated start.
+    #[must_use]
+    pub fn start_unit_end(&self) -> AssertionTimeBound {
+        let Some(value) = self.value.as_deref() else {
+            return AssertionTimeBound::Unresolved;
+        };
+        let start = value.split_once('/').map_or(value, |(start, _)| start);
+        match DateBound::parse(start) {
+            Some(DateBound::Date(date)) => date
+                .bound(&self.zone, true)
+                .unwrap_or(AssertionTimeBound::Unresolved),
+            _ => AssertionTimeBound::Unresolved,
+        }
+    }
+
     /// Whether the expression states when the period it dates ends, rather
     /// than only placing the fact within a calendar period. A state dated by
     /// a period alone ("as of today", "in March") holds from that period on;

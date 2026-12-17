@@ -1306,7 +1306,18 @@ impl RecallWeigher {
             && row
                 .valid_to_unix_nanos
                 .is_some_and(|to| to <= self.read_at_unix_nanos);
-        let standing = if row.tombstoned == 0 && row.currency == currency_byte::CURRENT && !closed {
+        let standing = if row.polarity == brain_metadata::statement::resolve::polarity_byte::DENIED
+        {
+            succession::Standing::Denied
+        } else if row.tombstoned == 0
+            && row.currency == currency_byte::CURRENT
+            && self.read_at_unix_nanos != 0
+            && row
+                .valid_from_unix_nanos
+                .is_some_and(|from| from > self.read_at_unix_nanos)
+        {
+            succession::Standing::Planned
+        } else if row.tombstoned == 0 && row.currency == currency_byte::CURRENT && !closed {
             succession::Standing::Current
         } else {
             succession::Standing::Retired
@@ -3969,9 +3980,7 @@ fn read_successions(
             }
         }
     }
-    if evidence.is_empty() {
-        return Ok(Vec::new());
-    }
+    let mut page_claims = Vec::new();
     for item in ranked.iter().take(page) {
         check()?;
         let memory = memory_id_for_hydration(item.id)?;
@@ -3979,8 +3988,28 @@ fn read_successions(
             continue;
         }
         for claim in weigher.cell_claims(memory)? {
-            evidence.hold(memory, claim);
+            page_claims.push((memory, claim));
         }
+    }
+    // A recall that matched no statement (its statement lanes were not
+    // admitted or found none) asks the cells two or more of its page hits
+    // state claims in: the page itself shows which value is in question.
+    if evidence.is_empty() {
+        let mut stating: HashMap<succession::Cell, HashSet<MemoryId>> = HashMap::new();
+        for (memory, claim) in &page_claims {
+            stating.entry(claim.cell()).or_default().insert(*memory);
+        }
+        for (cell, memories) in stating {
+            if memories.len() > 1 {
+                evidence.ask(cell);
+            }
+        }
+        if evidence.is_empty() {
+            return Ok(Vec::new());
+        }
+    }
+    for (memory, claim) in page_claims {
+        evidence.hold(memory, claim);
     }
     Ok(evidence.pairs())
 }

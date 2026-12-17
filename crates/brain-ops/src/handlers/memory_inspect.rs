@@ -680,6 +680,7 @@ impl<'a> MemoryLifecycleRead<'a> {
                     valid_from: relation.valid_from_unix_nanos.unwrap_or_default(),
                     valid_to: relation.valid_to_unix_nanos,
                     state: InspectRelationStateWire::Active,
+                    polarity: brain_protocol::ops::relation::relation_polarity(relation.polarity),
                 });
             }
         }
@@ -846,6 +847,7 @@ impl<'a> MemoryLifecycleRead<'a> {
                     valid_from: image.valid_from.unwrap_or_default(),
                     valid_to: image.valid_to,
                     state: InspectRelationStateWire::Active,
+                    polarity: brain_protocol::ops::relation::relation_polarity(image.polarity),
                 })
             })
             .collect::<Result<_, OpError>>()?;
@@ -2029,6 +2031,7 @@ mod tests {
             source: NodeRef::Entity(EntityId::from_bytes([3; 16])),
             target: NodeRef::Entity(EntityId::from_bytes([4; 16])),
             relation_type_id: 5,
+            polarity: brain_core::nodes::assertion::Polarity::Affirmed,
             valid_from: Some(18),
             valid_to: None,
             superseded_by: None,
