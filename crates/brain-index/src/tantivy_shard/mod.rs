@@ -530,7 +530,9 @@ pub fn statements_schema() -> Schema {
     sb.add_u64_field("document_kind", INDEXED | STORED);
     sb.add_bytes_field("fact_source", INDEXED | STORED);
     sb.add_bytes_field("derived_document_id", INDEXED | STORED);
-    sb.add_bytes_field("derived_source", INDEXED | STORED);
+    // Read per document: recall counts the distinct memories whose derived
+    // documents hold a term.
+    sb.add_bytes_field("derived_source", INDEXED | STORED | FAST);
     sb.add_text_field("derived_text", TEXT);
     sb.add_u64_field("derived_session", INDEXED | FAST);
     sb.add_u64_field("derived_recorded_at_unix_nanos", INDEXED | FAST);

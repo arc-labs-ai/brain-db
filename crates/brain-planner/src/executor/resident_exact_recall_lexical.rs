@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use brain_index::tantivy_shard::{tokenizer::lexical_query_terms, LexicalFrontier};
+use brain_index::tantivy_shard::LexicalFrontier;
 use brain_index::{
     LexicalError, LexicalFilters, LexicalGenerationIdentity, LexicalQuery, LexicalRetrieverConfig,
     SpaceAddress,
@@ -17,6 +17,7 @@ use crate::retrieval::{fusion::FusedItem, router::Retriever};
 use super::super::postings::{
     CheckedLexicalFrontier, LexicalCoverage, LexicalCoverageRefusal, LexicalOverlay, LOOKUP_STEPS,
 };
+use super::cue_terms::WeightedCue;
 use super::{
     lexical_terms, order_lane, GenerationKeyError, LexicalCounters, LexicalRetriever,
     LexicalTraversal, MemoryId, MemoryKind, MemoryMetadata, RankedItem, RankedItemId, RecallRead,
@@ -69,7 +70,7 @@ impl<'a> MemoryLexicalSearch<'a> {
 
 pub struct MemoryLexicalWork<'a, A, F> {
     cue: &'a str,
-    terms: &'a HashSet<String>,
+    terms: &'a WeightedCue,
     speakers: Option<&'a SpeakerCue>,
     overlay: Option<&'a RecallTxnOverlay>,
     candidate_ceiling: usize,
@@ -81,7 +82,7 @@ pub struct MemoryLexicalWork<'a, A, F> {
 impl<'a, A, F> MemoryLexicalWork<'a, A, F> {
     pub fn new(
         cue: &'a str,
-        terms: &'a HashSet<String>,
+        terms: &'a WeightedCue,
         candidate_ceiling: usize,
         accepts: &'a A,
         keys: &'a mut F,
@@ -239,7 +240,7 @@ where
 
     let query = searcher_frontier
         .retriever
-        .map(|_| memory_query(cue, speakers, &searcher_frontier, slots));
+        .map(|_| memory_query((cue, terms), speakers, &searcher_frontier, slots));
     let covered = match query.as_ref() {
         Some(query) => covered_memory_hits(
             (resident, read),
@@ -265,7 +266,7 @@ where
         resident.lexical_candidates_checked(
             read.snapshot.txn,
             read.table,
-            terms,
+            terms.index_terms(),
             &accepts,
             keys,
             traversal,
@@ -303,7 +304,7 @@ where
         record_lexical_trace(
             trace,
             &ranking,
-            terms,
+            terms.index_terms(),
             speakers,
             query.as_ref(),
             candidate_ceiling,
@@ -408,13 +409,14 @@ fn covered_memory_hits(
     }))
 }
 fn memory_query(
-    cue: &str,
+    (cue, terms): (&str, &WeightedCue),
     speakers: Option<&SpeakerCue>,
     source: &MemoryLexicalSearch<'_>,
     slots: &RecallSlots,
 ) -> LexicalQuery {
     let content_terms = if slots.has_structured_match() {
         cue.split_whitespace()
+            .filter(|surface| terms.carries_weight(surface))
             .take(MAX_CONTENT_TERMS)
             .map(str::to_owned)
             .collect()
@@ -422,7 +424,7 @@ fn memory_query(
         Vec::new()
     };
     LexicalQuery {
-        terms: lexical_query_terms(cue),
+        terms: terms.query_terms().to_vec(),
         speaker_cue: speakers
             .filter(|cue| !cue.is_empty())
             .map(|_| cue.to_owned()),

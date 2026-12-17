@@ -1405,3 +1405,95 @@ fn a_read_withdrawn_on_every_open_answers_withdrawn_after_bounded_opens() {
     assert_eq!(dirs.remaining(), 7, "exactly three opens were attempted");
     assert!(!indexes.is_resident(SpaceAddress::new(NS, home())));
 }
+
+/// Index one derived document (an answered question, occurrence or
+/// relationship) of `source` the way the statement indexer files it.
+fn write_derived(shard: &SpaceLexical, source: MemoryId, ordinal: u8, text: &str) {
+    let schema = shard.statements.index.schema();
+    let field = |name: &str| schema.get_field(name).unwrap();
+    let mut id = [0u8; 33];
+    id[0] = 3;
+    id[1..17].copy_from_slice(&source.to_be_bytes());
+    id[32] = ordinal;
+    let mut doc = TantivyDocument::default();
+    doc.add_u64(field("document_kind"), 3);
+    doc.add_bytes(field("derived_document_id"), &id);
+    doc.add_bytes(field("derived_source"), &source.to_be_bytes());
+    doc.add_text(field("derived_text"), text);
+    doc.add_u64(field("derived_session"), 0);
+    let mut writer = shard
+        .statements
+        .index
+        .writer_with_num_threads(1, 50_000_000)
+        .expect("writer");
+    writer.add_document(doc).expect("add doc");
+    writer.commit().expect("commit");
+    shard.statements.bump_commit_generation();
+}
+
+fn holders(
+    retriever: &TantivyLexicalRetriever,
+    shard: &SpaceLexical,
+    terms: &[&str],
+    cap: u64,
+) -> Vec<u64> {
+    let terms: Vec<String> = terms.iter().map(|term| (*term).to_owned()).collect();
+    retriever
+        .derived_term_holders(
+            SpaceAddress::new(NS, home()),
+            shard.statements.identity(),
+            &terms,
+            std::num::NonZeroU64::new(cap).unwrap(),
+        )
+        .expect("derived term holders")
+}
+
+/// A term's holders are the distinct memories whose derived documents hold
+/// it: three questions of one clinical note count once, while one question
+/// each of a clinical and a logistics note count twice, and a German lab
+/// note's words count for it alone. Counting stops at the cap.
+#[test]
+fn a_derived_term_is_counted_once_per_memory_that_holds_it() {
+    let (_dir, shard, retriever) = fresh();
+    let clinical = MemoryId::pack(0, 1, 0);
+    let logistics = MemoryId::pack(0, 2, 0);
+    let lab = MemoryId::pack(0, 3, 0);
+    write_derived(&shard, clinical, 0, "which dose was started");
+    write_derived(&shard, clinical, 1, "which symptom was reported");
+    write_derived(&shard, clinical, 2, "which reading was taken");
+    write_derived(&shard, logistics, 0, "which warehouse holds sensor");
+    write_derived(&shard, lab, 0, "wer leitet das labor");
+    write_derived(&shard, lab, 1, "wo wohnt anna gern");
+
+    assert_eq!(
+        holders(&retriever, &shard, &["was", "which", "labor", "absent"], 8),
+        [1, 2, 1, 0],
+    );
+    assert_eq!(holders(&retriever, &shard, &["which", "was"], 1), [1, 1]);
+}
+
+/// A memory whose derived documents were removed no longer holds their terms.
+#[test]
+fn removed_derived_documents_hold_no_term() {
+    let (_dir, shard, retriever) = fresh();
+    let kept = MemoryId::pack(0, 1, 0);
+    let removed = MemoryId::pack(0, 2, 0);
+    write_derived(&shard, kept, 0, "who rolled back the deploy");
+    write_derived(&shard, removed, 0, "who signed the lease");
+    assert_eq!(holders(&retriever, &shard, &["who"], 8), [2]);
+
+    let schema = shard.statements.index.schema();
+    let mut writer: tantivy::IndexWriter<TantivyDocument> = shard
+        .statements
+        .index
+        .writer_with_num_threads(1, 50_000_000)
+        .expect("writer");
+    writer.delete_term(tantivy::Term::from_field_bytes(
+        schema.get_field("derived_source").unwrap(),
+        &removed.to_be_bytes(),
+    ));
+    writer.commit().expect("commit");
+    shard.statements.bump_commit_generation();
+
+    assert_eq!(holders(&retriever, &shard, &["who"], 8), [1]);
+}

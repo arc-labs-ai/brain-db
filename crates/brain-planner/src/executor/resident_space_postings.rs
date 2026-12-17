@@ -406,16 +406,9 @@ impl ResidentSpaceUse {
             };
             probed.push((term, df, term_postings));
         }
-        // When the cue holds a term that tells the space's memories apart, a
-        // cue term found in half of them or more adds no evidence and is not
-        // matched.
-        let discriminating = probed
-            .iter()
-            .any(|(_, df, _)| df.is_some_and(|df| stats.discriminates(df)));
         for (term, df, term_postings) in probed {
             let idf = match df {
                 None => 0.0,
-                Some(df) if discriminating && !stats.discriminates(df) => continue,
                 Some(df) => {
                     let idf = stats
                         .inverse_document_frequency(df)
@@ -681,6 +674,36 @@ pub fn cue_document_frequency<K: SubjectDataKeys>(
         sum = sum.saturating_add(postings.document_frequency(&key.digest(term))?);
     }
     Ok(Some(sum))
+}
+
+/// The number of memories the generation's postings index, and for each of
+/// `terms` (analyzed) the number of those memories whose text holds it, read
+/// under the generation's term key. `None` when the space key or the term key
+/// does not open, a refusal the lexical lane reports itself when it runs.
+pub fn cue_term_postings<K: SubjectDataKeys>(
+    source: &redb::ReadTransaction,
+    terms: &[String],
+    keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    namespace_id: u32,
+    space: SpaceId,
+) -> Result<Option<(u64, Vec<u64>)>, ResidentSpaceRecordsError> {
+    let Ok(space_keys) = keys(None) else {
+        return Ok(None);
+    };
+    let key = match lexical_key(source, Some(&space_keys), namespace_id, space) {
+        Ok(key) => key,
+        Err(LexicalPostingsError::Storage(cause)) => {
+            return Err(LexicalPostingsError::Storage(cause).into())
+        }
+        Err(_) => return Ok(None),
+    };
+    let postings = PostingsReader::open(source)?;
+    let memories = postings.corpus(source)?.stats().documents();
+    let held = terms
+        .iter()
+        .map(|term| postings.document_frequency(&key.digest(term)))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some((memories, held)))
 }
 
 fn charge(

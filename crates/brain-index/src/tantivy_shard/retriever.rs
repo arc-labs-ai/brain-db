@@ -6,6 +6,7 @@
 //! `brain-server::shard::spawn`).
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU64;
 use std::ops::{Bound, RangeInclusive};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -21,7 +22,9 @@ use tantivy::query::{
 use tantivy::schema::document::CompactDocValue;
 use tantivy::schema::{Field, IndexRecordOption, Schema, Value};
 use tantivy::tokenizer::{TokenStream, Tokenizer};
-use tantivy::{DocAddress, IndexReader, ReloadPolicy, Searcher, TantivyDocument, Term};
+use tantivy::{
+    DocAddress, DocSet, IndexReader, ReloadPolicy, Searcher, TantivyDocument, Term, TERMINATED,
+};
 use thiserror::Error;
 
 use super::{
@@ -127,6 +130,20 @@ pub trait LexicalRetriever: Send + Sync {
         _config: &LexicalRetrieverConfig,
     ) -> Result<Vec<DerivedLexicalHit>, LexicalError> {
         Ok(Vec::new())
+    }
+
+    /// For each analyzed index term, the number of distinct memories whose
+    /// derived documents (answered questions, occurrences, relationships) in
+    /// one admitted statement generation hold it, counted up to `cap`. A
+    /// generation with no derived index holds no term.
+    fn derived_term_holders(
+        &self,
+        _space: SpaceAddress,
+        _identity: LexicalGenerationIdentity,
+        terms: &[String],
+        _cap: NonZeroU64,
+    ) -> Result<Vec<u64>, LexicalError> {
+        Ok(vec![0; terms.len()])
     }
 }
 
@@ -829,6 +846,34 @@ impl LexicalRetriever for TantivyLexicalRetriever {
         }
         Ok(projected)
     }
+
+    fn derived_term_holders(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        terms: &[String],
+        cap: NonZeroU64,
+    ) -> Result<Vec<u64>, LexicalError> {
+        let mut held = vec![0; terms.len()];
+        if terms.is_empty() {
+            return Ok(held);
+        }
+        let Some(readers) = self.readers_for(space, Some(identity))? else {
+            return Ok(held);
+        };
+        let handle = &readers.lexical.statements;
+        if handle.identity() != identity {
+            return Ok(held);
+        }
+        let Some(fields) = DerivedSearchFields::resolve(&handle.index.schema()) else {
+            return Ok(held);
+        };
+        let searcher = readers.statements_searcher()?;
+        for (term, held) in terms.iter().zip(&mut held) {
+            *held = fields.holders(&searcher, term, cap)?;
+        }
+        Ok(held)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1119,6 +1164,60 @@ impl DerivedSearchFields {
             ))));
         }
         Ok(BooleanQuery::new(clauses))
+    }
+
+    /// The number of distinct source memories whose live derived documents
+    /// hold the analyzed `term`, counted up to `cap`: reading stops at `cap`.
+    fn holders(
+        &self,
+        searcher: &Searcher,
+        term: &str,
+        cap: NonZeroU64,
+    ) -> Result<u64, LexicalError> {
+        let internal = |error: &dyn std::fmt::Display| {
+            LexicalError::Internal(format!("derived term holders: {error}"))
+        };
+        let term = Term::from_field_text(self.text, term);
+        let mut sources: HashSet<[u8; 16]> = HashSet::new();
+        let mut source = Vec::with_capacity(16);
+        for segment in searcher.segment_readers() {
+            let Some(column) = segment
+                .fast_fields()
+                .bytes("derived_source")
+                .map_err(|e| internal(&e))?
+            else {
+                continue;
+            };
+            let Some(mut postings) = segment
+                .inverted_index(self.text)
+                .map_err(|e| internal(&e))?
+                .read_postings(&term, IndexRecordOption::Basic)
+                .map_err(|e| internal(&e))?
+            else {
+                continue;
+            };
+            let mut doc = postings.doc();
+            while doc != TERMINATED {
+                if !segment.is_deleted(doc) {
+                    for ord in column.term_ords(doc) {
+                        source.clear();
+                        if column
+                            .ord_to_bytes(ord, &mut source)
+                            .map_err(|e| internal(&e))?
+                        {
+                            if let Ok(id) = <[u8; 16]>::try_from(source.as_slice()) {
+                                sources.insert(id);
+                            }
+                        }
+                    }
+                    if sources.len() as u64 >= cap.get() {
+                        return Ok(cap.get());
+                    }
+                }
+                doc = postings.advance();
+            }
+        }
+        Ok(sources.len() as u64)
     }
 
     fn project(

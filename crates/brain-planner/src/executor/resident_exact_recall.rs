@@ -78,6 +78,8 @@ use super::*;
 mod consolidated;
 #[path = "resident_exact_recall_coverage.rs"]
 mod coverage;
+#[path = "resident_exact_recall_cue_terms.rs"]
+mod cue_terms;
 #[path = "resident_exact_recall_diversity.rs"]
 mod diversity;
 #[path = "resident_exact_recall_gate.rs"]
@@ -94,6 +96,7 @@ pub mod statements;
 mod weighing;
 use consolidated::DerivedFromReads;
 use coverage::{CoveragePool, CoverageRead, CoverageSelection};
+use cue_terms::{weigh_cue, WeightedCue};
 use diversity::Diversity;
 use lexical::{
     merge_memory_lexical, MemoryLexicalFallback, MemoryLexicalProvenance, MemoryLexicalSearch,
@@ -2379,15 +2382,7 @@ impl ResidentSpaceUse {
             }
             let tokenize_start = pipeline.lexical.and(started).map(|_| Instant::now());
             let terms: HashSet<_> = if pipeline.lexical.is_some() {
-                let terms = lexical_terms(inputs.cue);
-                if let Some(metrics) = &mut metrics {
-                    metrics.diagnostics.lexical_terms = terms
-                        .iter()
-                        .take(TRACE_SAMPLE)
-                        .map(|term| trace_text(term))
-                        .collect();
-                }
-                terms.into_iter().collect()
+                lexical_terms(inputs.cue).into_iter().collect()
             } else {
                 HashSet::new()
             };
@@ -2416,6 +2411,34 @@ impl ResidentSpaceUse {
                         restorable_tombstones: inputs.restorable_tombstones
                             && inputs.eligibility.is_some(),
                     };
+                    let owner = context.scope().identity();
+                    let generation = LexicalGenerationIdentity::new(
+                        *owner.namespace().as_bytes(),
+                        *owner.space().0.as_bytes(),
+                        *owner.generation().as_bytes(),
+                    );
+                    let weighted_cue = match generation {
+                        Ok(generation)
+                            if pipeline.lexical.is_some() || !pipeline.statements.is_empty() =>
+                        {
+                            weigh_cue(
+                                txn,
+                                inputs.cue,
+                                &mut keys,
+                                (self.records.namespace, owner.space(), generation),
+                                inputs.memory_retriever,
+                            )?
+                        }
+                        _ => WeightedCue::unweighed(inputs.cue),
+                    };
+                    if let (Some(metrics), Some(_)) = (&mut metrics, pipeline.lexical) {
+                        metrics.diagnostics.lexical_terms = lexical_terms(inputs.cue)
+                            .iter()
+                            .filter(|term| weighted_cue.index_terms().contains(*term))
+                            .take(TRACE_SAMPLE)
+                            .map(|term| trace_text(term))
+                            .collect();
+                    }
                     let visible = |row: &MemoryMetadata| {
                         admitted.map_or_else(
                             || accepts(row),
@@ -2459,7 +2482,7 @@ impl ResidentSpaceUse {
                              trace: Option<&mut RecallTraceSink>| {
                                 let work = MemoryLexicalWork::new(
                                     inputs.cue,
-                                    &terms,
+                                    &weighted_cue,
                                     budget.candidates() as usize,
                                     &visible,
                                     &mut keys,
@@ -2653,7 +2676,7 @@ impl ResidentSpaceUse {
                     let mut statement_trace = StatementTracePairs::default();
                     let statement_start = metrics.is_some().then(Instant::now);
                     let statement_view =
-                        StatementMatchRead::new(self, read, inputs, slots, &visible);
+                        StatementMatchRead::new(self, read, (inputs, &weighted_cue), slots, &visible);
                     let matches = statement_matches(
                         &statement_view,
                         &pipeline.statements,
@@ -2787,7 +2810,7 @@ impl ResidentSpaceUse {
                         OccurrenceRead::new(
                             self,
                             read,
-                            inputs,
+                            (inputs, &weighted_cue),
                             slots,
                             &visible,
                             occurrence_deadline,

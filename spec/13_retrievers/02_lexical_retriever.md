@@ -106,10 +106,26 @@ Steps, in order
    one character is emitted as that character. Positions are gapless
    and ordered, so a query run matches as a phrase over consecutive
    positions.
-7. **Stop-word removal** — **NO**. BM25's `idf` term
-   demotes high-frequency words naturally; aggressive stop-word
-   removal would break exact-ID queries on tokens like `to` or
-   `of` that appear inside larger preserved identifiers.
+7. **Stop-word removal** — **NO**, at index time and from any list.
+   Indexing keeps every token, so exact-ID queries on tokens like `to`
+   or `of` inside larger preserved identifiers still match. At read
+   time an exact-space RECALL weighs each cue term by the space's own
+   statistics: a memory **holds** a term when its text or one of its
+   derived documents (answered questions, occurrences, relationships)
+   does, and a term held by half the space's memories or more tells no
+   memories apart (its Robertson–Spärck Jones relevance weight
+   `ln((N − n + 0.5) / (n + 0.5))` is not positive; Robertson and
+   Zaragoza, "The Probabilistic Relevance Framework: BM25 and Beyond",
+   <https://doi.org/10.1561/1500000019>). Whenever the cue holds a term
+   held by some but fewer than half of the memories, every term held
+   by half or more carries no weight in any of the recall's lexical
+   matches — memory text, statement facts, derived documents and the
+   relevance-only gates — and the traced `lexical_terms` lists only the
+   terms that carry weight. Answered questions are written the way
+   questions are asked, so the question and function words of the
+   space's language reach that share even where few memory texts use
+   them. Holders of a derived term are counted from the
+   `derived_source` fast field, stopping at half the memories.
 8. **Stemming** — applied only to the whitespace-delimited stretches of
    step 5, NOT to the sublanguage tokens from step 3 and NOT to the
    bigrams from step 6. The language is the process-wide `[retrieval]
