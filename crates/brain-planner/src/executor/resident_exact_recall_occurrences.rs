@@ -14,11 +14,12 @@ use crate::plan::recall::RecallSlots;
 use crate::recall_limits::GRAPH_DEPTH;
 use crate::retrieval::filters::{assertion_time_matches, posted_time_matches};
 
+use super::cue_terms::WeightedCue;
 use super::gate::{
     match_evidence_path, record_vote, EvidenceView, LiveEvidencePath, MatchedOperands,
     VoteAdmission, VoteRefusal,
 };
-use super::statements::{record_relevance_mode, CueTerms, PassageVote};
+use super::statements::{record_relevance_mode, PassageVote};
 use super::*;
 use crate::executor::stance::default_graph_vote;
 
@@ -267,7 +268,7 @@ impl WalkSeed {
 
 enum WalkMode {
     Structured,
-    RelevanceOnly(CueTerms),
+    RelevanceOnly(WeightedCue),
 }
 
 enum PostingAdmission {
@@ -933,6 +934,7 @@ pub struct OccurrenceRead<'a, 'snapshot> {
     scope: RowScope,
     read: RecallRead<'snapshot>,
     inputs: &'a ExactRecallInputs<'a>,
+    cue: &'a WeightedCue,
     slots: &'a RecallSlots,
     deadline: Instant,
     graph_budget: Option<OperatorBudget>,
@@ -942,7 +944,7 @@ impl<'a, 'snapshot> OccurrenceRead<'a, 'snapshot> {
     pub fn new(
         resident: &'a ResidentSpaceUse,
         read: RecallRead<'snapshot>,
-        inputs: &'a ExactRecallInputs<'a>,
+        (inputs, cue): (&'a ExactRecallInputs<'a>, &'a WeightedCue),
         slots: &'a RecallSlots,
         accepts: &'a dyn Fn(&MemoryMetadata) -> bool,
         deadline: Instant,
@@ -954,6 +956,7 @@ impl<'a, 'snapshot> OccurrenceRead<'a, 'snapshot> {
             scope: RowScope::new(resident.records.namespace, resident.identity().space()),
             read,
             inputs,
+            cue,
             slots,
             deadline,
             graph_budget,
@@ -999,11 +1002,10 @@ where
         WalkMode::Structured
     } else {
         record_relevance_mode(trace.as_deref_mut(), LANE, input.slots);
-        let terms = CueTerms::new(input.inputs.cue);
-        if terms.is_empty() {
+        if input.cue.is_empty() {
             return Ok(walk);
         }
-        WalkMode::RelevanceOnly(terms)
+        WalkMode::RelevanceOnly(input.cue.clone())
     };
     let fanout = limits.as_ref().map_or(0, |limits| limits.fanout.min(PEERS));
     if (graph_budget.is_some() && fanout == 0) || walk.entry_limit < 2 {

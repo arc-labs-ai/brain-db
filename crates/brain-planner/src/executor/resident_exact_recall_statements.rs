@@ -9,7 +9,6 @@ use brain_core::{
     RelationId, StatementId,
 };
 use brain_index::tantivy_shard::retriever::LexicalDocumentKind;
-use brain_index::tantivy_shard::tokenizer::lexical_query_terms;
 use brain_index::{
     LexicalError, LexicalFilters, LexicalGenerationIdentity, LexicalQuery, LexicalRetrieverConfig,
     SpaceAddress,
@@ -38,6 +37,7 @@ use crate::executor::claim_text::{authored_fact_text, claim_object_display, Cite
 use crate::executor::{RecallTraceSink, TraceRow};
 use crate::plan::recall::{RecallSlots, StatementBucket, StatementKindBudgets, StatementWork};
 
+use super::cue_terms::WeightedCue;
 use super::gate::{
     match_evidence_path, record_vote, EvidenceRoute, EvidenceView, LiveEvidencePath, VoteAdmission,
     VoteRefusal,
@@ -49,24 +49,6 @@ pub type StatementEvidencePair = (StatementId, MemoryId);
 
 /// The tag of the lane that matches the cue against answered-question vectors.
 pub const HYPE_LANE: &str = "hype";
-
-pub struct CueTerms(Vec<String>);
-
-impl CueTerms {
-    pub fn new(cue: &str) -> Self {
-        Self(lexical_query_terms(cue))
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn matches(&self, text: &str) -> bool {
-        lexical_query_terms(text)
-            .iter()
-            .any(|term| self.0.binary_search(term).is_ok())
-    }
-}
 
 pub enum PassageVote {
     Structured(LiveEvidencePath),
@@ -339,13 +321,12 @@ struct LexicalStatementScorer<'a> {
 }
 
 impl LexicalStatementScorer<'_> {
-    fn lexical_query(&self, cue: &str) -> Option<LexicalQuery> {
-        let terms = lexical_query_terms(cue);
-        if terms.is_empty() {
+    fn lexical_query(&self, cue: &WeightedCue) -> Option<LexicalQuery> {
+        if cue.is_empty() {
             return None;
         }
         Some(LexicalQuery {
-            terms,
+            terms: cue.query_terms().to_vec(),
             filters: LexicalFilters {
                 session_ids: self.sessions.to_vec(),
                 ..LexicalFilters::default()
@@ -358,6 +339,7 @@ impl LexicalStatementScorer<'_> {
 /// The snapshot and key access shared by all statement scorers in this recall.
 pub struct StatementScoreQuery<'a, 'snapshot> {
     cue: &'a str,
+    terms: &'a WeightedCue,
     slots: &'a RecallSlots,
     record_time: u64,
     scope: RowScope,
@@ -506,7 +488,7 @@ pub trait StatementScorer: Send + Sync {
 
 impl StatementScorer for LexicalStatementScorer<'_> {
     fn score(&self, query: &mut StatementScoreQuery<'_, '_>) -> RecallResult<Vec<RankedItem>> {
-        let Some(lexical) = self.lexical_query(query.cue) else {
+        let Some(lexical) = self.lexical_query(query.terms) else {
             return Ok(Vec::new());
         };
         let owner = query.read.context.scope().identity();
@@ -552,7 +534,7 @@ impl StatementScorer for LexicalStatementScorer<'_> {
             StatementBucket::GeneratedQuestions => &[LexicalDocumentKind::GeneratedQuestion],
             StatementBucket::Facts => return Ok(Vec::new()),
         };
-        let Some(lexical) = self.lexical_query(query.cue) else {
+        let Some(lexical) = self.lexical_query(query.terms) else {
             return Ok(Vec::new());
         };
         let owner = query.read.context.scope().identity();
@@ -965,6 +947,7 @@ pub struct StatementMatchRead<'a, 'snapshot> {
     space: &'a ResidentSpaceUse,
     read: RecallRead<'snapshot>,
     inputs: &'a ExactRecallInputs<'a>,
+    cue: &'a WeightedCue,
     slots: &'a RecallSlots,
     evidence: EvidenceView<'a, 'snapshot>,
     scope: RowScope,
@@ -978,7 +961,7 @@ struct CandidateRead<'a> {
 #[derive(Clone, Copy)]
 enum CandidateAdmission<'a> {
     Structured(&'a RecallSlots),
-    RelevanceOnly { terms: Option<&'a CueTerms> },
+    RelevanceOnly { terms: Option<&'a WeightedCue> },
 }
 
 impl CandidateAdmission<'_> {
@@ -1006,7 +989,7 @@ impl<'a, 'snapshot> StatementMatchRead<'a, 'snapshot> {
     pub fn new(
         space: &'a ResidentSpaceUse,
         read: RecallRead<'snapshot>,
-        inputs: &'a ExactRecallInputs<'a>,
+        (inputs, cue): (&'a ExactRecallInputs<'a>, &'a WeightedCue),
         slots: &'a RecallSlots,
         accepts: &'a dyn Fn(&MemoryMetadata) -> bool,
     ) -> Self {
@@ -1014,6 +997,7 @@ impl<'a, 'snapshot> StatementMatchRead<'a, 'snapshot> {
             space,
             read,
             inputs,
+            cue,
             slots,
             evidence: EvidenceView::new(space, read, inputs, accepts),
             scope: RowScope::new(space.records.namespace, space.identity().space()),
@@ -1069,7 +1053,7 @@ where
     if view.slots.filter() == RowPredicateSummary::Contradictory {
         return Ok(results);
     }
-    let cue_terms = (!view.slots.has_structured_match()).then(|| CueTerms::new(view.inputs.cue));
+    let cue_terms = (!view.slots.has_structured_match()).then_some(view.cue);
     if let Some(terms) = &cue_terms {
         for lane in admitted {
             record_relevance_mode(trace.as_deref_mut(), lane.lane.trace_lane(), view.slots);
@@ -1091,6 +1075,7 @@ where
             let before = results[lane_at].candidates_read;
             let mut query = StatementScoreQuery {
                 cue: view.inputs.cue,
+                terms: view.cue,
                 slots: view.slots,
                 record_time: view.record_time(lane),
                 scope: view.scope,
@@ -1178,7 +1163,7 @@ where
                 let result = &mut results[candidate.lane];
                 let prior_stop = allowance.first_stop;
                 let outcome = if fresh {
-                    let admission = match &cue_terms {
+                    let admission = match cue_terms {
                         None => CandidateAdmission::Structured(view.slots),
                         Some(terms) => CandidateAdmission::RelevanceOnly {
                             terms: match (&lane.scorer, lane.trace_lane()) {
