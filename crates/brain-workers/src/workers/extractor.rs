@@ -155,8 +155,10 @@ use crate::worker::Worker;
 use brain_planner::executor::context::NamespaceStores;
 use futures_lite::future::block_on;
 
+mod kept_compositions;
 mod space_permits;
 
+use kept_compositions::{KeptComposition, KeptCompositions};
 use space_permits::{PreparationPermit, SpacePermitLimits, SpacePermits};
 
 type MetadataStore = brain_planner::SharedMetadataDb;
@@ -299,6 +301,9 @@ pub struct ExtractorWorker {
     /// the next attempt becomes due. The map is bounded by construction.
     apply_failures: Mutex<HashMap<MemoryId, ApplyFailureState>>,
     space_retries: Mutex<SpaceRetries>,
+    /// Finished compositions of members prepared but not committed; their
+    /// next attempt resumes from them while its inputs are unchanged.
+    kept_compositions: Mutex<KeptCompositions>,
     /// Classifier cursors and results for still-queued memories. Capacity follows the
     /// configured wake queue; fresh work waits when every slot holds pending
     /// progress, so incomplete state is never evicted.
@@ -605,6 +610,9 @@ impl ExtractorWorker {
             entity_disambiguator: None,
             apply_failures: Mutex::new(HashMap::new()),
             space_retries: Mutex::new(SpaceRetries::default()),
+            kept_compositions: Mutex::new(KeptCompositions::new(
+                bounds.derivation_preparation_bytes,
+            )),
             classifier_progress: Mutex::new(ClassifierProgressState::new(progress_capacity)),
             last_llm_success_unix_nanos: AtomicU64::new(0),
             rebuild_deps: None,
@@ -965,6 +973,7 @@ async fn do_extractor_cycle_inner(
 
     let mut space_backing_off = 0;
     let mut space_hinted = false;
+    let mut space_unvisited = 0;
     let mut in_flight = 0;
     if let Some(port) = worker.space_derivation.as_deref() {
         // Exact-space derivation runs for as long as writes keep it busy; the
@@ -1006,6 +1015,7 @@ async fn do_extractor_cycle_inner(
         work.deferred += space.deferred;
         space_backing_off = space.backing_off;
         space_hinted = space.hinted;
+        space_unvisited = space.unvisited;
         in_flight = space.in_flight;
     }
 
@@ -1055,6 +1065,7 @@ async fn do_extractor_cycle_inner(
         Some(Duration::ZERO)
     } else if queue_read_failed
         || deadline.expired()
+        || space_unvisited != 0
         || ((work.deferred != 0 || space_backing_off != 0) && retry.is_none())
     {
         Some(cfg.interval)
@@ -1162,6 +1173,8 @@ struct SpacePhaseReport {
     hinted: bool,
     /// The longest retry hint a full queue answered, in milliseconds.
     max_retry_after_ms: u32,
+    /// Hinted spaces the phase listed but did not visit; a later cycle must.
+    unvisited: usize,
 }
 
 impl SpacePhaseReport {
@@ -1339,7 +1352,7 @@ async fn run_space_phase(
     let timing = StageCycle::new();
     let mut report = SpacePhaseReport::default();
     let stop = || ctx.is_shutdown() || deadline.expired();
-    let Some(targets_limit) = NonZeroUsize::new(SPACE_TARGETS_PER_CYCLE) else {
+    let Some(targets_limit) = NonZeroUsize::new(SPACES_LISTED_PER_CYCLE) else {
         return report;
     };
     let provider = {
@@ -1355,7 +1368,7 @@ async fn run_space_phase(
     }
     let mut cursor = worker.space_retries.lock().hint_cursor;
     let listed = port.pending_spaces(targets_limit, &mut cursor).await;
-    let mut targets = match listed {
+    let targets = match listed {
         Ok(targets) => targets,
         Err(error) => {
             worker.space_retries.lock().hint_cursor = cursor;
@@ -1368,10 +1381,31 @@ async fn run_space_phase(
             return report;
         }
     };
+    // Visit the hinted spaces in turn: the page starts after the last space
+    // visited, whether or not it had work, so spaces that load nothing never
+    // hold the page while others wait. A retry target comes on top of the page.
+    let mut targets: Vec<_> = targets
+        .into_iter()
+        .filter(|target| {
+            let due = worker.space_backoff.lock().space_due(*target, now());
+            if !due {
+                skipped_space(*target, SpaceSkip::BackingOff);
+            }
+            due
+        })
+        .collect();
+    let previous = worker.space_retries.lock().last_visited;
+    if let Some(index) = targets.iter().position(|target| Some(*target) == previous) {
+        let next = (index + 1) % targets.len();
+        targets.rotate_left(next);
+    }
+    let rest = targets.split_off(SPACE_TARGETS_PER_CYCLE.min(targets.len()));
     let omitted = {
         let mut retries = worker.space_retries.lock();
         let prefer_discovery = retries.prefer_discovery;
-        let omitted = retries.next_omitted(|target| targets.contains(target));
+        let omitted = retries
+            .next_omitted(|target| targets.contains(target))
+            .filter(|target| worker.space_backoff.lock().space_due(*target, now()));
         if let Some(target) = omitted {
             if prefer_discovery && !targets.is_empty() {
                 targets.push(target);
@@ -1385,38 +1419,37 @@ async fn run_space_phase(
         retries.prefer_discovery = !prefer_discovery;
         omitted
     };
-    let mut targets: Vec<_> = targets
-        .into_iter()
-        .filter(|target| worker.space_backoff.lock().space_due(*target, now()))
-        .collect();
-    if !targets.iter().any(|&target| Some(target) == omitted) {
-        let previous = worker.space_retries.lock().last_launched;
-        if let Some(index) = targets.iter().position(|target| Some(*target) == previous) {
-            let next = (index + 1) % targets.len();
-            targets.rotate_left(next);
-        }
+    for target in rest.iter().filter(|target| Some(**target) != omitted) {
+        skipped_space(*target, SpaceSkip::NotReached);
+        report.unvisited += 1;
     }
 
     let mut lanes = Vec::new();
     for target in targets {
         if stop() || report.queue_full {
-            break;
+            report.unvisited += 1;
+            skipped_space(target, SpaceSkip::Stopped);
+            continue;
         }
         report.spaces += 1;
+        worker.space_retries.lock().last_visited = Some(target);
         let backing_off = report.backing_off;
         match load_space(worker, port, target, &now, &mut report).await {
             Ok(inputs) if !inputs.is_empty() => lanes.push(SpaceLane::new(target, inputs)),
             Ok(_) if backing_off == report.backing_off => {
+                skipped_space(target, SpaceSkip::Empty);
                 worker.space_backoff.lock().forget(target)
             }
-            Ok(_) => {}
-            Err(error) => note_space_error(worker, target, error, now(), &mut report),
+            Ok(_) => skipped_space(target, SpaceSkip::MembersBackingOff),
+            Err(error) => {
+                skipped_space(target, SpaceSkip::LoadError);
+                note_space_error(worker, target, error, now(), &mut report)
+            }
         }
     }
     if stop() || report.queue_full {
         report.deferred += lanes.iter().map(|lane| lane.inputs.len()).sum::<usize>();
-    } else if let Some(last) = lanes.last() {
-        worker.space_retries.lock().last_launched = Some(last.target);
+    } else if !lanes.is_empty() {
         let cycle = SpaceCycle {
             worker,
             ctx,
@@ -1439,6 +1472,50 @@ async fn run_space_phase(
     report
 }
 
+/// Hinted spaces a space phase lists beyond the ones it visits, so the visit
+/// order can rotate through every hinted space.
+const SPACES_LISTED_PER_CYCLE: usize = 64;
+
+/// Why a hinted space produced no derivation lane this cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpaceSkip {
+    /// The space is waiting out an earlier fault or a full owner queue.
+    BackingOff,
+    /// The space was listed beyond this cycle's visits; the next cycle starts after it.
+    NotReached,
+    /// Shutdown, the cycle deadline or a full owner queue stopped the visits.
+    Stopped,
+    /// The space had no queued member to derive.
+    Empty,
+    /// Every queued member is waiting for its next extraction attempt.
+    MembersBackingOff,
+    /// Loading the space's queued members failed.
+    LoadError,
+}
+
+impl SpaceSkip {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::BackingOff => "backing_off",
+            Self::NotReached => "not_reached",
+            Self::Stopped => "stopped",
+            Self::Empty => "empty",
+            Self::MembersBackingOff => "members_backing_off",
+            Self::LoadError => "load_error",
+        }
+    }
+}
+
+fn skipped_space(target: SpaceDerivationTarget, reason: SpaceSkip) {
+    debug!(
+        target: "brain_workers::extractor",
+        namespace = target.namespace().raw(),
+        space = %target.space().0,
+        reason = reason.as_str(),
+        "exact-space derivation skipped space",
+    );
+}
+
 fn note_space_error(
     worker: &ExtractorWorker,
     target: SpaceDerivationTarget,
@@ -1456,6 +1533,7 @@ fn note_space_error(
         }
         SpaceDerivationPortError::SpaceGone => {
             worker.space_retries.lock().forget_target(target);
+            worker.kept_compositions.lock().forget_target(target);
             worker.space_backoff.lock().forget(target);
         }
         error @ SpaceDerivationPortError::NoCredential(_) => {
@@ -1890,7 +1968,17 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         };
         let launched_at = (self.now)();
         // The stage state belongs only to admitted work.
-        let verdict = Box::pin(derive_space_member(self, target, &input)).await;
+        let kept = self.worker.kept_compositions.lock().take(target, &input);
+        let resumed = kept.is_some();
+        let verdict = match kept {
+            Some((findings, composed)) => {
+                SpaceDerivationMember::resumed(&input, findings, composed)
+                    .map_or_else(SpaceVerdict::Fault, |member| {
+                        SpaceVerdict::Settle(Box::new(member))
+                    })
+            }
+            None => Box::pin(derive_space_member(self, target, &input)).await,
+        };
         let ordered = OrderedTiming::new(
             self.port,
             target,
@@ -1900,7 +1988,8 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         );
         match verdict {
             SpaceVerdict::Settle(member) => {
-                if matches!(member.stages(), SpaceDerivationStages::Completed { .. })
+                if !resumed
+                    && matches!(member.stages(), SpaceDerivationStages::Completed { .. })
                     && self
                         .worker
                         .space_backoff
@@ -1932,9 +2021,14 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         let mut report = SpacePhaseReport::default();
         let result = self.commit_ordered(lane, &receivers, &mut report).await;
         // Settlement has stopped: the unsettled suffix is cancelled and the
-        // bytes its prepared results hold are released.
+        // bytes its prepared results hold are released. Finished results are
+        // kept for the members' next attempt.
         lane.admission.close();
-        drop(receivers.drain());
+        for (input, mut receive) in receivers.drain() {
+            if let Ok(result) = receive.try_recv() {
+                self.keep_unsettled(lane.target, &input, result);
+            }
+        }
         drop(receivers);
         match result {
             Ok(SpaceProgress::Advanced) if lane.scheduled() != 0 => {
@@ -1981,59 +2075,109 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
             (input, receive.await.unwrap_or(SpaceTaskResult::Deferred))
         });
         let mut ready = std::pin::pin!(ordered.ready_chunks(MAX_DERIVATIONS_PER_RECORD));
-        while let Some(chunk) = ready.next().await {
-            if self.ctx.is_shutdown() {
-                return Ok(SpaceProgress::Blocked);
-            }
-            let mut batch = Vec::with_capacity(chunk.len());
-            let mut holds = Vec::with_capacity(chunk.len());
-            let mut outcome = Ok(SpaceProgress::Advanced);
-            for (input, result) in chunk {
-                match result {
-                    SpaceTaskResult::Prepared {
-                        member,
-                        ordered,
-                        hold,
-                    } => {
-                        batch.push((input, *member, ordered));
-                        holds.push(hold);
-                    }
-                    SpaceTaskResult::Deferred => {
-                        outcome = Ok(SpaceProgress::Blocked);
-                        break;
-                    }
-                    SpaceTaskResult::Skipped => report.deferred += 1,
-                    SpaceTaskResult::BackingOff => report.backing_off += 1,
-                    SpaceTaskResult::Fault(error) => {
-                        outcome = Err(error);
-                        break;
+        let settled = 'chunks: {
+            while let Some(chunk) = ready.next().await {
+                if self.ctx.is_shutdown() {
+                    self.keep_all_unsettled(lane.target, chunk);
+                    break 'chunks Ok(SpaceProgress::Blocked);
+                }
+                let mut batch = Vec::with_capacity(chunk.len());
+                let mut holds = Vec::with_capacity(chunk.len());
+                let mut outcome = Ok(SpaceProgress::Advanced);
+                let mut chunk = chunk.into_iter();
+                for (input, result) in chunk.by_ref() {
+                    match result {
+                        SpaceTaskResult::Prepared {
+                            member,
+                            ordered,
+                            hold,
+                        } => {
+                            batch.push((input, *member, ordered));
+                            holds.push(hold);
+                        }
+                        SpaceTaskResult::Deferred => {
+                            outcome = Ok(SpaceProgress::Blocked);
+                            break;
+                        }
+                        SpaceTaskResult::Skipped => report.deferred += 1,
+                        SpaceTaskResult::BackingOff => report.backing_off += 1,
+                        SpaceTaskResult::Fault(error) => {
+                            outcome = Err(error);
+                            break;
+                        }
                     }
                 }
-            }
-            if !matches!(outcome, Ok(SpaceProgress::Advanced)) {
-                lane.admission.close();
-            }
-            if !batch.is_empty() {
-                let progress = commit_space_batch(
-                    self.worker,
-                    self.ctx,
-                    self.port,
-                    lane.target,
-                    batch,
-                    &self.now,
-                    report,
-                )
-                .await?;
-                if progress == SpaceProgress::Blocked {
-                    return Ok(progress);
+                self.keep_all_unsettled(lane.target, chunk);
+                if !matches!(outcome, Ok(SpaceProgress::Advanced)) {
+                    lane.admission.close();
+                }
+                if !batch.is_empty() {
+                    match commit_space_batch(
+                        self.worker,
+                        self.ctx,
+                        self.port,
+                        lane.target,
+                        batch,
+                        &self.now,
+                        report,
+                    )
+                    .await
+                    {
+                        Ok(SpaceProgress::Advanced) => {}
+                        blocked => break 'chunks blocked,
+                    }
+                }
+                drop(holds);
+                if !matches!(outcome, Ok(SpaceProgress::Advanced)) {
+                    break 'chunks outcome;
                 }
             }
-            drop(holds);
-            if !matches!(outcome, Ok(SpaceProgress::Advanced)) {
-                return outcome;
-            }
+            Ok(SpaceProgress::Advanced)
+        };
+        // Results that finished behind the point where settlement stopped
+        // are kept for the members' next attempt.
+        while let Some(Some(chunk)) = futures_util::FutureExt::now_or_never(ready.next()) {
+            self.keep_all_unsettled(lane.target, chunk);
         }
-        Ok(SpaceProgress::Advanced)
+        settled
+    }
+
+    fn keep_all_unsettled<'a>(
+        &self,
+        target: SpaceDerivationTarget,
+        results: impl IntoIterator<Item = (Rc<SpaceDerivationInput>, SpaceTaskResult<'a>)>,
+    ) {
+        for (input, result) in results {
+            self.keep_unsettled(target, &input, result);
+        }
+    }
+
+    /// Keeps a prepared member's completed stage results for its next
+    /// attempt; any other result is dropped.
+    fn keep_unsettled(
+        &self,
+        target: SpaceDerivationTarget,
+        input: &SpaceDerivationInput,
+        result: SpaceTaskResult<'_>,
+    ) {
+        if let SpaceTaskResult::Prepared { member, .. } = result {
+            keep_member(self.worker, target, input, *member);
+        }
+    }
+}
+
+/// Keeps the completed stage results of a member that was not committed.
+fn keep_member(
+    worker: &ExtractorWorker,
+    target: SpaceDerivationTarget,
+    input: &SpaceDerivationInput,
+    member: SpaceDerivationMember,
+) {
+    if let Some((attempt, findings, composed)) = member.into_completed() {
+        worker.kept_compositions.lock().keep(
+            target,
+            KeptComposition::new(attempt, Arc::clone(input.text()), findings, composed),
+        );
     }
 }
 
@@ -2522,6 +2666,9 @@ async fn commit_space_batch(
     while !round.is_empty() {
         if ctx.is_shutdown() {
             report.deferred += round.len();
+            for (input, member, _) in round {
+                keep_member(worker, target, &input, member);
+            }
             return Ok(SpaceProgress::Blocked);
         }
         let mut pending = Vec::with_capacity(round.len());
@@ -3320,7 +3467,7 @@ struct SpaceRetries {
     targets: BTreeMap<SpaceDerivationTarget, BTreeMap<MemoryId, SpaceRetry>>,
     len: usize,
     revisit_after: Option<SpaceDerivationTarget>,
-    last_launched: Option<SpaceDerivationTarget>,
+    last_visited: Option<SpaceDerivationTarget>,
     hint_cursor: Option<(brain_core::NamespaceId, Option<SpaceId>)>,
     prefer_discovery: bool,
     scan_after: HashMap<SpaceDerivationTarget, MemoryId>,
@@ -16703,6 +16850,93 @@ define kind audit_entry {
                 assert!(port.queued(target()).is_empty() && port.queued(other()).is_empty());
                 assert_eq!(composer.starts.borrow().len(), 3);
             });
+        }
+
+        /// Hinted spaces that load nothing never hold the page: a space
+        /// with queued work listed behind them drains within two phases,
+        /// with no new write to wake it.
+        #[test]
+        fn a_queued_space_behind_hinted_spaces_that_load_nothing_drains_without_a_new_write() {
+            let env = setup(None);
+            let third = SpaceDerivationTarget::new(NamespaceId::from(7), SpaceId::from([0x7C; 16]));
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![
+                    (target(), Vec::new()),
+                    (other(), Vec::new()),
+                    (third, vec![input(1)]),
+                ],
+            );
+            glommio::LocalExecutor::default().run(async {
+                let first = run_phase(&env, &port, 8, || 0).await;
+                let second = run_phase(&env, &port, 8, || 0).await;
+                assert!(
+                    port.queued(third).is_empty(),
+                    "queued space never visited: {:?}",
+                    (first.settled, second.settled)
+                );
+            });
+        }
+
+        /// A member whose composition finished behind a deferred member is
+        /// not composed again: its next attempt resumes from the result.
+        #[test]
+        fn a_member_finished_behind_a_deferred_member_settles_without_composing_again() {
+            let mut env = setup(None);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=2);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), vec![input(1), input(2)])],
+            );
+            glommio::LocalExecutor::default().run(async {
+                release[&2].try_send(Ok(())).unwrap();
+                release[&1].try_send(Err(ComposeFailure::Deferred)).unwrap();
+                let first = run_phase(&env, &port, 8, || 0).await;
+                assert_eq!(first.settled, 0);
+                assert!(port.commits().is_empty());
+                release[&1].try_send(Ok(())).unwrap();
+                let second = run_phase(&env, &port, 8, || 0).await;
+                assert_eq!(second.settled, 2);
+            });
+            assert_eq!(*composer.started.borrow(), [1, 2, 1]);
+            assert_eq!(env.detector.runs.get(), 3);
+            assert_eq!(
+                port.commits(),
+                vec![
+                    (input(1).memory_id(), None, 2),
+                    (input(2).memory_id(), None, 2),
+                ]
+            );
+        }
+
+        /// A finished composition serves only the inputs it read: a member
+        /// whose source changed before its next attempt is composed again.
+        #[test]
+        fn a_member_whose_source_changed_after_its_composition_finished_is_composed_again() {
+            let mut env = setup(None);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=2);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), vec![input(1), input(2)])],
+            );
+            glommio::LocalExecutor::default().run(async {
+                release[&2].try_send(Ok(())).unwrap();
+                release[&1].try_send(Err(ComposeFailure::Deferred)).unwrap();
+                assert_eq!(run_phase(&env, &port, 8, || 0).await.settled, 0);
+                port.queues.borrow_mut()[0].1[1] = input_for_attempt(
+                    2,
+                    "Alice Johnson met Bob Smith (2)".into(),
+                    1,
+                    LabelGroupKind::ActionState,
+                    9,
+                );
+                release[&1].try_send(Ok(())).unwrap();
+                release[&2].try_send(Ok(())).unwrap();
+                assert_eq!(run_phase(&env, &port, 8, || 0).await.settled, 2);
+            });
+            let mut started = composer.started.borrow().clone();
+            started.sort_unstable();
+            assert_eq!(started, [1, 1, 2, 2]);
         }
 
         #[test]
