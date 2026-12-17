@@ -887,7 +887,11 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
         matched,
         TraceEvidenceId::Event(events[0].to_bytes())
     ));
-    assert!(before_weight(&with_graph, matched) > before_weight(&without_graph, matched));
+    assert_eq!(
+        before_weight(&with_graph, matched).to_bits(),
+        before_weight(&without_graph, matched).to_bits(),
+        "graph reach adds nothing to a candidate a lane found"
+    );
     for source in rejected_sources {
         assert_eq!(
             before_weight(&with_graph, source).to_bits(),

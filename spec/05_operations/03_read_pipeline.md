@@ -94,8 +94,8 @@ Brain runs a single pipeline on every request:
 
 ```
 RECALL → validate → embed cue → lexical + ANN retrieval
-       → one-hop graph scoring over the fused order
-         (seeded from top direct hits)
+       → graph reach over the fused order: the occurrence walk and the
+         second hop (seeded from top direct hits); reach admits, lanes rank
        → claim lookup when `resolved_cell` declares a cell
        → overlay the transaction's buffered writes when `txn_id` is set
        → RRF fusion (k=30) → filter chain → limit
@@ -115,14 +115,48 @@ The graph walk starts from the entities the cue names and up to three
 highest-ranked fused candidates before weighting. A cue names an entity by a
 span of its words that keeps the punctuation inside it (`K. Priya?` names
 `K. Priya`). The walk reads at most four postings of each seed memory and goes
-on to the next seed. Live, visible peers receive half their strongest linked
-seed's fused score. A peer found by a direct lane adds that contribution to its
-existing score and lists `graph` among its contributing retrievers. The graph
-lane's candidates (`trace.retrievers`, `trace.diagnostics.graph_peer_ids`) are
-every memory the walk reached, in walk rank order; graph-only peers, which no
-direct lane found, use the same weighting and diversity pipeline and also
-appear in `trace.assembly.graph_only`. The index walk processes at most 200
-entries per seed and obeys the query's edge-entry and fusion candidate ceilings.
+on to the next seed.
+
+**Graph reach admits; lanes rank.** Reach never changes the score of a memory
+a direct lane found: such a memory keeps its fused score and lists `graph`
+among its contributing retrievers. A memory only reach found is admitted
+strictly below the lowest lane-found candidate, ordered among such memories
+by its reach (its path score, or the fused score of the seed that reached it),
+so graph reach can never reorder lane evidence.
+
+**The second hop** follows `seed -[r1]-> entity -[r2]-> target`, depth 2 only:
+
+1. Seeds are the three highest-ranked fused memories.
+2. Bridges are the entities a seed binds through its statements (subject or
+   object) and its mention index, except the entities the cue resolves to. They
+   are ordered by the cue's similarity to the seed statement binding them
+   (resident statement vectors); entities bound by mention only come last. At
+   most two bridges per seed.
+3. Targets are the memories the bridge's mention index lists, plus the memories
+   the text index finds for the bridge's stored spellings. A bridge more than
+   eight memories mention is a hub that cannot single out a neighbour and is
+   skipped.
+4. A step is valid only when the target witnesses the bridge: one of the
+   bridge's stored spellings occurs in the target's text as whole words, and
+   the words of a spelling the seed's text witnesses contain the target's, or
+   the reverse (`Dr. Lena Brandt` and `Lena Brandt` agree; `Depot 4` and
+   `Depot 7` do not).
+5. A target's path score is the seed's fused score times the cue's similarity
+   to the target's statement binding the bridge, or, for a target bound by
+   mention only, to the target's closest statement. Path evidence never votes:
+   a target a lane found keeps its lane score, and a target only the hop
+   reached is admitted below every lane candidate, and so below its seed.
+6. Every step is a point lookup. One hop spends at most
+   `3 × (1 + 2 × (1 + 8 + 1)) = 63` index reads, independent of space size.
+
+The graph lane's candidates (`trace.retrievers`, `trace.diagnostics.graph_peer_ids`)
+are every memory reach found, strongest reach first, and its `candidate_count`
+is the number of reached memories. Reached memories no direct lane found also
+appear in `trace.assembly.graph_only`. `trace.occurrence.hop` records each
+reached memory's path `{seed, r1, entity, r2, target, path_score, depth,
+admitted}` and the counters `reads`, `hubs_skipped` and
+`steps_rejected_by_witness`. The index walk obeys the query's edge-entry and
+fusion candidate ceilings.
 Claim lookup results through `resolved_cell` are returned in `claims`.
 
 **A successor ranks ahead of the memory whose claim it displaced.** After
@@ -237,7 +271,7 @@ every dropped ID in fused order, tagged with its item kind. Fusion reports
 every fused ID in that same order with its RRF score and raw contributing
 lane scores. Both lists are bounded by the admitted candidate ceilings.
 Rerank is explicitly unapplied with zero candidates, zero latency and empty
-orders. The trace's `occurrence` object reports seed records read, admissions, visits including rejected entries, and the cap reached, if any. With tracing disabled the response omits the trace.
+orders. The trace's `occurrence` object reports seed records read, admissions, reached memories, visits including rejected entries, the cap reached, if any, and the second hop's paths and counters. With tracing disabled the response omits the trace.
 
 ### Exact-space resident RECALL
 
@@ -864,8 +898,9 @@ For very large texts (~MB each), the response size grows correspondingly.
 
 ### 16. Graph scoring cost
 
-Graph scoring uses incident-edge index ranges and point lookups for peer
-visibility. Work follows the seed, fan-out and query entry limits.
+Graph reach uses incident-edge index ranges and point lookups for peer
+visibility. Work follows the seed, fan-out and query entry limits; the second
+hop spends at most 63 index reads.
 
 ### 17. The "include_edges=true" cost
 

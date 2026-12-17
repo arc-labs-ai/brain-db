@@ -84,14 +84,31 @@ async fn occurrence_walk_admits_only_cue_evidence_within_its_visit_bound() {
     let mut expected = vec![sources[0], sources[1], sources[4]];
     expected.sort_unstable();
     let answer = named_recall(&mut client, "inventory", "A. Alice").await;
-    let mut hits: Vec<_> = answer.memories.iter().map(|hit| hit.memory_id).collect();
-    hits.sort_unstable();
+    let hits: Vec<_> = answer.memories.iter().map(|hit| hit.memory_id).collect();
+    let mut cue_hits = hits[..expected.len().min(hits.len())].to_vec();
+    cue_hits.sort_unstable();
     assert_eq!(
-        hits, expected,
-        "a named participant's occurrences without cue evidence stay out"
+        cue_hits, expected,
+        "the cue's evidence ranks first: {hits:?}"
+    );
+    assert!(
+        !hits.contains(&sources[2]),
+        "the named participant is never a bridge: {hits:?}"
     );
     let walk = answer.trace.expect("requested trace").occurrence;
-    assert_eq!(walk.admissions, 0, "{walk:?}");
+    // The unnamed participant of a cue hit bridges to its other occurrence,
+    // admitted below every cue hit.
+    for hop in &hits[expected.len()..] {
+        assert_eq!(*hop, sources[3], "{hits:?}");
+        assert!(
+            walk.hop
+                .paths
+                .iter()
+                .any(|path| path.target == *hop && path.seed == sources[4] && path.admitted),
+            "{walk:?}"
+        );
+    }
+    assert_eq!(walk.admissions, hits.len() - expected.len(), "{walk:?}");
     assert!(walk.seeds >= 1, "{walk:?}");
     assert!(walk.visited <= VISITS, "{walk:?}");
     assert_eq!(walk.cap, None, "{walk:?}");

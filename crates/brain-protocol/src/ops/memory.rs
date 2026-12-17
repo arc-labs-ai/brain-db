@@ -2412,19 +2412,67 @@ pub struct RecallTrace {
     pub diagnostics: RecallTraceDiagnostics,
 }
 
-/// Work performed by the occurrence walk.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Work performed by the occurrence walk and the second hop.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecallTraceOccurrence {
     pub seeds: usize,
+    /// Reached memories no direct lane found, admitted below every lane candidate.
     pub admissions: usize,
+    /// Distinct memories the walk and the hop reached, lane-found ones included.
+    pub reached: usize,
     pub visited: usize,
     pub cap: Option<RecallTraceOccurrenceCap>,
+    pub hop: RecallTraceHop,
+}
+
+/// The second hop: seed memory, bridge entity, target memory.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecallTraceHop {
+    /// Index reads spent; never more than the hop's fixed bound.
+    pub reads: usize,
+    /// Bridges skipped because more memories mention them than one bridge may reach.
+    pub hubs_skipped: usize,
+    /// Steps refused because the target's text does not witness a spelling
+    /// consistent with the seed's.
+    pub steps_rejected_by_witness: usize,
+    /// One path per reached memory, strongest first.
+    pub paths: Vec<RecallTraceHopPath>,
+}
+
+/// How one memory was reached: `seed -[r1]-> entity -[r2]-> target`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecallTraceHopPath {
+    pub seed: WireMemoryId,
+    /// The seed's statement binding the entity; absent when the seed binds it by mention only.
+    pub r1: Option<WireUuid>,
+    pub entity: WireUuid,
+    /// The target's statement binding the entity; absent when the target is
+    /// reached through a mention or a witnessed spelling.
+    pub r2: Option<WireUuid>,
+    pub target: WireMemoryId,
+    /// The seed's fused score times the cue's similarity to the target's evidence.
+    pub path_score: f64,
+    /// Edges from the seed: always 2.
+    pub depth: u8,
+    /// Whether the target entered the ranking through this path; `false`
+    /// when a direct lane had already found it.
+    pub admitted: bool,
 }
 
 impl RecallTraceOccurrence {
     pub fn admissions(&self) -> usize {
         self.admissions
+    }
+
+    pub fn reached(&self) -> usize {
+        self.reached
+    }
+
+    pub fn hop(&self) -> &RecallTraceHop {
+        &self.hop
     }
 
     pub fn visited(&self) -> usize {

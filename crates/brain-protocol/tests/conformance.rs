@@ -2746,8 +2746,24 @@ define predicate calibrated {
             occurrence: brain_protocol::ops::memory::RecallTraceOccurrence {
                 seeds: 2,
                 admissions: 1,
+                reached: 3,
                 visited: 9,
                 cap: Some(brain_protocol::ops::memory::RecallTraceOccurrenceCap::Peers),
+                hop: brain_protocol::ops::memory::RecallTraceHop {
+                    reads: 4,
+                    hubs_skipped: 0,
+                    steps_rejected_by_witness: 1,
+                    paths: vec![brain_protocol::ops::memory::RecallTraceHopPath {
+                        seed: mid(),
+                        r1: Some([7; 16]),
+                        entity: [8; 16],
+                        r2: None,
+                        target: mid() + 1,
+                        path_score: 0.25,
+                        depth: 2,
+                        admitted: true,
+                    }],
+                },
             },
             diagnostics: RecallTraceDiagnostics {
                 multihop: None,

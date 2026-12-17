@@ -695,6 +695,7 @@ pub struct ResidentRecall {
     statement_lanes: StatementLanes<'static>,
     occurrence_names: Option<Arc<brain_metadata::GenerationReadKeys>>,
     memory_retriever: Option<Arc<dyn brain_index::LexicalRetriever>>,
+    statement_vectors: Option<(Arc<ResidentSpaceVectors>, StatementVectorWidth)>,
     planner_config: PlannerConfig,
     trace_identity: Option<(&'static str, ServerRequestId)>,
 }
@@ -936,6 +937,7 @@ impl ResidentRecall {
             memory_retriever: Some(Arc::clone(&ctx.lexical_retriever)),
             trace_identity: None,
             occurrence_names: None,
+            statement_vectors: None,
             statement_lanes: StatementLanes::default(),
             planner_config: ctx.planner_ctx.config,
         })
@@ -964,7 +966,7 @@ impl ResidentRecall {
     /// Reuses the prepared cue without a provider call. Only an admitted vector
     /// lane shares the statement allowance. Register it after lexical and subject.
     pub fn with_statement_vectors(
-        self,
+        mut self,
         vectors: &Arc<ResidentSpaceVectors>,
         width: StatementVectorWidth,
     ) -> Result<(Self, StatementVectorAdmission), OpError> {
@@ -980,6 +982,7 @@ impl ResidentRecall {
                     cue,
                     cue_model.expect("admitted implies a cue model"),
                 );
+                self.statement_vectors = Some((Arc::clone(vectors), width));
                 let record_time = self.request.as_of_record_time_unix_nanos;
                 let recall = self.with_statement_lane(StatementLane::owned(
                     Arc::new(scorer),
@@ -1226,6 +1229,9 @@ impl ResidentRecall {
         );
         if let Some(filter) = &source_time_filter {
             inputs = inputs.with_source_time_filter(filter);
+        }
+        if let Some((vectors, width)) = &self.statement_vectors {
+            inputs = inputs.with_statement_similarity(vectors.statements(), *width);
         }
         if let Some((build, request)) = self.trace_identity {
             inputs = inputs.with_trace_identity(build, request);
@@ -1638,7 +1644,7 @@ impl<'a> From<&'a ExactRecallMetrics> for ResidentTraceStages<'a> {
             graph,
             graph_only: metrics.graph_only(),
             diagnostics: Some(metrics.diagnostics()),
-            occurrence: *metrics.occurrence(),
+            occurrence: metrics.occurrence().clone(),
             limit: metrics.limit(),
             fusion_details: metrics.fusion_details(),
             weighing: Some(metrics.weighing()),
@@ -3605,6 +3611,7 @@ pub mod tests {
             cue_embed: CueEmbedReport::default(),
             statement_retriever: Some(Arc::new(NoStatements)),
             occurrence_names: None,
+            statement_vectors: None,
             statement_lanes: StatementLanes::default(),
             memory_retriever: None,
             planner_config: PlannerConfig::default(),
@@ -3690,6 +3697,7 @@ pub mod tests {
             cue_embed: CueEmbedReport::default(),
             statement_retriever: Some(Arc::new(NoStatements)),
             occurrence_names: None,
+            statement_vectors: None,
             statement_lanes: StatementLanes::default(),
             memory_retriever: None,
             planner_config: PlannerConfig::default(),

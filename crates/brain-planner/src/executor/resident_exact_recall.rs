@@ -72,6 +72,7 @@ use super::postings::{
     LOOKUP_STEPS,
 };
 use super::*;
+use crate::executor::{ResidentStatementVectors, StatementVectorWidth};
 
 #[path = "resident_exact_recall_consolidated.rs"]
 mod consolidated;
@@ -83,6 +84,8 @@ mod cue_terms;
 mod diversity;
 #[path = "resident_exact_recall_gate.rs"]
 mod gate;
+#[path = "resident_exact_recall_hop.rs"]
+mod hop;
 #[path = "resident_exact_recall_lexical.rs"]
 mod lexical;
 #[path = "resident_exact_recall_occurrences.rs"]
@@ -268,6 +271,7 @@ pub struct ExactRecallInputs<'a> {
     statements: StatementLanes<'a>,
     statement_candidates: StatementCandidateLimit,
     vector: Option<QueryVector<'a>>,
+    statement_vectors: Option<(&'a ResidentStatementVectors, StatementVectorWidth)>,
     threshold: f32,
     overlay: Option<RecallTxnOverlay>,
     limits: RecallLimits,
@@ -343,6 +347,7 @@ impl<'a> ExactRecallInputs<'a> {
             statements: StatementLanes::default(),
             statement_candidates: StatementCandidateLimit::default(),
             vector,
+            statement_vectors: None,
             threshold,
             overlay: None,
             limits: RecallLimits::default(),
@@ -435,6 +440,18 @@ impl<'a> ExactRecallInputs<'a> {
         self.memory_kind = kind;
         self.sessions = sessions;
         self.graph_enabled = graph_enabled;
+        self
+    }
+
+    /// The resident statement vectors the second hop orders bridges and
+    /// scores paths by. Without them every binding carries no similarity.
+    #[must_use]
+    pub fn with_statement_similarity(
+        mut self,
+        vectors: &'a ResidentStatementVectors,
+        width: StatementVectorWidth,
+    ) -> Self {
+        self.statement_vectors = Some((vectors, width));
         self
     }
 
@@ -2993,7 +3010,7 @@ impl ResidentSpaceUse {
                             ObservedOperator::GraphExpand,
                             observation(
                                 occurrence.visited as u64,
-                                occurrence.admissions as u64,
+                                occurrence.reached as u64,
                                 0,
                                 0,
                                 graph_elapsed,
@@ -3043,7 +3060,7 @@ impl ResidentSpaceUse {
                         metrics.graph = Some(RecallLaneMetrics {
                             operator: observation(
                                 occurrence.visited as u64,
-                                occurrence.admissions as u64,
+                                occurrence.reached as u64,
                                 0,
                                 0,
                                 graph_elapsed,

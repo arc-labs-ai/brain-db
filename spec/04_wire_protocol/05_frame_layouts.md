@@ -1373,9 +1373,29 @@ struct RecallTrace {
 
 struct RecallTraceOccurrence {
     seeds: u64,                              // seed records read
-    admissions: u64,                         // contributions admitted to fusion
+    admissions: u64,                         // reached memories no lane found, admitted below every lane candidate
+    reached: u64,                            // distinct memories the walk and the hop reached; the graph lane's candidate_count
     visited: u64,                            // includes rejected entries
     cap: Option<String>,                     // record_seeds | peers | visited | candidates | hydration | deadline
+    hop: RecallTraceHop,
+}
+
+struct RecallTraceHop {
+    reads: u64,                              // index reads spent, at most 63
+    hubs_skipped: u64,                       // bridges more than 8 memories mention
+    steps_rejected_by_witness: u64,          // targets whose text witnesses no consistent spelling
+    paths: Vec<RecallTraceHopPath>,          // one per reached memory, strongest path_score first
+}
+
+struct RecallTraceHopPath {
+    seed: MemoryId,
+    r1: Option<[u8; 16]>,                    // seed statement binding the entity; absent = mention
+    entity: [u8; 16],                        // the bridge entity
+    r2: Option<[u8; 16]>,                    // target statement binding the entity; absent = mention or witnessed spelling
+    target: MemoryId,
+    path_score: f64,                         // seed fused score x cue similarity to the target's evidence
+    depth: u8,                               // always 2
+    admitted: bool,                          // false when a lane had already found the target
 }
 
 struct RecallTraceDiagnostics {
