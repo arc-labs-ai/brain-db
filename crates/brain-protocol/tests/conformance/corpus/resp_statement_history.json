@@ -128,6 +128,7 @@
             "UnixNanos": 1767225600000000000
           }
         },
+        "polarity": "positive",
         "confidence": 0.55,
         "evidence": {
           "Inline": []
@@ -277,6 +278,7 @@
             145
           ]
         },
+        "polarity": "positive",
         "confidence": 0.83,
         "evidence": {
           "Inline": [
@@ -465,6 +467,7 @@
             86
           ]
         },
+        "polarity": "positive",
         "confidence": 0.99,
         "evidence": {
           "Inline": [

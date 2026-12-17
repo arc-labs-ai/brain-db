@@ -656,7 +656,7 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
         .collect();
     assert_eq!(
         rules,
-        (1..=19).collect::<Vec<_>>(),
+        (1..=20).collect::<Vec<_>>(),
         "rules are numbered in order"
     );
     for input in ["created_at_basis", "name_kinds", "XXXX"] {

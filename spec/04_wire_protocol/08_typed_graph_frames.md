@@ -535,6 +535,7 @@ pub struct StatementView {
     pub subject_pending_audit_id: WireUuid,  // [0;16] unless subject is pending
     pub predicate: String,             // "namespace:name" canonical form
     pub object: StatementObjectWire,
+    pub polarity: Polarity,            // "positive" affirms the object; "negative" denies it
     pub confidence: f32,
     pub evidence: EvidenceRefWire,
     pub extractor_id: u32,
@@ -555,7 +556,10 @@ pub struct StatementView {
 }
 ```
 
-`StatementView` mirrors `brain_core::Statement`. Optional fields become "sentinel zero" rather than `Option<T>` for the same sentinel-zero wire reason as `EntityView`.
+`StatementView` mirrors `brain_core::Statement`. `polarity` is the claim's
+stored polarity as text (`positive` or `negative`); a `negative` claim names a
+value its subject does not hold and is never read as the value it states.
+Optional fields become "sentinel zero" rather than `Option<T>` for the same sentinel-zero wire reason as `EntityView`.
 
 ### STATEMENT_CREATE (0x0140)
 

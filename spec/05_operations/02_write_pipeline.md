@@ -1386,7 +1386,12 @@ Each stage uses that snapshot.
    `facts[i].roles[j].value` ("Patient (inferred)", "unknown tenant"). A fact
    with no relay is the creator's own statement: a null `who`, or one that is
    no source agent and that the memory never spells, is attributed to the
-   creator whether or not the source context names the creator.
+   creator whether or not the source context names the creator. A fact an
+   affirmed fact of the memory links to with `corrects` or `instead_of` is the
+   value it rules out or replaces: it is kept with polarity `negative`, and
+   one composed `positive` carries the repair `replaced_value_denied` at
+   `facts[i].polarity` ("Give 5 ml instead of 10 ml" never stores 10 ml as
+   given).
 5. **Recover uncovered mentions** makes one additional request when detections
    remain outside the evidence of the accepted facts. Results use the same
    validation and merge by evidence, predicate sense and fact fields.

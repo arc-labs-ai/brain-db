@@ -537,6 +537,10 @@ pub struct StatementView {
     pub subject_pending_audit_id: WireUuid,
     pub predicate: String,
     pub object: StatementObjectWire,
+    /// Whether the claim affirms its object (`positive`) or denies it
+    /// (`negative`): a denied value is one the subject does not hold.
+    #[serde(with = "crate::ops::assertion_read::PolarityCodec")]
+    pub polarity: brain_core::nodes::Polarity,
     pub confidence: f32,
     pub evidence: EvidenceRefWire,
     pub extractor_id: u32,
@@ -767,6 +771,25 @@ pub fn statement_kind_from_wire(w: StatementKindWire) -> StatementKind {
 // StatementView ↔ Statement.
 // ---------------------------------------------------------------------------
 
+/// The wire polarity of a stored claim: an affirmed claim is `positive`, a
+/// denied one `negative`.
+#[must_use]
+pub const fn polarity_to_wire(polarity: brain_core::Polarity) -> brain_core::nodes::Polarity {
+    match polarity {
+        brain_core::Polarity::Affirmed => brain_core::nodes::Polarity::Positive,
+        brain_core::Polarity::Denied => brain_core::nodes::Polarity::Negative,
+    }
+}
+
+/// The stored claim polarity a wire polarity names.
+#[must_use]
+pub const fn polarity_from_wire(polarity: brain_core::nodes::Polarity) -> brain_core::Polarity {
+    match polarity {
+        brain_core::nodes::Polarity::Positive => brain_core::Polarity::Affirmed,
+        brain_core::nodes::Polarity::Negative => brain_core::Polarity::Denied,
+    }
+}
+
 impl StatementView {
     /// Build a wire view from a brain-core `Statement`. The handler
     /// resolves `predicate_qname` via the registry (string form
@@ -790,6 +813,7 @@ impl StatementView {
             subject_pending_audit_id,
             predicate: predicate_qname,
             object: statement_object_to_wire(&s.object),
+            polarity: polarity_to_wire(s.polarity),
             confidence: s.confidence,
             evidence: evidence_ref_to_wire(&s.evidence),
             extractor_id: s.extractor_id.raw(),
@@ -893,11 +917,11 @@ impl StatementView {
             // the value through here. Until then the wire-decoded
             // statement is treated as "still active in record-time".
             record_invalidated_at_unix_nanos: None,
+            polarity: polarity_from_wire(self.polarity),
             // Truth-state fields the wire struct does not carry yet. A
-            // decoded statement affirms its object, is observed rather
-            // than asserted, carries no delegated channel, and is
-            // current as of the instant it was extracted.
-            polarity: brain_core::Polarity::Affirmed,
+            // decoded statement is observed rather than asserted, carries
+            // no delegated channel, and is current as of the instant it
+            // was extracted.
             tier: brain_core::TrustTier::Observed,
             writer,
             // The view names no end user, so none is recoverable here, and

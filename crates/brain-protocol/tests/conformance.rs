@@ -843,6 +843,7 @@ fn sample_statement_view() -> StatementView {
         subject_pending_audit_id: [0u8; 16],
         predicate: "org:works_on".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text("brain".into())),
+        polarity: brain_core::nodes::Polarity::Positive,
         confidence: 0.9,
         evidence: EvidenceRefWire::Inline(vec![mid().to_be_bytes()]),
         extractor_id: 0,
@@ -5085,6 +5086,7 @@ define predicate calibrated {
         // only the variant-name key distinguishes them. An SDK that collapses
         // the two numeric variants is caught here and nowhere else.
         object: StatementObjectWire::Value(StatementValueWire::UnixNanos(EVENT_AT)),
+        polarity: brain_core::nodes::Polarity::Positive,
         confidence: 0.55,
         // Only place in the corpus that pins an EMPTY evidence list on a
         // statement view — what a claim cites when its evidence could not be
@@ -5122,6 +5124,7 @@ define predicate calibrated {
         subject_pending_audit_id: [0u8; 16],
         predicate: "org:shipped_release".into(),
         object: StatementObjectWire::StatementRef(STMT_OLD_ID),
+        polarity: brain_core::nodes::Polarity::Positive,
         confidence: 0.83,
         evidence: EvidenceRefWire::Inline(vec![mid().to_be_bytes(), STMT_OLD_ID]),
         extractor_id: 7,
@@ -5159,6 +5162,7 @@ define predicate calibrated {
         subject_pending_audit_id: [0u8; 16],
         predicate: "org:custom_signal".into(),
         object: StatementObjectWire::MemoryRef(mid().to_be_bytes()),
+        polarity: brain_core::nodes::Polarity::Positive,
         confidence: 0.99,
         evidence: EvidenceRefWire::Inline(vec![mid().to_be_bytes()]),
         extractor_id: 11,
@@ -6555,6 +6559,11 @@ fn compose_refusals_and_admission_diagnostics_roundtrip_with_stable_wire_names()
             "ungrounded_value",
             "facts[1].roles[0].value",
         ),
+        (
+            AdmissionDiagnosticKind::ReplacedValueDenied,
+            "replaced_value_denied",
+            "facts[1].polarity",
+        ),
     ] {
         let diagnostic = AdmissionDiagnosticView(AdmissionDiagnostic {
             ordinal: 2,
@@ -7352,4 +7361,38 @@ fn wire_encoding_matches_golden_corpus_bytes() {
         "conformance corpus failures:\n{}",
         failures.join("\n")
     );
+}
+
+/// A statement read names its polarity, so a value the memory denies or
+/// replaces is never read back as one its subject holds.
+#[test]
+fn a_statement_read_carries_its_polarity_as_text_and_round_trips_a_denial() {
+    for (polarity, text, stored) in [
+        (
+            brain_core::nodes::Polarity::Positive,
+            "positive",
+            brain_core::Polarity::Affirmed,
+        ),
+        (
+            brain_core::nodes::Polarity::Negative,
+            "negative",
+            brain_core::Polarity::Denied,
+        ),
+    ] {
+        let view = StatementView {
+            polarity,
+            ..sample_statement_view()
+        };
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&view, &mut bytes).unwrap();
+        assert_wire_text(&wire_map(&bytes), &["polarity"], text);
+        let decoded: StatementView = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, view);
+        let statement = decoded
+            .to_statement(brain_core::PredicateId::from(1))
+            .unwrap();
+        assert_eq!(statement.polarity, stored);
+        let back = StatementView::from_statement(&statement, view.predicate.clone());
+        assert_eq!(back.polarity, polarity);
+    }
 }

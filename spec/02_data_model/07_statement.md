@@ -73,7 +73,12 @@ A `one` property is stateful and volatile, so in its cell:
 - a different value at the same `valid_from`, or against a value with no
   `valid_from`, contests the cell and is recorded as an open contradiction;
 - the same value is a re-assertion and folds into the row on record;
-- a value whose `valid_from` is in the future is a plan and coexists.
+- a value whose `valid_from` is in the future is a plan and coexists;
+- a denied value (polarity `negative`: a value the memory rules out, corrects
+  or replaces) contests only an affirmation of the same value, or of a value
+  the refinement hierarchy places under it. Beside an affirmed different value,
+  or another denial, it coexists, so "X, not A" and "B instead of A" leave the
+  affirmed value current and record A as denied without opening a contest.
 
 A `many` property accumulates. Every supersession is logged in the history of
 the memories evidencing the displaced row as `FactSuperseded`, naming the

@@ -127,6 +127,7 @@
           "Text": "brain"
         }
       },
+      "polarity": "positive",
       "confidence": 0.9,
       "evidence": {
         "Inline": [

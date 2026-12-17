@@ -1280,6 +1280,10 @@ pub struct InspectStatementWire {
     pub subject: WireUuid,
     pub predicate: String,
     pub object: crate::ops::statement::StatementObjectWire,
+    /// `negative` for a value the memory denies or replaces: the subject does
+    /// not hold it.
+    #[serde(with = "crate::ops::assertion_read::PolarityCodec")]
+    pub polarity: brain_core::nodes::Polarity,
     pub kind: crate::ops::statement::StatementKindWire,
     pub confidence: f32,
     pub state: ClaimStateWire,

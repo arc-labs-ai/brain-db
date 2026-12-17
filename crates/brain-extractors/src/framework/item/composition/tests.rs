@@ -1929,3 +1929,105 @@ fn a_fact_with_no_relay_and_no_named_speaker_is_attributed_to_the_creator() {
         "facts[4].source.who",
     );
 }
+
+fn polarity_of(output: &ComposedAssertions, index: usize) -> brain_core::nodes::Polarity {
+    decoded(output, index).parts().polarity
+}
+
+/// The value a memory gives in place of another — a departure point and the
+/// one it is not, a dose and the dose it replaces, an option and the one passed
+/// over — keeps the replaced value as a denied fact even when the composer
+/// marked it affirmed, and receipts the repair at that fact's polarity.
+#[test]
+fn a_value_another_fact_corrects_or_replaces_is_kept_denied() {
+    for (text, held, replaced, relation) in [
+        (
+            "The ferry leaves from pier 4, not pier 2.",
+            "The ferry leaves from pier 4",
+            "not pier 2",
+            "corrects",
+        ),
+        (
+            "Give the patient 5 ml instead of 10 ml.",
+            "Give the patient 5 ml",
+            "instead of 10 ml",
+            "instead_of",
+        ),
+        (
+            "We chose the oak floor over the tile.",
+            "We chose the oak floor",
+            "over the tile",
+            "instead_of",
+        ),
+    ] {
+        let mut holds = fact(held);
+        holds["links"] = json!([{"relation": relation, "target": "replaced"}]);
+        let mut ruled_out = fact(replaced);
+        ruled_out["id"] = json!("replaced");
+        let output = fixture(text, json!({"assertions": [holds, ruled_out]}));
+        assert_eq!(
+            polarity_of(&output, 0),
+            brain_core::nodes::Polarity::Positive,
+            "{text}"
+        );
+        assert_eq!(
+            polarity_of(&output, 1),
+            brain_core::nodes::Polarity::Negative,
+            "{text}"
+        );
+        assert_eq!(
+            diagnostics(&output),
+            [(
+                2,
+                AdmissionDiagnosticKind::ReplacedValueDenied,
+                "facts[1].polarity".to_owned()
+            )],
+            "{text}"
+        );
+    }
+}
+
+/// A replaced value the composer already denied needs no repair; a denied fact
+/// linking to an affirmed one rules nothing out; and links that do not replace
+/// their target (an exception, evidence, a part) leave its polarity alone.
+#[test]
+fn only_an_affirmed_correction_or_replacement_denies_its_target() {
+    let text = "The ferry leaves from pier 4, not pier 2.";
+    let mut holds = fact("The ferry leaves from pier 4");
+    holds["links"] = json!([{"relation": "corrects", "target": "replaced"}]);
+    let mut ruled_out = fact("not pier 2");
+    ruled_out["id"] = json!("replaced");
+    ruled_out["polarity"] = json!("negative");
+    let output = fixture(text, json!({"assertions": [holds, ruled_out]}));
+    assert_eq!(
+        polarity_of(&output, 1),
+        brain_core::nodes::Polarity::Negative
+    );
+    assert!(diagnostics(&output).is_empty());
+
+    let mut denial = fact("not pier 2");
+    denial["polarity"] = json!("negative");
+    denial["links"] = json!([{"relation": "corrects", "target": "held"}]);
+    let mut held = fact("The ferry leaves from pier 4");
+    held["id"] = json!("held");
+    let output = fixture(text, json!({"assertions": [denial, held]}));
+    assert_eq!(
+        polarity_of(&output, 1),
+        brain_core::nodes::Polarity::Positive
+    );
+    assert!(diagnostics(&output).is_empty());
+
+    for relation in ["exception_to", "supports", "part_of"] {
+        let mut source = fact("The ferry leaves from pier 4");
+        source["links"] = json!([{"relation": relation, "target": "other"}]);
+        let mut other = fact("not pier 2");
+        other["id"] = json!("other");
+        let output = fixture(text, json!({"assertions": [source, other]}));
+        assert_eq!(
+            polarity_of(&output, 1),
+            brain_core::nodes::Polarity::Positive,
+            "{relation}"
+        );
+        assert!(diagnostics(&output).is_empty(), "{relation}");
+    }
+}

@@ -737,6 +737,19 @@ pub enum LinkKind {
     Supports,
 }
 
+impl LinkKind {
+    /// Whether an affirmed source rules its target out: the target is the
+    /// claim it corrects or the alternative it is chosen instead of, and so
+    /// carries negative polarity.
+    ///
+    /// - Ticket "Rollback instead of retry" → the retry is not done.
+    /// - Clinical note "Correction: left ankle" → the right-ankle claim is denied.
+    #[must_use]
+    pub const fn replaces_target(self) -> bool {
+        matches!(self, Self::Corrects | Self::InsteadOf)
+    }
+}
+
 /// One ordered step linking a claim to the agent and basis behind it.
 ///
 /// - Email "Ana saw the spill" → `agent=Ana, basis=observed`.

@@ -504,6 +504,7 @@ impl<'a> MemoryLifecycleRead<'a> {
                     subject: view.subject,
                     predicate: view.predicate,
                     object: view.object,
+                    polarity: view.polarity,
                     kind: view.kind,
                     confidence: view.confidence,
                     state: if was_current {
