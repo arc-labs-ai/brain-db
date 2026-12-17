@@ -97,6 +97,24 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
     };
     task["output_conventions"] = json!(OUTPUT_CONVENTIONS);
     task["name_kinds"] = json!(name_kinds(input));
+    let known = input.known_properties();
+    if !known.is_empty() {
+        task["known_properties"] = Value::Array(
+            known
+                .as_slice()
+                .iter()
+                .enumerate()
+                .map(|(index, cell)| {
+                    json!({
+                        "id": brain_core::nodes::KnownProperties::key(index),
+                        "holder": cell.holder(),
+                        "property": cell.property().name(),
+                        "value": cell.value(),
+                    })
+                })
+                .collect(),
+        );
+    }
     if !input.schema().predicates().is_empty() {
         task["predicates"] = Value::Array(input.schema().predicates().iter().map(|predicate| json!({
             "id": predicate.id, "key": predicate.key, "definition": predicate.description, "aliases": predicate.aliases,

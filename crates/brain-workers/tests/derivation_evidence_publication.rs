@@ -309,6 +309,7 @@ fn derive(malformed: bool, organized: bool) -> Published {
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(
                 1_797_415_200_000_000_000,
             ),
+            known: brain_core::nodes::KnownProperties::none(),
         },
         &findings,
         schema,

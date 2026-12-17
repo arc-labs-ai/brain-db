@@ -852,9 +852,10 @@ fn day(quote: &str) -> Value {
     json!({"value": quote, "precision": "day", "anchor": "explicit date", "quote": quote})
 }
 
-/// A subject quoting `quote` and naming the referent it denotes.
-fn named_subject(quote: &str, name: &str) -> Value {
-    json!([{"role": "subject", "quote": quote, "name": name}])
+/// A subject quoting `quote` and naming the referent it denotes, classified as
+/// `kind`.
+fn named_subject(quote: &str, name: &str, kind: &str) -> Value {
+    json!([{"role": "subject", "quote": quote, "name": name, "kind": kind}])
 }
 
 /// The facts a model composed for each memory. [`STANDUP`] gives the four
@@ -865,7 +866,7 @@ fn evidence_facts(text: &str) -> Vec<Value> {
     match text {
         STANDUP => {
             let be = ("be", "be scheduled for a specified time");
-            let standup = named_subject("Our team standup", "team standup");
+            let standup = named_subject("Our team standup", "team standup", "thing");
             let mut at = cited_fact(
                 "Our team standup is at 9:30",
                 be,
@@ -892,7 +893,7 @@ fn evidence_facts(text: &str) -> Vec<Value> {
                     ("have", "have a meeting for the team"),
                     json!([
                         {"role": "subject", "quote": "Our team"},
-                        {"role": "object", "quote": "Our team standup", "name": "team standup"}
+                        {"role": "object", "quote": "Our team standup", "name": "team standup", "kind": "thing"}
                     ]),
                     unstated.clone(),
                 ),
@@ -907,20 +908,20 @@ fn evidence_facts(text: &str) -> Vec<Value> {
         RESTART => vec![cited_fact(
             RESTART,
             ("restart", "start a process again"),
-            named_subject("service auth-gateway", "auth-gateway"),
+            named_subject("service auth-gateway", "auth-gateway", "thing"),
             clock("03:12"),
         )],
         STOPPED => vec![cited_fact(
             "Patient's lisinopril was stopped on 2026-03-02",
             ("stop", "discontinue a medication"),
-            named_subject("Patient's lisinopril", "lisinopril"),
+            named_subject("Patient's lisinopril", "lisinopril", "thing"),
             day("2026-03-02"),
         )],
         FILING => vec![cited_fact(
             "Defendant Northwind Holdings filed a motion on 2026-05-14",
             ("file", "submit a document to a court"),
             json!([
-                {"role": "subject", "quote": "Defendant Northwind Holdings", "name": "Northwind Holdings"},
+                {"role": "subject", "quote": "Defendant Northwind Holdings", "name": "Northwind Holdings", "kind": "organization"},
                 {"role": "object", "quote": "a motion"}
             ]),
             day("2026-05-14"),
@@ -928,13 +929,13 @@ fn evidence_facts(text: &str) -> Vec<Value> {
         RESIGNED => vec![cited_fact(
             "The CEO of Fabrikam resigned on 2026-05-20",
             ("resign", "leave an office voluntarily"),
-            named_subject("The CEO of Fabrikam", "Fabrikam’s CEO"),
+            named_subject("The CEO of Fabrikam", "Fabrikam’s CEO", "person"),
             day("2026-05-20"),
         )],
         HINDI => vec![cited_fact(
             "हमारी टीम की स्टैंडअप 9:30 बजे है",
             ("होना", "be scheduled for a specified time"),
-            named_subject("हमारी टीम की स्टैंडअप", "टीम की स्टैंडअप"),
+            named_subject("हमारी टीम की स्टैंडअप", "टीम की स्टैंडअप", "thing"),
             clock("9:30"),
         )],
         other => panic!("no facts scripted for {other:?}"),

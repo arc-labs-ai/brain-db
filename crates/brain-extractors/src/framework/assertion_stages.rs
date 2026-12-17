@@ -111,6 +111,9 @@ pub trait DetectPort {
 pub struct MemoryOrigin<'a> {
     pub source: Option<&'a SourceContext>,
     pub ingested_at: IngestedAt,
+    /// The single-valued properties the space records for the referents the
+    /// memory names; a composed fact stating a new value of one cites it.
+    pub known: &'a brain_core::nodes::KnownProperties,
 }
 
 impl<'a> MemoryOrigin<'a> {
@@ -119,6 +122,7 @@ impl<'a> MemoryOrigin<'a> {
         Self {
             source: attempt.source_context(),
             ingested_at: attempt.ingested_at(),
+            known: attempt.known_properties(),
         }
     }
 }
@@ -242,6 +246,13 @@ impl<'a> ComposeInput<'a> {
     #[must_use]
     pub const fn source(&self) -> Option<&'a SourceContext> {
         self.origin.source
+    }
+
+    /// The single-valued properties the space records for the referents the
+    /// memory names, offered to the composer in order.
+    #[must_use]
+    pub const fn known_properties(&self) -> &'a brain_core::nodes::KnownProperties {
+        self.origin.known
     }
 
     /// The time the whole memory's relative expressions resolve against.

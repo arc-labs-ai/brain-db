@@ -162,6 +162,7 @@ fn run_observed(
         MemoryOrigin {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            known: brain_core::nodes::KnownProperties::none(),
         },
         ExtractionPlan {
             compose: ComposeStageLimits {
@@ -298,6 +299,7 @@ fn a_followup_quantity_can_refer_to_a_prior_total() {
         MemoryOrigin {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            known: brain_core::nodes::KnownProperties::none(),
         },
         &findings,
         &schema,
@@ -361,6 +363,7 @@ fn a_followup_fact_with_an_invalid_time_is_admitted_with_its_time_degraded() {
         MemoryOrigin {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            known: brain_core::nodes::KnownProperties::none(),
         },
         &findings,
         &schema,
@@ -515,6 +518,7 @@ fn ground_subject(text: &str, subject: &str, name: Option<&str>, detected: &[&st
         MemoryOrigin {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            known: brain_core::nodes::KnownProperties::none(),
         },
         &findings,
         &schema,
@@ -530,7 +534,7 @@ fn ground_subject(text: &str, subject: &str, name: Option<&str>, detected: &[&st
     .unwrap();
     let mut composed = fact(text, "unused");
     composed["roles"] = match name {
-        Some(name) => json!([{"role": "subject", "quote": subject, "name": name}]),
+        Some(name) => json!([{"role": "subject", "quote": subject, "name": name, "kind": ""}]),
         None => json!([{"role": "subject", "quote": subject}]),
     };
     let mut rows = composition::decode(input, &json!({"assertions": [composed]}).to_string())
@@ -903,6 +907,7 @@ fn extract_values(case: &ValueCase) -> (DetectedSpans, ComposedAssertions) {
         MemoryOrigin {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            known: brain_core::nodes::KnownProperties::none(),
         },
         ExtractionPlan {
             compose: ComposeStageLimits {
@@ -1071,6 +1076,7 @@ fn compose_named(text: &str, reply: Value) -> ComposedAssertions {
         MemoryOrigin {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            known: brain_core::nodes::KnownProperties::none(),
         },
         ExtractionPlan {
             compose: ComposeStageLimits {
@@ -1228,6 +1234,7 @@ fn ground_roles(text: &str, creator: Option<&str>, roles: Value, detected: &[&st
         MemoryOrigin {
             source: source.as_ref(),
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            known: brain_core::nodes::KnownProperties::none(),
         },
         &findings,
         &schema,
@@ -1289,8 +1296,8 @@ fn a_first_person_kin_role_named_as_the_creator_binds_to_the_creator_in_any_doma
         ("मेरी बहन लीला दिल्ली गई।", "अना", "लीला", "मेरी"),
     ] {
         let roles = json!([
-            {"role": "subject", "quote": kin, "name": kin},
-            {"role": "object", "quote": first_person, "name": creator},
+            {"role": "subject", "quote": kin, "name": kin, "kind": ""},
+            {"role": "object", "quote": first_person, "name": creator, "kind": ""},
         ]);
         assert_eq!(
             ground_roles(text, Some(creator), roles, &[kin]),
@@ -1303,7 +1310,7 @@ fn a_first_person_kin_role_named_as_the_creator_binds_to_the_creator_in_any_doma
 #[test]
 fn a_first_person_role_without_a_creator_stays_an_unbound_literal() {
     let roles = json!([
-        {"role": "subject", "quote": "Leah", "name": "Leah"},
+        {"role": "subject", "quote": "Leah", "name": "Leah", "kind": ""},
         {"role": "object", "quote": "My"},
     ]);
     assert_eq!(

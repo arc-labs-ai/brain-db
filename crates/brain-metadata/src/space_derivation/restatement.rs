@@ -110,6 +110,26 @@ impl SourceClaims {
         Ok(Some(claims))
     }
 
+    /// The entities the sources' statements and relations bind: every
+    /// statement subject and entity object, every relation endpoint. A
+    /// derived memory refers to these and to no other entity.
+    pub fn entities(&self) -> std::collections::HashSet<EntityId> {
+        let mut bound = std::collections::HashSet::new();
+        for source in &self.statements {
+            if let brain_core::SubjectRef::Entity(subject) = source.statement.subject {
+                bound.insert(subject);
+            }
+            if let StatementObject::Entity(object) = source.statement.object {
+                bound.insert(object);
+            }
+        }
+        for relation in &self.relations {
+            bound.insert(relation.from_entity);
+            bound.insert(relation.to_entity);
+        }
+        bound
+    }
+
     /// The source statement `statement` restates: the current one when one
     /// matches, else the one whose validity starts latest. `None` when it
     /// restates no source statement.

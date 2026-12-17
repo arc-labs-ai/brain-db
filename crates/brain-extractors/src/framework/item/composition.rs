@@ -9,17 +9,18 @@ use brain_core::nodes::assertion::{MAX_QUANTITIES, MAX_SLOT_SPAN_BYTES};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AnsweredQuestion, AnsweredQuestions,
     AssertionCandidate, AssertionCandidateParts, AssertionPredicateDef, CandidateAttribution,
-    CandidateAttributionAgent, CandidateCitation, CandidateEntity, CandidateOutcome,
-    CandidatePredicate, CandidateRef, CandidateRole, CandidateSlot, CandidateSourceRole,
-    CitationRef, ComposeFailure, ComposeReason, ComposeRefusal, ComposedAssertions,
-    ComposedCandidate, FactField, FactFieldPath, FactLinkKind, LabelGroupKind, ProposedTime,
-    ProposedTimeUse, RoleMultiplicity, RoleValueKind, MAX_DERIVATION_CANDIDATES,
+    CandidateAttributionAgent, CandidateCitation, CandidateEntity, CandidateEntityRef,
+    CandidateOutcome, CandidatePredicate, CandidateRef, CandidateRole, CandidateSlot,
+    CandidateSourceRole, CitationRef, ComposeFailure, ComposeReason, ComposeRefusal,
+    ComposedAssertions, ComposedCandidate, FactField, FactFieldPath, FactLinkKind, LabelGroupKind,
+    ProposedTime, ProposedTimeUse, RoleMultiplicity, RoleValueKind, MAX_DERIVATION_CANDIDATES,
     MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::assertion_derivation::{DetectionLabelId, NamedMention, MAX_DETECTED_SPANS};
 use brain_core::nodes::{
-    AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, Modality, Polarity,
-    PredicateResolution, PropertyValues, Recurrence, SourceContext, StateProperty, StructuralSlot,
+    AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, KnownProperties, Modality,
+    Polarity, PredicateResolution, PropertyValues, Recurrence, SourceContext, StateProperty,
+    StructuralSlot,
 };
 use brain_core::time::Span;
 use serde::Deserialize;
@@ -416,6 +417,9 @@ wire_enum!(WirePropertyValues => PropertyValues { One, Many });
 struct WireProperty {
     name: Box<str>,
     values: WirePropertyValues,
+    /// The key of the known property this fact states a new value of.
+    #[serde(default)]
+    known: Option<Box<str>>,
 }
 
 impl WireProperty {
@@ -423,6 +427,51 @@ impl WireProperty {
     fn bind(self) -> Option<StateProperty> {
         StateProperty::new(&self.name, self.values.into()).ok()
     }
+}
+
+/// A fact that cites a known property states a new value of that cell: it
+/// takes the cell's property and the cell's holder as its subject, keeping
+/// the subject's cited words as a mention of the holder. A key that names no
+/// offered cell cites nothing, and the fact keeps its own property.
+fn restate_known_cell(
+    known: &KnownProperties,
+    property: Option<WireProperty>,
+    roles: &mut [CandidateRole],
+) -> Option<StateProperty> {
+    let cited = property
+        .as_ref()
+        .and_then(|property| property.known.as_deref())
+        .and_then(|key| known.cited(key));
+    let Some(cited) = cited else {
+        return property.and_then(WireProperty::bind);
+    };
+    for role in roles.iter_mut() {
+        let CandidateRole::Slot {
+            slot: StructuralSlot::Subject,
+            value,
+        } = role
+        else {
+            continue;
+        };
+        let holder = match value {
+            CandidateSlot::Entity(entity) => {
+                let mut entity = entity.clone();
+                entity
+                    .record_resolved_name(cited.holder())
+                    .ok()
+                    .map(|()| entity)
+            }
+            CandidateSlot::Literal {
+                citation: CandidateCitation::Quote(CitationRef::Text(span)),
+                ..
+            } => CandidateEntity::named(*span, cited.holder(), None).ok(),
+            _ => None,
+        };
+        if let Some(holder) = holder {
+            *value = CandidateSlot::Entity(holder);
+        }
+    }
+    Some(cited.property().clone())
 }
 
 #[derive(Deserialize)]
@@ -486,6 +535,9 @@ struct Role {
     /// The one identifiable referent the quoted words denote, as the composer names it.
     #[serde(default)]
     name: Option<Box<str>>,
+    /// The named referent's kind, a referent label key.
+    #[serde(default)]
+    kind: Option<Box<str>>,
 }
 
 #[derive(Deserialize)]
@@ -773,6 +825,7 @@ impl Fact {
                 role,
                 surface,
                 name,
+                kind: named_kind,
             },
         ) in self.roles.into_iter().enumerate()
         {
@@ -836,10 +889,14 @@ impl Fact {
                         citation: CandidateCitation::Quote(CitationRef::Text(quote)),
                         ..
                     } => {
-                        value = CandidateSlot::Entity(
-                            CandidateEntity::named(quote, &name, None)
-                                .map_err(|reason| name_path.refuse(reason))?,
-                        );
+                        let mut named = CandidateEntity::named(quote, &name, None)
+                            .map_err(|reason| name_path.refuse(reason))?;
+                        if let CandidateEntityRef::Named(mention) = &mut named.reference {
+                            mention.label = named_kind
+                                .as_deref()
+                                .and_then(|kind| referent_label(input, kind));
+                        }
+                        value = CandidateSlot::Entity(named);
                     }
                     // A time or an amount is a value, never a named referent.
                     CandidateSlot::Time(_) | CandidateSlot::Quantity { .. } => {}
@@ -948,6 +1005,7 @@ impl Fact {
                 }
             }
         }
+        let property = restate_known_cell(input.known_properties(), self.property, &mut roles);
         let candidate = AssertionCandidate::new(AssertionCandidateParts {
             id,
             text: text.into(),
@@ -959,7 +1017,7 @@ impl Fact {
             polarity: self.polarity.into(),
             modality,
             recurrence: self.recurrence.into(),
-            property: self.property.and_then(WireProperty::bind),
+            property,
             attribution,
             links: Vec::new(),
             nested: false,

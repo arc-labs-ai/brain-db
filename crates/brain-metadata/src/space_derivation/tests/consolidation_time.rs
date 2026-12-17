@@ -579,3 +579,80 @@ fn a_summary_relation_holds_from_its_source_relation() {
     let [kept] = relations(&db).try_into().unwrap();
     assert_eq!(kept.evidence, vec![memory(1), memory(3)]);
 }
+
+/// A summary that names, beside its sources' subject, a referent none of its
+/// sources bound: the summary text, the restated value's surface and quote,
+/// and the new name with its referent label.
+const NEW_NAMES: [(&str, &str, &str, &str, &str); 3] = [
+    (
+        "Sensor T-12, serviced by Northwind Labs, displays 36.1 °C.",
+        "displays",
+        "36.1 °C",
+        "Northwind Labs",
+        "organization",
+    ),
+    (
+        "Acme Corp, advised by Dana Ruiz, pays 45,000 per year.",
+        "pays",
+        "45,000 per year",
+        "Dana Ruiz",
+        "person",
+    ),
+    (
+        "Ravi Kumar, seen at Lakeside Clinic, improved to 130 / 85.",
+        "improved",
+        "130 / 85",
+        "Lakeside Clinic",
+        "place",
+    ),
+];
+
+#[test]
+fn a_summary_creates_no_entity_and_refers_only_to_entities_its_sources_bound() {
+    for (domain, (summary, surface, value, name, label)) in DOMAINS.iter().zip(NEW_NAMES) {
+        let (_dir, db, first) = fixture();
+        let vocabulary = vocabulary(&db);
+        publish_source(&db, &vocabulary, first, 10, domain, &domain.earlier);
+        let later = publish_source(&db, &vocabulary, memory(2), 11, domain, &domain.later);
+        let entities = || {
+            db.read_txn()
+                .unwrap()
+                .open_table(crate::tables::entity::ENTITIES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count()
+        };
+        let before = entities();
+
+        seed_consolidated(&db, memory(3), &[memory(1), memory(2)]);
+        let mut input = FixtureExtraction::new(
+            &vocabulary,
+            summary,
+            &[(domain.subject, domain.label), (name, label)],
+        );
+        input.ingested_at(nanos(SUMMARY_INGESTED));
+        input.stated_value(surface, &[domain.subject, value], None, one(domain));
+        input.candidate(brain_core::nodes::AssertionKind::Event, name, &[name]);
+        let derivation = input.prepare(&db, memory(3), AT);
+        commit(&db, &derivation, 12).unwrap();
+
+        assert_eq!(
+            entities(),
+            before,
+            "{summary}: the summary created an entity"
+        );
+        let restating = statements(&db)
+            .into_iter()
+            .filter(|statement| evidence(&db, statement.id).contains(&memory(3)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            restating
+                .iter()
+                .map(|statement| statement.id)
+                .collect::<Vec<_>>(),
+            [later],
+            "{summary}: the summary is evidence only for its sources' claim"
+        );
+    }
+}

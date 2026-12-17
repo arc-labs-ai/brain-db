@@ -606,6 +606,10 @@ impl SpaceOperations {
                 read.keys(),
             );
             let memories = txn.open_table(MEMORIES_TABLE).map_err(port_unavailable)?;
+            let entity_types: Vec<_> =
+                std::iter::once(brain_metadata::entity::ops::OPEN_ASSERTION_ENTITY_TYPE)
+                    .chain(vocabulary.declared_entity_types())
+                    .collect();
             let mut inputs = Vec::with_capacity(queued.len());
             for (memory, enqueued) in queued {
                 if let Some(rebuild) = &rebuild {
@@ -639,6 +643,9 @@ impl SpaceOperations {
                 }
                 .map_err(port_unavailable)?;
                 let key = DerivationKey::new(memory, generation).map_err(port_unavailable)?;
+                let known =
+                    brain_metadata::known_properties(txn, read.keys(), scope, &entity_types, &text)
+                        .map_err(port_unavailable)?;
                 let attempt = DerivationAttemptContext::new(
                     key,
                     row.encoded_at_lsn,
@@ -646,7 +653,8 @@ impl SpaceOperations {
                     brain_core::nodes::IngestedAt::from_commit_clock(row.ingested_at),
                     Arc::clone(vocabulary.schema()),
                 )
-                .map_err(port_unavailable)?;
+                .map_err(port_unavailable)?
+                .with_known_properties(known);
                 inputs.push(
                     SpaceDerivationInput::new(
                         attempt,

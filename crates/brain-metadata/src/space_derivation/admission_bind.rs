@@ -925,7 +925,7 @@ pub fn is_name_sized(spelling: &str) -> bool {
 /// Byte ranges of the word runs of `text`: maximal runs of letters and digits.
 /// A name spans from the start of one run to the end of a later one, so
 /// "payments-api" and "Dr. Imani" are each one candidate over two runs.
-fn word_spans(text: &str) -> Vec<(usize, usize)> {
+pub fn word_spans(text: &str) -> Vec<(usize, usize)> {
     let mut words = Vec::new();
     let mut open = None;
     for (index, character) in text.char_indices() {

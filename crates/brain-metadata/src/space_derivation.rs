@@ -113,6 +113,7 @@ mod batch;
 mod documents;
 mod hype;
 mod hype_graph;
+mod known_properties;
 mod memory_links;
 mod receipts;
 mod requeue;
@@ -134,6 +135,10 @@ pub use hype::{
 pub use hype_graph::{
     cited_entity_names, entity_questions, source_question_entities, QuestionPosting,
     MAX_QUESTIONS_PER_ENTITY, MAX_QUESTION_ENTITIES,
+};
+pub use known_properties::{
+    known_properties, KnownPropertiesError, MAX_KNOWN_HOLDERS, MAX_KNOWN_ROWS_PER_HOLDER,
+    MAX_KNOWN_SCAN_WORDS,
 };
 pub use receipts::{project_derivation_receipt, project_receipt, ReceiptProjection};
 pub use requeue::{
@@ -4063,6 +4068,9 @@ struct OwnerAdmission<'a> {
     names: RefCell<BTreeMap<(EntityTypeId, NameTag), EntityId>>,
     /// Known-name lookups by normalised spelling; cleared when a name is staged.
     known: RefCell<HashMap<String, Option<KnownEntity>>>,
+    /// For a derived memory, the entities its sources bound: it refers to
+    /// these alone and creates none.
+    restating: Option<HashSet<EntityId>>,
     error: Cell<Option<SpaceDerivationError>>,
 }
 
@@ -4130,11 +4138,12 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                     .unwrap_or(OPEN_ASSERTION_ENTITY_TYPE);
                 let id = match name {
                     // A role's referent resolves by the composer's name.
-                    Some(name) => self.resolve_spelling(entity_type, name, kind.clone()),
+                    Some(name) => self.resolve_spelling(entity_type, name, kind.clone(), false),
                     None => self.resolve_identity(
                         entity_type,
                         AssertionEntityEvidence::Text(span),
                         kind.clone(),
+                        false,
                     ),
                 };
                 (id, entity_type)
@@ -4147,6 +4156,7 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                             declared,
                             AssertionEntityEvidence::Finding(finding.id),
                             kind.clone(),
+                            false,
                         ),
                         declared,
                     )
@@ -4163,6 +4173,7 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                             entity_type,
                             AssertionEntityEvidence::Finding(finding.id),
                             kind.clone(),
+                            false,
                         ),
                         entity_type,
                     )
@@ -4193,7 +4204,7 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                     .or_else(proposed_declaration)
                     .or_else(|| proposed_type.map(|_| OPEN_ASSERTION_ENTITY_TYPE))?;
                 (
-                    self.resolve_spelling(entity_type, identity, kind),
+                    self.resolve_spelling(entity_type, identity, kind, true),
                     entity_type,
                 )
             }
@@ -4205,6 +4216,18 @@ impl AdmissionResolver for OwnerAdmission<'_> {
     }
 
     fn known_entity(&self, spelling: &str) -> Option<ResolvedEntity> {
+        let known = self.known_spelling(spelling)?;
+        self.restating
+            .as_ref()
+            .is_none_or(|bound| bound.contains(&known.id))
+            .then_some(known)
+    }
+}
+
+impl OwnerAdmission<'_> {
+    /// The live entity of the space, or one this admission already
+    /// resolved, whose name or alias is `spelling`.
+    fn known_spelling(&self, spelling: &str) -> Option<ResolvedEntity> {
         self.subject?;
         let key = normalize_name(spelling);
         if key.is_empty() || spelling.len() > MAX_SLOT_SPAN_BYTES {
@@ -4265,6 +4288,7 @@ impl OwnerAdmission<'_> {
         entity_type: EntityTypeId,
         spelling: &str,
         kind: Option<EntityKind>,
+        sourced: bool,
     ) -> Option<EntityId> {
         self.subject?;
         let scope = self.input.scope();
@@ -4282,7 +4306,7 @@ impl OwnerAdmission<'_> {
                     _ => Ok(AssertionEntityResolution::Unresolved),
                 }
             });
-        self.stage_identity(entity_type, resolved, kind)
+        self.stage_identity(entity_type, resolved, kind, sourced)
     }
 
     fn resolve_identity(
@@ -4290,25 +4314,44 @@ impl OwnerAdmission<'_> {
         entity_type: EntityTypeId,
         evidence: AssertionEntityEvidence,
         kind: Option<EntityKind>,
+        sourced: bool,
     ) -> Option<EntityId> {
         self.subject?;
         let resolved =
             resolve_assertion_entity(self.txn, self.keys, self.input, entity_type, evidence)
                 .map_err(SpaceDerivationError::from);
-        self.stage_identity(entity_type, resolved, kind)
+        self.stage_identity(entity_type, resolved, kind, sourced)
     }
 
     /// The entity the evidence resolved to, or a new one staged under the
     /// evidence's spelling and `kind` when the name is vacant.
+    ///
+    /// A new entity needs typed evidence: a kind, a declared entity type, or
+    /// a source agent the envelope names. A derived memory creates none and
+    /// refers only to the entities its sources bound. Otherwise the referent
+    /// stays unresolved and admission keeps its cited words.
     fn stage_identity(
         &self,
         entity_type: EntityTypeId,
         evidence: Result<AssertionEntityResolution<'_>, SpaceDerivationError>,
         kind: Option<EntityKind>,
+        sourced: bool,
     ) -> Option<EntityId> {
         match evidence {
-            Ok(AssertionEntityResolution::Existing(id)) => Some(id),
+            Ok(AssertionEntityResolution::Existing(id)) => self
+                .restating
+                .as_ref()
+                .is_none_or(|bound| bound.contains(&id))
+                .then_some(id),
             Ok(AssertionEntityResolution::Unresolved) => None,
+            Ok(AssertionEntityResolution::Vacant { .. })
+                if self.restating.is_some()
+                    || !(sourced
+                        || kind.is_some()
+                        || entity_type != OPEN_ASSERTION_ENTITY_TYPE) =>
+            {
+                None
+            }
             Ok(AssertionEntityResolution::Vacant { tag, spelling }) => {
                 let id = *self
                     .names
@@ -4417,6 +4460,13 @@ impl SpaceDerivation {
             creations: RefCell::default(),
             names: RefCell::default(),
             known: RefCell::default(),
+            restating: restatement::SourceClaims::load(
+                txn,
+                scope,
+                input.key().memory_id(),
+                &source,
+            )?
+            .map(|claims| claims.entities()),
             error: Cell::default(),
         };
         let labels = input.schema().detection_labels();
@@ -8262,6 +8312,7 @@ mod tests {
     mod consolidation_time;
     mod corrections;
     mod described_subjects;
+    mod known_properties;
     mod liveness;
     mod memory_links;
     mod naming;

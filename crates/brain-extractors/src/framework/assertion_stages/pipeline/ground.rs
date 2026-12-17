@@ -245,7 +245,7 @@ pub fn bind(
                 let (
                     CandidateEntityRef::Named(NamedMention {
                         span: quote,
-                        label: None,
+                        label: composer_kind,
                     }),
                     Some(spelling),
                 ) = (named.reference, named.resolved_name())
@@ -256,6 +256,15 @@ pub fn bind(
                 if let Some(index) = spelling_hit(&matched, spelling) {
                     used.insert(index);
                     *value = entity(&referents[index], None);
+                    // The composer's kind for the referent travels with the
+                    // detected span as its proposed type.
+                    if let (Some(kind), CandidateSlot::Entity(grounded)) =
+                        (composer_kind, &mut *value)
+                    {
+                        if let Some(kind) = entity_type_of(labels, kind) {
+                            grounded.proposed_type = Some(kind);
+                        }
+                    }
                 } else if let Some(reference) = source_referent(input, evidence.span(), spelling) {
                     *value = source_entity(reference);
                 } else {
@@ -352,6 +361,22 @@ pub fn bind(
         }
     }
     super::identity::unify(input, findings, names, rows);
+}
+
+/// The open entity type a referent label proposes.
+pub fn entity_type_of(
+    labels: &brain_core::nodes::assertion_derivation::DetectionLabels,
+    label: DetectionLabelId,
+) -> Option<AssertionEntityType> {
+    let label = labels.get(label)?;
+    AssertionEntityType::new(
+        label.key.clone(),
+        label.prompt.clone(),
+        label
+            .entity_type
+            .map_or(EntityTypeResolution::Open, EntityTypeResolution::Declared),
+    )
+    .ok()
 }
 
 /// Indices of the referents wholly inside `span`; `referents` is sorted by span.

@@ -42,7 +42,7 @@ fn fact(quote: &str, base_form: &str, roles: Value, property: Option<&str>) -> V
         "predicate": {"base_form": base_form, "definition": "fixture sense"},
         "roles": roles, "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single",
-        "property": property.map(|name| json!({"name": name, "values": "one"})),
+        "property": property.map(|name| json!({"name": name, "values": "one", "known": null})),
         "basis": "stated", "links": [],
         "source": {"who": "unknown creator", "relayed_by": null},
         "time": {"value": null, "precision": "unknown", "anchor": "unstated", "quote": null},
@@ -51,7 +51,7 @@ fn fact(quote: &str, base_form: &str, roles: Value, property: Option<&str>) -> V
 
 /// A role quoting `quote` whose referent the composer names `name`.
 fn role(role: &str, quote: &str, name: &str) -> Value {
-    json!({"role": role, "quote": quote, "name": name})
+    json!({"role": role, "quote": quote, "name": name, "kind": ""})
 }
 
 /// A detection of the `nth` occurrence of `surface` under the label `kind`.
@@ -116,6 +116,7 @@ fn ground(text: &str, detections: &[Detected], facts: Vec<Value>, names: Value) 
         MemoryOrigin {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            known: brain_core::nodes::KnownProperties::none(),
         },
         &findings,
         &schema,
@@ -499,4 +500,119 @@ fn a_longer_name_holding_another_referent_stays_a_referent_of_its_own() {
     let mut names: Vec<_> = slots.iter().map(|slot| slot.name.as_str()).collect();
     names.sort_unstable();
     assert_eq!(names, ["Acme", "Acme flight 12", "flight 12"], "{slots:#?}");
+}
+
+/// A role quoting `quote` whose referent the composer names `name` and
+/// classifies as `kind`.
+fn kinded(role: &str, quote: &str, name: &str, kind: &str) -> Value {
+    json!({"role": role, "quote": quote, "name": name, "kind": kind})
+}
+
+#[test]
+fn a_described_referent_with_no_kind_from_the_composer_or_detector_has_none_in_each_domain() {
+    // Contract, deployment log and retail note: the composer names an event, a
+    // change or an abstract noun but gives it no kind, and the detector spans
+    // nothing there. A described individual the detector spans keeps its kind.
+    let cases = [
+        (
+            "Acme Corp later reduced the renewal to $45,000 per year.",
+            vec![detected("Acme Corp", 0, "organization", 0.98)],
+            ("the renewal", "renewal"),
+            kinded("object", "the renewal", "renewal", ""),
+        ),
+        (
+            "Priya rolled back the 10:05 deploy.",
+            vec![detected("Priya", 0, "person", 0.99)],
+            ("the 10:05 deploy", "deploy"),
+            kinded("object", "the 10:05 deploy", "deploy", ""),
+        ),
+        (
+            "Maria Chen negotiated a discount.",
+            vec![detected("Maria Chen", 0, "person", 1.0)],
+            ("a discount", "discount"),
+            role("object", "a discount", "discount"),
+        ),
+    ];
+    for (text, detections, (quote, name), object) in cases {
+        let subject_quote = detections[0].surface;
+        let facts = vec![fact(
+            text.trim_end_matches('.'),
+            "change",
+            json!([role("subject", subject_quote, subject_quote), object]),
+            None,
+        )];
+        let slots = ground(text, &detections, facts, json!([]));
+        assert_eq!(
+            identities(&slots, |cited| cited == quote),
+            [(name.to_owned(), None)],
+            "{text}"
+        );
+        assert_eq!(
+            identities(&slots, |cited| cited == subject_quote)
+                .into_iter()
+                .map(|(_, kind)| kind.is_some())
+                .collect::<Vec<_>>(),
+            [true],
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn the_composers_kind_for_a_described_referent_outranks_the_detector_label_in_each_domain() {
+    // Chat, hospital roster and lab schedule: the detector labels a recurring
+    // occasion an organization; the composer, reading the whole memory,
+    // classifies it as a thing. Without a composer kind the detector's stands.
+    let cases = [
+        (
+            "Our team standup is at 9:30.",
+            "Our team standup",
+            "team standup",
+        ),
+        (
+            "The night shift starts at 22:00.",
+            "The night shift",
+            "night shift",
+        ),
+        (
+            "The weekly assay run moved to Friday.",
+            "The weekly assay run",
+            "weekly assay run",
+        ),
+    ];
+    for (text, quote, name) in cases {
+        let detections = [detected(name, 0, "organization", 0.78)];
+        let classified = ground(
+            text,
+            &detections,
+            vec![fact(
+                text.trim_end_matches('.'),
+                "be at",
+                json!([kinded("subject", quote, name, "thing")]),
+                Some("start time"),
+            )],
+            json!([]),
+        );
+        assert_eq!(
+            identities(&classified, |cited| cited.contains(name)),
+            [(name.to_owned(), Some("thing"))],
+            "{text}"
+        );
+        let unclassified = ground(
+            text,
+            &detections,
+            vec![fact(
+                text.trim_end_matches('.'),
+                "be at",
+                json!([role("subject", quote, name)]),
+                Some("start time"),
+            )],
+            json!([]),
+        );
+        assert_eq!(
+            identities(&unclassified, |cited| cited.contains(name)),
+            [(name.to_owned(), Some("organization"))],
+            "{text}"
+        );
+    }
 }
