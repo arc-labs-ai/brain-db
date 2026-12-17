@@ -195,7 +195,7 @@
     "name": "resp_recall",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 1960
+    "payload_len": 1978
   },
   {
     "name": "resp_recall_empty",
@@ -207,13 +207,13 @@
     "name": "resp_recall_contested",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 688
+    "payload_len": 724
   },
   {
     "name": "resp_recall_trace",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 3450
+    "payload_len": 3654
   },
   {
     "name": "resp_forget",
@@ -333,7 +333,7 @@
     "name": "resp_graph_fetch",
     "opcode": "0x01E3",
     "kind": "response",
-    "payload_len": 1978
+    "payload_len": 2014
   },
   {
     "name": "resp_plan",

@@ -529,8 +529,9 @@ pub fn value_is_cited_time(assertion: &Assertion, object: &StatementObject) -> b
 /// Every form in which a statement could carry a value the fact states, from
 /// each filler other than its subject: an entity as itself, a literal as its
 /// text, an amount as its cited words and its canonical amount and unit, a
-/// time as its value and its cited words. A derived memory's denial is
-/// matched against its sources' denials by these forms.
+/// time as its value in the form two equal times share ([`canonical_time`])
+/// and its cited words. A derived memory's denial is matched against its
+/// sources' denials by these forms.
 pub fn value_forms(assertion: &Assertion, text: &str) -> Vec<StatementObject> {
     let mut forms = Vec::new();
     for (slot, filler) in fillers(assertion) {
@@ -544,9 +545,10 @@ pub fn value_forms(assertion: &Assertion, text: &str) -> Vec<StatementObject> {
             }
             Value::Time(time) => forms.extend(
                 time.value()
+                    .map(canonical_time)
                     .into_iter()
-                    .chain(time.text())
-                    .map(|value| StatementObject::Value(StatementValue::Text(value.to_owned()))),
+                    .chain(time.text().map(str::to_owned))
+                    .map(|value| StatementObject::Value(StatementValue::Text(value))),
             ),
             _ => forms.extend(statement_object(filler, text)),
         }

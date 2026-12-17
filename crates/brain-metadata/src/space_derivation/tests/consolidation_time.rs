@@ -10,7 +10,13 @@ use crate::tables::edge::{
 };
 use crate::tables::relation::relation_from_metadata;
 use crate::tables::statement::statement_from_metadata;
-use brain_core::nodes::{PropertyValues, StateProperty};
+use brain_core::nodes::assertion_derivation::{
+    CandidateRole, CandidateSlot, CitationRef, ProposedTime, ProposedTimeUse,
+};
+use brain_core::nodes::{
+    AssertionTime, Polarity, PropertyValues, StateProperty, StructuralSlot, Zone,
+};
+use brain_core::time::TimePrecision;
 use brain_core::truth::Currency;
 
 /// One stated value: the memory text, the predicate surface, the subject and
@@ -853,5 +859,132 @@ fn a_summary_binds_a_shortened_name_to_the_one_source_entity_holding_its_words()
         evidence(&db, later),
         vec![memory(2), memory(3)],
         "the summary restates its source's claim"
+    );
+}
+
+/// A time stated as a fact's value, quoting `quote` of `text`, resolved to `value`.
+fn time_value(text: &str, quote: &str, value: &str) -> CandidateRole {
+    let span = super::liveness::citation(text, quote);
+    let time = AssertionTime::new(
+        Some(value.into()),
+        Some(span),
+        Some(quote.into()),
+        TimePrecision::Minute,
+        Zone::Floating,
+        false,
+        None,
+    )
+    .unwrap();
+    CandidateRole::Qualifier {
+        label: brain_core::nodes::STATED_TIME_VALUE.into(),
+        value: CandidateSlot::Time(Box::new(
+            ProposedTime::new(
+                time,
+                ProposedTimeUse::Standalone,
+                Some(CitationRef::Text(span)),
+            )
+            .unwrap(),
+        )),
+    }
+}
+
+/// A clinic's source rules out a time ("16:30, not 17:00"), which is kept as
+/// a denied statement of that time. A summary may restate that denial in any
+/// written form of the same time ("17:00:00"), but a time no source denies
+/// ("never 18:00") is refused as an unsourced denial.
+#[test]
+fn a_summary_denies_a_time_value_only_when_a_source_denies_that_time() {
+    let subject = "Clinic North";
+    let property = || StateProperty::new("last appointment time", PropertyValues::One).unwrap();
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    let source = "Clinic North last appointment is 16:30, not 17:00.";
+    let mut input = FixtureExtraction::new(&vocabulary, source, &[(subject, "thing")]);
+    let held = vec![
+        CandidateRole::Slot {
+            slot: StructuralSlot::Subject,
+            value: input.finding(subject),
+        },
+        time_value(source, "16:30", "T16:30"),
+    ];
+    input.push(
+        AssertionKind::State,
+        "is",
+        held,
+        Vec::new(),
+        Some(property()),
+    );
+    input.with_polarity(Polarity::Negative);
+    let denied = vec![
+        CandidateRole::Slot {
+            slot: StructuralSlot::Subject,
+            value: input.finding(subject),
+        },
+        time_value(source, "17:00", "T17:00"),
+    ];
+    input.push(
+        AssertionKind::State,
+        "is",
+        denied,
+        Vec::new(),
+        Some(property()),
+    );
+    input.publish(&db, first, 10);
+    let denial = statements(&db)
+        .into_iter()
+        .find(|statement| statement.polarity.is_denied())
+        .expect("the source denies 17:00");
+    assert_eq!(
+        denial.object,
+        brain_core::nodes::statement::StatementObject::Value(
+            brain_core::nodes::statement::StatementValue::Text("T17:00".into())
+        )
+    );
+
+    seed_consolidated(&db, memory(3), &[first]);
+    let summary = "Clinic North closes at 16:30, never 17:00:00 and never 18:00.";
+    let mut input = FixtureExtraction::new(&vocabulary, summary, &[(subject, "thing")]);
+    input.ingested_at(nanos(SUMMARY_INGESTED));
+    for (quote, value, polarity) in [
+        ("16:30", "T16:30", Polarity::Positive),
+        ("17:00:00", "T17:00:00", Polarity::Negative),
+        ("18:00", "T18:00", Polarity::Negative),
+    ] {
+        input.with_polarity(polarity);
+        let roles = vec![
+            CandidateRole::Slot {
+                slot: StructuralSlot::Subject,
+                value: input.finding(subject),
+            },
+            time_value(summary, quote, value),
+        ];
+        input.push(
+            AssertionKind::State,
+            "closes",
+            roles,
+            Vec::new(),
+            Some(property()),
+        );
+    }
+    let (_derivation, rows) = input.prepare_with_rows(&db, memory(3), AT);
+    let outcomes = admitted(&rows);
+    assert!(
+        matches!(outcomes[0], (1, AdmissionDisposition::Admitted(_))),
+        "{outcomes:?}"
+    );
+    assert!(
+        matches!(outcomes[1], (2, AdmissionDisposition::Admitted(_))),
+        "the source denies this time: {outcomes:?}"
+    );
+    assert_eq!(
+        outcomes[2],
+        (
+            3,
+            AdmissionDisposition::Dropped(
+                brain_core::nodes::assertion_derivation::AdmissionReason::ComposeRejected(
+                    ComposeReason::UnsourcedDenial
+                )
+            )
+        )
     );
 }

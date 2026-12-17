@@ -79,7 +79,8 @@
           {
             "text": "Ana likes coffee",
             "subject": "Ana",
-            "event_at_unix_nanos": 7
+            "event_at_unix_nanos": 7,
+            "polarity": "negative"
           }
         ],
         "matched_question": {
@@ -281,8 +282,60 @@
       "occurrence": {
         "seeds": 2,
         "admissions": 1,
+        "reached": 3,
         "visited": 9,
-        "cap": "peers"
+        "cap": "peers",
+        "hop": {
+          "reads": 4,
+          "hubs_skipped": 0,
+          "steps_rejected_by_witness": 1,
+          "paths": [
+            {
+              "seed": 33059591799037110662230,
+              "r1": [
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7
+              ],
+              "entity": [
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8
+              ],
+              "r2": null,
+              "target": 33059591799037110662231,
+              "path_score": 0.25,
+              "depth": 2,
+              "admitted": true
+            }
+          ]
+        }
       },
       "retrievers": [
         {

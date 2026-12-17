@@ -79,7 +79,8 @@
           {
             "text": "Ana likes coffee",
             "subject": "Ana",
-            "event_at_unix_nanos": 7
+            "event_at_unix_nanos": 7,
+            "polarity": "negative"
           }
         ],
         "matched_question": {

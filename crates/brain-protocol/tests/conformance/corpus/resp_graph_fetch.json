@@ -252,7 +252,8 @@
             107
           ],
           "predicate": "brain:works_at--0a1b2c3d4e5f6071",
-          "state": 0
+          "state": 0,
+          "polarity": "positive"
         }
       },
       {
@@ -314,7 +315,8 @@
             85
           ],
           "predicate": "brain:salary--1a2b3c4d5e6f7081",
-          "state": 2
+          "state": 2,
+          "polarity": "positive"
         }
       },
       {
