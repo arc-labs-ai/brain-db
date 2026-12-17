@@ -206,6 +206,17 @@ async fn traced_recall(
     cue: &str,
     max_results: u32,
 ) -> (Vec<MemoryResult>, Box<RecallTrace>) {
+    traced_recall_of(client, space, cue, max_results, Vec::new()).await
+}
+
+/// [`traced_recall`] over the memories of `kinds` only.
+async fn traced_recall_of(
+    client: &mut Client,
+    space: Space,
+    cue: &str,
+    max_results: u32,
+    kinds: Vec<MemoryKindWire>,
+) -> (Vec<MemoryResult>, Box<RecallTrace>) {
     let request = RecallRequest {
         scope: Default::default(),
         trace: true,
@@ -216,7 +227,7 @@ async fn traced_recall(
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kinds: Vec::new(),
+        kinds,
         speaker: None,
         entity: None,
         state: brain_protocol::ops::memory::MemoryListStateWire::Current,
@@ -279,8 +290,9 @@ fn assert_every_candidate_accounted(hits: &[MemoryResult], trace: &RecallTrace) 
     );
 }
 
-/// A summary is returned when it ranks ahead of at least one of its sources,
-/// and withheld, named in the trace, only when all of them rank ahead of it.
+/// A returned summary ranks behind every source of it that is returned, and
+/// is returned only while one of its sources is not; it is withheld, named in
+/// the trace, only when all of them rank ahead of it.
 fn assert_summary_placement(
     hits: &[MemoryResult],
     trace: &RecallTrace,
@@ -296,6 +308,12 @@ fn assert_summary_placement(
     match rank(summary) {
         Some(at) => {
             assert!(!withheld);
+            assert!(
+                sources
+                    .iter()
+                    .all(|&source| rank(source).is_none_or(|r| r < at)),
+                "a returned summary never outranks a returned source: {hits:?}"
+            );
             assert!(
                 sources
                     .iter()
@@ -948,7 +966,14 @@ async fn consolidated_summaries_are_derived_and_every_recall_candidate_is_accoun
             .expect("the shard answers");
         let mut found = Vec::new();
         for domain in &DOMAINS {
-            let (hits, _) = traced_recall(&mut client, TARGET, domain.summary_cue, 20).await;
+            let (hits, _) = traced_recall_of(
+                &mut client,
+                TARGET,
+                domain.summary_cue,
+                20,
+                vec![MemoryKindWire::Consolidated],
+            )
+            .await;
             if let Some(hit) = hits.iter().find(|hit| {
                 hit.text == domain.summary
                     && matches!(hit.counts, Known::Exact { value } if value.entities > 0)
@@ -970,6 +995,25 @@ async fn consolidated_summaries_are_derived_and_every_recall_candidate_is_accoun
         let (hits, trace) = traced_recall(&mut client, TARGET, domain.summary_cue, 20).await;
         assert_every_candidate_accounted(&hits, &trace);
         assert_summary_placement(&hits, &trace, *summary, pair);
+        assert!(
+            trace
+                .filter_chain
+                .dropped_by_summary
+                .iter()
+                .any(|drop| drop.id == *summary),
+            "{}: a summary whose sources both rank on the page yields to them: {:?} {hits:?}",
+            domain.name,
+            trace.filter_chain
+        );
+
+        let (hits, _) = traced_recall_of(
+            &mut client,
+            TARGET,
+            domain.summary_cue,
+            20,
+            vec![MemoryKindWire::Consolidated],
+        )
+        .await;
         let hit = hits
             .iter()
             .find(|hit| hit.memory_id == *summary)
