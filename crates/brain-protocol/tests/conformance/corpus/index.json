@@ -1023,7 +1023,7 @@
     "name": "req_relation_traverse",
     "opcode": "0x0156",
     "kind": "request",
-    "payload_len": 248
+    "payload_len": 267
   },
   {
     "name": "resp_relation_get",

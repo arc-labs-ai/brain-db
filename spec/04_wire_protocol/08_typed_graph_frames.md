@@ -317,7 +317,7 @@ pub struct EntityResolveResponse {
 pub enum ResolutionOutcome {
     Resolved = 1,                   // exactly one match
     Created = 2,                    // tier 5 created a new entity
-    Ambiguous = 3,                  // multiple candidates above threshold; audit written
+    Ambiguous = 3,                  // no one confident match; candidate_ids lists those it may name
     NotFound = 4,                   // all tiers exhausted, allow_create=false
 }
 ```
@@ -325,12 +325,27 @@ pub enum ResolutionOutcome {
 Tier 1 is an exact name or alias. Tier 2 first tries the short-form rule: a
 candidate whose whitespace-separated tokens, after the Unicode and case fold
 name tags use, are a strict subset of the tokens of a live entity's canonical
-name or alias ("Acme" for "Acme Corp", "Chen" for "Maria Chen"). No token is
-dropped or treated specially. Exactly one such entity resolves at tier 2 with
-confidence 0.9; several are `Ambiguous` with up to 8 `candidate_ids` in ascending
-id order, and none is resolved. The rule applies with and without a type hint;
-with a hint it considers that type only, then falls back to the trigram match.
-A script written without spaces between words resolves by exact name or alias.
+name or alias ("Acme" for "Acme Corp", "Chen" for "Maria Chen"). Exactly one
+such entity resolves at tier 2 with confidence 0.9 when the candidate keeps a
+word that no spelling it shortens writes as a common word — a word whose cased
+letters are all lowercase and that holds no digit ("warehouse" in "warehouse B"
+is one; "Acme", "T-12" and a word of a script without letter case are not).
+Otherwise — several such entities, or one shortened only by common words — the
+answer is `Ambiguous` with up to 8 `candidate_ids` in ascending id order, and
+none is resolved. The rule applies with and without a type hint; with a hint it
+considers that type only, then falls back to the trigram match. A script
+written without spaces between words resolves by exact name or alias.
+
+When no tier names the candidate as written, its leading words that the
+space's memories use too widely to tell apart — each held by at least half of
+the space's indexed memories, where the Robertson–Spärck Jones weight is not
+positive — are set aside, keeping at least the last word ("the patient" →
+"patient"), and the tiers run again on the rest. A rest that is an exact name
+or alias resolves at tier 2 with confidence 0.9; a looser match of the rest is
+`Ambiguous` and lists the entities it may name.
+
+`Ambiguous` means the candidate names no one entity on its own;
+`candidate_ids` lists every entity it may name, which may be one.
 
 #### Error responses
 
@@ -1095,9 +1110,15 @@ The request selects incoming rows by `to_entity` using the reverse index.
 ### RELATION_TRAVERSE (0x0156)
 
 Graph walk from a starting entity over eligible relations. Default expansion
-requires `positive` polarity and `actual` modality for either recurrence
-value. The rule applies in every requested direction and when the request
-includes superseded rows.
+follows `positive` relations of `actual` modality for either recurrence value,
+and `positive` `intended` or `scheduled` relations whose stated start
+(`valid_from`) has come by the walk's instant: the `as_of` instant when
+`validity` is `AsOf`, else the time of the read. A plan with no stated start,
+and every other qualified relation, is followed only when
+`include_qualified` is true; the walk then follows every relation whatever its
+polarity and modality. Every step reports its relation's qualification. The
+rule applies in every requested direction and when the request includes
+superseded rows.
 
 #### Request
 
@@ -1111,6 +1132,7 @@ pub struct RelationTraverseRequest {
     pub max_nodes: u32,                // 1..=1000 entities reached besides the start
     pub validity: ValidityFilterWire,  // edges the walk may follow
     pub include_superseded: bool,
+    pub include_qualified: bool,       // follow every polarity and modality
 }
 ```
 

@@ -438,9 +438,119 @@ fn resolve_not_found() -> EntityResolveResponse {
     }
 }
 
-/// The lexical tiers. Without a type hint the answer is always decided here;
-/// with one, `None` means no exact, alias or trigram candidate matched.
+/// The lexical tiers over the candidate as written, then, when they name
+/// nothing, over the candidate without its leading common words
+/// ([`without_leading_common_words`]): "the patient" for an entity named
+/// "Patient". A remainder that is an exact name or alias resolves at tier 2;
+/// any looser match of the remainder only lists its entities as candidates.
+/// Without a type hint the answer is always decided here; with one, `None`
+/// means no tier matched.
 fn resolve_by_name(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    keys: &dyn EntityKeys,
+    req: &EntityResolveRequest,
+) -> Result<Option<EntityResolveResponse>, OpError> {
+    let found = resolve_surface(rtxn, scope, keys, req)?;
+    if found
+        .as_ref()
+        .is_some_and(|answer| answer.outcome != ResolutionOutcomeWire::NotFound)
+    {
+        return Ok(found);
+    }
+    let Some(rest) = without_leading_common_words(rtxn, keys, scope, &req.candidate_name)? else {
+        return Ok(found);
+    };
+    let stripped = EntityResolveRequest {
+        candidate_name: rest.to_owned(),
+        ..req.clone()
+    };
+    Ok(match resolve_surface(rtxn, scope, keys, &stripped)? {
+        Some(answer) if answer.outcome == ResolutionOutcomeWire::Resolved && answer.tier == 1 => {
+            Some(EntityResolveResponse {
+                tier: 2,
+                confidence: SHORT_FORM_CONFIDENCE,
+                ..answer
+            })
+        }
+        Some(answer) if answer.outcome == ResolutionOutcomeWire::Resolved => {
+            Some(EntityResolveResponse {
+                outcome: ResolutionOutcomeWire::Ambiguous,
+                tier: 2,
+                candidate_ids: vec![answer.resolved_entity],
+                resolved_entity: [0; 16],
+                ..answer
+            })
+        }
+        Some(answer) if answer.outcome == ResolutionOutcomeWire::Ambiguous => {
+            Some(EntityResolveResponse { tier: 2, ..answer })
+        }
+        _ => found,
+    })
+}
+
+/// The candidate without its leading words that the space's memories use too
+/// widely to tell any apart: a word held by at least half of the indexed
+/// memories, where the Robertson–Spärck Jones relevance weight is not
+/// positive ([`brain_metadata::tables::lexical_postings::CorpusStats::discriminates`]).
+/// Such words are found from the space's own document frequencies, in any
+/// language the analyzer splits into words. The last word is always kept.
+/// `None` when no leading word is one, or the space has no readable lexical
+/// index.
+fn without_leading_common_words<'a>(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: brain_metadata::RowScope,
+    candidate: &'a str,
+) -> Result<Option<&'a str>, OpError> {
+    use brain_metadata::{LexicalAnalyzer, LexicalPostingsError, PostingsReader};
+    use brain_planner::executor::ProcessLexicalAnalyzer;
+
+    let words: Vec<&str> = candidate.split_whitespace().collect();
+    if words.len() < 2 {
+        return Ok(None);
+    }
+    let storage =
+        |error: LexicalPostingsError| OpError::Internal(format!("lexical index: {error}"));
+    let key = match brain_metadata::lexical_key(rtxn, Some(keys), scope.namespace_id, scope.space())
+    {
+        Ok(key) => key,
+        Err(LexicalPostingsError::Storage(cause)) => {
+            return Err(storage(LexicalPostingsError::Storage(cause)))
+        }
+        Err(_) => return Ok(None),
+    };
+    let postings = PostingsReader::open(rtxn).map_err(storage)?;
+    let corpus = postings.corpus(rtxn).map_err(storage)?.stats();
+    if corpus.documents() == 0 {
+        return Ok(None);
+    }
+    let mut first = words.len() - 1;
+    for (index, word) in words[..first].iter().enumerate() {
+        let mut terms = Vec::new();
+        ProcessLexicalAnalyzer.terms(word, &mut terms);
+        let mut common = !terms.is_empty();
+        for term in &terms {
+            let frequency = postings
+                .document_frequency(&key.digest(term))
+                .map_err(storage)?;
+            common &= frequency > 0 && !corpus.discriminates(frequency);
+        }
+        if !common {
+            first = index;
+            break;
+        }
+    }
+    if first == 0 {
+        return Ok(None);
+    }
+    // Each word is a slice of `candidate`; the rest starts where its first kept word does.
+    let start = words[first].as_ptr() as usize - candidate.as_ptr() as usize;
+    Ok(Some(&candidate[start..]))
+}
+
+/// The lexical tiers over the candidate as written.
+fn resolve_surface(
     rtxn: &redb::ReadTransaction,
     scope: brain_metadata::RowScope,
     keys: &dyn EntityKeys,
@@ -596,8 +706,9 @@ fn resolve_by_name(
 const SHORT_FORM_CONFIDENCE: f32 = 0.9;
 
 /// Tier 2's short-form rule: a candidate whose tokens are a strict subset of
-/// exactly one live entity's name or alias resolves to it; one that several
-/// entities extend is ambiguous and lists them; `None` when none does.
+/// exactly one live entity's name or alias, keeping a word written as a name,
+/// resolves to it; otherwise the entities that extend it are listed as
+/// ambiguous candidates; `None` when none does.
 fn resolve_short_form(
     rtxn: &redb::ReadTransaction,
     keys: &dyn EntityKeys,
@@ -619,7 +730,7 @@ fn resolve_short_form(
                 candidate_ids: Vec::new(),
                 audit_id: [0; 16],
             }),
-            ShortFormMatch::Ambiguous(ids) => Some(EntityResolveResponse {
+            ShortFormMatch::Candidates(ids) => Some(EntityResolveResponse {
                 outcome: ResolutionOutcomeWire::Ambiguous,
                 tier: 2,
                 confidence: SHORT_FORM_CONFIDENCE,
@@ -1492,5 +1603,126 @@ mod tests {
         assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved);
         assert_eq!(answer.resolved_entity, ids[0].to_bytes());
         assert_eq!(answer.tier, 2);
+    }
+
+    #[test]
+    fn a_generic_word_alone_lists_the_longer_name_as_a_candidate_in_any_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fixture_store(&dir);
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let open = EntityTypeId(0);
+        // Logistics, operations and clinical names whose short forms are a
+        // common word, beside names whose short forms are proper names.
+        let ids = put_named(
+            &db,
+            scope,
+            &[
+                (&["warehouse B"], open),
+                (&["payments-api on-call rotation"], open),
+                (&["cardiology ward 3"], open),
+                (&["Acme Corp"], open),
+                (&["Sensor T-12"], open),
+            ],
+        );
+        for (surface, expected) in [
+            ("warehouse", ids[0]),
+            ("Warehouse", ids[0]),
+            ("rotation", ids[1]),
+            ("on-call rotation", ids[1]),
+            ("ward", ids[2]),
+        ] {
+            let answer = resolve(&db, scope, surface, 0);
+            assert_eq!(
+                answer.outcome,
+                ResolutionOutcomeWire::Ambiguous,
+                "{surface}"
+            );
+            assert_eq!(answer.resolved_entity, [0; 16], "{surface}");
+            assert_eq!(answer.candidate_ids, vec![expected.to_bytes()], "{surface}");
+        }
+        // A short form keeping a word written as a name still names its entity.
+        for (surface, expected) in [
+            ("B", ids[0]),
+            ("ward 3", ids[2]),
+            ("Acme", ids[3]),
+            ("T-12", ids[4]),
+        ] {
+            let answer = resolve(&db, scope, surface, 0);
+            assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved, "{surface}");
+            assert_eq!(answer.resolved_entity, expected.to_bytes(), "{surface}");
+        }
+    }
+
+    /// Files each text as one memory of `scope`'s lexical index.
+    fn index_texts(db: &MetadataDb, scope: RowScope, texts: &[&str]) {
+        use brain_metadata::LexicalAnalyzer;
+        use brain_planner::executor::ProcessLexicalAnalyzer;
+        let wtxn = db.write_txn().unwrap();
+        let key = brain_metadata::ensure_lexical_key(
+            &wtxn,
+            Some(&fixture_entity_keys()),
+            scope.namespace_id,
+            scope.space(),
+        )
+        .unwrap();
+        for (slot, text) in (1..).zip(texts) {
+            let mut terms = Vec::new();
+            ProcessLexicalAnalyzer.terms(text, &mut terms);
+            let digests: Vec<_> = terms.iter().map(|term| key.digest(term)).collect();
+            brain_metadata::insert_terms(&wtxn, MemoryId::from_raw(slot), &digests).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    #[test]
+    fn leading_words_most_memories_use_are_set_aside_before_resolving_in_any_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fixture_store(&dir);
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let open = EntityTypeId(0);
+        // Clinical notes, lease notes in Spanish, and sensor logs: "the" and
+        // "el" are each in half of the memories; every other word is rarer.
+        index_texts(
+            &db,
+            scope,
+            &[
+                "The patient reports chest pain since Tuesday.",
+                "The sensor in warehouse B read 37.5 C at 14:02.",
+                "El inquilino pagó la renta de marzo.",
+                "El contrato vence en abril.",
+            ],
+        );
+        let ids = put_named(
+            &db,
+            scope,
+            &[
+                (&["Patient"], open),
+                (&["inquilino"], open),
+                (&["Sensor T-12"], open),
+                (&["Maria Chen"], open),
+            ],
+        );
+        for (surface, expected) in [("the patient", ids[0]), ("El inquilino", ids[1])] {
+            let answer = resolve(&db, scope, surface, 0);
+            assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved, "{surface}");
+            assert_eq!(answer.resolved_entity, expected.to_bytes(), "{surface}");
+            assert_eq!(answer.tier, 2, "{surface}");
+        }
+        // The rest is only a short form: its entity is a candidate, not a match.
+        let answer = resolve(&db, scope, "the sensor", 0);
+        assert_eq!(answer.outcome, ResolutionOutcomeWire::Ambiguous);
+        assert_eq!(answer.candidate_ids, vec![ids[2].to_bytes()]);
+        // A rare or unseen leading word is part of the name: nothing is set aside.
+        for surface in ["John Chen", "pagó inquilino"] {
+            let answer = resolve(&db, scope, surface, 0);
+            assert_ne!(answer.outcome, ResolutionOutcomeWire::Resolved, "{surface}");
+        }
+        // A space without a lexical index sets nothing aside.
+        let other = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xCD; 16]);
+        put_named(&db, other, &[(&["Patient"], open)]);
+        assert_eq!(
+            resolve(&db, other, "the patient", 0).outcome,
+            ResolutionOutcomeWire::NotFound
+        );
     }
 }

@@ -367,6 +367,51 @@ fn a_summary_of_an_update_keeps_the_newer_source_value_current_and_uncontested()
     }
 }
 
+/// The memories `memory` is joined to by derived `FollowedBy` edges, as
+/// `(from, to)` pairs, in either direction.
+fn thread_links(db: &crate::MetadataDb, memory: MemoryId) -> Vec<(MemoryId, MemoryId)> {
+    use crate::tables::edge::{range_bounds, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
+    let read = db.read_txn().unwrap();
+    let anchor = NodeRef::Memory(memory);
+    let kind = EdgeKindRef::Builtin(brain_core::EdgeKind::FollowedBy);
+    let (low, high) = range_bounds(anchor, Some(kind));
+    let mut links = Vec::new();
+    for (incoming, table) in [(false, EDGES_TABLE), (true, EDGES_REVERSE_TABLE)] {
+        let edges = read.open_table(table).unwrap();
+        for entry in edges.range(low.as_slice()..=high.as_slice()).unwrap() {
+            let (key, _) = entry.unwrap();
+            let key = EdgeKey::decode(key.value()).unwrap();
+            if let (true, NodeRef::Memory(peer)) = (key.from == anchor, key.to) {
+                links.push(if incoming {
+                    (peer, memory)
+                } else {
+                    (memory, peer)
+                });
+            }
+        }
+    }
+    links
+}
+
+#[test]
+fn a_summary_is_never_a_member_of_its_sources_thread() {
+    for domain in &DOMAINS {
+        let settled = consolidate(domain, &domain.restated);
+        let db = &settled.db;
+        assert!(
+            thread_links(db, memory(3)).is_empty(),
+            "{}: the summary joins no thread",
+            domain.property
+        );
+        assert_eq!(
+            thread_links(db, memory(1)),
+            vec![(memory(1), memory(2))],
+            "{}: the sources keep their own succession",
+            domain.property
+        );
+    }
+}
+
 /// A summary derived from the earlier memory alone that states the later
 /// value: none of its sources stated that value, so it is no claim, and the
 /// cell keeps the standing its source claims decided.

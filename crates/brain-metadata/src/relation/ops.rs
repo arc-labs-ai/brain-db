@@ -384,6 +384,8 @@ pub fn relation_list_in_session(
     Ok(out)
 }
 
+/// The relations one traversal step may follow from `entity`: those of an
+/// admitted type whose qualification `qualified` follows.
 pub fn relation_list_for_expansion(
     rtxn: &ReadTransaction,
     scope: RowScope,
@@ -391,10 +393,11 @@ pub fn relation_list_for_expansion(
     filter: &RelationListFilter,
     outgoing: bool,
     type_filter: impl Fn(RelationTypeId) -> bool,
+    qualified: super::traversal::QualifiedEdges,
 ) -> Result<Vec<Relation>, RelationOpError> {
     list_directional(rtxn, scope, entity, filter, outgoing, |row| {
         type_filter(RelationTypeId::from(row.relation_type_id))
-            && Relation::is_default_traversable(row.polarity(), row.modality())
+            && qualified.follows(row.polarity(), row.modality(), row.valid_from_unix_nanos)
     })
 }
 

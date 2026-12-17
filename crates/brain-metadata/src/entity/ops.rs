@@ -1673,14 +1673,30 @@ pub fn entity_resolve_scored(
 pub enum ShortFormMatch {
     /// No live entity's name or alias extends the short form.
     None,
-    /// Exactly one live entity's name or alias extends it.
+    /// Exactly one live entity's name or alias extends it, and the short form
+    /// keeps a word of that name its spellings write as a name.
     Unique(EntityId),
-    /// Several do, in ascending id order; the short form names none of them.
-    Ambiguous(Vec<EntityId>),
+    /// The entities it may name, in ascending id order: several extend it,
+    /// or the one that does keeps only words its spellings write as common
+    /// words ("warehouse" of "warehouse B"). The short form names none of them
+    /// on its own.
+    Candidates(Vec<EntityId>),
 }
 
-/// The most entities an ambiguous short form lists.
+/// The most entities a short form lists as candidates.
 pub const SHORT_FORM_CANDIDATES_MAX: usize = 8;
+
+/// Whether a spelling writes `word` as a common word: in a script with
+/// letter case, every cased letter is lowercase and the word holds no digit.
+/// A capitalised word, an identifier with a digit, and a word of a script
+/// without case are not common words by this test.
+fn written_as_common_word(word: &str) -> bool {
+    word.chars().any(char::is_lowercase)
+        && !word.chars().any(char::is_numeric)
+        && word
+            .chars()
+            .all(|c| c.to_lowercase().eq(std::iter::once(c)))
+}
 
 /// Resolve a short form of a name — "Acme" for "Acme Corp", "Maria" for
 /// "Maria Chen" — among the live entities of `scope`, of `entity_type` or of
@@ -1694,6 +1710,11 @@ pub const SHORT_FORM_CANDIDATES_MAX: usize = 8;
 /// spelling whose trigrams cover the surface's. Merged entities count as their
 /// survivor. A surface naming one entity's spelling exactly is not a short
 /// form; callers resolve exact names first.
+///
+/// A short form names its one entity only when it keeps a word that no
+/// spelling it shortens writes as a common word (see
+/// [`written_as_common_word`]); a generic word alone leaves the entity a
+/// candidate.
 pub fn entity_resolve_short_form(
     rtxn: &ReadTransaction,
     keys: &dyn EntityKeys,
@@ -1708,10 +1729,22 @@ pub fn entity_resolve_short_form(
     if tokens.is_empty() {
         return Ok(ShortFormMatch::None);
     }
-    let extends = |spelling: &str| {
-        let spelling = normalize_name(spelling);
-        let theirs: HashSet<&str> = spelling.split_whitespace().collect();
-        tokens.len() < theirs.len() && tokens.iter().all(|token| theirs.contains(token))
+    // The folded words a spelling writes as common words, when the spelling
+    // extends the surface.
+    let extends = |spelling: &str| -> Option<HashSet<String>> {
+        let mut theirs = HashSet::new();
+        let mut common = HashSet::new();
+        for word in spelling.split_whitespace() {
+            let folded = normalize_name(word);
+            for token in folded.split_whitespace() {
+                if written_as_common_word(word) {
+                    common.insert(token.to_owned());
+                }
+                theirs.insert(token.to_owned());
+            }
+        }
+        (tokens.len() < theirs.len() && tokens.iter().all(|token| theirs.contains(*token)))
+            .then_some(common)
     };
     let type_ids = match entity_type {
         Some(id) => vec![id.raw()],
@@ -1719,6 +1752,7 @@ pub fn entity_resolve_short_form(
     };
     let mut scanned = HashSet::new();
     let mut matched = std::collections::BTreeSet::new();
+    let mut named = std::collections::BTreeSet::new();
     for tid in type_ids {
         for candidate in candidates_for_query(rtxn, scope, EntityTypeId::from(tid), &normalized)? {
             if !scanned.insert(candidate) {
@@ -1727,18 +1761,26 @@ pub fn entity_resolve_short_form(
             let Some(entity) = entity_get(rtxn, keys, candidate)? else {
                 continue;
             };
-            let named = entity
+            let mut common: Option<HashSet<String>> = None;
+            for spelling in entity
                 .canonical_name
                 .as_deref()
                 .into_iter()
                 .chain(entity.aliases.iter().map(String::as_str))
-                .any(extends);
-            if !named {
-                continue;
+            {
+                if let Some(words) = extends(spelling) {
+                    common.get_or_insert_with(HashSet::new).extend(words);
+                }
             }
+            let Some(common) = common else {
+                continue;
+            };
             match resolve_survivor(rtxn, keys, candidate) {
                 Ok(survivor) => {
                     matched.insert(survivor);
+                    if tokens.iter().any(|token| !common.contains(*token)) {
+                        named.insert(survivor);
+                    }
                 }
                 Err(EntityOpError::NotFound(_) | EntityOpError::Tombstoned(_)) => {}
                 Err(error) => return Err(error),
@@ -1747,8 +1789,8 @@ pub fn entity_resolve_short_form(
     }
     Ok(match matched.len() {
         0 => ShortFormMatch::None,
-        1 => ShortFormMatch::Unique(*matched.first().expect("one match")),
-        _ => ShortFormMatch::Ambiguous(
+        1 if named.len() == 1 => ShortFormMatch::Unique(*matched.first().expect("one match")),
+        _ => ShortFormMatch::Candidates(
             matched
                 .into_iter()
                 .take(SHORT_FORM_CANDIDATES_MAX)

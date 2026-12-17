@@ -374,6 +374,109 @@ fn occurrences_of_one_subject_follow_each_other_in_time_order_in_each_domain() {
     }
 }
 
+/// One subject's dated events in different words, per domain: `(label,
+/// subject, [(text, surface, object, timestamp); 2])`. No two events share a
+/// predicate or an object, so only the subject's timeline joins them.
+type Timeline = (
+    &'static str,
+    &'static str,
+    [(&'static str, &'static str, &'static str, &'static str); 2],
+);
+
+const TIMELINES: [Timeline; 3] = [
+    (
+        "person",
+        "Priya",
+        [
+            (
+                "At 2023-05-01T10:20:00Z Priya rolled back to v3.8.1.",
+                "rolled back",
+                "v3.8.1",
+                "2023-05-01T10:20:00Z",
+            ),
+            (
+                "At 2023-05-03T09:00:00Z Priya fixed the connection-pool leak.",
+                "fixed",
+                "the connection-pool leak",
+                "2023-05-03T09:00:00Z",
+            ),
+        ],
+    ),
+    (
+        "person",
+        "Ravi Kumar",
+        [
+            (
+                "At 2023-02-01T08:00:00Z Ravi Kumar started amlodipine.",
+                "started",
+                "amlodipine",
+                "2023-02-01T08:00:00Z",
+            ),
+            (
+                "At 2023-02-15T08:00:00Z Ravi Kumar skipped two doses.",
+                "skipped",
+                "two doses",
+                "2023-02-15T08:00:00Z",
+            ),
+        ],
+    ),
+    (
+        "thing",
+        "container MSCU-7",
+        [
+            (
+                "On 2023-07-01T00:00:00Z container MSCU-7 left Singapore.",
+                "left",
+                "Singapore",
+                "2023-07-01T00:00:00Z",
+            ),
+            (
+                "On 2023-07-20T00:00:00Z container MSCU-7 cleared customs.",
+                "cleared",
+                "customs",
+                "2023-07-20T00:00:00Z",
+            ),
+        ],
+    ),
+];
+
+#[test]
+fn events_of_one_subject_in_different_words_continue_its_thread_in_each_domain() {
+    for (label, subject, events) in TIMELINES {
+        let (_dir, db, _) = fixture();
+        let vocabulary = vocabulary(&db);
+        // The later event arrives first.
+        for (slot, (text, surface, object, at)) in [(1, events[1]), (2, events[0])] {
+            publish(
+                &db,
+                &vocabulary,
+                memory(slot),
+                10 + slot,
+                |input| {
+                    input.candidate_with_timestamp(
+                        AssertionKind::Event,
+                        surface,
+                        &[subject, object],
+                        Some(at),
+                    )
+                },
+                text,
+                &[(subject, label)],
+            );
+        }
+        let (earlier, later) = (memory(2), memory(1));
+        assert_eq!(
+            linked(&db, earlier, EdgeKind::FollowedBy),
+            [later],
+            "{subject}"
+        );
+        assert!(
+            linked(&db, later, EdgeKind::FollowedBy).is_empty(),
+            "{subject}"
+        );
+    }
+}
+
 /// Two memories relating the same two entities in different words, per
 /// domain: `(labels, names, [(text, surface)])`.
 /// `((subject label, object label), (subject, object), [(text, surface); 2])`.

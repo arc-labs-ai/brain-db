@@ -234,8 +234,8 @@ pub use tables::{
 pub use relation::filter::RelationFilter;
 pub use relation::qnames::RelationTypeQnames;
 pub use relation::traversal::{
-    traverse, StepDirection, TraversalConfig, TraversalDirection, TraversalOutcome, TraversalPath,
-    TraversalStep, DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, MAX_DEPTH, MAX_NODES,
+    traverse, QualifiedEdges, StepDirection, TraversalConfig, TraversalDirection, TraversalOutcome,
+    TraversalPath, TraversalStep, DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, MAX_DEPTH, MAX_NODES,
 };
 pub use relation::types::{
     relation_type_embedding_get, relation_type_embedding_put, relation_type_get,

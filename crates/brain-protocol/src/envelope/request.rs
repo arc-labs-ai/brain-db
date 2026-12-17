@@ -1466,6 +1466,7 @@ mod tests {
             labels: Vec::new(),
             validity: crate::ValidityFilterWire::Any,
             include_superseded: false,
+            include_qualified: false,
             act_as: Some(selector.clone()),
         });
         assert_eq!(act_as_of(&relation_traverse), Some(&selector));

@@ -358,9 +358,9 @@ impl NativeSpaceRead {
             SpaceRead::RelationListTo(request) => {
                 ResponseBody::RelationListTo(relation_list_to_in(txn, scope, keys, request)?)
             }
-            SpaceRead::RelationTraverse(request) => {
-                ResponseBody::RelationTraverse(relation_traverse_in(txn, scope, keys, request)?)
-            }
+            SpaceRead::RelationTraverse(request) => ResponseBody::RelationTraverse(
+                relation_traverse_in(txn, scope, keys, request, crate::clock::now_unix_nanos())?,
+            ),
             SpaceRead::SessionGet(session) => {
                 if generation.space() != scope.space() {
                     return Err(OpError::NamespaceStorageUnavailable {

@@ -279,6 +279,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "max_nodes",
             "validity",
             "include_superseded",
+            "include_qualified",
         ],
     ),
     ("ReceiptLookupRequest", &["by"]),
