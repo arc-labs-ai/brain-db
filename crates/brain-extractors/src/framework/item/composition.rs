@@ -26,7 +26,11 @@ use brain_core::time::Span;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{fact_quantity, fact_time::FactTime, quote_locator::QuoteLocator};
+use super::{
+    fact_quantity,
+    fact_time::FactTime,
+    quote_locator::{QuoteLocator, SharedRoleQuotes},
+};
 use crate::framework::{
     assertion_stages::{ComposeInput, StageOutput},
     fact_validation::{fact_path, ValidationPath},
@@ -600,14 +604,20 @@ struct Evidence<'a, 'b> {
     locator: &'b QuoteLocator<'a>,
     scopes: [Span; 3],
     diagnostics: &'b mut Vec<(AdmissionDiagnosticKind, FactFieldPath)>,
+    shared: SharedRoleQuotes,
 }
 
 impl Evidence<'_, '_> {
     fn locate(&mut self, text: &str, path: FactFieldPath) -> Result<Span, ComposeRefusal> {
-        let found = self
-            .locator
-            .locate(text, &self.scopes)
-            .map_err(|reason| path.refuse(reason))?;
+        let found = match self.locator.locate(text, &self.scopes) {
+            Err(ComposeReason::QuoteAmbiguous) => {
+                return self
+                    .shared
+                    .next_occurrence(self.locator, text, self.scopes[0])
+                    .ok_or_else(|| path.refuse(ComposeReason::QuoteAmbiguous));
+            }
+            located => located.map_err(|reason| path.refuse(reason))?,
+        };
         if found.normalized() {
             self.diagnostics
                 .push((AdmissionDiagnosticKind::QuoteNormalized, path));
@@ -689,6 +699,7 @@ impl Fact {
             locator,
             scopes: [span, scope, full],
             diagnostics,
+            shared: SharedRoleQuotes::default(),
         };
 
         let surface = locator
@@ -871,6 +882,16 @@ impl Fact {
             .filter(|role| matches!(role.surface, Surface::Quote(_)))
             .map(|role| role.role.clone())
             .collect();
+        evidence.shared = SharedRoleQuotes::new(
+            self.roles
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !paired_values.contains(index))
+                .filter_map(|(_, role)| match &role.surface {
+                    Surface::Quote(quote) => Some(quote.as_ref()),
+                    Surface::Value(_) => None,
+                }),
+        );
         for (
             index,
             Role {

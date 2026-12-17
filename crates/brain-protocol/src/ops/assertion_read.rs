@@ -985,6 +985,7 @@ enum ComposeReasonCodec {
     InvalidReference,
     DuplicateIdentity,
     NounPhraseDecomposition,
+    UnsourcedDenial,
 }
 
 #[derive(Serialize, Deserialize)]

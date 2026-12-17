@@ -1,4 +1,4 @@
-use std::{cell::OnceCell, ops::Range};
+use std::{cell::OnceCell, collections::HashMap, ops::Range};
 
 use brain_core::{nodes::assertion_derivation::ComposeReason, time::Span};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
@@ -73,6 +73,59 @@ impl<'a> QuoteLocator<'a> {
             }
         }
         Err(ComposeReason::QuoteNotFound)
+    }
+}
+
+/// Quotes that several roles of one fact cite. When `k` roles cite one quote
+/// and the fact's own words hold it exactly `k` times, the roles take the
+/// occurrences in role order ("Georgia moved to Georgia": subject, then
+/// destination); any other count stays ambiguous.
+#[derive(Default)]
+pub struct SharedRoleQuotes {
+    quotes: HashMap<Box<str>, RoleShare>,
+}
+
+#[derive(Default)]
+struct RoleShare {
+    roles: usize,
+    taken: usize,
+}
+
+impl SharedRoleQuotes {
+    /// The quotes cited by more than one of `role_quotes`, one entry per citing role.
+    pub fn new<'q>(role_quotes: impl IntoIterator<Item = &'q str>) -> Self {
+        let mut quotes: HashMap<Box<str>, RoleShare> = HashMap::new();
+        for quote in role_quotes {
+            quotes.entry(quote.into()).or_default().roles += 1;
+        }
+        quotes.retain(|_, share| share.roles > 1);
+        Self { quotes }
+    }
+
+    /// The next role's occurrence of `quote` inside `fact`, or `None` when the
+    /// quote is not shared or its occurrences do not match its roles one to one.
+    pub fn next_occurrence(
+        &mut self,
+        locator: &QuoteLocator<'_>,
+        quote: &str,
+        fact: Span,
+    ) -> Option<Span> {
+        let share = self.quotes.get_mut(quote)?;
+        if share.taken >= share.roles {
+            return None;
+        }
+        let text = fact.slice(locator.source).ok()?;
+        let offset = fact.start() as usize;
+        let mut found = occurrences(text, quote);
+        let hit = found.by_ref().nth(share.taken)?;
+        if share.taken + 1 + found.count() != share.roles {
+            return None;
+        }
+        let start = u32::try_from(hit.start + offset).ok()?;
+        let end = u32::try_from(hit.end + offset).ok()?;
+        let span = Span::new(start, end).ok()?;
+        share.taken += 1;
+        Some(span)
     }
 }
 
@@ -172,6 +225,44 @@ mod tests {
             locator.locate("aa", &[Span::new(0, 3).unwrap()]),
             Err(ComposeReason::QuoteAmbiguous)
         ));
+    }
+
+    #[test]
+    fn roles_sharing_a_quote_take_its_occurrences_in_role_order() {
+        // Travel, clinical and logistics wording; the fact scope holds each quote once per role.
+        for (text, quote) in [
+            ("Georgia moved to Georgia.", "Georgia"),
+            ("Dr. Reyes referred the patient to Dr. Reyes.", "Dr. Reyes"),
+            ("Depot 4 shipped the pallets back to Depot 4.", "Depot 4"),
+        ] {
+            let locator = QuoteLocator::new(text);
+            let fact = Span::new(0, text.len() as u32).unwrap();
+            let mut shared = SharedRoleQuotes::new([quote, quote]);
+            let first = shared.next_occurrence(&locator, quote, fact).unwrap();
+            let second = shared.next_occurrence(&locator, quote, fact).unwrap();
+            assert_eq!(first.start() as usize, text.find(quote).unwrap(), "{text}");
+            assert_eq!(
+                second.start() as usize,
+                text.rfind(quote).unwrap(),
+                "{text}"
+            );
+            assert_eq!(
+                shared.next_occurrence(&locator, quote, fact),
+                None,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shared_quote_whose_occurrences_differ_from_its_roles_stays_ambiguous() {
+        let text = "Ana met Ana and Ana.";
+        let locator = QuoteLocator::new(text);
+        let fact = Span::new(0, text.len() as u32).unwrap();
+        let mut two_roles = SharedRoleQuotes::new(["Ana", "Ana"]);
+        assert_eq!(two_roles.next_occurrence(&locator, "Ana", fact), None);
+        let mut one_role = SharedRoleQuotes::new(["Ana", "Leah"]);
+        assert_eq!(one_role.next_occurrence(&locator, "Ana", fact), None);
     }
 
     #[test]

@@ -191,6 +191,7 @@ pub struct FixtureExtraction<'a> {
     ingested_at: u64,
     symmetric: bool,
     modality: Modality,
+    polarity: Polarity,
 }
 
 impl<'a> FixtureExtraction<'a> {
@@ -219,7 +220,13 @@ impl<'a> FixtureExtraction<'a> {
             resolved_subject: None,
             symmetric: false,
             modality: Modality::Actual,
+            polarity: Polarity::Positive,
         }
+    }
+
+    /// Every candidate pushed from now on states its fact with `polarity`.
+    pub fn with_polarity(&mut self, polarity: Polarity) {
+        self.polarity = polarity;
     }
 
     /// Every candidate pushed from now on states its fact with `modality`.
@@ -400,7 +407,7 @@ impl<'a> FixtureExtraction<'a> {
             roles,
             circumstances,
             property,
-            (Polarity::Positive, Vec::new()),
+            (self.polarity, Vec::new()),
         );
     }
 
@@ -449,7 +456,7 @@ impl<'a> FixtureExtraction<'a> {
             roles,
             Vec::new(),
             None,
-            (Polarity::Positive, Vec::new()),
+            (self.polarity, Vec::new()),
         );
     }
 
@@ -504,11 +511,21 @@ impl<'a> FixtureExtraction<'a> {
     }
 
     pub fn prepare(self, db: &crate::MetadataDb, memory: MemoryId, at: u64) -> SpaceDerivation {
+        self.prepare_with_rows(db, memory, at).0
+    }
+
+    /// [`Self::prepare`], with the assertion set and receipt it admitted.
+    pub fn prepare_with_rows(
+        self,
+        db: &crate::MetadataDb,
+        memory: MemoryId,
+        at: u64,
+    ) -> (SpaceDerivation, AssertionSetRows) {
         let txn = db.statement_write_txn().unwrap();
         self.seed_source(&txn, memory);
-        let (record, _) = self.record(&txn, memory, 1, at);
+        let recorded = self.record(&txn, memory, 1, at);
         txn.commit().unwrap();
-        record
+        recorded
     }
 
     fn seed_source(&self, txn: &StatementWriteTransaction, memory_id: MemoryId) {

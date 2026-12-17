@@ -1144,7 +1144,12 @@ arguments, so the text gives it no predicate of its own, unless two of its quote
 arguments do not overlap and each contains a span detected in an entity label group
 (two distinct named referents); its path is the fact's `quote`. A fact that does join two
 named referents is admitted only as their association (see the data model's assertion
-`nested` and association rules), never with the relation compose proposed for it. A rejected compose outcome
+`nested` and association rules), never with the relation compose proposed for it.
+`unsourced_denial` refuses a fact of a `Consolidated` memory that has negative polarity
+when no statement its source memories projected denies any of its values (letters and
+digits compared in order, as restatement compares values): a summary that narrates a
+change over time never denies the earlier value. Its path is the fact's `polarity`.
+A rejected compose outcome
 has the shape `{"rejected": {"reason": "quote_not_found", "path": "facts[1].quote"}}`.
 The fact index and any array indexes are zero-based within the compose
 response. Paths use schema field names, including forms such as

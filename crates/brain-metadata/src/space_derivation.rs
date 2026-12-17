@@ -4541,7 +4541,7 @@ struct OwnerAdmission<'a> {
     known: RefCell<HashMap<String, Option<KnownEntity>>>,
     /// For a derived memory, the entities its sources bound: it refers to
     /// these alone and creates none.
-    restating: Option<HashSet<EntityId>>,
+    restating: Option<restatement::RestatedEntities>,
     error: Cell<Option<SpaceDerivationError>>,
 }
 
@@ -4686,12 +4686,30 @@ impl AdmissionResolver for OwnerAdmission<'_> {
         })
     }
 
+    /// The entity `spelling` names. A derived memory names only an entity
+    /// its sources bound: by a name or alias of the space, else by the words
+    /// of one bound entity's name in order ("T-12" → "Sensor T-12").
     fn known_entity(&self, spelling: &str) -> Option<ResolvedEntity> {
-        let known = self.known_spelling(spelling)?;
-        self.restating
-            .as_ref()
-            .is_none_or(|bound| bound.contains(&known.id))
-            .then_some(known)
+        let Some(bound) = &self.restating else {
+            return self.known_spelling(spelling);
+        };
+        if let Some(known) = self
+            .known_spelling(spelling)
+            .filter(|known| bound.contains(known.id))
+        {
+            return Some(known);
+        }
+        self.subject?;
+        match bound.by_words(self.txn, self.keys, spelling) {
+            Ok(found) => found.map(|(id, entity_type)| ResolvedEntity {
+                id,
+                declared_type: (entity_type != OPEN_ASSERTION_ENTITY_TYPE).then_some(entity_type),
+            }),
+            Err(error) => {
+                self.error.set(Some(error));
+                None
+            }
+        }
     }
 }
 
@@ -4818,7 +4836,7 @@ impl OwnerAdmission<'_> {
             Ok(AssertionEntityResolution::Existing(id)) => self
                 .restating
                 .as_ref()
-                .is_none_or(|bound| bound.contains(&id))
+                .is_none_or(|bound| bound.contains(id))
                 .then_some(id),
             Ok(AssertionEntityResolution::Unresolved) => None,
             Ok(AssertionEntityResolution::Vacant { .. })
@@ -4898,6 +4916,20 @@ fn link_author(parent: u32, author: Option<CandidateRef>) -> u32 {
     }
 }
 
+/// Whether `assertion`, a fact of a derived memory, denies values none of
+/// which a source statement denies. A fact denying no value is not judged.
+fn denies_unsourced(
+    claims: &restatement::SourceClaims,
+    assertion: &brain_core::nodes::Assertion,
+    text: &str,
+) -> bool {
+    if assertion.polarity() != brain_core::nodes::Polarity::Negative {
+        return false;
+    }
+    let values = assertion_projection::value_forms(assertion, text);
+    !values.is_empty() && !claims.denies_any(&values)
+}
+
 impl SpaceDerivation {
     /// Prepare the canonical rows and resolved effects against the owner's pinned vocabulary.
     pub fn prepare_assertions(
@@ -4926,6 +4958,8 @@ impl SpaceDerivation {
             return Err(OwnerRefusal::StaleSchemaGeneration.into());
         }
         check_active_schema(txn, input.schema().schema_generation_id())?;
+        let source_claims =
+            restatement::SourceClaims::load(txn, scope, input.key().memory_id(), &source)?;
         let mut resolver = OwnerAdmission {
             txn,
             keys,
@@ -4937,13 +4971,9 @@ impl SpaceDerivation {
             creations: RefCell::default(),
             names: RefCell::default(),
             known: RefCell::default(),
-            restating: restatement::SourceClaims::load(
-                txn,
-                scope,
-                input.key().memory_id(),
-                &source,
-            )?
-            .map(|claims| claims.entities()),
+            restating: source_claims
+                .as_ref()
+                .map(restatement::SourceClaims::entities),
             error: Cell::default(),
         };
         let labels = input.schema().detection_labels();
@@ -4973,7 +5003,7 @@ impl SpaceDerivation {
         let mut diagnostics = Vec::new();
         let mut repaired = BTreeMap::new();
         let mut link_diagnostics = Vec::new();
-        let mut noun_phrase_refusals = Vec::new();
+        let mut admission_refusals = Vec::new();
         for row in candidates {
             let CandidateOutcome::Decoded(candidate) = &row.outcome else {
                 continue;
@@ -4988,7 +5018,7 @@ impl SpaceDerivation {
                     .map_err(|_| {
                         OwnerRefusal::from(DerivationError::AssertionMembership(row.ordinal))
                     })?;
-                noun_phrase_refusals.push((
+                admission_refusals.push((
                     row.ordinal,
                     ComposeRefusal::new(ComposeReason::NounPhraseDecomposition, path),
                 ));
@@ -5009,6 +5039,21 @@ impl SpaceDerivation {
                 repaired.entry(row.ordinal).or_insert(copy)
             };
             match bindings.bind_candidate(row.ordinal, candidate) {
+                Ok(candidate)
+                    if source_claims.as_ref().is_some_and(|claims| {
+                        denies_unsourced(claims, candidate.assertion(), input.text())
+                    }) =>
+                {
+                    let path = FactFieldPath::new(row.ordinal - 1, &[])
+                        .and_then(|path| path.child(FactPathSegment::Field(FactField::Polarity)))
+                        .map_err(|_| {
+                            OwnerRefusal::from(DerivationError::AssertionMembership(row.ordinal))
+                        })?;
+                    admission_refusals.push((
+                        row.ordinal,
+                        ComposeRefusal::new(ComposeReason::UnsourcedDenial, path),
+                    ));
+                }
                 Ok(candidate) => {
                     link_diagnostics.extend(repair_diagnostics);
                     if candidate.assertion().id() != row.ordinal {
@@ -5182,7 +5227,7 @@ impl SpaceDerivation {
         let receipt = receipts::complete_admission(
             input.findings(),
             input.composed(),
-            &noun_phrase_refusals,
+            &admission_refusals,
             outcomes,
             downgrades,
             diagnostics,

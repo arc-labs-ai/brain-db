@@ -21,6 +21,8 @@ use brain_core::{
 use brain_storage::wal::payload::MAX_DERIVATION_RECORD_BYTES;
 use serde::{Deserialize, Serialize};
 
+mod possessor;
+
 use super::admission_bind::{BoundCandidate, ResolvedAlias};
 use crate::assertion_ports::{
     prepare_effects, AdmissionInput, OwnerRefusal, PreparedAssertionEffects,
@@ -323,6 +325,10 @@ fn project_predicate(
 /// [`subject_entity`] names) and a labelled `related_to` edge to every entity
 /// link of that subject.
 ///
+/// A fact that only names its subject by an unnamed possessor and a relational
+/// noun ("my sister Leah", "Tomás is my uncle") projects no statement: the
+/// possessor is no value of the subject.
+///
 /// The statement's value is what the fact states its subject arrives at or
 /// holds ([`stated_value`]); a fact that states none gives the time it cites
 /// ("the standup is at 9:30", "Mia called yesterday"), and a fact citing no
@@ -348,6 +354,13 @@ fn project_open(
     } else {
         ProjectedPredicate::Open
     };
+    if possessor::names_subject_by_possessor(assertion, text) {
+        tracing::debug!(
+            ordinal = assertion.id(),
+            "a possessor phrase names the subject: no statement"
+        );
+        return Ok((None, edges));
+    }
     let statement = stated_value(assertion, subject, text, property)
         .or_else(|| cited_time(assertion))
         .map(|object| StatementEffect {
@@ -511,6 +524,34 @@ pub fn value_is_cited_time(assertion: &Assertion, object: &StatementObject) -> b
     time.value()
         .is_some_and(|cited| canonical_time(cited) == *value)
         || time.text().is_some_and(|cited| cited == value)
+}
+
+/// Every form in which a statement could carry a value the fact states, from
+/// each filler other than its subject: an entity as itself, a literal as its
+/// text, an amount as its cited words and its canonical amount and unit, a
+/// time as its value and its cited words. A derived memory's denial is
+/// matched against its sources' denials by these forms.
+pub fn value_forms(assertion: &Assertion, text: &str) -> Vec<StatementObject> {
+    let mut forms = Vec::new();
+    for (slot, filler) in fillers(assertion) {
+        if slot == StructuralSlot::Subject {
+            continue;
+        }
+        match &filler.value {
+            Value::Quantity(quantity) => {
+                forms.push(quantity_text(quantity));
+                forms.extend(statement_object(filler, text));
+            }
+            Value::Time(time) => forms.extend(
+                time.value()
+                    .into_iter()
+                    .chain(time.text())
+                    .map(|value| StatementObject::Value(StatementValue::Text(value.to_owned()))),
+            ),
+            _ => forms.extend(statement_object(filler, text)),
+        }
+    }
+    forms
 }
 
 /// A quantity as the text a reader compares values by: the canonical decimal
@@ -941,5 +982,134 @@ mod tests {
         ] {
             assert_eq!(canonical_time(written), canonical, "{written}");
         }
+    }
+
+    /// An open fact citing `quote` of `text` whose sense cites the word `noun`.
+    fn relational(text: &str, quote: &str, noun: &str, roles: Vec<Role>) -> Assertion {
+        Assertion::new(
+            brain_core::nodes::AssertionParts {
+                id: 1,
+                text: quote.into(),
+                span: span(text, quote),
+                kind: AssertionKind::State,
+                predicate: Some(
+                    AssertionPredicate::new(
+                        noun.into(),
+                        "relation".into(),
+                        Some(noun.into()),
+                        Some(span(text, noun)),
+                        "und".into(),
+                        PredicateResolution::Open,
+                        text,
+                    )
+                    .unwrap(),
+                ),
+                roles,
+                circumstances: Vec::new(),
+                polarity: Polarity::Positive,
+                modality: Modality::Actual,
+                recurrence: Recurrence::Single,
+                property: None,
+                attribution: Vec::new(),
+                links: Vec::new(),
+                nested: false,
+                schema_generation: SchemaGenerationId::from_bytes([3; 32]),
+                fallback: Fallback::Open,
+            },
+            text,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_unnamed_possessor_of_a_named_subject_is_no_value_of_it() {
+        // Family chat, HR note, French clinical note and Italian chat, in both clause orders.
+        for (text, phrase, possessor, noun, name) in [
+            (
+                "My sister Leah moved to Denver.",
+                "My sister Leah",
+                "My",
+                "sister",
+                "Leah",
+            ),
+            (
+                "Our new hire Kofi Mensah starts Monday.",
+                "Our new hire Kofi Mensah",
+                "Our",
+                "hire",
+                "Kofi Mensah",
+            ),
+            (
+                "Son kinésithérapeute, Julien, le voit.",
+                "Son kinésithérapeute, Julien",
+                "Son",
+                "kinésithérapeute",
+                "Julien",
+            ),
+            (
+                "Tomás is my uncle.",
+                "Tomás is my uncle.",
+                "my",
+                "uncle",
+                "Tomás",
+            ),
+            (
+                "Giulia è mia sorella.",
+                "Giulia è mia sorella",
+                "mia",
+                "sorella",
+                "Giulia",
+            ),
+        ] {
+            let possessed = relational(
+                text,
+                phrase,
+                noun,
+                vec![
+                    Role::Subject(entity(text, name, SUBJECT)),
+                    Role::Object(literal(text, possessor)),
+                ],
+            );
+            assert_eq!(value(&possessed, text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_clause_that_opens_with_its_value_keeps_it() {
+        // Household, fleet and ward: the value opens the clause but is no possessor.
+        for (text, object, sense, name) in [
+            ("Two dogs live with Leah", "Two dogs", "live", "Leah"),
+            ("Dogs live with Leah", "Dogs", "live", "Leah"),
+            ("Two trucks serve Depot 4", "Two trucks", "serve", "Depot 4"),
+            (
+                "Nurses staff the ward of Dr. Reyes",
+                "Nurses",
+                "staff",
+                "Dr. Reyes",
+            ),
+        ] {
+            let lives = relational(
+                text,
+                text,
+                sense,
+                vec![
+                    Role::Subject(entity(text, name, SUBJECT)),
+                    Role::Object(literal(text, object)),
+                ],
+            );
+            assert_eq!(value(&lives, text), text_value(object), "{text}");
+        }
+        // A copular clause with more than one word before its noun keeps its value.
+        let text = "Tomás is my favourite old uncle";
+        let described = relational(
+            text,
+            text,
+            "uncle",
+            vec![
+                Role::Subject(entity(text, "Tomás", SUBJECT)),
+                Role::Object(literal(text, "my")),
+            ],
+        );
+        assert_eq!(value(&described, text), text_value("my"));
     }
 }

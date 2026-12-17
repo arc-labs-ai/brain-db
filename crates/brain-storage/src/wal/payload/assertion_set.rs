@@ -739,6 +739,7 @@ fn write_compose_reason(out: &mut Writer, reason: ComposeReason) -> CodecResult<
         ComposeReason::InvalidSource => 12,
         ComposeReason::InvalidSchema => 13,
         ComposeReason::NounPhraseDecomposition => 14,
+        ComposeReason::UnsourcedDenial => 15,
     };
     out.byte(tag)
 }
@@ -760,6 +761,7 @@ fn read_compose_reason(r: &mut Reader<'_>) -> CodecResult<ComposeReason> {
         12 => ComposeReason::InvalidSource,
         13 => ComposeReason::InvalidSchema,
         14 => ComposeReason::NounPhraseDecomposition,
+        15 => ComposeReason::UnsourcedDenial,
         tag => {
             return Err(AssertionSetCodecError::Tag {
                 section: "compose reason",
@@ -1546,6 +1548,7 @@ mod tests {
             ComposeReason::InvalidSource,
             ComposeReason::InvalidSchema,
             ComposeReason::NounPhraseDecomposition,
+            ComposeReason::UnsourcedDenial,
         ];
         for (tag, reason) in reasons.into_iter().enumerate() {
             let mut out = Writer {

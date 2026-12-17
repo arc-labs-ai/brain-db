@@ -696,6 +696,11 @@ pub enum ComposeReason {
     DuplicateIdentity,
     #[error("fact restates part of another fact's argument without a predicate of its own")]
     NounPhraseDecomposition,
+    /// A derived memory denies values none of its sources deny: a summary
+    /// narrating "the rent was lowered from $1,900 to $1,750" may not deny
+    /// $1,900, which held until the change.
+    #[error("derived fact denies a value no source denies")]
+    UnsourcedDenial,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
