@@ -15,6 +15,7 @@ use std::num::NonZeroU64;
 use brain_core::{NamespaceId, SpaceId};
 use brain_index::tantivy_shard::tokenizer::{lexical_query_terms, lexical_terms};
 use brain_index::{LexicalGenerationIdentity, LexicalRetriever, SpaceAddress};
+use brain_metadata::tables::lexical_postings::term_tells_apart;
 
 use super::super::postings::cue_term_postings;
 use super::{GenerationKeyError, RecallResult, SubjectDataKeys, SubjectId};
@@ -151,10 +152,8 @@ impl WeightedCue {
 enum Spread {
     /// No memory holds it.
     Absent,
-    /// Some memories hold it, fewer than half: the Robertson–Spärck Jones
-    /// relevance weight `ln((N − n + 0.5) / (n + 0.5))` is positive.
-    /// Robertson and Zaragoza, "The Probabilistic Relevance Framework: BM25
-    /// and Beyond", <https://doi.org/10.1561/1500000019>.
+    /// Some memories hold it, fewer than half: its Robertson–Spärck Jones
+    /// relevance weight is positive ([`term_tells_apart`]).
     TellsApart,
     /// Half the memories or more hold it: it is at least as likely in a
     /// memory that does not answer as in one that does.
@@ -165,10 +164,10 @@ impl Spread {
     fn of(held: u64, memories: u64) -> Self {
         if held == 0 {
             Self::Absent
-        } else if held.saturating_mul(2) >= memories {
-            Self::Common
-        } else {
+        } else if term_tells_apart(held, memories) {
             Self::TellsApart
+        } else {
+            Self::Common
         }
     }
 }

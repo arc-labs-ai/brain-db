@@ -747,6 +747,17 @@ fn update_token_total(
     Ok(())
 }
 
+/// Whether a term held by `holders` of `documents` documents tells them
+/// apart: some documents hold it, fewer than half. This is where the
+/// Robertson–Spärck Jones relevance weight `ln((N − n + 0.5) / (n + 0.5))` is
+/// positive; a term in half the documents or more is at least as likely in a
+/// document that does not answer as in one that does. Robertson and Zaragoza,
+/// "The Probabilistic Relevance Framework: BM25 and Beyond",
+/// <https://doi.org/10.1561/1500000019>.
+pub const fn term_tells_apart(holders: u64, documents: u64) -> bool {
+    holders > 0 && holders.saturating_mul(2) < documents
+}
+
 /// The corpus statistics visible to one records snapshot.
 #[derive(Clone, Copy)]
 pub struct CorpusStats {
@@ -786,6 +797,12 @@ impl CorpusStats {
             .and_then(|count| count.checked_add(u64::from(new.unwrap_or(0))))
             .ok_or(LexicalPostingsError::CorpusStats)?;
         Ok(Self { documents, tokens })
+    }
+
+    /// Whether a term held by `frequency` of these documents tells them apart
+    /// ([`term_tells_apart`]).
+    pub const fn discriminates(self, frequency: u64) -> bool {
+        term_tells_apart(frequency, self.documents)
     }
 
     /// Lucene's non-negative BM25 inverse document frequency.
@@ -1286,6 +1303,23 @@ mod tests {
             .unwrap()
             .next()
             .is_none()
+    }
+
+    #[test]
+    fn a_term_in_half_the_memories_or_more_never_tells_them_apart() {
+        let stats = |documents| CorpusStats {
+            documents,
+            tokens: documents,
+        };
+        assert!(stats(16).discriminates(1));
+        assert!(stats(16).discriminates(7));
+        assert!(!stats(16).discriminates(8));
+        assert!(!stats(16).discriminates(16));
+        assert!(!stats(16).discriminates(0));
+        assert!(!stats(1).discriminates(1));
+        assert!(!stats(2).discriminates(1));
+        assert!(stats(3).discriminates(1));
+        assert!(!stats(u64::MAX).discriminates(u64::MAX / 2 + 1));
     }
 
     #[test]
