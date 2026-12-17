@@ -245,6 +245,8 @@ fn project_row<'a>(
         Some(PredicateResolution::Open) => project_open(assertion, input.text())?,
         None => (None, Vec::new()),
     };
+    // Only a fact the source asserts as holding files a statement.
+    let statement = statement.filter(|_| assertion.modality().is_asserted());
     let reference_unix_nanos = input
         .reference_time_for(assertion.span())
         .and_then(|reference| match reference.at().value() {

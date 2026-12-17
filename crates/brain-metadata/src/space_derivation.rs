@@ -4328,7 +4328,9 @@ impl LabelledEdges {
                             normalize_name(stated_sense.base_form()),
                             normalize_name(stated_sense.definition()),
                         ),
-                        association: stated_sense.is_association(),
+                        association: stated_sense.is_association()
+                            || normalize_name(stated_sense.base_form())
+                                == normalize_name(association.base_form()),
                         canonical: predicate,
                         symmetric,
                         qualification: RelationQualification {

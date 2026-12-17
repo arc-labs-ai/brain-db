@@ -24,8 +24,13 @@ struct Referent {
 /// its quote that spells the name (taking that referent's label), else the
 /// source identity of that name, else stays the named referent. Every other
 /// referent inside the fact's evidence is kept as a `referent` qualifier,
-/// within the composed role budget `limit`. Every spelling of one referent
-/// then takes that referent's canonical name and kind ([`super::identity`]).
+/// within the composed role budget `limit`; a detected span heading a quoted
+/// description the composer left unnamed, holding no other referent ("The
+/// deploy freeze", not "Aspirin plus metformin"), is kept without the
+/// detector's kind, so identity weighs its name evidence
+/// ([`super::identity`]). Every identifier no fact cites joins the memory's
+/// mentions ([`super::floor`]). Every spelling of one referent then takes
+/// that referent's canonical name and kind ([`super::identity`]).
 pub fn bind(
     input: &ComposeInput<'_>,
     findings: &DetectedSpans,
@@ -134,6 +139,7 @@ pub fn bind(
             step.agent = CandidateAttributionAgent::Entity(referents[index].reference);
         }
         let mut embedded = Vec::new();
+        let mut unnamed_heads = HashSet::new();
         let entity = |referent: &Referent, alias: Option<&str>| {
             let proposed_type =
                 referent
@@ -332,6 +338,15 @@ pub fn bind(
                 }
                 _ => None,
             });
+            let head_quote = match citation {
+                CandidateCitation::Quote(CitationRef::Text(quote))
+                | CandidateCitation::ResolvedQuote(CitationRef::Text(quote))
+                    if exact.is_none() =>
+                {
+                    Some(*quote)
+                }
+                _ => None,
+            };
             if let Some(index) = exact {
                 used.insert(index);
                 let referent = &referents[index];
@@ -343,6 +358,11 @@ pub fn bind(
             {
                 *literal = cited.into();
                 *citation = CandidateCitation::Quote(quote);
+            }
+            if let (Some(quote), [only]) = (head_quote, matched.as_slice()) {
+                if heads(text, quote, referents[*only].span) {
+                    unnamed_heads.insert(*only);
+                }
             }
             for index in matched {
                 if used.insert(index) {
@@ -358,20 +378,43 @@ pub fn bind(
         let added = embedded.len().min(remaining);
         parts
             .roles
-            .extend(
-                embedded
-                    .into_iter()
-                    .take(added)
-                    .map(|index| CandidateRole::Qualifier {
-                        label: "referent".into(),
-                        value: entity(&referents[index], None),
-                    }),
-            );
+            .extend(embedded.into_iter().take(added).map(|index| {
+                let value = if unnamed_heads.contains(&index) {
+                    CandidateSlot::Entity(CandidateEntity::new(
+                        CandidateEntityRef::Named(NamedMention {
+                            span: referents[index].span,
+                            label: None,
+                        }),
+                        None,
+                        false,
+                    ))
+                } else {
+                    entity(&referents[index], None)
+                };
+                CandidateRole::Qualifier {
+                    label: "referent".into(),
+                    value,
+                }
+            }));
         if candidate.replace_grounded_parts(parts).is_ok() {
             remaining -= added;
         }
     }
+    super::floor::identifiers(input, findings, names, rows, remaining);
     super::identity::unify(input, findings, names, rows);
+}
+
+/// Whether `span` is the last words of the longer `quote`: the head noun of a
+/// description the quote cites ("deploy freeze" in "The deploy freeze").
+fn heads(text: &str, quote: Span, span: Span) -> bool {
+    let Ok(quoted) = quote.slice(text) else {
+        return false;
+    };
+    let end = quote.start() as usize
+        + quoted
+            .trim_end_matches(|ch: char| !ch.is_alphanumeric())
+            .len();
+    span.end() as usize == end && span.start() > quote.start()
 }
 
 /// The open entity type a referent label proposes.

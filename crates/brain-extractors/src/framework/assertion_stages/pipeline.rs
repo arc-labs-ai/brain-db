@@ -16,6 +16,7 @@ use super::{
     *,
 };
 
+mod floor;
 mod ground;
 mod identity;
 
@@ -832,6 +833,60 @@ fn spells_inside(longer: &str, name: &str) -> bool {
             let after = longer[at + name.len()..].chars().next();
             !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
         })
+}
+
+/// One word of a memory: a run of letters and digits, joined by an inner
+/// hyphen, underscore or dot ("INC-2041", "payments-api", "v3.8.1"), and
+/// whether it opens a sentence (the text's first word, or one after a
+/// sentence-ending or clause-ending mark or a line break).
+#[derive(Clone, Copy, Debug)]
+struct Word<'a> {
+    span: Span,
+    text: &'a str,
+    sentence_start: bool,
+}
+
+/// The words of `text`, in order ([`Word`]).
+fn words(text: &str) -> impl Iterator<Item = Word<'_>> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let joins = |at: usize| {
+        matches!(chars[at].1, '-' | '_' | '.')
+            && at > 0
+            && chars[at - 1].1.is_alphanumeric()
+            && chars
+                .get(at + 1)
+                .is_some_and(|next| next.1.is_alphanumeric())
+    };
+    let mut found = Vec::new();
+    let mut at = 0;
+    let mut sentence_start = true;
+    while at < chars.len() {
+        let ch = chars[at].1;
+        if !ch.is_alphanumeric() {
+            if matches!(ch, '.' | ';' | '!' | '?' | ':' | '\n') {
+                sentence_start = true;
+            }
+            at += 1;
+            continue;
+        }
+        let first = at;
+        while at < chars.len() && (chars[at].1.is_alphanumeric() || joins(at)) {
+            at += 1;
+        }
+        let start = chars[first].0;
+        let end = chars.get(at).map_or(text.len(), |next| next.0);
+        if let (Ok(start32), Ok(end32)) = (u32::try_from(start), u32::try_from(end)) {
+            if let Ok(span) = Span::new(start32, end32) {
+                found.push(Word {
+                    span,
+                    text: &text[start..end],
+                    sentence_start,
+                });
+            }
+        }
+        sentence_start = false;
+    }
+    found.into_iter()
 }
 
 /// Whether `words` are one identifier: a single token, trimmed of edge

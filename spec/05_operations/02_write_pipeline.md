@@ -1444,6 +1444,26 @@ Each stage uses that snapshot.
    eight letter-or-digit runs that names such an entity, and that no filler
    of the fact already links, becomes a `referent` qualifier. Known-name
    matching never creates an entity.
+   Every word of the memory that mixes letters and digits ("INC-2041",
+   "QX7PLM") and that no entity slot cites becomes a `referent` qualifier of
+   the fact whose quote holds it, else of the nearest stand-alone fact, with
+   the composer's listed kind for it or `thing`, within the role budget and
+   once per distinct identifier. A word is no identifier when the memory makes
+   it a value: digits followed by letters only ("4K", "10am", "5mg"), a word
+   inside a cited or detected quantity or time, a word of a property name, or
+   a word a property or quantity fact quotes outside its fillers ("Patient's
+   SpO2 was 91%"); nor when it is already cited or resolved as an entity name.
+   A referent known only by descriptions (every role naming it quotes more
+   words than the name, and no listed name, naming fact, bare quote or
+   detected span spells it; or a detected span heading a description the
+   composer left unnamed, whose quote holds no other referent) needs name
+   evidence to carry a kind: a person; a digit in the name; a word of the name
+   written away from a sentence start with an uppercase letter beside
+   lowercase ones or as a single capital (an all-capital acronym is none);
+   another referent's name inside it; or, for a name the composer gave, two or
+   more words. Without evidence the slot carries no kind (a declared type is
+   kept), so it binds an entity the space already holds by that name and
+   creates none ("the contract", "the ladder").
    An entity created from labelled evidence (a finding, a marked name, or a
    source agent whose referent findings agree on one label) carries the
    label key as its open kind (`person`, `organization`, `place`, `thing` or

@@ -172,3 +172,27 @@ fn only_symmetric_edges_fold_across_directions_and_a_denial_never_folds() {
         vec![Some(0), Some(1)]
     );
 }
+
+/// Ops "Inês works at Hospital de Santa Maria" (location circumstance of the
+/// work fact beside "work at" object), schedule "the review moves to room 3B
+/// … takes place in room 3B", logistics "pallet damaged at dock 7 … stored at
+/// dock 7": a verb edge states the pair's relation, so the circumstance edge
+/// of the same pair and polarity is not projected again.
+#[test]
+fn a_circumstance_beside_a_verb_edge_of_the_same_pair_is_not_projected() {
+    for name in ["location", "incident", "organization"] {
+        let edges = [circumstance(1, 2, name), edge(1, 2, object(), "work at", 7)];
+        assert_eq!(plan(&edges), vec![None, Some(1)], "{name}");
+    }
+    // Only a circumstance with no verb edge for its pair is projected.
+    let edges = [
+        circumstance(1, 2, "location"),
+        edge(1, 3, object(), "work at", 7),
+    ];
+    assert_eq!(plan(&edges), vec![Some(0), Some(1)]);
+    // A denied verb does not hide an affirmed circumstance.
+    let mut denied = edge(1, 2, object(), "return", 7);
+    denied.qualification.polarity = AssertionPolarity::Negative;
+    let edges = [circumstance(1, 2, "location"), denied];
+    assert_eq!(plan(&edges), vec![Some(0), Some(1)]);
+}
