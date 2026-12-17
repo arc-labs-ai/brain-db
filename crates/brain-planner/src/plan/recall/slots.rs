@@ -451,6 +451,10 @@ struct CueSpans {
 type CueMatch<T> = (Range<usize>, SlotResolution<T>);
 
 impl CueSpans {
+    /// Spans over the folded words of `cue`, at most [`MAX_CUE_TOKENS`] words
+    /// that hold a letter or digit. A span keeps the punctuation inside it and
+    /// is looked up without the punctuation around it, so `K. Priya?` names
+    /// `K. Priya`.
     fn new(cue: &str) -> Option<Self> {
         if cue.len() > MAX_CUE_BYTES {
             return None;
@@ -458,8 +462,7 @@ impl CueSpans {
         let mut text = String::with_capacity(cue.len());
         let mut words = cue
             .split_whitespace()
-            .map(|token| token.trim_matches(|ch: char| !ch.is_alphanumeric()))
-            .filter(|token| !token.is_empty());
+            .filter(|token| !trim_outer(token).is_empty());
         for (index, word) in words.by_ref().take(MAX_CUE_TOKENS).enumerate() {
             if index != 0 {
                 text.push(' ');
@@ -520,7 +523,8 @@ impl CueSpans {
                 }
                 check_deadline(deadline)?;
                 let end = start + len;
-                let span = &self.text[self.tokens[start].start..self.tokens[end - 1].end];
+                let span =
+                    trim_outer(&self.text[self.tokens[start].start..self.tokens[end - 1].end]);
                 let slot = into_slot(lookup(span)?)?;
                 if !matches!(slot, SlotResolution::Unknown) {
                     *occupied |= mask;
@@ -566,19 +570,24 @@ impl CueSpans {
     fn word(&self, position: usize) -> Option<&str> {
         self.tokens
             .get(position)
-            .map(|span| &self.text[span.clone()])
+            .map(|span| trim_outer(&self.text[span.clone()]))
+    }
+
+    fn words(&self) -> impl Iterator<Item = &str> {
+        (0..self.tokens.len()).filter_map(|position| self.word(position))
     }
 
     fn shape(&self, operands: usize) -> RecallShape {
-        if self.text.starts_with("how many ") || self.text.starts_with("count ") {
+        if (self.word(0) == Some("how") && self.word(1) == Some("many") && self.tokens.len() > 2)
+            || (self.word(0) == Some("count") && self.tokens.len() > 1)
+        {
             RecallShape::Count
-        } else if operands > 1 && self.text.split(' ').any(|word| word == "both") {
+        } else if operands > 1 && self.words().any(|word| word == "both") {
             RecallShape::Intersection
         } else if matches!(self.word(0), Some("list" | "enumerate")) {
             RecallShape::List
         } else if self
-            .text
-            .split(' ')
+            .words()
             .any(|word| matches!(word, "before" | "after" | "during" | "when"))
         {
             RecallShape::Temporal

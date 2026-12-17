@@ -9,6 +9,7 @@ use brain_core::{MemoryId, MemoryKind};
 use crate::retrieval::fusion::FusedItem;
 
 use super::consolidated::ConsolidatedHits;
+use super::succession;
 use super::{
     memory_id_for_hydration, order_weighted, RecallResult, RecallWeight, CHECKPOINT_INTERVAL,
 };
@@ -56,6 +57,19 @@ pub trait CandidateReads {
     /// holds more than recall reads.
     fn sources(&mut self, summary: MemoryId) -> RecallResult<Option<Vec<MemoryId>>>;
 
+    /// The `(successor, predecessor)` pairs among `ranked`, which is in
+    /// weighted order and holds `page` hits on the recall's page: a
+    /// predecessor's claim in a statement cell the recall matched is no
+    /// longer current, and its successor holds that cell's current claim.
+    fn successions(
+        &mut self,
+        ranked: &[FusedItem],
+        page: usize,
+    ) -> RecallResult<Vec<(MemoryId, MemoryId)>> {
+        let _ = (ranked, page);
+        Ok(Vec::new())
+    }
+
     /// Fails once the recall's deadline or budget is spent.
     fn check(&mut self) -> RecallResult<()>;
 }
@@ -99,6 +113,7 @@ pub struct BoundedWeighing {
     visits: Vec<Visit>,
     cursor: usize,
     weighed: Vec<usize>,
+    limit: usize,
     page: TopScores,
     summaries: ConsolidatedHits,
     weights: HashMap<MemoryId, RecallWeight>,
@@ -113,6 +128,7 @@ impl BoundedWeighing {
             visits: Vec::new(),
             cursor: 0,
             weighed: Vec::new(),
+            limit,
             page: TopScores::new(limit),
             summaries: ConsolidatedHits::default(),
             weights: HashMap::new(),
@@ -144,13 +160,14 @@ impl BoundedWeighing {
             .count()
     }
 
-    /// The weighed hits ordered by weighted score, ties in fused order, with
-    /// summaries that trail all their sources withheld; then every hit not
-    /// weighed, in fused order. Returns them with each weighed hit's weight
-    /// and every candidate weighing removed.
+    /// The weighed hits ordered by weighted score, ties in fused order, each
+    /// successor ahead of the predecessors it succeeds, each summary behind
+    /// its sources on the page and summaries that trail all their sources
+    /// withheld; then every hit not weighed, in fused order. Returns them with
+    /// each weighed hit's weight and every candidate weighing removed.
     pub fn finish(
         self,
-        checkpoint: impl FnMut() -> RecallResult<()>,
+        reads: &mut impl CandidateReads,
     ) -> RecallResult<(
         Vec<FusedItem>,
         HashMap<MemoryId, RecallWeight>,
@@ -167,7 +184,11 @@ impl BoundedWeighing {
             }
         }
         order_weighted(&mut head);
-        let trailing_summaries = self.summaries.withhold_trailing(&mut head, checkpoint)?;
+        let successions = reads.successions(&head, self.limit)?;
+        succession::order(&mut head, &successions);
+        let trailing_summaries = self
+            .summaries
+            .place(&mut head, self.limit, || reads.check())?;
         head.extend(tail);
         Ok((
             head,
@@ -248,9 +269,7 @@ impl BoundedWeighing {
         let score = self.items[at].fused_score;
         self.weighed.push(at);
         if summary {
-            if let Some(sources) = reads.sources(id)? {
-                self.summaries.note(id, sources);
-            }
+            self.summaries.note(id, reads.sources(id)?);
         } else {
             self.page.push(score);
         }

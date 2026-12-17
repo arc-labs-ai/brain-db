@@ -22,6 +22,8 @@ use super::statements::{record_relevance_mode, CueTerms, PassageVote};
 use super::*;
 use crate::executor::stance::default_graph_vote;
 
+/// Postings of one seed memory the walk reads; a longer memory's later
+/// postings are passed over and the walk goes on to the next seed.
 const RECORD_SEEDS: usize = 4;
 const JOIN_SEEDS: usize = 4;
 const PEERS: usize = 8;
@@ -121,46 +123,49 @@ impl OccurrenceWalk {
         mut trace: Option<&mut RecallTraceSink>,
     ) -> (OccurrenceRecallTrace, HashMap<MemoryId, AssertionPromotion>) {
         if !self.votes.is_empty() {
-            for item in ranks.iter_mut() {
-                if let RankedItemId::Memory(id) = item.id {
-                    if let Some(vote) = self.votes.remove(&id) {
-                        item.fused_score += vote.score;
-                        vote.passage.record(trace.as_deref_mut(), LANE);
-                        if let Some(promotion) = vote.promotion {
-                            self.lexical_promotions.insert(id, promotion);
-                        }
-                    }
-                }
-            }
-            let capacity = candidate_limit
-                .saturating_sub(ranks.len())
-                .min(OCCURRENCE_CANDIDATES);
-            let mut new: Vec<_> = std::mem::take(&mut self.votes).into_iter().collect();
-            new.sort_unstable_by(|(left_id, left), (right_id, right)| {
+            let mut votes: Vec<_> = std::mem::take(&mut self.votes).into_iter().collect();
+            votes.sort_unstable_by(|(left_id, left), (right_id, right)| {
                 right
                     .score
                     .total_cmp(&left.score)
                     .then_with(|| left_id.cmp(right_id))
             });
-            if new.len() > capacity {
-                self.stop(OccurrenceRecallCap::Candidates);
-            }
-            for (index, (id, vote)) in new.into_iter().enumerate() {
-                if index >= capacity {
+            let mut ranked: HashMap<MemoryId, usize> = ranks
+                .iter()
+                .enumerate()
+                .filter_map(|(at, item)| match item.id {
+                    RankedItemId::Memory(id) => Some((id, at)),
+                    _ => None,
+                })
+                .collect();
+            let mut capacity = candidate_limit
+                .saturating_sub(ranks.len())
+                .min(OCCURRENCE_CANDIDATES);
+            for (index, (id, vote)) in votes.into_iter().enumerate() {
+                let contribution = RetrieverContribution {
+                    retriever: Retriever::Graph,
+                    rank: index as u32 + 1,
+                    raw_score: vote.score as f32,
+                };
+                if let Some(&at) = ranked.get(&id) {
+                    let item = &mut ranks[at];
+                    item.fused_score += vote.score;
+                    item.contributing.push(contribution);
+                } else if capacity == 0 {
+                    self.stop(OccurrenceRecallCap::Candidates);
                     record_vote(trace.as_deref_mut(), LANE, Err(VoteRefusal::WorkLimit));
                     continue;
+                } else {
+                    capacity -= 1;
+                    self.trace.admissions += 1;
+                    ranked.insert(id, ranks.len());
+                    ranks.push(FusedItem {
+                        id: RankedItemId::Memory(id),
+                        fused_score: vote.score,
+                        contributing: vec![contribution],
+                        rerank_score: None,
+                    });
                 }
-                self.trace.admissions += 1;
-                ranks.push(FusedItem {
-                    id: RankedItemId::Memory(id),
-                    fused_score: vote.score,
-                    contributing: vec![RetrieverContribution {
-                        retriever: Retriever::Graph,
-                        rank: index as u32 + 1,
-                        raw_score: vote.score as f32,
-                    }],
-                    rerank_score: None,
-                });
                 vote.passage.record(trace.as_deref_mut(), LANE);
                 if let Some(promotion) = vote.promotion {
                     self.lexical_promotions.insert(id, promotion);
@@ -837,11 +842,16 @@ impl Walker<'_, '_, '_> {
             }
             break;
         }
+        let mut read = 0;
         self.scan(EventLookup::Source(memory), |walk, posting| {
-            if expand && walk.walk.trace.seeds == RECORD_SEEDS {
-                walk.walk.stop(OccurrenceRecallCap::RecordSeeds);
+            if expand && read == RECORD_SEEDS {
+                walk.walk
+                    .trace
+                    .cap
+                    .get_or_insert(OccurrenceRecallCap::RecordSeeds);
                 return Ok(false);
             }
+            read += 1;
             walk.walk.trace.seeds += 1;
             let live = walk.live_posting(&posting, keys, weigher)?;
             if let (true, Ok(_)) = (

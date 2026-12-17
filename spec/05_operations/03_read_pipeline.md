@@ -111,22 +111,41 @@ statement ranking may use known names detected in cue text. Exact-space
 RECALL is pinned to one `(namespace, space, generation)` snapshot and refuses
 namespace scope.
 
-The graph walk starts from up to three highest-ranked fused candidates before
-weighting. Live, visible peers receive half their strongest linked seed's fused
-score. A peer found by a direct lane adds that contribution to its existing
-score. Graph-only peers use the same weighting and diversity pipeline and
+The graph walk starts from the entities the cue names and up to three
+highest-ranked fused candidates before weighting. A cue names an entity by a
+span of its words that keeps the punctuation inside it (`K. Priya?` names
+`K. Priya`). The walk reads at most four postings of each seed memory and goes
+on to the next seed. Live, visible peers receive half their strongest linked
+seed's fused score. A peer found by a direct lane adds that contribution to its
+existing score and lists `graph` among its contributing retrievers. The graph
+lane's candidates (`trace.retrievers`, `trace.diagnostics.graph_peer_ids`) are
+every memory the walk reached, in walk rank order; graph-only peers, which no
+direct lane found, use the same weighting and diversity pipeline and also
 appear in `trace.assembly.graph_only`. The index walk processes at most 200
 entries per seed and obeys the query's edge-entry and fusion candidate ceilings.
 Claim lookup results through `resolved_cell` are returned in `claims`.
 
-**Consolidated memories rank on their own score, alongside their sources.**
-After weighing, a `Consolidated` candidate is withheld only when every memory
-it holds a `DerivedFrom` edge to already ranks ahead of it: it would add nothing
-the reader has not been given. A summary that ranks ahead of any of its sources,
-or whose sources are not candidates, is returned. A source is never removed in
-favour of its summary, and a summary never takes a source's score. A summary
-with no readable sources (none, only itself, or more than recall reads) is kept.
-The returned summary's sources are reachable through `include_edges`
+**A successor ranks ahead of the memory whose claim it displaced.** After
+weighing, recall asks every statement cell (subject entity, predicate) in which
+its statement or reverse lanes matched a candidate's statement. A candidate on
+the page whose claim in an asked cell no longer holds — superseded, contested,
+withdrawn, or past the end of its validity at the read time — is succeeded by
+every candidate holding that cell's current claim. A successor at or below its
+predecessor takes the predecessor's score and the predecessor takes the
+successor's. A cell with no current claim (a contested cell) names no
+successor, and a cell no lane matched reorders nothing. The signal is the
+stored claim state; no model runs on the read path.
+
+**A summary never outranks its own sources on the page.** After weighing, a
+`Consolidated` candidate ahead of any of its sources among the first `limit`
+hits that are not summaries is placed just behind the lowest of those sources:
+the sources state each fact first-hand. A summary none of whose sources ranks
+there keeps its own score and stays reachable. A summary is then withheld when
+every memory it holds a `DerivedFrom` edge to ranks ahead of it: it would add
+nothing the reader has not been given. A source is never removed in favour of
+its summary, and a summary never takes a source's score. A summary with no
+readable sources (none, only itself, or more than recall reads) keeps its own
+score. The returned summary's sources are reachable through `include_edges`
 (`DerivedFrom`). Every withheld summary is named in
 `trace.filter_chain.dropped_by_summary`.
 

@@ -13,7 +13,6 @@ use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::space_usage::{
     salience_now, usage_prior, SpaceMemoryUsage, SpaceUsageError, SpaceUsageReader,
 };
-#[cfg(test)]
 use brain_metadata::statement::resolve::currency_byte;
 use brain_metadata::statement::withdrawn_by_operation;
 use brain_metadata::tables::edge::{
@@ -90,6 +89,8 @@ mod occurrences;
 mod reverse;
 #[path = "resident_exact_recall_statements.rs"]
 pub mod statements;
+#[path = "resident_exact_recall_succession.rs"]
+mod succession;
 #[path = "resident_exact_recall_weighing.rs"]
 mod weighing;
 use consolidated::DerivedFromReads;
@@ -1227,16 +1228,109 @@ impl RecallWeigher {
     }
 
     /// `weight` with its withdrawn share read from the claims committed
-    /// `memory` evidences.
+    /// `memory` evidences: over the claims of `matched` it evidences when
+    /// there is one, so a memory is judged on the facts the recall matched in
+    /// it; over all its claims otherwise.
     fn with_evidence(
         &self,
         mut weight: RecallWeight,
         memory: MemoryId,
+        matched: &[StatementId],
     ) -> RecallResult<RecallWeight> {
         #[cfg(test)]
         self.evidence_accesses.set(self.evidence_accesses.get() + 1);
-        weight.withdrawn = self.evidence_withdrawn(memory)?;
+        weight.withdrawn = match self.matched_withdrawn(memory, matched)? {
+            Some(share) => share,
+            None => self.evidence_withdrawn(memory)?,
+        };
         Ok(weight)
+    }
+
+    /// The share of the claims among the first [`STALE_EVIDENCE_CLAIMS`] of
+    /// `matched` that `memory` evidences and an operation withdrew, or `None`
+    /// when `memory` evidences none of them.
+    fn matched_withdrawn(
+        &self,
+        memory: MemoryId,
+        matched: &[StatementId],
+    ) -> RecallResult<Option<f32>> {
+        let memory = memory.to_be_bytes();
+        let (namespace, space) = (self.scope.namespace_id, self.scope.space_id_bytes);
+        let (mut claims, mut withdrawn) = (0_usize, 0_usize);
+        for statement in matched.iter().take(STALE_EVIDENCE_CLAIMS) {
+            let statement = statement.to_bytes();
+            if self
+                .evidence
+                .get((namespace, space, memory, statement))
+                .map_err(ResidentSpaceRecordsError::from)?
+                .is_none()
+            {
+                continue;
+            }
+            let Some(claim) = self
+                .statements
+                .get(&statement)
+                .map_err(ResidentSpaceRecordsError::from)?
+            else {
+                continue;
+            };
+            claims += 1;
+            if withdrawn_by_operation(claim.value().currency) {
+                withdrawn += 1;
+            }
+        }
+        Ok((claims > 0).then(|| withdrawn as f32 / claims as f32))
+    }
+
+    /// The cell and standing of the claim stored as `statement`, when it is a
+    /// claim about an entity in this recall's scope.
+    fn cell_claim(&self, statement: &[u8; 16]) -> RecallResult<Option<succession::CellClaim>> {
+        let Some(row) = self
+            .statements
+            .get(statement)
+            .map_err(ResidentSpaceRecordsError::from)?
+        else {
+            return Ok(None);
+        };
+        let row = row.value();
+        if row.namespace_id != self.scope.namespace_id
+            || row.space_id_bytes != self.scope.space_id_bytes
+            || row.subject_kind != subject_kind_byte::ENTITY
+        {
+            return Ok(None);
+        }
+        let closed = self.read_at_unix_nanos != 0
+            && row
+                .valid_to_unix_nanos
+                .is_some_and(|to| to <= self.read_at_unix_nanos);
+        let standing = if row.tombstoned == 0 && row.currency == currency_byte::CURRENT && !closed {
+            succession::Standing::Current
+        } else {
+            succession::Standing::Retired
+        };
+        Ok(Some(succession::CellClaim::new(
+            succession::Cell::new(row.subject_entity_bytes, row.predicate_id),
+            standing,
+        )))
+    }
+
+    /// The cells and standings of the first [`STALE_EVIDENCE_CLAIMS`] claims
+    /// `memory` evidences.
+    fn cell_claims(&self, memory: MemoryId) -> RecallResult<Vec<succession::CellClaim>> {
+        let memory = memory.to_be_bytes();
+        let (namespace, space) = (self.scope.namespace_id, self.scope.space_id_bytes);
+        let entries = self
+            .evidence
+            .range((namespace, space, memory, [0; 16])..=(namespace, space, memory, [0xFF; 16]))
+            .map_err(ResidentSpaceRecordsError::from)?;
+        let mut claims = Vec::new();
+        for entry in entries.take(STALE_EVIDENCE_CLAIMS) {
+            let (key, _) = entry.map_err(ResidentSpaceRecordsError::from)?;
+            if let Some(claim) = self.cell_claim(&key.value().3)? {
+                claims.push(claim);
+            }
+        }
+        Ok(claims)
     }
 
     /// The share of the claims `memory` evidences that were withdrawn by an
@@ -2874,21 +2968,27 @@ impl ResidentSpaceUse {
                         let mut graph = ranks
                             .iter()
                             .filter_map(|item| {
-                                let [contribution] = item.contributing.as_slice() else {
-                                    return None;
-                                };
-                                (contribution.retriever == Retriever::Graph).then_some(
-                                    RankedItem {
-                                        id: item.id,
-                                        rank: contribution.rank,
-                                        score: contribution.raw_score,
-                                        snippet: None,
-                                    },
-                                )
+                                let contribution = item
+                                    .contributing
+                                    .iter()
+                                    .find(|vote| vote.retriever == Retriever::Graph)?;
+                                Some(RankedItem {
+                                    id: item.id,
+                                    rank: contribution.rank,
+                                    score: contribution.raw_score,
+                                    snippet: None,
+                                })
                             })
-                            .take(TRACE_SAMPLE)
                             .collect::<Vec<_>>();
                         graph.sort_unstable_by_key(|item| item.rank);
+                        graph.truncate(TRACE_SAMPLE);
+                        metrics.graph_only.extend(ranks.iter().filter_map(|item| {
+                            matches!(
+                                item.contributing.as_slice(),
+                                [vote] if vote.retriever == Retriever::Graph
+                            )
+                            .then_some(item.id)
+                        }).take(TRACE_SAMPLE));
                         if let Some(trace) = trace.as_mut() {
                             record_raw_ranks(
                                 trace,
@@ -2897,7 +2997,6 @@ impl ResidentSpaceUse {
                                 None,
                             );
                         }
-                        metrics.graph_only.extend(graph.iter().map(|item| item.id));
                         metrics.diagnostics.graph_peer_ids = graph
                             .iter()
                             .filter_map(|item| match item.id {
@@ -2946,6 +3045,7 @@ impl ResidentSpaceUse {
                         weigher: &weigher,
                         overlay: inputs.overlay.as_ref(),
                         edges: DerivedFromReads::new(txn, inputs.overlay.as_ref()),
+                        matched: &by_memory,
                     };
                     let candidates = ranks.len() as u64;
                     let mut weighing = BoundedWeighing::new(limit).require_complete(true);
@@ -2979,7 +3079,7 @@ impl ResidentSpaceUse {
                         }
                     }
 
-                    let (ranks, weights, drops) = weighing.finish(|| Ok(context.check()?))?;
+                    let (ranks, weights, drops) = weighing.finish(&mut reads)?;
                     if let Some(metrics) = &mut metrics {
                         metrics.weighing = WeighingAccount::of(candidates, &drops);
                     }
@@ -3750,6 +3850,9 @@ struct SnapshotReads<'r> {
     weigher: &'r RecallWeigher,
     overlay: Option<&'r RecallTxnOverlay>,
     edges: DerivedFromReads<'r>,
+    /// The statements the recall's statement and reverse lanes matched, per
+    /// memory.
+    matched: &'r HashMap<MemoryId, Vec<StatementId>>,
 }
 
 impl CandidateReads for SnapshotReads<'_> {
@@ -3781,16 +3884,82 @@ impl CandidateReads for SnapshotReads<'_> {
         {
             return Ok(weight);
         }
-        self.weigher.with_evidence(weight, memory)
+        let matched = self.matched.get(&memory).map_or(&[][..], Vec::as_slice);
+        self.weigher.with_evidence(weight, memory, matched)
     }
 
     fn sources(&mut self, summary: MemoryId) -> RecallResult<Option<Vec<MemoryId>>> {
         self.edges.sources(summary)
     }
 
+    fn successions(
+        &mut self,
+        ranked: &[FusedItem],
+        page: usize,
+    ) -> RecallResult<Vec<(MemoryId, MemoryId)>> {
+        let overlay = self.overlay;
+        let context = self.read.context;
+        read_successions(
+            self.weigher,
+            self.matched,
+            ranked,
+            page,
+            |memory| overlay.is_some_and(|overlay| overlay.pending(memory).is_some()),
+            || Ok(context.check()?),
+        )
+    }
+
     fn check(&mut self) -> RecallResult<()> {
         Ok(self.read.context.check()?)
     }
+}
+
+/// The `(successor, predecessor)` pairs among `ranked`, in weighted order:
+/// the cells of every statement `matched` holds for a candidate are asked;
+/// the claims of every committed hit among the first `page` are read, and a
+/// memory whose claim in an asked cell is retired is succeeded by each
+/// candidate holding that cell's current claim.
+fn read_successions(
+    weigher: &RecallWeigher,
+    matched: &HashMap<MemoryId, Vec<StatementId>>,
+    ranked: &[FusedItem],
+    page: usize,
+    pending: impl Fn(MemoryId) -> bool,
+    mut check: impl FnMut() -> RecallResult<()>,
+) -> RecallResult<Vec<(MemoryId, MemoryId)>> {
+    let mut evidence = succession::SuccessionEvidence::default();
+    let mut candidates = HashSet::with_capacity(ranked.len());
+    for item in ranked {
+        candidates.insert(memory_id_for_hydration(item.id)?);
+    }
+    for (at, (memory, statements)) in matched.iter().enumerate() {
+        if at.is_multiple_of(CHECKPOINT_INTERVAL) {
+            check()?;
+        }
+        if !candidates.contains(memory) {
+            continue;
+        }
+        for &statement in statements {
+            if let Some(claim) = weigher.cell_claim(&statement.to_bytes())? {
+                evidence.ask(claim.cell());
+                evidence.hold(*memory, claim);
+            }
+        }
+    }
+    if evidence.is_empty() {
+        return Ok(Vec::new());
+    }
+    for item in ranked.iter().take(page) {
+        check()?;
+        let memory = memory_id_for_hydration(item.id)?;
+        if pending(memory) {
+            continue;
+        }
+        for claim in weigher.cell_claims(memory)? {
+            evidence.hold(memory, claim);
+        }
+    }
+    Ok(evidence.pairs())
 }
 
 fn admit_fusion(
@@ -4833,12 +5002,37 @@ mod weight_tests {
 
         /// A claim citing `memory` and stored in state `currency`.
         fn claim(&self, memory: MemoryId, currency: u8) {
+            self.store(memory, SubjectRef::Memory(memory), 1, currency, None);
+        }
+
+        /// A claim citing `memory` about `subject`'s `predicate`, stored in
+        /// state `currency` and valid until `valid_to`.
+        fn fact(
+            &self,
+            memory: MemoryId,
+            subject: u8,
+            predicate: u32,
+            currency: u8,
+            valid_to: Option<u64>,
+        ) -> StatementId {
+            let subject = SubjectRef::Entity(brain_core::EntityId::from_bytes([subject; 16]));
+            self.store(memory, subject, predicate, currency, valid_to)
+        }
+
+        fn store(
+            &self,
+            memory: MemoryId,
+            subject: SubjectRef,
+            predicate: u32,
+            currency: u8,
+            valid_to: Option<u64>,
+        ) -> StatementId {
             let id = StatementId::new();
             let statement = Statement::new_root(
                 id,
                 StatementKind::Attribute,
-                SubjectRef::Memory(memory),
-                PredicateId::from(1),
+                subject,
+                PredicateId::from(predicate),
                 StatementObject::Value(StatementValue::Text("x".into())),
                 Polarity::Affirmed,
                 TrustTier::Asserted,
@@ -4857,6 +5051,7 @@ mod weight_tests {
             );
             let mut row = metadata_from_statement(&statement, self.scope);
             row.currency = currency;
+            row.valid_to_unix_nanos = valid_to;
             let wtxn = self.db.statement_write_txn().unwrap();
             wtxn.open_statement_rows_mut()
                 .unwrap()
@@ -4875,6 +5070,7 @@ mod weight_tests {
                 )
                 .unwrap();
             wtxn.commit().unwrap();
+            id
         }
 
         fn weigh(&self, row: &MemoryMetadata, at: u64, floor: f32) -> Option<RecallWeight> {
@@ -4886,7 +5082,7 @@ mod weight_tests {
             weigher
                 .weigh(row, false)
                 .unwrap()
-                .map(|weight| weigher.with_evidence(weight, row.memory_id()).unwrap())
+                .map(|weight| weigher.with_evidence(weight, row.memory_id(), &[]).unwrap())
         }
     }
 
@@ -4908,7 +5104,7 @@ mod weight_tests {
                 row_visits += 1;
                 if let Some(weight) = weigher.weigh(row, false).unwrap() {
                     let id = row.memory_id();
-                    assert!(!weigher.with_evidence(weight, id).unwrap().is_stale());
+                    assert!(!weigher.with_evidence(weight, id, &[]).unwrap().is_stale());
                     surviving.push(id);
                 }
             }
@@ -5040,5 +5236,112 @@ mod weight_tests {
             items.map(|item| item.id),
             [later.memory_id(), earlier.memory_id()].map(RankedItemId::Memory)
         );
+    }
+
+    /// In three unrelated domains — a sensor reading superseded by a later
+    /// reading, a notice period whose contest a later agreement settled, a
+    /// dose whose validity ended — the memory holding the cell's current
+    /// claim takes the place of the memory whose claim no longer holds, when
+    /// the recall matched a statement in that cell. A cell the recall did not
+    /// match reorders nothing.
+    #[test]
+    fn the_current_claim_holder_ranks_above_the_memory_it_succeeds() {
+        for (domain, (subject, predicate), retired, valid_to) in [
+            ("sensor reading", (1, 11), currency_byte::SUPERSEDED, None),
+            ("notice period", (2, 22), currency_byte::CONTESTED, None),
+            ("dose", (3, 33), currency_byte::CURRENT, Some(T0 - DAY)),
+        ] {
+            let space = Space::new();
+            let [earlier, unrelated, later] = [1, 2, 3].map(|slot| space.memory(slot, 0.6));
+            space.fact(earlier.memory_id(), subject, predicate, retired, valid_to);
+            space.fact(
+                earlier.memory_id(),
+                subject,
+                90,
+                currency_byte::CURRENT,
+                None,
+            );
+            space.fact(unrelated.memory_id(), 9, 99, currency_byte::CURRENT, None);
+            let current = space.fact(
+                later.memory_id(),
+                subject,
+                predicate,
+                currency_byte::CURRENT,
+                None,
+            );
+            let item = |row: &MemoryMetadata, score: f64| FusedItem {
+                id: RankedItemId::Memory(row.memory_id()),
+                fused_score: score,
+                contributing: Vec::new(),
+                rerank_score: None,
+            };
+            let ranked = [
+                item(&earlier, 0.9),
+                item(&unrelated, 0.5),
+                item(&later, 0.3),
+            ];
+
+            let txn = space.db.read_txn().unwrap();
+            let inputs = ExactRecallInputs::new("cue", None, 0.0).read_at(T0);
+            let weigher = RecallWeigher::open(&txn, space.scope, &inputs).unwrap();
+            let successions = |matched: &HashMap<MemoryId, Vec<StatementId>>| {
+                read_successions(&weigher, matched, &ranked, 10, |_| false, || Ok(())).unwrap()
+            };
+
+            let asked = HashMap::from([(later.memory_id(), vec![current])]);
+            let pairs = successions(&asked);
+            assert_eq!(
+                pairs,
+                [(later.memory_id(), earlier.memory_id())],
+                "{domain}"
+            );
+            let mut ordered = ranked.to_vec();
+            succession::order(&mut ordered, &pairs);
+            assert_eq!(
+                ordered.iter().map(|item| item.id).collect::<Vec<_>>(),
+                [&later, &unrelated, &earlier].map(|row| RankedItemId::Memory(row.memory_id())),
+                "{domain}"
+            );
+
+            let elsewhere = space.fact(unrelated.memory_id(), 9, 98, currency_byte::CURRENT, None);
+            let unasked = HashMap::from([(unrelated.memory_id(), vec![elsewhere])]);
+            assert!(successions(&unasked).is_empty(), "{domain}");
+        }
+    }
+
+    /// A memory holding one superseded and one current claim is not demoted
+    /// for a cue that matched its current claim — a patient's current
+    /// medication beside a replaced reading, a contract's current signer
+    /// beside a renegotiated price, a sensor's current location beside a
+    /// replaced reading — and is still demoted when the cue matched the
+    /// superseded claim or matched nothing in it.
+    #[test]
+    fn a_memory_is_weighed_on_the_claims_the_cue_matched() {
+        for (domain, subject) in [("medication", 1), ("contract", 2), ("sensor", 3)] {
+            let space = Space::new();
+            let mixed = space.memory(1, 0.6);
+            let replaced = space.fact(
+                mixed.memory_id(),
+                subject,
+                10,
+                currency_byte::SUPERSEDED,
+                None,
+            );
+            let current = space.fact(mixed.memory_id(), subject, 20, currency_byte::CURRENT, None);
+            let txn = space.db.read_txn().unwrap();
+            let inputs = ExactRecallInputs::new("cue", None, 0.0).read_at(T0);
+            let weigher = RecallWeigher::open(&txn, space.scope, &inputs).unwrap();
+            let share = |matched: &[StatementId]| {
+                let weight = weigher.weigh(&mixed, false).unwrap().unwrap();
+                weigher
+                    .with_evidence(weight, mixed.memory_id(), matched)
+                    .unwrap()
+                    .withdrawn_share()
+            };
+            assert_eq!(share(&[current]), 0.0, "{domain}");
+            assert_eq!(share(&[replaced]), 1.0, "{domain}");
+            assert_eq!(share(&[]), 0.5, "{domain}");
+            assert_eq!(share(&[StatementId::new()]), 0.5, "{domain}");
+        }
     }
 }

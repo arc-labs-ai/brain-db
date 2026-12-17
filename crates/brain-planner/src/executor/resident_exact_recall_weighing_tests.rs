@@ -162,9 +162,7 @@ fn unbounded(
             };
             item.fused_score *= weight.factor();
             if snapshot.memories[&id].kind == MemoryKind::Consolidated {
-                if let Some(sources) = snapshot.sources_of(id) {
-                    summaries.note(id, sources);
-                }
+                summaries.note(id, snapshot.sources_of(id));
             }
             kept.push(item);
         }
@@ -185,7 +183,7 @@ fn unbounded(
         let lowest = ranks.last().map_or(0.0, |item| item.fused_score);
         ranks.extend(weigh_all(graph_ranks(graph, lowest)));
     }
-    summaries.withhold_trailing(&mut ranks, || Ok(())).unwrap();
+    summaries.place(&mut ranks, limit, || Ok(())).unwrap();
     (page(&ranks, limit), seeds)
 }
 
@@ -220,13 +218,14 @@ fn bounded(
         ranks.extend(graph_ranks(graph, lowest));
     }
     weighing.weigh_candidates(snapshot, ranks).unwrap();
-    let (ranks, weights, _) = weighing.finish(|| Ok(())).unwrap();
+    let (ranks, weights, _) = weighing.finish(snapshot).unwrap();
     (page(&ranks, limit), seeds, weights)
 }
 
 /// Every candidate weighing removes is reported: the faded one under the
-/// salience floor and the summary whose sources all rank ahead of it. A
-/// summary ahead of one of its sources stays on the page.
+/// salience floor and the summaries whose sources all rank ahead of them,
+/// including one that ranked ahead of a source on the page and was placed
+/// behind it.
 #[test]
 fn weighing_reports_every_candidate_it_removes() {
     let mut snapshot = Snapshot::default();
@@ -272,16 +271,16 @@ fn weighing_reports_every_candidate_it_removes() {
         )
         .unwrap();
     assert_eq!(weighing.len(), 4);
-    let (ranks, _, drops) = weighing.finish(|| Ok(())).unwrap();
+    let (ranks, _, drops) = weighing.finish(&mut snapshot).unwrap();
     assert_eq!(
         page(&ranks, 10)
             .into_iter()
             .map(|(id, _)| id)
             .collect::<Vec<_>>(),
-        [first, leading, second]
+        [first, second]
     );
     assert_eq!(drops.under_salience(), [faded]);
-    assert_eq!(drops.trailing_summaries(), [trailing]);
+    assert_eq!(drops.trailing_summaries(), [leading, trailing]);
     assert_eq!(
         ranks.len() + drops.under_salience().len() + drops.trailing_summaries().len(),
         direct.len()
