@@ -33,7 +33,7 @@ mod tests;
 mod write_budget;
 mod write_lane;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
@@ -408,6 +408,9 @@ pub struct SpaceRegistry<J: LaneWork> {
     write_budget: Arc<WriteBudget>,
     /// Set once the shard closes the registry: nothing new is admitted.
     closing: AtomicBool,
+    /// Spaces whose repair check failed, answered without a slot until the
+    /// shard restarts.
+    faults: Mutex<FaultRecords>,
     #[cfg(test)]
     next_read_refusal: Mutex<Option<slot::SlotReadError>>,
 }
@@ -447,6 +450,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
             signal: Arc::default(),
             write_budget: WriteBudget::new(bounds.write_budget_bytes()),
             closing: AtomicBool::new(false),
+            faults: Mutex::new(FaultRecords::default()),
             #[cfg(test)]
             next_read_refusal: Mutex::default(),
         })
@@ -1014,10 +1018,11 @@ impl<J: LaneWork> SpaceRegistry<J> {
                     return Err(owner_faulted());
                 }
                 OpenTurn::RepairFaulted(detail) => {
-                    // Every caller of a repair-faulted space gets the answer
-                    // the open that latched the fault gave.
+                    // The latch holds until the shard restarts and replays:
+                    // every caller, the first included, gets the same
+                    // non-retryable answer.
                     tracing::debug!(detail = %detail, "space refused: its repair faulted");
-                    return Err(unavailable(detail));
+                    return Err(OpError::SpaceRepairFaulted { detail });
                 }
                 OpenTurn::Closing => {
                     return Err(OpError::Internal(
@@ -1056,6 +1061,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         for slot in self.slots.lock().values() {
             census.count(slot.phase(), slot.lane().load());
         }
+        census.repair_records(self.faults.lock().len() as u64);
         census.reserve(self.residency.lock().reserved().cache_bytes());
         census
     }
@@ -1064,6 +1070,10 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// step. Deciding under the map lock means a slot removed from the map is
     /// never opened again.
     fn turn(&self, key: SlotKey) -> Result<SlotTurn<J>, OpError> {
+        if let Some(refusal) = self.repair_fault_of(key) {
+            tracing::debug!("space refused: its repair check failed earlier");
+            return Err(refusal);
+        }
         let mut slots = self.slots.lock();
         if self.closing.load(Ordering::SeqCst) {
             return Err(unavailable("the shard's space registry is closed"));
@@ -1351,6 +1361,32 @@ impl<J: LaneWork> SpaceRegistry<J> {
         }
     }
 
+    /// Record that `key` failed its repair check and take its slot out of
+    /// the map: from now on the space is answered from the record, so it
+    /// neither holds a slot nor re-runs the check on its next request. At most
+    /// [`FaultRecords::LIMIT`] records are kept; the oldest beyond that is
+    /// forgotten and its next request runs the check again.
+    fn remember_fault(&self, key: SlotKey, detail: &str) {
+        self.faults.lock().insert(key, detail);
+        let mut slots = self.slots.lock();
+        if slots
+            .get(&key)
+            .is_some_and(|slot| slot.phase() == SlotPhase::RepairFaulted)
+        {
+            slots.remove(&key);
+        }
+    }
+
+    /// The refusal for `key` when its repair check already failed.
+    fn repair_fault_of(&self, key: SlotKey) -> Option<OpError> {
+        self.faults
+            .lock()
+            .detail(&key)
+            .map(|detail| OpError::SpaceRepairFaulted {
+                detail: detail.to_string(),
+            })
+    }
+
     /// Take a slot whose open failed out of the map, unless the map already
     /// holds another slot for the key.
     fn forget(&self, key: SlotKey, slot: &Arc<Slot<J>>) {
@@ -1497,7 +1533,8 @@ impl<J: LaneWork> Opener<J> {
             }
             Err(OpenFailure::RepairFault(detail)) => {
                 ticket.repair_fault(detail.clone());
-                Attempt::Failed(unavailable(detail))
+                self.registry.remember_fault(self.key, &detail);
+                Attempt::Failed(OpError::SpaceRepairFaulted { detail })
             }
             Err(OpenFailure::Refused(error)) => {
                 self.ticket = Some(ticket);
@@ -1513,5 +1550,41 @@ impl<J: LaneWork> Drop for Opener<J> {
             self.registry.forget(self.key, &self.slot);
             drop(ticket);
         }
+    }
+}
+
+/// Spaces whose repair check failed, each with the check's detail, oldest
+/// first. One record is the key and the detail text, a few hundred bytes, so
+/// a shard keeps far more of them than it could keep faulted slots.
+#[derive(Default)]
+struct FaultRecords {
+    order: VecDeque<SlotKey>,
+    detail: HashMap<SlotKey, Arc<str>>,
+}
+
+impl FaultRecords {
+    /// Records one shard keeps; beyond it the oldest is forgotten.
+    const LIMIT: usize = 4096;
+
+    fn insert(&mut self, key: SlotKey, detail: &str) {
+        if self.detail.insert(key, Arc::from(detail)).is_none() {
+            self.order.push_back(key);
+        }
+        while self.order.len() > Self::LIMIT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.detail.remove(&oldest);
+                tracing::debug!(
+                    "repair-fault record forgotten: the shard keeps its newest records"
+                );
+            }
+        }
+    }
+
+    fn detail(&self, key: &SlotKey) -> Option<Arc<str>> {
+        self.detail.get(key).cloned()
+    }
+
+    fn len(&self) -> usize {
+        self.detail.len()
     }
 }

@@ -289,6 +289,11 @@ impl SlotCensus {
         self.max_append_ewma_us = self.max_append_ewma_us.max(lane.append_ewma_us);
     }
 
+    /// Spaces answered from a repair-fault record instead of a slot.
+    pub fn repair_records(&mut self, count: u64) {
+        self.repair_faulted = self.repair_faulted.saturating_add(count);
+    }
+
     /// Bytes the residency ledger holds for resident and draining slots.
     pub fn reserve(&mut self, bytes: u64) {
         self.reserved_bytes = self.reserved_bytes.saturating_add(bytes);

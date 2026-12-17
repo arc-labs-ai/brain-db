@@ -311,6 +311,15 @@ fn share_for(available_bytes: Option<u64>, percent: u64) -> Option<u64> {
     available_bytes.map(|bytes| (bytes / 100).saturating_mul(percent))
 }
 
+/// Bytes the resident spaces' record page caches may occupy, summed over
+/// every shard: a third of the metadata share, which pays for them at boot.
+/// The sizing resolver divides it across the shards and keeps as many spaces
+/// resident as it pays for.
+#[must_use]
+pub fn space_records_cache_share_for(available_bytes: Option<u64>) -> Option<u64> {
+    metadata_cache_share_for(available_bytes).map(|share| share / 3)
+}
+
 /// Bytes the metadata page caches may occupy, summed over every shard.
 ///
 /// Covers process stores and every shard’s fixed metadata, resident records,
@@ -882,7 +891,7 @@ pub fn probe(
         metadata_cache_share_bytes: metadata_cache_share_for(available_bytes),
         llm_cache_share_bytes: llm_cache_share_for(available_bytes),
         text_writer_heap_share_bytes: text_writer_heap_share_for(available_bytes),
-        space_records_cache_share_bytes: None,
+        space_records_cache_share_bytes: space_records_cache_share_for(available_bytes),
         space_graph_cache_share_bytes: share_for(available_bytes, SPACE_GRAPH_MEMORY_PERCENT)
             .unwrap_or(0),
         // One graph at the exact-scan boundary.
@@ -2073,12 +2082,25 @@ mod tests {
                         "the next namespace exceeds the share even at the metadata floor",
                     );
                     more.space_publication_cache_bytes_per_store = 1;
-                    let refusal = reserve_boot_memory(available, &more)
-                        .expect_err("scan caches still prevent the extra namespace");
-                    assert_eq!(refusal.consumer(), C::StatsRebuildScans);
                     more.stats_rebuild_scan_cache_bytes_per_store = 1;
+                    // Resident space records are paid from the same metadata
+                    // share before namespace stores, so with both temporary
+                    // charges reduced they still hold the extra namespace's
+                    // headroom.
+                    let refusal = reserve_boot_memory(available, &more)
+                        .expect_err("resident records hold the extra namespace's headroom");
+                    assert!(
+                        matches!(
+                            refusal.consumer(),
+                            C::NamespaceMetadataPageCaches
+                                | C::AidsPageCaches
+                                | C::LlmCredentialsPageCaches
+                        ),
+                        "{refusal}"
+                    );
+                    more.space_records_cache_share_bytes = 0;
                     reserve_boot_memory(available, &more).expect(
-                        "the extra namespace fits with both temporary cache charges reduced",
+                        "the extra namespace fits with the temporary charges reduced and resident records at their floor",
                     );
                 }
             }

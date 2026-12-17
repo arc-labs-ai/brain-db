@@ -160,6 +160,16 @@ pub enum OpError {
     #[error("storage for this namespace is temporarily unavailable; retry")]
     NamespaceStorageUnavailable { detail: String },
 
+    /// The space's records failed their repair check when they were opened.
+    /// The space refuses every operation until its shard restarts and
+    /// replays the WAL, so no retry before then can succeed. `detail` holds
+    /// the failed check for the server log and stays out of the `Display`
+    /// that reaches the client.
+    #[error(
+        "this space's storage failed its repair check; every operation in it is refused until an operator restarts its shard; retrying will not help"
+    )]
+    SpaceRepairFaulted { detail: String },
+
     /// The namespace's key custody log requires an operator re-anchor.
     /// The storage address is public. Diagnostic detail stays in server logs.
     #[error(
@@ -526,7 +536,9 @@ impl OpError {
             Self::LlmCredentialMissing { .. } => ErrorCode::LlmCredentialMissing,
             Self::LlmCredentialBaseUrlKeyRequired => ErrorCode::LlmCredentialBaseUrlKeyRequired,
             Self::ShardStorageFaulted { .. } => ErrorCode::ShardStorageFaulted,
-            Self::NamespaceCustodyLost { .. } => ErrorCode::PermanentFault,
+            Self::NamespaceCustodyLost { .. } | Self::SpaceRepairFaulted { .. } => {
+                ErrorCode::PermanentFault
+            }
             // One namespace's store, not the shard's log: retryable, so it
             // takes the `Internal` category rather than the terminal
             // operator-intervention code above.
@@ -608,9 +620,9 @@ impl OpError {
     #[must_use]
     pub fn server_detail(&self) -> Option<String> {
         match self {
-            Self::ShardStorageFaulted { detail } | Self::NamespaceStorageUnavailable { detail } => {
-                Some(detail.clone())
-            }
+            Self::ShardStorageFaulted { detail }
+            | Self::NamespaceStorageUnavailable { detail }
+            | Self::SpaceRepairFaulted { detail } => Some(detail.clone()),
             Self::NamespaceCustodyLost { detail, .. } => Some(detail.clone()),
             Self::RecallRecords(source) => Some(source.to_string()),
             Self::SpaceWriteBackpressure {
