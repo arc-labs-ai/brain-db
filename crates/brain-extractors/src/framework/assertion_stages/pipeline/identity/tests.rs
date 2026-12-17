@@ -457,7 +457,7 @@ fn the_composers_kind_for_a_name_outranks_the_detector_label() {
             json!([{"name": name, "kind": "thing"}]),
         );
         assert_eq!(
-            identities(&slots, |_| true),
+            identities(&slots, |cited| cited.contains(name)),
             [(name.to_owned(), Some("thing"))],
             "{text}: {slots:#?}"
         );
@@ -533,7 +533,7 @@ fn a_described_referent_with_no_kind_from_the_composer_or_detector_has_none_in_e
             role("object", "a discount", "discount"),
         ),
     ];
-    for (text, detections, (quote, name), object) in cases {
+    for (text, detections, (_, name), object) in cases {
         let subject_quote = detections[0].surface;
         let facts = vec![fact(
             text.trim_end_matches('.'),
@@ -543,7 +543,7 @@ fn a_described_referent_with_no_kind_from_the_composer_or_detector_has_none_in_e
         )];
         let slots = ground(text, &detections, facts, json!([]));
         assert_eq!(
-            identities(&slots, |cited| cited == quote),
+            identities(&slots, |cited| cited.contains(name)),
             [(name.to_owned(), None)],
             "{text}"
         );
@@ -683,4 +683,237 @@ fn a_code_quoted_inside_a_longer_detected_name_is_that_referent() {
         slots.iter().any(|slot| slot.name == "Leah"),
         "a name that is no code stays its own referent: {slots:?}"
     );
+}
+
+/// The kinds the slots citing exactly `cited` carry.
+fn kinds_of(slots: &[Slot], cited: &str) -> Vec<Option<&'static str>> {
+    let mut kinds: Vec<_> = slots
+        .iter()
+        .filter(|slot| slot.cited == cited)
+        .map(|slot| slot.kind)
+        .collect();
+    kinds.dedup();
+    kinds
+}
+
+#[test]
+fn a_common_noun_the_composer_describes_carries_no_kind() {
+    // Legal, clinical and household notes: the composer names a definite or
+    // indefinite description by its bare common noun. Nothing in the memory
+    // marks that noun as a name, so it carries no kind and creates no entity.
+    let cases = [
+        (
+            "Acme Corp signed the contract on Monday.",
+            kinded("object", "the contract", "contract", "thing"),
+            "the contract",
+        ),
+        (
+            "Dr. Imani ordered the MRI for Thursday.",
+            kinded("object", "the MRI", "MRI", "thing"),
+            "the MRI",
+        ),
+        (
+            "Ana borrowed a ladder from her neighbour.",
+            kinded("object", "a ladder", "ladder", "thing"),
+            "a ladder",
+        ),
+    ];
+    for (text, object, cited) in cases {
+        let quote = text.trim_end_matches('.');
+        let slots = ground(
+            text,
+            &[],
+            vec![fact(quote, "act", json!([object]), None)],
+            json!([]),
+        );
+        assert_eq!(kinds_of(&slots, cited), [None], "{text}: {slots:#?}");
+    }
+}
+
+#[test]
+fn a_bare_numbered_cased_or_personal_referent_keeps_its_kind() {
+    // Pharmacy, logistics, code review and lease notes.
+    let cases = [
+        (
+            "The nurse gave amlodipine at noon.",
+            kinded("object", "amlodipine", "amlodipine", "thing"),
+            "amlodipine",
+            Some("thing"),
+        ),
+        (
+            "Pallets wait in the warehouse C bay.",
+            kinded("location", "the warehouse C", "warehouse C", "place"),
+            "the warehouse C",
+            Some("place"),
+        ),
+        (
+            "Lena merged the PR #4471 today.",
+            kinded("object", "the PR #4471", "PR #4471", "thing"),
+            "the PR #4471",
+            Some("thing"),
+        ),
+        (
+            "Rent is due and the tenant paid it.",
+            kinded("subject", "the tenant", "tenant", "person"),
+            "the tenant",
+            Some("person"),
+        ),
+        (
+            "Our weekly ops review moved to Friday.",
+            kinded(
+                "subject",
+                "Our weekly ops review",
+                "weekly ops review",
+                "thing",
+            ),
+            "Our weekly ops review",
+            Some("thing"),
+        ),
+    ];
+    for (text, role, cited, kind) in cases {
+        let quote = text.trim_end_matches('.');
+        let slots = ground(
+            text,
+            &[],
+            vec![fact(quote, "act", json!([role]), None)],
+            json!([]),
+        );
+        assert_eq!(kinds_of(&slots, cited), [kind], "{text}: {slots:#?}");
+    }
+}
+
+#[test]
+fn a_detected_head_of_a_description_left_unnamed_carries_no_kind() {
+    // Release note: the composer keeps "The deploy freeze" a literal; the
+    // detector spans its head noun. Without name evidence the head carries no
+    // kind. A cased head ("the Atlas rollout") keeps the detector's kind.
+    let slots = ground(
+        "The deploy freeze starts on Friday.",
+        &[detected("deploy freeze", 0, "thing", 0.8)],
+        vec![fact(
+            "The deploy freeze starts on Friday",
+            "start",
+            json!([{"role": "subject", "quote": "The deploy freeze"}]),
+            None,
+        )],
+        json!([]),
+    );
+    assert_eq!(kinds_of(&slots, "deploy freeze"), [None], "{slots:#?}");
+    let slots = ground(
+        "We paused the Atlas rollout yesterday.",
+        &[detected("Atlas rollout", 0, "thing", 0.8)],
+        vec![fact(
+            "We paused the Atlas rollout",
+            "pause",
+            json!([{"role": "object", "quote": "the Atlas rollout"}]),
+            None,
+        )],
+        json!([]),
+    );
+    assert_eq!(
+        kinds_of(&slots, "Atlas rollout"),
+        [Some("thing")],
+        "{slots:#?}"
+    );
+}
+
+#[test]
+fn an_identifier_no_fact_cites_is_a_mention_of_the_memory() {
+    // Ops ticket header, order note and flight change: the composer cites the
+    // service, the customer and the gate, never the code.
+    let cases = [
+        (
+            "INC-2041: payments-api returned 502 after the 10:05 deploy.",
+            fact(
+                "payments-api returned 502",
+                "return",
+                json!([role("subject", "payments-api", "payments-api")]),
+                None,
+            ),
+            "INC-2041",
+        ),
+        (
+            "Order SO-5531 shipped late, Priya said.",
+            fact(
+                "Priya said",
+                "say",
+                json!([role("subject", "Priya", "Priya")]),
+                None,
+            ),
+            "SO-5531",
+        ),
+        (
+            "Gate B22 changed again; UA917 now boards at noon.",
+            fact(
+                "Gate B22 changed again",
+                "change",
+                json!([role("subject", "Gate B22", "Gate B22")]),
+                None,
+            ),
+            "UA917",
+        ),
+    ];
+    for (text, composed, code) in cases {
+        let slots = ground(text, &[], vec![composed], json!([]));
+        assert_eq!(
+            kinds_of(&slots, code),
+            [Some("thing")],
+            "{text}: {slots:#?}"
+        );
+        for value in ["502", "10:05", "05", "10"] {
+            assert!(kinds_of(&slots, value).is_empty(), "{text}: {slots:#?}");
+        }
+    }
+}
+
+#[test]
+fn a_number_with_a_unit_or_a_measured_property_name_is_no_identifier() {
+    // Clinical reading, media spec, schedule and model size: each mixes
+    // letters and digits but is a value or the name of what is measured.
+    let cases = [
+        (
+            "The patient's SpO2 was 91% this morning.",
+            fact(
+                "The patient's SpO2 was 91%",
+                "be",
+                json!([role("subject", "The patient", "patient"), {"role": "object", "quote": "91%"}]),
+                Some("oxygen saturation"),
+            ),
+            "SpO2",
+        ),
+        (
+            "Ravi bought a 4K monitor.",
+            fact(
+                "Ravi bought a 4K monitor",
+                "buy",
+                json!([role("subject", "Ravi", "Ravi"), {"role": "object", "quote": "a 4K monitor"}]),
+                None,
+            ),
+            "4K",
+        ),
+        (
+            "Standup moved to 10am, Lena wrote.",
+            fact(
+                "Lena wrote",
+                "write",
+                json!([role("subject", "Lena", "Lena")]),
+                None,
+            ),
+            "10am",
+        ),
+        (
+            "The 3B model beat the baseline, Ivo said.",
+            fact(
+                "Ivo said",
+                "say",
+                json!([role("subject", "Ivo", "Ivo")]),
+                None,
+            ),
+            "3B",
+        ),
+    ];
+    for (text, composed, word) in cases {
+        let slots = ground(text, &[], vec![composed], json!([]));
+        assert!(kinds_of(&slots, word).is_empty(), "{text}: {slots:#?}");
+    }
 }

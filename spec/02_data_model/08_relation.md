@@ -77,6 +77,14 @@ and "T-4 is located in hall C", each stating the property `location`, give one
 relation evidenced by three memories. A different predicate or role between
 the same endpoints is a different relation.
 
+**A verb outranks a circumstance.** Among the edges one memory projects for a
+pair, a circumstance edge (such as `location`) or a generic association
+(`related_to` by its base form, whatever definition the composer gave it) is
+not projected when a verb edge joins the same pair in the same polarity: it
+only restates that the two are joined. Ops "Inês works at Hospital Santa
+Maria" beside her shift's `location` there gives one relation, `work at`. A
+denied verb does not hide an affirmed circumstance.
+
 **One owner.** A projected relation carries the validity of the statement its
 assertion projects: a state holds over its resolved time, a stated property
 value holds from when it was stated (its cited time or reference instant)

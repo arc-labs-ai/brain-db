@@ -28,6 +28,13 @@
 //!   the role's name, no detector span — is a description the text does not
 //!   mark as an individual (an event, a change, an abstract noun), and
 //!   admission keeps it as cited words.
+//! - **Name evidence.** A referent known only by descriptions — every role
+//!   naming it cites more words than the name ("the contract" named
+//!   `contract`) and no listed name or detector span spells it — carries no
+//!   kind unless the memory gives its name evidence ([`name_evidence`]): it
+//!   then binds an entity the space already holds by that name, and creates
+//!   none. A bare referent ("amlodipine" named `amlodipine`), a listed proper
+//!   name and a detected name are unchanged.
 //!
 //! A slot is rewritten only when its referent has several spellings or its
 //! own label differs from the referent's kind; the slot keeps its cited span,
@@ -120,6 +127,9 @@ struct Referent {
     canonical: usize,
     label: Option<DetectionLabelId>,
     spellings: usize,
+    /// Whether the memory gives the referent the evidence a new entity
+    /// needs; a referent without it keeps no kind.
+    evidenced: bool,
 }
 
 /// One entity slot of a decoded fact.
@@ -190,8 +200,112 @@ pub fn unify(
     }
     naming_facts(text, &referents, rows, &occurrences, &mut spellings);
 
-    let referent_of = referents_of(&mut spellings);
+    let mut referent_of = referents_of(&mut spellings);
+    weigh_evidence(labels, text, &occurrences, &mut spellings, &mut referent_of);
     rewrite(labels, rows, &occurrences, &spellings, &referent_of);
+}
+
+/// Marks each referent known only by descriptions that has no name evidence.
+/// A description is a role the composer named with more words than the name
+/// (`quote ≠ name`), or a detected head of a description the composer left
+/// unnamed (an occurrence grounding gave no kind and no name). A referent
+/// with a listed name, a naming fact, a role citing a detected span, or a
+/// role whose quote is its name is not one.
+fn weigh_evidence(
+    labels: &DetectionLabels,
+    text: &str,
+    occurrences: &[Occurrence],
+    spellings: &mut Spellings,
+    referent_of: &mut [Referent],
+) {
+    let count = spellings.rows.len();
+    let roots: Vec<usize> = (0..count).map(|index| spellings.root(index)).collect();
+    let mut bare = vec![false; count];
+    let mut composed = vec![false; count];
+    for (index, row) in spellings.rows.iter().enumerate() {
+        if row.standing == Standing::Named
+            || (row.standing == Standing::Proper && row.detected.is_none())
+        {
+            bare[roots[index]] = true;
+        }
+    }
+    for occurrence in occurrences {
+        let root = roots[occurrence.spelling];
+        match occurrence.named.as_deref() {
+            Some(name) => {
+                let quoted = occurrence.span.slice(text).ok().map(sense);
+                if quoted.as_deref() == Some(sense(name).as_str()) {
+                    bare[root] = true;
+                } else {
+                    composed[root] = true;
+                }
+            }
+            None if occurrence.label.is_some() => bare[root] = true,
+            None => {}
+        }
+    }
+    for index in 0..count {
+        let root = roots[index];
+        if bare[root] {
+            continue;
+        }
+        let referent = &referent_of[index];
+        let name = &spellings.rows[referent.canonical].text;
+        let person = referent
+            .label
+            .and_then(|label| labels.get(label))
+            .is_some_and(|label| label.key.rsplit(':').next() == Some("person"));
+        let others = (0..count)
+            .filter(|&other| roots[other] != root)
+            .map(|other| &*spellings.rows[other].text);
+        if !name_evidence(text, name, person, composed[root], others) {
+            referent_of[index].evidenced = false;
+        }
+    }
+}
+
+/// Whether the memory marks `name` as one individual's name rather than a
+/// common noun: the referent is a person; a word of the name holds a digit
+/// ("dock 7", "build 4.12.7", "INC-2041"); a word of the name is written in
+/// the memory, away from a sentence start, with an uppercase letter beside
+/// lowercase ones or as a single capital ("Warehouse C", "Rise and Crumb"),
+/// where an all-capital acronym ("MRI") marks nothing; the name holds
+/// another referent's name ("payments-api connection pool"); or, for a name
+/// the composer gave (`composed`), the name is a noun phrase of two or more
+/// words ("weekly ops review"). A detector's span is no composed name: its
+/// extent is the detector's, not a phrase the composer chose.
+pub fn name_evidence<'a>(
+    text: &str,
+    name: &str,
+    person: bool,
+    composed: bool,
+    mut others: impl Iterator<Item = &'a str>,
+) -> bool {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    person
+        || (composed && words.len() >= 2)
+        || name.chars().any(char::is_numeric)
+        || words.iter().any(|word| marked_in(text, word))
+        || others.any(|other| {
+            let other = sense(other);
+            !other.is_empty() && spells_inside(&sense(name), &other)
+        })
+}
+
+/// Whether `word` occurs in `text`, away from a sentence start, written with
+/// an uppercase letter beside a lowercase one or as a single capital letter.
+fn marked_in(text: &str, word: &str) -> bool {
+    let wanted = sense(word.trim_matches(|ch: char| !ch.is_alphanumeric()));
+    !wanted.is_empty()
+        && words(text).any(|word| {
+            let upper = word.text.chars().filter(|ch| ch.is_uppercase()).count();
+            let lower = word.text.chars().filter(|ch| ch.is_lowercase()).count();
+            let letters = word.text.chars().filter(|ch| ch.is_alphabetic()).count();
+            !word.sentence_start
+                && sense(word.text) == wanted
+                && upper > 0
+                && (lower > 0 || letters == 1)
+        })
 }
 
 fn occurrences(
@@ -224,7 +338,7 @@ fn occurrences(
                 }
                 CandidateEntityRef::Named(mention) => {
                     let named = entity.resolved_name();
-                    let described = named.and(mention.label);
+                    let described = mention.label;
                     (mention.span, mention.label, named, described)
                 }
                 CandidateEntityRef::Source(_) => continue,
@@ -427,6 +541,7 @@ fn referents_of(spellings: &mut Spellings) -> Vec<Referent> {
                 .as_ref()
                 .expect("every root gathers its group");
             Referent {
+                evidenced: true,
                 canonical: group.canonical,
                 label: group
                     .listed
@@ -460,11 +575,10 @@ fn rewrite(
             .iter()
             .filter_map(|occurrence| {
                 let referent = &referent_of[occurrence.spelling];
-                (referent.spellings > 1 || referent.label != occurrence.label).then_some((
-                    occurrence.field,
-                    referent,
-                    occurrence.span,
-                ))
+                (referent.spellings > 1
+                    || !referent.evidenced
+                    || referent.label != occurrence.label)
+                    .then_some((occurrence.field, referent, occurrence.span))
             })
             .collect();
         if changes.is_empty() {
@@ -488,8 +602,8 @@ fn rewrite(
             let CandidateSlot::Entity(entity) = value else {
                 continue;
             };
-            let proposed_type = referent
-                .label
+            let label = referent.label.filter(|_| referent.evidenced);
+            let proposed_type = label
                 .and_then(|label| labels.get(label))
                 .and_then(|label| {
                     AssertionEntityType::new(
@@ -501,12 +615,13 @@ fn rewrite(
                     )
                     .ok()
                 })
-                .or_else(|| entity.proposed_type.clone());
+                .or_else(|| {
+                    entity.proposed_type.clone().filter(|kind| {
+                        referent.evidenced || kind.resolution() != EntityTypeResolution::Open
+                    })
+                });
             let mut unified = CandidateEntity::new(
-                CandidateEntityRef::Named(NamedMention {
-                    span,
-                    label: referent.label,
-                }),
+                CandidateEntityRef::Named(NamedMention { span, label }),
                 proposed_type,
                 false,
             );

@@ -661,6 +661,17 @@ impl Modality {
             Self::Intended | Self::Scheduled | Self::Required | Self::Permitted
         )
     }
+
+    /// Whether the source asserts the proposition as holding: actual, or a
+    /// commitment. Only an asserted fact files a statement; a possible,
+    /// expected, desired, advised or counterfactual one stays an assertion.
+    ///
+    /// - Lease "The tenant must give 60 days notice" → `required`: asserted.
+    /// - Lease "If the landlord agrees, the tenant could give 30 days" → `possible`: not asserted.
+    #[must_use]
+    pub const fn is_asserted(self) -> bool {
+        matches!(self, Self::Actual) || self.is_commitment()
+    }
 }
 
 /// Whether the assertion applies to one instance or repeats.

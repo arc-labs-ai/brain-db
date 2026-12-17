@@ -539,3 +539,105 @@ fn an_undated_value_holds_from_its_ingestion_time_and_a_later_write_supersedes_i
         assert_eq!(new_row.valid_from_unix_nanos, Some(later));
     }
 }
+
+/// Publishes `stated` from `memory_id` at `lsn` with `modality`, under
+/// `domain`'s single-valued property, and returns the statements it filed.
+fn publish_with_modality(
+    db: &crate::MetadataDb,
+    vocabulary: &ActiveVocabulary,
+    memory_id: MemoryId,
+    lsn: u64,
+    domain: &Domain,
+    stated: &Stated,
+    modality: brain_core::nodes::Modality,
+) -> Vec<StatementId> {
+    if memory_id != memory(1) {
+        seed_memory(db, memory_id, Some(SUBJECT));
+    }
+    let mut input =
+        FixtureExtraction::new(vocabulary, stated.text, &[(stated.subject, domain.label)])
+            .with_modality(modality);
+    input.stated_value(
+        stated.surface,
+        &[stated.subject, stated.value],
+        Some(stated.at),
+        property(domain.property, PropertyValues::One),
+    );
+    let (applied, _) = input.publish(db, memory_id, lsn);
+    applied
+        .into_documents()
+        .into_iter()
+        .map(|document| document.id)
+        .collect()
+}
+
+#[test]
+fn a_value_stated_only_as_possible_files_no_statement_and_leaves_the_stated_value_current() {
+    use brain_core::nodes::Modality;
+    for domain in &DOMAINS {
+        let (_dir, db, first) = fixture();
+        let vocabulary = vocabulary(&db);
+        let old = publish_with_modality(
+            &db,
+            &vocabulary,
+            first,
+            10,
+            domain,
+            &domain.earlier,
+            Modality::Required,
+        );
+        let [old] = old.as_slice() else {
+            panic!("a required value files its statement: {old:?}");
+        };
+        for (slot, modality) in [
+            Modality::Possible,
+            Modality::Expected,
+            Modality::Desired,
+            Modality::Counterfactual,
+            Modality::Recommended,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let filed = publish_with_modality(
+                &db,
+                &vocabulary,
+                memory(2 + slot as u64),
+                11 + slot as u64,
+                domain,
+                &domain.later,
+                modality,
+            );
+            assert!(
+                filed.is_empty(),
+                "{modality:?} {}: {filed:?}",
+                domain.property
+            );
+            assert_eq!(
+                statement(&db, *old).currency,
+                Currency::Current,
+                "{modality:?}"
+            );
+        }
+        let filed = publish_with_modality(
+            &db,
+            &vocabulary,
+            memory(9),
+            20,
+            domain,
+            &domain.later,
+            Modality::Permitted,
+        );
+        let [new] = filed.as_slice() else {
+            panic!("a permitted value files its statement: {filed:?}");
+        };
+        let old_row = statement(&db, *old);
+        assert_eq!(
+            old_row.currency,
+            Currency::Superseded,
+            "{}",
+            domain.property
+        );
+        assert_eq!(old_row.superseded_by, Some(*new));
+    }
+}

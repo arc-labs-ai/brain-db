@@ -20,6 +20,10 @@
 //!   one's, else of the first actual fact, else of the first fact ("accept 30
 //!   days notice instead of 60" permitted, and its inner "instead of 60"
 //!   possible → one relation, permitted).
+//! - **A verb outranks a circumstance.** A circumstance or association edge
+//!   of a pair that a verb edge of the memory joins in the same polarity only
+//!   restates that the two are joined and is not projected ("Inês works at
+//!   Hospital Santa Maria" beside her shift's `location` there).
 
 use std::collections::HashMap;
 
@@ -59,6 +63,11 @@ impl LabelledEdge {
         self.association && !Self::is_circumstance(&self.role)
     }
 
+    /// Whether the edge states its pair's relation by the fact's own sense.
+    fn is_verb(&self) -> bool {
+        !self.association && !Self::is_circumstance(&self.role)
+    }
+
     fn pair(&self) -> (EntityId, EntityId) {
         (self.from.min(self.to), self.from.max(self.to))
     }
@@ -88,13 +97,26 @@ pub fn plan(edges: &[LabelledEdge]) -> Vec<Option<usize>> {
         let stated = members
             .iter()
             .any(|&index| !edges[index].is_bare_association());
+        // A verb edge (neither a circumstance nor an association) states the
+        // pair's relation; a circumstance or association edge of the same pair
+        // and polarity only restates where or that the two are joined.
+        let verb_polarities: Vec<_> = members
+            .iter()
+            .filter(|&&index| edges[index].is_verb())
+            .map(|&index| edges[index].qualification.polarity)
+            .collect();
+        let restates = |index: usize| {
+            (stated && edges[index].is_bare_association())
+                || (!edges[index].is_verb()
+                    && verb_polarities.contains(&edges[index].qualification.polarity))
+        };
         let kept: Vec<usize> = members
             .iter()
             .copied()
-            .filter(|&index| !(stated && edges[index].is_bare_association()))
+            .filter(|&index| !restates(index))
             .collect();
         for &index in members {
-            if stated && edges[index].is_bare_association() {
+            if restates(index) {
                 planned[index] = None;
             }
         }
