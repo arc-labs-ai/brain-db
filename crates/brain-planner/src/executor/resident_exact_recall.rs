@@ -1228,16 +1228,58 @@ impl RecallWeigher {
     }
 
     /// `weight` with its withdrawn share read from the claims committed
-    /// `memory` evidences.
+    /// `memory` evidences: over the claims of `matched` it evidences when
+    /// there is one, so a memory is judged on the facts the recall matched in
+    /// it; over all its claims otherwise.
     fn with_evidence(
         &self,
         mut weight: RecallWeight,
         memory: MemoryId,
+        matched: &[StatementId],
     ) -> RecallResult<RecallWeight> {
         #[cfg(test)]
         self.evidence_accesses.set(self.evidence_accesses.get() + 1);
-        weight.withdrawn = self.evidence_withdrawn(memory)?;
+        weight.withdrawn = match self.matched_withdrawn(memory, matched)? {
+            Some(share) => share,
+            None => self.evidence_withdrawn(memory)?,
+        };
         Ok(weight)
+    }
+
+    /// The share of the claims among the first [`STALE_EVIDENCE_CLAIMS`] of
+    /// `matched` that `memory` evidences and an operation withdrew, or `None`
+    /// when `memory` evidences none of them.
+    fn matched_withdrawn(
+        &self,
+        memory: MemoryId,
+        matched: &[StatementId],
+    ) -> RecallResult<Option<f32>> {
+        let memory = memory.to_be_bytes();
+        let (namespace, space) = (self.scope.namespace_id, self.scope.space_id_bytes);
+        let (mut claims, mut withdrawn) = (0_usize, 0_usize);
+        for statement in matched.iter().take(STALE_EVIDENCE_CLAIMS) {
+            let statement = statement.to_bytes();
+            if self
+                .evidence
+                .get((namespace, space, memory, statement))
+                .map_err(ResidentSpaceRecordsError::from)?
+                .is_none()
+            {
+                continue;
+            }
+            let Some(claim) = self
+                .statements
+                .get(&statement)
+                .map_err(ResidentSpaceRecordsError::from)?
+            else {
+                continue;
+            };
+            claims += 1;
+            if withdrawn_by_operation(claim.value().currency) {
+                withdrawn += 1;
+            }
+        }
+        Ok((claims > 0).then(|| withdrawn as f32 / claims as f32))
     }
 
     /// The cell and standing of the claim stored as `statement`, when it is a
@@ -3842,7 +3884,8 @@ impl CandidateReads for SnapshotReads<'_> {
         {
             return Ok(weight);
         }
-        self.weigher.with_evidence(weight, memory)
+        let matched = self.matched.get(&memory).map_or(&[][..], Vec::as_slice);
+        self.weigher.with_evidence(weight, memory, matched)
     }
 
     fn sources(&mut self, summary: MemoryId) -> RecallResult<Option<Vec<MemoryId>>> {
@@ -5039,7 +5082,7 @@ mod weight_tests {
             weigher
                 .weigh(row, false)
                 .unwrap()
-                .map(|weight| weigher.with_evidence(weight, row.memory_id()).unwrap())
+                .map(|weight| weigher.with_evidence(weight, row.memory_id(), &[]).unwrap())
         }
     }
 
@@ -5061,7 +5104,7 @@ mod weight_tests {
                 row_visits += 1;
                 if let Some(weight) = weigher.weigh(row, false).unwrap() {
                     let id = row.memory_id();
-                    assert!(!weigher.with_evidence(weight, id).unwrap().is_stale());
+                    assert!(!weigher.with_evidence(weight, id, &[]).unwrap().is_stale());
                     surviving.push(id);
                 }
             }
@@ -5263,6 +5306,42 @@ mod weight_tests {
             let elsewhere = space.fact(unrelated.memory_id(), 9, 98, currency_byte::CURRENT, None);
             let unasked = HashMap::from([(unrelated.memory_id(), vec![elsewhere])]);
             assert!(successions(&unasked).is_empty(), "{domain}");
+        }
+    }
+
+    /// A memory holding one superseded and one current claim is not demoted
+    /// for a cue that matched its current claim — a patient's current
+    /// medication beside a replaced reading, a contract's current signer
+    /// beside a renegotiated price, a sensor's current location beside a
+    /// replaced reading — and is still demoted when the cue matched the
+    /// superseded claim or matched nothing in it.
+    #[test]
+    fn a_memory_is_weighed_on_the_claims_the_cue_matched() {
+        for (domain, subject) in [("medication", 1), ("contract", 2), ("sensor", 3)] {
+            let space = Space::new();
+            let mixed = space.memory(1, 0.6);
+            let replaced = space.fact(
+                mixed.memory_id(),
+                subject,
+                10,
+                currency_byte::SUPERSEDED,
+                None,
+            );
+            let current = space.fact(mixed.memory_id(), subject, 20, currency_byte::CURRENT, None);
+            let txn = space.db.read_txn().unwrap();
+            let inputs = ExactRecallInputs::new("cue", None, 0.0).read_at(T0);
+            let weigher = RecallWeigher::open(&txn, space.scope, &inputs).unwrap();
+            let share = |matched: &[StatementId]| {
+                let weight = weigher.weigh(&mixed, false).unwrap().unwrap();
+                weigher
+                    .with_evidence(weight, mixed.memory_id(), matched)
+                    .unwrap()
+                    .withdrawn_share()
+            };
+            assert_eq!(share(&[current]), 0.0, "{domain}");
+            assert_eq!(share(&[replaced]), 1.0, "{domain}");
+            assert_eq!(share(&[]), 0.5, "{domain}");
+            assert_eq!(share(&[StatementId::new()]), 0.5, "{domain}");
         }
     }
 }
