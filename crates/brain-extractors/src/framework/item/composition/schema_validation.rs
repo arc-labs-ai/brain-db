@@ -58,6 +58,7 @@ pub fn check(
             "object" => value.is_object(),
             "array" => value.is_array(),
             "null" => value.is_null(),
+            "boolean" => value.is_boolean(),
             _ => unreachable!("embedded compose schema type"),
         };
         if !matches(value) {

@@ -256,6 +256,10 @@ pub fn bind(
                 if let Some(index) = spelling_hit(&matched, spelling) {
                     used.insert(index);
                     *value = entity(&referents[index], None);
+                } else if let Some(index) = identified_by(&referents, text, quote, spelling) {
+                    used.insert(index);
+                    let identifier = spelling.to_owned();
+                    *value = entity(&referents[index], Some(&identifier));
                 } else if let Some(reference) = source_referent(input, evidence.span(), spelling) {
                     *value = source_entity(reference);
                 } else {
@@ -311,7 +315,12 @@ pub fn bind(
                 _ => None,
             };
             let witnessed = cited_surface.unwrap_or(literal);
-            let exact = spelling_hit(&matched, witnessed);
+            let exact = spelling_hit(&matched, witnessed).or_else(|| match citation {
+                CandidateCitation::Quote(CitationRef::Text(span)) => {
+                    identified_by(&referents, text, *span, literal)
+                }
+                _ => None,
+            });
             if let Some(index) = exact {
                 used.insert(index);
                 let referent = &referents[index];
@@ -352,6 +361,32 @@ pub fn bind(
         }
     }
     super::identity::unify(input, findings, names, rows);
+}
+
+/// The one referent whose longer name spells, as whole words, the identifier
+/// a role cites inside it, and that holds no other referent: the role names
+/// that referent by its identifier ("Sensor T-12 … T-12", "Flight UA-917 …
+/// UA-917", "Lot B12-7 … B12-7"). An identifier is a code mixing letters and
+/// digits ([`is_identifier`]); a role whose words are anything else never
+/// binds to a longer name around it, since words inside a name may name
+/// another referent ("Leah" inside "Leah's bakery").
+fn identified_by(referents: &[Referent], text: &str, cited: Span, words: &str) -> Option<usize> {
+    if !is_identifier(words) {
+        return None;
+    }
+    let words = sense(words);
+    let mut around = (0..referents.len()).filter(|&index| {
+        let outer = referents[index].span;
+        outer != cited
+            && contains(outer, cited)
+            && outer
+                .slice(text)
+                .is_ok_and(|name| spells_inside(&sense(name), &words))
+            && inside(referents, outer)
+                .all(|other| other == index || contains(cited, referents[other].span))
+    });
+    let found = around.next()?;
+    around.next().is_none().then_some(found)
 }
 
 /// Indices of the referents wholly inside `span`; `referents` is sorted by span.

@@ -177,6 +177,7 @@ pub fn unify(
         if let Some(name) = &occurrence.named {
             classifier_names(text, &referents, occurrence, name, &mut spellings);
         }
+        identifier_names(text, &referents, occurrence, &mut spellings);
     }
     naming_facts(text, &referents, rows, &occurrences, &mut spellings);
 
@@ -270,6 +271,39 @@ fn classifier_names(
         let row = &mut spellings.rows[occurrence.spelling];
         row.standing = row.standing.max(Standing::Named);
     }
+}
+
+/// Joins a slot that cites an identifier inside a longer name with that name
+/// when the name spells the identifier as whole words and holds no other
+/// referent ("Sensor T-12" and the "T-12" inside it): an identifier
+/// designates one thing, so the longer name is that thing with a classifier.
+fn identifier_names(
+    text: &str,
+    referents: &[(Span, usize)],
+    occurrence: &Occurrence,
+    spellings: &mut Spellings,
+) {
+    let Ok(cited) = occurrence.span.slice(text) else {
+        return;
+    };
+    if !is_identifier(cited) {
+        return;
+    }
+    let cited = sense(cited);
+    let mut around = referents.iter().filter(|&&(span, _)| {
+        span != occurrence.span
+            && contains(span, occurrence.span)
+            && span
+                .slice(text)
+                .is_ok_and(|name| spells_inside(&sense(name), &cited))
+            && inside(referents, span)
+                .iter()
+                .all(|&(hit, _)| hit == span || contains(occurrence.span, hit))
+    });
+    let (Some(&(_, outer)), None) = (around.next(), around.next()) else {
+        return;
+    };
+    spellings.join(outer, occurrence.spelling);
 }
 
 /// A fact stating a property of its subject whose object is the same
@@ -465,16 +499,6 @@ fn inside(referents: &[(Span, usize)], span: Span) -> Vec<(Span, usize)> {
         .filter(|(hit, _)| contains(span, *hit))
         .copied()
         .collect()
-}
-
-/// Whether `name` occurs in `longer` as whole words and `longer` has more.
-fn spells_inside(longer: &str, name: &str) -> bool {
-    longer.len() > name.len()
-        && longer.match_indices(name).any(|(at, _)| {
-            let before = longer[..at].chars().next_back();
-            let after = longer[at + name.len()..].chars().next();
-            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
-        })
 }
 
 #[cfg(test)]

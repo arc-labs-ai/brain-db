@@ -454,7 +454,8 @@ impl<'a> AdmissionBindings<'a> {
             resolution,
             self.input.text(),
         )
-        .map_err(value_refusal)?;
+        .map_err(value_refusal)?
+        .with_symmetric(sense.is_symmetric());
         Ok(BoundPredicate {
             predicate,
             fallback,

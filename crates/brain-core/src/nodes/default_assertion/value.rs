@@ -49,6 +49,13 @@ pub struct Predicate {
     /// - Clinical note "Mia reports pain" → `resolution=declared(clinic:reports)`.
     /// - Ticket "Mia triaged it" → `resolution=open`.
     resolution: PredicateResolution,
+
+    /// Whether the relation holds the same with its two participants swapped,
+    /// as the composer reads the sense.
+    ///
+    /// - Chat "Tom is Leah's friend" → `symmetric=true` (Leah is Tom's friend).
+    /// - Org chart "Maria reports to David" → `symmetric=false`.
+    symmetric: bool,
 }
 
 /// The semantic kind of a filled structural slot.

@@ -453,6 +453,8 @@ struct Fact {
 struct Predicate {
     base_form: Box<str>,
     definition: Box<str>,
+    /// Whether the relation holds the same with its participants swapped.
+    symmetric: bool,
 }
 
 #[derive(Deserialize)]
@@ -665,7 +667,8 @@ impl Fact {
             predicate_path
                 .field(predicate_field)
                 .refuse(ComposeReason::InvalidPredicate)
-        })?;
+        })?
+        .with_symmetric(self.predicate.symmetric);
         let declared = input.declared_predicate(sense.base_form(), sense.definition());
         let residual = declared.is_none()
             && sense.base_form() == "mention"

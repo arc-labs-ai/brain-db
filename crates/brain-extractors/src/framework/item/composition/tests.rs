@@ -16,7 +16,7 @@ use crate::framework::assertion_stages::{ComposeStageLimits, DetectInput, Detect
 
 fn fact(quote: &str) -> Value {
     json!({
-        "id": null, "quote": quote, "predicate": {"base_form": "arrive", "definition": "reach a place"},
+        "id": null, "quote": quote, "predicate": {"base_form": "arrive", "definition": "reach a place", "symmetric": false},
         "roles": [], "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
         "source": {"who": "Ana", "relayed_by": null}, "basis": "stated", "links": []
@@ -1175,7 +1175,7 @@ fn compose_keeps_the_questions_a_memory_answers_with_located_answers() {
 
 fn predication(quote: &str, base_form: &str, roles: &[(&str, &str)]) -> Value {
     let mut row = fact(quote);
-    row["predicate"] = json!({"base_form": base_form, "definition": base_form});
+    row["predicate"] = json!({"base_form": base_form, "definition": base_form, "symmetric": false});
     row["roles"] = roles
         .iter()
         .map(|(role, quote)| json!({"role": role, "quote": quote}))
@@ -1928,4 +1928,43 @@ fn a_fact_with_no_relay_and_no_named_speaker_is_attributed_to_the_creator() {
         ComposeReason::InvalidSource,
         "facts[4].source.who",
     );
+}
+
+/// Friendship, a marriage and a reporting line: the composer marks whether
+/// the relation reads the same with its participants swapped, and decode
+/// keeps that reading on the sense.
+#[test]
+fn the_composer_marks_whether_a_relation_reads_the_same_both_ways() {
+    for (text, quote, base_form, roles, marked) in [
+        (
+            "Tom is Leah's friend.",
+            "Tom is Leah's friend",
+            "friend",
+            [("subject", "Tom"), ("object", "Leah")],
+            true,
+        ),
+        (
+            "Ana married Kai in May.",
+            "Ana married Kai",
+            "marry",
+            [("subject", "Ana"), ("object", "Kai")],
+            true,
+        ),
+        (
+            "Maria reports to David.",
+            "Maria reports to David",
+            "report to",
+            [("subject", "Maria"), ("object", "David")],
+            false,
+        ),
+    ] {
+        let mut row = predication(quote, base_form, &roles);
+        row["predicate"]["symmetric"] = json!(marked);
+        let composed = fixture(text, json!({"assertions": [row]}));
+        let CandidateOutcome::Decoded(candidate) = &composed.as_slice()[0].outcome else {
+            panic!("{text}: {:?}", composed.as_slice()[0]);
+        };
+        let sense = &candidate.parts().predicate.as_ref().unwrap().sense;
+        assert_eq!(sense.is_symmetric(), marked, "{text}");
+    }
 }

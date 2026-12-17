@@ -1213,7 +1213,7 @@ fn assert_unresolved_time(row: &AssertionInspectRow) {
 
 fn wire_fact(quote: &str, base_form: &str, roles: &[(&str, &str)]) -> Value {
     json!({
-        "id": null, "quote": quote, "predicate": {"base_form": base_form, "definition": base_form},
+        "id": null, "quote": quote, "predicate": {"base_form": base_form, "definition": base_form, "symmetric": false},
         "roles": roles.iter().map(|(role, quote)| json!({"role": role, "quote": quote})).collect::<Vec<_>>(),
         "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
         "property": null,

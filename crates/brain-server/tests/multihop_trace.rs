@@ -987,7 +987,7 @@ fn occurrence_candidates(evidence: &str) -> JsonValue {
         .collect();
     let mut occurrence = json!({
         "id": null, "quote": evidence,
-        "predicate": {"base_form": "review", "definition": "examine the inventory"},
+        "predicate": {"base_form": "review", "definition": "examine the inventory", "symmetric": false},
         "roles": roles, "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": null,
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},

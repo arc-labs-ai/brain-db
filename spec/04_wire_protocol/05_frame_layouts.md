@@ -2126,8 +2126,10 @@ the last complete set read from storage. See the
 `text` is the assertion's self-contained restatement. `span` cites the
 utterance as a nonempty half-open UTF-8 byte range. `predicate` is null for
 an unstructured assertion. Otherwise it is
-`{base_form, definition, text, span, lang, resolution}`, with nullable
-`text` and `span`. `resolution` is `open` or `{declared: predicate_id}`.
+`{base_form, definition, text, span, lang, resolution, symmetric}`, with
+nullable `text` and `span`. `resolution` is `open` or `{declared: predicate_id}`.
+`symmetric` is true when the relation holds the same with its participants
+swapped.
 
 Each entry in `roles` or `circumstances` has `slot`, `value`, `citation` and
 nullable `schema_role`. A qualifier carries `label`, content may carry

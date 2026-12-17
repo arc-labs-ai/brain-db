@@ -824,6 +824,29 @@ fn same_fact(left: &AssertionCandidate, right: &AssertionCandidate) -> bool {
         && same_slots(&left.circumstances, &right.circumstances)
 }
 
+/// Whether `name` occurs in `longer` as whole words and `longer` has more.
+fn spells_inside(longer: &str, name: &str) -> bool {
+    longer.len() > name.len()
+        && longer.match_indices(name).any(|(at, _)| {
+            let before = longer[..at].chars().next_back();
+            let after = longer[at + name.len()..].chars().next();
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        })
+}
+
+/// Whether `words` are one identifier: a single token, trimmed of edge
+/// punctuation, that mixes letters and digits in any script ("T-12",
+/// "INC-2041", "v3.8.1", "B12-7"). Such a code designates one thing, so a
+/// name built around it ("Sensor T-12") and the bare code are one referent.
+fn is_identifier(words: &str) -> bool {
+    let mut tokens = words.split_whitespace();
+    let (Some(token), None) = (tokens.next(), tokens.next()) else {
+        return false;
+    };
+    let token = token.trim_matches(|ch: char| !ch.is_alphanumeric());
+    token.chars().any(char::is_alphabetic) && token.chars().any(char::is_numeric)
+}
+
 fn sense(text: &str) -> String {
     text.nfc()
         .flat_map(char::to_lowercase)

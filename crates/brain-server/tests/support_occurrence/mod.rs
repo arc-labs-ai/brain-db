@@ -85,7 +85,7 @@ pub async fn create(server: &Server, client: &mut Client, space: Space) {
 pub fn fact(quote: &str, subject: &str, object: &str) -> Value {
     json!({
         "id": null, "quote": quote,
-        "predicate": {"base_form": "mention", "definition": "Name the participants of a statement."},
+        "predicate": {"base_form": "mention", "definition": "Name the participants of a statement.", "symmetric": false},
         "roles": [{"role": "subject", "quote": subject}, {"role": "object", "quote": object}],
         "circumstances": [], "polarity": "positive", "modality": "actual",
         "recurrence": "single", "property": null, "basis": "stated", "links": [],

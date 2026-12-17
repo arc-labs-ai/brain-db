@@ -124,8 +124,10 @@ subject whose value the object states — its normalized name (lowercased,
 whitespace runs collapsed) and `values`, `one` when the subject holds a single
 value of it at a time or `many` when values accumulate — and only an
 assertion with a predicate carries it. A predicate records `base_form`, `definition`, optional cited
-`text` and `span`, `lang` and `resolution`. An open predicate keeps its
-source-language sense. A declared predicate binds to the active schema's
+`text` and `span`, `lang`, `resolution` and `symmetric` — whether the relation
+holds the same with its two participants swapped ("friend", "married to"), as
+the composer reads the sense; the association sense `related_to` is symmetric.
+An open predicate keeps its source-language sense. A declared predicate binds to the active schema's
 predicate ID and role shapes. Admission obtains entity evidence and
 declared vocabulary from the active schema. A value without grounded
 entity identity can remain a literal with a recorded downgrade.
