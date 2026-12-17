@@ -19,10 +19,15 @@
 //!   proper name outrank other proper names (detector spans, names given by
 //!   a naming fact), which outrank descriptions the composer named a role by
 //!   ("bakery"); among equals the first use in the text wins.
-//! - **Kind.** The kind the composer lists for a name of the referent
-//!   outranks detector labels, since the composer classifies the name against
-//!   the whole memory; otherwise the highest-scoring detector label of any of
-//!   the referent's spellings gives it.
+//! - **Kind.** The kind the composer lists for a proper name of the referent
+//!   outranks the kind it gives a role's name, which outranks detector labels,
+//!   since the composer classifies the referent against the whole memory;
+//!   otherwise the highest-scoring detector label of any of the referent's
+//!   spellings gives it.
+//! - **Evidence.** A referent with no kind — no listed name, no kind beside
+//!   the role's name, no detector span — is a description the text does not
+//!   mark as an individual (an event, a change, an abstract noun), and
+//!   admission keeps it as cited words.
 //!
 //! A slot is rewritten only when its referent has several spellings or its
 //! own label differs from the referent's kind; the slot keeps its cited span,
@@ -53,6 +58,9 @@ struct Spelling {
     standing: Standing,
     /// The composer's listed kind, at its earliest listing.
     listed: Option<(u32, DetectionLabelId)>,
+    /// The kind the composer gave a role it named by this spelling, at its
+    /// earliest use.
+    described: Option<(u32, DetectionLabelId)>,
     /// The highest-scoring detector label on this spelling.
     detected: Option<(f32, DetectionLabelId)>,
 }
@@ -84,6 +92,7 @@ impl Spellings {
             first,
             standing,
             listed: None,
+            described: None,
             detected: None,
         });
         self.parent.push(index);
@@ -172,7 +181,7 @@ pub fn unify(
     }
     referents.sort_by_key(|(span, _)| (span.start(), span.end()));
 
-    let occurrences = occurrences(text, findings, rows, &mut spellings);
+    let occurrences = occurrences(labels, text, findings, rows, &mut spellings);
     for occurrence in &occurrences {
         if let Some(name) = &occurrence.named {
             classifier_names(text, &referents, occurrence, name, &mut spellings);
@@ -185,6 +194,7 @@ pub fn unify(
 }
 
 fn occurrences(
+    labels: &DetectionLabels,
     text: &str,
     findings: &DetectedSpans,
     rows: &[ComposedCandidate],
@@ -199,15 +209,22 @@ fn occurrences(
             let CandidateSlot::Entity(entity) = role.value() else {
                 continue;
             };
-            let (span, label, named) = match entity.reference {
+            let (span, label, named, described) = match entity.reference {
                 CandidateEntityRef::Finding(id) => {
                     let Some(hit) = findings.get(id) else {
                         continue;
                     };
-                    (hit.span, Some(hit.label), None)
+                    let described = entity
+                        .proposed_type
+                        .as_ref()
+                        .and_then(|kind| referent_label_keyed(labels, kind.base_form()))
+                        .filter(|&kind| kind != hit.label);
+                    (hit.span, Some(hit.label), None, described)
                 }
                 CandidateEntityRef::Named(mention) => {
-                    (mention.span, mention.label, entity.resolved_name())
+                    let named = entity.resolved_name();
+                    let described = named.and(mention.label);
+                    (mention.span, mention.label, named, described)
                 }
                 CandidateEntityRef::Source(_) => continue,
             };
@@ -220,6 +237,12 @@ fn occurrences(
                     spellings.offer(surface, span.start(), Standing::Proper)
                 }
             };
+            if let Some(kind) = described {
+                let row = &mut spellings.rows[spelling];
+                if row.described.is_none_or(|(start, _)| span.start() < start) {
+                    row.described = Some((span.start(), kind));
+                }
+            }
             occurrences.push(Occurrence {
                 row,
                 field,
@@ -324,6 +347,7 @@ fn referents_of(spellings: &mut Spellings) -> Vec<Referent> {
         canonical: usize,
         spellings: usize,
         listed: Option<(u32, DetectionLabelId)>,
+        described: Option<(u32, DetectionLabelId)>,
         detected: Option<(f32, DetectionLabelId)>,
     }
     let count = spellings.rows.len();
@@ -339,6 +363,7 @@ fn referents_of(spellings: &mut Spellings) -> Vec<Referent> {
             canonical: index,
             spellings: 0,
             listed: None,
+            described: None,
             detected: None,
         });
         group.spellings += 1;
@@ -348,6 +373,11 @@ fn referents_of(spellings: &mut Spellings) -> Vec<Referent> {
         if let Some(listed) = row.listed {
             if group.listed.is_none_or(|(start, _)| listed.0 < start) {
                 group.listed = Some(listed);
+            }
+        }
+        if let Some(described) = row.described {
+            if group.described.is_none_or(|(start, _)| described.0 < start) {
+                group.described = Some(described);
             }
         }
         if let Some(detected) = row.detected {
@@ -366,6 +396,7 @@ fn referents_of(spellings: &mut Spellings) -> Vec<Referent> {
                 canonical: group.canonical,
                 label: group
                     .listed
+                    .or(group.described)
                     .map(|(_, label)| label)
                     .or(group.detected.map(|(_, label)| label)),
                 spellings: group.spellings,
@@ -454,6 +485,18 @@ fn rewrite(
         }
         let _ = candidate.replace_grounded_parts(parts);
     }
+}
+
+/// The referent label whose key, without its schema namespace, is `key`.
+fn referent_label_keyed(labels: &DetectionLabels, key: &str) -> Option<DetectionLabelId> {
+    let key = key.rsplit(':').next().unwrap_or(key);
+    labels
+        .groups()
+        .iter()
+        .filter(|group| group.kind == LabelGroupKind::Entity)
+        .flat_map(|group| group.labels.iter())
+        .find(|label| label.key.rsplit(':').next() == Some(key))
+        .map(|label| label.id)
 }
 
 /// The referents wholly inside `span`; `referents` is sorted by span.

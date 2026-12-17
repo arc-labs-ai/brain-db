@@ -426,6 +426,7 @@ pub struct DerivationAttemptContext {
     source: Option<SourceContext>,
     ingested_at: IngestedAt,
     schema: Arc<AssertionSchema>,
+    known: crate::nodes::KnownProperties,
 }
 
 impl DerivationAttemptContext {
@@ -442,7 +443,22 @@ impl DerivationAttemptContext {
             source,
             ingested_at,
             schema,
+            known: crate::nodes::KnownProperties::default(),
         })
+    }
+
+    /// The attempt with the single-valued properties the space records for
+    /// the referents the memory names, offered to its composition.
+    #[must_use]
+    pub fn with_known_properties(mut self, known: crate::nodes::KnownProperties) -> Self {
+        self.known = known;
+        self
+    }
+
+    /// The single-valued properties offered to the memory's composition.
+    #[must_use]
+    pub const fn known_properties(&self) -> &crate::nodes::KnownProperties {
+        &self.known
     }
 
     /// The memory's recorded ingestion time, identical on every replay of its write.

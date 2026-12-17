@@ -1,10 +1,12 @@
 //! A memory names the holder of a property by a description ("the patient",
-//! "this tenant", "the renewal") as often as by a proper name. The composer
+//! "this tenant", "the contract") as often as by a proper name. The composer
 //! names the one individual a definite description picks out, and admission
 //! binds that name to the entity the space already knows, so a later value of
 //! a single-valued property supersedes the earlier one however each memory
 //! referred to its subject. A property whose value is a time projects that
-//! time, so a new schedule supersedes the old one.
+//! time, so a new schedule supersedes the old one. A description creates an
+//! entity only with a kind; one without ("the renewal", "the deploy", "a
+//! discount") stays cited words.
 
 use super::liveness::{citation, vocabulary, FixtureExtraction};
 use super::*;
@@ -25,10 +27,12 @@ use brain_core::truth::Currency;
 enum Holder {
     /// A detector finding on the holder's name, with its referent label.
     Detected(&'static str, &'static str),
-    /// A quoted description the composer names.
+    /// A quoted description the composer names, with the referent label of
+    /// its kind.
     Described {
         quote: &'static str,
         name: &'static str,
+        kind: &'static str,
     },
 }
 
@@ -66,6 +70,7 @@ const DESCRIBED: [Domain; 3] = [
             holder: Holder::Described {
                 quote: "the patient",
                 name: "patient",
+                kind: "person",
             },
             value: "130/85",
             at: "2023-02-15T08:00:00Z",
@@ -79,6 +84,7 @@ const DESCRIBED: [Domain; 3] = [
             holder: Holder::Described {
                 quote: "the tenant",
                 name: "tenant",
+                kind: "person",
             },
             value: "60 days",
             at: "2023-05-01T00:00:00Z",
@@ -89,6 +95,7 @@ const DESCRIBED: [Domain; 3] = [
             holder: Holder::Described {
                 quote: "this tenant",
                 name: "Tenant",
+                kind: "person",
             },
             value: "30 days",
             at: "2023-06-01T00:00:00Z",
@@ -97,27 +104,43 @@ const DESCRIBED: [Domain; 3] = [
     Domain {
         property: "annual price",
         earlier: Stated {
-            text: "On 2023-03-03T00:00:00Z the renewal was signed at $48,000 per year.",
+            text: "On 2023-03-03T00:00:00Z the contract was signed at $48,000 per year.",
             surface: "signed",
             holder: Holder::Described {
-                quote: "the renewal",
-                name: "renewal",
+                quote: "the contract",
+                name: "contract",
+                kind: "thing",
             },
             value: "$48,000 per year",
             at: "2023-03-03T00:00:00Z",
         },
         later: Stated {
-            text: "On 2023-04-10T00:00:00Z Acme cut the renewal to $45,000 per year.",
+            text: "On 2023-04-10T00:00:00Z Acme cut the contract to $45,000 per year.",
             surface: "cut",
             holder: Holder::Described {
-                quote: "the renewal",
-                name: "renewal",
+                quote: "the contract",
+                name: "contract",
+                kind: "thing",
             },
             value: "$45,000 per year",
             at: "2023-04-10T00:00:00Z",
         },
     },
 ];
+
+/// The referent label whose key is `kind`; `""` names none.
+fn referent_label(
+    vocabulary: &ActiveVocabulary,
+    kind: &str,
+) -> Option<brain_core::nodes::assertion_derivation::DetectionLabelId> {
+    vocabulary
+        .detection_labels()
+        .groups()
+        .iter()
+        .flat_map(|group| &group.labels)
+        .find(|label| label.key.rsplit(':').next() == Some(kind))
+        .map(|label| label.id)
+}
 
 fn property(name: &str) -> StateProperty {
     StateProperty::new(name, PropertyValues::One).unwrap()
@@ -161,13 +184,19 @@ fn time(
     }
 }
 
-fn subject(text: &str, holder: Holder) -> CandidateRole {
+fn subject(vocabulary: &ActiveVocabulary, text: &str, holder: Holder) -> CandidateRole {
     let value = match holder {
         // The fixture turns a quote spelling a finding into that finding's entity.
         Holder::Detected(name, _) => quoted(text, name),
-        Holder::Described { quote, name } => CandidateSlot::Entity(
-            CandidateEntity::named(citation(text, quote), name, None).unwrap(),
-        ),
+        Holder::Described { quote, name, kind } => {
+            let mut entity = CandidateEntity::named(citation(text, quote), name, None).unwrap();
+            if let brain_core::nodes::assertion_derivation::CandidateEntityRef::Named(mention) =
+                &mut entity.reference
+            {
+                mention.label = referent_label(vocabulary, kind);
+            }
+            CandidateSlot::Entity(entity)
+        }
     };
     CandidateRole::Slot {
         slot: StructuralSlot::Subject,
@@ -204,7 +233,7 @@ fn publish(
             AssertionKind::State,
             stated.surface,
             vec![
-                subject(stated.text, stated.holder),
+                subject(vocabulary, stated.text, stated.holder),
                 CandidateRole::Slot {
                     slot: StructuralSlot::Object,
                     value: quoted(stated.text, stated.value),
@@ -362,10 +391,12 @@ fn publish_schedule(
         AssertionKind::State,
         surface,
         vec![subject(
+            vocabulary,
             text,
             Holder::Described {
                 quote,
                 name: holder_name(quote),
+                kind: "thing",
             },
         )],
         vec![time(
@@ -425,5 +456,84 @@ fn a_property_whose_value_is_a_time_projects_it_and_a_later_time_supersedes_it()
         assert_eq!(old_row.valid_from_unix_nanos, Some(100 * HOUR));
         assert_eq!(old_row.valid_to_unix_nanos, Some(200 * HOUR));
         assert_eq!(new_row.currency, Currency::Current);
+    }
+}
+
+/// A description the composer named with no kind: contract, deployment log,
+/// retail note.
+const UNTYPED: [(&str, &str, &str, &str, &str); 3] = [
+    (
+        "On 2023-04-10T00:00:00Z the renewal dropped to $45,000 per year.",
+        "the renewal",
+        "renewal",
+        "$45,000 per year",
+        "dropped",
+    ),
+    (
+        "On 2023-04-11T10:05:00Z the deploy took 14 minutes.",
+        "the deploy",
+        "deploy",
+        "14 minutes",
+        "took",
+    ),
+    (
+        "On 2023-04-12T00:00:00Z a discount of 10% applied.",
+        "a discount",
+        "discount",
+        "10%",
+        "applied",
+    ),
+];
+
+#[test]
+fn a_description_without_a_kind_stays_cited_words_and_creates_no_entity_in_each_domain() {
+    for (text, quote, name, value, verb) in UNTYPED {
+        let (_dir, db, first) = fixture();
+        let vocabulary = vocabulary(&db);
+        let entities = || {
+            db.read_txn()
+                .unwrap()
+                .open_table(crate::tables::entity::ENTITIES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count()
+        };
+        let before = entities();
+        let mut input = FixtureExtraction::new(&vocabulary, text, &[]);
+        let at = &text[3..23];
+        input.push(
+            AssertionKind::State,
+            verb,
+            vec![
+                subject(
+                    &vocabulary,
+                    text,
+                    Holder::Described {
+                        quote,
+                        name,
+                        kind: "",
+                    },
+                ),
+                CandidateRole::Slot {
+                    slot: StructuralSlot::Object,
+                    value: quoted(text, value),
+                },
+            ],
+            vec![time(
+                text,
+                at,
+                at,
+                TimePrecision::Second,
+                Zone::Offset(ZoneOffset::UTC),
+            )],
+            Some(property("amount")),
+        );
+        let (applied, _) = input.publish(&db, first, 10);
+        assert!(
+            applied.into_documents().is_empty(),
+            "{text}: a holder kept as cited words projects no statement"
+        );
+        assert_eq!(entities(), before, "{text}: no entity for {name}");
     }
 }

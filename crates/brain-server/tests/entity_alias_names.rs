@@ -155,8 +155,15 @@ fn quoted(role: &str, quote: &str) -> Value {
     json!({"role": role, "quote": quote})
 }
 
+/// A role whose quoted words the composer resolves to the referent `name`,
+/// classified by its referent label.
 fn named(role: &str, quote: &str, name: &str) -> Value {
-    json!({"role": role, "quote": quote, "name": name})
+    let kind = match name {
+        "Priya" | "Dr. Imani" | "Leah" | "Anna" => "person",
+        "Denver" | "Berlin" => "place",
+        _ => "thing",
+    };
+    json!({"role": role, "quote": quote, "name": name, "kind": kind})
 }
 
 /// The facts a model composes for each memory: each referring word is quoted

@@ -152,11 +152,23 @@
                     "many"
                   ],
                   "description": "one when the subject holds a single value of the property at a time, so a new value replaces the earlier one; many when values accumulate."
+                },
+                "known": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The id of the known property this fact states a new value of, when the fact's subject is that known property's holder and the property is the same, whatever words the memory uses for either; null otherwise."
                 }
               },
               "required": [
                 "name",
-                "values"
+                "values",
+                "known"
               ],
               "additionalProperties": false
             },
@@ -293,13 +305,18 @@
             },
             "name": {
               "type": "string",
-              "description": "The one identifiable referent the quoted words denote, written as its own name without the words around it, in the source language: the most specific proper name the memory gives that referent anywhere; otherwise, for a definite description of one particular individual the memory is about — a person, group, place, thing, agreement or event known by its role or kind — the plainest noun phrase for that individual, without determiners or possessives, spelled the same way whenever it recurs. Omit it for generic or abstract descriptions, properties and values. Examples: chat “Our team standup is at 9:30” → quote “Our team standup”, name “team standup”; clinical note “Patient's lisinopril was stopped” → quote “Patient's lisinopril”, name “lisinopril”; log “service auth-gateway restarted” → quote “service auth-gateway”, name “auth-gateway”; legal filing “Defendant Northwind Holdings filed” → quote “Defendant Northwind Holdings”, name “Northwind Holdings”; court record “The defendant appealed” → quote “The defendant”, name “defendant”; ops note “this primary database failed over” → quote “this primary database”, name “primary database”."
+              "description": "The one identifiable referent the quoted words denote, written as its own name without the words around it, in the source language: the most specific proper name the memory gives that referent anywhere; otherwise, for a definite description of one particular individual the memory is about — a person, group, place, thing, document or recurring occasion known by its role or kind — the plainest noun phrase for that individual, without determiners or possessives, spelled the same way whenever it recurs. Omit it for an event or change (a deploy, a renewal, a move), for generic or abstract descriptions (a discount, a delay) and for properties and values. Examples: chat “Our team standup is at 9:30” → quote “Our team standup”, name “team standup”; clinical note “Patient's lisinopril was stopped” → quote “Patient's lisinopril”, name “lisinopril”; log “service auth-gateway restarted” → quote “service auth-gateway”, name “auth-gateway”; legal filing “Defendant Northwind Holdings filed” → quote “Defendant Northwind Holdings”, name “Northwind Holdings”; court record “The defendant appealed” → quote “The defendant”, name “defendant”; ops note “this primary database failed over” → quote “this primary database”, name “primary database”."
+            },
+            "kind": {
+              "type": "string",
+              "description": "The kind of the referent the name names, from name_kinds, judged against the whole memory: a recurring meeting, a document or a device is a thing, not an organization. Empty when no kind fits."
             }
           },
           "required": [
             "role",
             "quote",
-            "name"
+            "name",
+            "kind"
           ],
           "additionalProperties": false
         },

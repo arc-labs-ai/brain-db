@@ -746,6 +746,7 @@ fn compose_fixture(
         brain_extractors::framework::assertion_stages::MemoryOrigin {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            known: brain_core::nodes::KnownProperties::none(),
         },
         findings,
         owner.schema(),

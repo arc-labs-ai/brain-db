@@ -136,7 +136,7 @@ fn role(role: &str, quote: &str) -> Value {
 fn facts(memory: &str) -> Vec<Value> {
     let prescribe = ("prescribe", "order a medication for a patient");
     let located = |base_form| (base_form, "be situated at a place");
-    let location = json!({"name": "location", "values": "one"});
+    let location = json!({"name": "location", "values": "one", "known": null});
     let sensor = |base_form| {
         fact(
             memory,
@@ -150,7 +150,7 @@ fn facts(memory: &str) -> Vec<Value> {
             memory,
             ("report to", "work under someone's supervision"),
             json!([role("subject", "M. Chen"), role("object", "D. Park")]),
-            json!({"name": "manager", "values": "one"}),
+            json!({"name": "manager", "values": "one", "known": null}),
         ),
         PRESCRIPTION => fact(
             memory,

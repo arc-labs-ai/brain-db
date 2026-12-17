@@ -35,7 +35,7 @@ fields! {
     Value => "value", Precision => "precision", Anchor => "anchor",
     Source => "source", Who => "who", RelayedBy => "relayed_by", Basis => "basis",
     Links => "links", Relation => "relation", Target => "target",
-    Property => "property", Name => "name", Values => "values",
+    Property => "property", Name => "name", Values => "values", Known => "known",
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -74,9 +74,9 @@ impl FactFieldPath {
 
     pub fn new(fact: u32, segments: &[FactPathSegment]) -> Result<Self, InvalidFactFieldPath> {
         use FactField::{
-            Anchor, BaseForm, Basis, Circumstances, Definition, Id, Kind, Links, Modality, Name,
-            Polarity, Precision, Predicate, Property, Quote, Recurrence, Relation, RelayedBy, Role,
-            Roles, Source, Target, Time, Value, Values, Who,
+            Anchor, BaseForm, Basis, Circumstances, Definition, Id, Kind, Known, Links, Modality,
+            Name, Polarity, Precision, Predicate, Property, Quote, Recurrence, Relation, RelayedBy,
+            Role, Roles, Source, Target, Time, Value, Values, Who,
         };
         use FactPathSegment::{Field, Index};
         let valid = matches!(
@@ -95,11 +95,15 @@ impl FactFieldPath {
                     | Basis
                     | Links
             )] | [Field(Predicate), Field(BaseForm | Definition)]
-                | [Field(Property), Field(Name | Values)]
+                | [Field(Property), Field(Name | Values | Known)]
                 | [Field(Time), Field(Value | Precision | Anchor | Quote)]
                 | [Field(Source), Field(Who | RelayedBy)]
                 | [Field(Roles | Circumstances | Links), Index(_)]
-                | [Field(Roles), Index(_), Field(Role | Quote | Value | Name)]
+                | [
+                    Field(Roles),
+                    Index(_),
+                    Field(Role | Quote | Value | Name | Kind)
+                ]
                 | [Field(Circumstances), Index(_), Field(Kind | Quote | Value)]
                 | [Field(Links), Index(_), Field(Relation | Target)]
         );

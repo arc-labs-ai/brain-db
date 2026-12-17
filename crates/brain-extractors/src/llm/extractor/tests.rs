@@ -630,7 +630,7 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
     );
     assert_eq!(
         assertion["property"]["anyOf"][0]["required"],
-        serde_json::json!(["name", "values"])
+        serde_json::json!(["name", "values", "known"])
     );
     assert_eq!(
         assertion["property"]["anyOf"][1]["type"],
@@ -648,7 +648,7 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|role| role["required"] == serde_json::json!(["role", "quote", "name"])));
+        .any(|role| role["required"] == serde_json::json!(["role", "quote", "name", "kind"])));
     let rules: Vec<u32> = super::INSTRUCTION
         .lines()
         .filter_map(|line| line.split_once(". "))
@@ -747,6 +747,7 @@ fn compose_reference_time_is_the_said_at_else_the_ingestion_time() {
             MemoryOrigin {
                 source: memory.source_context.as_ref(),
                 ingested_at: memory.ingested_at,
+                known: brain_core::nodes::KnownProperties::none(),
             },
             &findings,
             &schema,
@@ -2132,6 +2133,7 @@ fn compose_retains_the_provider_retry_hint_for_deferred_windows() {
         MemoryOrigin {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            known: brain_core::nodes::KnownProperties::none(),
         },
         &findings,
         &schema,
@@ -2254,6 +2256,7 @@ async fn compose_provider_request(
         MemoryOrigin {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            known: brain_core::nodes::KnownProperties::none(),
         },
         &findings,
         &schema,
@@ -2367,4 +2370,94 @@ async fn compose_openai_defers_to_the_model_limit_and_sends_configured_effort_an
     .await;
     assert_eq!(overridden["max_completion_tokens"], 9000);
     assert_eq!(overridden["reasoning_effort"], "low");
+}
+
+#[test]
+fn the_compose_task_offers_the_known_properties_of_the_memorys_referents_in_each_domain() {
+    let schema = AssertionSchema::new(
+        SchemaGenerationId::from_bytes([1; 32]),
+        Box::new([]),
+        Box::new([]),
+        SchemaViewLimits {
+            max_entries: 16,
+            max_text_bytes: 1024,
+        },
+    )
+    .unwrap();
+    // Chat schedule, contract price and clinical reading.
+    let cases = [
+        (
+            "Our team standup is at 9:30.",
+            "team standup",
+            "start time",
+            "T10:00",
+        ),
+        (
+            "Acme Corp cut the price.",
+            "Acme Corp",
+            "annual price",
+            "$48,000 per year",
+        ),
+        (
+            "Patient BP now 130/85.",
+            "Patient",
+            "blood pressure",
+            "150/95",
+        ),
+    ];
+    for (text, holder, property, value) in cases {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let findings = DetectInput {
+            memory_id: memory(text).id,
+            text,
+            schema: &schema,
+            deadline,
+            limits: DetectLimits {
+                max_group_windows: 1,
+                max_findings: 1,
+            },
+        }
+        .complete(Vec::new())
+        .unwrap();
+        let known =
+            brain_core::nodes::KnownProperties::new([brain_core::nodes::KnownProperty::new(
+                holder,
+                property,
+                Some(value),
+            )
+            .unwrap()]);
+        let task = |known| {
+            let input = ComposeInput::new(
+                text,
+                MemoryOrigin {
+                    source: None,
+                    ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+                    known,
+                },
+                &findings,
+                &schema,
+                deadline,
+                ComposeStageLimits {
+                    max_document_bytes: 1024,
+                    candidates: ComposeLimits {
+                        max_candidates: 4,
+                        max_roles: 4,
+                    },
+                },
+            )
+            .unwrap();
+            serde_json::from_str::<Value>(&super::compose_message(&input).unwrap()).unwrap()
+        };
+        assert_eq!(
+            task(&known)["known_properties"],
+            serde_json::json!([{"id": "p1", "holder": holder, "property": property, "value": value}]),
+            "{text}"
+        );
+        assert!(
+            task(brain_core::nodes::KnownProperties::none())
+                .get("known_properties")
+                .is_none(),
+            "{text}: nothing offered when the space records nothing"
+        );
+    }
 }

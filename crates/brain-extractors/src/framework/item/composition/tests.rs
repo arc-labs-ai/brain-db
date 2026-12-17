@@ -81,6 +81,26 @@ fn compose_with_origin(
     ingested_at: u64,
     named: &[&str],
 ) -> ComposedAssertions {
+    compose_knowing(
+        text,
+        document,
+        roles,
+        created_at,
+        ingested_at,
+        named,
+        brain_core::nodes::KnownProperties::none(),
+    )
+}
+
+fn compose_knowing(
+    text: &str,
+    document: Value,
+    roles: Box<[AssertionRole]>,
+    created_at: Option<CreatedAt>,
+    ingested_at: u64,
+    named: &[&str],
+    known: &brain_core::nodes::KnownProperties,
+) -> ComposedAssertions {
     let groups = if named.is_empty() {
         Box::default()
     } else {
@@ -168,6 +188,7 @@ fn compose_with_origin(
         crate::framework::assertion_stages::MemoryOrigin {
             source: Some(&source),
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(ingested_at),
+            known,
         },
         &findings,
         &schema,
@@ -1262,10 +1283,11 @@ fn a_noun_phrase_relation_never_asserts_a_relation_the_text_does_not_state() {
     ] {
         let (part, holder, held) = part;
         let mut owns = predication(part, "own", &[("subject", holder), ("object", held)]);
-        owns["property"] = json!({"name": "business owned", "values": "many"});
+        owns["property"] = json!({"name": "business owned", "values": "many", "known": null});
         if held == "bakery" {
             // The composer names the bakery by its proper name, as a role it identified.
             owns["roles"][1]["name"] = json!("Rise and Crumb");
+            owns["roles"][1]["kind"] = json!("");
         }
         let output = fixture_named(
             text,
@@ -1490,11 +1512,11 @@ fn a_verbless_fact_that_is_no_other_facts_argument_stays_a_fact() {
 #[test]
 fn a_stated_property_is_decoded_with_its_normalized_name_and_cardinality() {
     let mut reading = fact("Ana arrived");
-    reading["property"] = json!({"name": " Arrival  Gate ", "values": "one"});
+    reading["property"] = json!({"name": " Arrival  Gate ", "values": "one", "known": null});
     let mut hobby = fact("Lee departed");
-    hobby["property"] = json!({"name": "hobby", "values": "many"});
+    hobby["property"] = json!({"name": "hobby", "values": "many", "known": null});
     let mut blank = fact("Kim waited");
-    blank["property"] = json!({"name": "  ", "values": "one"});
+    blank["property"] = json!({"name": "  ", "values": "one", "known": null});
     let output = fixture(
         "Ana arrived. Lee departed. Kim waited.",
         json!({"assertions": [reading, hobby, blank]}),
@@ -1707,8 +1729,8 @@ fn a_noun_phrase_relation_between_listed_or_role_named_referents_stays_a_fact() 
         &[("subject", "Leah"), ("object", "bakery Rise and Crumb")],
     );
     owns["roles"] = json!([
-        {"role": "subject", "quote": "Leah", "name": "Leah"},
-        {"role": "object", "quote": "bakery Rise and Crumb", "name": "Rise and Crumb"},
+        {"role": "subject", "quote": "Leah", "name": "Leah", "kind": ""},
+        {"role": "object", "quote": "bakery Rise and Crumb", "name": "Rise and Crumb", "kind": ""},
     ]);
     let output = fixture(
         text,
@@ -1987,6 +2009,106 @@ fn a_value_another_fact_corrects_or_replaces_is_kept_denied() {
     }
 }
 
+/// One update that words its holder and property differently from the cell
+/// the space already records.
+struct Update {
+    text: &'static str,
+    subject: &'static str,
+    name: Option<&'static str>,
+    value: &'static str,
+    property: &'static str,
+    holder: &'static str,
+    known: &'static str,
+}
+
+const UPDATES: [Update; 3] = [
+    Update {
+        text: "Our team standup is at 9:30, not 9:00.",
+        subject: "Our team standup",
+        name: Some("team standup"),
+        value: "9:30",
+        property: "scheduled time",
+        holder: "team standup",
+        known: "start time",
+    },
+    Update {
+        text: "Acme Corp later reduced the renewal to $45,000 per year.",
+        subject: "the renewal",
+        name: None,
+        value: "$45,000 per year",
+        property: "renewal price",
+        holder: "contract",
+        known: "annual price",
+    },
+    Update {
+        text: "The landlord agreed to accept 30 days notice from this tenant.",
+        subject: "this tenant",
+        name: Some("tenant"),
+        value: "30 days",
+        property: "agreed notice period",
+        holder: "tenant",
+        known: "notice period",
+    },
+];
+
+fn stated_value(update: &Update, known: Value) -> Value {
+    let mut row = fact(update.text.trim_end_matches('.'));
+    let subject = match update.name {
+        Some(name) => json!({"role": "subject", "quote": update.subject, "name": name, "kind": ""}),
+        None => json!({"role": "subject", "quote": update.subject}),
+    };
+    row["roles"] = json!([subject, {"role": "object", "quote": update.value}]);
+    row["property"] = json!({"name": update.property, "values": "one", "known": known});
+    row
+}
+
+fn decoded_subject_and_property(output: &ComposedAssertions) -> (Option<String>, String) {
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+        panic!("decoded: {:?}", output.as_slice()[0].outcome)
+    };
+    let subject = candidate
+        .fields()
+        .find(|field| field.slot() == StructuralSlot::Subject)
+        .and_then(|field| match field.value() {
+            CandidateSlot::Entity(entity) => entity.resolved_name().map(str::to_owned),
+            _ => None,
+        });
+    let property = candidate
+        .parts()
+        .property
+        .as_ref()
+        .unwrap()
+        .name()
+        .to_owned();
+    (subject, property)
+}
+
+#[test]
+fn an_update_citing_a_known_property_takes_that_cells_holder_and_property_in_each_domain() {
+    for update in &UPDATES {
+        let known = brain_core::nodes::KnownProperties::new([
+            brain_core::nodes::KnownProperty::new("unrelated holder", "colour", None).unwrap(),
+            brain_core::nodes::KnownProperty::new(update.holder, update.known, Some("old"))
+                .unwrap(),
+        ]);
+        let output = compose_knowing(
+            update.text,
+            json!({"assertions": [stated_value(update, json!("p2"))]}),
+            Box::default(),
+            None,
+            0,
+            &[],
+            &known,
+        );
+        assert_eq!(
+            decoded_subject_and_property(&output),
+            (Some(update.holder.to_owned()), update.known.to_owned()),
+            "{}",
+            update.text
+        );
+    }
+}
+
 /// A replaced value the composer already denied needs no repair; a denied fact
 /// linking to an affirmed one rules nothing out; and links that do not replace
 /// their target (an exception, evidence, a part) leave its polarity alone.
@@ -2029,5 +2151,35 @@ fn only_an_affirmed_correction_or_replacement_denies_its_target() {
             "{relation}"
         );
         assert!(diagnostics(&output).is_empty(), "{relation}");
+    }
+}
+
+#[test]
+fn a_fact_citing_no_offered_property_keeps_its_own_holder_and_property() {
+    for update in &UPDATES {
+        let known =
+            brain_core::nodes::KnownProperties::new([brain_core::nodes::KnownProperty::new(
+                update.holder,
+                update.known,
+                None,
+            )
+            .unwrap()]);
+        for cited in [Value::Null, json!("p9"), json!(update.known)] {
+            let output = compose_knowing(
+                update.text,
+                json!({"assertions": [stated_value(update, cited)]}),
+                Box::default(),
+                None,
+                0,
+                &[],
+                &known,
+            );
+            assert_eq!(
+                decoded_subject_and_property(&output),
+                (update.name.map(str::to_owned), update.property.to_owned()),
+                "{}",
+                update.text
+            );
+        }
     }
 }

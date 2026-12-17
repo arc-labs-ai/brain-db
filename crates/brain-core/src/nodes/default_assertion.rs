@@ -6,12 +6,14 @@ use crate::time::Span;
 
 use super::assertion_derivation::{AssertionId, SchemaGenerationId};
 
+mod known;
 mod property;
 mod source;
 mod time;
 mod validate;
 mod value;
 
+pub use known::{KnownProperties, KnownProperty};
 pub use property::{PropertyError, PropertyValues, StateProperty};
 pub use source::{
     Attachment, AudienceMember, CreatedAt, IngestedAt, ReferenceBasis, ReferenceTime,
