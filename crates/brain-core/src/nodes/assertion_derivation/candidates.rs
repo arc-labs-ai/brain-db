@@ -914,6 +914,18 @@ impl AssertionCandidate {
         self.noun_phrase.as_ref()
     }
 
+    /// Records the fact as denied: it is the value or alternative another
+    /// fact of the memory replaces or corrects, so it never stands as a value
+    /// its subject holds. Returns whether the fact was affirmed before.
+    ///
+    /// - Clinical note "Give 5 mg instead of 10 mg", `10 mg` composed affirmed → denied.
+    /// - Ticket "Deploy from main, not from the release branch" → the release branch denied.
+    pub fn deny(&mut self) -> bool {
+        let affirmed = self.parts.polarity == Polarity::Positive;
+        self.parts.polarity = Polarity::Negative;
+        affirmed
+    }
+
     pub fn mark_nested(&mut self) {
         self.parts.nested = true;
     }

@@ -4,7 +4,10 @@
 //! order and each one either decides or passes to the next:
 //!
 //! 0. **Polarity** — the same object asserted and denied is a contest at once,
-//!    scoped to that object and not to the cell.
+//!    scoped to that object and not to the cell. A denial of one object beside
+//!    an affirmation of another, or beside another denial, coexists; only an
+//!    affirmed object the hierarchy places under the denied one goes on to the
+//!    later rungs.
 //! 1. **Tier** — a higher trust tier wins outright, except against a claim
 //!    written through the subject's own delegated channel that names a
 //!    different value of a single-valued cell, which yields a contest rather
@@ -218,6 +221,25 @@ pub fn resolve(
     // the cardinality, and is never a re-assertion.
     if same_object && left.polarity != right.polarity {
         return Verdict::at(Rung::Polarity, Outcome::Contested(ContestScope::Object));
+    }
+    // A denial names a value the subject does not hold, so it can dispute only
+    // an affirmation of that value or of a value the hierarchy places under it;
+    // the latter pair goes on to the later rungs.
+    // It never competes with an affirmation of another value, nor with another
+    // denial, in a cell of any cardinality: a value affirmed beside another
+    // value denied is one consistent account of the cell, and both claims stay
+    // current.
+    if !same_object && (left.polarity.is_denied() || right.polarity.is_denied()) {
+        let (denied, other) = if left.polarity.is_denied() {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let denies_what_other_affirms =
+            !other.polarity.is_denied() && hierarchy.refines(other.object, denied.object);
+        if !denies_what_other_affirms {
+            return Verdict::at(Rung::Polarity, Outcome::Coexist);
+        }
     }
 
     // Rung 1 — tier. Provenance decides, not content, among claims competing
@@ -685,6 +707,89 @@ mod tests {
             resolve(&inc.c(), &cur.c(), &single(false), &NoHierarchy, NOW).rung,
             Rung::Polarity
         );
+    }
+
+    fn text(value: &str) -> StatementObject {
+        StatementObject::Value(crate::nodes::statement::StatementValue::Text(value.into()))
+    }
+
+    /// One memory states the value a single-valued cell holds and the value it
+    /// does not: a meeting time and the time it is not, an agreed amount and
+    /// the amount it replaced, a chosen option and the one passed over. The
+    /// denial is consistent with the affirmation, so both stay current and no
+    /// contest opens, whichever tier, writer or side of the pair each sits on.
+    #[test]
+    fn a_denied_value_never_contests_the_value_affirmed_beside_it() {
+        let s = subj(1);
+        for (held, ruled_out) in [
+            (text("T09:30"), text("T09:00")),
+            (text("30 days"), text("60 days")),
+            (ent(30), ent(31)),
+        ] {
+            for (held_tier, denied_tier) in [
+                (TrustTier::Observed, TrustTier::Observed),
+                (TrustTier::Reported, TrustTier::Curated),
+                (TrustTier::Curated, TrustTier::Reported),
+            ] {
+                let affirmed = B::new(&s, &held, held_tier).from(500);
+                let denied = B::new(&s, &ruled_out, denied_tier).from(500).denied();
+                for predicate in [single(false), single(true), multi()] {
+                    for (l, r) in [(&affirmed, &denied), (&denied, &affirmed)] {
+                        let v = resolve(&l.c(), &r.c(), &predicate, &NoHierarchy, NOW);
+                        assert_eq!(v.rung, Rung::Polarity, "{held:?} / {ruled_out:?}");
+                        assert_eq!(v.outcome, Outcome::Coexist, "{held:?} / {ruled_out:?}");
+                    }
+                }
+                let built = [affirmed, denied];
+                let set = resolve_set(&uncontested_cell(&built), &single(false), &NoHierarchy, NOW);
+                assert_eq!(set.standings, vec![Standing::Current; 2]);
+                assert_eq!(set.contest, None);
+            }
+        }
+    }
+
+    /// Two denials of different values both hold: ruling out two values says
+    /// nothing about which value the cell holds.
+    #[test]
+    fn two_denials_of_different_values_coexist() {
+        let s = subj(1);
+        let (a, b) = (text("gate 9"), text("gate 12"));
+        let first = B::new(&s, &a, TrustTier::Observed).denied();
+        let second = B::new(&s, &b, TrustTier::Observed).denied();
+        let v = resolve(&first.c(), &second.c(), &single(false), &NoHierarchy, NOW);
+        assert_eq!(v.outcome, Outcome::Coexist);
+    }
+
+    /// Denying a coarser value contradicts affirming a value under it, so that
+    /// pair is not waved through by polarity; denying the finer value beside
+    /// the coarser one is consistent and coexists.
+    #[test]
+    fn a_denial_reaches_an_affirmed_value_the_hierarchy_places_under_it() {
+        let s = subj(1);
+        let (narrow, wide) = (ent(10), ent(11));
+        let h = Edges(vec![(narrow.clone(), wide.clone())]);
+        let affirmed_narrow = B::new(&s, &narrow, TrustTier::Observed);
+        let denied_wide = B::new(&s, &wide, TrustTier::Observed).denied();
+        let v = resolve(
+            &affirmed_narrow.c(),
+            &denied_wide.c(),
+            &single(false),
+            &h,
+            NOW,
+        );
+        assert_ne!(v.outcome, Outcome::Coexist);
+        assert_ne!(v.rung, Rung::Polarity);
+
+        let affirmed_wide = B::new(&s, &wide, TrustTier::Observed);
+        let denied_narrow = B::new(&s, &narrow, TrustTier::Observed).denied();
+        let v = resolve(
+            &affirmed_wide.c(),
+            &denied_narrow.c(),
+            &single(false),
+            &h,
+            NOW,
+        );
+        assert_eq!(v.outcome, Outcome::Coexist);
     }
 
     // ---- rung 1: tier ----

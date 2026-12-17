@@ -6,7 +6,7 @@ use super::{
 use brain_core::nodes::assertion_derivation::{
     AssertionCandidate, CandidateLink, FactField, FactLinkKind,
 };
-use brain_core::nodes::{LinkKind, Question, StructuralSlot};
+use brain_core::nodes::{LinkKind, Polarity, Question, StructuralSlot};
 use std::collections::HashMap;
 
 pub const QUANTITY_SUBSET: &str = "subset_of";
@@ -19,10 +19,12 @@ pub fn bind(
     diagnostics: &mut Vec<AdmissionDiagnostic>,
 ) -> Result<(), ComposeFailure> {
     let mut propositions = Vec::new();
+    let mut replaced = Vec::new();
     for (index, links) in pending {
         let mut bound = Vec::new();
         let path = fact_path(index as u32).field(Links);
         if let CandidateOutcome::Decoded(source) = &mut candidates[index].outcome {
+            let affirmed = source.parts().polarity == Polarity::Positive;
             for (link_index, link) in links.into_iter().enumerate() {
                 let field = path
                     .item(link_index)
@@ -44,6 +46,11 @@ pub fn bind(
                     (Some(Relation::QuantitySubset), _) => {}
                     (None, _) => diagnostics.push(diagnostic(field.field(FactField::Relation))),
                     (Some(Relation::Link(kind)), Some(target)) => {
+                        if let (true, true, CandidateRef::Local(id)) =
+                            (affirmed, kind.replaces_target(), target)
+                        {
+                            replaced.push(id as usize - 1);
+                        }
                         let link = CandidateLink { kind, target };
                         if !bound.contains(&link) {
                             bound.push(link);
@@ -76,6 +83,7 @@ pub fn bind(
         }
     }
 
+    deny_replaced_values(candidates, replaced, diagnostics);
     for link in propositions {
         if link.bind(input, candidates).is_none() {
             diagnostics.push(AdmissionDiagnostic {
@@ -89,6 +97,33 @@ pub fn bind(
         return Err(ComposeFailure::LimitExceeded);
     }
     Ok(())
+}
+
+/// A fact another affirmed fact of the memory replaces or corrects is the
+/// value its subject does not hold: it is kept denied, never as a value held
+/// beside the one that replaces it. A replaced fact composed as affirmed is
+/// receipted with `replaced_value_denied` at its polarity.
+fn deny_replaced_values(
+    candidates: &mut [ComposedCandidate],
+    mut replaced: Vec<usize>,
+    diagnostics: &mut Vec<AdmissionDiagnostic>,
+) {
+    replaced.sort_unstable();
+    replaced.dedup();
+    for index in replaced {
+        let Some(CandidateOutcome::Decoded(target)) =
+            candidates.get_mut(index).map(|row| &mut row.outcome)
+        else {
+            continue;
+        };
+        if target.deny() {
+            diagnostics.push(AdmissionDiagnostic {
+                ordinal: index as u32 + 1,
+                kind: AdmissionDiagnosticKind::ReplacedValueDenied,
+                path: Some(fact_path(index as u32).field(FactField::Polarity)),
+            });
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

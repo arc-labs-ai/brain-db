@@ -1110,7 +1110,10 @@ When a role or circumstance quote cannot be located, the admission diagnostics
 carry `slot_quote_not_found` or `slot_quote_ambiguous` and the original quote
 field path. A participant value given without a quote that names nothing
 the memory or its source says carries `ungrounded_value` at
-`facts[i].roles[j].value`, and the fact omits that filler. Losing a required filler
+`facts[i].roles[j].value`, and the fact omits that filler. A fact another
+affirmed fact links to with `corrects` or `instead_of` is the corrected or
+replaced value; composed as `positive`, it is kept `negative` with the repair
+`replaced_value_denied` at `facts[i].polarity`. Losing a required filler
 refuses the fact with the corresponding compose reason and path. A time quote
 that cannot be located gets the same diagnostic at `facts[i].time.quote`; the
 fact keeps its time without a citation.
@@ -2064,8 +2067,10 @@ Link rows carry `kind`, `direction`, `peer`, `weight`,
 `created_at_unix_nanos` and optional `annotation`. The links section
 combines incoming and outgoing rows. For the complete map definitions see
 [the native inspect payloads](../../crates/brain-protocol/src/ops/memory.rs#L1155).
-A statement row carries no occurrence; source occurrences are read from the
-traced `diagnostics.occurrences` section below.
+A statement row carries its `polarity` (`positive` or `negative`); a
+`negative` row is a value the memory denies or replaces, never one its subject
+holds. A statement row carries no occurrence; source occurrences are read from
+the traced `diagnostics.occurrences` section below.
 
 There is no `found: bool` on this response. An absent, foreign or forgotten memory is `MemoryNotFound`; an absent section is listed in `pending` until it is published.
 

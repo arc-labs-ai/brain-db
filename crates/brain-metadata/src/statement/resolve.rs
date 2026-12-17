@@ -1418,6 +1418,47 @@ mod tests {
         assert_eq!(load(&db, denial.id).currency, Currency::Contested);
     }
 
+    /// A memory that states the value a single-valued cell holds and a value
+    /// it rules out — a meeting time and the time it is not, an agreed amount
+    /// and the amount it replaced, a chosen option and the one passed over —
+    /// leaves the held value current and the ruled-out value on record as a
+    /// current denial, in either write order, with no contest in the cell.
+    #[test]
+    fn a_ruled_out_value_is_kept_denied_beside_the_held_value_without_a_contest() {
+        for (name, held, ruled_out) in [
+            ("starts_at", "T09:30", "T09:00"),
+            ("notice_period", "30 days", "60 days"),
+            ("flooring", "oak", "tile"),
+        ] {
+            for denial_first in [false, true] {
+                let (_dir, db) = open_db();
+                let subj = make_entity(&db, "subject");
+                let pred = intern_single(&db, name);
+                let affirmed = claim(subj, pred, held, TrustTier::Observed, backend());
+                let mut denied = claim(subj, pred, ruled_out, TrustTier::Observed, backend());
+                denied.polarity = Polarity::Denied;
+                if denial_first {
+                    write(&db, &denied, T0);
+                    write(&db, &affirmed, T0 + 1);
+                } else {
+                    write(&db, &affirmed, T0);
+                    write(&db, &denied, T0 + 1);
+                }
+
+                let held_row = load(&db, affirmed.id);
+                let denied_row = load(&db, denied.id);
+                assert_eq!(held_row.currency, Currency::Current, "{name}");
+                assert_eq!(held_row.polarity, Polarity::Affirmed, "{name}");
+                assert_eq!(denied_row.currency, Currency::Current, "{name}");
+                assert_eq!(denied_row.polarity, Polarity::Denied, "{name}");
+                let wtxn = db.write_txn().unwrap();
+                let contesting = contest_claims(&wtxn, test_scope(), subj, pred).unwrap();
+                wtxn.commit().unwrap();
+                assert!(contesting.is_empty(), "{name}: no contest opens");
+            }
+        }
+    }
+
     // ── the subject's own channel ────────────────────────────────────────
 
     /// A claim written through the subject's own delegated channel is never

@@ -672,6 +672,15 @@ pub enum AdmissionDiagnosticKind {
     /// - Ticket "Rolled back at 10:05." with subject value `unspecified
     ///   initiator` → the rollback is kept without a subject.
     UngroundedValue,
+    /// The fact is the value or alternative another fact of the memory
+    /// replaces or corrects (the target of its `instead_of` or `corrects`
+    /// link), yet it was composed as affirmed; it is kept as denied, so it
+    /// never stands as a value the subject holds.
+    /// - Clinical note "Give 5 mg instead of 10 mg." with `10 mg` affirmed →
+    ///   `10 mg` is kept with negative polarity.
+    /// - Ticket "Deploy from main, not from the release branch." with the
+    ///   release branch affirmed → the release branch is kept denied.
+    ReplacedValueDenied,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -696,6 +705,7 @@ impl AdmissionDiagnosticKind {
                 | Self::TimeUnsplitRange
                 | Self::TimeYearFromReference
                 | Self::UngroundedValue
+                | Self::ReplacedValueDenied
         )
     }
 }

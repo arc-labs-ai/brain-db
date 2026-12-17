@@ -533,6 +533,7 @@ fn statement_view(flags: u32, state: ClaimStateWire) -> StatementView {
         subject_pending_audit_id: [0u8; 16],
         predicate: "acme:deploy_command".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text("just deploy".into())),
+        polarity: brain_core::nodes::Polarity::Positive,
         confidence: 0.9,
         evidence: brain_protocol::EvidenceRefWire::Inline(vec![[0x07; 16]]),
         extractor_id: 0,

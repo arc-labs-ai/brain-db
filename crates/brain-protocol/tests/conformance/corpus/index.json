@@ -291,13 +291,13 @@
     "name": "resp_statement_get",
     "opcode": "0x01C1",
     "kind": "response",
-    "payload_len": 725
+    "payload_len": 743
   },
   {
     "name": "resp_statement_list",
     "opcode": "0x01C6",
     "kind": "response",
-    "payload_len": 735
+    "payload_len": 753
   },
   {
     "name": "resp_relation_list",
@@ -1155,7 +1155,7 @@
     "name": "resp_statement_history",
     "opcode": "0x01C5",
     "kind": "response",
-    "payload_len": 1913
+    "payload_len": 1967
   },
   {
     "name": "req_schema_get",

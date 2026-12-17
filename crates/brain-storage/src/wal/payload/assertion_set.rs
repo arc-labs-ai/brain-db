@@ -716,6 +716,7 @@ reason_tags!(diagnostic_tag, read_diagnostic, AdmissionDiagnosticKind, "admissio
     10 => SlotQuoteNotFound, 11 => SlotQuoteAmbiguous, 12 => TimeInvalidEdtf,
     13 => TimePrecisionMismatch, 14 => TimeDurationMismatch, 15 => TimeActualAfterCreatedAt,
     16 => TimeUnsplitRange, 17 => TimeYearFromReference, 18 => UngroundedValue,
+    19 => ReplacedValueDenied,
 );
 
 /// Compose reason tags are dense from 0; `MalformedTimeAt` carries a fact
@@ -1577,6 +1578,7 @@ mod tests {
             AdmissionDiagnosticKind::TimeUnsplitRange,
             AdmissionDiagnosticKind::TimeYearFromReference,
             AdmissionDiagnosticKind::UngroundedValue,
+            AdmissionDiagnosticKind::ReplacedValueDenied,
         ];
         for (tag, kind) in diagnostics.into_iter().enumerate() {
             assert_eq!(diagnostic_tag(kind), tag as u8, "{kind:?}");
