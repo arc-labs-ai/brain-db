@@ -579,7 +579,8 @@ fn detection_only_spans_keep_open_type_evidence_and_yield_to_user_types() {
             Lsn(2 + generation),
         )
         .unwrap();
-        assert_eq!(applied.entities().len(), 1);
+        // Lúna, and the identifier R7 the memory names without a fact citing it.
+        assert_eq!(applied.entities().len(), 2);
         let after = owner.db.read_txn().unwrap();
         let (rows, _) = owner.snapshot(&after);
         let (_, rows) = rows.unwrap();

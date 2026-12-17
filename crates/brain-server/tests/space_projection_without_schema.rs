@@ -772,7 +772,7 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_a_label
 /// filing, a ticket and a Hindi chat turn, each quoting its subject with the
 /// words around its referent.
 const STANDUP: &str = "Our team standup is at 9:30, not 9:00.";
-const RESTART: &str = "service auth-gateway restarted at 03:12";
+const RESTART: &str = "service auth-gateway-2 restarted at 03:12";
 const STOPPED: &str = "Patient's lisinopril was stopped on 2026-03-02.";
 const FILING: &str = "Defendant Northwind Holdings filed a motion on 2026-05-14.";
 const RESIGNED: &str = "The CEO of Fabrikam resigned on 2026-05-20.";
@@ -783,7 +783,7 @@ const ORGANISATION_PROMPT: &str = "named organisation or group";
 const TIME_PROMPT: &str = "date or time expression";
 
 /// What a detector finds in the memories above: each name under its prompt.
-/// It misses `auth-gateway` and the Hindi standup, whose names only the
+/// It misses `auth-gateway-2` and the Hindi standup, whose names only the
 /// composer gives.
 const DETECTED: &[(&str, &str)] = &[
     ("team standup", THING_PROMPT),
@@ -908,7 +908,7 @@ fn evidence_facts(text: &str) -> Vec<Value> {
         RESTART => vec![cited_fact(
             RESTART,
             ("restart", "start a process again"),
-            named_subject("service auth-gateway", "auth-gateway", "thing"),
+            named_subject("service auth-gateway-2", "auth-gateway-2", "thing"),
             clock("03:12"),
         )],
         STOPPED => vec![cited_fact(
@@ -1007,7 +1007,7 @@ async fn a_subject_named_by_the_composer_projects_statements_in_every_domain_and
     let mut names = std::collections::HashMap::new();
     for name in [
         "team standup",
-        "auth-gateway",
+        "auth-gateway-2",
         "lisinopril",
         "Northwind Holdings",
         "Fabrikam’s CEO",
@@ -1061,7 +1061,7 @@ async fn a_subject_named_by_the_composer_projects_statements_in_every_domain_and
         row("be", "team standup", "9:30", false),
         row("file", "Northwind Holdings", "a motion", false),
         row("resign", "Fabrikam’s CEO", "2026-05-20", false),
-        row("restart", "auth-gateway", "03:12", false),
+        row("restart", "auth-gateway-2", "03:12", false),
         row("stop", "lisinopril", "2026-03-02", false),
         row("होना", "टीम की स्टैंडअप", "9:30", false),
     ];

@@ -866,9 +866,9 @@ fn a_summary_binds_a_shortened_name_to_the_one_source_entity_holding_its_words()
 fn time_value(text: &str, quote: &str, value: &str) -> CandidateRole {
     let span = super::liveness::citation(text, quote);
     let time = AssertionTime::new(
-        Some(value.into()),
-        Some(span),
         Some(quote.into()),
+        Some(span),
+        Some(value.into()),
         TimePrecision::Minute,
         Zone::Floating,
         false,

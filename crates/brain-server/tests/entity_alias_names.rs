@@ -51,7 +51,7 @@ const OPERATIONS: &str = "Warehouse B is managed by Priya, who also owns the on-
 const REPORTING: &str = "Maria Chen is the procurement lead and reports to David Park.";
 const CLINICAL: &str = "Dr. Imani examined the patient, and she prescribed amlodipine.";
 const CHAT: &str = "Leah moved to Denver last year, and Tom joined her there.";
-const LEGAL: &str = "Northwind Holdings signed the lease; it ends in May.";
+const LEGAL: &str = "Northwind Holdings signed the Harbor lease; it ends in May.";
 const GERMAN: &str = "Anna leitet das Labor in Berlin, und sie wohnt dort gern.";
 /// Two more operations notes about Priya and a contract note about Maria Chen,
 /// each answering a "Who" question.
@@ -101,7 +101,7 @@ const REFERENCES: &[(&str, &str)] = &[
     ("she", "Dr. Imani"),
     ("her", "Leah"),
     ("there", "Denver"),
-    ("it", "lease"),
+    ("it", "Harbor lease"),
     ("sie", "Anna"),
     ("dort", "Berlin"),
 ];
@@ -239,17 +239,17 @@ fn facts(text: &str) -> Vec<Value> {
         ],
         LEGAL => vec![
             fact(
-                "Northwind Holdings signed the lease",
+                "Northwind Holdings signed the Harbor lease",
                 ("sign", "put one's signature on a document"),
                 json!([
                     quoted("subject", "Northwind Holdings"),
-                    named("object", "the lease", "lease")
+                    named("object", "the Harbor lease", "Harbor lease")
                 ]),
             ),
             fact(
                 "it ends in May",
                 ("end", "come to the end of its term"),
-                json!([named("subject", "it", "lease")]),
+                json!([named("subject", "it", "Harbor lease")]),
             ),
         ],
         GERMAN => vec![

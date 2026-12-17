@@ -1006,8 +1006,13 @@ async fn native_trace_is_bounded_and_opt_in() {
     support_harness::install_multi_namespace_bounds();
     let data = tempfile::tempdir().unwrap();
     let copies = tempfile::tempdir().unwrap();
+    // Letter-only terms: a word mixing letters and digits would be an
+    // identifier, and so a mention of its own.
     let terms = (0..TERM_COUNT)
-        .map(|index| format!("marker{index:03}"))
+        .map(|index| {
+            let letter = |n: usize| char::from(b'a' + u8::try_from(n % 26).unwrap());
+            format!("marker{}{}q", letter(index / 26), letter(index))
+        })
         .collect::<Vec<_>>();
     let evidence = format!("{} reviewed the inventory.", NAMES.join(" "));
     let text = format!("{evidence} {}", terms.join(" "));

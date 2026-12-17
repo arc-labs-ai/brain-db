@@ -5350,6 +5350,8 @@ mod weight_tests {
                 item(&later, 0.3),
             ];
 
+            let elsewhere = space.fact(unrelated.memory_id(), 9, 98, currency_byte::CURRENT, None);
+
             let txn = space.db.read_txn().unwrap();
             let inputs = ExactRecallInputs::new("cue", None, 0.0).read_at(T0);
             let weigher = RecallWeigher::open(&txn, space.scope, &inputs).unwrap();
@@ -5372,7 +5374,6 @@ mod weight_tests {
                 "{domain}"
             );
 
-            let elsewhere = space.fact(unrelated.memory_id(), 9, 98, currency_byte::CURRENT, None);
             let unasked = HashMap::from([(unrelated.memory_id(), vec![elsewhere])]);
             assert!(successions(&unasked).is_empty(), "{domain}");
         }
