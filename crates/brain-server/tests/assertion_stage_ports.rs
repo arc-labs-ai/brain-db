@@ -728,7 +728,7 @@ fn fixture_response(content: String) -> LlmResponse {
 fn wire_fact(quote: &str) -> Value {
     json!({
         "id": null, "quote": quote,
-        "predicate": {"base_form": "supplies", "definition": "Supply from a supplier to a component."},
+        "predicate": {"base_form": "supplies", "definition": "Supply from a supplier to a component.", "symmetric": false},
         "roles": [], "circumstances": [], "polarity": "positive", "modality": "actual",
         "recurrence": "single", "property": null, "basis": "stated", "links": [],
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},

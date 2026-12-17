@@ -39,7 +39,7 @@ fn schema() -> AssertionSchema {
 fn fact(quote: &str, base_form: &str, roles: Value, property: Option<&str>) -> Value {
     json!({
         "id": null, "quote": quote,
-        "predicate": {"base_form": base_form, "definition": "fixture sense"},
+        "predicate": {"base_form": base_form, "definition": "fixture sense", "symmetric": false},
         "roles": roles, "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single",
         "property": property.map(|name| json!({"name": name, "values": "one", "known": null})),
@@ -615,4 +615,72 @@ fn the_composers_kind_for_a_described_referent_outranks_the_detector_label_in_ea
             "{text}"
         );
     }
+}
+
+/// Live shape: the composer quotes only the code ("T-12") inside the longer
+/// name the detector found ("Sensor T-12"). Equipment, aviation and pharmacy:
+/// the code and the longer name are one referent, not a role plus a separate
+/// referent qualifier. Words that are not a code never bind to a longer name
+/// around them ("Leah" inside "Leah's bakery").
+#[test]
+fn a_code_quoted_inside_a_longer_detected_name_is_that_referent() {
+    let cases = [
+        (
+            "Sensor T-12 in warehouse B read 37.5 C.",
+            "Sensor T-12",
+            "T-12",
+            "read",
+            "thing",
+        ),
+        (
+            "Flight UA-917 to Denver landed late.",
+            "Flight UA-917",
+            "UA-917",
+            "landed",
+            "thing",
+        ),
+        (
+            "Lot B12-7 of amlodipine passed release.",
+            "Lot B12-7",
+            "B12-7",
+            "passed",
+            "thing",
+        ),
+    ];
+    for (text, longer, code, verb, kind) in cases {
+        let quote = &text[..text.find(verb).unwrap() + verb.len()];
+        let slots = ground(
+            text,
+            &[detected(longer, 0, kind, 0.86)],
+            vec![fact(
+                quote,
+                verb,
+                json!([role("subject", code, code)]),
+                None,
+            )],
+            json!([]),
+        );
+        assert_eq!(
+            identities(&slots, |cited| cited.contains(code)),
+            vec![(longer.to_owned(), Some(kind))],
+            "{text}: {slots:?}"
+        );
+    }
+
+    let text = "Leah's bakery opened downtown.";
+    let slots = ground(
+        text,
+        &[detected("Leah's bakery", 0, "organization", 0.9)],
+        vec![fact(
+            "Leah's bakery opened",
+            "open",
+            json!([role("subject", "Leah", "Leah")]),
+            None,
+        )],
+        json!([]),
+    );
+    assert!(
+        slots.iter().any(|slot| slot.name == "Leah"),
+        "a name that is no code stays its own referent: {slots:?}"
+    );
 }

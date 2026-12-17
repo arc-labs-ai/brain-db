@@ -38,7 +38,7 @@ fn schema() -> AssertionSchema {
 
 fn fact(quote: &str, name: &str) -> Value {
     json!({
-        "id": "model-local", "quote": quote, "predicate": {"base_form": "move", "definition": "change location"},
+        "id": "model-local", "quote": quote, "predicate": {"base_form": "move", "definition": "change location", "symmetric": false},
         "roles": [{"role": "subject", "value": name}], "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [],
         "source": {"who": "unknown creator", "relayed_by": null},
@@ -757,7 +757,7 @@ struct ValueCase {
 
 fn value_fact(quote: &str, roles: Value, circumstances: Value, time: Value) -> Value {
     json!({
-        "id": null, "quote": quote, "predicate": {"base_form": "be", "definition": "have a stated value"},
+        "id": null, "quote": quote, "predicate": {"base_form": "be", "definition": "have a stated value", "symmetric": false},
         "roles": roles, "circumstances": circumstances, "polarity": "positive",
         "modality": "actual", "recurrence": "recurring", "property": null, "basis": "stated", "links": [],
         "source": {"who": "unknown creator", "relayed_by": null}, "time": time,

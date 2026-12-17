@@ -64,7 +64,7 @@ async fn boot(data: &Path) -> (Server, Client, Provider) {
         let assertions = if prompt["utterance"] == EVENT_TEXT {
             vec![json!({
                 "id": null, "quote": EVENT_TEXT,
-                "predicate": {"base_form": "record", "definition": "Capture an item in a record."},
+                "predicate": {"base_form": "record", "definition": "Capture an item in a record.", "symmetric": false},
                 "roles": [{"role": "subject", "quote": "Iris"}, {"role": "object", "quote": "amber"}],
                 "circumstances": [], "polarity": "positive", "modality": "actual",
                 "recurrence": "single", "property": null, "basis": "stated", "links": [],

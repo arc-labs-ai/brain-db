@@ -108,6 +108,7 @@ pub fn quote_reply(prompt: &Value, candidates: Vec<Value>) -> Value {
             "predicate": {
                 "base_form": predicate["base_form"].as_str().unwrap_or("mention"),
                 "definition": predicate["definition"].as_str().unwrap_or("mention a subject"),
+                "symmetric": false,
             },
             "roles": roles, "circumstances": circumstances, "time": time,
             "source": {"who": who, "relayed_by": relayed_by},

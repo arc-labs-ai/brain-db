@@ -253,9 +253,15 @@ pub fn bind(
                     continue;
                 };
                 let matched: Vec<usize> = inside(&referents, quote).collect();
-                if let Some(index) = spelling_hit(&matched, spelling) {
+                let bound = spelling_hit(&matched, spelling)
+                    .map(|index| (index, None))
+                    .or_else(|| {
+                        identified_by(&referents, text, quote, spelling)
+                            .map(|index| (index, Some(spelling.to_owned())))
+                    });
+                if let Some((index, identifier)) = bound {
                     used.insert(index);
-                    *value = entity(&referents[index], None);
+                    *value = entity(&referents[index], identifier.as_deref());
                     // The composer's kind for the referent travels with the
                     // detected span as its proposed type.
                     if let (Some(kind), CandidateSlot::Entity(grounded)) =
@@ -320,7 +326,12 @@ pub fn bind(
                 _ => None,
             };
             let witnessed = cited_surface.unwrap_or(literal);
-            let exact = spelling_hit(&matched, witnessed);
+            let exact = spelling_hit(&matched, witnessed).or_else(|| match citation {
+                CandidateCitation::Quote(CitationRef::Text(span)) => {
+                    identified_by(&referents, text, *span, literal)
+                }
+                _ => None,
+            });
             if let Some(index) = exact {
                 used.insert(index);
                 let referent = &referents[index];
@@ -377,6 +388,32 @@ pub fn entity_type_of(
             .map_or(EntityTypeResolution::Open, EntityTypeResolution::Declared),
     )
     .ok()
+}
+
+/// The one referent whose longer name spells, as whole words, the identifier
+/// a role cites inside it, and that holds no other referent: the role names
+/// that referent by its identifier ("Sensor T-12 … T-12", "Flight UA-917 …
+/// UA-917", "Lot B12-7 … B12-7"). An identifier is a code mixing letters and
+/// digits ([`is_identifier`]); a role whose words are anything else never
+/// binds to a longer name around it, since words inside a name may name
+/// another referent ("Leah" inside "Leah's bakery").
+fn identified_by(referents: &[Referent], text: &str, cited: Span, words: &str) -> Option<usize> {
+    if !is_identifier(words) {
+        return None;
+    }
+    let words = sense(words);
+    let mut around = (0..referents.len()).filter(|&index| {
+        let outer = referents[index].span;
+        outer != cited
+            && contains(outer, cited)
+            && outer
+                .slice(text)
+                .is_ok_and(|name| spells_inside(&sense(name), &words))
+            && inside(referents, outer)
+                .all(|other| other == index || contains(cited, referents[other].span))
+    });
+    let found = around.next()?;
+    around.next().is_none().then_some(found)
 }
 
 /// Indices of the referents wholly inside `span`; `referents` is sorted by span.

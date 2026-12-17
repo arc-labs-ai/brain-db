@@ -1087,12 +1087,13 @@ mod row {
         out.optional(predicate.span(), Writer::span)?;
         out.text(predicate.lang())?;
         match predicate.resolution() {
-            PredicateResolution::Open => out.byte(0),
+            PredicateResolution::Open => out.byte(0)?,
             PredicateResolution::Declared(id) => {
                 out.byte(1)?;
-                out.put(&id.raw().to_le_bytes())
+                out.put(&id.raw().to_le_bytes())?;
             }
         }
+        out.boolean(predicate.is_symmetric())
     }
 
     fn write_question(out: &mut Writer, question: Question) -> CodecResult<()> {
@@ -1290,6 +1291,7 @@ mod row {
                 1 => PredicateResolution::Declared(self.bytes.u32_le()?.into()),
                 tag => return Err(invalid_tag("predicate resolution", tag)),
             };
+            let symmetric = self.boolean()?;
             Ok(AssertionPredicate::new(
                 base_form,
                 definition,
@@ -1298,7 +1300,8 @@ mod row {
                 lang,
                 resolution,
                 self.memory_text,
-            )?)
+            )?
+            .with_symmetric(symmetric))
         }
 
         fn role(&mut self) -> CodecResult<Role> {

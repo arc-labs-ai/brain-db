@@ -167,6 +167,7 @@ impl From<AssertionRowRef<'_>> for AssertionInspectRow {
                     span: predicate.span(),
                     lang: predicate.lang().into(),
                     resolution: predicate.resolution(),
+                    symmetric: predicate.is_symmetric(),
                 }),
             roles: BoundedRows(
                 assertion
@@ -249,6 +250,8 @@ pub struct AssertionPredicateView {
     pub lang: Box<str>,
     #[serde(with = "PredicateResolutionCodec")]
     pub resolution: PredicateResolution,
+    /// Whether the relation holds the same with its participants swapped.
+    pub symmetric: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

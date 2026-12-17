@@ -93,9 +93,24 @@ impl Predicate {
             span,
             lang,
             resolution,
+            symmetric: false,
         };
         predicate.validate_for_text(memory_text)?;
         Ok(predicate)
+    }
+
+    /// The same sense, marked as holding identically with its two
+    /// participants swapped ("friend", "married to", "met") or not ("parent
+    /// of", "reports to").
+    #[must_use]
+    pub fn with_symmetric(self, symmetric: bool) -> Self {
+        Self { symmetric, ..self }
+    }
+
+    /// Whether the relation holds the same with its participants swapped.
+    #[must_use]
+    pub const fn is_symmetric(&self) -> bool {
+        self.symmetric
     }
 
     /// The sense of an association the source states without a predicate: two named
@@ -109,6 +124,8 @@ impl Predicate {
     ///   `Acme operates flight 12`.
     /// - Legal filing "the Northwind Holdings Vega lease expired" → `Northwind Holdings
     ///   related_to Vega lease`.
+    ///
+    /// An association holds the same from either participant, so it is symmetric.
     #[must_use]
     pub fn association() -> Self {
         Self {
@@ -118,6 +135,7 @@ impl Predicate {
             span: None,
             lang: ASSOCIATION_LANG.into(),
             resolution: PredicateResolution::Open,
+            symmetric: true,
         }
     }
 

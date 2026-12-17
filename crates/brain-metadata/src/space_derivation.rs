@@ -103,7 +103,7 @@ use admission_bind::{
 use admission_graph::ValidatedCandidateGraph;
 use assertion_projection::{
     decode_assertion_effects, project_assertions, EntityCreation, MentionEffect,
-    ProjectedPredicate, ProjectedRelation,
+    ProjectedPredicate, ProjectedRelation, ReplayAssertionEffects,
 };
 
 mod admission_bind;
@@ -111,6 +111,7 @@ mod admission_graph;
 mod assertion_projection;
 mod batch;
 mod documents;
+mod edge_plan;
 mod hype;
 mod hype_graph;
 mod known_properties;
@@ -3410,6 +3411,14 @@ fn apply_prepared_assertion_set(
     };
     let mut aliases = Vec::new();
     let mut open_vocabulary = OpenVocabulary::default();
+    let edges = LabelledEdges::of(
+        txn,
+        derivation,
+        &open_vocabulary,
+        &effects.assertions,
+        lsn,
+        at,
+    )?;
     for projected in effects.assertions {
         let row = projected.row;
         let assertion = row.assertion();
@@ -3630,22 +3639,43 @@ fn apply_prepared_assertion_set(
 
         let mut primary = None;
         for edge in effects.edges {
+            let stated = edges.stated(id, edge.ordinal);
             let id = RelationId::from_bytes(relation_projection_id(id, edge.ordinal));
-            let (relation_type, open_label, is_primary) = match edge.relation {
-                ProjectedRelation::Declared(relation_type) => (relation_type, None, true),
-                ProjectedRelation::Related(role) => {
-                    let sense = assertion.predicate().ok_or(OwnerRefusal::EffectsMismatch)?;
-                    let is_primary = role.slot() == GenericRelationSlot::Object;
-                    let label = OpenRelationLabel::projected(
-                        sense.text().unwrap_or(sense.base_form()).to_owned(),
-                        sense.definition().to_owned(),
-                        role,
-                        canonical.ok_or(OwnerRefusal::EffectsMismatch)?,
-                    )
-                    .map_err(|_| OwnerRefusal::EffectsMismatch)?;
-                    (open_vocabulary.related_to(txn)?, Some(label), is_primary)
-                }
-            };
+            let (relation_type, open_label, is_primary, qualification, symmetric) =
+                match edge.relation {
+                    ProjectedRelation::Declared(relation_type) => (
+                        relation_type,
+                        None,
+                        true,
+                        RelationQualification {
+                            polarity: assertion.polarity(),
+                            modality: assertion.modality(),
+                            recurrence: assertion.recurrence(),
+                        },
+                        false,
+                    ),
+                    ProjectedRelation::Related(role) => {
+                        // An edge another fact of the memory already states
+                        // is not projected again (see `edge_plan`).
+                        let Some(stated) = stated.ok_or(OwnerRefusal::EffectsMismatch)? else {
+                            continue;
+                        };
+                        let label = OpenRelationLabel::projected(
+                            stated.text.clone(),
+                            stated.definition.clone(),
+                            stated.edge.role.clone(),
+                            stated.edge.canonical,
+                        )
+                        .map_err(|_| OwnerRefusal::EffectsMismatch)?;
+                        (
+                            open_vocabulary.related_to(txn)?,
+                            Some(label),
+                            role.slot() == GenericRelationSlot::Object,
+                            stated.edge.qualification,
+                            stated.edge.symmetric,
+                        )
+                    }
+                };
             let mut relation = Relation::new_root(
                 id,
                 relation_type,
@@ -3655,13 +3685,9 @@ fn apply_prepared_assertion_set(
                 vec![memory],
                 extractor,
                 at,
-                false,
+                symmetric,
             )
-            .with_assertion_qualification(RelationQualification {
-                polarity: assertion.polarity(),
-                modality: assertion.modality(),
-                recurrence: assertion.recurrence(),
-            });
+            .with_assertion_qualification(qualification);
             relation.open_label = open_label;
             (relation.valid_from_unix_nanos, relation.valid_to_unix_nanos) =
                 (validity.from, validity.to);
@@ -3777,11 +3803,14 @@ fn apply_prepared_assertion_set(
 /// it projects carry this one validity, so a relation reads the same time as
 /// the statement of the assertion that projected it.
 ///
-/// - A state holds over its resolved time ("the lab was closed on Monday").
+/// - A standing claim — a state, or a stated property value whatever its
+///   kind — holds from one start ([`standing_valid_from`]). A state's
+///   window ends only where its time states an end ("until Friday",
+///   "2024-01-01/2024-12-31"), never because the time names a day ("as of
+///   today"); a property value holds until a later value of the property
+///   replaces it.
 /// - An event happened at its resolved start and is no standing claim, so it
 ///   has no validity ("Mia moved to Quito last month" → event_at only).
-/// - A stated property value holds from when it was stated (see
-///   [`property_valid_from`]) until a later value of the property replaces it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FactValidity {
     from: Option<u64>,
@@ -3797,55 +3826,66 @@ impl FactValidity {
         (start, end): (Option<u64>, Option<u64>),
         reference: Option<u64>,
     ) -> Self {
-        if property {
-            // A time the fact only inherits from its memory, citing no words,
-            // does not date the value; the reference instant does.
-            let (cited_start, cited_end) =
-                if assertion.time().is_some_and(|time| time.span().is_some()) {
-                    (start, end)
-                } else {
-                    (None, None)
-                };
+        if !property && kind == AssertionKind::Event {
             return Self {
-                from: property_valid_from(cited_start, cited_end, reference),
-                to: None,
-                event_at: None,
-            };
-        }
-        match kind {
-            // A state holds from the start of the period its time places it
-            // in; the period's end closes it only when the time states an end
-            // ("until Friday", "2024-01-01/2024-12-31"), never because the
-            // time names a day ("as of today").
-            AssertionKind::State => Self {
-                from: start,
-                to: end.filter(|_| assertion.time().is_some_and(|time| time.states_end())),
-                event_at: None,
-            },
-            AssertionKind::Event => Self {
                 from: None,
                 to: None,
                 event_at: end.and(start),
-            },
+            };
+        }
+        let time = assertion.time();
+        let states_end = time.is_some_and(|time| time.states_end());
+        // A time the fact only inherits from its memory, citing no words,
+        // does not date the claim; the reference instant does.
+        let cited = time
+            .is_some_and(|time| time.span().is_some())
+            .then_some(CitedPeriod {
+                start,
+                end,
+                states_end,
+            });
+        Self {
+            from: standing_valid_from(cited, reference),
+            to: end.filter(|_| !property && states_end),
+            event_at: None,
         }
     }
 }
 
-/// When a stated property value starts to hold: the assertion's resolved
-/// start, or the reference instant (the covering said-at, else the memory's
-/// recorded ingestion time) when the resolved time is the reference's own
-/// period at a coarser precision (a state dated "as of the creation date" was
-/// stated at that instant), or the reference instant when the fact cites no
-/// resolved time. A later write of the same property therefore supersedes an
-/// earlier one even when neither states a time.
-fn property_valid_from(
+/// The resolved period a standing claim's time cites in its memory's words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CitedPeriod {
     start: Option<u64>,
     end: Option<u64>,
-    reference: Option<u64>,
-) -> Option<u64> {
+    /// Whether the time states where the claim ends ("until Friday").
+    states_end: bool,
+}
+
+/// When a standing claim — a present-tense state or a stated property value
+/// — starts to hold, one rule for both:
+/// - no cited time ("Priya manages Warehouse B", "Maria is the procurement
+///   lead"): the reference instant (the covering said-at, else the memory's
+///   recorded ingestion time), since the claim is stated as holding now;
+/// - a cited period that contains the reference instant and states no end
+///   ("as of today", "this month"): the reference instant, the finer of the
+///   two;
+/// - any other cited period ("since March", "from Monday until Friday"): its
+///   start.
+///
+/// A later write of the same claim therefore supersedes an earlier one even
+/// when neither states a time, whatever verb or kind stated it.
+fn standing_valid_from(cited: Option<CitedPeriod>, reference: Option<u64>) -> Option<u64> {
+    let Some(CitedPeriod {
+        start,
+        end,
+        states_end,
+    }) = cited
+    else {
+        return reference;
+    };
     match (start, reference) {
         (Some(start), Some(reference))
-            if start <= reference && end.is_none_or(|end| reference <= end) =>
+            if !states_end && start <= reference && end.is_none_or(|end| reference <= end) =>
         {
             Some(reference)
         }
@@ -4005,6 +4045,142 @@ impl OpenVocabulary {
         })?;
         Ok(*self.related_to.insert(id))
     }
+}
+
+/// A labelled edge as the memory states it: the plan's reading and the label
+/// words it projects under.
+struct StatedEdge {
+    edge: edge_plan::LabelledEdge,
+    text: String,
+    definition: String,
+}
+
+/// The labelled edges of one memory's facts and the relation each projects
+/// ([`edge_plan`]).
+struct LabelledEdges {
+    edges: Vec<StatedEdge>,
+    positions: HashMap<(u32, Option<u32>), usize>,
+    plan: Vec<Option<usize>>,
+}
+
+impl LabelledEdges {
+    fn of(
+        txn: &WriteTransaction,
+        derivation: &SpaceDerivation,
+        vocabulary: &OpenVocabulary,
+        assertions: &[ReplayAssertionEffects<'_>],
+        lsn: Lsn,
+        at: u64,
+    ) -> Result<Self, SpaceDerivationError> {
+        let association = brain_core::nodes::AssertionPredicate::association();
+        let mut association_id = None;
+        let mut edges = Vec::new();
+        let mut positions = HashMap::new();
+        for projected in assertions {
+            let assertion = projected.row.assertion();
+            let related = projected
+                .effects
+                .edges
+                .iter()
+                .filter_map(|edge| match &edge.relation {
+                    ProjectedRelation::Related(role) => Some((edge, role)),
+                    ProjectedRelation::Declared(_) => None,
+                });
+            let (Some(sense), false) = (assertion.predicate(), assertion.nested()) else {
+                continue;
+            };
+            let mut canonical = None;
+            for (edge, role) in related {
+                let circumstance = edge_plan::LabelledEdge::is_circumstance(role);
+                let (stated_sense, predicate) = if circumstance {
+                    let id = match association_id {
+                        Some(id) => id,
+                        None => *association_id.insert(vocabulary.predicate(
+                            txn,
+                            derivation,
+                            &association,
+                            lsn,
+                            at,
+                        )?),
+                    };
+                    (&association, id)
+                } else {
+                    let id = match canonical {
+                        Some(id) => id,
+                        None => *canonical.insert(
+                            vocabulary
+                                .canonical(txn, derivation, assertion, lsn, at)?
+                                .ok_or(OwnerRefusal::EffectsMismatch)?,
+                        ),
+                    };
+                    (sense, id)
+                };
+                let text = if circumstance {
+                    circumstance_name(role).to_owned()
+                } else {
+                    sense.text().unwrap_or(sense.base_form()).to_owned()
+                };
+                let symmetric = role.slot() == GenericRelationSlot::Participant
+                    || (role.slot() == GenericRelationSlot::Object && sense.is_symmetric());
+                positions.insert((projected.row.id().ordinal(), edge.ordinal), edges.len());
+                edges.push(StatedEdge {
+                    edge: edge_plan::LabelledEdge {
+                        from: edge.from,
+                        to: edge.to,
+                        role: role.clone(),
+                        sense: (
+                            normalize_name(stated_sense.base_form()),
+                            normalize_name(stated_sense.definition()),
+                        ),
+                        association: stated_sense.is_association(),
+                        canonical: predicate,
+                        symmetric,
+                        qualification: RelationQualification {
+                            polarity: assertion.polarity(),
+                            modality: assertion.modality(),
+                            recurrence: assertion.recurrence(),
+                        },
+                        quote: assertion.span(),
+                    },
+                    text,
+                    definition: stated_sense.definition().to_owned(),
+                });
+            }
+        }
+        let plan = edge_plan::plan(
+            &edges
+                .iter()
+                .map(|stated| stated.edge.clone())
+                .collect::<Vec<_>>(),
+        );
+        Ok(Self {
+            edges,
+            positions,
+            plan,
+        })
+    }
+
+    /// The edge whose label and qualification the assertion's labelled edge
+    /// projects: `Some(None)` when it projects none, `None` when the edge is
+    /// unknown to the plan.
+    fn stated(&self, assertion: AssertionId, edge: Option<u32>) -> Option<Option<&StatedEdge>> {
+        let position = *self.positions.get(&(assertion.ordinal(), edge))?;
+        Some(self.plan[position].map(|winner| &self.edges[winner]))
+    }
+}
+
+/// The name of the circumstance a circumstance edge's filler is: the
+/// qualifier's label, else its slot's name.
+fn circumstance_name(role: &brain_core::nodes::relation::RelationRole) -> &str {
+    role.name().unwrap_or(match role.slot() {
+        GenericRelationSlot::Location => "location",
+        GenericRelationSlot::Qualifier => "qualifier",
+        GenericRelationSlot::Object => "object",
+        GenericRelationSlot::Recipient => "recipient",
+        GenericRelationSlot::Participant => "participant",
+        GenericRelationSlot::Destination => "destination",
+        GenericRelationSlot::Origin => "origin",
+    })
 }
 
 /// Each edge an assertion projects has its own identity: the declared
@@ -4281,8 +4457,10 @@ impl OwnerAdmission<'_> {
 }
 
 impl OwnerAdmission<'_> {
-    /// The space's entity of `entity_type` holding `spelling` as its name, or a
-    /// new one staged under it with `kind`.
+    /// The space's entity of `entity_type` holding `spelling` as its name, else
+    /// the one live entity a memory recorded `spelling` for as another
+    /// spelling ("T-12" for the entity named "Sensor T-12"), or a new one
+    /// staged under it with `kind`.
     fn resolve_spelling(
         &self,
         entity_type: EntityTypeId,
@@ -4295,10 +4473,14 @@ impl OwnerAdmission<'_> {
         let resolved =
             tag_holder(self.txn, self.keys, scope, entity_type, spelling).and_then(|holder| {
                 match holder {
-                    TagHolder::Vacant => Ok(AssertionEntityResolution::Vacant {
-                        tag: name_tag_of(self.keys, entity_type, spelling)?,
+                    TagHolder::Vacant => resolve_assertion_spelling(
+                        self.txn,
+                        self.keys,
+                        scope,
+                        entity_type,
                         spelling,
-                    }),
+                    )
+                    .map_err(SpaceDerivationError::from),
                     TagHolder::Direct(id) => Ok(AssertionEntityResolution::Existing(id)),
                     TagHolder::Merged { into, .. } if live_entity_in(self.txn, scope, into)? => {
                         Ok(AssertionEntityResolution::Existing(into))
@@ -8316,5 +8498,6 @@ mod tests {
     mod liveness;
     mod memory_links;
     mod naming;
+    mod one_fact_one_edge;
     mod supersession;
 }

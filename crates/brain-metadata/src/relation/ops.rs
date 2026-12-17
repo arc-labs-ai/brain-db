@@ -29,7 +29,6 @@
 
 use crate::space_history::HistoryRelation;
 use crate::space_stats::GraphRowTable;
-use brain_core::nodes::relation::OpenRelationLabel;
 use brain_core::{canonical_pair, Relation};
 use brain_core::{
     Cardinality, EdgeKindRef, EntityId, EntityTypeId, MemoryId, NodeRef, RelationId, RelationTypeId,
@@ -816,12 +815,14 @@ pub fn relation_create_with_supersession(
     let to_entity_type = require_entity_exists(wtxn, scope, r.to_entity)?;
     let declared = lookup_type(wtxn, r.relation_type)?;
     let cardinality = declared.cardinality;
-    // A labelled edge has a direction unless its label says otherwise; the
-    // type's symmetry governs an unlabelled association.
+    // A labelled edge has a direction unless its label says otherwise or the
+    // writer read its predicate as holding the same both ways (`r.is_symmetric`
+    // on a labelled edge: "Tom is Leah's friend"); the type's symmetry governs
+    // an unlabelled association.
     let is_symmetric = declared.is_symmetric
         && r.open_label
             .as_ref()
-            .is_none_or(OpenRelationLabel::is_symmetric);
+            .is_none_or(|label| label.is_symmetric() || r.is_symmetric);
 
     // Declared endpoint types are enforced on write, exactly like the
     // declared cardinality below. Checked before the symmetric
@@ -886,13 +887,34 @@ pub fn relation_create_with_supersession(
 
     // An active relation with the same endpoints, type and qualifiers
     // represents the same qualified fact.
-    if let Some(existing) = find_identical_active_relation(wtxn, scope, &to_insert)? {
+    if let Some(existing) = find_active_relation(wtxn, scope, &to_insert, |row| {
+        has_same_qualification(row, r)
+    })? {
         // One row, several contributors: the fold is keyed on content
         // with no subject in it, so this subject joins the existing
         // row's enumeration rather than producing a second row. Its
         // properties are the first contributor's and are not re-sealed.
         attribute(wtxn, scope, existing, attribution)?;
         return Ok((existing, None));
+    }
+    // The same relation stated with another modality ("Acme plans to renew
+    // the contract", later "Acme renewed the contract") is one relation with
+    // one modality: the later statement replaces the earlier, which stays on
+    // record as superseded.
+    if let Some(requalified) =
+        find_active_relation(wtxn, scope, &to_insert, |row| is_requalified(row, r))?
+    {
+        return supersede_relation(
+            wtxn,
+            scope,
+            attribution,
+            session,
+            requalified,
+            &to_insert,
+            now_unix_nanos,
+            Supersession::Cardinality,
+        )
+        .map(|(id, before)| (id, Some(before)));
     }
 
     let conflicting = find_cardinality_conflicts(wtxn, scope, &to_insert, cardinality)?;
@@ -1342,10 +1364,13 @@ fn find_cardinality_conflicts(
 }
 
 /// A duplicate must match both endpoints, the relation type and both qualifiers.
-fn find_identical_active_relation(
+/// The current relation of `r`'s endpoints (either order when symmetric)
+/// and type, other than `r` itself, whose row `accepts`.
+fn find_active_relation(
     wtxn: &WriteTransaction,
     scope: RowScope,
     r: &Relation,
+    accepts: impl Fn(&RelationMetadata) -> bool,
 ) -> Result<Option<RelationId>, RelationOpError> {
     let anchor = NodeRef::Entity(r.from_entity);
     let target = NodeRef::Entity(r.to_entity);
@@ -1384,7 +1409,7 @@ fn find_identical_active_relation(
         let endpoints = meta.entity_endpoints();
         let same_pair = endpoints == Some((r.from_entity, r.to_entity))
             || (r.is_symmetric && endpoints == Some((r.to_entity, r.from_entity)));
-        if meta.is_current() && same_pair && has_same_qualification(&meta, r) {
+        if meta.is_current() && same_pair && accepts(&meta) {
             return Ok(Some(candidate));
         }
     }
@@ -1393,6 +1418,14 @@ fn find_identical_active_relation(
 
 fn has_same_qualification(row: &RelationMetadata, relation: &Relation) -> bool {
     (row.polarity(), row.modality()) == (relation.polarity, relation.modality)
+        && row.matches_open_label(relation.open_label.as_ref())
+}
+
+/// Whether `relation` states the row's relation, with the same polarity, under
+/// another modality.
+fn is_requalified(row: &RelationMetadata, relation: &Relation) -> bool {
+    row.polarity() == relation.polarity
+        && row.modality() != relation.modality
         && row.matches_open_label(relation.open_label.as_ref())
 }
 

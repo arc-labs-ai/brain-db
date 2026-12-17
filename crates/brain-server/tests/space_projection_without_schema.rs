@@ -572,7 +572,7 @@ fn tournament_fact(
 ) -> Value {
     json!({
         "id": id, "quote": quote,
-        "predicate": {"base_form": base_form, "definition": definition},
+        "predicate": {"base_form": base_form, "definition": definition, "symmetric": false},
         "roles": roles, "circumstances": circumstances, "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [],
         "time": time, "source": {"who": CREATOR, "relayed_by": null}
@@ -837,7 +837,7 @@ fn cited_fact(
 ) -> Value {
     json!({
         "id": null, "quote": quote,
-        "predicate": {"base_form": base_form, "definition": definition},
+        "predicate": {"base_form": base_form, "definition": definition, "symmetric": false},
         "roles": roles, "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [],
         "time": time, "source": {"who": "unknown creator", "relayed_by": null}
@@ -1152,7 +1152,7 @@ impl brain_extractors::ClassifierModel for ValueDetections {
 fn value_fact(quote: &str, roles: Value, time: Value) -> Value {
     json!({
         "id": null, "quote": quote,
-        "predicate": {"base_form": "be", "definition": "have a stated value"},
+        "predicate": {"base_form": "be", "definition": "have a stated value", "symmetric": false},
         "roles": roles, "circumstances": [], "polarity": "positive", "modality": "actual",
         "recurrence": "recurring", "property": null, "basis": "stated", "links": [], "time": time,
         "source": {"who": "unknown creator", "relayed_by": null}
@@ -1441,7 +1441,7 @@ fn role_fact(
 ) -> Value {
     json!({
         "id": null, "quote": memory.trim_end_matches('.'),
-        "predicate": {"base_form": base_form, "definition": definition},
+        "predicate": {"base_form": base_form, "definition": definition, "symmetric": false},
         "roles": roles, "circumstances": circumstances, "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [],
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},

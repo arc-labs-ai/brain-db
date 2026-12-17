@@ -338,7 +338,8 @@
                 "end": 11
               },
               "lang": "en",
-              "resolution": "open"
+              "resolution": "open",
+              "symmetric": false
             },
             "roles": [
               {

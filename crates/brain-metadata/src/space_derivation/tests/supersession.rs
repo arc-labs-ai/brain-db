@@ -435,23 +435,38 @@ fn a_supersession_replays_identically() {
     }
 }
 
+/// One start rule for every present-tense standing claim, state or property
+/// value: uncited → the said-at instant; a cited open period around the
+/// said-at → the said-at; any other cited period → its start.
 #[test]
-fn a_value_dated_to_its_said_at_period_starts_at_the_said_at_instant() {
+fn a_standing_claim_starts_where_its_cited_time_places_it_else_when_it_was_said() {
     const DAY: u64 = 86_400_000_000_000;
     let (day, said) = (100 * DAY, 100 * DAY + 37_800_000_000_000);
-    // "as of the creation date" at day precision: the said-at is finer.
+    let period = |start, end, states_end| CitedPeriod {
+        start: Some(start),
+        end: Some(end),
+        states_end,
+    };
+    // Facilities "Priya manages Warehouse B", HR "Maria is the procurement
+    // lead", clinic "Ravi is on amlodipine": no time cited — said-at.
+    assert_eq!(standing_valid_from(None, Some(said)), Some(said));
+    // "As of today …": the cited day holds the said-at, which is finer.
     assert_eq!(
-        property_valid_from(Some(day), Some(day + DAY), Some(said)),
+        standing_valid_from(Some(period(day, day + DAY, false)), Some(said)),
         Some(said)
     );
-    // A stated earlier time stands.
+    // "Since yesterday …": a cited earlier period stands.
     assert_eq!(
-        property_valid_from(Some(day - DAY), Some(day), Some(said)),
+        standing_valid_from(Some(period(day - DAY, day, false)), Some(said)),
         Some(day - DAY)
     );
-    // No resolved time: the reference instant; neither: unknown.
-    assert_eq!(property_valid_from(None, None, Some(said)), Some(said));
-    assert_eq!(property_valid_from(None, None, None), None);
+    // "Closed from today until Friday": a stated interval starts at its start.
+    assert_eq!(
+        standing_valid_from(Some(period(day, day + 4 * DAY, true)), Some(said)),
+        Some(day)
+    );
+    // No reference and no cited time: unknown.
+    assert_eq!(standing_valid_from(None, None), None);
 }
 
 #[test]

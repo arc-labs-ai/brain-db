@@ -678,8 +678,8 @@ source `span`, kind, optional predicate, counted roles, counted
 circumstances, polarity, modality, recurrence, counted attribution,
 counted links, `nested`, 32-byte schema generation and fallback. The
 predicate stores `base_form`, `definition`, optional `text` and `span`,
-`lang`, and a resolution byte (`0` open, `1` declared followed by a `u32`
-LE predicate ID). Kind uses event/state and polarity positive/negative in
+`lang`, a resolution byte (`0` open, `1` declared followed by a `u32`
+LE predicate ID) and a `symmetric` boolean byte. Kind uses event/state and polarity positive/negative in
 tag order from zero. Modality tags `0`–`8` are actual, possible, expected,
 intended, scheduled, desired, required, permitted and counterfactual.
 Recurrence tags `0` and `1` are single and recurring.

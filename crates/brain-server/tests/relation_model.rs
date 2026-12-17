@@ -119,7 +119,7 @@ fn fact(
 ) -> Value {
     json!({
         "id": null, "quote": memory.trim_end_matches('.'),
-        "predicate": {"base_form": base_form, "definition": definition},
+        "predicate": {"base_form": base_form, "definition": definition, "symmetric": false},
         "roles": roles, "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": property, "basis": "stated",
         "links": [],

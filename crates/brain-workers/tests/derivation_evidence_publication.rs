@@ -216,7 +216,7 @@ fn response(malformed: bool, organized: bool) -> Value {
     let actor = if malformed { "missing actor" } else { "Alice" };
     let mut assertions = vec![json!({
         "id": null, "quote": "Zoë reports that Alice catalogued cobalt for Atlas in Paris in 2024",
-        "predicate": {"base_form": "catalogued", "definition": "record an item in a catalogue"},
+        "predicate": {"base_form": "catalogued", "definition": "record an item in a catalogue", "symmetric": false},
         "roles": [{"role": "subject", "quote": actor}, {"role": "object", "quote": "cobalt"},
             {"role": "project", "quote": "Atlas"}],
         "circumstances": [{"kind": "location", "quote": "Paris"}],
@@ -227,7 +227,7 @@ fn response(malformed: bool, organized: bool) -> Value {
     if organized {
         assertions.push(json!({
             "id": null, "quote": "joined Atlas.",
-            "predicate": {"base_form": "joined", "definition": "become a member of a group"},
+            "predicate": {"base_form": "joined", "definition": "become a member of a group", "symmetric": false},
             "roles": [{"role": "subject", "value": "Alice"}, {"role": "object", "quote": "Atlas"}],
             "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
             "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},

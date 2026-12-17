@@ -254,7 +254,7 @@ fn fact(quote: &str, names: &[&str], remainder: Option<&str>, date: Option<(&str
     );
     json!({
         "id": null, "quote": quote,
-        "predicate": {"base_form": "mention", "definition": DEFINITION},
+        "predicate": {"base_form": "mention", "definition": DEFINITION, "symmetric": false},
         "roles": roles, "circumstances": [], "polarity": "positive", "modality": "actual",
         "recurrence": "single", "property": null, "basis": "stated", "links": [], "time": time,
         "source": {"who": "unknown creator", "relayed_by": null}

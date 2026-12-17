@@ -362,6 +362,7 @@ fn prior_fact(
         "id": format!("f{}", parts.id), "quote": parts.text,
         "predicate": parts.predicate.as_ref().map(|predicate| json!({
             "base_form": predicate.sense.base_form(), "definition": predicate.sense.definition(),
+            "symmetric": predicate.sense.is_symmetric(),
         })),
         "roles": fields("role", &parts.roles),
         "circumstances": fields("kind", &parts.circumstances),

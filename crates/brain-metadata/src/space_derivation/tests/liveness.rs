@@ -189,6 +189,8 @@ pub struct FixtureExtraction<'a> {
     candidates: Vec<ComposedCandidate>,
     resolved_subject: Option<&'a str>,
     ingested_at: u64,
+    symmetric: bool,
+    modality: Modality,
 }
 
 impl<'a> FixtureExtraction<'a> {
@@ -215,7 +217,38 @@ impl<'a> FixtureExtraction<'a> {
             candidates: Vec::new(),
             ingested_at: 0,
             resolved_subject: None,
+            symmetric: false,
+            modality: Modality::Actual,
         }
+    }
+
+    /// Every candidate pushed from now on states its fact with `modality`.
+    pub fn with_modality(mut self, modality: Modality) -> Self {
+        self.modality = modality;
+        self
+    }
+
+    /// Every candidate pushed from now on reads its predicate as holding the
+    /// same with its participants swapped.
+    pub fn symmetric_senses(mut self) -> Self {
+        self.symmetric = true;
+        self
+    }
+
+    /// The detector finding at `name`'s first occurrence.
+    pub fn finding(&self, name: &str) -> CandidateSlot {
+        let span = citation(self.text, name);
+        let finding = self
+            .findings
+            .as_slice()
+            .iter()
+            .find(|finding| finding.span == span)
+            .unwrap();
+        CandidateSlot::Entity(CandidateEntity::new(
+            CandidateEntityRef::Finding(finding.id),
+            None,
+            false,
+        ))
     }
 
     pub fn with_resolved_subject(mut self, name: &'a str) -> Self {
@@ -347,29 +380,51 @@ impl<'a> FixtureExtraction<'a> {
             }
             PredicateMatch::Unresolved => PredicateResolution::Open,
         };
+        let predicate = CandidatePredicate {
+            sense: AssertionPredicate::new(
+                surface.into(),
+                "fixture predicate".into(),
+                Some(surface.into()),
+                Some(span),
+                "en".into(),
+                resolution,
+                self.text,
+            )
+            .unwrap()
+            .with_symmetric(self.symmetric),
+            citation: Some(CitationRef::Text(span)),
+        };
+        self.push_predicate(kind, predicate, roles, circumstances, property);
+    }
+
+    /// A noun-phrase association between `roles` over the whole text.
+    pub fn push_association(&mut self, roles: Vec<CandidateRole>) {
+        let predicate = CandidatePredicate {
+            sense: AssertionPredicate::association(),
+            citation: None,
+        };
+        self.push_predicate(AssertionKind::State, predicate, roles, Vec::new(), None);
+    }
+
+    fn push_predicate(
+        &mut self,
+        kind: AssertionKind,
+        predicate: CandidatePredicate,
+        roles: Vec<CandidateRole>,
+        circumstances: Vec<CandidateRole>,
+        property: Option<StateProperty>,
+    ) {
         let ordinal = self.candidates.len() as u32 + 1;
         let assertion = AssertionCandidate::new(AssertionCandidateParts {
             id: ordinal,
             text: self.text.into(),
             span: CitationRef::Text(Span::new(0, self.text.len().try_into().unwrap()).unwrap()),
-            predicate: Some(CandidatePredicate {
-                sense: AssertionPredicate::new(
-                    surface.into(),
-                    "fixture predicate".into(),
-                    Some(surface.into()),
-                    Some(span),
-                    "en".into(),
-                    resolution,
-                    self.text,
-                )
-                .unwrap(),
-                citation: Some(CitationRef::Text(span)),
-            }),
+            predicate: Some(predicate),
             kind,
             roles,
             circumstances,
             polarity: Polarity::Positive,
-            modality: Modality::Actual,
+            modality: self.modality,
             recurrence: Recurrence::Single,
             property,
             attribution: Vec::new(),

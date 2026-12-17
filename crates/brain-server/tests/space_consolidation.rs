@@ -605,7 +605,7 @@ define predicate traveled_to {
         }
         serde_json::json!({"assertions": [{
             "id": null, "quote": TURN,
-            "predicate": {"base_form": "travel", "definition": "Go to a place."},
+            "predicate": {"base_form": "travel", "definition": "Go to a place.", "symmetric": false},
             "roles": [
                 {"role": "subject", "quote": "Frank Brown"},
                 {"role": "object", "quote": "the planetarium"}
@@ -872,7 +872,7 @@ fn domain_reply(request: &str) -> String {
     };
     serde_json::json!({"assertions": [{
         "id": null, "quote": domain.summary,
-        "predicate": {"base_form": "concern", "definition": "Be the state of a referent."},
+        "predicate": {"base_form": "concern", "definition": "Be the state of a referent.", "symmetric": false},
         "roles": [
             {"role": "subject", "quote": domain.referent},
             {"role": "object", "quote": domain.matter}

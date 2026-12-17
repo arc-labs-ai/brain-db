@@ -24,7 +24,7 @@ fn fact(text: &str, predicate: &str, circumstances: Value) -> Value {
     json!({
         "id": null,
         "quote": text,
-        "predicate": {"base_form": predicate, "definition": predicate},
+        "predicate": {"base_form": predicate, "definition": predicate, "symmetric": false},
         "roles": [],
         "circumstances": circumstances,
         "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,

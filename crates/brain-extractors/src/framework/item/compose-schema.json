@@ -85,11 +85,16 @@
             },
             "definition": {
               "type": "string"
+            },
+            "symmetric": {
+              "type": "boolean",
+              "description": "True when the relation holds the same with its two participants swapped (friend, married to, met, sibling of, collaborated with); false otherwise (parent of, reports to, owns, sister of)."
             }
           },
           "required": [
             "base_form",
-            "definition"
+            "definition",
+            "symmetric"
           ],
           "additionalProperties": false
         },
