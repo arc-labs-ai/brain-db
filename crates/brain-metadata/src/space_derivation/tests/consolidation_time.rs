@@ -701,3 +701,157 @@ fn a_summary_creates_no_entity_and_refers_only_to_entities_its_sources_bound() {
         );
     }
 }
+
+/// The admission outcome of each fact of a prepared assertion set.
+fn admitted(rows: &AssertionSetRows) -> Vec<(u32, AdmissionDisposition)> {
+    let StageState::Completed(admission) = rows.receipt().admit() else {
+        panic!("expected a completed admission");
+    };
+    let mut outcomes: Vec<_> = admission
+        .outcomes()
+        .iter()
+        .map(|row| (row.ordinal, row.disposition))
+        .collect();
+    outcomes.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+    outcomes
+}
+
+/// A summary narrating a change over time that denies the earlier value:
+/// its sources affirm that value, so the denial is refused, and the earlier
+/// value keeps its history as the value that held until the change.
+#[test]
+fn a_summary_never_denies_the_earlier_value_of_a_change_its_sources_affirm() {
+    for domain in &DOMAINS {
+        let (_dir, db, first) = fixture();
+        let vocabulary = vocabulary(&db);
+        let earlier = publish_source(&db, &vocabulary, first, 10, domain, &domain.earlier);
+        let later = publish_source(&db, &vocabulary, memory(2), 11, domain, &domain.later);
+        let before = statements(&db);
+        seed_consolidated(&db, memory(3), &[memory(1), memory(2)]);
+        let mut input = FixtureExtraction::new(
+            &vocabulary,
+            domain.summary,
+            &[(domain.subject, domain.label)],
+        );
+        input.ingested_at(nanos(SUMMARY_INGESTED));
+        let [old, new] = &domain.restated;
+        input.stated_value(new.surface, &[domain.subject, new.value], None, one(domain));
+        input.with_polarity(brain_core::nodes::Polarity::Negative);
+        input.stated_value(old.surface, &[domain.subject, old.value], None, one(domain));
+        let (derivation, rows) = input.prepare_with_rows(&db, memory(3), AT);
+
+        let outcomes = admitted(&rows);
+        assert!(
+            matches!(outcomes[0], (1, AdmissionDisposition::Admitted(_))),
+            "{}: {outcomes:?}",
+            domain.property
+        );
+        assert_eq!(
+            outcomes[1],
+            (
+                2,
+                AdmissionDisposition::Dropped(
+                    brain_core::nodes::assertion_derivation::AdmissionReason::ComposeRejected(
+                        ComposeReason::UnsourcedDenial
+                    )
+                )
+            ),
+            "{}",
+            domain.property
+        );
+        assert_eq!(rows.assertions().len(), 1, "{}", domain.property);
+
+        commit(&db, &derivation, 12).unwrap();
+        assert_eq!(statements(&db).len(), before.len(), "{}", domain.property);
+        let (earlier, later) = (row(&db, earlier), row(&db, later));
+        assert_eq!(later.currency, Currency::Current, "{}", domain.property);
+        assert_eq!(
+            earlier.currency,
+            Currency::Superseded,
+            "{}",
+            domain.property
+        );
+        assert_eq!(earlier.valid_to_unix_nanos, Some(nanos(domain.later.at)));
+    }
+}
+
+/// A value its source rules out ("36.1 C, not 37.5 C") stays denied when a
+/// summary restates the denial; only history is protected, never a denial a
+/// source made.
+#[test]
+fn a_summary_keeps_a_denial_its_source_states() {
+    let domain = &DOMAINS[0];
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    let source = "At 2023-03-06T09:00:00Z Sensor T-12 reads 36.1 C, not 37.5 C.";
+    let mut input = FixtureExtraction::new(&vocabulary, source, &[(domain.subject, domain.label)]);
+    input.stated_value(
+        "reads",
+        &[domain.subject, "36.1 C"],
+        Some("2023-03-06T09:00:00Z"),
+        one(domain),
+    );
+    input.with_polarity(brain_core::nodes::Polarity::Negative);
+    input.stated_value(
+        "reads",
+        &[domain.subject, "37.5 C"],
+        Some("2023-03-06T09:00:00Z"),
+        one(domain),
+    );
+    input.publish(&db, first, 10);
+    let denied = statements(&db)
+        .into_iter()
+        .find(|statement| statement.polarity.is_denied())
+        .expect("the source denies 37.5 C");
+
+    seed_consolidated(&db, memory(3), &[first]);
+    let summary = "Sensor T-12 shows 36.1 °C and never 37.5 °C.";
+    let mut input = FixtureExtraction::new(&vocabulary, summary, &[(domain.subject, domain.label)]);
+    input.ingested_at(nanos(SUMMARY_INGESTED));
+    input.stated_value("shows", &[domain.subject, "36.1 °C"], None, one(domain));
+    input.with_polarity(brain_core::nodes::Polarity::Negative);
+    input.stated_value("shows", &[domain.subject, "37.5 °C"], None, one(domain));
+    let (derivation, rows) = input.prepare_with_rows(&db, memory(3), AT);
+
+    assert!(
+        admitted(&rows)
+            .iter()
+            .all(|(_, outcome)| matches!(outcome, AdmissionDisposition::Admitted(_))),
+        "{:?}",
+        admitted(&rows)
+    );
+    commit(&db, &derivation, 12).unwrap();
+    assert_eq!(evidence(&db, denied.id), vec![first, memory(3)]);
+}
+
+/// A summary that shortens a source entity's name ("T-12" for "Sensor
+/// T-12") binds the one source entity holding its words in order and
+/// restates its claim instead of leaving the name unresolved.
+#[test]
+fn a_summary_binds_a_shortened_name_to_the_one_source_entity_holding_its_words() {
+    let domain = &DOMAINS[0];
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    publish_source(&db, &vocabulary, first, 10, domain, &domain.earlier);
+    let later = publish_source(&db, &vocabulary, memory(2), 11, domain, &domain.later);
+    seed_consolidated(&db, memory(3), &[memory(1), memory(2)]);
+    let summary = "T-12 recorded 37.5 °C and, after recalibration, displays 36.1 °C.";
+    let mut input = FixtureExtraction::new(&vocabulary, summary, &[("T-12", domain.label)]);
+    input.ingested_at(nanos(SUMMARY_INGESTED));
+    input.stated_value("displays", &["T-12", "36.1 °C"], None, one(domain));
+    let (derivation, rows) = input.prepare_with_rows(&db, memory(3), AT);
+    let StageState::Completed(admission) = rows.receipt().admit() else {
+        panic!("expected a completed admission");
+    };
+    assert!(
+        admission.downgrades().is_empty(),
+        "{:?}",
+        admission.downgrades()
+    );
+    commit(&db, &derivation, 12).unwrap();
+    assert_eq!(
+        evidence(&db, later),
+        vec![memory(2), memory(3)],
+        "the summary restates its source's claim"
+    );
+}

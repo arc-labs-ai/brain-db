@@ -2222,3 +2222,52 @@ fn the_composer_marks_whether_a_relation_reads_the_same_both_ways() {
         assert_eq!(sense.is_symmetric(), marked, "{text}");
     }
 }
+
+#[test]
+fn roles_citing_one_name_twice_keep_both_occurrences_in_role_order() {
+    // Travel, clinical and logistics: the same name fills two roles of one fact.
+    for (text, quote, second_role) in [
+        ("Georgia moved to Georgia.", "Georgia", "destination"),
+        (
+            "Dr. Reyes referred the patient to Dr. Reyes.",
+            "Dr. Reyes",
+            "recipient",
+        ),
+        (
+            "Depot 4 shipped the pallets back to Depot 4.",
+            "Depot 4",
+            "destination",
+        ),
+    ] {
+        let mut row = fact(text.trim_end_matches('.'));
+        row["roles"] = json!([
+            {"role": "subject", "quote": quote},
+            {"role": second_role, "quote": quote}
+        ]);
+        let output = fixture(text, json!({"assertions": [row]}));
+        let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+            panic!("{text}: {output:?}");
+        };
+        let cited: Vec<usize> = candidate
+            .fields()
+            .filter_map(|field| match field.value().citation() {
+                Some(CitationRef::Text(span)) if span.slice(text).unwrap() == quote => {
+                    Some(span.start() as usize)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cited,
+            [text.find(quote).unwrap(), text.rfind(quote).unwrap()],
+            "{text}"
+        );
+        assert!(
+            output
+                .diagnostics()
+                .iter()
+                .all(|row| row.kind != AdmissionDiagnosticKind::SlotQuoteAmbiguous),
+            "{text}"
+        );
+    }
+}

@@ -664,6 +664,48 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
     }
 }
 
+/// The compose rule numbered `number`.
+fn compose_rule(number: u32) -> &'static str {
+    let prefix = format!("{number}. ");
+    super::INSTRUCTION
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("rule {number}"))
+}
+
+#[test]
+fn compose_rule_keeps_the_earlier_value_of_a_change_as_its_origin_and_denials_denied() {
+    let rule = compose_rule(20);
+    for clause in [
+        "A change over time does not rule out the earlier value",
+        "give it as the origin of the change",
+        "“The ferry fare rose from €4 to €5” → origin €4, destination €5, and €4 is never negative",
+        "“Give 5 ml instead of 10 ml” → 5 ml positive, 10 ml negative",
+        "“The ferry leaves from pier 4, not pier 2” → pier 4 positive, pier 2 negative",
+    ] {
+        assert!(rule.contains(clause), "{clause}");
+    }
+}
+
+#[test]
+fn compose_rules_resolve_pronouns_in_every_role_and_read_ability_as_actual() {
+    let predication = compose_rule(10);
+    for clause in [
+        "A pronoun or other pro-form in any role, not only a possessive, is never a value",
+        "leave the role out when nothing in the memory resolves it",
+    ] {
+        assert!(predication.contains(clause), "{clause}");
+    }
+    let modality = compose_rule(11);
+    for clause in [
+        "An ability or capacity the subject has now",
+        "use actual",
+        "“The robot could fail” → possible",
+    ] {
+        assert!(modality.contains(clause), "{clause}");
+    }
+}
+
 #[test]
 fn compose_reference_time_is_the_said_at_else_the_ingestion_time() {
     let created_at = CreatedAt::new(
