@@ -313,6 +313,7 @@ async fn traverse(
         labels: Vec::new(),
         validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
+        include_qualified: false,
         act_as: GRAPH.act_as(SUBJECT),
     });
     match client.call(request).await {

@@ -1,6 +1,6 @@
 //! Exact-space relation reads and relation-create request validation.
 
-use brain_core::nodes::relation::ValidityInterval;
+use brain_core::nodes::relation::{ValidityFilter, ValidityInterval};
 use brain_core::{Cardinality, EntityId, Relation, RelationId, RelationTypeId};
 use brain_metadata::relation::filter::RelationFilter;
 use brain_metadata::relation::ops::{
@@ -9,7 +9,7 @@ use brain_metadata::relation::ops::{
 };
 use brain_metadata::relation::qnames::RelationTypeQnames;
 use brain_metadata::relation::traversal::{
-    traverse, StepDirection, TraversalConfig, TraversalDirection, MAX_DEPTH,
+    traverse, QualifiedEdges, StepDirection, TraversalConfig, TraversalDirection, MAX_DEPTH,
 };
 use brain_metadata::relation::types::relation_type_lookup_by_qname;
 use brain_metadata::schema::store::schema_active;
@@ -438,8 +438,9 @@ pub fn relation_traverse_in(
     scope: brain_metadata::RowScope,
     keys: &dyn EntityKeys,
     req: RelationTraverseRequest,
+    now_unix_nanos: u64,
 ) -> Result<RelationTraverseResponseFrame, OpError> {
-    relation_traverse(rtxn, scope, keys, req)
+    relation_traverse(rtxn, scope, keys, req, now_unix_nanos)
 }
 
 fn relation_traverse(
@@ -447,6 +448,7 @@ fn relation_traverse(
     scope: brain_metadata::RowScope,
     keys: &dyn EntityKeys,
     req: RelationTraverseRequest,
+    now_unix_nanos: u64,
 ) -> Result<RelationTraverseResponseFrame, OpError> {
     if req.max_depth == 0 || req.max_depth > MAX_DEPTH as u32 {
         return Err(OpError::InvalidRequest(format!(
@@ -529,11 +531,22 @@ fn relation_traverse(
         });
     }
 
+    // A plan comes to pass by the instant the walk is judged at: the as-of
+    // instant when the request names one, else the time of the read.
+    let qualified = if req.include_qualified {
+        QualifiedEdges::Every
+    } else {
+        QualifiedEdges::ComeToPassBy(match validity {
+            ValidityFilter::AsOf(at) => at,
+            _ => now_unix_nanos,
+        })
+    };
     let config = TraversalConfig {
         max_depth: req.max_depth as u8,
         max_nodes: req.max_nodes,
         current_only: !req.include_superseded,
         filter: RelationFilter::new(validity, &req.labels),
+        qualified,
     };
     let outcome = traverse(rtxn, scope, start, &type_ids, direction, &config)
         .map_err(map_relation_op_error)?;
@@ -1279,5 +1292,194 @@ mod supersession_walk_tests {
             resolve_supersession_head(&rtxn, standalone.id, current).expect("current row resolves");
         assert_eq!(same.id, standalone.id);
         assert!(!followed);
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod traverse_tests {
+    use super::relation_traverse_in;
+    use brain_core::nodes::assertion::Modality as StoredModality;
+    use brain_core::nodes::Modality;
+    use brain_core::{
+        Cardinality, EntityId, ExtractorId, MemoryId, NamespaceId, Relation, RelationId, SessionId,
+    };
+    use brain_metadata::entity::ops::{
+        put_assertion_entity, MentionWrite, OPEN_ASSERTION_ENTITY_TYPE,
+    };
+    use brain_metadata::relation::ops::relation_create;
+    use brain_metadata::relation::types::relation_type_intern;
+    use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use brain_metadata::tables::relation::RelationAttribution;
+    use brain_metadata::{DeclScope, MetadataDb, RowScope};
+    use brain_protocol::ops::relation::{RelationTraverseRequest, ValidityFilterWire};
+
+    const STARTS: u64 = 1_800_000_000_000_000_000;
+
+    /// A store holding, per domain, one entity with a dated and an undated
+    /// plan to two others: `(start, [(dated target, undated target)])`.
+    fn plans(
+        dir: &tempfile::TempDir,
+        domains: &[(&str, &str, &str, StoredModality)],
+    ) -> (MetadataDb, RowScope, Vec<(EntityId, EntityId, EntityId)>) {
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            NamespaceId::SYSTEM.raw(),
+        );
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let keys = fixture_entity_keys();
+        let wtxn = db.write_txn().unwrap();
+        let relation_type = relation_type_intern(
+            &wtxn,
+            DeclScope::base("brain"),
+            "plans_for",
+            None,
+            None,
+            Cardinality::ManyToMany,
+            false,
+            1,
+            "",
+            1,
+        )
+        .unwrap();
+        let entity = |name: &str| {
+            let id = EntityId::new();
+            put_assertion_entity(
+                &wtxn,
+                &keys,
+                scope,
+                id,
+                OPEN_ASSERTION_ENTITY_TYPE,
+                None,
+                &MentionWrite::named(
+                    FIXTURE_SUBJECT,
+                    SessionId::DEFAULT,
+                    MemoryId::from_raw(1),
+                    1,
+                    name,
+                ),
+            )
+            .unwrap();
+            id
+        };
+        let mut ids = Vec::new();
+        for (from, to, undated, modality) in domains {
+            let (from, to, undated) = (entity(from), entity(to), entity(undated));
+            for (target, starts) in [(to, Some(STARTS)), (undated, None)] {
+                let mut plan = Relation::new_root(
+                    RelationId::new(),
+                    relation_type,
+                    from,
+                    target,
+                    1.0,
+                    Vec::new(),
+                    ExtractorId::from(0u32),
+                    1,
+                    false,
+                );
+                plan.modality = *modality;
+                plan.valid_from_unix_nanos = starts;
+                relation_create(
+                    &wtxn,
+                    scope,
+                    &RelationAttribution::Unattributed,
+                    SessionId::DEFAULT,
+                    &plan,
+                    0,
+                )
+                .unwrap();
+            }
+            ids.push((from, to, undated));
+        }
+        wtxn.commit().unwrap();
+        (db, scope, ids)
+    }
+
+    fn walk(
+        db: &MetadataDb,
+        scope: RowScope,
+        start: EntityId,
+        validity: ValidityFilterWire,
+        include_qualified: bool,
+        now: u64,
+    ) -> Vec<([u8; 16], Modality)> {
+        let rtxn = db.read_txn().unwrap();
+        let mut reached: Vec<_> = relation_traverse_in(
+            &rtxn,
+            scope,
+            &fixture_entity_keys(),
+            RelationTraverseRequest {
+                start_entity: start.to_bytes(),
+                relation_types: Vec::new(),
+                labels: Vec::new(),
+                direction: 0,
+                max_depth: 1,
+                max_nodes: 10,
+                validity,
+                include_superseded: false,
+                include_qualified,
+                act_as: None,
+            },
+            now,
+        )
+        .unwrap()
+        .paths
+        .iter()
+        .flat_map(|path| &path.steps)
+        .map(|step| (step.to, step.modality))
+        .collect();
+        reached.sort_by_key(|(to, _)| *to);
+        reached
+    }
+
+    #[test]
+    fn a_traversal_walks_a_plan_once_its_start_has_come_and_every_plan_when_asked() {
+        // A room move, a clinic referral and a shipment's next port.
+        let domains = [
+            (
+                "team standup",
+                "fourth-floor room",
+                "quiet room",
+                StoredModality::Scheduled,
+            ),
+            (
+                "Ravi Kumar",
+                "cardiology clinic",
+                "sleep clinic",
+                StoredModality::Planned,
+            ),
+            (
+                "container MSCU-7",
+                "Port of Rotterdam",
+                "Port of Hamburg",
+                StoredModality::Scheduled,
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let (db, scope, ids) = plans(&dir, &domains);
+        for ((_, _, _, stored), (from, to, undated)) in domains.iter().zip(ids) {
+            let modality = match stored {
+                StoredModality::Planned => Modality::Intended,
+                _ => Modality::Scheduled,
+            };
+            // Read before the start: nothing by default, even as of the past.
+            assert!(walk(&db, scope, from, ValidityFilterWire::Any, false, STARTS - 1).is_empty());
+            // Read after the start, or as of an instant after it: the dated plan, as a plan.
+            let dated = vec![(to.to_bytes(), modality)];
+            assert_eq!(
+                walk(&db, scope, from, ValidityFilterWire::Any, false, STARTS),
+                dated
+            );
+            let as_of = ValidityFilterWire::AsOf {
+                at_unix_nanos: STARTS + 1,
+            };
+            assert_eq!(walk(&db, scope, from, as_of, false, STARTS - 1), dated);
+            // Asked for, every plan is walked before its start, dated or not.
+            let mut every = vec![(to.to_bytes(), modality), (undated.to_bytes(), modality)];
+            every.sort_by_key(|(to, _)| *to);
+            assert_eq!(
+                walk(&db, scope, from, ValidityFilterWire::Any, true, STARTS - 1),
+                every
+            );
+        }
     }
 }

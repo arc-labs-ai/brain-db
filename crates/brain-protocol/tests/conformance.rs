@@ -4571,6 +4571,7 @@ define predicate calibrated {
             at_unix_nanos: EVENT_AT,
         },
         include_superseded: true,
+        include_qualified: true,
         act_as: Some(graph_act_as.clone()),
     };
     cases.push(req_case(

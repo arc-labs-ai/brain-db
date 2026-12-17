@@ -333,6 +333,7 @@ fn traverse(start_entity: [u8; 16], relation_types: Vec<String>, max_depth: u32)
         labels: Vec::new(),
         validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
+        include_qualified: false,
         act_as: None,
     })
 }
@@ -1182,6 +1183,7 @@ async fn traversal_reports_walk_direction_nodes_and_truncation() {
             max_nodes,
             validity: ValidityFilterWire::Any,
             include_superseded: false,
+            include_qualified: false,
             act_as: None,
         })
     };

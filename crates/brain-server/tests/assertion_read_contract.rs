@@ -484,6 +484,7 @@ async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
             labels: Vec::new(),
             validity: brain_protocol::ValidityFilterWire::Any,
             include_superseded: false,
+            include_qualified: false,
             act_as: SPACE.act_as(SUBJECT),
         }))
         .await;

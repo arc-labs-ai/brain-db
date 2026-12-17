@@ -4,24 +4,32 @@
 //!   of the same `(subject, predicate)` cell, or whose relation superseded an
 //!   earlier memory's relation, `Supersedes` that memory. The edge runs from
 //!   the newer memory to the older one.
-//! - **Thread succession.** Two memories continue one thread when a fact of
-//!   each states the same predicate of the same subject entity (one statement
-//!   cell), or relates the same two entities under the same relation type.
-//!   Within a thread a memory is `FollowedBy` its nearest later memory and
-//!   follows its nearest earlier one, ordered by the time each memory's fact
-//!   holds (event time, then validity start, then the memory's ingestion
-//!   time), ties broken by memory id.
+//! - **Thread succession.** Two memories continue one thread when each states
+//!   an event of the same subject entity (whatever each event's action), when
+//!   a fact of each states the same predicate of the same subject entity (one
+//!   statement cell), or when a fact of each relates the same two entities
+//!   under the same relation type. Within a thread a memory is `FollowedBy`
+//!   its nearest later memory and follows its nearest earlier one, ordered by
+//!   the time each memory's fact holds (event time, then validity start, then
+//!   the memory's ingestion time), ties broken by memory id.
+//! - **Summaries stay outside threads.** A `Consolidated` memory only restates
+//!   its sources, so it is never a member of a thread: it derives no thread
+//!   link and no other memory's thread places it.
 //!
 //! Every edge is derived (`AUTO_DERIVED`, [`derived_by::ASSERTION_LINKS`]), so
 //! forgetting either endpoint removes it, and each publication of a memory's
 //! assertion set first removes the links its previous set implied.
 //!
-//! Bounds: at most [`MAX_THREAD_KEYS`] thread keys per memory, and at most
-//! [`MAX_THREAD_PEERS`] statements or relations read per key.
+//! Bounds: at most [`MAX_THREAD_KEYS`] thread keys per memory, subject events
+//! first, and at most [`MAX_THREAD_PEERS`] statements or relations read per
+//! key.
 
 use std::collections::{BTreeSet, HashSet};
 
-use brain_core::{EdgeKind, EdgeKindRef, EntityId, MemoryId, NodeRef, PredicateId, RelationTypeId};
+use brain_core::{
+    EdgeKind, EdgeKindRef, EntityId, MemoryId, MemoryKind, NodeRef, PredicateId, RelationTypeId,
+    StatementKind,
+};
 use brain_storage::SpaceIdentity;
 use redb::ReadableTable;
 
@@ -34,7 +42,9 @@ use crate::tables::edge::{
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::relation::RELATION_METADATA_TABLE;
 use crate::tables::scope::RowScope;
-use crate::tables::statement::{cell_index_bounds, OpenStatementRows, STATEMENTS_BY_CELL_TABLE};
+use crate::tables::statement::{
+    cell_index_bounds, CellIndexKey, OpenStatementRows, STATEMENTS_BY_CELL_TABLE,
+};
 use crate::StatementWriteTransaction;
 
 /// The most thread keys one memory's assertion set contributes.
@@ -42,9 +52,12 @@ pub const MAX_THREAD_KEYS: usize = 8;
 /// The most statements or relations read to place one thread key.
 pub const MAX_THREAD_PEERS: usize = 64;
 
-/// What one memory's thread is keyed on.
+/// What one memory's thread is keyed on, in the order a memory's keys are
+/// taken under [`MAX_THREAD_KEYS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ThreadKey {
+    /// The events of one subject entity: its timeline.
+    Events { subject: EntityId },
     /// A `(subject, predicate)` statement cell.
     Cell {
         subject: EntityId,
@@ -56,6 +69,26 @@ enum ThreadKey {
         relation_type: RelationTypeId,
         to: EntityId,
     },
+}
+
+impl ThreadKey {
+    /// The statement-cell index range holding this key's statements, and
+    /// whether only events count: a subject's events span every predicate of
+    /// the subject, a cell is one predicate. `None` for a relation pair.
+    fn statement_cells(self, scope: RowScope) -> Option<(CellIndexKey, CellIndexKey, bool)> {
+        match self {
+            Self::Events { subject } => Some((
+                cell_index_bounds(scope, subject.to_bytes(), 0).0,
+                cell_index_bounds(scope, subject.to_bytes(), u32::MAX).1,
+                true,
+            )),
+            Self::Cell { subject, predicate } => {
+                let (low, high) = cell_index_bounds(scope, subject.to_bytes(), predicate.raw());
+                Some((low, high, false))
+            }
+            Self::Pair { .. } => None,
+        }
+    }
 }
 
 /// A memory's place in one thread: when its fact holds, then its id.
@@ -107,6 +140,9 @@ pub fn publish_memory_links(
         }
     }
     let mut keys = BTreeSet::new();
+    if !threaded(txn, scope, memory)? {
+        return Ok(());
+    }
     let rows = txn.open_statement_rows()?;
     for id in &published.statements {
         let Some(row) = rows.get(&id.to_bytes())? else {
@@ -116,8 +152,12 @@ pub fn publish_memory_links(
         if row.scope() != scope || row.subject_entity_bytes == [0; 16] {
             continue;
         }
+        let subject = EntityId::from_bytes(row.subject_entity_bytes);
+        if row.kind() == Some(StatementKind::Event) {
+            keys.insert(ThreadKey::Events { subject });
+        }
         keys.insert(ThreadKey::Cell {
-            subject: EntityId::from_bytes(row.subject_entity_bytes),
+            subject,
             predicate: PredicateId::from(row.predicate_id),
         });
     }
@@ -230,13 +270,12 @@ fn thread_positions(
         Ok(memories
             .get(memory.to_be_bytes())?
             .map(|row| row.value())
-            .filter(|row| live_row(row, scope))
+            .filter(|row| live_row(row, scope) && threads(row))
             .map(|row| row.ingested_at))
     };
     let mut positions = Vec::new();
-    match key {
-        ThreadKey::Cell { subject, predicate } => {
-            let (low, high) = cell_index_bounds(scope, subject.to_bytes(), predicate.raw());
+    match key.statement_cells(scope) {
+        Some((low, high, events_only)) => {
             let cell = txn.open_table(STATEMENTS_BY_CELL_TABLE)?;
             let rows = txn.open_statement_rows()?;
             for entry in cell.range(low..=high)?.take(MAX_THREAD_PEERS) {
@@ -245,7 +284,8 @@ fn thread_positions(
                     continue;
                 };
                 let row = row.value();
-                if row.scope() != scope {
+                if row.scope() != scope || (events_only && row.kind() != Some(StatementKind::Event))
+                {
                     continue;
                 }
                 let held = row
@@ -263,11 +303,15 @@ fn thread_positions(
                 }
             }
         }
-        ThreadKey::Pair {
-            from,
-            relation_type,
-            to,
-        } => {
+        None => {
+            let ThreadKey::Pair {
+                from,
+                relation_type,
+                to,
+            } = key
+            else {
+                return Ok(positions);
+            };
             let anchor = NodeRef::Entity(from);
             let target = NodeRef::Entity(to);
             let (low, high) = range_bounds(anchor, Some(EdgeKindRef::Typed(relation_type)));
@@ -309,6 +353,27 @@ fn thread_positions(
 
 fn live_row(row: &MemoryMetadata, scope: RowScope) -> bool {
     scope.owns(row.namespace_id, row.space_id_bytes) && row.is_active()
+}
+
+/// Whether a memory takes part in threads: every kind but a `Consolidated`
+/// summary, which only restates its sources.
+fn threads(row: &MemoryMetadata) -> bool {
+    !matches!(row.kind(), Ok(MemoryKind::Consolidated))
+}
+
+/// Whether `memory` takes part in threads, read from its row.
+fn threaded(
+    txn: &StatementWriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+) -> Result<bool, SpaceDerivationError> {
+    Ok(txn
+        .open_table(MEMORIES_TABLE)?
+        .get(memory.to_be_bytes())?
+        .is_some_and(|row| {
+            let row = row.value();
+            live_row(&row, scope) && threads(&row)
+        }))
 }
 
 fn live_in_scope(

@@ -164,6 +164,11 @@ pub struct RelationTraverseRequest {
     pub max_nodes: u32,
     pub validity: ValidityFilterWire,
     pub include_superseded: bool,
+    /// Follow every relation whatever its polarity and modality. Without it
+    /// the walk follows affirmed actual or habitual relations, and affirmed
+    /// planned or scheduled ones whose stated start has come by the `as_of`
+    /// instant, else by the time of the read.
+    pub include_qualified: bool,
     /// Effective identity this traversal runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own

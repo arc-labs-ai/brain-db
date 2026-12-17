@@ -591,6 +591,24 @@ impl Relation {
         )
     }
 
+    /// Whether a walk judged at `at` follows a relation by default: an
+    /// affirmed actual or habitual relation always, and an affirmed planned or
+    /// scheduled one once its stated start (`valid_from`) has come by `at`.
+    /// A plan with no stated start never comes to pass on its own; it is
+    /// walked only when the caller asks for qualified relations.
+    #[must_use]
+    pub fn is_walkable_at(
+        polarity: Polarity,
+        modality: Modality,
+        valid_from: Option<u64>,
+        at: u64,
+    ) -> bool {
+        Self::is_default_traversable(polarity, modality)
+            || (polarity == Polarity::Affirmed
+                && matches!(modality, Modality::Planned | Modality::Scheduled)
+                && valid_from.is_some_and(|start| start > 0 && start <= at))
+    }
+
     /// Set the validated interval and properties on a relation.
     #[must_use]
     pub fn with_validity_and_properties(
@@ -801,5 +819,66 @@ mod hierarchy_tier_tests {
         for t in [TrustTier::Observed, TrustTier::Reported] {
             assert!(t < TrustTier::Asserted);
         }
+    }
+
+    #[test]
+    fn a_plan_is_walked_once_its_stated_start_has_come_and_reported_as_planned() {
+        // Meeting room move, clinic appointment, shipment departure: a
+        // scheduled or intended relation with a stated start.
+        let start = 1_000;
+        for modality in [Modality::Scheduled, Modality::Planned] {
+            assert!(!Relation::is_walkable_at(
+                Polarity::Affirmed,
+                modality,
+                Some(start),
+                start - 1
+            ));
+            assert!(Relation::is_walkable_at(
+                Polarity::Affirmed,
+                modality,
+                Some(start),
+                start
+            ));
+            assert!(Relation::is_walkable_at(
+                Polarity::Affirmed,
+                modality,
+                Some(start),
+                start + 1
+            ));
+            // An undated plan, and a denied one, never come to pass on their own.
+            assert!(!Relation::is_walkable_at(
+                Polarity::Affirmed,
+                modality,
+                None,
+                u64::MAX
+            ));
+            assert!(!Relation::is_walkable_at(
+                Polarity::Affirmed,
+                modality,
+                Some(0),
+                u64::MAX
+            ));
+            assert!(!Relation::is_walkable_at(
+                Polarity::Denied,
+                modality,
+                Some(start),
+                u64::MAX
+            ));
+        }
+        // Permission, possibility and wishes describe no happening: never walked by default.
+        for modality in [Modality::Permitted, Modality::Possible, Modality::Desired] {
+            assert!(!Relation::is_walkable_at(
+                Polarity::Affirmed,
+                modality,
+                Some(start),
+                u64::MAX
+            ));
+        }
+        assert!(Relation::is_walkable_at(
+            Polarity::Affirmed,
+            Modality::Actual,
+            None,
+            0
+        ));
     }
 }

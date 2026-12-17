@@ -441,6 +441,7 @@ fn memory_and_statement_reads_are_served_by_the_exact_generation() {
             labels: Vec::new(),
             validity: brain_protocol::ValidityFilterWire::Any,
             include_superseded: false,
+            include_qualified: false,
             act_as: None,
         }),
         entity_resolve("Alice", 0, false),

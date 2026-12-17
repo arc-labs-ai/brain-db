@@ -45,6 +45,31 @@ pub enum TraversalDirection {
     Both,
 }
 
+/// Which qualified relations a walk follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QualifiedEdges {
+    /// Affirmed actual or habitual relations, and affirmed planned or
+    /// scheduled ones whose stated start has come by this instant
+    /// ([`brain_core::Relation::is_walkable_at`]).
+    ComeToPassBy(u64),
+    /// Every relation, whatever its polarity and modality; each step
+    /// reports its qualification.
+    Every,
+}
+
+impl QualifiedEdges {
+    /// Whether the walk follows a relation of this qualification and start.
+    #[must_use]
+    pub fn follows(self, polarity: Polarity, modality: Modality, valid_from: Option<u64>) -> bool {
+        match self {
+            Self::ComeToPassBy(at) => {
+                brain_core::Relation::is_walkable_at(polarity, modality, valid_from, at)
+            }
+            Self::Every => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TraversalConfig {
     pub max_depth: u8,
@@ -53,6 +78,8 @@ pub struct TraversalConfig {
     pub current_only: bool,
     /// The edges the walk may follow.
     pub filter: RelationFilter,
+    /// The qualified relations the walk may follow.
+    pub qualified: QualifiedEdges,
 }
 
 impl Default for TraversalConfig {
@@ -62,6 +89,7 @@ impl Default for TraversalConfig {
             max_nodes: DEFAULT_MAX_NODES,
             current_only: true,
             filter: RelationFilter::default(),
+            qualified: QualifiedEdges::ComeToPassBy(0),
         }
     }
 }
@@ -266,8 +294,15 @@ fn expand(
         if !include {
             continue;
         }
-        let rows =
-            relation_list_for_expansion(rtxn, scope, node, &list_filter, outgoing, want_type)?;
+        let rows = relation_list_for_expansion(
+            rtxn,
+            scope,
+            node,
+            &list_filter,
+            outgoing,
+            want_type,
+            config.qualified,
+        )?;
         capped |= rows.len() >= DEFAULT_LIST_LIMIT;
         for r in rows {
             if !config.filter.admits(&r) {
@@ -408,6 +443,107 @@ mod tests {
         .unwrap();
         wtxn.commit().unwrap();
         id
+    }
+
+    fn link_plan(
+        db: &mut crate::MetadataDb,
+        t: RelationTypeId,
+        (from, to): (EntityId, EntityId),
+        modality: Modality,
+        starts: Option<u64>,
+    ) -> RelationId {
+        let mut r = Relation::new_root(
+            RelationId::new(),
+            t,
+            from,
+            to,
+            0.9,
+            vec![],
+            ExtractorId::from(0),
+            1_700_000_000_000_000_000,
+            false,
+        );
+        r.modality = modality;
+        r.valid_from_unix_nanos = starts;
+        let wtxn = db.write_txn().unwrap();
+        let id = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn walk_from(
+        db: &crate::MetadataDb,
+        start: EntityId,
+        qualified: QualifiedEdges,
+    ) -> Vec<(EntityId, Modality)> {
+        let rtxn = db.read_txn().unwrap();
+        let config = TraversalConfig {
+            qualified,
+            ..TraversalConfig::default()
+        };
+        traverse(
+            &rtxn,
+            test_scope(),
+            start,
+            &[],
+            TraversalDirection::Outgoing,
+            &config,
+        )
+        .unwrap()
+        .paths
+        .iter()
+        .map(|path| {
+            let step = path.steps.last().unwrap();
+            (step.to, step.modality)
+        })
+        .collect()
+    }
+
+    #[test]
+    fn a_plan_is_walked_once_its_start_has_come_and_only_on_request_before() {
+        // Team standup moving rooms, a clinic referral, a shipment's next port.
+        let cases = [
+            ("team standup", "fourth-floor room", Modality::Scheduled),
+            ("Ravi Kumar", "cardiology clinic", Modality::Planned),
+            ("container MSCU-7", "Port of Rotterdam", Modality::Scheduled),
+        ];
+        let starts = 1_800_000_000_000_000_000_u64;
+        for (index, (from, to, modality)) in cases.into_iter().enumerate() {
+            let (_dir, mut db) = open_db();
+            let from = make_entity(&mut db, from);
+            let to = make_entity(&mut db, to);
+            let undated = make_entity(&mut db, &format!("undated-{index}"));
+            let t = intern_type(
+                &mut db,
+                &format!("plan_{index}"),
+                Cardinality::ManyToMany,
+                false,
+            );
+            link_plan(&mut db, t, (from, to), modality, Some(starts));
+            link_plan(&mut db, t, (from, undated), modality, None);
+
+            // Before its start the plan is not walked by default.
+            assert!(walk_from(&db, from, QualifiedEdges::ComeToPassBy(starts - 1)).is_empty());
+            // Once its start has come it is walked, reported with its modality.
+            assert_eq!(
+                walk_from(&db, from, QualifiedEdges::ComeToPassBy(starts)),
+                vec![(to, modality)]
+            );
+            // Asked for, every plan is walked, dated or not, before its start.
+            let mut every = walk_from(&db, from, QualifiedEdges::Every);
+            every.sort_by_key(|(id, _)| id.to_bytes());
+            let mut want = vec![(to, modality), (undated, modality)];
+            want.sort_by_key(|(id, _)| id.to_bytes());
+            assert_eq!(every, want);
+        }
     }
 
     // ----- One hop -----

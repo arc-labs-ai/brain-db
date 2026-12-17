@@ -501,6 +501,7 @@ fn relation_traverse_request(act_as: Option<ActAs>, start_entity: [u8; 16]) -> R
         labels: Vec::new(),
         validity: brain_protocol::ValidityFilterWire::Any,
         include_superseded: false,
+        include_qualified: false,
         act_as,
     })
 }

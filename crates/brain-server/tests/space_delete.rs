@@ -326,6 +326,7 @@ fn reads(space: Space, seeded: &Seeded) -> Vec<(&'static str, RequestBody)> {
                 labels: Vec::new(),
                 validity: brain_protocol::ValidityFilterWire::Any,
                 include_superseded: false,
+                include_qualified: false,
                 act_as: reader(),
             }),
         ),
