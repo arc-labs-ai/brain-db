@@ -1449,3 +1449,122 @@ fn a_reopen_marker_on_a_lane_busy_past_the_deadline_is_refused() {
         finish_writes(&registry, key).await;
     });
 }
+
+/// Open the target of [`crate::shard::space_recovery::with_booted_sibling_spaces`]
+/// (records at LSN 2) with the shard frontier `watermark` describes.
+fn open_target_with(watermark: impl FnOnce() -> RedbCommittedWatermark) -> Result<(), String> {
+    let mut outcome = None;
+    crate::shard::space_recovery::with_booted_sibling_spaces(|stores, custody, key, proof| {
+        let source = SlotSource::new(stores.clone(), watermark()).with_reconciled_wal(proof);
+        let bounds = bounds(GIB, 16);
+        let hooks = Arc::new(StatsRebuildSlots::new(bounds.max_resident()));
+        let registry =
+            SpaceRegistry::<HeldWrite>::new(source, Arc::new(custody), bounds, hooks).unwrap();
+        outcome = Some(match registry.open_blocking(key, None) {
+            Ok(_) => Ok(()),
+            Err(OpenFailure::RepairFault(detail)) => Err(detail),
+            Err(other) => panic!("unexpected open failure: {other:?}"),
+        });
+    });
+    outcome.unwrap()
+}
+
+/// One WAL append of two records reserves one range; the lane commits each
+/// record's LSN as it publishes it. Once both are committed, a cold open of
+/// the space must not see its records ahead of the shard's WAL.
+#[test]
+fn cold_open_after_a_group_append_committed_record_by_record() {
+    let opened = open_target_with(|| {
+        let watermark = RedbCommittedWatermark::sealed_through(0);
+        watermark.reserve(1, 2);
+        watermark.commit(1, 1);
+        watermark.commit(2, 2);
+        watermark
+    });
+    assert_eq!(opened, Ok(()));
+}
+
+/// Another space's write logged below this space's records is still being
+/// applied. The space's records are durable in the WAL, so its cold open
+/// must serve rather than latch a repair fault.
+#[test]
+fn cold_open_while_a_sibling_write_below_is_still_applying() {
+    let opened = open_target_with(|| {
+        let watermark = RedbCommittedWatermark::sealed_through(0);
+        watermark.reserve(1, 1);
+        watermark.reserve(2, 2);
+        watermark.commit(2, 2);
+        watermark
+    });
+    assert_eq!(opened, Ok(()));
+}
+
+/// Records ahead of every LSN this shard has logged were never written
+/// through the WAL: the open still refuses them.
+#[test]
+fn cold_open_refuses_records_ahead_of_everything_logged() {
+    let opened = open_target_with(|| {
+        let watermark = RedbCommittedWatermark::sealed_through(0);
+        watermark.reserve(1, 1);
+        watermark.commit(1, 1);
+        watermark
+    });
+    assert!(
+        matches!(&opened, Err(detail) if detail.contains("source LSN 2 exceeds reconciled WAL LSN 1")),
+        "{opened:?}"
+    );
+}
+
+/// A space whose repair check failed is answered from its fault record: it
+/// holds no slot, its next request does not run the check again, and every
+/// caller gets the same non-retryable refusal.
+#[test]
+fn a_repair_faulted_space_is_answered_from_its_record_without_a_slot() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let registry = fixture.registry(bounds(GIB, 16));
+        let key = SlotKey::new(
+            fixture.namespace,
+            SpaceId(uuid::Uuid::from_u128(0xfa17_0001)),
+        )
+        .unwrap();
+        let SlotTurn { turn, .. } = registry.turn(key).unwrap();
+        let OpenTurn::Open(ticket) = turn else {
+            panic!("a new space starts cold");
+        };
+        ticket.repair_fault("records ahead of the WAL".into());
+        registry.remember_fault(key, "records ahead of the WAL");
+        assert!(registry.slot(key).is_none(), "the record replaces the slot");
+        for _ in 0..3 {
+            match registry.turn(key) {
+                Err(OpError::SpaceRepairFaulted { detail }) => {
+                    assert_eq!(detail, "records ahead of the WAL");
+                }
+                Err(other) => panic!("unexpected refusal {other:?}"),
+                Ok(_) => panic!("a repair-faulted space must not open again"),
+            }
+        }
+        assert!(registry.slot(key).is_none(), "no slot is created for it");
+        assert_eq!(registry.census().faulted(), 1);
+    });
+}
+
+/// Fault records are bounded: past the limit the oldest is forgotten and
+/// that space runs the check again on its next request.
+#[test]
+fn fault_records_keep_the_newest_within_their_limit() {
+    let mut records = super::FaultRecords::default();
+    let key = |index: usize| {
+        SlotKey::new(
+            NamespaceId(1),
+            SpaceId(uuid::Uuid::from_u128(0xfa17_0000 + index as u128)),
+        )
+        .unwrap()
+    };
+    for index in 0..=super::FaultRecords::LIMIT {
+        records.insert(key(index), "fault");
+    }
+    assert_eq!(records.len(), super::FaultRecords::LIMIT);
+    assert!(records.detail(&key(0)).is_none());
+    assert!(records.detail(&key(super::FaultRecords::LIMIT)).is_some());
+}

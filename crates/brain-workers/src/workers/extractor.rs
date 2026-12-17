@@ -642,6 +642,14 @@ impl ExtractorWorker {
         self
     }
 
+    /// Let at most `lanes` exact-space detections wait on the classifier at
+    /// once, matching the classifier offload's lanes.
+    #[must_use]
+    pub fn with_space_detection_lanes(mut self, lanes: usize) -> Self {
+        self.space_detection_lanes = lanes.max(1);
+        self
+    }
+
     /// Supply independently implemented detection and composition for exact-space attempts.
     #[must_use]
     pub fn with_space_stages(

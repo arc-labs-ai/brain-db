@@ -2557,7 +2557,9 @@ fn custody_unavailable(error: CustodyOpenError) -> MetadataSinkError {
 }
 
 #[cfg(test)]
-pub use tests::{check_configured_space_grace, with_retired_replay_proof};
+pub use tests::{
+    check_configured_space_grace, with_booted_sibling_spaces, with_retired_replay_proof,
+};
 
 #[cfg(test)]
 mod tests {
@@ -3789,6 +3791,38 @@ mod tests {
             .unwrap_or_else(|error| panic!("{stage}: {error}"));
     }
 
+    /// A shard booted over a WAL holding a sibling space's ENCODE at LSN 1
+    /// and the target space's ENCODE at LSN 2, both replayed into their
+    /// records, with the startup reconciliation proof of the second boot.
+    pub fn with_booted_sibling_spaces(
+        assert: impl FnOnce(&NamespaceStores, CustodyCache, SlotKey, ReconciledSpaceWal),
+    ) {
+        let fixture = Fixture::new();
+        let sibling = fixture.payload(DIRTY_SIBLING, SIBLING_TEXT);
+        let target = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+        let key = SlotKey::new(fixture.namespace, target.identity().space()).unwrap();
+        fixture.write_wal(vec![sibling.wal_record(), target.wal_record()]);
+        let (handle, joiner) = spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder)))
+            .unwrap_or_else(|error| panic!("replay refused the boot: {error}"));
+        drop(handle);
+        joiner.join().unwrap();
+
+        let stores = stores_of(&fixture);
+        let mut arena = ArenaFile::open(fixture.layout.arena(), SHARD, 16).unwrap();
+        let (_, _, proof) = ReconciledSpaceWal::reconcile(
+            &mut arena,
+            fixture.layout.clone(),
+            SHARD,
+            &stores,
+            Some(Arc::clone(&fixture.custody)),
+            &Arc::new(crate::shard::quarantine::Quarantine::empty()),
+            REPAIR_CAPACITY,
+        )
+        .unwrap();
+        let custody = CustodyCache::new(Some(Arc::clone(&fixture.custody)));
+        assert(&stores, custody, key, proof);
+    }
+
     pub fn check_configured_space_grace(
         assert_resident_grace: impl Fn(
             &NamespaceStores,
@@ -4286,12 +4320,14 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // The first caller already learns the refusal is permanent, and the
+        // failed check stays in the server-side detail.
         assert!(
-            matches!(&first, Err(DispatchError::Op(OpError::NamespaceStorageUnavailable { detail })) if detail.contains(expected)),
+            matches!(&first, Err(DispatchError::Op(OpError::SpaceRepairFaulted { detail })) if detail.contains(expected)),
             "{first:?}"
         );
         assert!(
-            matches!(retry, Err(DispatchError::Op(OpError::PermanentFault(_)))),
+            matches!(&retry, Err(DispatchError::Op(OpError::SpaceRepairFaulted { detail })) if detail.contains(expected)),
             "{retry:?}"
         );
     }

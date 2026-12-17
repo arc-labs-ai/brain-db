@@ -355,7 +355,7 @@ fn open_records(
             Err(error) => return Err(unavailable(error).into()),
         };
     let through = intent.map_or_else(
-        || Lsn(source.watermark.load()),
+        || Lsn(source.watermark.logged_through()),
         |intent| intent.resolved_through(),
     );
     records

@@ -331,6 +331,9 @@ pub struct RedbCommittedWatermark(Arc<WatermarkInner>);
 struct WatermarkInner {
     /// Published highest contiguous committed prefix.
     frontier: AtomicU64,
+    /// Highest LSN of a reserved range: every metadata record at or below it
+    /// is durable in the WAL, applied or not.
+    logged: AtomicU64,
     pending: Mutex<PendingLsns>,
 }
 
@@ -341,6 +344,31 @@ struct PendingLsns {
     outstanding: VecDeque<(u64, u64)>,
     /// Highest `last` over ranges that reached a successful redb commit.
     highest_committed: u64,
+}
+
+impl PendingLsns {
+    /// Take `first..=last` out of the reservation that contains it; what
+    /// the reservation holds on either side stays outstanding.
+    fn resolve(&mut self, first: u64, last: u64) {
+        let index = self.outstanding.partition_point(|&(_, end)| end < first);
+        let Some(&(start, end)) = self.outstanding.get(index) else {
+            return;
+        };
+        if start > first || last > end {
+            return;
+        }
+        match (start < first, last < end) {
+            (false, false) => {
+                self.outstanding.remove(index);
+            }
+            (true, false) => self.outstanding[index] = (start, first - 1),
+            (false, true) => self.outstanding[index] = (last + 1, end),
+            (true, true) => {
+                self.outstanding[index] = (start, first - 1);
+                self.outstanding.insert(index + 1, (last + 1, end));
+            }
+        }
+    }
 }
 
 impl Default for RedbCommittedWatermark {
@@ -355,6 +383,7 @@ impl RedbCommittedWatermark {
     pub fn sealed_through(lsn: u64) -> Self {
         Self(Arc::new(WatermarkInner {
             frontier: AtomicU64::new(lsn),
+            logged: AtomicU64::new(lsn),
             pending: Mutex::new(PendingLsns {
                 outstanding: VecDeque::new(),
                 highest_committed: lsn,
@@ -385,33 +414,33 @@ impl RedbCommittedWatermark {
             debug_assert!(first > self.0.frontier.load(Ordering::Acquire));
         }
         pending.outstanding.push_back((first, last));
+        self.0.logged.fetch_max(last, Ordering::AcqRel);
     }
 
     /// Resolve an inclusive writer LSN range after a successful redb commit.
+    /// The range may be any part of one reservation: the records of one WAL
+    /// append resolve one by one.
     pub fn commit(&self, first: u64, last: u64) {
         let mut pending = self.0.pending.lock();
-        if let Some(index) = pending
-            .outstanding
-            .iter()
-            .position(|&range| range == (first, last))
-        {
-            pending.outstanding.remove(index);
-        }
+        pending.resolve(first, last);
         pending.highest_committed = pending.highest_committed.max(last);
         Self::publish_frontier(&self.0, &pending);
     }
 
     /// Resolve an inclusive writer LSN range whose redb transaction failed.
+    /// The range may be any part of one reservation.
     pub fn abandon(&self, first: u64, last: u64) {
         let mut pending = self.0.pending.lock();
-        if let Some(index) = pending
-            .outstanding
-            .iter()
-            .position(|&range| range == (first, last))
-        {
-            pending.outstanding.remove(index);
-        }
+        pending.resolve(first, last);
         Self::publish_frontier(&self.0, &pending);
+    }
+
+    /// Highest LSN of a metadata record the WAL made durable on this shard.
+    /// No space's records can be ahead of it: a record is applied only after
+    /// its append is durable and reserved.
+    #[must_use]
+    pub fn logged_through(&self) -> u64 {
+        self.0.logged.load(Ordering::Acquire)
     }
 
     fn publish_frontier(inner: &WatermarkInner, pending: &PendingLsns) {
@@ -434,6 +463,30 @@ mod tests {
     use super::RedbCommittedWatermark;
     use proptest::collection::vec as pvec;
     use proptest::prelude::*;
+
+    /// The WAL drain reserves one range per append; the lane resolves each
+    /// record of it separately as it publishes it.
+    #[test]
+    fn records_of_one_append_resolved_one_by_one_advance_the_frontier() {
+        let watermark = RedbCommittedWatermark::sealed_through(415);
+        watermark.reserve(416, 423);
+        for lsn in 416..=423 {
+            watermark.commit(lsn, lsn);
+        }
+        assert_eq!(watermark.load(), 423);
+    }
+
+    #[test]
+    fn a_record_left_unapplied_in_an_append_holds_the_frontier_below_it() {
+        let watermark = RedbCommittedWatermark::sealed_through(10);
+        watermark.reserve(11, 14);
+        watermark.commit(11, 11);
+        watermark.commit(12, 12);
+        watermark.commit(14, 14);
+        assert_eq!(watermark.load(), 12);
+        watermark.abandon(13, 13);
+        assert_eq!(watermark.load(), 14);
+    }
 
     #[test]
     fn out_of_order_commit_does_not_cross_an_outstanding_range() {

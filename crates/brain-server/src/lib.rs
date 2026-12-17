@@ -1304,6 +1304,11 @@ mod linux_main {
         if tuning.mode == crate::config::ExtractionWorkerMode::Disabled {
             return Ok(crate::shard::ShardClassifier::default());
         }
+        // Each shard may keep its share of the worker's in-flight batch
+        // capacity waiting, so the worker can fill a batch from every shard.
+        let lanes = (tuning.batch_max.get() * tuning.max_inflight_batches.get())
+            .div_ceil(shards.max(1))
+            .max(1);
         let model = crate::extraction_worker_client::ExtractionWorkerClient::new(
             tuning,
             data_dir,
@@ -1315,7 +1320,8 @@ mod linux_main {
         Ok(crate::shard::ShardClassifier::new(
             brain_extractors::ClassifierConfig::default(),
             Arc::new(model),
-        ))
+        )
+        .with_lanes(lanes))
     }
 
     fn spawn_shards(

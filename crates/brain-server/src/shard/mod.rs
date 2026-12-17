@@ -1171,11 +1171,15 @@ impl Default for LlmCacheSweepSpawnConfig {
     }
 }
 
-/// A classifier and the configuration reported for that model.
+/// A classifier, the configuration reported for that model, and how many
+/// classifications one shard may keep waiting on it at once.
 #[derive(Clone, Default)]
 pub struct ShardClassifier {
     config: brain_extractors::ClassifierConfig,
     model: Option<Arc<dyn brain_extractors::ClassifierModel>>,
+    /// The shard's share of the model's in-flight batch capacity; zero when
+    /// no model serves the shard.
+    lanes: usize,
 }
 
 impl ShardClassifier {
@@ -1187,7 +1191,15 @@ impl ShardClassifier {
         Self {
             config,
             model: Some(model),
+            lanes: 0,
         }
+    }
+
+    /// Let each shard keep `lanes` classifications waiting on the model.
+    #[must_use]
+    pub fn with_lanes(mut self, lanes: usize) -> Self {
+        self.lanes = lanes;
+        self
     }
 }
 
@@ -6027,8 +6039,14 @@ fn spawn_shard_with_bounds(
             let ShardClassifier {
                 config: classifier_config,
                 model: classifier_model,
+                lanes: classifier_lanes,
             } = classifier;
-            let classifier_offload = Arc::new(GlommioClassifierOffload::default());
+            let classifier_offload = Arc::new(if classifier_lanes == 0 {
+                GlommioClassifierOffload::default()
+            } else {
+                GlommioClassifierOffload::with_lane_count(classifier_lanes)
+            });
+            let detection_lanes = classifier_offload.lanes();
             let materialize_deps = brain_extractors::MaterializeDeps {
                 classifier_model,
                 classifier_offload: Some(classifier_offload.clone()),
@@ -6907,6 +6925,7 @@ fn spawn_shard_with_bounds(
                     batch_size: extractor_spawn_cfg.batch_size,
                 };
                 let mut extractor_worker = ExtractorWorker::new(rx)
+                    .with_space_detection_lanes(detection_lanes)
                     .with_config(worker_cfg)
                     .with_knobs(knobs)
                     .with_retry_policy(extractor_spawn_cfg.retry_policy)
