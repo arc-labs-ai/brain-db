@@ -494,7 +494,9 @@ fn memories_history_cascade_events() {
     let original = statement_row(&f.db, f.sole);
     let dropped = forget(&f.db, f.only, SpaceForgetTransition::SoftFromActive);
     let events = &dropped.history_events[&f.only];
-    assert_eq!(events.len(), 6);
+    // The shared relation keeps the other memory's evidence, so it stays
+    // live and its archive is not recorded.
+    assert_eq!(events.len(), 5);
     assert!(events.iter().all(|event| event.by_memory == Some(f.only)));
     assert!(events.iter().any(|event| matches!(
         &event.change,
@@ -521,7 +523,10 @@ fn memories_history_cascade_events() {
         .any(|event| event.change == HistoryChange::RelationTombstoned(archived)));
 
     let other = &dropped.history_events[&f.other];
-    assert_eq!(other.len(), 3);
+    assert_eq!(other.len(), 2);
+    assert!(!other
+        .iter()
+        .any(|event| matches!(event.change, HistoryChange::RelationArchived(_))));
     assert!(other.iter().any(|event| matches!(
         &event.change,
         HistoryChange::EvidenceDropped(HistoryEvidence::Relation { before, evidence })
@@ -545,7 +550,7 @@ fn memories_history_cascade_events() {
     assert!(events
         .iter()
         .any(|event| event.change == HistoryChange::RelationRestored(archived)));
-    assert_eq!(restored.history_events[&f.other].len(), 3);
+    assert_eq!(restored.history_events[&f.other].len(), 2);
     assert!(restore(&f.db, f.only).history_events.is_empty());
 
     forget(&f.db, f.only, SpaceForgetTransition::SoftFromActive);
@@ -594,7 +599,7 @@ fn memories_history_statement_erasure() {
             .any(|bytes| bytes == HISTORY_OBJECT.as_bytes()));
         count += 1;
     }
-    assert_eq!(count, 18);
+    assert_eq!(count, 15);
 
     let snapshot = HistorySnapshot::open(&read, retention, RESTORED_AT + 1).unwrap();
     for memory in [f.only, f.other] {

@@ -6122,20 +6122,31 @@ mod tests {
                     if reason == "space ENCODE insert receipts require no inline edges or opaque response"
             ));
             let body = record.body_for(identity, NAMESPACE).unwrap();
-            for _ in 0..2 {
+            let apply = || {
                 let write = db.statement_write_txn().unwrap();
-                db.apply_new_encode(
+                let applied = db.apply_new_encode(
                     &write,
                     lsn.raw(),
                     body.created_at_unix_nanos,
                     body,
                     EncodeTarget::Published(pin.generation(), &keys, None),
                     None,
-                )
-                .unwrap();
-                write.commit().unwrap();
-                assert_counts(&db, identity, ids, 1);
-            }
+                );
+                if applied.is_ok() {
+                    write.commit().unwrap();
+                }
+                applied
+            };
+            apply().unwrap();
+            assert_counts(&db, identity, ids, 1);
+            // A second application of the same ENCODE is refused, so its
+            // explicit edge is never counted twice.
+            assert!(matches!(
+                apply(),
+                Err(MetadataSinkError::Corruption(reason))
+                    if reason == "new ENCODE found an existing source revision"
+            ));
+            assert_counts(&db, identity, ids, 1);
         }
     }
 

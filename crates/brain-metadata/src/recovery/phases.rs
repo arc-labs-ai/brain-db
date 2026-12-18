@@ -4501,6 +4501,8 @@ define predicate admires {
             let txn = db.write_txn().unwrap();
             for id in [kept_memory, forgotten_memory] {
                 crate::test_support::write_memory(&txn, scope, id).unwrap();
+                // Replay authors each fact's citation over its source text.
+                crate::test_support::write_memory_text(&txn, id, "Replay Duplicate likes blue.");
             }
             txn.commit().unwrap();
         };

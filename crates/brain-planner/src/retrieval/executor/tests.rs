@@ -396,7 +396,11 @@ fn make_ctx_scoped(
     scope_mode: brain_metadata::ScopeMode,
 ) -> (TempDir, RetrievalExecutorContext) {
     let dir = TempDir::new().expect("tempdir");
-    let mut metadata = MetadataDb::open(dir.path().join("metadata.redb")).expect("open");
+    let mut metadata = MetadataDb::open(dir.path().join("metadata.redb"))
+        .expect("open")
+        .with_entity_keys(Arc::new(
+            brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        ));
     // The executor's always-on tombstone filter drops any memory hit
     // whose row is absent from metadata (`memory_active` → None → drop).
     // The mock retrievers return ids `MemoryId::pack(0, slot, 0)` for
@@ -723,26 +727,65 @@ fn trace_detail_false_leaves_dropped_by_limit_empty_at_real_truncation() {
     assert!(result.metadata.filter_stats.dropped_by_limit.is_empty());
 }
 
-/// Rewrite one already-seeded slot's event time. `seed_active_memories` writes
-/// every row at `created_at = 0`, which decays every candidate identically and
-/// so cannot reorder anything; the recency boost needs a real age spread.
+/// Rewrite one already-seeded slot with a source creation time. Recency reads
+/// the source's own `created_at`, and `seed_active_memories` writes rows that
+/// carry none, so no seeded candidate is boosted; the recency boost needs a
+/// real age spread.
 fn set_memory_created_at(metadata: &MetadataDb, slot: u64, created_at_unix_nanos: u64) {
+    use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts, Zone};
+    use brain_core::time::{TimePoint, TimePrecision, ZoneOffset};
+    use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
+    use brain_metadata::tables::memory::MemorySubject;
+
     let id = MemoryId::pack(0, slot, 0);
+    let subject = MemorySubject::new(FIXTURE_SUBJECT).expect("fixture subject");
+    let scope = brain_metadata::RowScope::new(brain_core::NamespaceId::SYSTEM, SpaceId::default());
+    let source = SourceContext::new(
+        SourceContextParts {
+            created_at: Some(
+                CreatedAt::new(
+                    TimePoint::Instant(i128::from(created_at_unix_nanos)),
+                    TimePrecision::Nanos,
+                    Some(Zone::Offset(ZoneOffset::UTC)),
+                )
+                .expect("source time"),
+            ),
+            creator: None,
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        "",
+    )
+    .expect("source context");
+    let sealed = brain_metadata::recovery::memory::seal_encode_source_context(
+        metadata.subject_keys(),
+        scope,
+        id,
+        Some(subject),
+        Some(&source),
+    )
+    .expect("seal source context");
     let row = MemoryMetadata::new_active(
         id,
-        brain_core::NamespaceId::SYSTEM,
-        SpaceId::default(),
+        scope.namespace(),
+        scope.space(),
         SessionId::from(0),
         id.slot(),
         id.version(),
-        None,
+        Some(subject),
         brain_core::TrustTier::Observed,
         MemoryKind::Semantic,
         [0u8; 16],
         0.5,
         0,
         created_at_unix_nanos,
-    );
+    )
+    .with_sealed_source_context(sealed);
     let wtxn = metadata.write_txn().expect("wtxn");
     {
         let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open");

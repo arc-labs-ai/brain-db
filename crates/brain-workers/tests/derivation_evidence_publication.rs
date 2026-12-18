@@ -50,7 +50,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 const TURN: &str =
-    "Zoë reports that Alice catalogued cobalt for Atlas in Paris in 2024 and joined Atlas.";
+    "Zoë reports that Alice catalogued cobalt for Atlas in Paris in 2024 and joined Borealis.";
 const QUESTION: &str = "Which affiliation changed?";
 const NS: NamespaceId = NamespaceId(7);
 const SUBJECT: SubjectId = SubjectId::from_bytes([0x34; 16]);
@@ -226,9 +226,9 @@ fn response(malformed: bool, organized: bool) -> Value {
     })];
     if organized {
         assertions.push(json!({
-            "id": null, "quote": "joined Atlas.",
+            "id": null, "quote": "joined Borealis.",
             "predicate": {"base_form": "joined", "definition": "become a member of a group", "symmetric": false},
-            "roles": [{"role": "subject", "value": "Alice"}, {"role": "object", "quote": "Atlas"}],
+            "roles": [{"role": "subject", "value": "Alice"}, {"role": "object", "quote": "Borealis"}],
             "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
             "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
             "source": {"who": "Zoë", "relayed_by": null}, "basis": "stated", "links": [], "value_time": null,
@@ -261,7 +261,7 @@ fn derive(malformed: bool, organized: bool) -> Published {
     let matches = [
         ("Alice", "evidence_person"),
         ("Atlas", "evidence_project"),
-        ("joined Atlas", "evidence_organization"),
+        ("Borealis", "evidence_organization"),
         ("Paris", "evidence_place"),
         ("2024", "time_expression"),
     ]
@@ -274,12 +274,7 @@ fn derive(malformed: bool, organized: bool) -> Published {
             .find(|entry| entry.key.as_ref() == label)
             .unwrap()
             .id,
-        span: if text == "joined Atlas" {
-            let phrase = span(text);
-            Span::new(phrase.start() + "joined ".len() as u32, phrase.end()).unwrap()
-        } else {
-            span(text)
-        },
+        span: span(text),
         score: 0.99,
     })
     .collect();
@@ -469,12 +464,17 @@ fn roles_and_entity_identity() {
     ));
     assert_eq!(time.span().unwrap().slice(TURN).unwrap(), "2024");
     assert_eq!(time.precision(), TimePrecision::Year);
-    let atlas_types: std::collections::BTreeSet<_> = result
-        .entity_names
-        .values()
-        .filter_map(|(name, entity_type)| (name == "Atlas").then_some(*entity_type))
-        .collect();
-    assert_eq!(atlas_types.len(), 2);
+    // Each labelled name is one entity of its own declared type.
+    let types_of = |spelling: &str| {
+        result
+            .entity_names
+            .values()
+            .filter_map(|(name, entity_type)| (name == spelling).then_some(*entity_type))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(types_of("Atlas").len(), 1);
+    assert_eq!(types_of("Borealis").len(), 1);
+    assert_ne!(types_of("Atlas"), types_of("Borealis"));
     assert_eq!(result.applied.outcome().receipt().counts().dropped, 0);
 }
 
@@ -502,7 +502,7 @@ fn question_and_relationship_evidence() {
     assert!(organized.rows.assertions().len() > baseline.rows.assertions().len());
     let edge = &organized_declared[0];
     assert_eq!(organized.entity_names[&edge.from_entity].0, "Alice");
-    assert_eq!(organized.entity_names[&edge.to_entity].0, "Atlas");
+    assert_eq!(organized.entity_names[&edge.to_entity].0, "Borealis");
     assert_eq!(edge.polarity, Polarity::Affirmed);
     assert_eq!(edge.modality, Modality::Actual);
     assert_grounded_question();

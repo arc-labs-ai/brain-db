@@ -51,11 +51,26 @@ fn fresh_shard_with_dirs() -> (
     std::sync::Arc<brain_index::LexicalIndexes>,
     brain_index::IndexHandle,
 ) {
+    fresh_shard_with_spaces(&[])
+}
+
+/// A fresh shard whose lexical registry holds the home space and `others`.
+fn fresh_shard_with_spaces(
+    others: &[SpaceAddress],
+) -> (
+    TempDir,
+    std::sync::Arc<crate::index::text_indexer::ShardLexicalDirs>,
+    std::sync::Arc<brain_index::LexicalIndexes>,
+    brain_index::IndexHandle,
+) {
     let dir = TempDir::new().expect("tempdir");
     let catalog =
         brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(NS.raw(), "brain".into())])
             .expect("reconcile fresh shard catalog");
-    let dirs = crate::test_support::lexical_addresses_for_tests(catalog, [home()]);
+    let dirs = crate::test_support::lexical_addresses_for_tests(
+        catalog,
+        std::iter::once(home()).chain(others.iter().copied()),
+    );
     let startup = SpaceLexical::open(dirs.as_ref(), home()).expect("open");
     assert!(
         matches!(startup.statements_status, IndexStatus::NeedsRebuild { .. }),
@@ -501,7 +516,16 @@ fn statement_update_is_searchable_when_memory_holds_all_writer_permits() {
         };
         use brain_core::{MemoryId, MemoryKind};
 
-        let (_dir, indexes, handle) = fresh_shard();
+        // One registered memory-text space per writer permit of the shard.
+        let memory_spaces: Vec<SpaceId> = (0..brain_index::DEFAULT_WRITER_PERMITS)
+            .map(|n| SpaceId::from([0x10 + n as u8; 16]))
+            .collect();
+        let addresses: Vec<SpaceAddress> = memory_spaces
+            .iter()
+            .map(|&space| SpaceAddress::new(NS, space))
+            .collect();
+        let (_dir, _dirs, indexes, handle) = fresh_shard_with_spaces(&addresses);
+        assert_eq!(indexes.writers().total(), memory_spaces.len());
         let policy = CommitPolicy::new(1, Duration::from_millis(40));
 
         let (memory, memory_rx) = MemoryTextDispatcher::default_channel();
@@ -523,14 +547,14 @@ fn statement_update_is_searchable_when_memory_holds_all_writer_permits() {
                 .await;
             }
         });
-        for n in 0..indexes.writers().total() {
+        for (n, &space) in memory_spaces.iter().enumerate() {
             memory
                 .dispatch(MemoryTextOp::Upsert {
-                    id: MemoryId::pack(0, n as u64 + 1, 0),
+                    id: MemoryId::pack(NS.raw(), n as u64 + 1, 1),
                     text: "ordinary prose".into(),
                     speaker: None,
                     questions: Vec::new(),
-                    space: SpaceId::from([0x10 + n as u8; 16]),
+                    space,
                     kind: MemoryKind::Episodic,
                     ingested_at: 0,
                     session: 0,

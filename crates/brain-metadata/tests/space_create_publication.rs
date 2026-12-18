@@ -346,9 +346,11 @@ fn overwrite_initializing_evidence(
     {
         let mut table = txn.open_table(table_def).unwrap();
         let mut bytes = table.get(&key).unwrap().unwrap().value().to_vec();
-        assert_eq!(&bytes[..2], &[2, 1]);
-        bytes[78..94].copy_from_slice(&evidence.key_binding());
-        bytes[94..110].copy_from_slice(&evidence.file().as_bytes());
+        // Layout: state tag (1 = Initializing), 72-byte intent, then the
+        // 16-byte key binding and the 16-byte file identity.
+        assert_eq!(bytes[0], 1);
+        bytes[73..89].copy_from_slice(&evidence.key_binding());
+        bytes[89..105].copy_from_slice(&evidence.file().as_bytes());
         table.insert(&key, bytes.as_slice()).unwrap();
     }
     txn.commit().unwrap();
@@ -1596,10 +1598,17 @@ fn explicit_recovery_rejects_stale_missing_foreign_inode_and_binding_before_repa
                     GenerationIoError::Missing
                 ))
             )),
-            _ => assert!(matches!(
-                result,
-                Err(SpacePublicationError::FileEvidenceMismatch)
-            )),
+            // A sibling's records file in the staged slot is refused when its
+            // owner record is read, before the file evidence is compared.
+            _ => assert!(
+                matches!(
+                    result,
+                    Err(SpacePublicationError::Registration(
+                        SpaceRegistrationError::Records(SpaceRecordsError::OwnerRecordMismatch)
+                    ))
+                ),
+                "{result:?}"
+            ),
         }
         assert_eq!(
             (tree(paths.staged_root()), tree(paths.root())),

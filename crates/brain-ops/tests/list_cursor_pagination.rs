@@ -6,16 +6,15 @@ use brain_metadata::StatementWriteTransaction;
 use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
 
 use brain_core::{
-    EntityId, EntityKind, EvidenceRef, ExtractorId, MemoryId, Polarity, Relation, RelationId,
-    SessionId, SpaceId, Statement, StatementId, StatementKind, StatementObject, StatementValue,
-    SubjectRef, TrustTier, WriterChannel,
+    EntityId, EntityKind, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, Polarity, Relation,
+    RelationId, SessionId, SourceGroup, SpaceId, Statement, StatementId, StatementKind,
+    StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::api_keys::bits::FULL;
 use brain_metadata::entity::ops::{put_assertion_entity, MentionWrite, OPEN_ASSERTION_ENTITY_TYPE};
 use brain_metadata::relation::{ops::relation_create, types::relation_type_intern_or_get};
 use brain_metadata::schema::predicate::predicate_intern_or_get;
-use brain_metadata::statement::crud::statement_create;
 use brain_metadata::tables::entity_mention::{
     fixture_entity_keys, AttributeIntent, MentionPayload, FIXTURE_SUBJECT,
 };
@@ -129,9 +128,20 @@ fn seed_entity(txn: &redb::WriteTransaction, scope: RowScope, id: u32, name: &st
     id.to_bytes()
 }
 
+/// The resident memory every seeded claim cites. A claim is listed only
+/// while it cites a live source.
+fn seed_source(txn: &StatementWriteTransaction, scope: RowScope) -> MemoryId {
+    let source = MemoryId::pack(scope.namespace_id, 900, 1);
+    brain_metadata::test_support::write_memory(txn, scope, source).unwrap();
+    brain_metadata::test_support::write_memory_text(txn, source, "evidence");
+    source
+}
+
+/// Create one claim about `subject`, cited by `source`.
 fn seed_statement(
     txn: &StatementWriteTransaction,
     scope: RowScope,
+    source: MemoryId,
     subject: [u8; 16],
     predicate: &str,
     value: &str,
@@ -144,28 +154,36 @@ fn seed_statement(
         1,
     )
     .unwrap();
-    statement_create(
-        txn,
+    let statement = Statement::new_root(
+        StatementId::new(),
+        StatementKind::Fact,
+        SubjectRef::Entity(EntityId::from_bytes(subject)),
+        predicate,
+        StatementObject::Value(StatementValue::Text(value.into())),
+        Polarity::Affirmed,
+        TrustTier::Observed,
+        WriterChannel::first_party(1),
+        0.95,
+        EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+            source,
+            SourceGroup::from_group_id(1),
+            0.95,
+            1,
+            ExtractorId::from(0),
+        )]),
+        ExtractorId::from(0),
+        1,
+        1,
+    );
+    txn.create_authored_fact(
         scope,
         SessionId::DEFAULT,
-        &Statement::new_root(
-            StatementId::new(),
-            StatementKind::Fact,
-            SubjectRef::Entity(EntityId::from_bytes(subject)),
-            predicate,
-            StatementObject::Value(StatementValue::Text(value.into())),
-            Polarity::Affirmed,
-            TrustTier::Observed,
-            WriterChannel::first_party(1),
-            0.95,
-            EvidenceRef::default(),
-            ExtractorId::from(0),
-            1,
-            1,
-        ),
+        &statement,
+        &fixture_entity_keys(),
         1,
     )
     .unwrap()
+    .stored_id(statement.id)
     .to_bytes()
 }
 
@@ -423,6 +441,7 @@ fn statement_list_pages_cover_every_row_once() {
     let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
 
     let subject = seed_entity(&txn, scope, 1000, "Subject");
+    let source = seed_source(&txn, scope);
     let mut expected = BTreeSet::new();
     for i in 0..N {
         // Distinct predicate per statement so each stays a separate
@@ -430,6 +449,7 @@ fn statement_list_pages_cover_every_row_once() {
         let id = seed_statement(
             &txn,
             scope,
+            source,
             subject,
             &format!("attr{i}"),
             &format!("value {i}"),
@@ -480,12 +500,14 @@ fn statement_list_pages_past_one_thousand() {
     let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
 
     let subject = seed_entity(&txn, scope, 1_000_000, "BigSubject");
+    let source = seed_source(&txn, scope);
     const BIG: u32 = 1050; // strictly past the 1000-row ceiling.
     let mut expected = BTreeSet::new();
     for i in 0..BIG {
         let id = seed_statement(
             &txn,
             scope,
+            source,
             subject,
             &format!("attr{i}"),
             &format!("value {i}"),

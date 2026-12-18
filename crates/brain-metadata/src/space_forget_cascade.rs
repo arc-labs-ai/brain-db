@@ -633,7 +633,9 @@ pub fn apply_space_forget_cascade(
     let archived = entity_archive_memory(wtxn, scope, memory_id)?;
     let relations =
         cascade_forget_to_relations(wtxn, scope, memory_id, forgot_at_unix_nanos, undo)?;
-    merge_history(&mut statements.history_events, archived.history_events);
+    let mut archive_history = archived.history_events;
+    retain_standing_archives(wtxn, &mut archive_history)?;
+    merge_history(&mut statements.history_events, archive_history);
     merge_history(&mut statements.history_events, relations.history_events);
     Ok(SpaceForgetCascade {
         history_events: statements.history_events,
@@ -732,6 +734,40 @@ fn assertion_undo_key(scope: RowScope, memory: MemoryId) -> AssertionForgetUndoK
         scope.space_id_bytes,
         memory.to_be_bytes(),
     )
+}
+
+/// A relation another memory still evidences stays live through the forget, so
+/// its archive is not history: only archives that stand after the cascade are
+/// recorded.
+fn retain_standing_archives(
+    wtxn: &WriteTransaction,
+    history: &mut CascadeHistory,
+) -> Result<(), SpaceForgetCascadeError> {
+    use crate::space_history::HistoryChange;
+    use crate::tables::relation::relation_flags;
+
+    let relations = wtxn.open_table(RELATION_METADATA_TABLE)?;
+    let mut standing = BTreeMap::new();
+    for events in history.values() {
+        for event in events {
+            if let HistoryChange::RelationArchived(before) = &event.change {
+                if let Entry::Vacant(slot) = standing.entry(before.id) {
+                    let archived = relations
+                        .get(&before.id)?
+                        .is_some_and(|row| row.value().flags & relation_flags::ARCHIVED != 0);
+                    slot.insert(archived);
+                }
+            }
+        }
+    }
+    for events in history.values_mut() {
+        events.retain(|event| match &event.change {
+            HistoryChange::RelationArchived(before) => standing[&before.id],
+            _ => true,
+        });
+    }
+    history.retain(|_, events| !events.is_empty());
+    Ok(())
 }
 
 fn merge_history(target: &mut CascadeHistory, source: CascadeHistory) {
