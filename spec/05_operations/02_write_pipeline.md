@@ -1406,8 +1406,8 @@ Each stage uses that snapshot.
    value it rules out or replaces: it is kept with polarity `negative`, and
    one composed `positive` carries the repair `replaced_value_denied` at
    `facts[i].polarity` ("Give 5 ml instead of 10 ml" never stores 10 ml as
-   given). A day named only by its weekday is composed as `XXXX-WXX-D` (ISO weekday)
-   and the database dates it by the fact's modality, as it does a yearless date: an
+   given). A time that arrives in ISO weekday form (`XXXX-WXX-D`) is dated by the
+   fact's modality, as a yearless date is (the compose contract does not ask for it): an
    `actual` fact takes the latest such day before the reference day, a plan, rule or
    forecast the next one after it — never the reference day itself ("was serviced on
    Friday", written on a Friday → the Friday before). A fact whose value is itself a time (a scheduled time, a deadline,

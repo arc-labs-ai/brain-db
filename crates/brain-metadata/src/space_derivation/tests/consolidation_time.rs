@@ -1261,3 +1261,90 @@ fn a_self_report_commits_its_claim_and_anothers_account_files_none() {
         );
     }
 }
+
+/// A told fact that cites no time of its own is dated by the time its telling
+/// cites: a symptom, a move and a payment told "on 2023-03-06".
+#[test]
+fn a_self_report_without_its_own_time_is_dated_by_its_telling() {
+    use brain_core::nodes::assertion_derivation::{CandidateCitation, CandidateRef, CandidateSlot};
+    use brain_core::nodes::{Modality, StructuralSlot};
+    for (text, teller, verb, content, sense, value) in [
+        (
+            "On 2023-03-06 Ravi Kumar reports chest pain.",
+            "Ravi Kumar",
+            "reports",
+            "chest pain",
+            "pain",
+            "chest pain",
+        ),
+        (
+            "On 2023-03-06 Ana Lima says Ana Lima moved to Quito.",
+            "Ana Lima",
+            "says",
+            "Ana Lima moved to Quito",
+            "moved",
+            "Quito",
+        ),
+        (
+            "On 2023-03-06 Omar Haddad confirms Omar Haddad paid the rent.",
+            "Omar Haddad",
+            "confirms",
+            "Omar Haddad paid the rent",
+            "paid",
+            "the rent",
+        ),
+    ] {
+        let names = [(teller, "individual")];
+        let (_dir, db, first) = fixture();
+        let schema = vocabulary(&db);
+        let mut input =
+            FixtureExtraction::new(&schema, text, &names).with_modality(Modality::Actual);
+        let span = citation(text, "2023-03-06");
+        let when = AssertionTime::new(
+            Some("2023-03-06".into()),
+            Some(span),
+            Some("2023-03-06".into()),
+            TimePrecision::Day,
+            Zone::Offset(brain_core::time::ZoneOffset::UTC),
+            false,
+            None,
+        )
+        .unwrap();
+        let report = vec![
+            input.slot_role(StructuralSlot::Subject, teller),
+            CandidateRole::Content {
+                value: CandidateSlot::Assertion {
+                    target: CandidateRef::Local(2),
+                    citation: CandidateCitation::Quote(CitationRef::Text(citation(text, content))),
+                },
+                question: None,
+            },
+        ];
+        let dated = vec![CandidateRole::Slot {
+            slot: StructuralSlot::Time,
+            value: CandidateSlot::Time(Box::new(
+                ProposedTime::new(
+                    when,
+                    ProposedTimeUse::Standalone,
+                    Some(CitationRef::Text(span)),
+                )
+                .unwrap(),
+            )),
+        }];
+        input.push(AssertionKind::Event, verb, report, dated, None);
+        let told = vec![
+            input.slot_role(StructuralSlot::Subject, teller),
+            input.slot_role(StructuralSlot::Object, value),
+        ];
+        input.push(AssertionKind::Event, sense, told, Vec::new(), None);
+        input.publish(&db, first, 10);
+        let [claim] = statements(&db)
+            .try_into()
+            .unwrap_or_else(|rows: Vec<Statement>| panic!("{text}: one claim, got {}", rows.len()));
+        assert_eq!(
+            claim.event_at_unix_nanos,
+            Some(nanos("2023-03-06")),
+            "{text}"
+        );
+    }
+}

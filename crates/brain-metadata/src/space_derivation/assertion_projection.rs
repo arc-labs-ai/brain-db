@@ -129,6 +129,10 @@ pub struct AssertionEffects<'a> {
     /// The amounts the fact states beside its value ([`AmountEffect`]), each
     /// one no other fact of the memory already states for its holder.
     pub amounts: Vec<AmountEffect>,
+    /// For content a subject tells of itself, the ordinal of the fact that
+    /// tells it: a told fact citing no time of its own is dated by the time
+    /// its telling cites ("Patient reports chest pain since Tuesday").
+    pub told_by: Option<u32>,
     pub edges: Vec<EdgeEffect>,
 }
 
@@ -190,7 +194,12 @@ pub fn project_assertions(
         })?;
         rows.push(effects);
     }
-    keep_unstated_amounts(&mut rows);
+    let properties = candidates
+        .iter()
+        .filter_map(|candidate| candidate.assertion().property())
+        .map(|property| property.name().to_owned())
+        .collect();
+    keep_unstated_amounts(&mut rows, &properties);
     for effects in &rows {
         ciborium::into_writer(effects, &mut writer).map_err(|_| OwnerRefusal::EffectsLimit)?;
     }
@@ -206,8 +215,8 @@ pub fn project_assertions(
 /// holding stay inside the fact that carries them.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct SelfReports {
-    /// The told content, each filing its own claim.
-    told: HashSet<u32>,
+    /// The told content, each filing its own claim, with the fact that tells it.
+    told: BTreeMap<u32, u32>,
     /// The facts that tell it: the told claim is their one statement, so they
     /// file none of their own.
     tellers: HashSet<u32>,
@@ -241,7 +250,7 @@ fn self_reports<'a>(assertions: impl IntoIterator<Item = &'a Assertion>) -> Self
                     .iter()
                     .all(|step| step.basis != AttributionBasis::Inferred)
             {
-                reports.told.insert(content.ordinal());
+                reports.told.insert(content.ordinal(), host.id());
                 reports.tellers.insert(host.id());
             }
         }
@@ -249,20 +258,21 @@ fn self_reports<'a>(assertions: impl IntoIterator<Item = &'a Assertion>) -> Self
     reports
 }
 
-/// Drops every amount another fact of the memory already states for the
-/// same holder — as its value or as an amount — so one stated amount files
-/// one claim.
-fn keep_unstated_amounts(rows: &mut [AssertionEffects<'_>]) {
-    let mut stated: HashSet<(EntityId, String)> = rows
+/// Keeps one claim per stated amount: drops every amount another fact of the
+/// memory already states — as its value or as an amount, for any holder (one
+/// "12 mois" is one claim, never one per party) — and every amount whose cell
+/// is a property a fact of the memory states as its own value (the term of a
+/// renewal is never filed in the renewal's price cell).
+fn keep_unstated_amounts(rows: &mut [AssertionEffects<'_>], properties: &HashSet<String>) {
+    let mut stated: HashSet<String> = rows
         .iter()
         .filter_map(|row| row.statement.as_ref())
-        .filter_map(|statement| {
-            amount_form(&statement.object).map(|object| (statement.subject, object))
-        })
+        .filter_map(|statement| amount_form(&statement.object))
         .collect();
     for row in rows {
         row.amounts.retain(|amount| {
-            amount_form(&amount.object).is_some_and(|object| stated.insert((amount.holder, object)))
+            !properties.contains(&amount.property)
+                && amount_form(&amount.object).is_some_and(|object| stated.insert(object))
         });
     }
 }
@@ -285,16 +295,16 @@ fn amount_form(object: &StatementObject) -> Option<String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Telling {
     None,
-    /// The content a subject tells of itself.
-    Told,
+    /// The content a subject tells of itself, and the fact that tells it.
+    Told(u32),
     /// The fact that tells it.
     Teller,
 }
 
 impl Telling {
     fn of(reports: &SelfReports, ordinal: u32) -> Self {
-        if reports.told.contains(&ordinal) {
-            Self::Told
+        if let Some(&teller) = reports.told.get(&ordinal) {
+            Self::Told(teller)
         } else if reports.tellers.contains(&ordinal) {
             Self::Teller
         } else {
@@ -373,7 +383,7 @@ fn project_row<'a>(
         .predicate()
         .map(|predicate| predicate.resolution())
     {
-        _ if assertion.nested() && telling != Telling::Told => (None, Vec::new()),
+        _ if assertion.nested() && !matches!(telling, Telling::Told(_)) => (None, Vec::new()),
         Some(PredicateResolution::Declared(id)) => {
             let predicate = input
                 .schema()
@@ -411,6 +421,10 @@ fn project_row<'a>(
         aliases: Cow::Borrowed(candidate.aliases()),
         statement,
         amounts,
+        told_by: match telling {
+            Telling::Told(teller) => Some(teller),
+            Telling::None | Telling::Teller => None,
+        },
         edges,
     })
 }
@@ -589,8 +603,14 @@ fn project_open(
         );
         return Ok((None, edges));
     }
+    // A property's value is never the words of when it holds ("renew the
+    // contract for 2 years" states no price); only a typed time is.
     let statement = stated_value(assertion, subject, text, property, undergoer)
-        .or_else(|| cited_time(assertion))
+        .or_else(|| {
+            cited_time(assertion).filter(|object| {
+                !property || matches!(object, StatementObject::Value(StatementValue::Time(_)))
+            })
+        })
         .map(|object| StatementEffect {
             subject,
             predicate,
@@ -1436,7 +1456,7 @@ mod tests {
             assert_eq!(
                 self_reports(&own),
                 SelfReports {
-                    told: HashSet::from([2]),
+                    told: BTreeMap::from([(2, 1)]),
                     tellers: HashSet::from([1]),
                 },
                 "{text}"
@@ -1646,9 +1666,10 @@ mod tests {
 
     #[test]
     fn an_amount_another_fact_of_the_memory_states_files_once() {
-        let amount = |object: &str| AmountEffect {
-            holder: SUBJECT,
-            property: "dose".into(),
+        const OTHER: EntityId = EntityId::from_bytes([7; 16]);
+        let amount = |holder, property: &str, object: &str| AmountEffect {
+            holder,
+            property: property.into(),
             object: text_value(object).unwrap(),
         };
         let effects = |statement: Option<&str>, amounts: Vec<AmountEffect>| AssertionEffects {
@@ -1662,15 +1683,28 @@ mod tests {
                 object: text_value(object).unwrap(),
             }),
             amounts,
+            told_by: None,
             edges: Vec::new(),
         };
-        // The reading's own value, the same dose twice, and a new dose.
         let mut rows = vec![
-            effects(Some("37.5 C"), vec![amount("37.5  c")]),
-            effects(None, vec![amount("5 mg")]),
-            effects(None, vec![amount("5 mg"), amount("10 mg")]),
+            // Sensor: the reading's own value is no second amount.
+            effects(Some("37.5 C"), vec![amount(SUBJECT, "read c", "37.5  c")]),
+            // Clinic: one dose stated twice files once.
+            effects(None, vec![amount(SUBJECT, "start dose", "5 mg")]),
+            effects(
+                None,
+                vec![
+                    amount(SUBJECT, "start dose", "5 mg"),
+                    amount(SUBJECT, "take dose", "10 mg"),
+                ],
+            ),
+            // Subscription: "12 mois" another party's fact states is not filed again.
+            effects(Some("12 mois"), Vec::new()),
+            effects(None, vec![amount(OTHER, "renouveler duration", "12 mois")]),
+            // Contract: a term is never filed in the cell a fact states its price in.
+            effects(None, vec![amount(SUBJECT, "contract price", "2 years")]),
         ];
-        keep_unstated_amounts(&mut rows);
+        keep_unstated_amounts(&mut rows, &HashSet::from(["contract price".to_owned()]));
         let kept: Vec<Vec<_>> = rows
             .iter()
             .map(|row| {
@@ -1685,8 +1719,47 @@ mod tests {
             vec![
                 vec![],
                 vec![Some("5 mg".to_owned())],
-                vec![Some("10 mg".to_owned())]
+                vec![Some("10 mg".to_owned())],
+                vec![],
+                vec![],
+                vec![],
             ]
         );
+    }
+
+    #[test]
+    fn a_property_value_is_never_the_words_of_when_it_holds() {
+        // Contract, lease and subscription: an unresolved duration is no price.
+        for (text, when) in [
+            ("Acme renewed the contract for 2 years", "for 2 years"),
+            ("The tenant renewed the lease for a while", "for a while"),
+            (
+                "Globex extended the plan until further notice",
+                "until further notice",
+            ),
+        ] {
+            let renewed = fact(
+                text,
+                vec![Role::Subject(entity(
+                    text,
+                    text.split(' ').next().unwrap(),
+                    SUBJECT,
+                ))],
+                Some(Box::new(
+                    AssertionTime::new(
+                        Some(when.into()),
+                        Some(span(text, when)),
+                        None,
+                        TimePrecision::Unknown,
+                        Zone::Offset(ZoneOffset::UTC),
+                        false,
+                        None,
+                    )
+                    .unwrap(),
+                )),
+                Some(StateProperty::new("contract price", PropertyValues::One).unwrap()),
+            );
+            assert_eq!(value(&renewed, text), None, "{text}");
+        }
     }
 }

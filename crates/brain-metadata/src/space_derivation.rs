@@ -3467,6 +3467,11 @@ fn apply_prepared_assertion_set(
     )?;
     let dated_starts = DatedStarts::of(&effects.assertions, &times);
     let stated_ends = StatedEnds::of(&effects.assertions, &times, &dated_starts);
+    let tellers: HashMap<u32, &brain_core::nodes::Assertion> = effects
+        .assertions
+        .iter()
+        .map(|projected| (projected.row.id().ordinal(), projected.row.assertion()))
+        .collect();
     for projected in effects.assertions {
         let row = projected.row;
         let assertion = row.assertion();
@@ -3489,10 +3494,18 @@ fn apply_prepared_assertion_set(
         AssertionProjection::Occurrence(id).record(txn, memory, posting_time, at)?;
         let kind = assertion.kind();
         let property = states_open_property(assertion);
+        // A told fact citing no time of its own is dated by its telling.
+        let (dated_by, dated_time) = match effects.told_by.and_then(|teller| tellers.get(&teller)) {
+            Some(&teller) if assertion.time().is_none_or(|time| time.span().is_none()) => {
+                (teller, times[&teller.id()])
+            }
+            _ => (assertion, resolved_time),
+        };
         let mut validity = FactValidity::of(
             assertion,
+            dated_by,
             effects.statement.as_ref(),
-            resolved_time,
+            dated_time,
             effects.reference_unix_nanos,
             &dated_starts,
         );
@@ -3700,9 +3713,9 @@ fn apply_prepared_assertion_set(
         // Each stated amount beside the fact's value holds as the value of
         // the property it measures, from when the fact holds.
         let amount_validity = FactValidity::standing(
-            assertion,
+            dated_by,
             true,
-            validity_bounds(resolved_time),
+            validity_bounds(dated_time),
             effects.reference_unix_nanos,
         );
         for (index, amount) in effects.amounts.into_iter().enumerate() {
@@ -4072,6 +4085,7 @@ impl FactValidity {
     /// standup moves to 10:00"), else from the reference instant.
     fn of(
         assertion: &brain_core::nodes::Assertion,
+        dated_by: &brain_core::nodes::Assertion,
         statement: Option<&assertion_projection::StatementEffect>,
         resolved_time: Option<AssertionTimeBounds>,
         reference: Option<u64>,
@@ -4090,7 +4104,7 @@ impl FactValidity {
             };
         }
         Self::standing(
-            assertion,
+            dated_by,
             property,
             validity_bounds(resolved_time),
             reference,
@@ -4158,6 +4172,7 @@ impl StatedEnds {
                 continue;
             };
             let validity = FactValidity::of(
+                assertion,
                 assertion,
                 Some(statement),
                 times.get(&projected.row.id().ordinal()).copied().flatten(),
