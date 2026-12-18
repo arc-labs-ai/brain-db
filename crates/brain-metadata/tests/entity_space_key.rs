@@ -498,3 +498,58 @@ fn a_rotation_refuses_when_two_rows_would_claim_one_identity_tag() {
         Some(globex),
     );
 }
+
+#[test]
+fn a_rotation_keeps_a_person_and_a_place_spelled_alike_as_two_entities() {
+    // The place's identity tag is its kind-qualified spelling, because the
+    // person holds the plain one; the reindex re-derives each the same way,
+    // so neither claims the other's tag and the plain spelling still names
+    // both.
+    use brain_metadata::entity::ops::{put_assertion_entity, OPEN_ASSERTION_ENTITY_TYPE};
+    let d = Deployment::new();
+    let keys = d.keyed(SPACE, &[alice()]);
+    let (_dir, db) = store(&keys);
+    let (person_id, place_id) = (EntityId::new(), EntityId::new());
+    {
+        let wtxn = db.write_txn().unwrap();
+        for (id, kind, memory) in [(person_id, "person", 1), (place_id, "place", 2)] {
+            put_assertion_entity(
+                &wtxn,
+                keys.as_ref(),
+                scope(),
+                id,
+                OPEN_ASSERTION_ENTITY_TYPE,
+                brain_core::EntityKind::new(kind).as_ref(),
+                &mention(alice(), memory, NOW, "Paris"),
+            )
+            .unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    assert_eq!(rotate(&db, &keys).unwrap(), 2, "both rows were re-keyed");
+
+    let rtxn = db.read_txn().unwrap();
+    assert_eq!(
+        entity_lookup_by_name_tag(
+            &rtxn,
+            keys.as_ref(),
+            scope(),
+            OPEN_ASSERTION_ENTITY_TYPE,
+            "Paris"
+        )
+        .unwrap(),
+        Some(person_id),
+    );
+    assert_eq!(
+        entity_lookup_by_alias(
+            &rtxn,
+            keys.as_ref(),
+            scope(),
+            OPEN_ASSERTION_ENTITY_TYPE,
+            "Paris"
+        )
+        .unwrap(),
+        vec![place_id],
+    );
+}

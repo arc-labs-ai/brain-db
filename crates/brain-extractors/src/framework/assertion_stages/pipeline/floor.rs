@@ -81,7 +81,7 @@ pub fn identifiers(
         };
         let mut parts = candidate.parts().clone();
         parts.roles.push(CandidateRole::Qualifier {
-            label: "referent".into(),
+            label: super::ground::EMBEDDED_REFERENT.into(),
             value: CandidateSlot::Entity(CandidateEntity::new(
                 CandidateEntityRef::Named(NamedMention {
                     span,

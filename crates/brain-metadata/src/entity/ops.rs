@@ -2398,7 +2398,67 @@ pub fn put_assertion_entity(
     if entity_type != OPEN_ASSERTION_ENTITY_TYPE {
         require_entity_type_exists(wtxn, entity_type)?;
     }
-    put_identity(wtxn, keys, scope, entity_id, entity_type, kind, mention)
+    let spelling = &mention.payload.spelling;
+    let mut tag = name_tag_of(keys, entity_type, spelling)?;
+    if let Some(kind) = kind {
+        let holder = wtxn
+            .open_table(ENTITY_BY_NAME_TAG_TABLE)?
+            .get(&(
+                scope.namespace_id,
+                scope.space_id_bytes,
+                entity_type.raw(),
+                tag,
+            ))?
+            .map(|g| EntityId::from(g.value()));
+        if let Some(holder) = holder {
+            let held = entity_identity_get_inside_wtxn(wtxn, holder)?.and_then(|row| row.kind);
+            if !may_be_same(Some(kind), held.as_deref()) {
+                tag = kind_qualified_tag(keys, entity_type, spelling, kind)?;
+            }
+        }
+    }
+    put_tagged_identity(
+        wtxn,
+        keys,
+        scope,
+        entity_id,
+        entity_type,
+        kind,
+        mention,
+        tag,
+    )
+}
+
+/// The identity tag of an entity of `kind` spelled `spelling` whose plain
+/// tag an entity of an incompatible kind holds: the spelling qualified by
+/// the kind. The plain spelling stays an alias of both entities, so an
+/// untyped lookup sees both and a typed one picks its kind.
+pub fn kind_qualified_tag(
+    keys: &dyn EntityKeys,
+    entity_type: EntityTypeId,
+    spelling: &str,
+    kind: &brain_core::EntityKind,
+) -> Result<NameTag, EntityOpError> {
+    Ok(keys.name_tag(
+        entity_type,
+        &kind_qualified_name(&normalize_name(spelling), kind.as_str()),
+    )?)
+}
+
+/// The preimage of a kind-qualified identity tag: the normalised spelling
+/// and the kind, joined by a separator no normalised spelling holds.
+#[must_use]
+pub fn kind_qualified_name(normalized: &str, kind: &str) -> String {
+    format!("{normalized}\u{1f}{kind}")
+}
+
+/// Whether a mention of `mention` kind may name an entity of `held` kind; an
+/// unknown kind on either side may.
+fn may_be_same(mention: Option<&brain_core::EntityKind>, held: Option<&str>) -> bool {
+    match (mention, held.and_then(brain_core::EntityKind::new)) {
+        (Some(mention), Some(held)) => mention.may_be_same_individual(&held),
+        _ => true,
+    }
 }
 
 fn put_identity(
@@ -2411,6 +2471,29 @@ fn put_identity(
     mention: &MentionWrite,
 ) -> Result<(), EntityOpError> {
     let tag = keys.name_tag(entity_type, &normalize_name(&mention.payload.spelling))?;
+    put_tagged_identity(
+        wtxn,
+        keys,
+        scope,
+        entity_id,
+        entity_type,
+        kind,
+        mention,
+        tag,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn put_tagged_identity(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_id: EntityId,
+    entity_type: EntityTypeId,
+    kind: Option<&brain_core::EntityKind>,
+    mention: &MentionWrite,
+    tag: NameTag,
+) -> Result<(), EntityOpError> {
     let tag_key: ByNameTagKey = (
         scope.namespace_id,
         scope.space_id_bytes,
@@ -2527,6 +2610,7 @@ pub fn resolve_assertion_entity<'a>(
     input: &AdmissionInput<'a>,
     entity_type: EntityTypeId,
     evidence: AssertionEntityEvidence,
+    kind: Option<&brain_core::EntityKind>,
 ) -> Result<AssertionEntityResolution<'a>, EntityOpError> {
     let spelling = match evidence {
         AssertionEntityEvidence::Finding(id) => input.findings().get(id).and_then(|finding| {
@@ -2550,54 +2634,104 @@ pub fn resolve_assertion_entity<'a>(
         return Ok(AssertionEntityResolution::Unresolved);
     };
     let scope = RowScope::new(input.namespace(), input.identity().space());
-    resolve_assertion_spelling(txn, keys, scope, entity_type, spelling)
+    resolve_assertion_spelling(txn, keys, scope, entity_type, spelling, kind)
 }
 
-/// Resolve `spelling` against the names and aliases of `entity_type` in
-/// `scope`: the one live entity it names, `Vacant` when it names none, and
-/// `Unresolved` when it names several or a dead one.
+/// Resolve `spelling`, a mention of `kind`, against the names and aliases of
+/// `entity_type` in `scope`. Of the live entities it names, those a mention
+/// of `kind` may name count ([`brain_core::EntityKind::may_be_same_individual`]):
+/// the one such entity, else the one of exactly `kind` among several; `Vacant`
+/// when it names none, and `Unresolved` when it names several or a dead one.
 pub fn resolve_assertion_spelling<'a>(
     txn: &WriteTransaction,
     keys: &dyn EntityKeys,
     scope: RowScope,
     entity_type: EntityTypeId,
     spelling: &'a str,
+    kind: Option<&brain_core::EntityKind>,
 ) -> Result<AssertionEntityResolution<'a>, EntityOpError> {
     let tag = name_tag_of(keys, entity_type, spelling)?;
-    let typed_key = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        entity_type.raw(),
-        tag,
-    );
+    let Some(mut named) = named_by_tag(txn, scope, entity_type, tag)? else {
+        return Ok(AssertionEntityResolution::Unresolved);
+    };
+    named.retain(|(_, held)| may_be_same(kind, held.as_deref()));
+    let resolved = match named.as_slice() {
+        [] => return Ok(AssertionEntityResolution::Vacant { tag, spelling }),
+        [(only, _)] => Some(*only),
+        several => {
+            let mut same = several.iter().filter(|(_, held)| {
+                kind.is_some_and(|kind| held.as_deref() == Some(kind.as_str()))
+            });
+            match (same.next(), same.next()) {
+                (Some((only, _)), None) => Some(*only),
+                _ => None,
+            }
+        }
+    };
+    Ok(resolved.map_or(
+        AssertionEntityResolution::Unresolved,
+        AssertionEntityResolution::Existing,
+    ))
+}
+
+/// Whether `spelling` names both a person and a non-person among the live
+/// entities of `entity_type` in `scope`, so a mention of no kind cannot
+/// tell which it means.
+pub fn spelling_names_a_person_and_another_kind(
+    txn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_type: EntityTypeId,
+    spelling: &str,
+) -> Result<bool, EntityOpError> {
+    let tag = name_tag_of(keys, entity_type, spelling)?;
+    let named = named_by_tag(txn, scope, entity_type, tag)?.unwrap_or_default();
+    let kinds: Vec<brain_core::EntityKind> = named
+        .iter()
+        .filter_map(|(_, held)| held.as_deref().and_then(brain_core::EntityKind::new))
+        .collect();
+    Ok(kinds.iter().any(brain_core::EntityKind::is_person)
+        && kinds.iter().any(|kind| !kind.is_person()))
+}
+
+/// Live entities a spelling names, each with its kind.
+type NamedSurvivors = Vec<(EntityId, Option<String>)>;
+
+/// The live survivors `tag` names as a name or an alias, each with its kind;
+/// `None` when one is dead or they exceed the merge fan-in.
+fn named_by_tag(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    entity_type: EntityTypeId,
+    tag: NameTag,
+) -> Result<Option<NamedSurvivors>, EntityOpError> {
+    let (namespace, space, type_raw) =
+        (scope.namespace_id, scope.space_id_bytes, entity_type.raw());
     let names = txn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
-    let canonical = names.get(typed_key)?.map(|entry| entry.value());
+    let canonical = names
+        .get((namespace, space, type_raw, tag))?
+        .map(|entry| entry.value());
     let aliases = txn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
-    let (namespace, space, kind, _) = typed_key;
     let alias_range =
-        (namespace, space, kind, tag, [0; 16])..=(namespace, space, kind, tag, [255; 16]);
+        (namespace, space, type_raw, tag, [0; 16])..=(namespace, space, type_raw, tag, [255; 16]);
     let alias_ids = aliases
         .range(alias_range)?
         .map(|entry| entry.map(|(key, _)| key.value().4));
-
-    let mut resolved = None;
+    let mut named: NamedSurvivors = Vec::new();
     for (index, id) in canonical.into_iter().map(Ok).chain(alias_ids).enumerate() {
         let id = EntityId::from_bytes(id?);
         if index > MERGE_FAN_IN_MAX + 1 {
-            return Ok(AssertionEntityResolution::Unresolved);
+            return Ok(None);
         }
         let Some(survivor) = scoped_assertion_survivor(txn, scope, entity_type, id)? else {
-            return Ok(AssertionEntityResolution::Unresolved);
+            return Ok(None);
         };
-        if resolved.is_some_and(|previous| previous != survivor) {
-            return Ok(AssertionEntityResolution::Unresolved);
+        if named.iter().all(|(seen, _)| *seen != survivor) {
+            let held = entity_identity_get_inside_wtxn(txn, survivor)?.and_then(|row| row.kind);
+            named.push((survivor, held));
         }
-        resolved = Some(survivor);
     }
-    Ok(resolved.map_or(
-        AssertionEntityResolution::Vacant { tag, spelling },
-        AssertionEntityResolution::Existing,
-    ))
+    Ok(Some(named))
 }
 
 fn scoped_assertion_survivor(

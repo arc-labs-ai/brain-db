@@ -38,6 +38,9 @@ pub struct EntityCreation {
     /// The kind the creating evidence's referent label gives the entity;
     /// fixed for the entity's lifetime.
     pub kind: Option<EntityKind>,
+    /// Entities the spelling, a part of each of their names, could also
+    /// designate: proposed for merging with the new entity.
+    pub candidates: Vec<EntityId>,
 }
 
 #[derive(Serialize, Deserialize)]

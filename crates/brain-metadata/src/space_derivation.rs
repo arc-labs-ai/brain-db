@@ -39,14 +39,18 @@ use brain_storage::{wal::Lsn, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::assertion_ports::{prepare_set, AdmissionInput, OwnerRefusal, PreparedAssertionSet};
-use crate::entity::duplicates::{FuzzyVerdict, MAX_PROPOSALS_PER_ENTITY, SCORE_SCALE};
+use crate::entity::duplicates::{
+    merge_proposal_put, FuzzyVerdict, MergeProposal, ProposalRule, MAX_PROPOSALS_PER_ENTITY,
+    SCORE_SCALE,
+};
 use crate::entity::ops::{
     entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
     entity_record_resolved_alias, entity_resolve_or_create, name_tag_of, normalize_name,
     put_assertion_entity, resolve_assertion_entity, resolve_assertion_spelling,
-    AssertionEntityEvidence, AssertionEntityResolution, EntityOpError, MentionWrite,
-    OPEN_ASSERTION_ENTITY_TYPE,
+    spelling_names_a_person_and_another_kind, AssertionEntityEvidence, AssertionEntityResolution,
+    EntityOpError, MentionWrite, OPEN_ASSERTION_ENTITY_TYPE,
 };
+use crate::entity::partial_names::{entity_named_in_part, PartialName};
 use crate::entity::types::entity_type_lookup;
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
 use crate::relation::ops::{
@@ -3382,6 +3386,19 @@ fn apply_prepared_assertion_set(
                 }
                 Err(error) => return Err(error.into()),
             }
+            for &candidate in &creation.candidates {
+                merge_proposal_put(
+                    txn,
+                    mention.entity,
+                    MergeProposal {
+                        candidate,
+                        score: SCORE_SCALE,
+                        rule: ProposalRule::Extraction,
+                        at_unix_nanos: at,
+                    },
+                )
+                .map_err(EntityOpError::from)?;
+            }
             if creation.spelling != mention.text {
                 entity_mention_record(
                     txn,
@@ -4527,6 +4544,10 @@ fn instant_bounds(bounds: Option<AssertionTimeBounds>) -> (Option<u64>, Option<u
 /// A known name's entity and its declared type, when it has one.
 type KnownEntity = (EntityId, Option<EntityTypeId>);
 
+/// Entities an admission staged per name, each with the kind it was staged
+/// under.
+type StagedNames = BTreeMap<(EntityTypeId, NameTag), Vec<(Option<EntityKind>, EntityId)>>;
+
 struct OwnerAdmission<'a> {
     txn: &'a StatementWriteTransaction,
     keys: &'a dyn EntityKeys,
@@ -4536,7 +4557,8 @@ struct OwnerAdmission<'a> {
     subject: Option<SubjectId>,
     finding_types: BTreeMap<(u32, u32), Option<EntityTypeId>>,
     creations: RefCell<BTreeMap<EntityId, EntityCreation>>,
-    names: RefCell<BTreeMap<(EntityTypeId, NameTag), EntityId>>,
+    /// Entities staged per name, each with the kind it was staged under.
+    names: RefCell<StagedNames>,
     /// Known-name lookups by normalised spelling; cleared when a name is staged.
     known: RefCell<HashMap<String, Option<KnownEntity>>>,
     /// For a derived memory, the entities its sources bound: it refers to
@@ -4731,31 +4753,38 @@ impl OwnerAdmission<'_> {
         for entity_type in std::iter::once(OPEN_ASSERTION_ENTITY_TYPE)
             .chain(self.vocabulary.declared_entity_types())
         {
-            let staged = match name_tag_of(self.keys, entity_type, spelling) {
-                Ok(tag) => self.names.borrow().get(&(entity_type, tag)).copied(),
+            let staged: Vec<EntityId> = match name_tag_of(self.keys, entity_type, spelling) {
+                Ok(tag) => self
+                    .names
+                    .borrow()
+                    .get(&(entity_type, tag))
+                    .map(|staged| staged.iter().map(|&(_, id)| id).collect())
+                    .unwrap_or_default(),
                 Err(error) => {
                     self.error.set(Some(error.into()));
                     return None;
                 }
             };
-            let id = match staged {
-                Some(id) => Some(id),
-                None => match resolve_assertion_spelling(
-                    self.txn,
-                    self.keys,
-                    scope,
-                    entity_type,
-                    spelling,
-                ) {
-                    Ok(AssertionEntityResolution::Existing(id)) => Some(id),
-                    Ok(_) => None,
-                    Err(error) => {
-                        self.error.set(Some(error.into()));
-                        return None;
-                    }
-                },
+            let committed = match resolve_assertion_spelling(
+                self.txn,
+                self.keys,
+                scope,
+                entity_type,
+                spelling,
+                None,
+            ) {
+                Ok(AssertionEntityResolution::Existing(id)) => Some(id),
+                Ok(AssertionEntityResolution::Unresolved) => {
+                    ambiguous = true;
+                    None
+                }
+                Ok(AssertionEntityResolution::Vacant { .. }) => None,
+                Err(error) => {
+                    self.error.set(Some(error.into()));
+                    return None;
+                }
             };
-            if let Some(id) = id {
+            for id in staged.into_iter().chain(committed) {
                 ambiguous |= found.is_some_and(|(other, _)| other != id);
                 found = Some((
                     id,
@@ -4773,7 +4802,8 @@ impl OwnerAdmission<'_> {
     /// The space's entity of `entity_type` holding `spelling` as its name, else
     /// the one live entity a memory recorded `spelling` for as another
     /// spelling ("T-12" for the entity named "Sensor T-12"), or a new one
-    /// staged under it with `kind`.
+    /// staged under it with `kind`. An entity of a kind a mention of `kind`
+    /// may not name ([`EntityKind::may_be_same_individual`]) is never bound.
     fn resolve_spelling(
         &self,
         entity_type: EntityTypeId,
@@ -4783,22 +4813,42 @@ impl OwnerAdmission<'_> {
     ) -> Option<EntityId> {
         self.subject?;
         let scope = self.input.scope();
+        let by_names = || {
+            resolve_assertion_spelling(
+                self.txn,
+                self.keys,
+                scope,
+                entity_type,
+                spelling,
+                kind.as_ref(),
+            )
+            .map_err(SpaceDerivationError::from)
+        };
         let resolved =
             tag_holder(self.txn, self.keys, scope, entity_type, spelling).and_then(|holder| {
-                match holder {
-                    TagHolder::Vacant => resolve_assertion_spelling(
+                let holder = match holder {
+                    TagHolder::Vacant => return by_names(),
+                    TagHolder::Direct(id) => id,
+                    TagHolder::Merged { into, .. } if live_entity_in(self.txn, scope, into)? => {
+                        into
+                    }
+                    _ => return Ok(AssertionEntityResolution::Unresolved),
+                };
+                if kind.is_none()
+                    && spelling_names_a_person_and_another_kind(
                         self.txn,
                         self.keys,
                         scope,
                         entity_type,
                         spelling,
-                    )
-                    .map_err(SpaceDerivationError::from),
-                    TagHolder::Direct(id) => Ok(AssertionEntityResolution::Existing(id)),
-                    TagHolder::Merged { into, .. } if live_entity_in(self.txn, scope, into)? => {
-                        Ok(AssertionEntityResolution::Existing(into))
-                    }
-                    _ => Ok(AssertionEntityResolution::Unresolved),
+                    )?
+                {
+                    return Ok(AssertionEntityResolution::Unresolved);
+                }
+                if kinds_agree(self.txn, kind.as_ref(), holder)? {
+                    Ok(AssertionEntityResolution::Existing(holder))
+                } else {
+                    by_names()
                 }
             });
         self.stage_identity(entity_type, resolved, kind, sourced)
@@ -4812,19 +4862,29 @@ impl OwnerAdmission<'_> {
         sourced: bool,
     ) -> Option<EntityId> {
         self.subject?;
-        let resolved =
-            resolve_assertion_entity(self.txn, self.keys, self.input, entity_type, evidence)
-                .map_err(SpaceDerivationError::from);
+        let resolved = resolve_assertion_entity(
+            self.txn,
+            self.keys,
+            self.input,
+            entity_type,
+            evidence,
+            kind.as_ref(),
+        )
+        .map_err(SpaceDerivationError::from);
         self.stage_identity(entity_type, resolved, kind, sourced)
     }
 
-    /// The entity the evidence resolved to, or a new one staged under the
-    /// evidence's spelling and `kind` when the name is vacant.
+    /// The entity the evidence resolved to, or, when the name is vacant, the
+    /// one entity of `kind` the spelling names a part of
+    /// ([`entity_named_in_part`]), else a new one staged under the evidence's
+    /// spelling and `kind`. A new entity a part of several names could
+    /// designate carries those entities as merge candidates.
     ///
     /// A new entity needs typed evidence: a kind, a declared entity type, or
     /// a source agent the envelope names. A derived memory creates none and
     /// refers only to the entities its sources bound. Otherwise the referent
-    /// stays unresolved and admission keeps its cited words.
+    /// stays unresolved and admission keeps its cited words. One name staged
+    /// under kinds that may not be one individual stages one entity each.
     fn stage_identity(
         &self,
         entity_type: EntityTypeId,
@@ -4848,29 +4908,66 @@ impl OwnerAdmission<'_> {
                 None
             }
             Ok(AssertionEntityResolution::Vacant { tag, spelling }) => {
-                let id = *self
+                let staged = self
                     .names
+                    .borrow()
+                    .get(&(entity_type, tag))
+                    .and_then(|staged| {
+                        staged
+                            .iter()
+                            .find(|(held, _)| match (held, &kind) {
+                                (Some(held), Some(kind)) => held.may_be_same_individual(kind),
+                                _ => true,
+                            })
+                            .map(|&(_, id)| id)
+                    });
+                if let Some(id) = staged {
+                    return Some(id);
+                }
+                let candidates = match &kind {
+                    Some(kind) => match entity_named_in_part(
+                        self.txn,
+                        self.keys,
+                        self.input.scope(),
+                        entity_type,
+                        kind,
+                        spelling,
+                    ) {
+                        Ok(PartialName::One(id)) => return Some(id),
+                        Ok(PartialName::Several(candidates)) => candidates,
+                        Ok(PartialName::None) => Vec::new(),
+                        Err(error) => {
+                            self.error.set(Some(error.into()));
+                            return None;
+                        }
+                    },
+                    None => Vec::new(),
+                };
+                let mut hash = blake3::Hasher::new_derive_key("brain:assertion-entity");
+                hash.update(self.input.identity().generation().as_bytes());
+                hash.update(&entity_type.raw().to_le_bytes());
+                hash.update(&tag);
+                if let Some(kind) = &kind {
+                    hash.update(&[u8::from(kind.is_person())]);
+                }
+                let mut bytes = [0; 16];
+                hash.finalize_xof().fill(&mut bytes);
+                let id = EntityId::from_bytes(bytes);
+                self.known.borrow_mut().clear();
+                self.creations.borrow_mut().insert(
+                    id,
+                    EntityCreation {
+                        entity_type,
+                        spelling: spelling.to_owned(),
+                        kind: kind.clone(),
+                        candidates,
+                    },
+                );
+                self.names
                     .borrow_mut()
                     .entry((entity_type, tag))
-                    .or_insert_with(|| {
-                        let mut hash = blake3::Hasher::new_derive_key("brain:assertion-entity");
-                        hash.update(self.input.identity().generation().as_bytes());
-                        hash.update(&entity_type.raw().to_le_bytes());
-                        hash.update(&tag);
-                        let mut bytes = [0; 16];
-                        hash.finalize_xof().fill(&mut bytes);
-                        let id = EntityId::from_bytes(bytes);
-                        self.known.borrow_mut().clear();
-                        self.creations.borrow_mut().insert(
-                            id,
-                            EntityCreation {
-                                entity_type,
-                                spelling: spelling.to_owned(),
-                                kind,
-                            },
-                        );
-                        id
-                    });
+                    .or_default()
+                    .push((kind, id));
                 Some(id)
             }
             Err(error) => {
@@ -5334,6 +5431,22 @@ fn live_entity_in(
             row.scope() == scope && !row.is_tombstoned() && row.merged_into().is_none()
         }),
     )
+}
+
+/// Whether a mention of `kind` may name the entity `id`: an unknown kind on
+/// either side may ([`EntityKind::may_be_same_individual`]).
+fn kinds_agree(
+    txn: &WriteTransaction,
+    kind: Option<&EntityKind>,
+    id: EntityId,
+) -> Result<bool, SpaceDerivationError> {
+    let Some(kind) = kind else {
+        return Ok(true);
+    };
+    let held = entity_identity_get_inside_wtxn(txn, id)?
+        .and_then(|row| row.kind)
+        .and_then(|held| EntityKind::new(&held));
+    Ok(held.is_none_or(|held| held.may_be_same_individual(kind)))
 }
 
 /// Whether `id` is a live, unmerged entity of `entity_type` in `scope`.
@@ -8834,6 +8947,7 @@ mod tests {
     mod consolidation_time;
     mod corrections;
     mod described_subjects;
+    mod kinded_identity;
     mod known_properties;
     mod liveness;
     mod memory_links;
