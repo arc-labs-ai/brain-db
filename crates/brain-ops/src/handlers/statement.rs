@@ -3,6 +3,7 @@
 use std::cell::Cell;
 
 use crate::error::OpError;
+use crate::handlers::entity::EntityCaptions;
 use crate::handlers::limits::{check_byte_len, QNAME_MAX_BYTES, STATEMENT_VALUE_MAX_BYTES};
 use crate::metrics::read_degrade::{global as read_degrade_metrics, ReadDegradeReason};
 use brain_core::{EntityId, Statement, StatementId, StatementKind, SubjectRef};
@@ -14,12 +15,14 @@ use brain_metadata::statement::{
     evidence_overflow_load, statement_get, statement_history_page, statement_list_page,
     StatementListCursor, StatementListFilter, StatementOpError, StatementPageExtra,
 };
+use brain_metadata::tables::entity_mention::EntityKeys;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::statement::OpenStatementRows;
 use brain_metadata::DeclScope;
 use brain_protocol::{
-    StatementCreateRequest, StatementGetRequest, StatementGetResponse, StatementHistoryRequest,
-    StatementHistoryResponseFrame, StatementListRequest, StatementListResponseFrame, StatementView,
+    EntityCaptionWire, StatementCreateRequest, StatementGetRequest, StatementGetResponse,
+    StatementHistoryRequest, StatementHistoryResponseFrame, StatementListRequest,
+    StatementListResponseFrame, StatementView,
 };
 use redb::ReadableTable;
 
@@ -54,6 +57,7 @@ fn statement_row_in_scope(
 pub fn statement_get_in(
     rtxn: &redb::ReadTransaction,
     scope: brain_metadata::RowScope,
+    keys: &dyn EntityKeys,
     req: StatementGetRequest,
 ) -> Result<StatementGetResponse, OpError> {
     let id = StatementId::from(req.statement_id);
@@ -81,7 +85,13 @@ pub fn statement_get_in(
         (current, false)
     };
 
-    let view = project_view(rtxn, scope, &mut PredicateQnames::new(), &current)?;
+    let view = project_view(
+        rtxn,
+        scope,
+        &mut PredicateQnames::new(),
+        &mut EntityCaptions::new(keys, scope),
+        &current,
+    )?;
     Ok(StatementGetResponse {
         statement: view,
         returned_via_supersession,
@@ -97,6 +107,7 @@ pub fn statement_get_in(
 pub fn statement_history_in(
     rtxn: &redb::ReadTransaction,
     scope: brain_metadata::RowScope,
+    keys: &dyn EntityKeys,
     req: StatementHistoryRequest,
 ) -> Result<StatementHistoryResponseFrame, OpError> {
     if req.limit == 0 || req.limit > LIST_LIMIT_MAX {
@@ -143,12 +154,13 @@ pub fn statement_history_in(
         }
 
         let mut qnames = PredicateQnames::new();
+        let mut captions = EntityCaptions::new(keys, scope);
         let mut items = Vec::with_capacity(page.rows.len());
         for s in &page.rows {
             if !req.include_tombstoned && s.tombstoned {
                 continue;
             }
-            items.push(project_view(rtxn, scope, &mut qnames, s)?);
+            items.push(project_view(rtxn, scope, &mut qnames, &mut captions, s)?);
         }
         let next = match (page.has_more, page.last_version) {
             (true, Some(v)) => {
@@ -230,6 +242,7 @@ fn decode_history_cursor(
 pub fn statement_list_in(
     rtxn: &redb::ReadTransaction,
     scope: brain_metadata::RowScope,
+    keys: &dyn EntityKeys,
     req: StatementListRequest,
 ) -> Result<StatementListResponseFrame, OpError> {
     if req.limit == 0 || req.limit > LIST_LIMIT_MAX {
@@ -428,9 +441,10 @@ pub fn statement_list_in(
         };
 
         let mut qnames = PredicateQnames::new();
+        let mut captions = EntityCaptions::new(keys, scope);
         let mut out = Vec::with_capacity(page_rows.len());
         for s in &page_rows {
-            out.push(project_view(rtxn, scope, &mut qnames, s)?);
+            out.push(project_view(rtxn, scope, &mut qnames, &mut captions, s)?);
         }
         let next_cursor = match (has_more, last) {
             (true, Some(c)) => encode_statement_cursor(scope, &filter_sig, &c),
@@ -636,6 +650,7 @@ fn project_view(
     rtxn: &redb::ReadTransaction,
     scope: brain_metadata::RowScope,
     qnames: &mut PredicateQnames,
+    captions: &mut EntityCaptions<'_>,
     s: &Statement,
 ) -> Result<StatementView, OpError> {
     let qname = qnames.resolve(rtxn, s.predicate);
@@ -679,7 +694,15 @@ fn project_view(
         s.evidence = brain_core::EvidenceRef::inline(sv);
     }
 
-    Ok(StatementView::from_statement(&s, qname))
+    let subject = match s.subject {
+        SubjectRef::Entity(id) => captions.caption(rtxn, id)?,
+        SubjectRef::Pending(_) | SubjectRef::Memory(_) => EntityCaptionWire::default(),
+    };
+    let object = match s.object {
+        brain_core::StatementObject::Entity(id) => captions.caption(rtxn, id)?,
+        _ => EntityCaptionWire::default(),
+    };
+    Ok(StatementView::from_statement(&s, qname).with_captions(subject, object))
 }
 
 #[cfg(test)]
@@ -798,6 +821,7 @@ mod validate_statement_tests {
 #[cfg(all(test, not(miri)))]
 mod project_view_tests {
     use super::project_view;
+    use crate::handlers::entity::EntityCaptions;
     use crate::metrics::read_degrade::{global as read_degrade_metrics, ReadDegradeReason};
     use brain_core::{
         EntityId, EvidenceEntry, EvidenceOverflowId, EvidenceRef, ExtractorId, MemoryId,
@@ -806,6 +830,7 @@ mod project_view_tests {
     use brain_metadata::schema::predicate::{predicate_intern, ObjectConstraint};
     use brain_metadata::schema::qnames::PredicateQnames;
     use brain_metadata::statement::allocate_evidence_overflow;
+    use brain_metadata::tables::entity_mention::fixture_entity_keys;
     use brain_metadata::{DeclScope, MetadataDb};
     use brain_protocol::ops::statement::EvidenceRefWire;
 
@@ -867,6 +892,61 @@ mod project_view_tests {
         s
     }
 
+    /// A claim names its entity subject and entity object as the read's
+    /// snapshot holds them; an endpoint with no row is unnamed, and a value
+    /// object carries no caption.
+    #[test]
+    fn a_claim_names_its_entity_endpoints_from_its_own_snapshot() {
+        use brain_core::{EntityTypeId, SessionId};
+        use brain_metadata::entity::ops::{put_assertion_entity, MentionWrite};
+        use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
+        use brain_protocol::EntityCaptionWire;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = fresh_db(&dir);
+        let p = intern(&db, "employs");
+        let keys = fixture_entity_keys();
+        let (acme, maria) = (EntityId::new(), EntityId::new());
+        let wtxn = db.write_txn().expect("write txn");
+        for (id, name) in [(acme, "Acme Corp"), (maria, "Maria Chen")] {
+            let mention = MentionWrite::named(
+                FIXTURE_SUBJECT,
+                SessionId::DEFAULT,
+                MemoryId::from_raw(1),
+                1,
+                name,
+            );
+            put_assertion_entity(&wtxn, &keys, scope(), id, EntityTypeId(0), None, &mention)
+                .expect("put entity");
+        }
+        wtxn.commit().expect("commit");
+        let rtxn = db.read_txn().expect("read txn");
+        let mut captions = EntityCaptions::new(&keys, scope());
+        let named = |s: &Statement, captions: &mut EntityCaptions<'_>| {
+            project_view(&rtxn, scope(), &mut PredicateQnames::new(), captions, s)
+                .expect("row projects")
+        };
+
+        let mut employs = statement(p);
+        employs.subject = SubjectRef::Entity(acme);
+        employs.object = StatementObject::Entity(maria);
+        let view = named(&employs, &mut captions);
+        assert_eq!(view.subject_caption.name.as_deref(), Some("Acme Corp"));
+        assert_eq!(view.object_caption.name.as_deref(), Some("Maria Chen"));
+
+        let dangling = statement(p);
+        let view = named(&dangling, &mut captions);
+        assert_eq!(view.subject_caption, EntityCaptionWire::default());
+        assert_eq!(view.object_caption, EntityCaptionWire::default());
+
+        let mut valued = statement(p);
+        valued.subject = SubjectRef::Entity(acme);
+        valued.object = StatementObject::Value(brain_core::StatementValue::Text("x".into()));
+        let view = named(&valued, &mut captions);
+        assert_eq!(view.subject_caption.name.as_deref(), Some("Acme Corp"));
+        assert_eq!(view.object_caption, EntityCaptionWire::default());
+    }
+
     /// The healthy case, which the degraded one must leave alone.
     #[test]
     fn a_live_predicate_reaches_the_view_as_its_qname() {
@@ -877,8 +957,14 @@ mod project_view_tests {
         let db = fresh_db(&dir);
         let p = intern(&db, "employs");
         let rtxn = db.read_txn().expect("read txn");
-        let view = project_view(&rtxn, scope(), &mut PredicateQnames::new(), &statement(p))
-            .expect("healthy row projects");
+        let view = project_view(
+            &rtxn,
+            scope(),
+            &mut PredicateQnames::new(),
+            &mut EntityCaptions::new(&fixture_entity_keys(), scope()),
+            &statement(p),
+        )
+        .expect("healthy row projects");
         assert_eq!(view.predicate, "acme:employs");
     }
 
@@ -899,6 +985,7 @@ mod project_view_tests {
             &rtxn,
             scope(),
             &mut PredicateQnames::new(),
+            &mut EntityCaptions::new(&fixture_entity_keys(), scope()),
             &statement(PredicateId::from(4242)),
         )
         .expect("an orphaned predicate must not fail the projection");
@@ -925,8 +1012,14 @@ mod project_view_tests {
         let before = read_degrade_metrics()
             .snapshot()
             .rows(ReadDegradeReason::PredicateQnameMissing);
-        let view = project_view(&rtxn, scope(), &mut PredicateQnames::new(), &statement(p))
-            .expect("healthy row projects");
+        let view = project_view(
+            &rtxn,
+            scope(),
+            &mut PredicateQnames::new(),
+            &mut EntityCaptions::new(&fixture_entity_keys(), scope()),
+            &statement(p),
+        )
+        .expect("healthy row projects");
         assert_eq!(view.predicate, "acme:employs");
         let after = read_degrade_metrics()
             .snapshot()
@@ -949,8 +1042,14 @@ mod project_view_tests {
         let db = fresh_db(&dir);
         let rtxn = db.read_txn().expect("read txn");
         let orphan = statement(PredicateId::from(4242));
-        let view = project_view(&rtxn, scope(), &mut PredicateQnames::new(), &orphan)
-            .expect("an orphaned predicate must not fail the projection");
+        let view = project_view(
+            &rtxn,
+            scope(),
+            &mut PredicateQnames::new(),
+            &mut EntityCaptions::new(&fixture_entity_keys(), scope()),
+            &orphan,
+        )
+        .expect("an orphaned predicate must not fail the projection");
         assert_eq!(view.predicate, "");
         assert_eq!(view.statement_id, orphan.id.to_bytes());
     }
@@ -977,9 +1076,15 @@ mod project_view_tests {
         let names: Vec<String> = page
             .iter()
             .map(|s| {
-                project_view(&rtxn, scope(), &mut qnames, s)
-                    .expect("no row may fail the page")
-                    .predicate
+                project_view(
+                    &rtxn,
+                    scope(),
+                    &mut qnames,
+                    &mut EntityCaptions::new(&fixture_entity_keys(), scope()),
+                    s,
+                )
+                .expect("no row may fail the page")
+                .predicate
             })
             .collect();
         assert_eq!(names, vec!["acme:employs", "", "acme:employs"]);
@@ -997,8 +1102,14 @@ mod project_view_tests {
         let p = intern(&db, "employs");
         let orphan = statement_with_evidence(p, EvidenceRef::Overflow(EvidenceOverflowId::new()));
         let rtxn = db.read_txn().expect("read txn");
-        let view = project_view(&rtxn, scope(), &mut PredicateQnames::new(), &orphan)
-            .expect("a missing overflow row must not fail the projection");
+        let view = project_view(
+            &rtxn,
+            scope(),
+            &mut PredicateQnames::new(),
+            &mut EntityCaptions::new(&fixture_entity_keys(), scope()),
+            &orphan,
+        )
+        .expect("a missing overflow row must not fail the projection");
         assert_eq!(view.statement_id, orphan.id.to_bytes());
         assert_eq!(view.predicate, "acme:employs");
         assert!(matches!(
@@ -1022,8 +1133,14 @@ mod project_view_tests {
         let before = read_degrade_metrics()
             .snapshot()
             .rows(ReadDegradeReason::EvidenceOverflowMissing);
-        project_view(&rtxn, scope(), &mut PredicateQnames::new(), &orphan)
-            .expect("a missing overflow row must not fail the projection");
+        project_view(
+            &rtxn,
+            scope(),
+            &mut PredicateQnames::new(),
+            &mut EntityCaptions::new(&fixture_entity_keys(), scope()),
+            &orphan,
+        )
+        .expect("a missing overflow row must not fail the projection");
         let after = read_degrade_metrics()
             .snapshot()
             .rows(ReadDegradeReason::EvidenceOverflowMissing);
@@ -1047,8 +1164,14 @@ mod project_view_tests {
         let before = read_degrade_metrics()
             .snapshot()
             .rows(ReadDegradeReason::EvidenceOverflowMissing);
-        project_view(&rtxn, scope(), &mut PredicateQnames::new(), &statement(p))
-            .expect("healthy row projects");
+        project_view(
+            &rtxn,
+            scope(),
+            &mut PredicateQnames::new(),
+            &mut EntityCaptions::new(&fixture_entity_keys(), scope()),
+            &statement(p),
+        )
+        .expect("healthy row projects");
         let after = read_degrade_metrics()
             .snapshot()
             .rows(ReadDegradeReason::EvidenceOverflowMissing);
@@ -1099,7 +1222,14 @@ mod project_view_tests {
         let views: Vec<_> = page
             .iter()
             .map(|s| {
-                project_view(&rtxn, scope(), &mut qnames, s).expect("no row may fail the page")
+                project_view(
+                    &rtxn,
+                    scope(),
+                    &mut qnames,
+                    &mut EntityCaptions::new(&fixture_entity_keys(), scope()),
+                    s,
+                )
+                .expect("no row may fail the page")
             })
             .collect();
         assert_eq!(views.len(), 3);
@@ -1153,8 +1283,14 @@ mod project_view_tests {
         };
         let s = statement_with_evidence(p, EvidenceRef::Overflow(overflow_id));
         let rtxn = db.read_txn().expect("read txn");
-        let view = project_view(&rtxn, scope(), &mut PredicateQnames::new(), &s)
-            .expect("a live overflow row must project");
+        let view = project_view(
+            &rtxn,
+            scope(),
+            &mut PredicateQnames::new(),
+            &mut EntityCaptions::new(&fixture_entity_keys(), scope()),
+            &s,
+        )
+        .expect("a live overflow row must project");
         assert!(matches!(
             view.evidence,
             EvidenceRefWire::Inline(ref ids)

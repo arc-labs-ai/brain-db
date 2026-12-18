@@ -364,6 +364,10 @@ pub struct RelationView {
     pub from_entity: WireUuid,
     #[serde(with = "crate::cbor::byte_array16")]
     pub to_entity: WireUuid,
+    /// `from_entity`'s name and kind, read in the snapshot that read the edge.
+    pub from_caption: EntityCaptionWire,
+    /// `to_entity`'s name and kind, read in the snapshot that read the edge.
+    pub to_caption: EntityCaptionWire,
     pub properties_blob: Vec<u8>,
     pub extractor_id: u32,
     pub extracted_at_unix_nanos: u64,
@@ -377,6 +381,20 @@ pub struct RelationView {
     pub supersedes: WireUuid,
     pub tombstoned: bool,
     pub tombstoned_at_unix_nanos: u64,
+}
+
+/// An entity endpoint's readable name and open kind, as the read that
+/// returned the row naming the entity saw them.
+///
+/// `name` is the entity's canonical name; `None` when no readable mention
+/// names it or the entity row is gone. `kind` is its open kind (`person`,
+/// `organization`, `place`, `thing` or a user detection label); `None` when
+/// no labelled evidence created it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntityCaptionWire {
+    pub name: Option<String>,
+    pub kind: Option<String>,
 }
 
 /// The wire polarity of a stored relation: affirmed is `positive`, denied
@@ -431,8 +449,15 @@ impl RelationIdentity {
 }
 
 impl RelationView {
+    /// The wire view of `r`, its endpoints captioned by `from_caption` and
+    /// `to_caption`.
     #[must_use]
-    pub fn from_relation(r: &Relation, relation_type: String, evidence: RelationEvidence) -> Self {
+    pub fn from_relation(
+        r: &Relation,
+        relation_type: String,
+        evidence: RelationEvidence,
+        [from_caption, to_caption]: [EntityCaptionWire; 2],
+    ) -> Self {
         let qualification = typed_relation_qualification(r.polarity, r.modality);
         Self {
             identity: RelationIdentity::of(r, relation_type, evidence),
@@ -442,6 +467,8 @@ impl RelationView {
             recurrence: qualification.recurrence,
             from_entity: r.from_entity.to_bytes(),
             to_entity: r.to_entity.to_bytes(),
+            from_caption,
+            to_caption,
             properties_blob: r.properties_blob.clone(),
             extractor_id: r.extractor_id.raw(),
             extracted_at_unix_nanos: r.extracted_at_unix_nanos,
@@ -674,7 +701,12 @@ mod tests {
             &relation.evidence,
             &[(first, assertion(first, 0)), (first, assertion(first, 2))],
         );
-        let view = RelationView::from_relation(&relation, "brain:related_to".into(), evidence);
+        let view = RelationView::from_relation(
+            &relation,
+            "brain:related_to".into(),
+            evidence,
+            Default::default(),
+        );
         assert_eq!(cbor_round_trip(&view), view);
         assert!(!view.identity.symmetric);
         assert_eq!(view.identity.evidence.count, 2, "two memories");
@@ -725,7 +757,27 @@ mod tests {
             &relation,
             "test:knows".into(),
             RelationEvidence::new(&relation.evidence, &[]),
+            Default::default(),
         );
         assert!(cbor_round_trip(&view).identity.symmetric);
+    }
+
+    #[test]
+    fn a_relation_view_names_both_endpoints_on_the_wire() {
+        let relation = sample_relation();
+        let maria = EntityCaptionWire {
+            name: Some("Maria Chen".into()),
+            kind: Some("person".into()),
+        };
+        let unnamed = EntityCaptionWire::default();
+        let view = RelationView::from_relation(
+            &relation,
+            "test:knows".into(),
+            RelationEvidence::new(&relation.evidence, &[]),
+            [maria.clone(), unnamed.clone()],
+        );
+        let back = cbor_round_trip(&view);
+        assert_eq!(back.from_caption, maria);
+        assert_eq!(back.to_caption, unnamed);
     }
 }

@@ -1674,13 +1674,48 @@ pub enum ShortFormMatch {
     /// No live entity's name or alias extends the short form.
     None,
     /// Exactly one live entity's name or alias extends it, and the short form
-    /// keeps a word of that name its spellings write as a name.
-    Unique(EntityId),
+    /// keeps a word of that name its spellings write as a name. `share` is
+    /// how much of the closest spelling it extends the short form keeps.
+    Unique { entity: EntityId, share: NameShare },
     /// The entities it may name, in ascending id order: several extend it,
     /// or the one that does keeps only words its spellings write as common
     /// words ("warehouse" of "warehouse B"). The short form names none of them
     /// on its own.
     Candidates(Vec<EntityId>),
+}
+
+/// How much of a spelling a short form keeps: `kept` of the spelling's
+/// `of` words, where `0 < kept < of`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameShare {
+    kept: usize,
+    of: usize,
+}
+
+impl NameShare {
+    /// The share of `of` words a short form of `kept` words keeps; `None`
+    /// unless `0 < kept < of`.
+    #[must_use]
+    pub fn new(kept: usize, of: usize) -> Option<Self> {
+        (kept > 0 && kept < of).then_some(Self { kept, of })
+    }
+
+    /// The kept share as a fraction in `(0, 1)`.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn fraction(self) -> f32 {
+        self.kept as f32 / self.of as f32
+    }
+
+    /// The larger of two shares.
+    #[must_use]
+    pub fn max(self, other: Self) -> Self {
+        if self.kept * other.of >= other.kept * self.of {
+            self
+        } else {
+            other
+        }
+    }
 }
 
 /// The most entities a short form lists as candidates.
@@ -1729,9 +1764,9 @@ pub fn entity_resolve_short_form(
     if tokens.is_empty() {
         return Ok(ShortFormMatch::None);
     }
-    // The folded words a spelling writes as common words, when the spelling
-    // extends the surface.
-    let extends = |spelling: &str| -> Option<HashSet<String>> {
+    // The folded words a spelling writes as common words and the share of
+    // the spelling the surface keeps, when the spelling extends the surface.
+    let extends = |spelling: &str| -> Option<(HashSet<String>, NameShare)> {
         let mut theirs = HashSet::new();
         let mut common = HashSet::new();
         for word in spelling.split_whitespace() {
@@ -1743,15 +1778,17 @@ pub fn entity_resolve_short_form(
                 theirs.insert(token.to_owned());
             }
         }
-        (tokens.len() < theirs.len() && tokens.iter().all(|token| theirs.contains(*token)))
-            .then_some(common)
+        if !tokens.iter().all(|token| theirs.contains(*token)) {
+            return None;
+        }
+        NameShare::new(tokens.len(), theirs.len()).map(|share| (common, share))
     };
     let type_ids = match entity_type {
         Some(id) => vec![id.raw()],
         None => indexed_type_ids(rtxn)?,
     };
     let mut scanned = HashSet::new();
-    let mut matched = std::collections::BTreeSet::new();
+    let mut matched = std::collections::BTreeMap::<EntityId, NameShare>::new();
     let mut named = std::collections::BTreeSet::new();
     for tid in type_ids {
         for candidate in candidates_for_query(rtxn, scope, EntityTypeId::from(tid), &normalized)? {
@@ -1761,23 +1798,32 @@ pub fn entity_resolve_short_form(
             let Some(entity) = entity_get(rtxn, keys, candidate)? else {
                 continue;
             };
-            let mut common: Option<HashSet<String>> = None;
+            let mut common: Option<(HashSet<String>, NameShare)> = None;
             for spelling in entity
                 .canonical_name
                 .as_deref()
                 .into_iter()
                 .chain(entity.aliases.iter().map(String::as_str))
             {
-                if let Some(words) = extends(spelling) {
-                    common.get_or_insert_with(HashSet::new).extend(words);
+                if let Some((words, share)) = extends(spelling) {
+                    match common.as_mut() {
+                        Some((all, best)) => {
+                            all.extend(words);
+                            *best = best.max(share);
+                        }
+                        None => common = Some((words, share)),
+                    }
                 }
             }
-            let Some(common) = common else {
+            let Some((common, share)) = common else {
                 continue;
             };
             match resolve_survivor(rtxn, keys, candidate) {
                 Ok(survivor) => {
-                    matched.insert(survivor);
+                    matched
+                        .entry(survivor)
+                        .and_modify(|best| *best = best.max(share))
+                        .or_insert(share);
                     if tokens.iter().any(|token| !common.contains(*token)) {
                         named.insert(survivor);
                     }
@@ -1789,10 +1835,13 @@ pub fn entity_resolve_short_form(
     }
     Ok(match matched.len() {
         0 => ShortFormMatch::None,
-        1 if named.len() == 1 => ShortFormMatch::Unique(*matched.first().expect("one match")),
+        1 if named.len() == 1 => {
+            let (entity, share) = matched.pop_first().expect("one match");
+            ShortFormMatch::Unique { entity, share }
+        }
         _ => ShortFormMatch::Candidates(
             matched
-                .into_iter()
+                .into_keys()
                 .take(SHORT_FORM_CANDIDATES_MAX)
                 .collect(),
         ),

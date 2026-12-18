@@ -3696,8 +3696,7 @@ fn apply_prepared_assertion_set(
             )
             .with_assertion_qualification(qualification);
             relation.open_label = open_label;
-            (relation.valid_from_unix_nanos, relation.valid_to_unix_nanos) =
-                (validity.from, validity.to);
+            (relation.valid_from_unix_nanos, relation.valid_to_unix_nanos) = validity.edge_window();
             if source_claims
                 .as_ref()
                 .is_some_and(|claims| !claims.restates(&relation))
@@ -3808,7 +3807,8 @@ fn apply_prepared_assertion_set(
 
 /// When one projected fact holds and happened. Its statement and every edge
 /// it projects carry this one validity, so a relation reads the same time as
-/// the statement of the assertion that projected it.
+/// the statement of the assertion that projected it; only an intended or
+/// scheduled event's edges add the time it comes to pass.
 ///
 /// - A standing claim — a state, or a stated property value whatever its
 ///   kind — holds from one start ([`standing_valid_from`]). A state's
@@ -3818,21 +3818,43 @@ fn apply_prepared_assertion_set(
 ///   replaces it.
 /// - An event happened at its resolved start and is no standing claim, so it
 ///   has no validity ("Mia moved to Quito last month" → event_at only).
+/// - An intended or scheduled event comes to pass at its resolved start: its
+///   statement stays an event, and the edges it projects hold from that start
+///   ("the standup moves to room 4 on Monday" → edges valid from Monday). One
+///   with no resolved start projects edges with no validity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FactValidity {
     from: Option<u64>,
     to: Option<u64>,
     event_at: Option<u64>,
+    /// The resolved start of an intended or scheduled event.
+    comes_to_pass_at: Option<u64>,
 }
 
 impl FactValidity {
-    /// An event happened at its resolved start and holds no window.
-    fn event((start, end): (Option<u64>, Option<u64>)) -> Self {
+    /// An event happened at its resolved start and holds no window; an
+    /// intended or scheduled one comes to pass at that start.
+    fn event(
+        modality: brain_core::nodes::Modality,
+        (start, end): (Option<u64>, Option<u64>),
+    ) -> Self {
+        let event_at = end.and(start);
+        let planned = matches!(
+            modality,
+            brain_core::nodes::Modality::Intended | brain_core::nodes::Modality::Scheduled
+        );
         Self {
             from: None,
             to: None,
-            event_at: end.and(start),
+            event_at,
+            comes_to_pass_at: event_at.filter(|_| planned),
         }
+    }
+
+    /// The window the fact's edges hold over: the claim's own window, else
+    /// from the time an intended or scheduled event comes to pass.
+    fn edge_window(self) -> (Option<u64>, Option<u64>) {
+        (self.from.or(self.comes_to_pass_at), self.to)
     }
 
     /// A standing claim holds from [`standing_valid_from`] and ends where its
@@ -3868,6 +3890,7 @@ impl FactValidity {
             from: standing_valid_from(cited, reference),
             to: end.filter(|_| states_end && (!property || !bounding)),
             event_at: None,
+            comes_to_pass_at: None,
         }
     }
 
@@ -3885,13 +3908,14 @@ impl FactValidity {
     ) -> Self {
         let property = states_open_property(assertion);
         if !property && assertion.kind() == AssertionKind::Event {
-            return Self::event(instant_bounds(resolved_time));
+            return Self::event(assertion.modality(), instant_bounds(resolved_time));
         }
         if statement.is_some_and(|statement| value_is_cited_time(assertion, &statement.object)) {
             return Self {
                 from: dated_starts.of_subject(assertion).or(reference),
                 to: None,
                 event_at: None,
+                comes_to_pass_at: None,
             };
         }
         Self::standing(

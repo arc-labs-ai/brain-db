@@ -537,6 +537,12 @@ pub struct StatementView {
     pub subject_pending_audit_id: WireUuid,
     pub predicate: String,
     pub object: StatementObjectWire,
+    /// The entity subject's name and kind, read in the snapshot that read
+    /// the claim; empty for a pending or memory subject.
+    pub subject_caption: crate::ops::relation::EntityCaptionWire,
+    /// The entity object's name and kind, read in the snapshot that read the
+    /// claim; empty for an object that is not an entity.
+    pub object_caption: crate::ops::relation::EntityCaptionWire,
     /// Whether the claim affirms its object (`positive`) or denies it
     /// (`negative`): a denied value is one the subject does not hold.
     #[serde(with = "crate::ops::assertion_read::PolarityCodec")]
@@ -791,9 +797,9 @@ pub const fn polarity_from_wire(polarity: brain_core::nodes::Polarity) -> brain_
 }
 
 impl StatementView {
-    /// Build a wire view from a brain-core `Statement`. The handler
-    /// resolves `predicate_qname` via the registry (string form
-    /// `"namespace:name"`).
+    /// Build a wire view from a brain-core `Statement` with uncaptioned
+    /// endpoints. The handler resolves `predicate_qname` via the registry
+    /// (string form `"namespace:name"`).
     #[must_use]
     pub fn from_statement(s: &Statement, predicate_qname: String) -> Self {
         // `flags` bit 0 = pending subject, bit 1 = memory subject; neither
@@ -813,6 +819,8 @@ impl StatementView {
             subject_pending_audit_id,
             predicate: predicate_qname,
             object: statement_object_to_wire(&s.object),
+            subject_caption: crate::ops::relation::EntityCaptionWire::default(),
+            object_caption: crate::ops::relation::EntityCaptionWire::default(),
             polarity: polarity_to_wire(s.polarity),
             confidence: s.confidence,
             evidence: evidence_ref_to_wire(&s.evidence),
@@ -835,6 +843,20 @@ impl StatementView {
             flags,
             is_stateful: s.is_stateful,
             state: ClaimStateWire::from(s.currency),
+        }
+    }
+
+    /// This view with its entity subject and entity object captioned.
+    #[must_use]
+    pub fn with_captions(
+        self,
+        subject_caption: crate::ops::relation::EntityCaptionWire,
+        object_caption: crate::ops::relation::EntityCaptionWire,
+    ) -> Self {
+        Self {
+            subject_caption,
+            object_caption,
+            ..self
         }
     }
 

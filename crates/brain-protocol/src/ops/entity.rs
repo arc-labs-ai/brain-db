@@ -233,6 +233,7 @@ mod tests {
                 } else {
                     [0; 16]
                 },
+                short_form: false,
             }));
         }
     }
@@ -401,6 +402,11 @@ pub struct EntityResolveResponse {
     /// `[0; 16]` unless an ambiguity audit was written.
     #[serde(with = "serde_bytes")]
     pub audit_id: WireUuid,
+    /// `true` when the candidate matched as a short form: its words are a
+    /// strict subset of a name or alias ("Acme" of "Acme Corp"). A short form
+    /// reports confidence `0.9` times the share of the name's words it keeps,
+    /// below every exact name or alias match.
+    pub short_form: bool,
 }
 
 /// One entity in an `ENTITY_LIST` response batch.
