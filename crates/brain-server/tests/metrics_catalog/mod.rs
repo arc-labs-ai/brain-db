@@ -677,7 +677,12 @@ fn catalog_resolves_known_families() {
             MetricKind::Gauge,
             &["shard"][..],
         ),
-        ("brain_hnsw_node_count", MetricKind::Gauge, &["shard"][..]),
+        (
+            "brain_space_footprint_bytes",
+            MetricKind::Gauge,
+            &["shard", "structure"][..],
+        ),
+        ("brain_space_memories", MetricKind::Gauge, &["shard"][..]),
         (
             "brain_writer_submit_total",
             MetricKind::Counter,

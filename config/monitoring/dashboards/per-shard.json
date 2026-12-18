@@ -42,12 +42,12 @@
     },
     {
       "id": 4,
-      "title": "HNSW Node Count by Shard",
+      "title": "Resident Memories by Shard",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (shard) (brain_hnsw_node_count)", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+        { "expr": "sum by (shard) (brain_space_memories)", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {

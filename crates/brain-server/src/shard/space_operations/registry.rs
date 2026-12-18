@@ -62,6 +62,7 @@ pub use hints::{HintObservation, SpaceWorkHints};
 use metrics::ReadAcquisition;
 pub use metrics::{
     RegistryMetrics, RegistryReport, RegistrySample, ReportPhase, RetireOutcome, SlotCensus,
+    SpaceFootprint,
 };
 #[cfg(feature = "wal-crash-test-hooks")]
 pub use open::fixtures;
@@ -1060,6 +1061,11 @@ impl<J: LaneWork> SpaceRegistry<J> {
         let mut census = SlotCensus::default();
         for slot in self.slots.lock().values() {
             census.count(slot.phase(), slot.lane().load());
+            if let Some(footprint) =
+                slot.inspect_published(|read| SpaceFootprint::of(read.vectors().footprint()))
+            {
+                census.resident(footprint);
+            }
         }
         census.repair_records(self.faults.lock().len() as u64);
         census.reserve(self.residency.lock().reserved().cache_bytes());
@@ -1312,6 +1318,13 @@ impl<J: LaneWork> SpaceRegistry<J> {
                 Err(error) => return Err(OpenFailure::Refused(ledger_refusal(error))),
             }
         }
+    }
+
+    /// Evict one idle, unreferenced slot chosen by CLOCK, as a full shard
+    /// does to open another space.
+    #[cfg(test)]
+    pub fn evict_idle(&self) -> bool {
+        self.evict_one()
     }
 
     /// Evict one idle, unreferenced slot chosen by CLOCK: withdraw its read

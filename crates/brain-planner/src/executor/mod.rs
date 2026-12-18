@@ -60,8 +60,8 @@ pub use resident_space_vectors::{
     with_vector_snapshot, EntityHits, HypeAdmission, HypeHit, HypeRow, MemoryChange,
     MemoryRevision, ResidentHypeVectors, ResidentSpaceVectors, ResidentStatementVectors,
     SpaceVectorSnapshot, SpaceVectorsError, StatementSetState, StatementVectorAdmission,
-    StatementVectorHits, StatementVectorRow, StatementWarmStep, WarmState, WarmStep, WarmVector,
-    WARM_ROWS_PER_STEP,
+    StatementVectorHits, StatementVectorRow, StatementWarmStep, VectorFootprint, WarmState,
+    WarmStep, WarmVector, WARM_ROWS_PER_STEP,
 };
 pub use resident_statement_vector_scorer::{statement_vector_cue, ResidentStatementVectorScorer};
 pub use result::{

@@ -221,6 +221,12 @@ impl<K: SlotKind> SpaceSlot<K> {
         published
     }
 
+    /// `inspect` of the published read when the slot is ready, without
+    /// taking any lock or marking the slot used.
+    pub fn inspect_published<T>(&self, inspect: impl FnOnce(&K::Published) -> T) -> Option<T> {
+        self.published.load().as_deref().map(inspect)
+    }
+
     pub fn phase(&self) -> SlotPhase {
         self.state.lock().phase()
     }

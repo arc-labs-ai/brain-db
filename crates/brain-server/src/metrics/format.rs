@@ -62,7 +62,6 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_process_uptime(&mut s, snap.started_at, snap.started_at_unix_secs);
     emit_process_resource(&mut s);
     emit_worker_counters(&mut s, snap.shards).await;
-    emit_hnsw_counts(&mut s, snap.shards).await;
     emit_storage_gauges(&mut s, snap.shards).await;
     emit_extraction_queue_gauges(&mut s, snap.shards).await;
     emit_space_registry_metrics(&mut s, snap.shards).await;
@@ -619,60 +618,9 @@ async fn emit_worker_counters(out: &mut String, shards: &[ShardHandle]) {
     }
 }
 
-/// HNSW basic counters (node_count, tombstone_count,
-/// tombstone_ratio). Sampled per-shard via
-/// `ShardHandle::hnsw_snapshot`. The richer families
-/// (search_visits, recall_estimate, rebuild_*) stay deferred.
-async fn emit_hnsw_counts(out: &mut String, shards: &[ShardHandle]) {
-    emit_header(
-        out,
-        "brain_hnsw_node_count",
-        "Active HNSW node count.",
-        "gauge",
-    );
-    emit_header(
-        out,
-        "brain_hnsw_tombstone_count",
-        "Tombstoned HNSW node count.",
-        "gauge",
-    );
-    emit_header(
-        out,
-        "brain_hnsw_tombstone_ratio",
-        "Tombstoned / active+tombstoned ratio (0..1).",
-        "gauge",
-    );
-    for shard in shards.iter() {
-        let shard_id = shard.shard_id();
-        match shard.hnsw_snapshot().await {
-            Ok(c) => {
-                let _ = writeln!(
-                    out,
-                    "brain_hnsw_node_count{{shard=\"{shard_id}\"}} {}",
-                    c.node_count
-                );
-                let _ = writeln!(
-                    out,
-                    "brain_hnsw_tombstone_count{{shard=\"{shard_id}\"}} {}",
-                    c.tombstone_count
-                );
-                let _ = writeln!(
-                    out,
-                    "brain_hnsw_tombstone_ratio{{shard=\"{shard_id}\"}} {}",
-                    c.tombstone_ratio()
-                );
-            }
-            Err(e) => {
-                warn!(shard_id, error = %e, "hnsw_snapshot failed");
-            }
-        }
-    }
-}
-
 /// Per-shard storage-footprint gauges. Sampled per-shard via
 /// [`ShardHandle::storage_stats`], which stats the WAL directory and
-/// `metadata.redb` and reads the live arena occupancy. Operators watch
-/// these for "approaching capacity".
+/// `metadata.redb`. Operators watch these for "approaching capacity".
 async fn emit_storage_gauges(out: &mut String, shards: &[ShardHandle]) {
     emit_header(
         out,
@@ -690,30 +638,6 @@ async fn emit_storage_gauges(out: &mut String, shards: &[ShardHandle]) {
         out,
         "brain_metadata_size_bytes",
         "Byte size of the shard's metadata.redb file.",
-        "gauge",
-    );
-    emit_header(
-        out,
-        "brain_arena_capacity_bytes",
-        "Addressable arena capacity in bytes.",
-        "gauge",
-    );
-    emit_header(
-        out,
-        "brain_arena_used_bytes",
-        "Bytes backing allocated arena slots (occupied + tombstoned).",
-        "gauge",
-    );
-    emit_header(
-        out,
-        "brain_arena_slots_used",
-        "Allocated arena slots (occupied + tombstoned).",
-        "gauge",
-    );
-    emit_header(
-        out,
-        "brain_arena_slots_free",
-        "Reclaimed arena slots on the free list, ready to reuse.",
         "gauge",
     );
     for shard in shards.iter() {
@@ -734,26 +658,6 @@ async fn emit_storage_gauges(out: &mut String, shards: &[ShardHandle]) {
                     out,
                     "brain_metadata_size_bytes{{shard=\"{shard_id}\"}} {}",
                     st.metadata_size_bytes
-                );
-                let _ = writeln!(
-                    out,
-                    "brain_arena_capacity_bytes{{shard=\"{shard_id}\"}} {}",
-                    st.arena_capacity_bytes
-                );
-                let _ = writeln!(
-                    out,
-                    "brain_arena_used_bytes{{shard=\"{shard_id}\"}} {}",
-                    st.arena_used_bytes
-                );
-                let _ = writeln!(
-                    out,
-                    "brain_arena_slots_used{{shard=\"{shard_id}\"}} {}",
-                    st.arena_slots_used
-                );
-                let _ = writeln!(
-                    out,
-                    "brain_arena_slots_free{{shard=\"{shard_id}\"}} {}",
-                    st.arena_slots_free
                 );
             }
             Err(e) => {
@@ -863,6 +767,49 @@ fn render_space_registry_metrics(
             out,
             "brain_space_resident_reserved_bytes{{shard=\"{shard_id}\"}} {}",
             sample.reserved_bytes()
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_footprint_bytes",
+        "Heap bytes the resident spaces' published structures hold, by structure.",
+        "gauge",
+    );
+    for (shard_id, sample) in samples {
+        for (structure, bytes) in sample.footprint().bytes() {
+            let _ = writeln!(
+                out,
+                "brain_space_footprint_bytes{{shard=\"{shard_id}\",structure=\"{structure}\"}} {bytes}"
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_space_memories",
+        "Active memories the resident spaces' warm memory indexes hold.",
+        "gauge",
+    );
+    for (shard_id, sample) in samples {
+        let _ = writeln!(
+            out,
+            "brain_space_memories{{shard=\"{shard_id}\"}} {}",
+            sample.footprint().memories()
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_memories_unmeasured_spaces",
+        "Resident spaces whose memory index is not warm, so their memories are not counted.",
+        "gauge",
+    );
+    for (shard_id, sample) in samples {
+        let _ = writeln!(
+            out,
+            "brain_space_memories_unmeasured_spaces{{shard=\"{shard_id}\"}} {}",
+            sample.footprint().unmeasured_spaces()
         );
     }
 

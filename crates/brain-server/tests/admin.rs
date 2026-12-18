@@ -600,26 +600,6 @@ async fn metrics_emits_build_info_and_up() {
     server.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn metrics_emits_hnsw_counts() {
-    let server = start_admin_with_shards(1).await;
-    let (code, body) = http_get(server.admin_addr, "/metrics").await;
-    assert_eq!(code, 200);
-    assert!(
-        body.contains("brain_hnsw_node_count{shard=\"0\"}"),
-        "missing brain_hnsw_node_count; body:\n{body}"
-    );
-    assert!(
-        body.contains("brain_hnsw_tombstone_count{shard=\"0\"}"),
-        "missing brain_hnsw_tombstone_count"
-    );
-    assert!(
-        body.contains("brain_hnsw_tombstone_ratio{shard=\"0\"}"),
-        "missing brain_hnsw_tombstone_ratio"
-    );
-    server.stop().await;
-}
-
 /// Every space registry family reaches a real scrape, once per shard, with
 /// every state, cause and outcome and no per-space label.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -651,8 +631,20 @@ async fn metrics_emits_space_registry_series() {
             "brain_space_retirements_total{{shard=\"0\",outcome=\"{outcome}\"}} 0"
         ));
     }
+    for structure in [
+        "memory_vectors",
+        "entity_vectors",
+        "statement_vectors",
+        "hype_vectors",
+    ] {
+        expected.push(format!(
+            "brain_space_footprint_bytes{{shard=\"0\",structure=\"{structure}\"}} 0"
+        ));
+    }
     for family in [
         "brain_space_resident_reserved_bytes",
+        "brain_space_memories",
+        "brain_space_memories_unmeasured_spaces",
         "brain_space_write_queue_depth_max",
         "brain_space_cold_opens_total",
         "brain_space_evictions_total",
