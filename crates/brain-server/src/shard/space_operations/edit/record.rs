@@ -85,6 +85,8 @@ pub enum EditRecordError {
     Bool(u8),
     #[error("edit record text is not UTF-8")]
     Text,
+    #[error("edit record time value is no stated time")]
+    Time,
     #[error("edit record holds {0} items, more than one count byte names")]
     TooMany(usize),
     #[error("edit record sealed part names key {0}, neither subject nor space")]
@@ -461,6 +463,10 @@ fn put_object(out: &mut Vec<u8>, object: &StatementObject) {
                     out.push(5);
                     put_bytes(out, bytes);
                 }
+                StatementValue::Time(time) => {
+                    out.push(6);
+                    put_bytes(out, time.as_str().as_bytes());
+                }
             }
         }
         StatementObject::Memory(id) => {
@@ -664,6 +670,9 @@ impl<'a> Reader<'a> {
                 }),
                 4 => StatementValue::UnixNanos(self.u64()?),
                 5 => StatementValue::Blob(self.bytes()?),
+                6 => StatementValue::Time(
+                    brain_core::StatedTime::parse(&self.text()?).ok_or(EditRecordError::Time)?,
+                ),
                 other => return Err(EditRecordError::ValueTag(other)),
             }),
             2 => StatementObject::Memory(MemoryId::from_be_bytes(self.a16()?)),
@@ -789,6 +798,9 @@ mod tests {
             StatementObject::Value(StatementValue::Bool(true)),
             StatementObject::Value(StatementValue::UnixNanos(17)),
             StatementObject::Value(StatementValue::Blob(vec![0, 1, 2])),
+            StatementObject::Value(StatementValue::Time(
+                brain_core::StatedTime::parse("T09:30").unwrap(),
+            )),
             StatementObject::Memory(MemoryId::pack(NAMESPACE, 3, 1)),
             StatementObject::Statement(id(0x31)),
         ];

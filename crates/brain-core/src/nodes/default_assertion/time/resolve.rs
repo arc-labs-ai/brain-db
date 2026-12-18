@@ -468,6 +468,13 @@ fn fixed_zone(zone: &Zone) -> Option<ZoneOffset> {
     }
 }
 
+/// Whether `value` is a time this layer reads: an EDTF date, date and time,
+/// month, year or period, or an ISO 8601 time of day.
+#[must_use]
+pub fn is_time_value(value: &str) -> bool {
+    parse_value(value).is_ok()
+}
+
 fn parse_value(value: &str) -> Result<DateValue, AssertionTimeError> {
     if value.len() > MAX_SLOT_SPAN_BYTES {
         return Err(AssertionTimeError::Value);

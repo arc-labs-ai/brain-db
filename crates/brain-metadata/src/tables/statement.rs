@@ -26,7 +26,7 @@ use brain_core::{
     StatementId, StatementKind,
 };
 use brain_core::{
-    EvidenceEntry, EvidenceRef, Statement, StatementObject, StatementValue, SubjectRef,
+    EvidenceEntry, EvidenceRef, StatedTime, Statement, StatementObject, StatementValue, SubjectRef,
     INLINE_EVIDENCE_CAP,
 };
 use redb::{
@@ -766,7 +766,8 @@ impl StatementCitation {
 /// without a full deserialize when only the discriminant matters.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 struct StatementValueBlob {
-    /// `1=Text / 2=Integer / 3=Float / 4=Bool / 5=UnixNanos / 6=Blob`.
+    /// `1=Text / 2=Integer / 3=Float / 4=Bool / 5=UnixNanos / 6=Blob /
+    /// 7=Time` (a stated time, its single form in `text`).
     discriminant: u8,
     text: String,
     integer: i64,
@@ -812,6 +813,10 @@ impl StatementValueBlob {
                 out.discriminant = 6;
                 out.blob = b.clone();
             }
+            StatementValue::Time(time) => {
+                out.discriminant = 7;
+                out.text = time.as_str().to_owned();
+            }
         }
         out
     }
@@ -824,6 +829,7 @@ impl StatementValueBlob {
             4 => StatementValue::Bool(self.boolean != 0),
             5 => StatementValue::UnixNanos(self.unix_nanos),
             6 => StatementValue::Blob(self.blob.clone()),
+            7 => StatementValue::Time(StatedTime::parse(&self.text)?),
             _ => return None,
         })
     }
@@ -976,6 +982,9 @@ pub struct StatementMetadata {
     pub valid_to_unix_nanos: Option<u64>,
     /// Required for Event kind; `None` otherwise.
     pub event_at_unix_nanos: Option<u64>,
+    /// The event's time as its source states it, in its single
+    /// [`StatedTime`] form; Event kind only.
+    pub event_time: Option<String>,
     pub superseded_by_bytes: Option<[u8; 16]>,
     pub supersedes_bytes: Option<[u8; 16]>,
     /// Inline evidence list, bounded at `INLINE_EVIDENCE_CAP = 8`
@@ -1364,6 +1373,7 @@ pub fn metadata_from_statement(s: &Statement, scope: RowScope) -> StatementMetad
         valid_from_unix_nanos: s.valid_from_unix_nanos,
         valid_to_unix_nanos: s.valid_to_unix_nanos,
         event_at_unix_nanos: s.event_at_unix_nanos,
+        event_time: s.event_time.as_ref().map(|time| time.as_str().to_owned()),
         superseded_by_bytes: s.superseded_by.map(StatementId::to_bytes),
         supersedes_bytes: s.supersedes.map(StatementId::to_bytes),
         evidence_inline,
@@ -1438,6 +1448,10 @@ pub fn statement_from_metadata(m: &StatementMetadata) -> Option<Statement> {
         valid_from_unix_nanos: m.valid_from_unix_nanos,
         valid_to_unix_nanos: m.valid_to_unix_nanos,
         event_at_unix_nanos: m.event_at_unix_nanos,
+        event_time: match &m.event_time {
+            Some(time) => Some(StatedTime::parse(time)?),
+            None => None,
+        },
         version: m.version,
         superseded_by: m.superseded_by_bytes.map(StatementId::from),
         supersedes: m.supersedes_bytes.map(StatementId::from),

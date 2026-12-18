@@ -1623,6 +1623,11 @@ fn claim_request_digest(request: &StatementCreateRequest, writer: &ClaimWriter) 
                 hasher.update(&(bytes.len() as u32).to_le_bytes());
                 hasher.update(bytes);
             }
+            StatementValueWire::Time(time) => {
+                hasher.update(b"D");
+                hasher.update(&(time.as_str().len() as u32).to_le_bytes());
+                hasher.update(time.as_str().as_bytes());
+            }
         },
     }
     hasher.update(&request.confidence.to_le_bytes());

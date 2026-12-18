@@ -894,6 +894,7 @@ mod tests {
                 statement_id: sample_uuid(11),
                 object_label: "just deploy".into(),
                 object_entity_id: None,
+                object_value: None,
                 state: ClaimStateWire::Current,
                 polarity: brain_core::nodes::Polarity::Positive,
                 tier: 2,

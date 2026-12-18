@@ -1076,3 +1076,54 @@ fn an_actual_or_undated_event_holds_no_window() {
     );
     assert_eq!(undated.valid_from_unix_nanos, None);
 }
+
+/// An event's statement keeps the time its source states for it, typed: a
+/// dated time also places it on the timeline, and a clock time stated with no
+/// date keeps no day, in an incident log, a shipping record and a clinic
+/// diary alike.
+#[test]
+fn an_event_keeps_the_time_its_source_states_and_is_dated_only_by_a_date() {
+    use brain_core::nodes::Modality;
+    for (text, surface, names, stated, event_at) in [
+        (
+            "At T10:05 Payments API returned errors.",
+            "returned",
+            [("Payments API", "thing"), ("errors", "thing")],
+            "T10:05",
+            None,
+        ),
+        (
+            "On 2026-12-21 Shipment 88 departs Rotterdam.",
+            "departs",
+            [("Shipment 88", "thing"), ("Rotterdam", "place")],
+            "2026-12-21",
+            Some(nanos("2026-12-21")),
+        ),
+        (
+            "On 2026-03-03 Ravi Kumar started Metformin.",
+            "started",
+            [("Ravi Kumar", "individual"), ("Metformin", "thing")],
+            "2026-03-03",
+            Some(nanos("2026-03-03")),
+        ),
+    ] {
+        let (_dir, db, first) = fixture();
+        let schema = vocabulary(&db);
+        let mut input =
+            FixtureExtraction::new(&schema, text, &names).with_modality(Modality::Actual);
+        let values: Vec<&str> = names.iter().map(|(name, _)| *name).collect();
+        input.candidate_with_timestamp(AssertionKind::Event, surface, &values, Some(stated));
+        input.publish(&db, first, 10);
+        let events: Vec<Statement> = statements(&db)
+            .into_iter()
+            .filter(|statement| statement.kind == StatementKind::Event)
+            .collect();
+        assert_eq!(events.len(), 1, "{text}");
+        assert_eq!(
+            events[0].event_time,
+            brain_core::StatedTime::parse(stated),
+            "{text}"
+        );
+        assert_eq!(events[0].event_at_unix_nanos, event_at, "{text}");
+    }
+}

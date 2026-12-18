@@ -923,39 +923,48 @@ fn a_finer_incoming_claim_supersedes_the_coarser_one_on_record() {
 // §6a — interval containment, and why the rung has no input for it.
 // ---------------------------------------------------------------------------
 
-/// A statement's object can never express an interval, so interval
-/// containment has nothing to compare.
+/// Only a stated period carries two bounds, and resolution compares it by its
+/// single form, never by containment.
 ///
 /// §6a: "a statement's object carries a point (text, integer, float, bool, an
 /// instant, or opaque bytes) and **never an interval**, so there is nothing
-/// for a point to be inside and the rung has no input." This test is the
-/// precondition made mechanical: the match is exhaustive over
-/// `StatementValue`, so a range-valued variant added to the wire type fails
-/// to compile here and the gap stops being invisible.
+/// for a point to be inside and the rung has no input." A stated time may name
+/// a period (an outage "10:05 to 10:19" → `T10:05/T10:19`); it is the one value
+/// with two bounds, and it matches only the same period. The match is
+/// exhaustive over `StatementValue`, so another range-valued variant fails to
+/// compile here and the gap stays visible.
 #[test]
-fn no_statement_value_can_express_a_range() {
-    use brain_core::StatementValue as V;
-    for v in [
-        V::Text("2019".into()),
-        V::Integer(2019),
-        V::Float(2019.0),
-        V::Bool(true),
-        V::UnixNanos(T0),
-        V::Blob(vec![1, 2, 3]),
+fn only_a_stated_period_has_two_bounds_and_it_matches_only_itself() {
+    use brain_core::{StatedTime, StatementValue as V};
+    let time = |value: &str| V::Time(StatedTime::parse(value).unwrap());
+    for (v, two_bounds) in [
+        (V::Text("2019".into()), false),
+        (V::Integer(2019), false),
+        (V::Float(2019.0), false),
+        (V::Bool(true), false),
+        (V::UnixNanos(T0), false),
+        (V::Blob(vec![1, 2, 3]), false),
+        (time("T09:30"), false),
+        (time("2026-12-21"), false),
+        (time("T10:05/T10:19"), true),
     ] {
-        // Exhaustive on purpose. Every arm is a POINT; none carries a second
-        // bound, which is the whole of §6a's argument for withholding the
-        // rung.
-        let is_a_point = match v {
+        let bounded = match &v {
             V::Text(_)
             | V::Integer(_)
             | V::Float(_)
             | V::Bool(_)
             | V::UnixNanos(_)
-            | V::Blob(_) => true,
+            | V::Blob(_) => false,
+            V::Time(stated) => stated.is_period(),
         };
-        assert!(is_a_point);
+        assert_eq!(bounded, two_bounds, "{v:?}");
     }
+    let outage = time("T10:05/T10:19");
+    assert!(outage.matches(&time("T10:05/T10:19")));
+    assert!(
+        !time("T10:00/T11:00").matches(&outage),
+        "containment is no match"
+    );
 }
 
 /// Containment answers "no refinement" at every boundary a range comparison

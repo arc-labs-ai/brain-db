@@ -3,8 +3,8 @@
 //! from the same generation.
 
 use brain_core::{
-    EntityId, MemoryId, RequestId, SpaceId, StatementId, StatementKind, StatementObject,
-    StatementValue, TrustTier,
+    EntityId, MemoryId, RequestId, SpaceId, StatedTime, StatementId, StatementKind,
+    StatementObject, StatementValue, TrustTier,
 };
 use uuid::Uuid;
 
@@ -289,6 +289,7 @@ impl SpaceClaimPayload {
             ) => 10,
             StatementObject::Value(StatementValue::Bool(_)) => 3,
             StatementObject::Value(StatementValue::Blob(b)) => 2 + 4 + b.len(),
+            StatementObject::Value(StatementValue::Time(t)) => 2 + 4 + t.as_str().len(),
         }
     }
     #[must_use]
@@ -452,6 +453,10 @@ fn encode_object(o: &mut Vec<u8>, v: &StatementObject) {
                     o.extend_from_slice(&(x.len() as u32).to_le_bytes());
                     o.extend_from_slice(x)
                 }
+                StatementValue::Time(x) => {
+                    o.push(6);
+                    put_string(o, x.as_str())
+                }
             }
         }
         StatementObject::Memory(x) => {
@@ -478,6 +483,9 @@ fn decode_object(r: &mut Reader<'_>) -> Result<StatementObject, SpaceClaimPayloa
             }),
             4 => StatementValue::UnixNanos(r.u64()?),
             5 => StatementValue::Blob(r.bytes()?),
+            6 => StatementValue::Time(
+                StatedTime::parse(&r.string()?).ok_or(SpaceClaimPayloadError::InvalidTime)?,
+            ),
             n => return Err(SpaceClaimPayloadError::UnknownValueTag(n)),
         }),
         2 => StatementObject::Memory(MemoryId::from_be_bytes(r.a16()?)),
@@ -586,6 +594,8 @@ pub enum SpaceClaimPayloadError {
     UnknownValueTag(u8),
     #[error("invalid boolean byte {0}")]
     InvalidBool(u8),
+    #[error("a time value is not a stated time")]
+    InvalidTime,
     #[error("invalid optional-field presence byte {0}")]
     InvalidPresence(u8),
     #[error("unknown trust tier byte {0}")]
@@ -671,6 +681,13 @@ mod tests {
             claim(
                 StatementKind::Attribute,
                 StatementObject::Value(StatementValue::Text("x".into())),
+                None,
+            ),
+            claim(
+                StatementKind::Fact,
+                StatementObject::Value(StatementValue::Time(
+                    StatedTime::parse("2026-12-21T10:00").unwrap(),
+                )),
                 None,
             ),
             claim(

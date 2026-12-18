@@ -6,7 +6,7 @@ use crate::nodes::ReferenceBasis;
 mod resolve;
 mod yearless;
 
-pub use resolve::{AssertionTimeBound, AssertionTimeBounds, AssertionTimeError};
+pub use resolve::{is_time_value, AssertionTimeBound, AssertionTimeBounds, AssertionTimeError};
 pub use yearless::{year_from_reference, YearSide};
 
 /// The time interval containing an event or during which a state holds.
