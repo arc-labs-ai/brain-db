@@ -2,7 +2,10 @@
 //!
 //! - **Supersedes.** A memory whose fact displaced an earlier memory's value
 //!   of the same `(subject, predicate)` cell, or whose relation superseded an
-//!   earlier memory's relation, `Supersedes` that memory. The edge runs from
+//!   earlier memory's relation, `Supersedes` that memory, and so does a
+//!   memory whose fact takes over the cell at a later start it schedules
+//!   ("from Monday the standup is at 10:00" after "the standup is at 9:30"):
+//!   the earlier value ends where the scheduled one starts. The edge runs from
 //!   the newer memory to the older one.
 //! - **Thread succession.** Two memories continue one thread when each states
 //!   an event of the same subject entity (whatever each event's action), when

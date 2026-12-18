@@ -4366,6 +4366,13 @@ fn record_cell_ending(
                 winners.first().copied(),
             );
         }
+        CellEnding::Scheduled { succeeds } => {
+            for &earlier in succeeds {
+                for evidenced in evidence(earlier)? {
+                    supersessions.record(memory, evidenced);
+                }
+            }
+        }
         CellEnding::Admitted | CellEnding::Folded { .. } | CellEnding::Contested { .. } => {}
     }
     Ok(())
