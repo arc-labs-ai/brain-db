@@ -1,8 +1,8 @@
 use brain_core::nodes::assertion::MAX_SLOT_SPAN_BYTES;
 use brain_core::nodes::assertion_derivation::{AdmissionDiagnosticKind, ComposeReason, FactField};
 use brain_core::nodes::{
-    year_from_reference, AssertionTime, AssertionTimeBound, AssertionTimeError, CreatedAt,
-    Modality, ReferenceTime, YearSide, Zone,
+    weekday_from_reference, year_from_reference, AssertionTime, AssertionTimeBound,
+    AssertionTimeError, CreatedAt, Modality, ReferenceTime, YearSide, Zone,
 };
 use brain_core::time::{Span, TimePoint, TimePrecision, ZoneOffset};
 use time::{Date, Month, PrimitiveDateTime, Time, UtcOffset};
@@ -17,7 +17,8 @@ use FactField::{Anchor, Precision};
 ///
 /// A time that fails validation never refuses the fact: it degrades to its cited text with
 /// an unknown value, and `note` names why. A date stated without a year takes its year from
-/// the reference time when the fact's modality picks a side.
+/// the reference time when the fact's modality picks a side, and a day named only by its
+/// weekday (`XXXX-WXX-D`) takes its date the same way.
 pub struct FactTime {
     value: AssertionTime,
     note: Option<TimeNote>,
@@ -55,9 +56,17 @@ impl FactTime {
         let (value, dated) = match (value, reference, YearSide::for_modality(modality)) {
             (Some(value), Some(reference), Some(side)) => {
                 let at = reference.at();
-                match year_from_reference(&value, at.value(), created_offset(at), side) {
-                    Some(dated) => (Some(dated), true),
-                    None => (Some(value), false),
+                // A day named by its weekday alone takes its date from the reference by
+                // the fact's modality, like a date stated without a year.
+                if let Some(day) =
+                    weekday_from_reference(&value, at.value(), created_offset(at), side)
+                {
+                    (Some(day), false)
+                } else {
+                    match year_from_reference(&value, at.value(), created_offset(at), side) {
+                        Some(dated) => (Some(dated), true),
+                        None => (Some(value), false),
+                    }
                 }
             }
             (value, _, _) => (value, false),

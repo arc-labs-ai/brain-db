@@ -1406,11 +1406,11 @@ Each stage uses that snapshot.
    value it rules out or replaces: it is kept with polarity `negative`, and
    one composed `positive` carries the repair `replaced_value_denied` at
    `facts[i].polarity` ("Give 5 ml instead of 10 ml" never stores 10 ml as
-   given). A day named only by its weekday resolves by the fact's modality: an
-   `actual` fact takes the latest such day before the day of `created_at` (that day
-   itself only when the text calls it today), an `intended` or `scheduled` fact the
-   next one after it ("was serviced on Friday", written on a Friday → the Friday
-   before). A fact whose value is itself a time (a scheduled time, a deadline,
+   given). A day named only by its weekday is composed as `XXXX-WXX-D` (ISO weekday)
+   and the database dates it by the fact's modality, as it does a yearless date: an
+   `actual` fact takes the latest such day before the reference day, a plan, rule or
+   forecast the next one after it — never the reference day itself ("was serviced on
+   Friday", written on a Friday → the Friday before). A fact whose value is itself a time (a scheduled time, a deadline,
    an opening hour) gives it in `value_time` (`{value, precision, quote}`,
    required and nullable), and `time` says when the fact holds: "starting
    Monday the pharmacy opens at 08:00" → `value_time` `T08:00`, `time` the

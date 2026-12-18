@@ -7,7 +7,7 @@ mod resolve;
 mod yearless;
 
 pub use resolve::{is_time_value, AssertionTimeBound, AssertionTimeBounds, AssertionTimeError};
-pub use yearless::{year_from_reference, YearSide};
+pub use yearless::{weekday_from_reference, year_from_reference, YearSide};
 
 /// The time interval containing an event or during which a state holds.
 ///

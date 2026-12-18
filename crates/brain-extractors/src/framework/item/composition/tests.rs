@@ -789,6 +789,49 @@ fn a_yearless_date_takes_its_year_from_the_reference_time_on_the_modality_side()
 }
 
 #[test]
+fn a_day_named_by_its_weekday_is_dated_from_the_reference_on_the_modality_side() {
+    // Reference: Thursday 2025-06-12T09:40Z. The reference day is never the named day.
+    for (text, quote, weekday, modality, expected) in [
+        (
+            "The pump was serviced on Thursday.",
+            "The pump was serviced on Thursday",
+            "XXXX-WXX-4",
+            "actual",
+            "2025-06-05",
+        ),
+        (
+            "Dr. Rao saw the patient on Monday.",
+            "Dr. Rao saw the patient on Monday",
+            "XXXX-WXX-1",
+            "actual",
+            "2025-06-09",
+        ),
+        (
+            "The truck is booked for Monday.",
+            "The truck is booked for Monday",
+            "XXXX-WXX-1",
+            "scheduled",
+            "2025-06-16",
+        ),
+    ] {
+        let row = timed_fact(
+            quote,
+            json!([]),
+            json!({"value": weekday, "precision": "day", "anchor": "weekday", "quote": null}),
+            modality,
+        );
+        let output = fixture(text, json!({"assertions": [row]}));
+        let time = time_of(&output, 0);
+        assert_eq!(time.value(), Some(expected), "{text}");
+        assert!(matches!(
+            time.resolve(|_| None).start(),
+            brain_core::nodes::AssertionTimeBound::Known(_)
+        ));
+        assert!(output.diagnostics().is_empty(), "{text}");
+    }
+}
+
+#[test]
 fn bad_optional_role_quotes_keep_the_fact_with_typed_downgrades() {
     for (quote, kind) in [
         ("Ana", AdmissionDiagnosticKind::SlotQuoteAmbiguous),

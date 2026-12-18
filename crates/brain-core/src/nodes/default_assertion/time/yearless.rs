@@ -4,6 +4,7 @@ use crate::time::{CivilDateTime, TimePoint, ZoneOffset};
 use super::resolve::civil_from_nanos;
 
 const SECOND: i128 = 1_000_000_000;
+const DAY: i128 = 86_400 * SECOND;
 /// The furthest a stated month and day may lie from the reference year, covering 29 February.
 const MAX_YEAR_STEPS: i32 = 8;
 
@@ -98,6 +99,42 @@ pub fn year_from_reference(
     None
 }
 
+/// Gives a day named only by its weekday (`XXXX-WXX-D`, `D` the ISO weekday: Monday 1 …
+/// Sunday 7) the date of its occurrence on `side` of the reference day, read in `offset` when
+/// one is known and in UTC otherwise. The reference day itself is never that occurrence: a
+/// day the source names by its weekday alone is not the day it was said in.
+///
+/// Returns `None` for any other value.
+///
+/// - Maintenance log "The pump was serviced on Friday", written Friday 2026-12-18, `actual` →
+///   `not_after` → `2026-12-11`.
+/// - Ward note "Physio is on Monday", written Thursday 2026-12-17, `scheduled` → `not_before` →
+///   `2026-12-21`.
+#[must_use]
+pub fn weekday_from_reference(
+    value: &str,
+    reference: TimePoint,
+    offset: Option<ZoneOffset>,
+    side: YearSide,
+) -> Option<Box<str>> {
+    let weekday = value.strip_prefix("XXXX-WXX-")?;
+    let weekday = (weekday.len() == 1)
+        .then(|| weekday.parse::<i64>().ok())
+        .flatten()
+        .filter(|day| (1..=7).contains(day))?;
+    let (year, month, day) = reference_date(reference, offset)?;
+    let midnight = CivilDateTime::new(year, month, day, 0, 0, 0, 0).ok()?;
+    let days = i64::try_from(midnight.utc_nanos().div_euclid(DAY)).ok()?;
+    // 1970-01-01 is a Thursday, ISO weekday 4.
+    let reference_weekday = (days + 3).rem_euclid(7) + 1;
+    let step = match side {
+        YearSide::NotAfter => -((reference_weekday - weekday - 1).rem_euclid(7) + 1),
+        YearSide::NotBefore => (weekday - reference_weekday - 1).rem_euclid(7) + 1,
+    };
+    let (year, month, day) = civil_from_nanos(i128::from(days + step) * DAY)?.date();
+    Some(format!("{year:04}-{month:02}-{day:02}").into_boxed_str())
+}
+
 fn two_digits(value: &str) -> Option<u8> {
     (value.len() == 2 && value.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| value.parse().ok())
@@ -110,6 +147,69 @@ fn reference_date(reference: TimePoint, offset: Option<ZoneOffset>) -> Option<(i
         TimePoint::Instant(nanos) => {
             let shift = i128::from(offset.map_or(0, ZoneOffset::seconds_east)) * SECOND;
             civil_from_nanos(nanos.checked_add(shift)?).map(CivilDateTime::date)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(day: &str) -> TimePoint {
+        let field = |range: std::ops::Range<usize>| day[range].parse::<u8>().unwrap();
+        let civil = CivilDateTime::new(
+            day[..4].parse().unwrap(),
+            field(5..7),
+            field(8..10),
+            15,
+            48,
+            0,
+            0,
+        )
+        .unwrap();
+        TimePoint::Instant(civil.utc_nanos())
+    }
+
+    #[test]
+    fn a_weekday_resolves_to_its_occurrence_before_or_after_the_day_it_was_said() {
+        // (written, named weekday, side, day): maintenance, clinical, logistics, legal.
+        for (written, weekday, side, expected) in [
+            // Friday 2026-12-18: "the pump was serviced on Friday" is last week's Friday.
+            ("2026-12-18", 5, YearSide::NotAfter, "2026-12-11"),
+            // Thursday 2026-12-17: "the patient fell on Tuesday".
+            ("2026-12-17", 2, YearSide::NotAfter, "2026-12-15"),
+            // Thursday: "the truck was unloaded on Thursday" is a week ago.
+            ("2026-12-17", 4, YearSide::NotAfter, "2026-12-10"),
+            // Thursday: "the hearing is on Monday" is the coming Monday.
+            ("2026-12-17", 1, YearSide::NotBefore, "2026-12-21"),
+            // Friday: "the audit is on Friday" is next week's Friday.
+            ("2026-12-18", 5, YearSide::NotBefore, "2026-12-25"),
+            // Wednesday 2026-12-30, across a year end: "delivery on Saturday".
+            ("2026-12-30", 6, YearSide::NotBefore, "2027-01-02"),
+        ] {
+            assert_eq!(
+                weekday_from_reference(&format!("XXXX-WXX-{weekday}"), at(written), None, side)
+                    .as_deref(),
+                Some(expected),
+                "{written} {weekday} {side:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_weekday_form_is_resolved() {
+        for value in [
+            "XXXX-03-03",
+            "2026-12-18",
+            "XXXX-WXX-0",
+            "XXXX-WXX-8",
+            "XXXX-WXX-55",
+        ] {
+            assert_eq!(
+                weekday_from_reference(value, at("2026-12-18"), None, YearSide::NotAfter),
+                None,
+                "{value}"
+            );
         }
     }
 }
