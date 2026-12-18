@@ -309,8 +309,10 @@ impl PreparedNativeEncode {
             .transpose()
     }
 
-    pub async fn embed(&self) -> Result<[f32; VECTOR_DIM], OpError> {
-        crate::embedding::embed_batched_reactor_safe(&self.dispatcher, &self.request.text)
+    /// Embed this write's text through the shard's window, whose pass sends
+    /// its hedge as `hedge` says.
+    pub async fn embed(&self, hedge: crate::WriteEmbedHedge) -> Result<[f32; VECTOR_DIM], OpError> {
+        crate::embedding::embed_batched_reactor_safe(&self.dispatcher, &self.request.text, hedge)
             .await
             .map_err(|error| OpError::ExecError(brain_planner::ExecError::EmbedFailed(error)))
     }
@@ -706,7 +708,7 @@ mod tests {
             assert!(prepared.deduplicate());
             assert_eq!(prepared.subject(), subject);
             let hit = prepared.content_hit_request().unwrap().unwrap();
-            let vector = prepared.embed().await.unwrap();
+            let vector = prepared.embed(crate::WriteEmbedHedge::Off).await.unwrap();
             assert_eq!(calls.load(Ordering::Relaxed), 1);
             let memory = MemoryId::pack(namespace.raw(), 19, 7);
             let write = prepared.into_write(memory, vector, 100).unwrap();

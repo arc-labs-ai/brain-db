@@ -32,6 +32,7 @@ pub mod embed_credential;
 pub mod embedding;
 pub mod error;
 pub mod handlers;
+mod hedge_race;
 pub mod index;
 pub mod memory_artifact;
 pub mod metrics;
@@ -47,6 +48,7 @@ pub mod state;
 #[doc(hidden)]
 pub mod test_support;
 pub mod write;
+mod write_hedge;
 pub mod writer;
 
 // Shared ground for callers in more than one public module; none of it is
@@ -100,6 +102,10 @@ pub use state::access_buffer::{AccessBuffer, DEFAULT_ACCESS_BUFFER_CAPACITY};
 pub use write::{
     AllocatedId, EvidenceRefPhase, IdKind, Phase, PhaseAck, SupersedeReplacement,
     SupersedeReplacementId, SupersedeTarget, TombstoneTarget, Write, WriteAck, WriteId,
+};
+pub use write_hedge::{
+    HedgeShareTooHigh, WriteEmbedHedge, DEFAULT_WRITE_EMBED_HEDGE_PERCENT,
+    MAX_WRITE_EMBED_HEDGE_PERCENT,
 };
 pub use writer::{
     AutoEdgeEnqueue, CausalEdgeEnqueue, ExtractorEnqueue, RealWriterHandle, RedbCommittedWatermark,

@@ -229,7 +229,7 @@ impl Fixture {
         )? {
             return Ok(id.into());
         }
-        let vector = prepared.embed().await?;
+        let vector = prepared.embed(brain_ops::WriteEmbedHedge::Off).await?;
         let id = MemoryId::pack(self.published.namespace().raw(), slot, 1);
         let buffered = prepared.into_buffered_encode(id, vector, self.clock.unix_nanos())?;
         self.store
@@ -1080,7 +1080,10 @@ fn txn_forget_counts_buffered_inline_edges() {
         let prepared = fix
             .prepare_encode(txn, [219; 16], "inline edge source", &caller, &authority)
             .unwrap();
-        let vector = prepared.embed().await.unwrap();
+        let vector = prepared
+            .embed(brain_ops::WriteEmbedHedge::Off)
+            .await
+            .unwrap();
         let source = MemoryId::pack(fix.published.namespace().raw(), 2, 1);
         let buffered = prepared
             .into_buffered_encode(source, vector, fix.clock.unix_nanos())

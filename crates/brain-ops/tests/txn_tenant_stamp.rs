@@ -140,7 +140,10 @@ fn txn_buffered_memory_is_stamped_with_caller_namespace() {
         )
         .unwrap();
         let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
-        let vector = prepared.embed().await.unwrap();
+        let vector = prepared
+            .embed(brain_ops::WriteEmbedHedge::Off)
+            .await
+            .unwrap();
         let buffered = prepared
             .into_buffered_encode(memory_id, vector, 100)
             .unwrap();
