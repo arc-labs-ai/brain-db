@@ -122,6 +122,7 @@ use reads::RecallCancellation;
 pub use registry::RegistryBounds;
 pub use registry::RegistrySample;
 pub use registry::SlotKey;
+pub use registry::SyncedFault;
 use registry::{
     EventCursorBinding, JobClass, LaneWait, LaneWork, PublishedRead, Slot, SlotFault, SlotSource,
     SpaceRegistry, SpaceWorkHints,
@@ -550,6 +551,30 @@ impl SpaceOperations {
 
     pub fn forget_custody(&self, namespace: brain_storage::NamespaceUuid) {
         self.registry.custody().forget(namespace);
+    }
+
+    /// Close every resident, evicted and faulted generation of `namespace`
+    /// once nothing uses it; faulted spaces keep refusing. `false` when one
+    /// is still in use at `deadline`.
+    pub async fn close_namespace(
+        &self,
+        namespace: NamespaceId,
+        address: brain_storage::NamespaceUuid,
+        deadline: std::time::Instant,
+    ) -> bool {
+        self.registry
+            .close_namespace(namespace, address, deadline)
+            .await
+    }
+
+    /// The faulted spaces of `namespace` whose faulting write was synced.
+    pub fn synced_faults_in(&self, namespace: NamespaceId) -> Vec<SyncedFault> {
+        self.registry.synced_faults_in(namespace)
+    }
+
+    /// Release `fault`'s slot once a replay applied the writes it logged.
+    pub fn release_fault(&self, fault: &SyncedFault) -> bool {
+        self.registry.release_fault(fault)
     }
 
     /// The identity a TXN_COMMIT or TXN_ABORT runs as. Neither request names

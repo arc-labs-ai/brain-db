@@ -842,7 +842,19 @@ async fn assert_hot_destruction_quarantines_and_recovers() {
     let (status, body) = reanchor(&server, address, "spaces", head, true).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["quarantine"], "lifted", "{body}");
+    // The space whose synced erasure faulted serves again: the lift applied
+    // the erasure it logged.
     assert_write_and_recall(&mut client).await;
+    // The failed erasure reached no space and issued no receipt; the operator
+    // runs it again once custody is restored.
+    let (status, erased) = admin(
+        &server,
+        "/v1/erasure",
+        json!({"namespace": NAMESPACE, "subject_hex": subject_hex, "phase2_deadline_hours": 24}),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200, "{erased}");
     drop((client, subject_client));
     server.stop().await;
 

@@ -3091,6 +3091,7 @@ impl QuarantineLiftJob {
         const LIFT_RESEED_RETRY: Duration = Duration::from_millis(50);
         const LIFT_RESEED_ATTEMPTS: usize = 20;
         const LIFT_INDEX_ATTEMPTS: usize = 60;
+        const LIFT_DRAIN_WAIT: Duration = Duration::from_secs(5);
 
         let QuarantineLift {
             quarantine,
@@ -3117,6 +3118,17 @@ impl QuarantineLiftJob {
             }
         };
         self.space_operations.forget_custody(address);
+        // The lift recovers the namespace from its records files, so every
+        // generation the registry holds open in it closes first.
+        if !self
+            .space_operations
+            .close_namespace(id, address, std::time::Instant::now() + LIFT_DRAIN_WAIT)
+            .await
+        {
+            let reason = "a generation of the namespace is still in use";
+            quarantine.abort_lift(ticket, reason);
+            return Err(reason.into());
+        }
         let namespace = brain_storage::NamespacePaths::at(catalog.shard_root(), address);
         #[cfg(feature = "wal-crash-test-hooks")]
         let pause_root = namespace.root().to_path_buf();
@@ -3126,6 +3138,11 @@ impl QuarantineLiftJob {
                 stores.clone(),
                 self.shard_root.clone(),
             ));
+        // A space that faulted on a synced write when the custody loss was
+        // found has every write it logged from the fault on still in the WAL;
+        // the lift applies them with the held records, then the space opens
+        // again.
+        let faults = self.space_operations.synced_faults_in(id);
         let result: Result<Option<(u64, u64)>, String> = async {
             let restore_root = self.shard_root.clone();
             let restore_stores = stores.clone();
@@ -3142,15 +3159,32 @@ impl QuarantineLiftJob {
                             }
                             Err(error) => return Err(error.to_string()),
                         }
+                        let shard_paths = ShardPaths::at(&restore_root);
+                        let mut faulted = Vec::new();
+                        let mut replayable = Vec::with_capacity(faults.len());
+                        for fault in faults {
+                            let records = space_recovery::faulted_records(
+                                &shard_paths.wal_dir(),
+                                shard_uuid,
+                                fault.identity(),
+                                fault.lsn(),
+                            )
+                            .map_err(|error| error.to_string())?;
+                            if let Some(records) = records {
+                                faulted.extend(records);
+                                replayable.push(fault);
+                            }
+                        }
                         let (held_replayed, records_repairs) =
                             space_recovery::replay_held_namespace(
                                 &restore_stores,
                                 Arc::clone(&custody),
-                                &ShardPaths::at(&restore_root),
+                                &shard_paths,
                                 shard_uuid,
                                 id,
                                 address,
                                 resident,
+                                faulted,
                             )
                             .map_err(|error| error.to_string())?;
                         let store = restore_stores.get(id).map_err(|error| error.to_string())?;
@@ -3164,13 +3198,16 @@ impl QuarantineLiftJob {
                         recovery.finish().log();
                         quarantine::HeldRecords::remove(&namespace)
                             .map_err(|error| error.to_string())?;
-                        Ok(Some(held_replayed))
+                        Ok(Some((held_replayed, replayable)))
                     })
                 })
                 .await?;
-            let Some(held_replayed) = replayed else {
+            let Some((held_replayed, replayable)) = replayed else {
                 return Ok(None);
             };
+            for fault in &replayable {
+                self.space_operations.release_fault(fault);
+            }
 
             #[cfg(feature = "wal-crash-test-hooks")]
             let mut saturation = {
@@ -5586,6 +5623,7 @@ fn spawn_shard_with_bounds(
                 id,
                 address,
                 resident,
+                Vec::new(),
             )
             .and_then(|(count, repairs)| {
                 let namespace = stores

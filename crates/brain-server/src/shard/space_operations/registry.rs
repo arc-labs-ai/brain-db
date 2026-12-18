@@ -229,6 +229,25 @@ impl<J: LaneWork> SlotKind for Resident<J> {
     type Job = J;
 }
 
+/// A faulted slot whose faulting write was synced at `lsn`: the WAL holds
+/// every write its space logged that the slot did not apply.
+#[derive(Clone, Copy, Debug)]
+pub struct SyncedFault {
+    key: SlotKey,
+    fault: SlotFault,
+    lsn: brain_storage::wal::Lsn,
+}
+
+impl SyncedFault {
+    pub fn identity(&self) -> SpaceIdentity {
+        self.fault.identity()
+    }
+
+    pub fn lsn(&self) -> brain_storage::wal::Lsn {
+        self.lsn
+    }
+}
+
 /// One space's slot in a registry carrying jobs of type `J`.
 pub type Slot<J> = SpaceSlot<Resident<J>>;
 
@@ -893,6 +912,131 @@ impl<J: LaneWork> SpaceRegistry<J> {
         self.poll_draining();
         self.custody.release_idle();
         self.signal.notify();
+    }
+
+    /// Close every generation of the namespace `namespace` (stored at
+    /// `address`) as soon as nothing uses it, so none of its records files is
+    /// held open: resident slots are evicted once idle, and evicted or
+    /// faulted generations finish draining. A faulted slot stays in the map
+    /// and keeps refusing; only its records close. A closed space reopens
+    /// cold on its next request. `false` when a generation is still in use at
+    /// `deadline`; it keeps draining.
+    pub async fn close_namespace(
+        self: &Arc<Self>,
+        namespace: NamespaceId,
+        address: brain_storage::NamespaceUuid,
+        deadline: Instant,
+    ) -> bool {
+        loop {
+            let seen = self.signal.epoch();
+            let registry = Arc::clone(self);
+            let span = tracing::Span::current();
+            let open = glommio::executor()
+                .spawn_blocking(move || {
+                    span.in_scope(|| registry.close_namespace_blocking(namespace, address))
+                })
+                .await;
+            if open == 0 {
+                return true;
+            }
+            if !self.wait_for_room(seen, deadline).await {
+                return false;
+            }
+        }
+    }
+
+    /// One pass of [`Self::close_namespace`]: evict the namespace's idle
+    /// resident slots, close what has drained, and count the generations
+    /// still open. Blocking pool only.
+    fn close_namespace_blocking(
+        &self,
+        namespace: NamespaceId,
+        address: brain_storage::NamespaceUuid,
+    ) -> usize {
+        let (victims, busy) = {
+            let mut slots = self.slots.lock();
+            let resident: Vec<SlotKey> = slots
+                .iter()
+                .filter(|(key, slot)| {
+                    key.namespace() == namespace && slot.phase() == SlotPhase::Ready
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            let mut victims = Vec::with_capacity(resident.len());
+            for key in &resident {
+                let idle = slots
+                    .get(key)
+                    .is_some_and(|slot| Arc::strong_count(slot) == 1 && slot.lane().is_idle());
+                if let Some(slot) = idle.then(|| slots.remove(key)).flatten() {
+                    victims.push((*key, slot));
+                }
+            }
+            let busy = resident.len() - victims.len();
+            (victims, busy)
+        };
+        for (key, slot) in victims {
+            let Some((ready, published)) = slot.begin_close() else {
+                continue;
+            };
+            self.withdraw(published);
+            let mut residency = self.residency.lock();
+            residency.leave_ring(&key);
+            if let Err((records, error)) =
+                residency.begin_drain(EvictedRecords::Held(ready.into_records()))
+            {
+                tracing::warn!(
+                    error = %error,
+                    space_id = %records.identity().space().0,
+                    "space store ledger refused a closing generation"
+                );
+            }
+        }
+        self.poll_draining();
+        self.custody.release_idle();
+        busy + self.residency.lock().draining_in(address)
+    }
+
+    /// The faulted slots of `namespace` whose faulting write was synced.
+    pub fn synced_faults_in(&self, namespace: NamespaceId) -> Vec<SyncedFault> {
+        self.slots
+            .lock()
+            .iter()
+            .filter(|(key, _)| key.namespace() == namespace)
+            .filter_map(|(key, slot)| {
+                let fault = slot.current_fault()?;
+                let lsn = fault.lsn()?;
+                Some(SyncedFault {
+                    key: *key,
+                    fault,
+                    lsn,
+                })
+            })
+            .collect()
+    }
+
+    /// Take the slot `fault` names out of the map once a replay applied every
+    /// write its space logged from the fault on: the space opens cold from
+    /// the replayed records on its next request. A slot that no longer holds
+    /// that fault is kept. Whether the slot was released.
+    pub fn release_fault(&self, fault: &SyncedFault) -> bool {
+        let released = {
+            let mut slots = self.slots.lock();
+            let held = slots
+                .get(&fault.key)
+                .is_some_and(|slot| slot.current_fault() == Some(fault.fault));
+            held && slots.remove(&fault.key).is_some()
+        };
+        if released {
+            tracing::info!(
+                namespace_id = fault.key.namespace().raw(),
+                space_id = %fault.key.space().0,
+                request_id = %fault.fault.request_id().0,
+                wal_lsn = fault.lsn.raw(),
+                "space slot fault released: replay applied its logged writes"
+            );
+            self.signal.notify();
+        }
+        released
     }
 
     /// Stop admitting, wait for every lane to finish the writes it holds,

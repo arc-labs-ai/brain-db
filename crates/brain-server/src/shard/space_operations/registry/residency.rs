@@ -28,7 +28,7 @@ use brain_planner::executor::{
     SpaceStoreAdmissionClass, SpaceStoreBudget, SpaceStoreBudgetError, SpaceStoreCapacity,
     SpaceStoreCharge, SpaceStoreCloseAttempt, SpaceStoreOpenAttempt,
 };
-use brain_storage::SpaceIdentity;
+use brain_storage::{NamespaceUuid, SpaceIdentity};
 use parking_lot::Mutex;
 
 use super::slot::{SlotKind, SlotPhase, SpaceSlot};
@@ -442,6 +442,15 @@ impl<K: Copy + Eq + Hash, D: Drain> Residency<K, D> {
         self.draining.len()
     }
 
+    /// How many of `namespace`'s generations are still draining: their
+    /// records files stay open until they close.
+    pub fn draining_in(&self, namespace: NamespaceUuid) -> usize {
+        self.draining
+            .iter()
+            .filter(|(records, _)| records.identity().namespace() == namespace)
+            .count()
+    }
+
     #[cfg(test)]
     pub fn resident(&self) -> usize {
         self.ring.len()
@@ -798,6 +807,44 @@ mod tests {
             residency.admit(identity(101)),
             Ok(SpaceStoreAdmission::Start(_))
         ));
+    }
+
+    #[test]
+    fn a_namespace_holds_open_records_only_until_its_draining_generations_close() {
+        let bounds = bounds(0);
+        let mut residency: Residency<u8, FakeDrain> = Residency::new(&bounds).unwrap();
+        let other = SpaceIdentity::new(
+            NamespaceUuid::from_bytes([2; 16]),
+            SpaceId(Uuid::from_bytes([0xB0; 16])),
+            Uuid::from_bytes([0xB0; 16]),
+        )
+        .unwrap();
+        let reader = Arc::new(AtomicUsize::new(1));
+        for (key, identity) in [(0, identity(0)), (1, other)] {
+            let SpaceStoreAdmission::Start(attempt) = residency.admit(identity).unwrap() else {
+                panic!("a new space starts an open");
+            };
+            residency.mark_resident(key, &attempt).unwrap();
+            assert!(residency.leave_ring(&key));
+            residency
+                .begin_drain(FakeDrain {
+                    identity,
+                    users: Arc::clone(&reader),
+                })
+                .map_err(|(_, error)| error)
+                .unwrap();
+        }
+        let namespace = identity(0).namespace();
+        assert_eq!(residency.draining_in(namespace), 1);
+        assert_eq!(residency.draining_in(other.namespace()), 1);
+
+        let residency = Mutex::new(residency);
+        assert_eq!(Residency::poll_draining(&residency).unwrap(), 0);
+        assert_eq!(residency.lock().draining_in(namespace), 1);
+        reader.store(0, Ordering::Relaxed);
+        assert_eq!(Residency::poll_draining(&residency).unwrap(), 2);
+        assert_eq!(residency.lock().draining_in(namespace), 0);
+        assert_eq!(residency.lock().draining_in(other.namespace()), 0);
     }
 
     /// Records whose close blocks until the test releases it, after telling

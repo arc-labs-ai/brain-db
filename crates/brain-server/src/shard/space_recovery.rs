@@ -247,9 +247,12 @@ impl ReconciledSpaceWal {
     }
 }
 
-/// Replays a quarantined namespace's held records in LSN order on the running or booting shard.
-/// Every apply is idempotent on its LSN, so a rerun after an interrupted lift is safe.
-/// The caller removes the hold and lifts the gate.
+/// Replays a quarantined namespace's held records, with `faulted`, the
+/// records its faulted spaces logged but never applied, in LSN order on the
+/// running or booting shard. Every apply is idempotent on its LSN, so a rerun
+/// after an interrupted lift is safe. The caller removes the hold and lifts
+/// the gate.
+#[allow(clippy::too_many_arguments)]
 pub fn replay_held_namespace(
     stores: &NamespaceStores,
     custody: Arc<KeystoreKeySources>,
@@ -258,13 +261,18 @@ pub fn replay_held_namespace(
     namespace: NamespaceId,
     address: NamespaceUuid,
     resident: NonZeroUsize,
+    faulted: Vec<WalRecord>,
 ) -> Result<(u64, HashSet<SpaceIdentity>), ShardError> {
     let ns_paths = stores
         .catalog()
         .lookup(namespace)
         .filter(|p| p.uuid() == address)
         .ok_or_else(|| ShardError::QuarantinedNamespaceMissing(address.to_string()))?;
-    let records: Arc<[WalRecord]> = HeldRecords::load(&ns_paths)?.into_values().collect();
+    let mut held = HeldRecords::load(&ns_paths)?;
+    for record in faulted {
+        held.entry(record.lsn.raw()).or_insert(record);
+    }
+    let records: Arc<[WalRecord]> = held.into_values().collect();
     if records.is_empty() {
         return Ok((0, HashSet::new()));
     }
@@ -292,6 +300,31 @@ pub fn replay_held_namespace(
     };
     debug!(namespace = %address, held_replayed = n, "held WAL records replayed");
     Ok((n, repairs))
+}
+
+/// The records the faulted space of `identity` logged from `lsn` on, every
+/// one of which its slot left unapplied: the space's records in the WAL from
+/// the faulting write to the tail. `None` when the WAL no longer holds the
+/// faulting write; only a restart replay reconciles that space.
+pub fn faulted_records(
+    wal_dir: &std::path::Path,
+    shard_uuid: [u8; 16],
+    identity: SpaceIdentity,
+    lsn: Lsn,
+) -> Result<Option<Vec<WalRecord>>, brain_storage::wal::WalReadError> {
+    let space = identity.space().0.as_u128() as u64;
+    let mut records = Vec::new();
+    for record in WalReader::iter_from(wal_dir, shard_uuid, lsn.raw())? {
+        let record = record?;
+        if record.space_id_lo64 != space {
+            continue;
+        }
+        if records.is_empty() && record.lsn != lsn {
+            return Ok(None);
+        }
+        records.push(record);
+    }
+    Ok((!records.is_empty()).then_some(records))
 }
 
 #[derive(Debug, thiserror::Error)]

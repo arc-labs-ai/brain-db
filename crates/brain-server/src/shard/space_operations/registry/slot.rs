@@ -155,7 +155,6 @@ impl SlotFault {
         }
     }
 
-    #[cfg(test)]
     pub fn identity(&self) -> SpaceIdentity {
         self.identity
     }
@@ -229,6 +228,14 @@ impl<K: SlotKind> SpaceSlot<K> {
 
     pub fn phase(&self) -> SlotPhase {
         self.state.lock().phase()
+    }
+
+    /// The write that faulted the slot, while it is faulted.
+    pub fn current_fault(&self) -> Option<SlotFault> {
+        match &*self.state.lock() {
+            SlotState::Faulted(fault) => Some(*fault),
+            _ => None,
+        }
     }
 
     /// Whether the slot was used since the last call, clearing the mark.
