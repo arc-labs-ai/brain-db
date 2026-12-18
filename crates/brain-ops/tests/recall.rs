@@ -425,21 +425,13 @@ fn recall_cue_hit_returns_member_with_fields_plumbed() {
         assert_eq!(top.session_id, 42);
         assert_eq!(top.kind, MemoryKindWire::Episodic);
         assert!((top.salience_now - 0.5).abs() < 1e-6);
-        // The retrieval pipeline carries two distinct scores per hit:
-        // `similarity_score` is the semantic retriever's raw cosine and
-        // `confidence` mirrors it — both bounded in [0, 1]. The unbounded
-        // RRF rank-fusion sum is a separate diagnostic (`fused_score`),
-        // never surfaced as confidence.
+        // `similarity_score` is the semantic retriever's raw cosine.
+        // `confidence` is the hit's relevance judged against the space's own
+        // statistics; a space with no answered questions measured nothing,
+        // so the hit is returned as ranked with confidence 0. The unbounded
+        // RRF rank-fusion sum is a separate diagnostic (`fused_score`).
         assert!(top.similarity_score > 0.0, "similarity_score populated");
-        assert!(
-            top.confidence > 0.0 && top.confidence <= 1.0,
-            "confidence is a bounded [0,1] similarity, got {}",
-            top.confidence
-        );
-        assert!(
-            (top.confidence - top.similarity_score).abs() < 1e-6,
-            "confidence mirrors similarity_score on the retrieval path"
-        );
+        assert_eq!(top.confidence, 0.0, "an unjudged hit has confidence 0");
         assert!(top.edges.is_none());
         assert_eq!(top.created_at, None);
         assert_eq!(top.promoted_assertion, None);

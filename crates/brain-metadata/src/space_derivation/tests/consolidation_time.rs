@@ -993,7 +993,9 @@ fn a_summary_denies_a_time_value_only_when_a_source_denies_that_time() {
     assert_eq!(
         denial.object,
         brain_core::nodes::statement::StatementObject::Value(
-            brain_core::nodes::statement::StatementValue::Text("T17:00".into())
+            brain_core::nodes::statement::StatementValue::Time(
+                brain_core::StatedTime::parse("T17:00").expect("a stated time")
+            )
         )
     );
 

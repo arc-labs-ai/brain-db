@@ -569,7 +569,9 @@ fn sweep_is_idempotent_and_finishes_an_interrupted_removal() {
 /// Placements are judged only against the namespace's own control store.
 fn sweep_refuses_a_store_outside_its_namespace_directory() {
     let shard = Shard::open();
-    let stray = MetadataDb::open(shard.dir.path().join("metadata.redb")).expect("open stray store");
+    let outside = shard.dir.path().join("stray");
+    fs::create_dir_all(&outside).expect("stray dir");
+    let stray = MetadataDb::open(outside.join("metadata.redb")).expect("open stray store");
     let indexes = lexical_indexes(shard.dirs.clone());
     let mut recovery = LexicalRecovery::new(&indexes, shard.dirs.as_ref());
     let refused = shard.lexical.recover(&mut recovery, NS, &stray);

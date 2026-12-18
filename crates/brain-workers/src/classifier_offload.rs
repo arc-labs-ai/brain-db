@@ -156,7 +156,12 @@ impl GroupedQueue {
             .into_iter()
             .map(|job| (job.request, (job.budget, job.reply)))
             .unzip();
-        let budget = ClassifyBudget::new(deadline, Arc::new(AtomicBool::new(false)));
+        // A lone request runs under its own budget, so its caller's cancel
+        // stops the call; a shared batch runs until its latest deadline.
+        let budget = match answers.as_slice() {
+            [(own, _)] => own.clone(),
+            _ => ClassifyBudget::new(deadline, Arc::new(AtomicBool::new(false))),
+        };
         let outcomes = model.predict_grouped_many(&mut requests, &budget);
         for ((mut request, (budget, reply)), outcome) in
             requests.into_iter().zip(answers).zip(outcomes)

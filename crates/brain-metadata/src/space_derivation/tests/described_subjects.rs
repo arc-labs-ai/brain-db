@@ -440,9 +440,13 @@ fn a_property_whose_value_is_a_time_projects_it_and_a_later_time_supersedes_it()
             schedule.property,
             schedule.later,
         );
-        let text = |value: &str| StatementObject::Value(StatementValue::Text(value.into()));
-        assert_eq!(old_value, text(schedule.earlier.3), "{}", schedule.property);
-        assert_eq!(new_value, text(schedule.later.3), "{}", schedule.property);
+        let time = |value: &str| {
+            StatementObject::Value(StatementValue::Time(
+                brain_core::StatedTime::parse(value).expect("a stated time"),
+            ))
+        };
+        assert_eq!(old_value, time(schedule.earlier.3), "{}", schedule.property);
+        assert_eq!(new_value, time(schedule.later.3), "{}", schedule.property);
 
         let (old_row, new_row) = (statement(&db, old), statement(&db, new));
         assert_eq!(old_row.subject, new_row.subject, "{}", schedule.property);

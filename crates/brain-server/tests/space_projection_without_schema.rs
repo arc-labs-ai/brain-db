@@ -1038,16 +1038,19 @@ async fn a_subject_named_by_the_composer_projects_statements_in_every_domain_and
                 .and_then(|name| name.split_once("--"))
                 .map(|(base_form, _)| base_form.to_owned())
                 .unwrap_or_else(|| panic!("an open predicate: {}", statement.predicate));
-            let StatementObjectWire::Value(StatementValueWire::Text(object)) = &statement.object
-            else {
-                panic!("a text object: {statement:?}");
+            let object = match &statement.object {
+                StatementObjectWire::Value(StatementValueWire::Text(object)) => object.clone(),
+                StatementObjectWire::Value(StatementValueWire::Time(time)) => {
+                    time.as_str().to_owned()
+                }
+                _ => panic!("a text or time object: {statement:?}"),
             };
             (
                 base_form,
                 *names
                     .get(&statement.subject)
                     .unwrap_or_else(|| panic!("a named subject: {statement:?}")),
-                object.clone(),
+                object,
                 polarities[&statement.statement_id] == denied,
             )
         })
