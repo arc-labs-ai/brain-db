@@ -178,7 +178,9 @@ async fn seed(client: &mut Client, space: Space, count: usize) -> Vec<u128> {
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: space.act_as(SUBJECT),
-            extraction: brain_protocol::ExtractionMode::Enabled,
+            // The namespace registers no provider key, so an extracting space
+            // would report every memory's extraction as failed.
+            extraction: brain_protocol::ExtractionMode::Disabled,
         }),
     )
     .await;
