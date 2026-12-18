@@ -917,3 +917,59 @@ fn a_number_with_a_unit_or_a_measured_property_name_is_no_identifier() {
         assert!(kinds_of(&slots, word).is_empty(), "{text}: {slots:#?}");
     }
 }
+
+#[test]
+fn a_code_cited_as_a_value_is_a_mention_while_a_unit_shaped_value_stays_a_quantity() {
+    // Parcel, vehicle and hotel records: the composer cites each code as the
+    // value of a property fact. A code mixing letters and digits after its
+    // leading number is no amount, so the identifier floor makes it a mention.
+    // A room "3B" has the shape of a number with a unit ("3B" parameters, "85C"):
+    // it stays a quantity and is no identifier.
+    let codes = [
+        (
+            "The parcel's tracking number is 1Z999AA10123456784.",
+            "The parcel's tracking number is 1Z999AA10123456784",
+            "The parcel",
+            "parcel",
+            "1Z999AA10123456784",
+        ),
+        (
+            "The van's VIN is 1HGCM82633A004352.",
+            "The van's VIN is 1HGCM82633A004352",
+            "The van",
+            "van",
+            "1HGCM82633A004352",
+        ),
+    ];
+    for (text, quote, holder, name, code) in codes {
+        let slots = ground(
+            text,
+            &[],
+            vec![fact(
+                quote,
+                "be",
+                json!([role("subject", holder, name), {"role": "object", "quote": code}]),
+                Some("identifier"),
+            )],
+            json!([]),
+        );
+        assert_eq!(
+            kinds_of(&slots, code),
+            [Some("thing")],
+            "{text}: {slots:#?}"
+        );
+    }
+    let text = "Mira's hotel room is 3B.";
+    let slots = ground(
+        text,
+        &[],
+        vec![fact(
+            "Mira's hotel room is 3B",
+            "be",
+            json!([role("subject", "Mira", "Mira"), {"role": "object", "quote": "3B"}]),
+            Some("room"),
+        )],
+        json!([]),
+    );
+    assert!(kinds_of(&slots, "3B").is_empty(), "{text}: {slots:#?}");
+}
