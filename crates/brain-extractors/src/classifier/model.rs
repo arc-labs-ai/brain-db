@@ -594,6 +594,21 @@ pub trait ClassifierModel: Send + Sync {
         Ok(state.finish(budget))
     }
 
+    /// Classify several memories' grouped requests in one call: one result per
+    /// request, in request order. A failure answers only the requests it
+    /// reached. Models that classify one memory at a time answer each request
+    /// with [`Self::predict_grouped`].
+    fn predict_grouped_many(
+        &self,
+        requests: &mut [GroupedClassifyRequest],
+        budget: &ClassifyBudget,
+    ) -> Vec<Result<GroupedClassifyOutcome, ExtractorError>> {
+        requests
+            .iter_mut()
+            .map(|request| self.predict_grouped(request, budget))
+            .collect()
+    }
+
     /// Run NER with the given label set. Labels are the plain (de-prefixed)
     /// entity type names the active schema declared, e.g. `["Person",
     /// "Organization"]`. Returned spans carry the same plain label; the

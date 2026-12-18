@@ -61,6 +61,9 @@ struct Input<'a> {
     memory_id: [u8; 16],
     text: &'a str,
     groups: Vec<LabelGroup<'a>>,
+    /// The most findings this memory's answer may carry; never sent.
+    #[serde(skip)]
+    max_findings: usize,
 }
 
 #[derive(Serialize)]
@@ -101,6 +104,7 @@ impl<'a> Input<'a> {
             memory_id: id.raw().to_be_bytes(),
             text,
             groups: Vec::new(),
+            max_findings: usize::MAX,
         };
         let limit = || ExtractorError::ResourceLimit {
             index: 0,
@@ -121,6 +125,26 @@ impl<'a> Input<'a> {
             });
         }
         Ok(input)
+    }
+
+    /// A memory's grouped detection request as one frame item.
+    fn grouped(request: &'a GroupedClassifyRequest) -> Result<Self, ExtractorError> {
+        let mut input = Self::new(
+            request.memory_id(),
+            request.text(),
+            request.groups().iter().map(|group| {
+                group.iter().map(|label| Label {
+                    label_id: label.id.0,
+                    prompt: &label.prompt,
+                })
+            }),
+        )?;
+        input.max_findings = request.max_findings();
+        Ok(input)
+    }
+
+    fn label_count(&self) -> usize {
+        self.groups.iter().map(|group| group.labels.len()).sum()
     }
 
     fn single_group(
@@ -1223,7 +1247,6 @@ impl ExtractionWorkerClient {
             self.classify_frame(
                 request,
                 budget.map(ClassifyBudget::deadline),
-                usize::MAX,
                 classified_span,
                 &mut rows,
             )?;
@@ -1235,7 +1258,6 @@ impl ExtractionWorkerClient {
         &self,
         request: Request<'_>,
         deadline: Option<Instant>,
-        max_findings: usize,
         materialize: impl Fn(DetectedMatch, &str, &str) -> T,
         rows: &mut Vec<ClassifyRow<T>>,
     ) -> Result<(), ExtractorError> {
@@ -1285,7 +1307,12 @@ impl ExtractionWorkerClient {
                     .binary_search_by_key(&input.memory_id, |item| item.memory_id)
                     .map_err(|_| unavailable("internal", "classifier response omitted a memory"))?;
                 let groups = std::mem::take(&mut response[index].groups);
-                rows.push(decode_groups(groups, &input, max_findings, &materialize));
+                rows.push(decode_groups(
+                    groups,
+                    &input,
+                    input.max_findings,
+                    &materialize,
+                ));
             }
         }
         Ok(())
@@ -1335,6 +1362,10 @@ fn decode_groups<T>(
     Ok(findings)
 }
 
+fn omitted_memory() -> ExtractorError {
+    unavailable("internal", "classifier response omitted a memory")
+}
+
 fn ungroup(row: ClassifyRow<ClassifiedSpan>) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
     row.map(|mut groups| groups.pop().unwrap_or_default())
 }
@@ -1378,37 +1409,95 @@ impl ClassifierModel for ExtractionWorkerClient {
         request: &mut GroupedClassifyRequest,
         budget: &ClassifyBudget,
     ) -> Result<GroupedClassifyOutcome, ExtractorError> {
-        if budget.is_spent() || Instant::now() >= request.deadline() {
-            return Ok(request.defer());
-        }
-        let input = Input::new(
-            request.memory_id(),
-            request.text(),
-            request.groups().iter().map(|group| {
-                group.iter().map(|label| Label {
-                    label_id: label.id.0,
-                    prompt: &label.prompt,
-                })
-            }),
-        )?;
-        let frame = Request {
-            batch_id: self.inner.next_batch.fetch_add(1, Relaxed),
-            model: &self.inner.config.model,
-            threshold: self.threshold,
-            items: vec![input],
-        };
-        let mut rows = Vec::with_capacity(1);
-        self.classify_frame(
-            frame,
-            Some(request.deadline().min(budget.deadline())),
-            request.max_findings(),
-            |finding, _, _| finding,
-            &mut rows,
-        )?;
-        let groups = rows
+        self.predict_grouped_many(std::slice::from_mut(request), budget)
             .pop()
-            .ok_or_else(|| unavailable("internal", "classifier response omitted a memory"))??;
-        Ok(GroupedClassifyOutcome::Complete(groups))
+            .unwrap_or_else(|| Err(omitted_memory()))
+    }
+
+    /// Requests share frames: each frame carries as many memories as
+    /// `batch_max`, the frame size and the label ceiling allow, and runs until
+    /// the latest deadline among its memories. A frame that fails answers each
+    /// of its memories with that failure.
+    fn predict_grouped_many(
+        &self,
+        requests: &mut [GroupedClassifyRequest],
+        budget: &ClassifyBudget,
+    ) -> Vec<Result<GroupedClassifyOutcome, ExtractorError>> {
+        let mut results: Vec<Option<Result<GroupedClassifyOutcome, ExtractorError>>> =
+            requests.iter().map(|_| None).collect();
+        for (request, result) in requests.iter_mut().zip(&mut results) {
+            if budget.is_spent() || Instant::now() >= request.deadline() {
+                *result = Some(Ok(request.defer()));
+            }
+        }
+        let mut pending = Vec::with_capacity(requests.len());
+        for (index, request) in requests.iter().enumerate() {
+            if results[index].is_some() {
+                continue;
+            }
+            match Input::grouped(request) {
+                Ok(input) => pending.push((index, input)),
+                Err(error) => results[index] = Some(Err(error)),
+            }
+        }
+        let batch_max = self.inner.config.batch_max.get();
+        let mut pending = pending.into_iter().peekable();
+        while pending.peek().is_some() {
+            let mut bytes = 128_usize.saturating_add(self.inner.config.model.len());
+            let mut labels = 0;
+            let mut indices = Vec::new();
+            let mut items = Vec::new();
+            while let Some((_, input)) = pending.peek() {
+                let next_bytes = bytes.saturating_add(input.frame_bytes());
+                let next_labels = labels + input.label_count();
+                if !items.is_empty()
+                    && (next_bytes > MAX_FRAME
+                        || next_labels > MAX_BATCH_LABELS
+                        || items.len() == batch_max)
+                {
+                    break;
+                }
+                let (index, input) = pending.next().expect("peeked");
+                bytes = next_bytes;
+                labels = next_labels;
+                indices.push(index);
+                items.push(input);
+            }
+            let deadline = indices
+                .iter()
+                .map(|&index| requests[index].deadline())
+                .max()
+                .map(|latest| latest.min(budget.deadline()));
+            let frame = Request {
+                batch_id: self.inner.next_batch.fetch_add(1, Relaxed),
+                model: &self.inner.config.model,
+                threshold: self.threshold,
+                items,
+            };
+            let mut rows = Vec::with_capacity(indices.len());
+            let answered = self.classify_frame(frame, deadline, |finding, _, _| finding, &mut rows);
+            match answered {
+                Ok(()) if rows.len() == indices.len() => {
+                    for (index, row) in indices.into_iter().zip(rows) {
+                        results[index] = Some(row.map(GroupedClassifyOutcome::Complete));
+                    }
+                }
+                Ok(()) => {
+                    for index in indices {
+                        results[index] = Some(Err(omitted_memory()));
+                    }
+                }
+                Err(error) => {
+                    for index in indices {
+                        results[index] = Some(Err(error.clone()));
+                    }
+                }
+            }
+        }
+        results
+            .into_iter()
+            .map(|result| result.unwrap_or_else(|| Err(omitted_memory())))
+            .collect()
     }
 
     fn predict(&self, text: &str, labels: &[&str]) -> Result<Vec<ClassifiedSpan>, ExtractorError> {

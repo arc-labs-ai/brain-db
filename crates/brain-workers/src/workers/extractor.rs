@@ -91,7 +91,7 @@ use brain_extractors::classifier::ClassifierDetectionConfig;
 use brain_extractors::framework::assertion_stages::{
     extract_assertions_observed, ComposePort, ComposeStageLimits, ComposeWindowLimits,
     ComposeWindowsError, DetectInput, DetectLimits, DetectPort, ExtractionObservation,
-    ExtractionPlan, MemoryOrigin, StageFuture, StageOutput,
+    ExtractionPlan, MemoryOrigin, StageOutput,
 };
 use brain_extractors::framework::extractor::BatchRowOutcome;
 use brain_extractors::{
@@ -329,7 +329,6 @@ pub struct ExtractorWorker {
     space_composer: Option<Rc<dyn ComposePort>>,
     space_stage_timeouts: SpaceStageTimeouts,
     space_permit_limits: SpacePermitLimits,
-    space_detection_lanes: usize,
     /// When each space whose write queue was full may be reached again.
     space_backoff: Mutex<SpaceBackoff>,
     /// The exact-space entity-vector phase. `None` leaves exact-space entity
@@ -621,10 +620,6 @@ impl ExtractorWorker {
             space_composer: None,
             space_stage_timeouts: SpaceStageTimeouts::DEFAULT,
             space_permit_limits: SpacePermitLimits::from_bounds(bounds),
-            space_detection_lanes: bounds
-                .blocking_pool_width
-                .min(bounds.inflight_memories)
-                .max(1),
             space_backoff: Mutex::new(SpaceBackoff::default()),
             space_entity_index: None,
         }
@@ -647,14 +642,6 @@ impl ExtractorWorker {
     #[must_use]
     pub fn with_space_derivation(mut self, port: Rc<dyn SpaceDerivationPort>) -> Self {
         self.space_derivation = Some(port);
-        self
-    }
-
-    /// Let at most `lanes` exact-space detections wait on the classifier at
-    /// once, matching the classifier offload's lanes.
-    #[must_use]
-    pub fn with_space_detection_lanes(mut self, lanes: usize) -> Self {
-        self.space_detection_lanes = lanes.max(1);
         self
     }
 
@@ -1460,7 +1447,6 @@ async fn run_space_phase(
             permits: worker
                 .space_permit_limits
                 .new_pool(micro_batch.max(1), provider == ProviderAdmission::Probe),
-            detection_lanes: glommio::sync::Semaphore::new(worker.space_detection_lanes as u64),
             yielding: Cell::new(false),
         };
         let settled = cycle.run(&lanes).await;
@@ -1651,7 +1637,6 @@ struct SpaceCycle<'a, F> {
     now: F,
     timing: &'a StageCycle,
     permits: SpacePermits,
-    detection_lanes: glommio::sync::Semaphore,
     /// Past the deadline, other work waits for the next snapshot: admission
     /// closes and the phase ends once its admitted work settles.
     yielding: Cell<bool>,
@@ -2244,19 +2229,11 @@ async fn derive_space_member(
         .space_composer
         .as_deref()
         .or_else(|| resolved.as_ref().map(|port| port as &dyn ComposePort));
-    let detector = worker
-        .space_detector
-        .as_deref()
-        .map(|detector| SpaceDetector {
-            detector,
-            lanes: &cycle.detection_lanes,
-        });
+    let detector = worker.space_detector.as_deref();
     let result = ctx
         .until_shutdown(derive_space_attempt(
             input,
-            detector
-                .as_ref()
-                .map(|detector| detector as &dyn DetectPort),
+            detector,
             composer,
             worker.space_stage_timeouts,
             Some(ExtractionObservation {
@@ -2343,28 +2320,6 @@ async fn derive_space_member(
     member.map_or_else(SpaceVerdict::Fault, |member| {
         SpaceVerdict::Settle(Box::new(member))
     })
-}
-
-/// Detection waits for a shard classifier lane within the attempt's deadline.
-struct SpaceDetector<'a> {
-    detector: &'a dyn DetectPort,
-    lanes: &'a glommio::sync::Semaphore,
-}
-
-impl DetectPort for SpaceDetector<'_> {
-    fn detect<'a>(
-        &'a self,
-        input: DetectInput<'a>,
-    ) -> StageFuture<'a, Result<StageOutput<DetectedSpans>, DetectFailure>> {
-        Box::pin(async move {
-            let _lane = self
-                .lanes
-                .acquire_permit(1)
-                .await
-                .map_err(|_| DetectFailure::Deferred)?;
-            self.detector.detect(input).await
-        })
-    }
 }
 
 async fn derive_space_attempt(
@@ -17100,7 +17055,6 @@ define kind audit_entry {
                 now: || 0,
                 timing: &timing,
                 permits: env.worker.space_permit_limits.new_pool(4, false),
-                detection_lanes: glommio::sync::Semaphore::new(2),
                 yielding: Cell::new(false),
             };
 
