@@ -156,7 +156,7 @@ struct RecallRequest {
     cue_text: String,                        // the query
     subject_name: String,                    // optional subject ranking hint
     max_results: u32,                        // safety cap on returned items; 0 = server default
-    confidence_threshold: f32,               // [0, 1]; results below this are excluded
+    confidence_threshold: f32,               // [0, 1]; least cue cosine the semantic lane keeps
     session_filter: Option<Vec<SessionId>>,  // None = no filter
     age_bound_unix_nanos: Option<u64>,       // inclusive source-time lower bound
     as_of_record_time_unix_nanos: Option<u64>, // bi-temporal time-travel anchor; also the recency reference
@@ -189,7 +189,7 @@ Fields:
 
 - `scope` — `Space` is the wire default and reads one exact space generation. `Namespace` is refused. See [`../05_operations/03_read_pipeline.md`](../05_operations/03_read_pipeline.md) §"Recall scope".
 - `max_results` — a **safety cap on returned items**, not a ranking knob. A caller-supplied count does not determine the answer's shape. `0` means the server default.
-- `confidence_threshold` — results with confidence below this are filtered out. Default: 0.0.
+- `confidence_threshold` — the semantic lane keeps a memory only when the cue's cosine to it reaches this value; it does not filter on a memory's `confidence`. Default: 0.0.
 - `session_filter` — restrict to specific sessions. `None` means every session in the caller's space.
 - `age_bound_unix_nanos` — inclusive lower bound for passage source time.
   The source must supply an instant with `nanos` at or above the bound.
@@ -1179,6 +1179,7 @@ struct RecallResponseFrame {
     claims: Vec<ClaimView>,
     claims_next_cursor: Vec<u8>,
     evidence_complete: bool,
+    relevance: RecallRelevanceWire,
     memories: Vec<MemoryResult>,
     is_final: bool,
     cumulative_count: u32,
@@ -1213,11 +1214,12 @@ struct ClaimView {
 | `claims` | One row for Singular, one page for Set, all contesting claims for Contested, and an empty array for other shapes. A denied claim (`polarity` `negative`) records a value its subject does not hold: it stays current on record but is never a member of Singular, Set or Contested, and a cell holding only denials resolves Empty. |
 | `claims_next_cursor` | Keyset cursor for Set, encoded as an array of unsigned bytes. Empty on the last page or when there is no next page. |
 | `evidence_complete` | Whether all cited memories are present in `memories`. For Passages, dropping any candidate makes it false. For Scalar and Empty it is true. A gap in evidence leaves the answer shape intact. |
+| `relevance` | Unjudged=0, Matched=1, NoMatch=2. Whether a Passages answer found anything that answers the cue, judged per memory against the space's own statistics (§13.01 "Relevance: no match"). NoMatch returns no memories. Every other shape is Unjudged. |
 | `trace` | Omitted unless requested. |
 
 When omitted, `shape` decodes as Passages, `shape_disposition` as
 NotDeclared, `claims` and `claims_next_cursor` as empty arrays, and
-`evidence_complete` as false. The `estimated_remaining` value may be null.
+`evidence_complete` as false and `relevance` as Unjudged. The `estimated_remaining` value may be null.
 For Passages, `memories` are the answer. For claim shapes they carry the
 answer's evidence.
 
@@ -1230,7 +1232,7 @@ struct MemoryResult {
     matched_question: Option<MatchedQuestion>,
     exchange: Vec<ExchangeMember>,
     similarity_score: f32,                   // raw cosine similarity
-    confidence: f32,                         // calibrated confidence in [0, 1]
+    confidence: f32,                         // how strongly it answers the cue, in [0, 1]; 0.5 is the decision point, 0.0 when unjudged
     salience_now: f32,                       // current salience
     kind: MemoryKind,
     space_id: SpaceId,
@@ -1411,6 +1413,22 @@ struct RecallTraceDiagnostics {
     graph_peer_ids: Vec<MemoryId>,
     graph_truncations: u64,
     multihop: Option<MultihopRecallTrace>,
+    relevance: Option<RecallTraceRelevance>, // passage recalls only
+}
+struct RecallTraceRelevance {
+    verdict: RecallRelevanceWire,
+    memory_scale: Option<RecallTraceCosineScale>,   // question to its own memory / to other memories
+    question_scale: Option<RecallTraceCosineScale>, // two questions of one memory / of different memories
+    hits: Vec<RecallTraceHitEvidence>,              // every judged candidate, also when NoMatch returned none
+}
+struct RecallTraceCosineScale { answering: u32, other: u32, floor: Option<f32> } // floor: least measured cosine that clears
+struct RecallTraceHitEvidence {
+    memory_id: MemoryId,
+    cosine: Option<f32>, memory: Option<f32>,                   // cue-to-memory cosine and its confidence
+    question_cosine: Option<f32>, question: Option<f32>,        // cue-to-closest-question cosine and its confidence
+    terms: Option<f32>,                                         // share of the cue's term weight held
+    structured: bool,
+    confidence: f32,
 }
 struct RecallTraceScorerPromotion {
     scorer: String,

@@ -696,6 +696,9 @@ pub struct ResidentRecall {
     occurrence_names: Option<Arc<brain_metadata::GenerationReadKeys>>,
     memory_retriever: Option<Arc<dyn brain_index::LexicalRetriever>>,
     statement_vectors: Option<(Arc<ResidentSpaceVectors>, StatementVectorWidth)>,
+    /// The space's answered questions, kept when the question lane was
+    /// admitted; a passage recall measures its relevance populations from them.
+    answered_questions: Option<(Arc<ResidentSpaceVectors>, StatementVectorWidth)>,
     planner_config: PlannerConfig,
     trace_identity: Option<(&'static str, ServerRequestId)>,
 }
@@ -938,6 +941,7 @@ impl ResidentRecall {
             trace_identity: None,
             occurrence_names: None,
             statement_vectors: None,
+            answered_questions: None,
             statement_lanes: StatementLanes::default(),
             planner_config: ctx.planner_ctx.config,
         })
@@ -998,7 +1002,7 @@ impl ResidentRecall {
     /// Adds the answered-question lane (HyPE) over the same prepared cue.
     /// Register it after the statement vector lane.
     pub fn with_hype_vectors(
-        self,
+        mut self,
         vectors: &Arc<ResidentSpaceVectors>,
         width: StatementVectorWidth,
     ) -> Result<(Self, HypeAdmission), OpError> {
@@ -1014,6 +1018,7 @@ impl ResidentRecall {
                     cue,
                     cue_model.expect("admitted implies a cue model"),
                 );
+                self.answered_questions = Some((Arc::clone(vectors), width));
                 let record_time = self.request.as_of_record_time_unix_nanos;
                 let recall = self.with_statement_lane(StatementLane::owned(
                     Arc::new(scorer),
@@ -1233,6 +1238,9 @@ impl ResidentRecall {
         if let Some((vectors, width)) = &self.statement_vectors {
             inputs = inputs.with_statement_similarity(vectors.statements(), *width);
         }
+        if let Some((vectors, width)) = &self.answered_questions {
+            inputs = inputs.with_answered_questions(vectors.hype(), *width);
+        }
         if let Some((build, request)) = self.trace_identity {
             inputs = inputs.with_trace_identity(build, request);
         }
@@ -1287,6 +1295,7 @@ impl ResidentRecall {
             ),
         )?;
         let claim_outcome = output.take_claim();
+        let relevance = output.relevance();
         let (matches, metrics) = output.into_parts();
         let mut ids = Vec::with_capacity(matches.len());
         let mut memories = Vec::with_capacity(matches.len());
@@ -1303,6 +1312,7 @@ impl ResidentRecall {
             let speaker = hit.take_speaker();
             let created_at = hit.take_created_at();
             let promotion = hit.assertion();
+            let confidence = hit.confidence();
             let (row, text, ranking, edges) = hit.into_parts();
             let memory_id = row.memory_id();
             let promoted_assertion = promotion
@@ -1372,7 +1382,7 @@ impl ResidentRecall {
                 matched_question,
                 exchange,
                 similarity_score: similarity,
-                confidence: similarity,
+                confidence,
                 salience_now: weight.salience_now(),
                 kind: kind.into(),
                 space_id: row.space_id_bytes,
@@ -1459,6 +1469,7 @@ impl ResidentRecall {
         );
         let declared_cell = self.claim.as_ref().and(req.resolved_cell.clone());
         let mut frame = recall_frame(memories, &answer, declared_cell, trace);
+        frame.relevance = relevance.into();
         if let Some(outcome) = &claim_outcome {
             attach_claim_evidence(&mut frame, outcome.reading());
         }
@@ -2066,6 +2077,7 @@ fn recall_frame(
         claims,
         claims_next_cursor,
         evidence_complete: answer.evidence_complete,
+        relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         memories,
         is_final: true,
         cumulative_count,
@@ -3612,6 +3624,7 @@ pub mod tests {
             statement_retriever: Some(Arc::new(NoStatements)),
             occurrence_names: None,
             statement_vectors: None,
+            answered_questions: None,
             statement_lanes: StatementLanes::default(),
             memory_retriever: None,
             planner_config: PlannerConfig::default(),
@@ -3698,6 +3711,7 @@ pub mod tests {
             statement_retriever: Some(Arc::new(NoStatements)),
             occurrence_names: None,
             statement_vectors: None,
+            answered_questions: None,
             statement_lanes: StatementLanes::default(),
             memory_retriever: None,
             planner_config: PlannerConfig::default(),

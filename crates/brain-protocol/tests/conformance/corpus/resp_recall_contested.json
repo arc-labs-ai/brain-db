@@ -154,6 +154,7 @@
     ],
     "claims_next_cursor": [],
     "evidence_complete": false,
+    "relevance": 0,
     "memories": [],
     "is_final": true,
     "cumulative_count": 0,

@@ -19,6 +19,49 @@ Where:
 
 Documents not present in retriever `i`'s output contribute 0 to the sum.
 
+## Relevance: no match
+
+RRF orders candidates and carries no absolute evidence: an unrelated cue
+still has a best candidate, and its fused score sits beside a true hit's.
+A passage RECALL therefore judges each returned memory against the space's
+own statistics and answers no match when none holds evidence. Nothing in
+the judgement is a fixed similarity: each population is measured from the
+space when the recall runs.
+
+- **Memory evidence.** The recall samples up to 128 of the space's
+  answered questions (HyPE), taking sources whole and spread evenly. While
+  the semantic lane scans the memories, it measures at the statement-vector
+  width the cosine of each sampled question to the memory it was generated
+  from (it answers) and, for at most 4096 pairs, to other memories (it does
+  not), and the cue's cosine to every memory.
+- **Question evidence.** The cue's cosine to the hit's closest matched
+  answered question, against the cosines between two sampled questions of
+  one memory and between questions of different memories.
+- **Term evidence.** The share of the cue's Robertson–Spärck Jones weight
+  (§13.02 step 7) that the hit's text and matched question hold. A cue term
+  no memory holds weighs the most a space of that size gives; terms held by
+  half the memories or more weigh nothing. A cue with no positive weight
+  gives no term evidence.
+- **Structured evidence.** The reverse index admitted the hit on the cue's
+  resolved subject and relation.
+
+For a cosine `c` judged against an answering population `A` and another
+population `O`, the confidence is `a / (a + b)` with
+`a = (|{x ∈ A : x ≤ c}| + ½) / (|A| + 1)` and
+`b = (|{x ∈ O : x ≥ c}| + ½) / (|O| + 1)`. It rises with `c` and reaches
+one half where both populations would be misjudged equally often. Term
+evidence is its share directly. A hit's `confidence` is the largest of its
+evidence, `1.0` for a structured hit and `0.0` when nothing was judged.
+
+The frame's `relevance` is `Matched` when a returned memory's confidence
+reaches one half, `NoMatch` when none does and the space measured at least
+one population pair — the page is then empty — and `Unjudged` otherwise,
+when the memories are returned as ranked. Cell, event and scalar answers
+are `Unjudged`. Ranking is unchanged: relevance decides only whether the
+page is returned. Traced recalls report both scales (population sizes and
+the least measured cosine that clears) and each judged hit's evidence in
+`diagnostics.relevance`.
+
 ## Why this formula
 
 RRF has three properties that make it the production-default for retrieval:

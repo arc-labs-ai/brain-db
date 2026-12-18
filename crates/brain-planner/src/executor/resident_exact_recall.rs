@@ -72,7 +72,7 @@ use super::postings::{
     PredicateWork, LOOKUP_STEPS,
 };
 use super::*;
-use crate::executor::{ResidentStatementVectors, StatementVectorWidth};
+use crate::executor::{ResidentHypeVectors, ResidentStatementVectors, StatementVectorWidth};
 
 #[path = "resident_exact_recall_consolidated.rs"]
 mod consolidated;
@@ -90,6 +90,8 @@ mod hop;
 mod lexical;
 #[path = "resident_exact_recall_occurrences.rs"]
 mod occurrences;
+#[path = "resident_exact_recall_relevance.rs"]
+mod relevance;
 #[path = "resident_exact_recall_reverse.rs"]
 mod reverse;
 #[path = "resident_exact_recall_statements.rs"]
@@ -107,6 +109,8 @@ use lexical::{
     MemoryLexicalSearch, MemoryLexicalWork,
 };
 use occurrences::OccurrenceRead;
+pub use relevance::Relevance;
+use relevance::{HitEvidence, QuestionSample, RelevanceScan, SemanticRelevance, QUESTION_SAMPLE};
 use reverse::{reverse_candidates, ReverseSource};
 use statements::{
     statement_matches, statement_trace_lane, AdmittedStatementLane, ClaimEvidenceRanking,
@@ -272,6 +276,7 @@ pub struct ExactRecallInputs<'a> {
     statement_candidates: StatementCandidateLimit,
     vector: Option<QueryVector<'a>>,
     statement_vectors: Option<(&'a ResidentStatementVectors, StatementVectorWidth)>,
+    answered_questions: Option<(&'a ResidentHypeVectors, StatementVectorWidth)>,
     threshold: f32,
     overlay: Option<RecallTxnOverlay>,
     limits: RecallLimits,
@@ -348,6 +353,7 @@ impl<'a> ExactRecallInputs<'a> {
             statement_candidates: StatementCandidateLimit::default(),
             vector,
             statement_vectors: None,
+            answered_questions: None,
             threshold,
             overlay: None,
             limits: RecallLimits::default(),
@@ -452,6 +458,17 @@ impl<'a> ExactRecallInputs<'a> {
         width: StatementVectorWidth,
     ) -> Self {
         self.statement_vectors = Some((vectors, width));
+        self
+    }
+
+    /// The space's answered questions, from which a passage recall measures
+    /// the cosine populations that judge its relevance.
+    pub fn with_answered_questions(
+        mut self,
+        questions: &'a ResidentHypeVectors,
+        width: StatementVectorWidth,
+    ) -> Self {
+        self.answered_questions = Some((questions, width));
         self
     }
 
@@ -966,9 +983,15 @@ pub struct ResidentMemoryHit {
     ranking: FusedItem,
     edges: Option<MemoryEdgePage>,
     weight: RecallWeight,
+    confidence: f32,
 }
 
 impl ResidentMemoryHit {
+    /// How strongly the hit answers the cue, in `[0, 1]`; see [`Relevance`].
+    pub fn confidence(&self) -> f32 {
+        self.confidence
+    }
+
     pub fn take_created_at(&mut self) -> Option<CreatedAt> {
         self.created_at.take()
     }
@@ -1413,9 +1436,16 @@ pub struct ExactRecallOutput {
     hits: Vec<ResidentMemoryHit>,
     claim: Option<ClaimOutcome>,
     metrics: Option<ExactRecallMetrics>,
+    relevance: Relevance,
 }
 
 impl ExactRecallOutput {
+    /// Whether a passage recall found anything that answers its cue. A
+    /// `NoMatch` recall returns no hits.
+    pub fn relevance(&self) -> Relevance {
+        self.relevance
+    }
+
     pub fn into_parts(self) -> (Vec<ResidentMemoryHit>, Option<ExactRecallMetrics>) {
         (self.hits, self.metrics)
     }
@@ -2488,6 +2518,7 @@ impl ResidentSpaceUse {
         };
         let mut trace = new_trace()?;
         let mut hits = Vec::new();
+        let mut relevance = Relevance::Unjudged;
         if let (Some(metrics), Some(claim)) = (&mut metrics, plan.claim()) {
             metrics.register(claim.leaf());
         }
@@ -2518,7 +2549,7 @@ impl ResidentSpaceUse {
                 || pipeline.graph_budget.is_some()
                 || slots.has_structured_match()
             {
-                hits = context.with_snapshot(|snapshot| {
+                (hits, relevance) = context.with_snapshot(|snapshot| {
                     let txn = snapshot.txn;
                     let table = txn
                         .open_table(MEMORIES_TABLE)
@@ -2727,6 +2758,7 @@ impl ResidentSpaceUse {
                     let weigher = RecallWeigher::open(txn, scope, inputs)?;
                     let mut payload_keys = RecallKeys::new(&mut keys);
                     let mut semantic = Vec::new();
+                    let mut semantic_relevance = SemanticRelevance::default();
                     let limit = pipeline.limit.get();
                     if let Some(lane) = &pipeline.semantic {
                         let start = metrics.is_some().then(Instant::now);
@@ -2743,13 +2775,26 @@ impl ResidentSpaceUse {
                             }
                             .into());
                         }
+                        let mut relevance_scan =
+                            inputs.answered_questions.and_then(|(questions, width)| {
+                                let (model, vector) = lane.vector;
+                                RelevanceScan::new(
+                                    QuestionSample::new(questions.sample(model, QUESTION_SAMPLE)),
+                                    vector,
+                                    width,
+                                    committed,
+                                )
+                            });
                         semantic = self.scan_recall_vectors(
                             read,
                             lane,
                             accepts,
                             &mut payload_keys,
-                            work.as_mut(),
+                            (work.as_mut(), relevance_scan.as_mut()),
                         )?;
+                        if let Some(scan) = relevance_scan {
+                            semantic_relevance = scan.finish();
+                        }
                         if let Some(overlay) = inputs.overlay.as_ref() {
                             let overlay_start = metrics.is_some().then(Instant::now);
                             overlay.vector_candidates(
@@ -2804,6 +2849,7 @@ impl ResidentSpaceUse {
                     let mut questions = MatchedQuestions::default();
                     let mut seen_support = HashSet::new();
                     let mut statement_trace = StatementTracePairs::default();
+                    let mut question_cosines: HashMap<MemoryId, f32> = HashMap::new();
                     let statement_start = metrics.is_some().then(Instant::now);
                     let statement_view =
                         StatementMatchRead::new(self, read, (inputs, &weighted_cue), slots, &visible);
@@ -2862,6 +2908,14 @@ impl ResidentSpaceUse {
                                 .support
                                 .extend(support.into_iter().take(available));
                         }
+                        if lane.tag() == statements::HYPE_LANE {
+                            for item in &matches.ranked {
+                                if let RankedItemId::Memory(id) = item.id {
+                                    let best = question_cosines.entry(id).or_insert(item.score);
+                                    *best = best.max(item.score);
+                                }
+                            }
+                        }
                         questions.add(lane.tag(), matches.take_questions());
                         for (memory, statements) in matches.take_support() {
                             by_memory.entry(memory).or_default().extend(
@@ -2906,6 +2960,13 @@ impl ResidentSpaceUse {
                             }
                         }
                     }
+                    let structured: HashSet<MemoryId> = reverse_ranked
+                        .iter()
+                        .filter_map(|item| match item.id {
+                            RankedItemId::Memory(id) => Some(id),
+                            _ => None,
+                        })
+                        .collect();
                     if let Some(end) = retrieval_end.as_deref_mut() {
                         *end = Some(Instant::now());
                     }
@@ -3228,7 +3289,7 @@ impl ResidentSpaceUse {
                     }
                     let trace_text_allowance =
                         selection.remaining_expansion().min(pipeline.hydration.bytes());
-                    let hits = self.hydrate_recall(
+                    let mut hits = self.hydrate_recall(
                         read,
                         &pipeline,
                         inputs.overlay.as_ref(),
@@ -3239,6 +3300,47 @@ impl ResidentSpaceUse {
                         &mut payload_keys,
                         metrics.as_mut(),
                     )?;
+                    let relevance = if claim_lane.is_none() {
+                        let evidence: Vec<HitEvidence> = hits
+                            .iter()
+                            .map(|hit| {
+                                let id = hit.row.memory_id();
+                                let question = hit
+                                    .matched_question
+                                    .as_ref()
+                                    .map(|question| question.text.as_str());
+                                let text: Vec<&str> =
+                                    std::iter::once(hit.text.as_str()).chain(question).collect();
+                                HitEvidence::judge(
+                                    &semantic_relevance,
+                                    &weighted_cue,
+                                    (
+                                        id,
+                                        question_cosines.get(&id).copied(),
+                                        structured.contains(&id),
+                                    ),
+                                    &text,
+                                )
+                            })
+                            .collect();
+                        for (hit, evidence) in hits.iter_mut().zip(&evidence) {
+                            hit.confidence = evidence.confidence();
+                        }
+                        let relevance = Relevance::of(&evidence, &semantic_relevance);
+                        if let Some(metrics) = &mut metrics {
+                            metrics.diagnostics.relevance = Some(relevance::trace(
+                                relevance,
+                                &semantic_relevance,
+                                hits.iter().map(|hit| hit.row.memory_id()).zip(&evidence),
+                            ));
+                        }
+                        if relevance == Relevance::NoMatch {
+                            hits.clear();
+                        }
+                        relevance
+                    } else {
+                        Relevance::Unjudged
+                    };
                     if let Some(metrics) = &mut metrics {
                         metrics.statement_sources = statement_trace.project(&hits);
                         if inputs.include_text {
@@ -3255,7 +3357,7 @@ impl ResidentSpaceUse {
                     if let Some(project) = inputs.hit_row_projector {
                         snapshot.project_hit_rows(&hits, project, || context.check())?;
                     }
-                    Ok(hits)
+                    Ok((hits, relevance))
                 })?;
             } else if let (Some(metrics), Some(elapsed)) = (&mut metrics, tokenize_elapsed) {
                 metrics.record(
@@ -3287,6 +3389,7 @@ impl ResidentSpaceUse {
             hits,
             claim,
             metrics,
+            relevance,
         })
     }
 
@@ -3365,7 +3468,7 @@ impl ResidentSpaceUse {
         lane: &SemanticLane<'_>,
         accepts: &impl Fn(&MemoryMetadata) -> bool,
         keys: &mut RecallKeys<'_, K, F>,
-        mut work: Option<&mut LaneWork>,
+        (mut work, mut relevance): (Option<&mut LaneWork>, Option<&mut RelevanceScan>),
     ) -> RecallResult<Vec<RankedItem>>
     where
         K: SubjectDataKeys,
@@ -3417,6 +3520,9 @@ impl ResidentSpaceUse {
                         .map_err(ResidentSpaceRecordsError::from)?;
                     context.check()?;
                     if let Some(candidate) = candidate {
+                        if let Some(relevance) = relevance.as_deref_mut() {
+                            relevance.observe(id, &candidate);
+                        }
                         let score = exact_vector_score(vector, &candidate, threshold);
                         if let Some(work) = work.as_deref_mut() {
                             work.score_vector_row(score.is_some());
